@@ -88,15 +88,25 @@ enum ClientCommand {
     },
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedBackupPath {
+    pub route_id: u64,
+    pub owner: RouteOwner,
+    pub state: shaman_protocol::BackupPathState,
+    pub last_validation_at: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct PacketStatus {
     pub relay_primary: bool,
     pub primary_route_id: Option<u64>,
+    pub primary_last_progress_at: Option<Instant>,
     pub punch_from: Option<RouteOwner>,
     pub backup: Option<RouteOwner>,
     // A standby PATH_RESPONSE remains relevant across promotion of that
     // exact route, but not across a cut or a new association generation.
     pub backup_response: Option<(RouteOwner, Instant)>,
+    pub backups: Vec<ObservedBackupPath>,
 }
 
 /// Cloneable control handle for [`ClientMultipathDriver`].
@@ -490,6 +500,7 @@ impl ClientMultipathCoordinator {
         let (observed, rx) = watch::channel(PacketStatus {
             relay_primary: initial_route.owner.is_relay(),
             primary_route_id: Some(initial_route_id.0),
+            primary_last_progress_at: Some(now),
             ..Default::default()
         });
         let (observed_paths, observed_paths_rx) = watch::channel(ObservedMultipathPaths {
@@ -708,10 +719,46 @@ impl ClientMultipathDriver {
 
     fn publish_status(&self) {
         let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
-        let primary_route_id = self
+        let (primary_route_id, primary_last_progress_at) = self
             .active_primary
             .and_then(|id| self.routes.get(&id))
-            .map(|r| r.meta.route_id.0);
+            .map(|r| {
+                (
+                    Some(r.meta.route_id.0),
+                    Some(r.meta.liveness.last_progress_at),
+                )
+            })
+            .unwrap_or((None, None));
+        let mut backups: Vec<ObservedBackupPath> = self
+            .routes
+            .values()
+            .filter(|e| {
+                Some(e.meta.path_id) != self.active_primary
+                    && !e.meta.is_retiring_or_retired()
+                    && !e.meta.superseded
+                    && !e.meta.dead
+            })
+            .map(|e| {
+                let state = if e.meta.role == PathRole::Standby && e.is_healthy_survivor() {
+                    shaman_protocol::BackupPathState::Ready
+                } else if !e.is_both_ends_validated() && e.meta.permitted {
+                    shaman_protocol::BackupPathState::AwaitingValidation
+                } else {
+                    shaman_protocol::BackupPathState::Unavailable
+                };
+                let last_validation_at = e.standby_response.or_else(|| {
+                    e.is_both_ends_validated()
+                        .then_some(e.meta.liveness.last_progress_at)
+                });
+                ObservedBackupPath {
+                    route_id: e.meta.route_id.0,
+                    owner: e.meta.owner,
+                    state,
+                    last_validation_at,
+                }
+            })
+            .collect();
+        backups.sort_by_key(|b| b.route_id);
         let relay = self.routes.values().find(|e| {
             self.fresh_recovery.is_none()
                 && e.meta.owner.is_relay()
@@ -730,17 +777,25 @@ impl ClientMultipathDriver {
         let backup = relay.filter(|_| !relay_primary).map(|e| e.meta.owner);
         let backup_response = relay.and_then(|e| Some((e.meta.owner, e.standby_response?)));
         self.observed.send_if_modified(|old| {
-            // Updating transport evidence alone need not wake the UI.
+            // Updating transport evidence alone need not wake the UI, unless
+            // primary/backup membership or readiness changed.
+            let backups_changed = old.backups.len() != backups.len()
+                || old.backups.iter().zip(backups.iter()).any(|(a, b)| {
+                    a.route_id != b.route_id || a.owner != b.owner || a.state != b.state
+                });
             let changed = old.punch_from != punch_from
                 || old.relay_primary != relay_primary
                 || old.primary_route_id != primary_route_id
-                || old.backup != backup;
+                || old.backup != backup
+                || backups_changed;
             *old = PacketStatus {
                 relay_primary,
                 primary_route_id,
+                primary_last_progress_at,
                 punch_from,
                 backup,
                 backup_response,
+                backups,
             };
             changed
         });

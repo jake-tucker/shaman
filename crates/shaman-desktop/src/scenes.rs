@@ -2695,7 +2695,7 @@ pub(crate) const SCENES: &[Scene] = &[
         pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, false);
     }),
     // Desktop network map in List presentation inspecting one live connection's opaque identity,
-    // path instance, work state, and active subscriptions (#1278).
+    // path instance, work state, active subscriptions, primary response age, and backup ages (#1278, #1280).
     ("network-map-connection-inspector", |w| {
         pose_network_map_connections(w, crate::network_map::model::MapPresentation::List, true);
     }),
@@ -2713,6 +2713,12 @@ pub(crate) const SCENES: &[Scene] = &[
     // per-connection backup ownership is unknown across concurrent connections (#1279).
     ("network-map-aggregate-backup", |w| {
         pose_network_map_aggregate_backup(w);
+    }),
+    // Desktop network map with temporarily stale local connectivity stream: live claims withdrawn
+    // while saved pairings remain visible (#1280).
+    ("network-map-stale", |w| {
+        pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, false);
+        w.land_local_connectivity_stream_lost();
     }),
 ];
 
@@ -6559,10 +6565,10 @@ fn pose_network_map_connections(
     select_connection: bool,
 ) {
     use shaman_protocol::{
-        BackupEvidence, BoundSubscription, ConnectionDirection, ConnectionWorkState,
-        LiveConnectionRecord, LocalConnectivitySnapshot, MissingConnectionEvidence, PathInstance,
-        Peer, PeerActivePath, PeerGrantPreset, RelayLegCarrier, Remote, RemoteStatus,
-        ServingPathKind, StatedGrant, SubscriptionKind, Way,
+        BackupEvidence, BackupPathObservation, BackupPathState, BoundSubscription,
+        ConnectionDirection, ConnectionWorkState, LiveConnectionRecord, LocalConnectivitySnapshot,
+        MissingConnectionEvidence, PathInstance, Peer, PeerActivePath, PeerGrantPreset,
+        RelayLegCarrier, Remote, RemoteStatus, ServingPathKind, StatedGrant, SubscriptionKind, Way,
     };
 
     const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
@@ -6604,6 +6610,7 @@ fn pose_network_map_connections(
     fixtures::remotes(w, vec![studio_out]);
     fixtures::peers(w, vec![studio_in]);
     w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
         revision: 10,
         connections: vec![
             LiveConnectionRecord {
@@ -6612,8 +6619,31 @@ fn pose_network_map_connections(
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
                 peer_id: None,
-                primary: Some(PathInstance::new("path-out-1", ServingPathKind::DirectQuic)),
-                backups: Vec::new(),
+                primary: Some(PathInstance {
+                    path_id: "path-out-1".to_owned(),
+                    kind: ServingPathKind::DirectQuic,
+                    this_device_carrier: None,
+                    remote_carrier: None,
+                    last_response_age_ms: Some(8_000),
+                }),
+                backups: vec![
+                    BackupPathObservation {
+                        path_id: "path-out-1-b1".to_owned(),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::Udp),
+                        remote_carrier: None,
+                        state: BackupPathState::Ready,
+                        last_validation_age_ms: Some(14_000),
+                    },
+                    BackupPathObservation {
+                        path_id: "path-out-1-b2".to_owned(),
+                        kind: ServingPathKind::DirectQuic,
+                        this_device_carrier: None,
+                        remote_carrier: None,
+                        state: BackupPathState::AwaitingValidation,
+                        last_validation_age_ms: None,
+                    },
+                ],
                 backup_evidence: BackupEvidence::Complete,
                 work_state: ConnectionWorkState::CarryingWork,
                 subscriptions: vec![
@@ -6688,12 +6718,16 @@ fn pose_network_map_connections(
                     kind: ServingPathKind::RelayQuic,
                     this_device_carrier: Some(RelayLegCarrier::Udp),
                     remote_carrier: None,
+                    last_response_age_ms: Some(3_000),
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
                 work_state: ConnectionWorkState::Idle,
                 subscriptions: Vec::new(),
-                missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+                missing_evidence: vec![
+                    MissingConnectionEvidence::RemoteRelayCarrier,
+                    MissingConnectionEvidence::Backups,
+                ],
             },
         ],
         remotes: Vec::new(),
@@ -6762,6 +6796,7 @@ fn pose_network_map_handoff(w: &mut Window) {
     fixtures::remotes(w, vec![studio_out]);
     fixtures::peers(w, vec![studio_in]);
     w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
         revision: 20,
         connections: vec![
             LiveConnectionRecord {
@@ -6775,6 +6810,7 @@ fn pose_network_map_handoff(w: &mut Window) {
                     kind: ServingPathKind::RelayQuic,
                     this_device_carrier: Some(RelayLegCarrier::Udp),
                     remote_carrier: None,
+                    last_response_age_ms: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -6833,6 +6869,7 @@ fn pose_network_map_connection_ended(w: &mut Window) {
     pose_network_map_handoff(w);
     // A ends while fresh HTTP/2 replacement C and direct B remain live.
     w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
         revision: 21,
         connections: vec![
             LiveConnectionRecord {
@@ -6913,6 +6950,7 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
     fixtures::remotes(w, vec![studio_out]);
     fixtures::peers(w, Vec::new());
     w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
         revision: 30,
         connections: vec![
             LiveConnectionRecord {

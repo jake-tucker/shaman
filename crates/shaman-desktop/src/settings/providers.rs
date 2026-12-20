@@ -785,12 +785,16 @@ impl Window {
                     connectivity,
                 );
                 if let Some(snapshot) = local_snapshot {
-                    self.land_local_connectivity_snapshot(snapshot);
+                    self.land_passive_local_snapshot_fallback(snapshot);
                 }
                 return Vec::new();
             }
             OwnAnswer::LocalConnectivityUpdated { snapshot } => {
                 self.land_local_connectivity_snapshot(snapshot);
+                return Vec::new();
+            }
+            OwnAnswer::LocalConnectivityHeartbeat { heartbeat } => {
+                self.land_local_connectivity_heartbeat(heartbeat);
                 return Vec::new();
             }
             OwnAnswer::LocalConnectivityStreamLost => {

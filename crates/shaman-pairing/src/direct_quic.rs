@@ -139,6 +139,24 @@ pub struct CustomCarrierPaths {
     pub backup_evidence_complete: bool,
 }
 
+/// One known non-primary backup/standby path observed on a [`CustomCarrier`]
+/// (`#1248`, `#1280`).
+#[derive(Clone, Debug)]
+pub struct CustomBackupObservation {
+    /// Process-local route/path instance ID from the transport scheduler.
+    pub route_id: u64,
+    /// Transport kind of this backup path.
+    pub kind: CarrierKind,
+    /// Known local relay leg carrier (`Some(true)` = UDP, `Some(false)` = WebSocket).
+    pub local_relay_udp: Option<bool>,
+    /// Readiness state of this backup path.
+    pub state: shaman_protocol::BackupPathState,
+    /// Monotonic timestamp of this backup's own last successful validation or
+    /// on-path response, independent of the primary path and never refreshed
+    /// by sending a probe.
+    pub last_validation_at: Option<std::time::Instant>,
+}
+
 /// Transport-agnostic multiplexed HTTP carrier (e.g. HTTP/3 over `noq` + `h3`
 /// in `crates/shaman-quic`) plugged into [`crate::Carrier`].
 pub trait CustomCarrier: Send + Sync + 'static {
@@ -170,6 +188,20 @@ pub trait CustomCarrier: Send + Sync + 'static {
     /// connection, when the transport tracks per-connection backups (`#1279`).
     fn observed_paths(&self) -> Option<CustomCarrierPaths> {
         None
+    }
+
+    /// Monotonic timestamp of the last actual transport response (ACK, HTTP
+    /// response, or on-path response) on the primary path. Never refreshed by
+    /// sending a probe (`#1280`).
+    fn primary_last_response_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    /// Known non-primary backup/standby paths belonging to this connection,
+    /// each with its own independent validation/on-path response timestamp
+    /// (`#1280`).
+    fn backup_observations(&self) -> Vec<CustomBackupObservation> {
+        Vec::new()
     }
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {

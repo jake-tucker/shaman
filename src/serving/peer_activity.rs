@@ -14,9 +14,9 @@ use shaman_identity::Fingerprint;
 
 use super::{Arc, PeerRecords, StdMutex, StoredPeer, watch};
 use crate::protocol::{
-    BackupEvidence, BoundSubscription, ConnectionDirection, ConnectionWorkState,
-    LiveConnectionRecord, MissingConnectionEvidence, PathInstance, Peer, PeerActivePath,
-    RelayLegCarrier, ServingPathKind, SessionTimestamp, SubscriptionKind,
+    BackupEvidence, BackupPathObservation, BackupPathState, BoundSubscription, ConnectionDirection,
+    ConnectionWorkState, LiveConnectionRecord, MissingConnectionEvidence, PathInstance, Peer,
+    PeerActivePath, RelayLegCarrier, ServingPathKind, SessionTimestamp, SubscriptionKind,
 };
 
 static NEXT_INCOMING_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -42,12 +42,18 @@ struct LiveIncomingConnection {
     this_device_carrier: Option<RelayLegCarrier>,
     backups: Vec<IncomingBackupPath>,
     backup_evidence: BackupEvidence,
+    last_response_at: std::time::Instant,
     draining: bool,
     subscriptions: Vec<BoundSubscription>,
 }
 
 impl LiveIncomingConnection {
-    fn to_record(&self, peer_fingerprint: &str, peer_id: &str) -> LiveConnectionRecord {
+    fn to_record(
+        &self,
+        peer_fingerprint: &str,
+        peer_id: &str,
+        now: std::time::Instant,
+    ) -> LiveConnectionRecord {
         let mut missing_evidence = Vec::new();
         if self.kind == ServingPathKind::RelayQuic && self.this_device_carrier.is_none() {
             missing_evidence.push(MissingConnectionEvidence::ThisDeviceRelayCarrier);
@@ -58,6 +64,11 @@ impl LiveIncomingConnection {
         if self.backup_evidence == BackupEvidence::Incomplete {
             missing_evidence.push(MissingConnectionEvidence::Backups);
         }
+        let last_response_age_ms = Some(
+            now.saturating_duration_since(self.last_response_at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        );
         let primary = if self.kind == ServingPathKind::Unknown {
             missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
             None
@@ -71,17 +82,20 @@ impl LiveIncomingConnection {
                 kind: self.kind,
                 this_device_carrier: self.this_device_carrier,
                 remote_carrier: None,
+                last_response_age_ms,
             })
         };
         let backups = self
             .backups
             .iter()
             .filter(|b| Some(b.route_instance) != self.route_instance)
-            .map(|b| PathInstance {
+            .map(|b| BackupPathObservation {
                 path_id: format!("path-in-{}-r{}", self.path_id, b.route_instance),
                 kind: b.kind,
                 this_device_carrier: b.this_device_carrier,
                 remote_carrier: None,
+                state: BackupPathState::Ready,
+                last_validation_age_ms: None,
             })
             .collect();
         let work_state = if self.draining {
@@ -146,6 +160,25 @@ pub(super) struct IncomingConnectionHandle {
 }
 
 impl IncomingConnectionHandle {
+    /// Records actual inbound evidence received from the peer on this incoming
+    /// connection (never outgoing response headers or server-emitted SSE
+    /// keepalive frames). Note: hyper's internal HTTP/2 keepalive PING ACKs are
+    /// not exposed via a callback, so quiet HTTP/2 connections age honestly
+    /// until actual inbound peer traffic arrives (`#1280`).
+    pub(super) fn note_activity(&self) {
+        self.note_activity_at(std::time::Instant::now());
+    }
+
+    pub(super) fn note_activity_at(&self, now: std::time::Instant) {
+        let mut connections = self.peers.connections();
+        if let Some(peer_conns) = connections.get_mut(&self.id)
+            && let Some(conn) = peer_conns.get_mut(&self.connection_id)
+            && now >= conn.last_response_at
+        {
+            conn.last_response_at = now;
+        }
+    }
+
     pub(super) fn mark_draining(&self) {
         let changed = {
             let mut connections = self.peers.connections();
@@ -391,6 +424,7 @@ impl PeerRecords {
                     this_device_carrier,
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
+                    last_response_at: std::time::Instant::now(),
                     draining: false,
                     subscriptions: Vec::new(),
                 },
@@ -439,6 +473,10 @@ impl PeerRecords {
 
     /// Individual live incoming connections across all enrolled peers (`#1278`).
     pub(super) fn live_connections(&self) -> Vec<LiveConnectionRecord> {
+        self.live_connections_at(std::time::Instant::now())
+    }
+
+    pub(super) fn live_connections_at(&self, now: std::time::Instant) -> Vec<LiveConnectionRecord> {
         let enrolled: HashSet<String> = self.read().iter().map(|peer| peer.id.clone()).collect();
         let connections = self.connections();
         let mut records = Vec::new();
@@ -447,7 +485,7 @@ impl PeerRecords {
                 continue;
             }
             for conn in peer_conns.values() {
-                records.push(conn.to_record(peer_id, peer_id));
+                records.push(conn.to_record(peer_id, peer_id, now));
             }
         }
         records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));

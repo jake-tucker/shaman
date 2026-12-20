@@ -52,7 +52,10 @@ mod recovery;
 pub mod temporary;
 pub mod update_leftovers;
 
-pub use administration::{Administration, InteractiveDesktopStream, InteractiveLaptopStream};
+pub use administration::{
+    Administration, InteractiveDesktopStream, InteractiveLaptopStream, LocalConnectivityEvent,
+    LocalConnectivityStream,
+};
 pub use handover::{LaunchedServer, ReplacementStop, ask_replacement_stop, launch_server};
 pub use keeper::{
     KeeperTimings, WSL_KEEP_MANUAL_STOP_EXIT_CODE, WslKeepOutcome, keep_server, keep_wsl_server,

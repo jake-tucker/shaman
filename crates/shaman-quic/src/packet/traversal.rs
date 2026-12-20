@@ -262,7 +262,7 @@ pub(crate) async fn follow<F, T>(
         let Some(current) = demand.borrow_and_update().clone() else {
             return;
         };
-        let status = *observed.borrow_and_update();
+        let status = observed.borrow_and_update().clone();
         if !status.relay_primary {
             retry = Retry::default();
         }

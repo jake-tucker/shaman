@@ -37,6 +37,20 @@ pub const DEFAULT_UNREACHABLE_AFTER: Duration = Duration::from_secs(3);
 /// `"Refreshing session"` (ADR-0123, ADR-0124).
 pub const DEFAULT_SESSION_REFRESH_AFTER: Duration = Duration::from_secs(30);
 
+/// Target end-to-end latency from a local transport transition to visible
+/// display on desktop (`#1248`, `#1280`).
+pub const DEFAULT_LOCAL_DISPLAY_TARGET: Duration = Duration::from_millis(250);
+
+/// Local loopback SSE delivery heartbeat interval (`#1248`, `#1280`).
+/// Confirms stream continuity only; says nothing about any peer and never
+/// refreshes primary or backup evidence ages.
+pub const DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Elapsed time without local stream progress (snapshot, update, or delivery
+/// heartbeat) before live observations are marked temporarily stale (`#1248`,
+/// `#1280`).
+pub const DEFAULT_LOCAL_STREAM_STALE_AFTER: Duration = Duration::from_secs(30);
+
 /// Maximum in-memory retention window for connectivity history entries
 /// (ADR-0124, #1163: 15 minutes).
 pub const CONNECTIVITY_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
@@ -1095,6 +1109,23 @@ pub const LOCAL_CONNECTIVITY_SNAPSHOT_EVENT: &str = "snapshot";
 /// update over authenticated loopback (`GET /v1/pairing/connectivity/events`).
 pub const LOCAL_CONNECTIVITY_CHANGED_EVENT: &str = "changed";
 
+/// SSE event name carrying a local delivery [`LocalConnectivityHeartbeat`]
+/// every 10 s over authenticated loopback (`GET /v1/pairing/connectivity/events`,
+/// `#1280`). Confirms local stream continuity only and never refreshes peer or
+/// backup evidence ages.
+pub const LOCAL_CONNECTIVITY_HEARTBEAT_EVENT: &str = "heartbeat";
+
+/// Local delivery heartbeat payload sent over authenticated loopback SSE
+/// (`#1280`). Carries the server's latest published revision so viewers can
+/// detect missed revisions and resnapshot immediately without refreshing any
+/// peer or backup evidence age.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LocalConnectivityHeartbeat {
+    /// Latest connectivity snapshot revision published by this Server process.
+    pub revision: u64,
+}
+
 /// Direction of a directed pairing for one live authenticated connection
 /// (local loopback administration only; never crosses the Pairing wire).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -1317,6 +1348,12 @@ pub struct PathInstance {
     /// Carrier on the remote peer's relay leg, present ONLY where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_carrier: Option<RelayLegCarrier>,
+    /// Elapsed milliseconds since the last actual transport response (ACK,
+    /// HTTP response, or on-path response) on this primary path, or `None`
+    /// when not yet observed. Never refreshed by sending a probe or by a
+    /// local delivery heartbeat (`#1248`, `#1280`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_response_age_ms: Option<u64>,
 }
 
 impl PathInstance {
@@ -1326,6 +1363,7 @@ impl PathInstance {
             kind,
             this_device_carrier: None,
             remote_carrier: None,
+            last_response_age_ms: None,
         }
     }
 
@@ -1361,6 +1399,106 @@ impl PathInstance {
     }
 }
 
+/// Readiness state of one known backup/standby path on a live connection
+/// (`#1248`, `#1280`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BackupPathState {
+    /// Permitted, validated at both ends, and currently healthy on this
+    /// connection.
+    Ready,
+    /// Known backup path awaiting fresh both-ends validation (including after
+    /// wake or roam invalidation).
+    AwaitingValidation,
+    /// Backup path is doubtful, unpermitted, or otherwise not ready.
+    #[default]
+    #[serde(other)]
+    Unavailable,
+}
+
+impl BackupPathState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::AwaitingValidation => "Awaiting validation",
+            Self::Unavailable => "Not ready",
+        }
+    }
+}
+
+/// One known backup/standby path belonging to a specific live connection, with
+/// its own readiness state and independent validation or on-path response age
+/// (`#1248`, `#1280`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BackupPathObservation {
+    /// Process-local opaque identifier for this backup path instance.
+    pub path_id: String,
+    pub kind: ServingPathKind,
+    /// Carrier on this machine's relay leg, present ONLY where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub this_device_carrier: Option<RelayLegCarrier>,
+    /// Carrier on the remote peer's relay leg, present ONLY where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_carrier: Option<RelayLegCarrier>,
+    pub state: BackupPathState,
+    /// Elapsed milliseconds since this backup's own last successful validation
+    /// or on-path response, or `None` when not yet validated or invalidated on
+    /// wake/roam. Independent of the primary path and never refreshed by
+    /// sending a probe or by a local delivery heartbeat (`#1248`, `#1280`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_validation_age_ms: Option<u64>,
+}
+
+impl BackupPathObservation {
+    pub fn ready(path_id: impl Into<String>, kind: ServingPathKind) -> Self {
+        Self {
+            path_id: path_id.into(),
+            kind,
+            this_device_carrier: None,
+            remote_carrier: None,
+            state: BackupPathState::Ready,
+            last_validation_age_ms: None,
+        }
+    }
+
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.state, BackupPathState::Ready)
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.kind.label().to_owned()];
+        if let Some(carrier) = self.this_device_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on this device"));
+        }
+        if let Some(carrier) = self.remote_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on remote"));
+        }
+        parts.join(" · ")
+    }
+
+    pub fn relay_leg_labels(&self, connection_id: &str) -> Option<(String, String)> {
+        if !self.kind.is_relay() {
+            return None;
+        }
+        let local = self
+            .this_device_carrier
+            .and_then(RelayLegCarrier::label)
+            .unwrap_or("Unknown");
+        let far = self
+            .remote_carrier
+            .and_then(RelayLegCarrier::label)
+            .unwrap_or("Unknown");
+        Some((
+            format!("{connection_id} · Local leg: {local}"),
+            format!("{connection_id} · Far leg: {far}"),
+        ))
+    }
+}
+
 /// One live authenticated connection observed by this process from
 /// establishment until actual closure, scoped to a directed pairing (`#1248`,
 /// `#1278`, `#1279`).
@@ -1384,10 +1522,11 @@ pub struct LiveConnectionRecord {
     /// when primary path evidence is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary: Option<PathInstance>,
-    /// Currently validated, permitted, ready standby backup path instances for
-    /// this connection, published atomically alongside `primary` (`#1279`).
+    /// Known backup/standby paths belonging to this specific connection,
+    /// published atomically alongside `primary`, each with its own readiness
+    /// state and independent validation/response age (`#1248`, `#1279`, `#1280`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub backups: Vec<PathInstance>,
+    pub backups: Vec<BackupPathObservation>,
     /// Whether `backups` represents complete backup evidence for this
     /// connection (`Complete` is required to show `"No backup"`).
     #[serde(default)]
@@ -1411,20 +1550,26 @@ impl LiveConnectionRecord {
         }
     }
 
+    /// Currently validated, permitted, ready backup paths on this connection.
+    pub fn ready_backups(&self) -> impl Iterator<Item = &BackupPathObservation> {
+        self.backups.iter().filter(|b| b.is_ready())
+    }
+
     /// Whether complete evidence establishes that this connection has no ready
     /// backup (`#1279`).
     pub fn has_complete_no_backup(&self) -> bool {
-        self.backups.is_empty() && self.backup_evidence == BackupEvidence::Complete
+        self.ready_backups().next().is_none() && self.backup_evidence == BackupEvidence::Complete
     }
 
     /// Concise backup standing label in ordinary English sentence case:
     /// shows ready backups when present, `"No backup"` only on complete
     /// negative evidence, and `"Backup unknown"` when evidence is incomplete.
     pub fn backup_summary_label(&self) -> String {
-        if self.backups.len() == 1 {
-            format!("Backup ready · {}", self.backups[0].label())
-        } else if self.backups.len() > 1 {
-            format!("{} backups ready", self.backups.len())
+        let ready: Vec<&BackupPathObservation> = self.ready_backups().collect();
+        if ready.len() == 1 {
+            format!("Backup ready · {}", ready[0].label())
+        } else if ready.len() > 1 {
+            format!("{} backups ready", ready.len())
         } else if self.backup_evidence == BackupEvidence::Complete {
             "No backup".to_owned()
         } else {
@@ -1439,6 +1584,11 @@ impl LiveConnectionRecord {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LocalConnectivitySnapshot {
+    /// Process-local epoch identifying one Server lifetime so clients keep a
+    /// strict monotonic revision floor across reconnects to the same Server
+    /// while accepting revision 1 from a restarted Server (`#1280`).
+    #[serde(default)]
+    pub server_epoch: u64,
     /// Monotonically increasing revision for this Server process.
     pub revision: u64,
     /// All currently live authenticated connections across both directions
@@ -1713,5 +1863,53 @@ mod tests {
                 "conn-out-1 · Far leg: Unknown".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn backup_path_observation_and_heartbeat_round_trip_with_independent_ages() {
+        let mut primary = PathInstance::new("path-out-1-r1", ServingPathKind::DirectQuic);
+        primary.last_response_age_ms = Some(8_000);
+        let backup = BackupPathObservation {
+            path_id: "path-out-1-r2".to_owned(),
+            kind: ServingPathKind::RelayQuic,
+            this_device_carrier: Some(RelayLegCarrier::Udp),
+            remote_carrier: None,
+            state: BackupPathState::Ready,
+            last_validation_age_ms: Some(14_500),
+        };
+        assert_eq!(backup.label(), "Relay · QUIC · UDP on this device");
+        assert_eq!(backup.state.label(), "Ready");
+        assert_eq!(
+            BackupPathState::AwaitingValidation.label(),
+            "Awaiting validation"
+        );
+        assert_eq!(BackupPathState::Unavailable.label(), "Not ready");
+
+        let rec = LiveConnectionRecord {
+            connection_id: "conn-out-1".to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: "b".repeat(64),
+            remote_alias: Some("Studio".to_owned()),
+            peer_id: None,
+            primary: Some(primary),
+            backups: vec![backup],
+            backup_evidence: BackupEvidence::Complete,
+            work_state: ConnectionWorkState::CarryingWork,
+            subscriptions: Vec::new(),
+            missing_evidence: Vec::new(),
+        };
+        let json = serde_json::to_string(&rec).unwrap();
+        let decoded: LiveConnectionRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, rec);
+        assert_eq!(
+            decoded.primary.as_ref().unwrap().last_response_age_ms,
+            Some(8_000)
+        );
+        assert_eq!(decoded.backups[0].last_validation_age_ms, Some(14_500));
+
+        let hb = LocalConnectivityHeartbeat { revision: 42 };
+        let hb_json = serde_json::to_string(&hb).unwrap();
+        let hb_decoded: LocalConnectivityHeartbeat = serde_json::from_str(&hb_json).unwrap();
+        assert_eq!(hb_decoded, hb);
     }
 }

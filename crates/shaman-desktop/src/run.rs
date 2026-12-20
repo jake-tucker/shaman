@@ -60,17 +60,24 @@ impl Client for Desktop {
 
     fn carry_out(&mut self, request: OwnRequest, context: OwnRequestContext<'_, OwnAnswer>) {
         match request {
-            OwnRequest::SubscribeLocalConnectivity => {
-                if self
-                    .connectivity_stream
-                    .as_ref()
-                    .is_some_and(|handle| !handle.is_finished())
+            OwnRequest::SubscribeLocalConnectivity | OwnRequest::ResnapshotLocalConnectivity => {
+                let resnapshot = matches!(request, OwnRequest::ResnapshotLocalConnectivity);
+                if !resnapshot
+                    && self
+                        .connectivity_stream
+                        .as_ref()
+                        .is_some_and(|handle| !handle.is_finished())
                 {
                     return;
+                }
+                if let Some(handle) = self.connectivity_stream.take() {
+                    handle.abort();
                 }
                 let administration = context.managed.administration();
                 let answers = context.answers();
                 self.connectivity_stream = Some(tokio::spawn(async move {
+                    use shaman_managed_client::LocalConnectivityEvent;
+
                     const INITIAL_BACKOFF: std::time::Duration =
                         std::time::Duration::from_millis(250);
                     const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
@@ -79,10 +86,24 @@ impl Client for Desktop {
                         if let Ok(mut stream) = administration.local_connectivity_events().await {
                             while let Some(item) = stream.next().await {
                                 match item {
-                                    Ok(snapshot) => {
+                                    Ok(
+                                        LocalConnectivityEvent::Snapshot(snapshot)
+                                        | LocalConnectivityEvent::Changed(snapshot),
+                                    ) => {
                                         backoff = INITIAL_BACKOFF;
                                         if answers
                                             .send(OwnAnswer::LocalConnectivityUpdated { snapshot })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Ok(LocalConnectivityEvent::Heartbeat(heartbeat)) => {
+                                        backoff = INITIAL_BACKOFF;
+                                        if answers
+                                            .send(OwnAnswer::LocalConnectivityHeartbeat {
+                                                heartbeat,
+                                            })
                                             .is_err()
                                         {
                                             return;

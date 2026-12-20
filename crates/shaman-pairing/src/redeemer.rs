@@ -971,14 +971,39 @@ impl Redeemer {
                 shaman_protocol::RemoteDiagnosticReason::NetworkChanged,
             );
         }
+        // Invalidate pre-roam check and unconfirmed backup validation evidence
+        // even on partial interface loss (e.g. Wi-Fi lost while Ethernet stays
+        // up) while keeping saved pairings and unaffected LAN interfaces (#1280).
+        self.invalidate_active_client_evidence(std::time::Instant::now());
         next
+    }
+
+    fn invalidate_active_client_evidence(&self, now: std::time::Instant) {
+        let active_clients: Vec<Arc<PairingHttpClient>> = {
+            let clients = self
+                .remote_clients
+                .lock()
+                .expect("remote_clients lock is not poisoned");
+            clients.values().filter_map(Weak::upgrade).collect()
+        };
+        for client in active_clients {
+            client.invalidate_route_evidence_at(now);
+        }
+        self.last_diagnostic_reason
+            .lock()
+            .expect("last diagnostic reason lock is not poisoned")
+            .clear();
+        self.connectivity_changes
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
     /// wake), advancing the network generation fence, cancelling in-flight
     /// background direct upgrade dials, evicting all memory-only LAN discovery
     /// candidates, clearing ephemeral standing LAN carriers for future
-    /// requests, and returning the new network generation.
+    /// requests, invalidating pre-roam check and backup validation evidence
+    /// while preserving saved pairings and confirmed survivors, and returning
+    /// the new network generation.
     pub fn note_network_change(&self) -> u64 {
         let next = self.note_partial_interface_change();
         let _ = self.lan_discovery_cache.on_network_change();
@@ -988,8 +1013,10 @@ impl Redeemer {
     /// Records a system wake event: advances the network generation fence,
     /// cancelling in-flight background direct upgrade dials, evicting all
     /// memory-only LAN discovery candidates (even if IP addresses stayed the
-    /// same), clearing ephemeral standing LAN carriers, and bumping the browse
-    /// generation to fence stale callbacks.
+    /// same), clearing ephemeral standing LAN carriers, invalidating pre-wake
+    /// check and backup validation evidence while preserving saved pairings
+    /// and confirmed survivors, and bumping the browse generation to fence
+    /// stale callbacks.
     pub fn note_system_wake(&self) -> (u64, u64) {
         let net_gen = self.advance_network_generation();
         self.udp_suppression.on_network_change(net_gen);
@@ -997,9 +1024,9 @@ impl Redeemer {
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
         self.expire_check_results(None);
-        // A same-address wake need not change scene or network availability.
-        self.connectivity_changes
-            .send_modify(|seq| *seq = seq.wrapping_add(1));
+        // A same-address wake need not change scene or network availability,
+        // but pre-wake route/backup evidence must be invalidated immediately.
+        self.invalidate_active_client_evidence(std::time::Instant::now());
         (net_gen, browse_gen)
     }
 
@@ -1225,6 +1252,15 @@ impl Redeemer {
     /// closure) without initiating any network I/O or prolonging any carrier
     /// (`#1278`).
     pub fn live_outgoing_connections(&self) -> Vec<shaman_protocol::LiveConnectionRecord> {
+        self.live_outgoing_connections_at(std::time::Instant::now())
+    }
+
+    /// Like [`Self::live_outgoing_connections`], using an explicit timestamp
+    /// for deterministic injected-clock tests (`#1280`).
+    pub fn live_outgoing_connections_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<shaman_protocol::LiveConnectionRecord> {
         let active_clients: Vec<(String, Arc<PairingHttpClient>)> = {
             let clients = self
                 .remote_clients
@@ -1237,7 +1273,7 @@ impl Redeemer {
         };
         let mut records = Vec::new();
         for (name, client) in active_clients {
-            records.extend(client.live_connection_records(&name));
+            records.extend(client.live_connection_records_at(&name, now));
         }
         records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
         records
@@ -12769,6 +12805,216 @@ mod tests {
         assert!(client.over(&Way::Direct(direct_addr)).standing().is_none());
         assert_eq!(*conn_epochs.borrow(), 0);
         assert!(client.is_pairing_feed_current(feed_gen));
+
+        redeemer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wake_and_roam_invalidate_checks_keep_pairings_and_passive_observation_releases_standby()
+     {
+        let data = tempfile::tempdir().unwrap();
+        let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+        let timings = RedeemerTimings {
+            handshake_timeout: tokio::time::Duration::from_secs(2),
+            direct_address_policy: policy,
+            ..RedeemerTimings::default()
+        };
+        let redeemer = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+            timings,
+        )
+        .unwrap();
+        struct StandbyRelayWays;
+        impl RelayWays for StandbyRelayWays {
+            fn served_through(&self, _relay: &str) -> Option<String> {
+                None
+            }
+
+            fn chosen(&self, _relay: &str) -> bool {
+                true
+            }
+
+            fn join(
+                &self,
+                _relay: String,
+                _server: Fingerprint,
+                _wanted: crate::Wanted,
+            ) -> crate::RelayJoin {
+                Box::pin(async { Err(std::io::Error::other("unused in passive test")) })
+            }
+        }
+        redeemer.reach_relays_through(Arc::new(StandbyRelayWays));
+        let serving = IdentityMaterial::fresh();
+        let server_pin = serving.fingerprint();
+        let stored = StoredRemote {
+            remote: Remote {
+                name: "studio".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Relay("https://relay.example.com".to_owned())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+                network_sharing: Default::default(),
+            },
+            server_pin,
+            generation: 1,
+            direct_ways: Default::default(),
+            answered: Vec::new(),
+            offer: None,
+            uncommitted: false,
+        };
+        redeemer.remotes.write().unwrap().push(stored);
+
+        // Record check evidence and subscribe to passive connectivity changes.
+        let mut changes = redeemer.connectivity_changes();
+        let _ = *changes.borrow_and_update();
+        redeemer.note_explicit_check_completed("studio");
+        assert!(
+            redeemer
+                .connectivity_snapshot("studio")
+                .last_check_age_ms
+                .is_some(),
+            "check evidence must be recorded"
+        );
+
+        // 1. System wake invalidates check results and fires connectivity_changes while keeping saved pairing.
+        let _ = redeemer.note_system_wake();
+        assert!(changes.has_changed().unwrap_or(false));
+        let _ = *changes.borrow_and_update();
+        assert_eq!(redeemer.list_remotes().len(), 1);
+        assert_eq!(
+            redeemer.connectivity_snapshot("studio").last_check_age_ms,
+            None,
+            "wake must invalidate check evidence"
+        );
+
+        // 2. Partial interface change (e.g. Wi-Fi dropped while Ethernet stays up)
+        //    also invalidates check results and active client backup readiness while
+        //    keeping saved pairings.
+        redeemer.note_explicit_check_completed("studio");
+        let _ = *changes.borrow_and_update();
+        let _ = redeemer.note_partial_interface_change();
+        assert!(changes.has_changed().unwrap_or(false));
+        assert_eq!(redeemer.list_remotes().len(), 1);
+        assert_eq!(
+            redeemer.connectivity_snapshot("studio").last_check_age_ms,
+            None,
+            "partial interface change must invalidate check evidence"
+        );
+
+        // 3. Full network roam also invalidates check results and fires connectivity_changes while keeping saved pairing.
+        redeemer.note_explicit_check_completed("studio");
+        assert!(
+            redeemer
+                .connectivity_snapshot("studio")
+                .last_check_age_ms
+                .is_some()
+        );
+        let _ = *changes.borrow_and_update();
+        let _ = redeemer.note_network_change();
+        assert!(changes.has_changed().unwrap_or(false));
+        assert_eq!(redeemer.list_remotes().len(), 1);
+        assert_eq!(
+            redeemer.connectivity_snapshot("studio").last_check_age_ms,
+            None,
+            "roam must invalidate check evidence"
+        );
+
+        // 4. Closing the last active session viewer releases viewing-dependent standby
+        //    demand on the live carrier EVEN WHILE passive connectivity observation
+        //    (`connectivity_changes()` + `live_outgoing_connections()`) stays open.
+        struct RecordingDemandCarrier {
+            demands: std::sync::Mutex<Vec<crate::PacketDemand>>,
+        }
+        impl crate::CustomCarrier for RecordingDemandCarrier {
+            fn send(
+                &self,
+                _request: http::Request<crate::RequestBody>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<http::Response<crate::BoxAnswerBody>, crate::CustomUnanswered>,
+            > {
+                Box::pin(async {
+                    Err(crate::CustomUnanswered {
+                        delivered: false,
+                        stale: false,
+                    })
+                })
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn give_up(&self) {}
+            fn set_packet_demand(&self, demand: crate::PacketDemand) {
+                self.demands.lock().unwrap().push(demand);
+            }
+            fn kind(&self) -> crate::CarrierKind {
+                crate::CarrierKind::Http3DirectQuic
+            }
+        }
+        let stored_clone = redeemer
+            .stored_remote("studio")
+            .ok()
+            .expect("stored remote studio");
+        let client = redeemer
+            .staged_pairing_client(&stored_clone)
+            .await
+            .ok()
+            .expect("staged pairing client");
+        let recorder = Arc::new(RecordingDemandCarrier {
+            demands: std::sync::Mutex::new(Vec::new()),
+        });
+        let relay_way = Way::Relay("https://relay.example.com".to_owned());
+        client
+            .over(&relay_way)
+            .install_standing(crate::Carrier::from_custom(
+                recorder.clone(),
+                AuthenticatedServerConnection::for_test(serving.identity().clone()),
+            ));
+        let origin = server_pin.to_hex();
+
+        // Active session viewing requests Proactive standby.
+        redeemer.update_phone_demand("studio", &origin, crate::PhonePacketDemand::Viewing);
+        assert_eq!(
+            recorder.demands.lock().unwrap().last().map(|d| d.standby),
+            Some(crate::RelayStandby::Proactive),
+            "active session viewing must request Proactive standby"
+        );
+
+        // Read passive observations while `changes` (SSE map viewer) remains subscribed.
+        assert_eq!(redeemer.live_outgoing_connections().len(), 1);
+        let _ = redeemer.all_connectivity_snapshots();
+
+        // Closing the last active session (Viewing -> Listing) must immediately release
+        // viewing-dependent standby to Disabled even while the map viewer stays open.
+        redeemer.update_phone_demand("studio", &origin, crate::PhonePacketDemand::Listing);
+        assert_eq!(
+            recorder.demands.lock().unwrap().last().map(|d| d.standby),
+            Some(crate::RelayStandby::Disabled),
+            "closing the last active session must release viewing-dependent standby even while map observations stay open"
+        );
+
+        // Likewise, dropping the local app stream guard releases upgrade demand to false
+        // and standby to Disabled while the map viewer stays subscribed.
+        let (_logins_tx, logins_rx) = tokio::sync::watch::channel(shaman_protocol::RelayListing {
+            instance: uuid::Uuid::new_v4(),
+            revision: 0,
+            relays: Vec::new(),
+        });
+        let app_guard = redeemer.open_app(logins_rx);
+        assert_eq!(
+            recorder.demands.lock().unwrap().last().map(|d| d.upgrades),
+            Some(true)
+        );
+        drop(app_guard);
+        let after_drop = recorder.demands.lock().unwrap().last().cloned().unwrap();
+        assert!(!after_drop.upgrades);
+        assert_eq!(after_drop.standby, crate::RelayStandby::Disabled);
+        assert_eq!(redeemer.live_outgoing_connections().len(), 1);
 
         redeemer.shutdown().await;
     }

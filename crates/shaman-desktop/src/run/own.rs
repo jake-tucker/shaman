@@ -13,9 +13,10 @@ use shaman_client_model::{
 };
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
-    AcpChannel, LocalConnectivitySnapshot, ManualAcpProvider, ManualAcpProviderSaved, ProviderId,
-    ProviderInventory, RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate,
-    RemoteConnectivitySnapshot, RemoteHealth, ServingStanding, SessionError, UpdatePeerRequest,
+    AcpChannel, LocalConnectivityHeartbeat, LocalConnectivitySnapshot, ManualAcpProvider,
+    ManualAcpProviderSaved, ProviderId, ProviderInventory, RegistryCatalog, RegistryInstall,
+    RegistryInstallRequest, RegistryUpdate, RemoteConnectivitySnapshot, RemoteHealth,
+    ServingStanding, SessionError, UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -51,6 +52,9 @@ pub enum OwnRequest {
     /// `GET /v1/pairing/connectivity/events` shared across open network map
     /// windows (`#1278`).
     SubscribeLocalConnectivity,
+    /// Re-establishes the shared loopback connectivity SSE stream to obtain a
+    /// fresh coherent snapshot after a revision gap or 30 s stall (`#1280`).
+    ResnapshotLocalConnectivity,
     /// Cancels the shared loopback connectivity SSE stream when the last
     /// network map window closes (`#1278`).
     UnsubscribeLocalConnectivity,
@@ -108,6 +112,11 @@ pub enum OwnAnswer {
     /// passive loopback SSE stream (`#1278`).
     LocalConnectivityUpdated {
         snapshot: LocalConnectivitySnapshot,
+    },
+    /// Local delivery heartbeat confirming loopback stream continuity only;
+    /// never refreshes peer or backup evidence ages (`#1280`).
+    LocalConnectivityHeartbeat {
+        heartbeat: LocalConnectivityHeartbeat,
     },
     /// The passive loopback connectivity SSE stream dropped or errored; the
     /// window must withdraw live connection claims until a fresh snapshot
@@ -370,7 +379,9 @@ pub(crate) fn carry_out(
                     local_snapshot,
                 });
             }
-            OwnRequest::SubscribeLocalConnectivity | OwnRequest::UnsubscribeLocalConnectivity => {}
+            OwnRequest::SubscribeLocalConnectivity
+            | OwnRequest::ResnapshotLocalConnectivity
+            | OwnRequest::UnsubscribeLocalConnectivity => {}
             OwnRequest::SetRemoteNetworkSharing {
                 request_id,
                 remote,

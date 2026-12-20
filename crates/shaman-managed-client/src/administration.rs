@@ -1202,15 +1202,24 @@ impl Administration {
     }
 }
 
+/// One event received on [`LocalConnectivityStream`] (`#1278`, `#1280`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalConnectivityEvent {
+    /// Initial coherent snapshot or coalesced resnapshot.
+    Snapshot(crate::protocol::LocalConnectivitySnapshot),
+    /// Revisioned incremental coherent update.
+    Changed(crate::protocol::LocalConnectivitySnapshot),
+    /// Local delivery heartbeat confirming stream continuity only; says
+    /// nothing about any peer and never refreshes primary or backup ages.
+    Heartbeat(crate::protocol::LocalConnectivityHeartbeat),
+}
+
 /// Passive authenticated loopback SSE stream of coherent revisioned
-/// [`crate::protocol::LocalConnectivitySnapshot`] updates (`#1278`).
+/// [`crate::protocol::LocalConnectivitySnapshot`] updates and 10 s local
+/// delivery heartbeats (`#1278`, `#1280`).
 pub struct LocalConnectivityStream {
-    events: std::pin::Pin<
-        Box<
-            dyn futures_util::Stream<Item = Result<crate::protocol::LocalConnectivitySnapshot>>
-                + Send,
-        >,
-    >,
+    events:
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<LocalConnectivityEvent>> + Send>>,
 }
 
 impl LocalConnectivityStream {
@@ -1226,14 +1235,36 @@ impl LocalConnectivityStream {
             .filter_map(|item| async move {
                 match item {
                     Ok(event)
-                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_SNAPSHOT_EVENT
-                            || event.event == crate::protocol::LOCAL_CONNECTIVITY_CHANGED_EVENT =>
+                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_SNAPSHOT_EVENT =>
                     {
                         Some(
                             serde_json::from_str::<crate::protocol::LocalConnectivitySnapshot>(
                                 &event.data,
                             )
+                            .map(LocalConnectivityEvent::Snapshot)
                             .context("decode local connectivity snapshot"),
+                        )
+                    }
+                    Ok(event)
+                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_CHANGED_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::LocalConnectivitySnapshot>(
+                                &event.data,
+                            )
+                            .map(LocalConnectivityEvent::Changed)
+                            .context("decode local connectivity update"),
+                        )
+                    }
+                    Ok(event)
+                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_HEARTBEAT_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::LocalConnectivityHeartbeat>(
+                                &event.data,
+                            )
+                            .map(LocalConnectivityEvent::Heartbeat)
+                            .context("decode local connectivity heartbeat"),
                         )
                     }
                     Ok(_) => None,
@@ -1247,7 +1278,7 @@ impl LocalConnectivityStream {
         }
     }
 
-    pub async fn next(&mut self) -> Option<Result<crate::protocol::LocalConnectivitySnapshot>> {
+    pub async fn next(&mut self) -> Option<Result<LocalConnectivityEvent>> {
         use futures_util::StreamExt;
         self.events.next().await
     }

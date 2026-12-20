@@ -4,11 +4,27 @@
 //! access (`#1278`).
 
 use shaman::protocol::{
-    ConnectionDirection, ConnectionWorkState, ServingPathKind, SubscriptionKind,
+    ConnectionDirection, ConnectionWorkState, LocalConnectivitySnapshot, ServingPathKind,
+    SubscriptionKind,
 };
+use shaman_managed_client::{LocalConnectivityEvent, LocalConnectivityStream};
 use tokio::time::timeout;
 
 use super::*;
+
+async fn next_snapshot(stream: &mut LocalConnectivityStream) -> LocalConnectivitySnapshot {
+    loop {
+        match stream
+            .next()
+            .await
+            .expect("stream open")
+            .expect("valid connectivity event")
+        {
+            LocalConnectivityEvent::Snapshot(s) | LocalConnectivityEvent::Changed(s) => return s,
+            LocalConnectivityEvent::Heartbeat(_) => continue,
+        }
+    }
+}
 
 #[tokio::test]
 async fn loopback_connectivity_snapshot_and_events_track_live_connections_subscriptions_and_auth() {
@@ -67,16 +83,12 @@ async fn loopback_connectivity_snapshot_and_events_track_live_connections_subscr
         .await
         .expect("open serving loopback connectivity events");
 
-    let initial_connecting = timeout(PROGRESS_DEADLINE, connecting_stream.next())
+    let initial_connecting = timeout(PROGRESS_DEADLINE, next_snapshot(&mut connecting_stream))
         .await
-        .expect("initial connecting snapshot arrives")
-        .expect("stream open")
-        .expect("valid initial snapshot");
-    let initial_serving = timeout(PROGRESS_DEADLINE, serving_stream.next())
+        .expect("initial connecting snapshot arrives");
+    let initial_serving = timeout(PROGRESS_DEADLINE, next_snapshot(&mut serving_stream))
         .await
-        .expect("initial serving snapshot arrives")
-        .expect("stream open")
-        .expect("valid initial serving snapshot");
+        .expect("initial serving snapshot arrives");
     assert!(initial_connecting.revision >= 1);
     assert!(initial_serving.revision >= 1);
 
@@ -109,11 +121,7 @@ async fn loopback_connectivity_snapshot_and_events_track_live_connections_subscr
     let mut last_conn_rev = initial_connecting.revision;
     let out_conn = timeout(PROGRESS_DEADLINE, async {
         loop {
-            let snap = connecting_stream
-                .next()
-                .await
-                .expect("connecting stream open")
-                .expect("valid connecting update");
+            let snap = next_snapshot(&mut connecting_stream).await;
             assert!(
                 snap.revision > last_conn_rev,
                 "revisions must strictly increase"
@@ -146,11 +154,7 @@ async fn loopback_connectivity_snapshot_and_events_track_live_connections_subscr
     let mut last_srv_rev = initial_serving.revision;
     let in_conn = timeout(PROGRESS_DEADLINE, async {
         loop {
-            let snap = serving_stream
-                .next()
-                .await
-                .expect("serving stream open")
-                .expect("valid serving update");
+            let snap = next_snapshot(&mut serving_stream).await;
             assert!(
                 snap.revision > last_srv_rev,
                 "revisions must strictly increase"
@@ -179,11 +183,7 @@ async fn loopback_connectivity_snapshot_and_events_track_live_connections_subscr
     drop(sub2);
     let one_sub = timeout(PROGRESS_DEADLINE, async {
         loop {
-            let snap = connecting_stream
-                .next()
-                .await
-                .expect("connecting stream open")
-                .expect("valid connecting update");
+            let snap = next_snapshot(&mut connecting_stream).await;
             if let Some(conn) = snap
                 .connections
                 .iter()
@@ -203,11 +203,7 @@ async fn loopback_connectivity_snapshot_and_events_track_live_connections_subscr
     drop(sub1);
     timeout(PROGRESS_DEADLINE, async {
         loop {
-            let snap = connecting_stream
-                .next()
-                .await
-                .expect("connecting stream open")
-                .expect("valid connecting update");
+            let snap = next_snapshot(&mut connecting_stream).await;
             let entry = snap
                 .connections
                 .iter()
@@ -292,11 +288,9 @@ async fn independent_reverse_pairings_fresh_connection_at_same_address_and_strea
         .local_connectivity_events()
         .await
         .expect("open connecting loopback SSE stream");
-    let _ = timeout(PROGRESS_DEADLINE, connecting_stream.next())
+    let _ = timeout(PROGRESS_DEADLINE, next_snapshot(&mut connecting_stream))
         .await
-        .expect("initial snapshot")
-        .expect("stream open")
-        .expect("valid snapshot");
+        .expect("initial snapshot");
 
     // 2. Open concurrent quiet subscriptions in BOTH directions:
     //    forward (`connecting -> workstation`) and independent reverse (`serving -> laptop`).
@@ -325,11 +319,7 @@ async fn independent_reverse_pairings_fresh_connection_at_same_address_and_strea
     // `connecting` sees BOTH its Outgoing (`workstation`) and Incoming (`serving`) connections concurrently.
     let (fwd_out, rev_in) = timeout(PROGRESS_DEADLINE, async {
         loop {
-            let snap = connecting_stream
-                .next()
-                .await
-                .expect("stream open")
-                .expect("valid update");
+            let snap = next_snapshot(&mut connecting_stream).await;
             let out_rec = snap.connections.iter().find(|c| {
                 c.direction == ConnectionDirection::Outgoing
                     && c.remote_alias.as_deref() == Some("workstation")
@@ -382,11 +372,7 @@ async fn independent_reverse_pairings_fresh_connection_at_same_address_and_strea
     pair.wire.set_online(false).await;
     timeout(PROGRESS_DEADLINE, async {
         loop {
-            let snap = connecting_stream
-                .next()
-                .await
-                .expect("stream open")
-                .expect("valid update");
+            let snap = next_snapshot(&mut connecting_stream).await;
             if !snap
                 .connections
                 .iter()
@@ -413,11 +399,7 @@ async fn independent_reverse_pairings_fresh_connection_at_same_address_and_strea
 
     let fresh_fwd_out = timeout(PROGRESS_DEADLINE, async {
         loop {
-            let snap = connecting_stream
-                .next()
-                .await
-                .expect("stream open")
-                .expect("valid update");
+            let snap = next_snapshot(&mut connecting_stream).await;
             if let Some(o) = snap.connections.iter().find(|c| {
                 c.direction == ConnectionDirection::Outgoing
                     && c.remote_alias.as_deref() == Some("workstation")
@@ -481,4 +463,416 @@ async fn independent_reverse_pairings_fresh_connection_at_same_address_and_strea
     })
     .await
     .expect("loopback connectivity SSE stream ends cleanly on server shutdown");
+}
+
+#[tokio::test]
+async fn loopback_connectivity_heartbeats_shared_delivery_and_slow_viewer_coalescing() {
+    let pair = paired_servers_with(
+        "live-connections-fresh-passive",
+        PairOptions {
+            local_connectivity_heartbeat_interval: Some(Duration::from_millis(40)),
+            ..PairOptions::default()
+        },
+    )
+    .await;
+    let http = support::loopback_client();
+    let connecting_admin = pair.connecting_client.administration();
+
+    // 1. Open TWO concurrent loopback SSE viewers on the same Server -> both
+    //    share the initial snapshot assembly and receive the exact same revision.
+    let mut viewer1 = connecting_admin
+        .local_connectivity_events()
+        .await
+        .expect("open viewer1 loopback stream");
+    let mut viewer2 = connecting_admin
+        .local_connectivity_events()
+        .await
+        .expect("open viewer2 loopback stream");
+
+    let init1 = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer1))
+        .await
+        .expect("viewer1 initial snapshot");
+    let init2 = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer2))
+        .await
+        .expect("viewer2 initial snapshot");
+    assert_eq!(
+        init1.revision, init2.revision,
+        "concurrent viewers observing unchanged state must share the exact same revision"
+    );
+
+    // 2. Open a quiet subscription and verify BOTH viewers observe it promptly
+    //    with actual primary response age populated.
+    let sub1 = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("open quiet subscription");
+    assert!(sub1.status().is_success());
+
+    let snap_after_sub1 = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer1).await;
+            if s.connections.iter().any(|c| {
+                c.direction == ConnectionDirection::Outgoing
+                    && c.remote_alias.as_deref() == Some("workstation")
+                    && c.work_state == ConnectionWorkState::CarryingWork
+            }) {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("viewer1 observes CarryingWork");
+
+    let conn_before_hb = snap_after_sub1
+        .connections
+        .iter()
+        .find(|c| {
+            c.direction == ConnectionDirection::Outgoing
+                && c.remote_alias.as_deref() == Some("workstation")
+        })
+        .expect("outgoing connection present");
+    let age_before_hb = conn_before_hb
+        .primary
+        .as_ref()
+        .and_then(|p| p.last_response_age_ms)
+        .expect("primary last_response_age_ms must be reported");
+
+    // 3. Receive at least two delivery heartbeats on viewer1 without sending
+    //    any peer traffic; verify the heartbeat carries the current revision
+    //    and does NOT refresh the primary response age!
+    let mut heartbeats = 0usize;
+    timeout(PROGRESS_DEADLINE, async {
+        while heartbeats < 2 {
+            if let LocalConnectivityEvent::Heartbeat(hb) = viewer1
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid event")
+            {
+                assert_eq!(hb.revision, snap_after_sub1.revision);
+                heartbeats += 1;
+            }
+        }
+    })
+    .await
+    .expect("receive local delivery heartbeats on injected 40ms cadence");
+
+    let snap_after_hb = connecting_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("passive snapshot after heartbeats");
+    let age_after_hb = snap_after_hb
+        .connections
+        .iter()
+        .find(|c| c.connection_id == conn_before_hb.connection_id)
+        .and_then(|c| c.primary.as_ref())
+        .and_then(|p| p.last_response_age_ms)
+        .expect("primary last_response_age_ms still present");
+    assert!(
+        age_after_hb > age_before_hb,
+        "local delivery heartbeats must NEVER refresh primary response age (before={age_before_hb}ms, after={age_after_hb}ms)"
+    );
+
+    // 4. Slow viewer coalescing: leave viewer2 unread while performing a burst
+    //    of subscription opens/closes. Transport and viewer1 stay unblocked,
+    //    and when viewer2 catches up it receives a coherent resnapshot at the
+    //    latest revision.
+    for _ in 0..4 {
+        let burst_sub = http
+            .get(format!(
+                "{}/v1/remotes/workstation/v1/session-events",
+                pair.connecting.descriptor().base_url
+            ))
+            .bearer_auth(&pair.connecting.descriptor().token)
+            .send()
+            .await
+            .expect("burst subscription");
+        assert!(burst_sub.status().is_success());
+        drop(burst_sub);
+    }
+    drop(sub1);
+
+    // Wait for viewer1 to settle at 0 active subscriptions (or closed).
+    let settled_rev = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer1).await;
+            let active_subs: usize = s
+                .connections
+                .iter()
+                .filter(|c| c.direction == ConnectionDirection::Outgoing)
+                .map(|c| c.subscriptions.len())
+                .sum();
+            if active_subs == 0 {
+                return s.revision;
+            }
+        }
+    })
+    .await
+    .expect("viewer1 settles after burst");
+
+    // Now drain slow viewer2 and confirm it coalesces to a coherent snapshot
+    // reaching `settled_rev` with 0 active subscriptions (never stuck or OOM).
+    let mut saw_resnapshot_event = false;
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            match viewer2
+                .next()
+                .await
+                .expect("viewer2 open")
+                .expect("valid event")
+            {
+                LocalConnectivityEvent::Snapshot(s) => {
+                    saw_resnapshot_event = true;
+                    if s.revision >= settled_rev {
+                        let active_subs: usize = s
+                            .connections
+                            .iter()
+                            .filter(|c| c.direction == ConnectionDirection::Outgoing)
+                            .map(|c| c.subscriptions.len())
+                            .sum();
+                        assert_eq!(active_subs, 0);
+                        break;
+                    }
+                }
+                LocalConnectivityEvent::Changed(s) => {
+                    if s.revision >= settled_rev {
+                        let active_subs: usize = s
+                            .connections
+                            .iter()
+                            .filter(|c| c.direction == ConnectionDirection::Outgoing)
+                            .map(|c| c.subscriptions.len())
+                            .sum();
+                        assert_eq!(active_subs, 0);
+                        break;
+                    }
+                }
+                LocalConnectivityEvent::Heartbeat(_) => continue,
+            }
+        }
+    })
+    .await
+    .expect("slow viewer2 coalesces safely to latest coherent revision");
+    assert!(
+        saw_resnapshot_event,
+        "slow viewer2 lagging across coalesced burst must receive a resnapshot event"
+    );
+}
+
+#[tokio::test]
+async fn loopback_connectivity_passive_closed_one_and_two_viewers_and_non_frozen_cache_ages() {
+    let pair = paired_servers_with(
+        "live-connections-passive-boundary",
+        PairOptions {
+            local_connectivity_heartbeat_interval: Some(Duration::from_millis(80)),
+            ..PairOptions::default()
+        },
+    )
+    .await;
+    let http = support::loopback_client();
+    let connecting_admin = pair.connecting_client.administration();
+    let serving_admin = pair.serving_client.administration();
+
+    // 1. Closed (0 map viewers): baseline passive snapshot on both servers shows
+    //    no active session subscriptions and no map-induced dials.
+    let baseline_out = connecting_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("closed baseline outgoing snapshot");
+    let baseline_in = serving_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("closed baseline incoming snapshot");
+    let baseline_out_count = baseline_out.connections.len();
+    let baseline_in_count = baseline_in.connections.len();
+
+    // 2. One-viewer and two-viewer runs on the idle pairing: opening 1 and then
+    //    2 concurrent SSE viewers must start ZERO new connections, probes, dials,
+    //    upgrades, recovery, or standby demand.
+    let mut viewer1 = connecting_admin
+        .local_connectivity_events()
+        .await
+        .expect("open viewer1");
+    let v1_init = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer1))
+        .await
+        .expect("viewer1 initial snapshot");
+    assert_eq!(v1_init.connections.len(), baseline_out_count);
+
+    let mut viewer2 = connecting_admin
+        .local_connectivity_events()
+        .await
+        .expect("open viewer2");
+    let v2_init = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer2))
+        .await
+        .expect("viewer2 initial snapshot");
+    assert_eq!(v2_init.revision, v1_init.revision);
+    assert_eq!(v2_init.connections.len(), baseline_out_count);
+    assert_eq!(
+        serving_admin
+            .local_connectivity_snapshot()
+            .await
+            .expect("serving snapshot after opening 2 viewers")
+            .connections
+            .len(),
+        baseline_in_count,
+        "opening 1 and 2 map viewers must not dial or touch the remote server"
+    );
+
+    // 3. Open a real paired session stream and verify BOTH viewers receive the
+    //    local state change within the 250 ms local display target (`#1280`).
+    let sub = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("open session stream");
+    assert!(sub.status().is_success());
+    let change_started = std::time::Instant::now();
+
+    let (v1_live, v2_live) = timeout(PROGRESS_DEADLINE, async {
+        let mut s1 = None;
+        let mut s2 = None;
+        while s1.is_none() || s2.is_none() {
+            if s1.is_none() {
+                let s = next_snapshot(&mut viewer1).await;
+                if s.connections
+                    .iter()
+                    .any(|c| c.work_state == ConnectionWorkState::CarryingWork)
+                {
+                    s1 = Some(s);
+                }
+            }
+            if s2.is_none() {
+                let s = next_snapshot(&mut viewer2).await;
+                if s.connections
+                    .iter()
+                    .any(|c| c.work_state == ConnectionWorkState::CarryingWork)
+                {
+                    s2 = Some(s);
+                }
+            }
+        }
+        (s1.unwrap(), s2.unwrap())
+    })
+    .await
+    .expect("both viewers observe CarryingWork");
+    let delivery_elapsed = change_started.elapsed();
+    assert!(
+        delivery_elapsed <= shaman::protocol::DEFAULT_LOCAL_DISPLAY_TARGET,
+        "local state change to SSE delivery must meet 250 ms target; took {delivery_elapsed:?}"
+    );
+    assert_eq!(v1_live.server_epoch, v2_live.server_epoch);
+    assert!(v1_live.server_epoch > 0);
+
+    // 4. Cached snapshot age freshness (Finding #1): without any new connection
+    //    changes, wait 60 ms and open a 3rd SSE viewer + fetch a snapshot. Both
+    //    reuse the cached revision while advancing `last_response_age_ms` rather
+    //    than returning a frozen cached age!
+    let age_before = v1_live
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Outgoing)
+        .and_then(|c| c.primary.as_ref())
+        .and_then(|p| p.last_response_age_ms)
+        .expect("outgoing primary last_response_age_ms present");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut viewer3 = connecting_admin
+        .local_connectivity_events()
+        .await
+        .expect("open viewer3 after elapsed time");
+    let v3_init = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer3))
+        .await
+        .expect("viewer3 initial snapshot");
+    assert_eq!(
+        v3_init.revision, v1_live.revision,
+        "unchanged state shares revision across viewers"
+    );
+    let age_after = v3_init
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Outgoing)
+        .and_then(|c| c.primary.as_ref())
+        .and_then(|p| p.last_response_age_ms)
+        .expect("viewer3 primary last_response_age_ms present");
+    assert!(
+        age_after > age_before,
+        "rebuilt snapshot must advance ages honestly rather than serving frozen ages (before={age_before}ms, after={age_after}ms)"
+    );
+
+    // Now send an actual paired request (no structural connection/subscription
+    // change) and immediately fetch a snapshot: revision stays shared while
+    // `last_response_age_ms` refreshes from the real transport response (#1280).
+    let live_req = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/sessions",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("send real paired request");
+    assert!(live_req.status().is_success());
+    let snap_after_real_resp = connecting_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("snapshot after real paired response");
+    assert_eq!(
+        snap_after_real_resp.revision, v1_live.revision,
+        "non-structural request preserves shared revision"
+    );
+    let age_after_real_resp = snap_after_real_resp
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Outgoing)
+        .and_then(|c| c.primary.as_ref())
+        .and_then(|p| p.last_response_age_ms)
+        .expect("outgoing primary last_response_age_ms present after real response");
+    assert!(
+        age_after_real_resp < age_after,
+        "real transport response must refresh rebuilt last_response_age_ms even without a structural sequence bump (before={age_after}ms, after={age_after_real_resp}ms)"
+    );
+
+    // Incoming HTTP/2 connection reports complete negative backup evidence
+    // (no multipath standby mechanism on HTTP/2; #1279).
+    let srv_live = serving_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("serving live snapshot");
+    let incoming_conn = srv_live
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Incoming)
+        .expect("incoming live connection present");
+    assert_eq!(
+        incoming_conn.backup_evidence,
+        shaman::protocol::BackupEvidence::Complete,
+        "incoming HTTP/2 connection reports complete negative backup evidence"
+    );
+
+    // 5. Closing the last active session while 3 SSE map viewers remain open
+    //    still releases active work/viewing demand immediately.
+    drop(sub);
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer1).await;
+            let active_subs: usize = s
+                .connections
+                .iter()
+                .filter(|c| c.direction == ConnectionDirection::Outgoing)
+                .map(|c| c.subscriptions.len())
+                .sum();
+            if active_subs == 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("closing last session releases active subscription even while map viewers stay open");
 }

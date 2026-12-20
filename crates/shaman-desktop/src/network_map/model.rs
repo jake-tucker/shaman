@@ -25,9 +25,8 @@ use shaman_client_model::client::ClientModel;
 use shaman_protocol::{
     BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
     LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, PathInstance, Peer, PeerActivePath,
-    PeerGrant, Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind, SessionTimestamp,
-    Way,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
+    Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind, SessionTimestamp, Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -631,6 +630,8 @@ pub(crate) struct LocalNetworkEvidence<'a> {
     pub(crate) live_connections: &'a [LiveConnectionRecord],
     pub(crate) passive_loaded: bool,
     pub(crate) standing: EvidenceStanding,
+    pub(crate) connectivity_elapsed_ms: u64,
+    pub(crate) connectivity_stream_stale: bool,
     pub(crate) local_discovery: &'a LocalDiscoverySnapshot,
     pub(crate) discovery_elapsed_ms: u64,
     pub(crate) local_group_labels: &'a HashMap<String, String>,
@@ -642,6 +643,7 @@ pub(crate) struct NetworkMapSnapshot {
     pub(crate) this_machine: LocalMachineNode,
     pub(crate) machines: Vec<MachineNode>,
     pub(crate) evidence: EvidenceStanding,
+    pub(crate) connectivity_stream_stale: bool,
     pub(crate) discovery_standing: LocalDiscoveryStanding,
     pub(crate) discovery_browse_generation: u64,
     pub(crate) discovery_correlation_support: LocalDiscoveryPlatformSupport,
@@ -650,18 +652,10 @@ pub(crate) struct NetworkMapSnapshot {
 
 impl NetworkMapSnapshot {
     /// Builds a snapshot purely from existing local model state without issuing any network work.
-    pub(crate) fn from_local(
-        model: &ClientModel,
-        passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
-        live_connections: &[LiveConnectionRecord],
-        passive_loaded: bool,
-        local_discovery: &LocalDiscoverySnapshot,
-        discovery_elapsed_ms: u64,
-        local_group_labels: &HashMap<String, String>,
-    ) -> Self {
+    pub(crate) fn from_local(model: &ClientModel, mut evidence: LocalNetworkEvidence<'_>) -> Self {
         let remotes_heard = model.remotes().heard();
         let peers_heard = model.peers_heard();
-        let standing = match (remotes_heard, peers_heard) {
+        evidence.standing = match (remotes_heard, peers_heard) {
             (true, true) => EvidenceStanding::Complete,
             (false, false) => EvidenceStanding::Unavailable,
             _ => EvidenceStanding::Partial {
@@ -678,15 +672,7 @@ impl NetworkMapSnapshot {
             selected_remote,
             model.remotes().listed(),
             model.peers(),
-            LocalNetworkEvidence {
-                passive_connectivity,
-                live_connections,
-                passive_loaded,
-                standing,
-                local_discovery,
-                discovery_elapsed_ms,
-                local_group_labels,
-            },
+            evidence,
         )
     }
 
@@ -701,6 +687,8 @@ impl NetworkMapSnapshot {
         let passive_connectivity = evidence.passive_connectivity;
         let live_connections = evidence.live_connections;
         let passive_loaded = evidence.passive_loaded;
+        let connectivity_elapsed_ms = evidence.connectivity_elapsed_ms;
+        let connectivity_stream_stale = evidence.connectivity_stream_stale;
         let mut by_fp: BTreeMap<String, (Vec<&Remote>, Vec<&Peer>)> = BTreeMap::new();
         for remote in remotes {
             by_fp
@@ -742,6 +730,7 @@ impl NetworkMapSnapshot {
                             && c.remote_alias.as_deref() == Some(remote.name.as_str())
                     })
                     .cloned()
+                    .map(|c| advance_connection_ages(c, connectivity_elapsed_ms))
                     .collect();
                 let passive = passive_connectivity.get(&remote.name);
                 let connectivity =
@@ -786,6 +775,7 @@ impl NetworkMapSnapshot {
                             && c.peer_id.as_deref() == Some(peer.id.as_str())
                     })
                     .cloned()
+                    .map(|c| advance_connection_ages(c, connectivity_elapsed_ms))
                     .collect();
                 let connectivity = incoming_connectivity(peer, &connections);
                 let access = access_from_grant(peer.grant.grant());
@@ -847,6 +837,7 @@ impl NetworkMapSnapshot {
             },
             machines,
             evidence: evidence.standing,
+            connectivity_stream_stale,
             discovery_standing: evidence.local_discovery.standing,
             discovery_browse_generation: evidence.local_discovery.browse_generation,
             discovery_correlation_support: evidence.local_discovery.correlation_support,
@@ -2206,8 +2197,13 @@ impl NetworkMapWindow {
                         {
                             let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                             relay_lane += 1;
-                            let (local_lbl, far_lbl) =
-                                relay_edge_leg_labels(conn, primary, false, out.access.is_paused());
+                            let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                                conn,
+                                primary.kind,
+                                primary.relay_leg_labels(&conn.connection_id),
+                                false,
+                                out.access.is_paused(),
+                            );
                             add_graph_edge(
                                 &mut graph,
                                 &mut centre_node,
@@ -2253,7 +2249,7 @@ impl NetworkMapWindow {
                             );
                         }
 
-                        for backup in &conn.backups {
+                        for backup in conn.ready_backups() {
                             let b_offset = lane_offset(lane, total_edges);
                             lane += 1;
                             let b_tone = PortTone::Info;
@@ -2262,8 +2258,13 @@ impl NetworkMapWindow {
                             {
                                 let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                                 relay_lane += 1;
-                                let (local_lbl, far_lbl) =
-                                    relay_edge_leg_labels(conn, backup, true, false);
+                                let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                                    conn,
+                                    backup.kind,
+                                    backup.relay_leg_labels(&conn.connection_id),
+                                    true,
+                                    false,
+                                );
                                 add_graph_edge(
                                     &mut graph,
                                     &mut centre_node,
@@ -2358,8 +2359,13 @@ impl NetworkMapWindow {
                         {
                             let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                             relay_lane += 1;
-                            let (local_lbl, far_lbl) =
-                                relay_edge_leg_labels(conn, primary, false, inc.access.is_paused());
+                            let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                                conn,
+                                primary.kind,
+                                primary.relay_leg_labels(&conn.connection_id),
+                                false,
+                                inc.access.is_paused(),
+                            );
                             add_graph_edge(
                                 &mut graph,
                                 &mut node,
@@ -2405,7 +2411,7 @@ impl NetworkMapWindow {
                             );
                         }
 
-                        for backup in &conn.backups {
+                        for backup in conn.ready_backups() {
                             let b_offset = lane_offset(lane, total_edges);
                             lane += 1;
                             let b_tone = PortTone::Info;
@@ -2414,8 +2420,13 @@ impl NetworkMapWindow {
                             {
                                 let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                                 relay_lane += 1;
-                                let (local_lbl, far_lbl) =
-                                    relay_edge_leg_labels(conn, backup, true, false);
+                                let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                                    conn,
+                                    backup.kind,
+                                    backup.relay_leg_labels(&conn.connection_id),
+                                    true,
+                                    false,
+                                );
                                 add_graph_edge(
                                     &mut graph,
                                     &mut node,
@@ -2650,26 +2661,21 @@ fn add_graph_edge(
 
 fn relay_edge_leg_labels(
     conn: &LiveConnectionRecord,
-    path: &PathInstance,
+    kind: ServingPathKind,
+    leg_labels: Option<(String, String)>,
     is_backup: bool,
     paused: bool,
 ) -> (String, String) {
-    let (local_leg, far_leg) = path
-        .relay_leg_labels(&conn.connection_id)
-        .unwrap_or_else(|| {
-            (
-                format!("{} · Local leg: Unknown", conn.connection_id),
-                format!("{} · Far leg: Unknown", conn.connection_id),
-            )
-        });
-    let prefix = if is_backup {
-        format!(
-            "{} Backup ready · {}",
-            conn.direction.arrow(),
-            path.kind.label()
+    let (local_leg, far_leg) = leg_labels.unwrap_or_else(|| {
+        (
+            format!("{} · Local leg: Unknown", conn.connection_id),
+            format!("{} · Far leg: Unknown", conn.connection_id),
         )
+    });
+    let prefix = if is_backup {
+        format!("{} Backup ready · {}", conn.direction.arrow(), kind.label())
     } else {
-        format!("{} {}", conn.direction.arrow(), path.kind.label())
+        format!("{} {}", conn.direction.arrow(), kind.label())
     };
     let mut local_parts = vec![local_leg, prefix.clone()];
     if !is_backup {
@@ -2680,6 +2686,26 @@ fn relay_edge_leg_labels(
     }
     let far_parts = [far_leg, prefix];
     (local_parts.join(" · "), far_parts.join(" · "))
+}
+
+fn advance_connection_ages(
+    mut conn: LiveConnectionRecord,
+    elapsed_ms: u64,
+) -> LiveConnectionRecord {
+    if elapsed_ms == 0 {
+        return conn;
+    }
+    if let Some(primary) = &mut conn.primary
+        && let Some(age) = &mut primary.last_response_age_ms
+    {
+        *age = age.saturating_add(elapsed_ms);
+    }
+    for backup in &mut conn.backups {
+        if let Some(age) = &mut backup.last_validation_age_ms {
+            *age = age.saturating_add(elapsed_ms);
+        }
+    }
+    conn
 }
 
 pub(crate) fn connection_edge_label(conn: &LiveConnectionRecord, paused: bool) -> String {

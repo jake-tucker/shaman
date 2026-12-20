@@ -95,11 +95,14 @@ pub mod wsl;
 
 mod workspace_paths;
 pub use connectivity::{
-    ActiveConnectionDetail, BackupEvidence, BoundSubscription, CONNECTIVITY_HISTORY_TTL,
-    ConnectionDirection, ConnectionWorkState, ConnectivityHistory, ConnectivityTransitionKind,
+    ActiveConnectionDetail, BackupEvidence, BackupPathObservation, BackupPathState,
+    BoundSubscription, CONNECTIVITY_HISTORY_TTL, ConnectionDirection, ConnectionWorkState,
+    ConnectivityHistory, ConnectivityTransitionKind, DEFAULT_LOCAL_DISPLAY_TARGET,
+    DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL, DEFAULT_LOCAL_STREAM_STALE_AFTER,
     DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER, DEFAULT_UNREACHABLE_AFTER,
     EMPTY_CONNECTIVITY_HISTORY_MESSAGE, InterruptionPhase, LISTENER_CLOSED_REMEDY,
-    LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_SNAPSHOT_EVENT, LiveConnectionRecord,
+    LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_HEARTBEAT_EVENT,
+    LOCAL_CONNECTIVITY_SNAPSHOT_EVENT, LiveConnectionRecord, LocalConnectivityHeartbeat,
     LocalConnectivitySnapshot, LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind,
     LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind,
     LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot, LocalDiscoveryStanding,

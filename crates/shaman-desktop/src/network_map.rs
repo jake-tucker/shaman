@@ -80,6 +80,9 @@ pub(crate) struct NetworkMapHost {
     last_passive_refresh_at: Option<f64>,
     /// Last displayed elapsed-seconds bucket for live discovery age ticks.
     last_discovery_tick_sec: Option<u64>,
+    /// Last displayed elapsed-seconds bucket for live connection primary/backup
+    /// evidence age ticks (`#1280`).
+    last_connectivity_tick_sec: Option<u64>,
 }
 
 impl Default for NetworkMapHost {
@@ -102,6 +105,8 @@ impl Default for NetworkMapHost {
                     live_connections: &[],
                     passive_loaded: false,
                     standing: model::EvidenceStanding::Unavailable,
+                    connectivity_elapsed_ms: 0,
+                    connectivity_stream_stale: false,
                     local_discovery: &empty_discovery,
                     discovery_elapsed_ms: 0,
                     local_group_labels: &empty_labels,
@@ -111,6 +116,7 @@ impl Default for NetworkMapHost {
             last_clock: None,
             last_passive_refresh_at: None,
             last_discovery_tick_sec: None,
+            last_connectivity_tick_sec: None,
         }
     }
 }
@@ -329,18 +335,81 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     if !window.network_map.any_open() {
         window.network_map.last_passive_refresh_at = None;
         window.network_map.last_discovery_tick_sec = None;
+        window.network_map.last_connectivity_tick_sec = None;
         return false;
     }
 
     let mut changed = false;
+    let mut next_wake: Option<std::time::Duration> = None;
+
+    // 1. Check 30 s local connectivity stream staleness (`#1280`): if no
+    //    snapshot, update, or 10 s delivery heartbeat has arrived within
+    //    `network_map_stream_stale`, mark live claims temporarily stale
+    //    immediately and request a fresh resnapshot while keeping saved
+    //    pairings visible.
+    let stale_after = window.timings.network_map_stream_stale.as_secs_f64();
+    if stale_after > 0.0 && !window.settings.serving.connectivity_stream_stale() {
+        if window
+            .settings
+            .serving
+            .connectivity_stream_progress_at()
+            .is_none()
+            && (!window.settings.serving.live_connections().is_empty()
+                || window.settings.serving.passive_diagnostics_loaded())
+        {
+            window
+                .settings
+                .serving
+                .stamp_connectivity_stream_progress(clock);
+        }
+        if let Some(last_progress) = window.settings.serving.connectivity_stream_progress_at() {
+            let silence = (clock - last_progress).max(0.0);
+            if silence >= stale_after {
+                window.land_local_connectivity_stream_lost();
+                window.reply(vec![crate::run::Ask::Own(
+                    crate::run::own::OwnRequest::ResnapshotLocalConnectivity,
+                )]);
+                changed = true;
+            } else {
+                let remaining =
+                    std::time::Duration::from_secs_f64((stale_after - silence).max(0.001));
+                next_wake = Some(remaining);
+            }
+        }
+    }
+
+    // 2. Advance live primary response and independent backup validation ages
+    //    once per second while live connections are displayed (`#1280`).
+    //    Delivery heartbeats never reset these ages.
+    let conn_elapsed_ms = window
+        .settings
+        .serving
+        .stamp_and_connectivity_elapsed_ms(clock);
+    if !window.settings.serving.live_connections().is_empty() {
+        let conn_sec = conn_elapsed_ms / 1000;
+        if window.network_map.last_connectivity_tick_sec != Some(conn_sec) {
+            window.network_map.last_connectivity_tick_sec = Some(conn_sec);
+            window.reconcile_network_map();
+            changed = true;
+        }
+        let ms_to_next_sec = (1000 - (conn_elapsed_ms % 1000)).max(1);
+        let age_wake = std::time::Duration::from_millis(ms_to_next_sec);
+        next_wake = Some(match next_wake {
+            Some(existing) => existing.min(age_wake),
+            None => age_wake,
+        });
+    } else {
+        window.network_map.last_connectivity_tick_sec = None;
+    }
+
     let elapsed_ms = window
         .settings
         .serving
         .stamp_and_discovery_elapsed_ms(clock);
 
-    // Expire any stale local discovery entries or inferred-group corroboration
-    // immediately and advance live displayed ages once per second while groups
-    // are visible.
+    // 3. Expire any stale local discovery entries or inferred-group corroboration
+    //    immediately and advance live displayed ages once per second while groups
+    //    are visible.
     if !window.network_map.snapshot.discovery_groups.is_empty() {
         let elapsed_sec = elapsed_ms / 1000;
         let raw_discovery = window.settings.serving.passive_local_discovery();
@@ -362,24 +431,27 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         window.network_map.last_discovery_tick_sec = None;
     }
 
-    // Schedule passive loopback refreshes on the shared 1s sampler cadence
-    // while at least one map window is visible (never initiates peer dials,
-    // discovery, or OS permission prompts).
+    // 4. Schedule passive loopback refreshes on the shared 1s sampler cadence
+    //    while at least one map window is visible (never initiates peer dials,
+    //    discovery, or OS permission prompts).
     let interval = window.timings.network_map_refresh.as_secs_f64();
-    let mut next_wake: Option<std::time::Duration> = None;
     if interval > 0.0 {
         let last_refresh = *window
             .network_map
             .last_passive_refresh_at
             .get_or_insert(clock);
-        if clock - last_refresh >= interval {
+        let refresh_wake = if clock - last_refresh >= interval {
             window.network_map.last_passive_refresh_at = Some(clock);
             window.read_passive_serving_diagnostics();
-            next_wake = Some(window.timings.network_map_refresh);
+            window.timings.network_map_refresh
         } else {
             let remaining = (interval - (clock - last_refresh)).max(0.001);
-            next_wake = Some(std::time::Duration::from_secs_f64(remaining));
-        }
+            std::time::Duration::from_secs_f64(remaining)
+        };
+        next_wake = Some(match next_wake {
+            Some(existing) => existing.min(refresh_wake),
+            None => refresh_wake,
+        });
     }
 
     // Also wake on the earliest remaining TTL expiry (member announcement or
@@ -436,14 +508,23 @@ impl Window {
             .settings
             .serving
             .discovery_elapsed_ms(self.network_map.last_clock);
+        let connectivity_elapsed_ms = self
+            .settings
+            .serving
+            .connectivity_elapsed_ms(self.network_map.last_clock);
         let snapshot = NetworkMapSnapshot::from_local(
             &self.model,
-            self.settings.serving.passive_connectivity(),
-            self.settings.serving.live_connections(),
-            self.settings.serving.passive_diagnostics_loaded(),
-            self.settings.serving.passive_local_discovery(),
-            elapsed_ms,
-            &self.network_map.local_group_labels,
+            model::LocalNetworkEvidence {
+                passive_connectivity: self.settings.serving.passive_connectivity(),
+                live_connections: self.settings.serving.live_connections(),
+                passive_loaded: self.settings.serving.passive_diagnostics_loaded(),
+                standing: model::EvidenceStanding::Unavailable,
+                connectivity_elapsed_ms,
+                connectivity_stream_stale: self.settings.serving.connectivity_stream_stale(),
+                local_discovery: self.settings.serving.passive_local_discovery(),
+                discovery_elapsed_ms: elapsed_ms,
+                local_group_labels: &self.network_map.local_group_labels,
+            },
         );
         self.network_map.refresh_snapshot(snapshot);
     }
@@ -562,7 +643,10 @@ impl Window {
             self.close_metrics_quietly();
         }
         self.panes.lend_aside_whatever_the_room();
-        self.request_passive_connectivity_snapshot();
+        let was_open = self.network_map.any_open();
+        if !was_open {
+            self.request_passive_connectivity_snapshot();
+        }
         self.reconcile_network_map();
         let snapshot = self.network_map.snapshot.clone();
         self.network_map.in_place = Some(NetworkMapWindow::new(&snapshot, selection));
@@ -616,7 +700,10 @@ impl Window {
         source: &MapTarget,
         tx: &mut Tx,
     ) -> Option<String> {
-        self.request_passive_connectivity_snapshot();
+        let was_open = self.network_map.any_open();
+        if !was_open {
+            self.request_passive_connectivity_snapshot();
+        }
         self.reconcile_network_map();
         let snapshot = self.network_map.snapshot.clone();
         let id = self.network_map.next_window_id;
@@ -637,6 +724,7 @@ impl Window {
         let handle = tx.open_shared_window(spec);
         if handle.is_closed() || handle.failure().is_some() {
             self.network_map.detached.remove(&key);
+            self.sync_local_connectivity_subscription();
             return None;
         }
         Some(key)

@@ -1417,6 +1417,17 @@ impl PairingHttpClient {
         &self,
         remote_alias: &str,
     ) -> Vec<shaman_protocol::LiveConnectionRecord> {
+        self.live_connection_records_at(remote_alias, std::time::Instant::now())
+    }
+
+    /// Like [`Self::live_connection_records`], computing response and backup
+    /// validation ages relative to `now` for deterministic injected-clock tests
+    /// (`#1280`).
+    pub fn live_connection_records_at(
+        &self,
+        remote_alias: &str,
+        now: std::time::Instant,
+    ) -> Vec<shaman_protocol::LiveConnectionRecord> {
         let mut by_id: std::collections::BTreeMap<u64, Arc<CarrierObservation>> =
             std::collections::BTreeMap::new();
         {
@@ -1445,8 +1456,40 @@ impl PairingHttpClient {
         let peer_fp = self.tls.expected_pin.to_hex();
         by_id
             .into_values()
-            .filter_map(|obs| obs.snapshot(&peer_fp, remote_alias))
+            .filter_map(|obs| obs.snapshot_at(&peer_fp, remote_alias, now))
             .collect()
+    }
+
+    /// Invalidates pre-wake/pre-roam route and backup validation evidence on
+    /// all currently tracked connections while keeping saved pairings and
+    /// allowing independently confirmed post-invalidation survivors (`#1280`).
+    pub fn invalidate_route_evidence_at(&self, now: std::time::Instant) {
+        let mut observations = Vec::new();
+        {
+            let mut tracked = self
+                .tracked_connections
+                .lock()
+                .expect("tracked_connections lock is not poisoned");
+            tracked.retain(|weak| {
+                let Some(obs) = weak.upgrade() else {
+                    return false;
+                };
+                if obs.is_closed() {
+                    return false;
+                }
+                observations.push(obs);
+                true
+            });
+        }
+        for carrier in self.live_carriers() {
+            if !carrier.observation.is_closed() {
+                observations.push(Arc::clone(&carrier.observation));
+            }
+        }
+        for obs in observations {
+            obs.invalidate_evidence_at(now);
+        }
+        self.notify_connection_change();
     }
 
     pub(crate) fn has_live_carrier(&self) -> bool {
@@ -4229,12 +4272,18 @@ impl http_body::Body for AnswerBody {
         mut self: Pin<&mut Self>,
         context: &mut TaskContext<'_>,
     ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, BoxError>>> {
-        match &mut self.inner {
+        let poll = match &mut self.inner {
             AnswerBodyInner::Http2(body) => Pin::new(body)
                 .poll_frame(context)
                 .map_err(|err| Box::new(err) as BoxError),
             AnswerBodyInner::Custom(body) => body.as_mut().poll_frame(context),
+        };
+        if matches!(poll, Poll::Ready(Some(Ok(_))))
+            && let Some(obs) = &self.observation
+        {
+            obs.note_primary_response_now();
         }
+        poll
     }
 
     fn is_end_stream(&self) -> bool {
@@ -4269,6 +4318,8 @@ pub struct CarrierObservation {
     driver_closed: AtomicBool,
     active_bodies: std::sync::atomic::AtomicUsize,
     subscriptions: StdMutex<Vec<shaman_protocol::BoundSubscription>>,
+    last_response_at: StdMutex<Option<std::time::Instant>>,
+    invalidated_at: StdMutex<Option<std::time::Instant>>,
     custom: Option<Weak<dyn CustomCarrier>>,
     /// Highest accepted `CustomCarrierPaths` observation sequence and cached
     /// coherent paths, used to reject delayed/out-of-order path updates (`#1279`).
@@ -4286,6 +4337,8 @@ impl CarrierObservation {
             driver_closed: AtomicBool::new(false),
             active_bodies: std::sync::atomic::AtomicUsize::new(0),
             subscriptions: StdMutex::new(Vec::new()),
+            last_response_at: StdMutex::new(Some(std::time::Instant::now())),
+            invalidated_at: StdMutex::new(None),
             custom: None,
             last_observed: StdMutex::new(None),
             on_change: StdMutex::new(None),
@@ -4293,6 +4346,9 @@ impl CarrierObservation {
     }
 
     pub fn new_custom(custom: &Arc<dyn CustomCarrier>) -> Arc<Self> {
+        let initial_response = custom
+            .primary_last_response_at()
+            .or_else(|| Some(std::time::Instant::now()));
         Arc::new(Self {
             connection_id: NEXT_OUTGOING_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             base_path_id: NEXT_OUTGOING_PATH_ID.fetch_add(1, Ordering::Relaxed),
@@ -4301,10 +4357,44 @@ impl CarrierObservation {
             driver_closed: AtomicBool::new(false),
             active_bodies: std::sync::atomic::AtomicUsize::new(0),
             subscriptions: StdMutex::new(Vec::new()),
+            last_response_at: StdMutex::new(initial_response),
+            invalidated_at: StdMutex::new(None),
             custom: Some(Arc::downgrade(custom)),
             last_observed: StdMutex::new(None),
             on_change: StdMutex::new(None),
         })
+    }
+
+    /// Records an actual transport response (HTTP response headers/frame or
+    /// transport ACK) at `now`. Never call on probe send or delivery heartbeat.
+    pub fn note_primary_response_at(&self, now: std::time::Instant) {
+        let mut slot = self
+            .last_response_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none_or(|prev| now >= prev) {
+            *slot = Some(now);
+        }
+    }
+
+    pub fn note_primary_response_now(&self) {
+        self.note_primary_response_at(std::time::Instant::now());
+    }
+
+    /// Records a wake or roam invalidation timestamp so pre-wake/pre-roam
+    /// backup readiness loses ready status until independently confirmed after
+    /// `now` (`#1280`).
+    pub fn invalidate_evidence_at(&self, now: std::time::Instant) {
+        {
+            let mut slot = self
+                .invalidated_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none_or(|prev| now >= prev) {
+                *slot = Some(now);
+            }
+        }
+        self.notify();
     }
 
     pub fn connection_id_num(&self) -> u64 {
@@ -4390,17 +4480,36 @@ impl CarrierObservation {
         peer_fingerprint: &str,
         remote_alias: &str,
     ) -> Option<shaman_protocol::LiveConnectionRecord> {
+        self.snapshot_at(peer_fingerprint, remote_alias, std::time::Instant::now())
+    }
+
+    pub fn snapshot_at(
+        &self,
+        peer_fingerprint: &str,
+        remote_alias: &str,
+        now: std::time::Instant,
+    ) -> Option<shaman_protocol::LiveConnectionRecord> {
         use shaman_protocol::{
-            BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
-            MissingConnectionEvidence, PathInstance, RelayLegCarrier, ServingPathKind,
+            BackupEvidence, BackupPathObservation, BackupPathState, ConnectionDirection,
+            ConnectionWorkState, LiveConnectionRecord, MissingConnectionEvidence, PathInstance,
+            RelayLegCarrier, ServingPathKind,
         };
         if self.is_closed() {
             return None;
         }
         let custom = self.custom.as_ref().and_then(Weak::upgrade);
+        let invalidated_at = *self
+            .invalidated_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut missing_evidence = Vec::new();
         let (kind, primary_route_id, primary_local_udp, backups, backup_evidence) =
             if let Some(custom) = &custom {
+                let raw_obs = custom.backup_observations();
+                let mut obs_by_route: std::collections::HashMap<
+                    u64,
+                    crate::CustomBackupObservation,
+                > = raw_obs.iter().map(|b| (b.route_id, b.clone())).collect();
                 if let Some(obs) = custom.observed_paths() {
                     // Reject delayed/out-of-order path updates with a lower observation_seq.
                     let effective = {
@@ -4436,11 +4545,80 @@ impl CarrierObservation {
                             }),
                             _ => None,
                         };
-                        backups.push(PathInstance {
+                        let detail = obs_by_route.remove(&backup.route_id);
+                        let last_val = detail.as_ref().and_then(|d| d.last_validation_at);
+                        let invalidated =
+                            invalidated_at.is_some_and(|inv| last_val.is_none_or(|at| at < inv));
+                        let (state, last_validation_age_ms) = if invalidated {
+                            (BackupPathState::AwaitingValidation, None)
+                        } else {
+                            let age_ms = last_val.map(|at| {
+                                now.saturating_duration_since(at)
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX))
+                                    as u64
+                            });
+                            (BackupPathState::Ready, age_ms)
+                        };
+                        backups.push(BackupPathObservation {
                             path_id: format!("path-out-{}-r{}", self.base_path_id, backup.route_id),
                             kind: b_kind,
                             this_device_carrier: b_local,
                             remote_carrier: None,
+                            state,
+                            last_validation_age_ms,
+                        });
+                    }
+                    // Include any remaining non-primary observed backups (e.g. AwaitingValidation).
+                    for extra in raw_obs {
+                        if Some(extra.route_id) == effective.primary_route_id
+                            || !obs_by_route.contains_key(&extra.route_id)
+                        {
+                            continue;
+                        }
+                        let b_kind = extra.kind.to_serving_path_kind();
+                        let b_local = match b_kind {
+                            ServingPathKind::RelayHttp2WebSocket => {
+                                Some(RelayLegCarrier::WebSocket)
+                            }
+                            ServingPathKind::RelayQuic => extra.local_relay_udp.map(|udp| {
+                                if udp {
+                                    RelayLegCarrier::Udp
+                                } else {
+                                    RelayLegCarrier::WebSocket
+                                }
+                            }),
+                            _ => None,
+                        };
+                        let invalidated = invalidated_at
+                            .is_some_and(|inv| extra.last_validation_at.is_none_or(|at| at < inv));
+                        let (state, last_validation_age_ms) = if invalidated {
+                            (
+                                match extra.state {
+                                    BackupPathState::Ready
+                                    | BackupPathState::AwaitingValidation => {
+                                        BackupPathState::AwaitingValidation
+                                    }
+                                    BackupPathState::Unavailable => BackupPathState::Unavailable,
+                                },
+                                None,
+                            )
+                        } else {
+                            let age_ms = extra.last_validation_at.map(|at| {
+                                now.saturating_duration_since(at)
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX))
+                                    as u64
+                            });
+                            (extra.state, age_ms)
+                        };
+                        backups.push(BackupPathObservation {
+                            path_id: format!("path-out-{}-r{}", self.base_path_id, extra.route_id),
+                            kind: b_kind,
+                            this_device_carrier: b_local,
+                            remote_carrier: None,
+                            state,
+                            last_validation_age_ms,
                         });
                     }
                     let evidence = if effective.backup_evidence_complete {
@@ -4457,12 +4635,65 @@ impl CarrierObservation {
                         evidence,
                     )
                 } else {
-                    missing_evidence.push(MissingConnectionEvidence::Backups);
+                    let backups: Vec<BackupPathObservation> = raw_obs
+                        .into_iter()
+                        .map(|b| {
+                            let b_kind = b.kind.to_serving_path_kind();
+                            let b_local = match b_kind {
+                                ServingPathKind::RelayHttp2WebSocket => {
+                                    Some(RelayLegCarrier::WebSocket)
+                                }
+                                ServingPathKind::RelayQuic => b.local_relay_udp.map(|udp| {
+                                    if udp {
+                                        RelayLegCarrier::Udp
+                                    } else {
+                                        RelayLegCarrier::WebSocket
+                                    }
+                                }),
+                                _ => None,
+                            };
+                            let invalidated = invalidated_at
+                                .is_some_and(|inv| b.last_validation_at.is_none_or(|at| at < inv));
+                            let (state, last_validation_age_ms) = if invalidated {
+                                (
+                                    match b.state {
+                                        BackupPathState::Ready
+                                        | BackupPathState::AwaitingValidation => {
+                                            BackupPathState::AwaitingValidation
+                                        }
+                                        BackupPathState::Unavailable => {
+                                            BackupPathState::Unavailable
+                                        }
+                                    },
+                                    None,
+                                )
+                            } else {
+                                let age_ms = b.last_validation_at.map(|at| {
+                                    now.saturating_duration_since(at)
+                                        .as_millis()
+                                        .min(u128::from(u64::MAX))
+                                        as u64
+                                });
+                                (b.state, age_ms)
+                            };
+                            BackupPathObservation {
+                                path_id: format!("path-out-{}-r{}", self.base_path_id, b.route_id),
+                                kind: b_kind,
+                                this_device_carrier: b_local,
+                                remote_carrier: None,
+                                state,
+                                last_validation_age_ms,
+                            }
+                        })
+                        .collect();
+                    if backups.is_empty() {
+                        missing_evidence.push(MissingConnectionEvidence::Backups);
+                    }
                     (
                         custom.kind().to_serving_path_kind(),
                         custom.primary_path_instance_id(),
                         custom.local_relay_udp(),
-                        Vec::new(),
+                        backups,
                         BackupEvidence::Incomplete,
                     )
                 }
@@ -4496,6 +4727,24 @@ impl CarrierObservation {
         if kind.is_relay() {
             missing_evidence.push(MissingConnectionEvidence::RemoteRelayCarrier);
         }
+        // Take the freshest actual response timestamp across transport-level
+        // progress (e.g. multipath ACKs or H3 response headers) and body-frame
+        // stream activity so active streaming connections on non-multipath
+        // direct QUIC never look silent (#1280).
+        let transport_last_response = custom.as_ref().and_then(|c| c.primary_last_response_at());
+        let body_last_response = *self
+            .last_response_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let primary_last_response = match (transport_last_response, body_last_response) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let last_response_age_ms = primary_last_response.map(|at| {
+            now.saturating_duration_since(at)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64
+        });
         let primary = if kind == ServingPathKind::Unknown {
             missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
             None
@@ -4505,6 +4754,7 @@ impl CarrierObservation {
                 kind,
                 this_device_carrier,
                 remote_carrier: None,
+                last_response_age_ms,
             })
         };
         let subscriptions = self
@@ -4690,6 +4940,7 @@ impl Carrier {
         match sender {
             CarrierSender::Http2(mut sender) => match sender.try_send_request(request).await {
                 Ok(response) => {
+                    observation.note_primary_response_now();
                     observation.acquire_body();
                     let subscription = if response.status().is_success() {
                         subscription_spec.map(|(sub_kind, session_id)| {
@@ -4717,6 +4968,7 @@ impl Carrier {
             },
             CarrierSender::Custom(custom) => match custom.send(request).await {
                 Ok(response) => {
+                    observation.note_primary_response_now();
                     observation.acquire_body();
                     let subscription = if response.status().is_success() {
                         subscription_spec.map(|(sub_kind, session_id)| {
@@ -9966,5 +10218,190 @@ mod tests {
 
         drop(carrier_c);
         h2_task.abort();
+    }
+
+    #[test]
+    fn live_connection_primary_and_backup_ages_ignore_probes_and_invalidate_on_wake_roam() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        use shaman_protocol::{BackupPathState, RelayLegCarrier, ServingPathKind};
+
+        struct StubMultipathCarrier {
+            primary_last_response: Mutex<Option<Instant>>,
+            backups: Mutex<Vec<crate::CustomBackupObservation>>,
+        }
+
+        impl crate::CustomCarrier for StubMultipathCarrier {
+            fn send(
+                &self,
+                _request: http::Request<RequestBody>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<http::Response<crate::BoxAnswerBody>, crate::CustomUnanswered>,
+            > {
+                Box::pin(async {
+                    Err(crate::CustomUnanswered {
+                        delivered: false,
+                        stale: false,
+                    })
+                })
+            }
+
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn give_up(&self) {}
+
+            fn primary_path_instance_id(&self) -> Option<u64> {
+                Some(1)
+            }
+
+            fn primary_last_response_at(&self) -> Option<Instant> {
+                *self.primary_last_response.lock().unwrap()
+            }
+
+            fn backup_observations(&self) -> Vec<crate::CustomBackupObservation> {
+                self.backups.lock().unwrap().clone()
+            }
+
+            fn kind(&self) -> CarrierKind {
+                CarrierKind::Http3DirectQuic
+            }
+        }
+
+        let t0 = Instant::now();
+        let t_primary_resp = t0 + Duration::from_secs(2);
+        let t_backup1_val = t0 + Duration::from_secs(5);
+        let t_backup2_val = t0 + Duration::from_secs(8);
+
+        let carrier: Arc<StubMultipathCarrier> = Arc::new(StubMultipathCarrier {
+            primary_last_response: Mutex::new(Some(t_primary_resp)),
+            backups: Mutex::new(vec![
+                crate::CustomBackupObservation {
+                    route_id: 2,
+                    kind: CarrierKind::Http3Relay,
+                    local_relay_udp: Some(true),
+                    state: BackupPathState::Ready,
+                    last_validation_at: Some(t_backup1_val),
+                },
+                crate::CustomBackupObservation {
+                    route_id: 3,
+                    kind: CarrierKind::Http3DirectQuic,
+                    local_relay_udp: None,
+                    state: BackupPathState::AwaitingValidation,
+                    last_validation_at: None,
+                },
+            ]),
+        });
+        let custom_dyn: Arc<dyn crate::CustomCarrier> = carrier.clone();
+        let obs = CarrierObservation::new_custom(&custom_dyn);
+        let fp = "a".repeat(64);
+
+        // 1. At t0 + 10s: primary response age is 8s, backup #2 validation age is 5s,
+        //    backup #3 is AwaitingValidation with no validation age.
+        let t_check = t0 + Duration::from_secs(10);
+        let rec = obs
+            .snapshot_at(&fp, "Studio", t_check)
+            .expect("live connection");
+        assert_eq!(
+            rec.primary.as_ref().and_then(|p| p.last_response_age_ms),
+            Some(8_000)
+        );
+        assert_eq!(rec.backups.len(), 2);
+        assert_eq!(rec.backups[0].kind, ServingPathKind::RelayQuic);
+        assert_eq!(
+            rec.backups[0].this_device_carrier,
+            Some(RelayLegCarrier::Udp)
+        );
+        assert_eq!(rec.backups[0].state, BackupPathState::Ready);
+        assert_eq!(rec.backups[0].last_validation_age_ms, Some(5_000));
+        assert_eq!(rec.backups[1].state, BackupPathState::AwaitingValidation);
+        assert_eq!(rec.backups[1].last_validation_age_ms, None);
+
+        // 2. Advancing clock without a response (simulating probe sent or heartbeat
+        //    with no peer reply) ages BOTH primary and backup independently without resetting.
+        let t_later = t0 + Duration::from_secs(20);
+        let rec_later = obs
+            .snapshot_at(&fp, "Studio", t_later)
+            .expect("live connection");
+        assert_eq!(
+            rec_later
+                .primary
+                .as_ref()
+                .and_then(|p| p.last_response_age_ms),
+            Some(18_000)
+        );
+        assert_eq!(rec_later.backups[0].last_validation_age_ms, Some(15_000));
+
+        // 3. Wake / roam invalidates pre-wake backup validation evidence immediately,
+        //    while keeping the connection record alive.
+        let t_wake = t0 + Duration::from_secs(22);
+        obs.invalidate_evidence_at(t_wake);
+        let rec_wake = obs
+            .snapshot_at(&fp, "Studio", t_wake + Duration::from_secs(1))
+            .expect("live connection survives");
+        assert_eq!(
+            rec_wake.backups[0].state,
+            BackupPathState::AwaitingValidation,
+            "pre-wake backup must lose Ready status on wake/roam"
+        );
+        assert_eq!(rec_wake.backups[0].last_validation_age_ms, None);
+        // Primary age is still honest (21s since t_primary_resp), not falsely refreshed.
+        assert_eq!(
+            rec_wake
+                .primary
+                .as_ref()
+                .and_then(|p| p.last_response_age_ms),
+            Some(21_000)
+        );
+
+        // 4. An independently confirmed post-wake survivor (validated AFTER t_wake)
+        //    regains Ready with its own fresh validation age, while unconfirmed
+        //    pre-wake backup stays AwaitingValidation.
+        let t_confirmed = t_wake + Duration::from_secs(3);
+        {
+            let mut backups = carrier.backups.lock().unwrap();
+            backups[0].last_validation_at = Some(t_backup2_val); // still < t_wake
+            backups[1].state = BackupPathState::Ready;
+            backups[1].last_validation_at = Some(t_confirmed);
+        }
+        let rec_after = obs
+            .snapshot_at(&fp, "Studio", t_confirmed + Duration::from_secs(2))
+            .expect("live connection");
+        assert_eq!(
+            rec_after.backups[0].state,
+            BackupPathState::AwaitingValidation,
+            "backup with pre-wake validation timestamp must remain invalidated"
+        );
+        assert_eq!(rec_after.backups[0].last_validation_age_ms, None);
+        assert_eq!(
+            rec_after.backups[1].state,
+            BackupPathState::Ready,
+            "confirmed post-wake survivor must be Ready"
+        );
+        assert_eq!(rec_after.backups[1].last_validation_age_ms, Some(2_000));
+
+        // 5. Body-frame activity newer than header-only transport timestamp freshens
+        //    primary response age without resetting independent backup validation age.
+        let t_body_frame = t_confirmed + Duration::from_secs(1);
+        obs.note_primary_response_at(t_body_frame);
+        let rec_stream = obs
+            .snapshot_at(&fp, "Studio", t_confirmed + Duration::from_secs(2))
+            .expect("live connection");
+        assert_eq!(
+            rec_stream
+                .primary
+                .as_ref()
+                .and_then(|p| p.last_response_age_ms),
+            Some(1_000),
+            "fresher body-frame timestamp must win over older header-only transport timestamp"
+        );
+        assert_eq!(
+            rec_stream.backups[1].last_validation_age_ms,
+            Some(2_000),
+            "primary body-frame progress must not alter backup validation age"
+        );
     }
 }

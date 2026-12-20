@@ -24,10 +24,11 @@ use crate::{
     pairing::relay::relay_address,
     protocol::{
         EnableWslServingRequest, EnableWslServingResponse, InviteOfferAnswer, InviteRelays,
-        IssueInviteRequest, LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_SNAPSHOT_EVENT,
-        ListenerState, LocalConnectivitySnapshot, OfferInviteRequest, OfferedInvite, Relay,
-        RelayState, ServingChange, ServingPreparation, ServingSettings, ServingStanding,
-        SessionErrorCode, SettingMutation, SettingsSnapshot, Way, WayLeftOut,
+        IssueInviteRequest, LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_HEARTBEAT_EVENT,
+        LOCAL_CONNECTIVITY_SNAPSHOT_EVENT, ListenerState, LocalConnectivityHeartbeat,
+        LocalConnectivitySnapshot, OfferInviteRequest, OfferedInvite, Relay, RelayState,
+        ServingChange, ServingPreparation, ServingSettings, ServingStanding, SessionErrorCode,
+        SettingMutation, SettingsSnapshot, Way, WayLeftOut,
     },
     relay_said::RelayWithheld,
     relays::failure_status,
@@ -81,17 +82,64 @@ async fn remote_connectivity(State(state): State<AppState>, headers: HeaderMap) 
     Json(state.serving.redeemer().all_connectivity_snapshots()).into_response()
 }
 
-fn build_local_connectivity_snapshot(state: &AppState) -> LocalConnectivitySnapshot {
-    let revision = NEXT_CONNECTIVITY_REVISION.fetch_add(1, Ordering::AcqRel);
+fn assemble_local_connectivity_snapshot(
+    state: &AppState,
+    revision: u64,
+) -> LocalConnectivitySnapshot {
     let mut connections = state.serving.redeemer().live_outgoing_connections();
     connections.extend(state.serving.live_incoming_connections());
     connections.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
     let remotes = state.serving.redeemer().all_connectivity_snapshots();
     LocalConnectivitySnapshot {
+        server_epoch: state.local_connectivity_epoch,
         revision,
         connections,
         remotes,
     }
+}
+
+/// Reuses the shared revision for unchanged structural `(out_seq, in_seq)`
+/// while ALWAYS rebuilding live connection ages and backup readiness from
+/// current transport timestamps so real responses, body frames, and backup
+/// revalidations since the last structural change are never hidden (`#1280`).
+fn shared_local_connectivity_snapshot(
+    state: &AppState,
+    seq_pair: (u64, u64),
+) -> LocalConnectivitySnapshot {
+    let revision = {
+        let mut cache = state
+            .local_connectivity_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.as_ref()
+            && entry.seq_pair == seq_pair
+        {
+            entry.revision
+        } else {
+            let next = NEXT_CONNECTIVITY_REVISION.fetch_add(1, Ordering::AcqRel);
+            state
+                .local_connectivity_latest_revision
+                .fetch_max(next, Ordering::AcqRel);
+            *cache = Some(super::CachedConnectivityRevision {
+                seq_pair,
+                revision: next,
+            });
+            next
+        }
+    };
+    assemble_local_connectivity_snapshot(state, revision)
+}
+
+struct ConnectivityEventStreamState {
+    initial: Option<LocalConnectivitySnapshot>,
+    last_revision: u64,
+    last_out: u64,
+    last_in: u64,
+    heartbeat: tokio::time::Interval,
+    state: AppState,
+    outgoing_changes: tokio::sync::watch::Receiver<u64>,
+    incoming_changes: tokio::sync::watch::Receiver<u64>,
+    shutdown: tokio::sync::watch::Receiver<Option<super::ServerShutdown>>,
 }
 
 /// Coherent passive local snapshot of all live authenticated connections
@@ -104,13 +152,24 @@ async fn local_connectivity_snapshot(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(build_local_connectivity_snapshot(&state)).into_response()
+    let out_seq = *state.serving.redeemer().connectivity_changes().borrow();
+    let in_seq = *state.serving.incoming_connectivity_changes().borrow();
+    Json(shared_local_connectivity_snapshot(
+        &state,
+        (out_seq, in_seq),
+    ))
+    .into_response()
 }
 
 /// Authenticated loopback SSE stream publishing an initial coherent
 /// [`LocalConnectivitySnapshot`] followed by revisioned updates whenever any
 /// outgoing or incoming connection establishes, changes path, drains,
-/// binds/unbinds a subscription, or closes (`#1278`). Strictly passive.
+/// binds/unbinds a subscription, invalidates on wake/roam, or closes, plus a
+/// local delivery heartbeat every 10 s (`#1278`, `#1280`).
+///
+/// Uses bounded coalescing (`watch`) so slow viewers coalesce safely to the
+/// latest coherent snapshot (resnapshotting when multiple updates coalesce)
+/// without blocking transport progress. Strictly passive.
 async fn local_connectivity_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -122,63 +181,97 @@ async fn local_connectivity_events(State(state): State<AppState>, headers: Heade
     let mut incoming_changes = state.serving.incoming_connectivity_changes();
     // Mark current values seen before building the initial snapshot so changes
     // racing with snapshot assembly are not missed.
-    let _ = *outgoing_changes.borrow_and_update();
-    let _ = *incoming_changes.borrow_and_update();
-    let initial = build_local_connectivity_snapshot(&state);
+    let initial_out = *outgoing_changes.borrow_and_update();
+    let initial_in = *incoming_changes.borrow_and_update();
+    let initial = shared_local_connectivity_snapshot(&state, (initial_out, initial_in));
+    let initial_revision = initial.revision;
+    let heartbeat_interval = state
+        .timings
+        .local_connectivity_heartbeat_interval
+        .max(std::time::Duration::from_millis(1));
+    let mut heartbeat = tokio::time::interval(heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // First tick fires immediately; consume it so the first heartbeat lands
+    // after one full interval.
+    heartbeat.tick().await;
     let keepalive = KeepAlive::new().interval(state.timings.sse_keepalive_interval);
-    let stream = futures_util::stream::unfold(
-        (
-            Some(initial),
-            state,
-            outgoing_changes,
-            incoming_changes,
-            shutdown,
-        ),
-        |(mut initial, state, mut outgoing_changes, mut incoming_changes, mut shutdown)| async move {
-            if let Some(snapshot) = initial.take()
-                && let Ok(json) = serde_json::to_string(&snapshot)
-            {
-                let event = Event::default()
-                    .event(LOCAL_CONNECTIVITY_SNAPSHOT_EVENT)
-                    .data(json);
-                return Some((
-                    Ok::<Event, std::convert::Infallible>(event),
-                    (None, state, outgoing_changes, incoming_changes, shutdown),
-                ));
-            }
-            loop {
-                let connectivity_changed = async {
-                    tokio::select! {
-                        r = outgoing_changes.changed() => r,
-                        r = incoming_changes.changed() => r,
-                    }
-                };
+    let stream_state = ConnectivityEventStreamState {
+        initial: Some(initial),
+        last_revision: initial_revision,
+        last_out: initial_out,
+        last_in: initial_in,
+        heartbeat,
+        state,
+        outgoing_changes,
+        incoming_changes,
+        shutdown,
+    };
+    let stream = futures_util::stream::unfold(stream_state, |mut s| async move {
+        if let Some(snapshot) = s.initial.take()
+            && let Ok(json) = serde_json::to_string(&snapshot)
+        {
+            let event = Event::default()
+                .event(LOCAL_CONNECTIVITY_SNAPSHOT_EVENT)
+                .data(json);
+            return Some((Ok::<Event, std::convert::Infallible>(event), s));
+        }
+        loop {
+            let connectivity_changed = async {
                 tokio::select! {
-                    biased;
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || shutdown.borrow().is_some() {
-                            return None;
-                        }
+                    r = s.outgoing_changes.changed() => r,
+                    r = s.incoming_changes.changed() => r,
+                }
+            };
+            tokio::select! {
+                biased;
+                changed = s.shutdown.changed() => {
+                    if changed.is_err() || s.shutdown.borrow().is_some() {
+                        return None;
                     }
-                    changed = connectivity_changed => {
-                        if changed.is_err() {
-                            return None;
-                        }
-                        let snapshot = build_local_connectivity_snapshot(&state);
-                        if let Ok(json) = serde_json::to_string(&snapshot) {
-                            let event = Event::default()
-                                .event(LOCAL_CONNECTIVITY_CHANGED_EVENT)
-                                .data(json);
-                            return Some((
-                                Ok(event),
-                                (None, state, outgoing_changes, incoming_changes, shutdown),
-                            ));
-                        }
+                }
+                changed = connectivity_changed => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let cur_out = *s.outgoing_changes.borrow_and_update();
+                    let cur_in = *s.incoming_changes.borrow_and_update();
+                    let coalesced = cur_out
+                        .wrapping_sub(s.last_out)
+                        .saturating_add(cur_in.wrapping_sub(s.last_in))
+                        > 1;
+                    s.last_out = cur_out;
+                    s.last_in = cur_in;
+                    let snapshot = shared_local_connectivity_snapshot(&s.state, (cur_out, cur_in));
+                    s.last_revision = snapshot.revision;
+                    if let Ok(json) = serde_json::to_string(&snapshot) {
+                        let event_name = if coalesced {
+                            LOCAL_CONNECTIVITY_SNAPSHOT_EVENT
+                        } else {
+                            LOCAL_CONNECTIVITY_CHANGED_EVENT
+                        };
+                        let event = Event::default().event(event_name).data(json);
+                        return Some((Ok(event), s));
+                    }
+                }
+                _ = s.heartbeat.tick() => {
+                    // Emit the Server's latest published revision so a viewer that
+                    // missed a revision detects the forward gap immediately (#1280).
+                    let latest = s
+                        .state
+                        .local_connectivity_latest_revision
+                        .load(Ordering::Acquire)
+                        .max(s.last_revision);
+                    let payload = LocalConnectivityHeartbeat { revision: latest };
+                    if let Ok(json) = serde_json::to_string(&payload) {
+                        let event = Event::default()
+                            .event(LOCAL_CONNECTIVITY_HEARTBEAT_EVENT)
+                            .data(json);
+                        return Some((Ok(event), s));
                     }
                 }
             }
-        },
-    );
+        }
+    });
     Sse::new(stream).keep_alive(keepalive).into_response()
 }
 

@@ -92,6 +92,9 @@ pub(crate) struct Timings {
     pub(crate) markdown_copy_feedback: Duration,
     /// How often an open network map passively refreshes local loopback diagnostics (zero peer dials or discovery).
     pub(crate) network_map_refresh: Duration,
+    /// Elapsed time without local connectivity stream progress (snapshot, update, or 10 s heartbeat) before
+    /// live connection observations are marked temporarily stale and a fresh snapshot is requested (`#1280`).
+    pub(crate) network_map_stream_stale: Duration,
 }
 
 impl Default for Timings {
@@ -104,6 +107,7 @@ impl Default for Timings {
             update_quit_fallback: shaman_protocol::update::DESKTOP_WAIT + Duration::from_secs(2),
             markdown_copy_feedback: Duration::from_secs(2),
             network_map_refresh: Duration::from_secs(1),
+            network_map_stream_stale: shaman_protocol::DEFAULT_LOCAL_STREAM_STALE_AFTER,
         }
     }
 }

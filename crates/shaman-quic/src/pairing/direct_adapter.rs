@@ -74,6 +74,10 @@ pub struct DirectH3Carrier {
     // restart reflection just because the reader navigated.
     traversal_demand: tokio::sync::watch::Sender<Option<shaman_pairing::PacketDemand>>,
     demand: tokio::sync::watch::Sender<Option<shaman_pairing::PacketDemand>>,
+    /// Actual last response timestamp for direct QUIC carriers without a
+    /// multipath coordinator (updated only on handshake completion or HTTP/3
+    /// response receipt, never on probe send).
+    last_response_at: Arc<StdMutex<Option<std::time::Instant>>>,
 }
 
 impl DirectH3Carrier {
@@ -129,6 +133,7 @@ impl DirectH3Carrier {
             traversal_demand,
             traversal: Default::default(),
             demand,
+            last_response_at: Arc::new(StdMutex::new(Some(std::time::Instant::now()))),
         })
     }
 
@@ -194,6 +199,7 @@ impl CustomCarrier for DirectH3Carrier {
             });
         }
         let conn = self.conn.clone();
+        let last_response_at = Arc::clone(&self.last_response_at);
         let health = self
             .relay_dial
             .as_ref()
@@ -206,6 +212,8 @@ impl CustomCarrier for DirectH3Carrier {
             }
             match conn.send_pairing_request(request).await {
                 Ok(mut resp) => {
+                    *last_response_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::time::Instant::now());
                     if let Some(label) = &health {
                         shaman_pairing::traversal_event!(
                             "{label} health headers status={} elapsed={:?}",
@@ -352,6 +360,23 @@ impl CustomCarrier for DirectH3Carrier {
             validated_backups,
             backup_evidence_complete: true,
         })
+    }
+
+    fn primary_last_response_at(&self) -> Option<std::time::Instant> {
+        if let Some(paths) = self.conn.paths() {
+            return paths.handle.observed.borrow().primary_last_progress_at;
+        }
+        *self
+            .last_response_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn backup_observations(&self) -> Vec<shaman_pairing::CustomBackupObservation> {
+        self.conn
+            .paths()
+            .map(|p| p.backup_observations())
+            .unwrap_or_default()
     }
 
     fn has_validated_backup(&self) -> bool {

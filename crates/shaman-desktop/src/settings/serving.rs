@@ -23,9 +23,9 @@ use shaman_client_model::{
     status::StatusRole,
 };
 use shaman_protocol::{
-    LiveConnectionRecord, LocalConnectivitySnapshot, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, Remote, RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus,
-    ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
+    LiveConnectionRecord, LocalConnectivityHeartbeat, LocalConnectivitySnapshot,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, Remote, RemoteConnectivitySnapshot,
+    RemoteHealth, RemoteStatus, ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
 };
 
 use crate::run::Ask;
@@ -111,6 +111,23 @@ pub(crate) struct ServingView {
     live_connections: Vec<LiveConnectionRecord>,
     /// Latest applied coherent loopback connectivity revision (`#1278`).
     local_connectivity_revision: u64,
+    /// Server lifetime epoch of the latest applied loopback connectivity
+    /// snapshot (`#1280`). Kept across stream loss so delayed older replies
+    /// from the same Server are rejected while a restarted Server's fresh
+    /// epoch is accepted.
+    local_connectivity_epoch: u64,
+    /// Monotonic UI clock when the latest coherent `LocalConnectivitySnapshot`
+    /// landed, used strictly to advance displayed primary and backup evidence
+    /// ages (never reset by delivery heartbeats; `#1280`).
+    connectivity_received_at_clock: Option<f64>,
+    /// Monotonic UI clock when the latest loopback stream progress (snapshot,
+    /// update, or 10 s delivery heartbeat) landed, used for the 30 s stream
+    /// staleness timer (`#1280`).
+    connectivity_stream_progress_at_clock: Option<f64>,
+    /// Whether live connection observations are currently marked temporarily
+    /// stale due to a known discontinuity, revision gap, or 30 s stall without
+    /// stream progress (`#1280`).
+    connectivity_stream_stale: bool,
     /// Whether passive loopback serving diagnostics have been read at least once
     /// during this connection.
     passive_diagnostics_loaded: bool,
@@ -136,6 +153,10 @@ impl ServingView {
             latest_connectivity_request_id: self.latest_connectivity_request_id,
             live_connections: std::mem::take(&mut self.live_connections),
             local_connectivity_revision: self.local_connectivity_revision,
+            local_connectivity_epoch: self.local_connectivity_epoch,
+            connectivity_received_at_clock: self.connectivity_received_at_clock,
+            connectivity_stream_progress_at_clock: self.connectivity_stream_progress_at_clock,
+            connectivity_stream_stale: self.connectivity_stream_stale,
             passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
@@ -157,7 +178,58 @@ impl ServingView {
         self.latest_connectivity_request_id = 0;
         self.live_connections.clear();
         self.local_connectivity_revision = 0;
+        self.local_connectivity_epoch = 0;
+        self.connectivity_received_at_clock = None;
+        self.connectivity_stream_progress_at_clock = None;
+        self.connectivity_stream_stale = false;
         self.passive_diagnostics_loaded = false;
+    }
+
+    /// Withdraws live connection claims on loopback SSE discontinuity while
+    /// preserving the monotonic `(local_connectivity_epoch, local_connectivity_revision)`
+    /// floor so delayed older replies from before the drop are always rejected (`#1280`).
+    pub(crate) fn withdraw_live_connectivity_preserving_floor(&mut self) {
+        self.connectivity.clear();
+        self.live_connections.clear();
+        self.connectivity_received_at_clock = None;
+        self.connectivity_stream_progress_at_clock = None;
+        self.connectivity_stream_stale = true;
+        self.passive_diagnostics_loaded = false;
+    }
+
+    /// Stamps the UI clock for the current live connectivity snapshot if not
+    /// already stamped, and returns milliseconds elapsed since snapshot receipt
+    /// (for advancing displayed primary response and backup validation ages).
+    pub(crate) fn stamp_and_connectivity_elapsed_ms(&mut self, clock: f64) -> u64 {
+        if self.live_connections.is_empty() {
+            return 0;
+        }
+        let received = *self.connectivity_received_at_clock.get_or_insert(clock);
+        let _ = self
+            .connectivity_stream_progress_at_clock
+            .get_or_insert(clock);
+        ((clock - received).max(0.0) * 1000.0) as u64
+    }
+
+    /// Milliseconds elapsed since the latest live connectivity snapshot landed
+    /// at `clock`.
+    pub(crate) fn connectivity_elapsed_ms(&self, clock: Option<f64>) -> u64 {
+        match (self.connectivity_received_at_clock, clock) {
+            (Some(received), Some(now)) if now > received => ((now - received) * 1000.0) as u64,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn connectivity_stream_progress_at(&self) -> Option<f64> {
+        self.connectivity_stream_progress_at_clock
+    }
+
+    pub(crate) fn stamp_connectivity_stream_progress(&mut self, clock: f64) {
+        self.connectivity_stream_progress_at_clock = Some(clock);
+    }
+
+    pub(crate) fn connectivity_stream_stale(&self) -> bool {
+        self.connectivity_stream_stale
     }
 
     /// Read-only view of the latest passive loopback per-remote connectivity snapshots.
@@ -311,13 +383,26 @@ impl Window {
     }
 
     /// Applies one coherent revisioned local connectivity snapshot from
-    /// authenticated loopback, ignoring stale revisions (`#1278`).
+    /// authenticated loopback SSE, rejecting older revisions from the same
+    /// Server epoch even after stream loss (`#1278`, `#1280`).
     pub(crate) fn land_local_connectivity_snapshot(&mut self, snapshot: LocalConnectivitySnapshot) {
-        if snapshot.revision < self.settings.serving.local_connectivity_revision {
+        let restarted_server = self.settings.serving.local_connectivity_epoch != 0
+            && snapshot.server_epoch != 0
+            && snapshot.server_epoch != self.settings.serving.local_connectivity_epoch;
+        if !restarted_server
+            && snapshot.revision < self.settings.serving.local_connectivity_revision
+        {
             return;
+        }
+        let clock = self.network_map.last_clock();
+        if snapshot.server_epoch != 0 {
+            self.settings.serving.local_connectivity_epoch = snapshot.server_epoch;
         }
         self.settings.serving.local_connectivity_revision = snapshot.revision;
         self.settings.serving.live_connections = snapshot.connections;
+        self.settings.serving.connectivity_received_at_clock = clock;
+        self.settings.serving.connectivity_stream_progress_at_clock = clock;
+        self.settings.serving.connectivity_stream_stale = false;
         self.settings.serving.connectivity.clear();
         for remote in snapshot.remotes {
             self.settings
@@ -329,12 +414,82 @@ impl Window {
         self.reconcile_network_map();
     }
 
-    /// Withdraws live connection claims when the loopback connectivity stream
-    /// drops or errors, resetting the revision floor so the fresh snapshot on
-    /// reconnect is accepted cleanly (`#1278`).
+    /// Applies fresh live connection ages and backup readiness from
+    /// `ReadPassiveServingDiagnostics` while the loopback SSE stream is healthy
+    /// (same epoch and revision >= floor, or initial fallback before SSE lands).
+    /// NEVER resets SSE stream progress (`connectivity_stream_progress_at_clock`)
+    /// and NEVER clears SSE staleness (`#1280`).
+    pub(crate) fn land_passive_local_snapshot_fallback(
+        &mut self,
+        snapshot: LocalConnectivitySnapshot,
+    ) {
+        if self.settings.serving.connectivity_stream_stale {
+            return;
+        }
+        let different_epoch = self.settings.serving.local_connectivity_epoch != 0
+            && snapshot.server_epoch != 0
+            && snapshot.server_epoch != self.settings.serving.local_connectivity_epoch;
+        if different_epoch || snapshot.revision < self.settings.serving.local_connectivity_revision
+        {
+            return;
+        }
+        let clock = self.network_map.last_clock();
+        if snapshot.server_epoch != 0 {
+            self.settings.serving.local_connectivity_epoch = snapshot.server_epoch;
+        }
+        self.settings.serving.local_connectivity_revision = snapshot.revision;
+        self.settings.serving.live_connections = snapshot.connections;
+        self.settings.serving.connectivity_received_at_clock = clock;
+        self.settings.serving.connectivity.clear();
+        for remote in snapshot.remotes {
+            self.settings
+                .serving
+                .connectivity
+                .insert(remote.remote.clone(), remote);
+        }
+        self.settings.serving.passive_diagnostics_loaded = true;
+        self.reconcile_network_map();
+    }
+
+    /// Applies one local delivery heartbeat from the loopback SSE stream
+    /// (`#1280`). Confirms stream continuity ONLY — never refreshes primary
+    /// response age or backup validation ages. Rejects old revisions and
+    /// immediately triggers a stale resnapshot on a forward revision gap.
+    pub(crate) fn land_local_connectivity_heartbeat(
+        &mut self,
+        heartbeat: LocalConnectivityHeartbeat,
+    ) {
+        let current = self.settings.serving.local_connectivity_revision;
+        if heartbeat.revision < current {
+            return;
+        }
+        if current > 0 && heartbeat.revision > current {
+            // Forward revision gap: a snapshot update was missed. Mark stale
+            // immediately and request a fresh coherent snapshot.
+            self.land_local_connectivity_stream_lost();
+            if self.network_map.any_open() {
+                self.reply(vec![Ask::Own(OwnRequest::ResnapshotLocalConnectivity)]);
+            }
+            return;
+        }
+        // Revision matches: advance ONLY stream progress clock, leaving
+        // `connectivity_received_at_clock` (and therefore primary/backup
+        // response ages) untouched.
+        if let Some(clock) = self.network_map.last_clock() {
+            self.settings.serving.connectivity_stream_progress_at_clock = Some(clock);
+        }
+    }
+
+    /// Withdraws live connection claims immediately when the loopback
+    /// connectivity stream drops, detects a revision gap, or stalls past 30 s
+    /// without progress; keeps saved pairings visible and preserves the
+    /// monotonic revision floor for the current Server epoch so delayed older
+    /// replies from before the drop are rejected (`#1278`, `#1280`).
     pub(crate) fn land_local_connectivity_stream_lost(&mut self) {
         self.network_map.clear_selected_connection_continuity();
-        self.settings.serving.reset_passive_connectivity();
+        self.settings
+            .serving
+            .withdraw_live_connectivity_preserving_floor();
         self.reconcile_network_map();
     }
 

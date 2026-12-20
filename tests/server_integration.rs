@@ -1086,6 +1086,8 @@ struct PairOptions<'a> {
     serving_home: Option<&'a std::path::Path>,
     /// The Serving Server's current directory, in place of the process's.
     serving_current_dir: Option<&'a std::path::Path>,
+    /// Injectable local connectivity SSE delivery heartbeat interval (`#1280`).
+    local_connectivity_heartbeat_interval: Option<Duration>,
 }
 
 async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServers {
@@ -1097,6 +1099,7 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
         direct_proxies,
         serving_home,
         serving_current_dir,
+        local_connectivity_heartbeat_interval,
     } = options;
     let serving_state = tempfile::tempdir().expect("create Serving state directory");
     let serving_config_root = tempfile::tempdir().expect("create Serving config directory");
@@ -1119,6 +1122,8 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
     let timings = ServerTimings {
         shutdown_grace: Duration::from_millis(5),
         checkout_observation_interval: Duration::from_millis(15),
+        local_connectivity_heartbeat_interval: local_connectivity_heartbeat_interval
+            .unwrap_or_else(|| ServerTimings::default().local_connectivity_heartbeat_interval),
         ..ServerTimings::default()
     }
     .without_scheduled_worktree_reclaim();
@@ -1183,6 +1188,8 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
         remote_withdrawal_timeout: withdrawal_timeout
             .unwrap_or_else(|| ServerTimings::default().remote_withdrawal_timeout),
         direct_proxies: direct_proxies.unwrap_or_else(DirectProxies::from_environment),
+        local_connectivity_heartbeat_interval: local_connectivity_heartbeat_interval
+            .unwrap_or_else(|| ServerTimings::default().local_connectivity_heartbeat_interval),
         ..ServerTimings::default()
     };
     let connecting = server::spawn_with_provider_and_timings(

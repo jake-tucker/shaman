@@ -117,6 +117,13 @@ fn inspector_machine_discovery_associations(
     rows
 }
 
+pub(crate) const MAP_STALE_NOTICE_KEY: &str = "network-map-stale-notice";
+pub(crate) const MAP_CONNECTION_PRIMARY_AGE_KEY: &str = "network-map-connection-primary-age";
+
+pub(crate) fn connection_backup_key(path_id: &str) -> String {
+    format!("network-map-connection-backup-{path_id}")
+}
+
 pub(crate) fn graph_group_key(group_id: &str) -> String {
     format!("network-map-graph-group-{group_id}")
 }
@@ -186,6 +193,10 @@ pub(crate) fn view_main(window: &Window, target: &MapTarget, kit: &Kit) -> El {
 
     if snapshot.evidence != EvidenceStanding::Complete {
         root = root.child(evidence_banner(snapshot.evidence, kit));
+    }
+
+    if snapshot.connectivity_stream_stale {
+        root = root.child(stale_stream_banner(kit));
     }
 
     if let Some(notice) = &map.notice {
@@ -2217,6 +2228,19 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                             .unwrap_or("Unavailable"),
                         kit,
                     ))
+                    .child(
+                        inspector_row(
+                            "Last response",
+                            &conn
+                                .primary
+                                .as_ref()
+                                .and_then(|p| p.last_response_age_ms)
+                                .map(format_elapsed_age)
+                                .unwrap_or_else(|| "Not observed".to_owned()),
+                            kit,
+                        )
+                        .key(MAP_CONNECTION_PRIMARY_AGE_KEY),
+                    )
                     .child(inspector_row("Work", conn.work_state.detail_label(), kit));
 
                 if let Some(primary) = &conn.primary
@@ -2239,11 +2263,21 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 panel = panel.child(section_label("Validated backups", kit));
                 if !conn.backups.is_empty() {
                     for backup in &conn.backups {
-                        panel = panel.child(inspector_row(
-                            &format!("Backup ready ({})", backup.path_id),
-                            &backup.label(),
-                            kit,
-                        ));
+                        let age = backup
+                            .last_validation_age_ms
+                            .map(|ms| format!("Validated {}", format_elapsed_age(ms)))
+                            .unwrap_or_else(|| backup.state.label().to_owned());
+                        let row_label = if backup.is_ready() {
+                            format!("Backup ready ({})", backup.path_id)
+                        } else {
+                            format!("Backup ({})", backup.path_id)
+                        };
+                        let summary =
+                            format!("{} · {} · {}", backup.label(), backup.state.label(), age);
+                        panel = panel.child(
+                            inspector_row(&row_label, &summary, kit)
+                                .key(connection_backup_key(&backup.path_id)),
+                        );
                         if let Some((local_leg, far_leg)) =
                             backup.relay_leg_labels(&conn.connection_id)
                         {
@@ -2265,7 +2299,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 } else {
                     panel = panel.child(inspector_row(
                         "Backup",
-                        "Backup unknown · incomplete backup evidence for this connection",
+                        "Backup unknown · Backup evidence unavailable on this connection",
                         kit,
                     ));
                 }
@@ -2451,6 +2485,29 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
     }
 
     panel
+}
+
+fn stale_stream_banner(kit: &Kit) -> El {
+    let c = &kit.c;
+    row()
+        .key(MAP_STALE_NOTICE_KEY)
+        .role("status")
+        .live_region(LiveRegion::Polite)
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            text(
+                "Temporarily stale — live connection observations paused while waiting for a fresh snapshot. Saved pairings remain visible.",
+            )
+            .font(kit.ty.small)
+            .color(theme::role(kit, StatusRole::Warning))
+            .wrap(),
+        )
 }
 
 fn inspector_heading(title: &str, kit: &Kit) -> El {

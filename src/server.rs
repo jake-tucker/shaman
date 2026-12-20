@@ -219,6 +219,10 @@ impl std::fmt::Debug for SharedPreviewBrowserManager {
 #[derive(Clone, Debug)]
 pub struct ServerTimings {
     pub sse_keepalive_interval: Duration,
+    /// Interval between local loopback connectivity SSE delivery heartbeats
+    /// (`GET /v1/pairing/connectivity/events`, `#1280`). Confirms stream
+    /// continuity only; says nothing about any peer.
+    pub local_connectivity_heartbeat_interval: Duration,
     pub checkout_observation_interval: Duration,
     /// How long after a discovery of the Repositories within the Workspace
     /// Roots finished the Workspace listings that follow reuse it before one
@@ -604,6 +608,8 @@ impl Default for ServerTimings {
         let redeemer = crate::pairing::RedeemerTimings::default();
         Self {
             sse_keepalive_interval: Duration::from_secs(10),
+            local_connectivity_heartbeat_interval:
+                crate::protocol::DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL,
             checkout_observation_interval: Duration::from_secs(1),
             root_discovery_memo: Duration::from_secs(3),
             root_discovery_wait: Duration::from_secs(1),
@@ -2043,6 +2049,11 @@ impl std::ops::Deref for AppState {
     }
 }
 
+struct CachedConnectivityRevision {
+    seq_pair: (u64, u64),
+    revision: u64,
+}
+
 /// The parts of a running Server its routes reach.
 struct ServerParts {
     channel: Arc<str>,
@@ -2069,6 +2080,18 @@ struct ServerParts {
     /// now: an outside edit of most Settings waits for the next start.
     settings: Arc<watch::Sender<SettingsSnapshot>>,
     serving: ServingController,
+    /// Unique non-zero epoch for this Server lifetime so loopback connectivity
+    /// clients preserve a strict monotonic revision floor across reconnects to
+    /// the same Server while accepting revision 1 from a restarted Server (`#1280`).
+    local_connectivity_epoch: u64,
+    /// Latest connectivity snapshot revision published by this Server process,
+    /// used by local delivery heartbeats so forward revision gaps are detected (`#1280`).
+    local_connectivity_latest_revision: std::sync::atomic::AtomicU64,
+    /// Shared per-server revision cache keyed by `(outgoing_seq, incoming_seq)`
+    /// so concurrent local viewers share revision numbering while every read
+    /// rebuilds fresh live connection ages and backup readiness from current
+    /// transport timestamps (`#1280`).
+    local_connectivity_cache: std::sync::Mutex<Option<CachedConnectivityRevision>>,
     /// Experimental post-quantum interactive pairing bridge bound to
     /// `serving.subscribe_interactive_pairing()` (ADR-0118, #1144).
     interactive_pairing: crate::serving::pq_interactive::InteractivePairingBridge,
@@ -3165,6 +3188,9 @@ async fn started(
         onboarded,
         settings,
         serving: serving.clone(),
+        local_connectivity_epoch: (uuid::Uuid::new_v4().as_u128() as u64) | 1,
+        local_connectivity_latest_revision: std::sync::atomic::AtomicU64::new(0),
+        local_connectivity_cache: std::sync::Mutex::new(None),
         interactive_pairing,
         wsl: wsl.clone(),
         wsl_service: wsl_service.clone(),

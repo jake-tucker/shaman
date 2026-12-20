@@ -4942,6 +4942,9 @@ async fn track_incoming_subscriptions(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    // Count ONLY inbound evidence received from the peer (never outgoing
+    // response readiness or server-emitted SSE keepalive frames; #1280).
+    handle.note_activity();
     let sub_spec = crate::protocol::classify_subscription_path(
         request.method() == axum::http::Method::GET,
         request.uri().path(),

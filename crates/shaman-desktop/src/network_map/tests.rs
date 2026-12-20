@@ -5,8 +5,9 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::ManagedEvent;
 use shaman_protocol::settings::SettingGroup;
 use shaman_protocol::{
-    ActiveConnectionDetail, BackupEvidence, BoundSubscription, ConnectionDirection,
-    ConnectionWorkState, ListenerState, LiveConnectionRecord, LocalConnectivitySnapshot,
+    ActiveConnectionDetail, BackupEvidence, BackupPathObservation, BackupPathState,
+    BoundSubscription, ConnectionDirection, ConnectionWorkState, ListenerState,
+    LiveConnectionRecord, LocalConnectivityHeartbeat, LocalConnectivitySnapshot,
     LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup,
     LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
     LocalDiscoverySnapshot, LocalDiscoveryStanding, MissingConnectionEvidence, Outlook,
@@ -621,8 +622,10 @@ fn separate_window_keeps_independent_navigation_selection_viewport_and_presentat
         vec![detached_key.clone()]
     );
     let asks = asked(&mut replies);
-    assert!(!asks.is_empty());
-    assert_only_passive_local_reads(&asks);
+    assert!(
+        asks.is_empty(),
+        "opening a second map window while one is already open must share the active subscription without duplicate requests; got {asks:?}"
+    );
 
     // Focus selection on in-place window vs mutate detached window independently.
     rt.update(|w, tx| {
@@ -2305,10 +2308,11 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
     crate::testing::pose(&mut rt, "network-map-connections");
     rt.frame(1.0 / 60.0);
 
-    // 1. Graph has 6 distinct selectable edges (4 direct/unknown outgoing + 2 relay leg edges for
-    //    incoming Relay · QUIC conn-in-1 routed through Shaman relay) for Studio.
+    // 1. Graph has 8 distinct selectable edges (4 direct/unknown outgoing + 2 relay leg edges for
+    //    conn-out-1's ready Relay · QUIC backup + 2 relay leg edges for incoming Relay · QUIC
+    //    conn-in-1 routed through Shaman relay) for Studio.
     let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
-    assert_eq!(map.graph.edges().len(), 6);
+    assert_eq!(map.graph.edges().len(), 8);
     assert!(
         super::model::NetworkMapWindow::selection_from_edge_id(
             &format!("conn:out:{STUDIO_FP}:Studio:conn-out-1"),
@@ -2364,6 +2368,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
     // 3. Stale revision (9 < 10) must be rejected without clobbering revision 10.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 9,
             connections: Vec::new(),
             remotes: Vec::new(),
@@ -2375,6 +2380,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
     //    so the inspector shows "Connection ended" rather than silently losing traceability (#1279).
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 11,
             connections: Vec::new(),
             remotes: Vec::new(),
@@ -2436,10 +2442,11 @@ fn loopback_stream_drop_withdraws_live_claims_and_accepts_fresh_snapshot_after_r
         }
     );
 
-    // After reconnect (even if the restarted server's revision starts back at 1 < previous 10),
+    // After reconnect to a restarted server (new server_epoch 2 != 1, revision 1),
     // the fresh snapshot is accepted cleanly and restores live connections.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 2,
             revision: 1,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-fresh".to_owned(),
@@ -2498,6 +2505,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
     // Step 1: Before promotion, A is Direct QUIC with validated Relay QUIC (UDP) backup.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 25,
             connections: vec![
                 LiveConnectionRecord {
@@ -2510,11 +2518,13 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         "path-out-A-r1",
                         ServingPathKind::DirectQuic,
                     )),
-                    backups: vec![PathInstance {
+                    backups: vec![BackupPathObservation {
                         path_id: "path-out-A-r2".to_owned(),
                         kind: ServingPathKind::RelayQuic,
                         this_device_carrier: Some(RelayLegCarrier::Udp),
                         remote_carrier: None,
+                        state: BackupPathState::Ready,
+                        last_validation_age_ms: None,
                     }],
                     backup_evidence: BackupEvidence::Complete,
                     work_state: ConnectionWorkState::CarryingWork,
@@ -2591,6 +2601,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
     // reverse Studio -> Mac stays idle, old direct primary NOT ready yet).
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 26,
             connections: vec![
                 LiveConnectionRecord {
@@ -2604,6 +2615,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         kind: ServingPathKind::RelayQuic,
                         this_device_carrier: Some(RelayLegCarrier::Udp),
                         remote_carrier: None,
+                        last_response_age_ms: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2695,6 +2707,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
     let conn_b_cloned = conn_b.clone();
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 27,
             connections: vec![
                 LiveConnectionRecord {
@@ -2708,6 +2721,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         kind: ServingPathKind::RelayQuic,
                         this_device_carrier: Some(RelayLegCarrier::WebSocket),
                         remote_carrier: None,
+                        last_response_age_ms: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2742,6 +2756,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
     // Delayed update (revision 26 < 27) MUST be rejected and must not revert WebSocket back to UDP.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 26,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-A".to_owned(),
@@ -2754,6 +2769,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                     kind: ServingPathKind::RelayQuic,
                     this_device_carrier: Some(RelayLegCarrier::Udp),
                     remote_carrier: None,
+                    last_response_age_ms: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -2807,6 +2823,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
     };
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 28,
             connections: vec![
                 LiveConnectionRecord {
@@ -2820,6 +2837,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         kind: ServingPathKind::RelayQuic,
                         this_device_carrier: Some(RelayLegCarrier::WebSocket),
                         remote_carrier: None,
+                        last_response_age_ms: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2874,6 +2892,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
     // with fresh HTTP/2 replacement C linked separately.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 29,
             connections: vec![conn_b_for_drain, conn_c],
             remotes: Vec::new(),
@@ -2959,4 +2978,406 @@ fn aggregate_only_backup_is_shown_once_at_pairing_and_incomplete_connections_nev
         "{conn_inspector}"
     );
     assert!(!conn_inspector.contains("No backup"), "{conn_inspector}");
+}
+
+#[test]
+fn primary_and_backup_ages_tick_independently_and_heartbeats_never_refresh_them() {
+    let mut opening = Opening::new().open();
+    let rt = &mut opening.rt;
+    let mut replies = running(rt);
+    crate::testing::pose(rt, "network-map-connection-inspector");
+    rt.frame(1.0 / 60.0);
+    let _ = asked(&mut replies);
+
+    // Initial rendered ages from scene: primary 8s ago, backup1 Ready 14s ago, backup2 Awaiting validation.
+    let primary_text = collect_all_text(rt, view::MAP_CONNECTION_PRIMARY_AGE_KEY);
+    assert!(
+        primary_text.contains("8s ago"),
+        "expected primary age 8s ago, got {primary_text:?}"
+    );
+    let backup1_text = collect_all_text(rt, &view::connection_backup_key("path-out-1-b1"));
+    assert!(
+        backup1_text.contains("Ready") && backup1_text.contains("Validated 14s ago"),
+        "expected backup1 Ready + Validated 14s ago, got {backup1_text:?}"
+    );
+    let backup2_text = collect_all_text(rt, &view::connection_backup_key("path-out-1-b2"));
+    assert!(
+        backup2_text.contains("Awaiting validation"),
+        "expected backup2 Awaiting validation, got {backup2_text:?}"
+    );
+    assert!(
+        rt.find(view::MAP_STALE_NOTICE_KEY).is_none(),
+        "fresh stream must not show stale notice"
+    );
+
+    // Advance injected clock by 10 s and deliver a 10 s local stream heartbeat (revision 10).
+    // Stream stays fresh, while BOTH primary and backup ages advance by +10 s (never refreshed!).
+    rt.frame(10.0);
+    rt.update(|w, _| {
+        w.land_local_connectivity_heartbeat(LocalConnectivityHeartbeat { revision: 10 });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.network_map.snapshot().connectivity_stream_stale);
+    assert!(rt.find(view::MAP_STALE_NOTICE_KEY).is_none());
+    let primary_after_hb = collect_all_text(rt, view::MAP_CONNECTION_PRIMARY_AGE_KEY);
+    assert!(
+        primary_after_hb.contains("18s ago"),
+        "delivery heartbeat must NOT refresh primary response age; got {primary_after_hb:?}"
+    );
+    let backup1_after_hb = collect_all_text(rt, &view::connection_backup_key("path-out-1-b1"));
+    assert!(
+        backup1_after_hb.contains("Validated 24s ago"),
+        "delivery heartbeat must NOT refresh backup validation age; got {backup1_after_hb:?}"
+    );
+
+    // Advance another 10 s + heartbeat -> still fresh (20 s total), ages now 28 s and 34 s.
+    rt.frame(10.0);
+    rt.update(|w, _| {
+        w.land_local_connectivity_heartbeat(LocalConnectivityHeartbeat { revision: 10 });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.network_map.snapshot().connectivity_stream_stale);
+    assert!(collect_all_text(rt, view::MAP_CONNECTION_PRIMARY_AGE_KEY).contains("28s ago"));
+    assert!(
+        collect_all_text(rt, &view::connection_backup_key("path-out-1-b1"))
+            .contains("Validated 34s ago")
+    );
+
+    // Now stop sending heartbeats and advance 30 s (DEFAULT_LOCAL_STREAM_STALE_AFTER).
+    // Live claims must be withdrawn immediately, Temporarily stale banner shown, saved pairings
+    // preserved, and a fresh resnapshot requested.
+    let _ = asked(&mut replies);
+    rt.frame(30.1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.network_map.snapshot().connectivity_stream_stale);
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 0);
+    assert!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .is_some(),
+        "saved pairings must stay visible while stream is temporarily stale"
+    );
+    let stale_text = collect_all_text(rt, view::MAP_STALE_NOTICE_KEY);
+    assert!(
+        stale_text.contains("Temporarily stale"),
+        "expected Temporarily stale notice, got {stale_text:?}"
+    );
+    let asks = asked(&mut replies);
+    assert!(
+        asks.iter()
+            .any(|a| matches!(a, Ask::Own(OwnRequest::ResnapshotLocalConnectivity))),
+        "30 s stall must request ResnapshotLocalConnectivity; got {asks:?}"
+    );
+}
+
+#[test]
+fn heartbeat_revision_gap_marks_stale_and_old_revisions_are_rejected() {
+    let mut opening = Opening::new().open();
+    let rt = &mut opening.rt;
+    let mut replies = running(rt);
+    crate::testing::pose(rt, "network-map-connection-inspector");
+    rt.frame(1.0 / 60.0);
+    let _ = asked(&mut replies);
+
+    // 1. Old heartbeat revision (9 < 10) is ignored and must NOT reset the 30 s stale timer.
+    rt.frame(20.0);
+    rt.update(|w, _| {
+        w.land_local_connectivity_heartbeat(LocalConnectivityHeartbeat { revision: 9 });
+    });
+    rt.frame(11.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.network_map.snapshot().connectivity_stream_stale,
+        "old heartbeat revision must not keep stream alive past 30 s"
+    );
+
+    // Recover via fresh snapshot at revision 15.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 15,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-15".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new("path-15", ServingPathKind::DirectQuic)),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::Idle,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.network_map.snapshot().connectivity_stream_stale);
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 1);
+    let _ = asked(&mut replies);
+
+    // 2. Forward revision gap heartbeat (17 > 15) immediately marks stale, withdraws live claims,
+    //    keeps saved pairings, and requests a fresh resnapshot.
+    rt.update(|w, _| {
+        w.land_local_connectivity_heartbeat(LocalConnectivityHeartbeat { revision: 17 });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.network_map.snapshot().connectivity_stream_stale);
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 0);
+    assert!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .is_some()
+    );
+    let asks = asked(&mut replies);
+    assert!(
+        asks.iter()
+            .any(|a| matches!(a, Ask::Own(OwnRequest::ResnapshotLocalConnectivity))),
+        "forward heartbeat revision gap must request ResnapshotLocalConnectivity; got {asks:?}"
+    );
+
+    // 3. Stale scene renders Temporarily stale banner cleanly.
+    crate::testing::pose(rt, "network-map-stale");
+    rt.frame(1.0 / 60.0);
+    assert!(collect_all_text(rt, view::MAP_STALE_NOTICE_KEY).contains("Temporarily stale"));
+}
+
+#[test]
+fn closed_one_window_and_two_window_runs_share_delivery_with_zero_extra_network_work() {
+    fn count_asks(asks: &[Ask]) -> (usize, usize, usize, usize) {
+        let mut subscribes = 0;
+        let mut unsubscribes = 0;
+        let mut passive_reads = 0;
+        let mut active_probes = 0;
+        for ask in asks {
+            match ask {
+                Ask::Own(OwnRequest::SubscribeLocalConnectivity) => subscribes += 1,
+                Ask::Own(OwnRequest::UnsubscribeLocalConnectivity) => unsubscribes += 1,
+                Ask::Own(OwnRequest::ReadPassiveServingDiagnostics { .. }) => passive_reads += 1,
+                Ask::Own(OwnRequest::CheckRemoteConnectivity { .. }) => active_probes += 1,
+                _ => {}
+            }
+        }
+        (subscribes, unsubscribes, passive_reads, active_probes)
+    }
+
+    let make_studio = || {
+        make_remote(
+            "Studio",
+            STUDIO_FP,
+            RemoteStatus::Available,
+            Some(operate_grant()),
+        )
+    };
+
+    // 1. Closed run: 0 subscriptions, 0 passive reads, 0 active probes over 3 s of injected clock.
+    let (mut closed_rt, mut closed_replies) = attach_with_pairings(vec![make_studio()], Vec::new());
+    let _ = asked(&mut closed_replies);
+    for _ in 0..3 {
+        closed_rt.frame(1.0);
+    }
+    assert_eq!(
+        count_asks(&asked(&mut closed_replies)),
+        (0, 0, 0, 0),
+        "closed map must perform zero subscriptions, passive reads, or network probes"
+    );
+
+    // 2. One-window run: 1 SubscribeLocalConnectivity, shared 1s passive reads, 0 active probes.
+    let (mut one_rt, mut one_replies) = attach_with_pairings(vec![make_studio()], Vec::new());
+    let _ = asked(&mut one_replies);
+    press(&mut one_rt, NETWORK_MAP_BUTTON_KEY);
+    let open_asks = asked(&mut one_replies);
+    let (sub_1, unsub_1, _, probes_1) = count_asks(&open_asks);
+    assert_eq!(sub_1, 1, "one-window open subscribes exactly once");
+    assert_eq!(unsub_1, 0);
+    assert_eq!(probes_1, 0, "opening map must never probe or dial");
+    for _ in 0..3 {
+        one_rt.frame(1.0);
+    }
+    let (_, _, one_window_reads, one_window_probes) = count_asks(&asked(&mut one_replies));
+    assert_eq!(one_window_probes, 0);
+    assert!(
+        one_window_reads >= 2,
+        "one-window run drives shared 1s passive sampler"
+    );
+
+    // 3. Two-window run (in-place + detached): opening the 2nd window MUST NOT send a second
+    //    SubscribeLocalConnectivity or duplicate ReadPassiveServingDiagnostics, and MUST keep the
+    //    exact same shared 1s sampler cadence and zero active probes.
+    let (mut two_rt, mut two_replies) = attach_with_pairings(vec![make_studio()], Vec::new());
+    let _ = asked(&mut two_replies);
+    press(&mut two_rt, NETWORK_MAP_BUTTON_KEY);
+    let _ = asked(&mut two_replies);
+
+    // Open a detached second map window while the in-place map is already open.
+    two_rt.update(|w, tx| {
+        w.open_network_map_window(&MapTarget::InPlace, tx);
+    });
+    two_rt.frame(1.0 / 60.0);
+    let detached_keys = two_rt.state.network_map.detached_keys();
+    assert_eq!(detached_keys.len(), 1, "second map window opens");
+    let second_open_asks = asked(&mut two_replies);
+    assert_eq!(
+        count_asks(&second_open_asks),
+        (0, 0, 0, 0),
+        "opening a second map window must share the active subscription without duplicate requests; got {second_open_asks:?}"
+    );
+
+    for _ in 0..3 {
+        two_rt.frame(1.0);
+    }
+    let (two_subs, two_unsubs, two_window_reads, two_window_probes) =
+        count_asks(&asked(&mut two_replies));
+    assert_eq!(two_subs, 0);
+    assert_eq!(two_unsubs, 0);
+    assert_eq!(two_window_probes, 0);
+    assert_eq!(
+        two_window_reads, one_window_reads,
+        "two-window run must share the exact same sampler cadence as one-window run"
+    );
+
+    // Closing the in-place window while the detached window remains open MUST NOT unsubscribe yet.
+    press(&mut two_rt, NETWORK_MAP_BUTTON_KEY);
+    let after_first_close = asked(&mut two_replies);
+    assert_eq!(
+        count_asks(&after_first_close).1,
+        0,
+        "closing first window while second remains open must keep shared delivery alive"
+    );
+
+    // Closing the last (detached) window MUST unsubscribe immediately.
+    let key = detached_keys[0].clone();
+    two_rt.update(|w, _| {
+        w.network_map.close_detached(&key);
+        w.sync_local_connectivity_subscription();
+    });
+    let after_last_close = asked(&mut two_replies);
+    assert_eq!(
+        count_asks(&after_last_close).1,
+        1,
+        "closing the last map window must unsubscribe immediately"
+    );
+}
+
+#[test]
+fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_revision_after_drop() {
+    let mut opening = Opening::new().open();
+    let rt = &mut opening.rt;
+    let mut replies = running(rt);
+    crate::testing::pose(rt, "network-map-connection-inspector");
+    rt.frame(1.0 / 60.0);
+    let _ = asked(&mut replies);
+
+    // 1. Simulate 1 s passive LAN discovery polls arriving with `local_snapshot: Some(...)`
+    //    every 5 s while the SSE stream is completely silent (no SSE snapshots or heartbeats).
+    //    Those unrelated 1 s polls MUST NOT reset SSE stream progress or prevent 30 s staleness.
+    for tick in 1..=6u64 {
+        rt.frame(5.0);
+        rt.update(|w, _| {
+            w.land_passive_serving_diagnostics(
+                Some(tick),
+                Some(tick),
+                PassiveStandingUpdate::Unchanged,
+                Vec::new(),
+            );
+            w.land_passive_local_snapshot_fallback(LocalConnectivitySnapshot {
+                server_epoch: 1,
+                revision: 10,
+                connections: Vec::new(),
+                remotes: Vec::new(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.network_map.snapshot().connectivity_stream_stale,
+        "stalled SSE stream must go stale after 30 s even while 1 s passive polls keep arriving"
+    );
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 0);
+    let asks = asked(&mut replies);
+    assert!(
+        asks.iter()
+            .any(|a| matches!(a, Ask::Own(OwnRequest::ResnapshotLocalConnectivity))),
+        "stalled SSE stream must request ResnapshotLocalConnectivity"
+    );
+
+    // 2. While stale after stream loss on the SAME server_epoch (1), a delayed older reply
+    //    (revision 9 < 10) MUST BE REJECTED rather than clearing staleness!
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 9,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-stale".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new("path-old", ServingPathKind::DirectQuic)),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::Idle,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.network_map.snapshot().connectivity_stream_stale,
+        "delayed older revision after stream loss must be rejected and leave stream stale"
+    );
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 0);
+
+    // 3. A fresh resnapshot at revision >= 10 on the same server_epoch IS accepted and
+    //    restores live observations cleanly.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 10,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-in-missing-backups".to_owned(),
+                direction: ConnectionDirection::Incoming,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: None,
+                peer_id: Some(STUDIO_FP.to_owned()),
+                primary: Some(PathInstance::new("path-in-10", ServingPathKind::DirectTcp)),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Incomplete,
+                work_state: ConnectionWorkState::Idle,
+                subscriptions: Vec::new(),
+                missing_evidence: vec![shaman_protocol::MissingConnectionEvidence::Backups],
+            }],
+            remotes: Vec::new(),
+        });
+    });
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::Connection {
+                    fingerprint: STUDIO_FP.to_owned(),
+                    direction: ConnectionDirection::Incoming,
+                    pairing_key: STUDIO_FP.to_owned(),
+                    connection_id: "conn-in-missing-backups".to_owned(),
+                },
+                &snap,
+            );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.network_map.snapshot().connectivity_stream_stale);
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 1);
+    let inspector_text = collect_all_text(rt, view::MAP_INSPECTOR_KEY);
+    assert!(
+        inspector_text.contains("Backup evidence unavailable"),
+        "incoming connection with MissingConnectionEvidence::Backups must not falsely claim 'No known backups'; got {inspector_text:?}"
+    );
 }
