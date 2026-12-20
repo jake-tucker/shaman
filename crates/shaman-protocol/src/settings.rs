@@ -380,7 +380,7 @@ pub enum SettingChoiceSurface {
     /// by the Setting, so the panel hosts it for any Setting holding a list of
     /// strings.
     TextList(TextListSettingChoice),
-    /// An editor for several lines of text, held to a length and saved as one
+    /// An editor for one or more lines of text, held to a length and saved as one
     /// pin. Like the numeric and list editors it is declared whole by the
     /// Setting, so a surface hosts it for any Setting holding text.
     Text(TextSettingChoice),
@@ -394,6 +394,7 @@ pub struct TextSettingChoice {
     label: &'static str,
     placeholder: &'static str,
     max_chars: usize,
+    single_line: bool,
     seed: fn(&EffectiveSettings) -> String,
     pin: fn(String) -> SettingMutation,
     /// What is said quietly beside the text where `settings` leave it without
@@ -413,6 +414,7 @@ impl TextSettingChoice {
             label,
             placeholder,
             max_chars,
+            single_line: false,
             seed,
             pin,
             inactive: |_| None,
@@ -453,14 +455,34 @@ impl TextSettingChoice {
         (self.inactive)(settings)
     }
 
-    /// `text` as the Setting holds it: its lines broken alike whichever
-    /// platform wrote them, and no control character but those and tabs.
+    /// Whether Enter saves instead of inserting a line break.
+    pub fn single_line(self) -> bool {
+        self.single_line
+    }
+
+    /// Normalize a complete value only after editing, so typing a space keeps it.
     pub fn normalized(self, text: &str) -> String {
-        text.replace("\r\n", "\n")
+        let clean = self.clean_input(text);
+        if self.single_line {
+            crate::one_line_description(&clean)
+        } else {
+            clean
+        }
+    }
+
+    /// Normalize pasted line endings and strip control characters.
+    pub fn clean_input(self, text: &str) -> String {
+        let clean: String = text
+            .replace("\r\n", "\n")
             .replace('\r', "\n")
             .chars()
             .filter(|character| matches!(character, '\n' | '\t') || !character.is_control())
-            .collect()
+            .collect();
+        if self.single_line {
+            clean.replace(['\n', '\t'], " ")
+        } else {
+            clean
+        }
     }
 
     /// How many characters of the most it may hold `text` runs to, as the
@@ -505,6 +527,19 @@ fn grouped(count: usize) -> String {
     }
     grouped
 }
+
+pub const MAX_SERVER_DESCRIPTION_CHARS: usize = 300;
+
+const SERVER_DESCRIPTION_TEXT: TextSettingChoice = TextSettingChoice {
+    single_line: true,
+    ..TextSettingChoice::new(
+        "Server description",
+        "Describe this machine",
+        MAX_SERVER_DESCRIPTION_CHARS,
+        |settings| settings.server.description.clone(),
+        |text| SettingMutation::ServerDescription { value: Some(text) },
+    )
+};
 
 /// The user's own writing instructions' text.
 pub const WRITING_STYLE_INSTRUCTIONS_TEXT: TextSettingChoice = TextSettingChoice::new(
@@ -1168,6 +1203,10 @@ impl SettingDescriptor {
             return None;
         };
         Some(match self.chosen_at() {
+            Some(SettingChoiceSurface::Text(text)) if text.single_line() => Cow::Owned(format!(
+                "{accepts} (at most {}), or an empty string to clear",
+                text.most()
+            )),
             Some(SettingChoiceSurface::Text(text)) => {
                 Cow::Owned(format!("{accepts} of at most {}", text.most()))
             }
@@ -3010,7 +3049,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
             named: &[],
-            accepts: "a short one-line description (at most 300 characters), or an empty string to clear",
+            accepts: "a short one-line description",
             spell: |settings| {
                 if settings.server.description.is_empty() {
                     "none".to_owned()
@@ -3018,7 +3057,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     settings.server.description.clone()
                 }
             },
-            chosen_at: None,
+            chosen_at: Some(SettingChoiceSurface::Text(SERVER_DESCRIPTION_TEXT)),
         },
         reset: SettingMutation::ServerDescription { value: None },
     },

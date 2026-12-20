@@ -8113,6 +8113,28 @@ impl Application {
         }
     }
 
+    /// Settings opens the peer list passively. Both routes check the local
+    /// identity before preparing an invite, including a replacement.
+    fn start_serve_action(&mut self, action: IdentityUse) -> ApplicationTransition {
+        if let Some(refused) = self
+            .state
+            .model
+            .identity_standing()
+            .filter(|standing| standing.release_build)
+            .and_then(|standing| standing.runtime_permanent_failure.clone())
+        {
+            self.state
+                .open_identity_problem(Some(Box::new(refused)), action);
+            ApplicationTransition::Continue
+        } else if self.state.needs_first_use_identity() {
+            self.state
+                .begin_first_use_identity_probe(RequestingOverlay::Serve, action);
+            ApplicationTransition::BeginFirstUseIdentity { follow: None }
+        } else {
+            self.use_identity_again(action)
+        }
+    }
+
     /// Tries again the use of the identity key `interrupted` names, now its
     /// problem is put right: the reader lands where they were going.
     fn use_identity_again(&mut self, interrupted: IdentityUse) -> ApplicationTransition {
@@ -12326,35 +12348,21 @@ impl Application {
                 if self.state.settings_panel.is_open() {
                     return Ok(ApplicationTransition::Continue);
                 }
-                // A key the hardware refused for good while a release build
-                // ran is what its Notice sends the reader here to recover
-                // from, so recovery is offered first, over the view.
-                let refused = self
-                    .state
-                    .model
-                    .identity_standing()
-                    .filter(|standing| standing.release_build)
-                    .and_then(|standing| standing.runtime_permanent_failure.clone());
-                if let Some(refused) = refused {
-                    self.state
-                        .open_identity_problem(Some(Box::new(refused)), IdentityUse::OpenServe);
-                } else if self.state.needs_first_use_identity() {
-                    self.state.begin_first_use_identity_probe(
-                        RequestingOverlay::Serve,
-                        IdentityUse::OpenServe,
-                    );
-                    return Ok(ApplicationTransition::BeginFirstUseIdentity { follow: None });
-                }
-                Ok(ApplicationTransition::Continue)
+                Ok(self.start_serve_action(IdentityUse::OpenServe))
             }
-            // Only where the view is what the reader is looking at: an Invite
-            // already being begun goes on.
-            SemanticCommandId::ServeIssueInvite => {
+            SemanticCommandId::ServeIssueInvite | SemanticCommandId::ServeRegenerateInvite => {
                 if self.serve_input_mode() != Some(ServeInputMode::Peers) {
                     return Ok(ApplicationTransition::Continue);
                 }
-                let request = self.state.begin_invite();
-                Ok(ApplicationTransition::BeginServing { request })
+                if matches!(command, SemanticCommandId::ServeRegenerateInvite)
+                    && !self
+                        .state
+                        .serve_overlay
+                        .is_invite_stale(self.state.serve_ways())
+                {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                Ok(self.start_serve_action(IdentityUse::Serve))
             }
             SemanticCommandId::ServeInviteGrant => {
                 if matches!(self.serve_input_mode(), Some(ServeInputMode::Ways(_))) {
@@ -12448,20 +12456,6 @@ impl Application {
                     self.state.serve_peer_details_open = !self.state.serve_peer_details_open;
                 }
                 Ok(ApplicationTransition::Continue)
-            }
-            SemanticCommandId::ServeRegenerateInvite => {
-                if self.serve_input_mode() != Some(ServeInputMode::Peers) {
-                    return Ok(ApplicationTransition::Continue);
-                }
-                let stale = self
-                    .state
-                    .serve_overlay
-                    .is_invite_stale(self.state.serve_ways());
-                if !stale {
-                    return Ok(ApplicationTransition::Continue);
-                }
-                let request = self.state.begin_invite();
-                Ok(ApplicationTransition::BeginServing { request })
             }
             SemanticCommandId::ConnectToggleRemoteDetails => {
                 if matches!(

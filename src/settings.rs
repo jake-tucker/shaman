@@ -557,7 +557,7 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             outside_edit: OutsideEdit::Followed,
             apply: |settings, value| match value.as_str() {
                 Some(raw) => {
-                    const MAX_SERVER_DESCRIPTION_CHARS: usize = 300;
+                    use crate::protocol::settings::MAX_SERVER_DESCRIPTION_CHARS;
                     let normalized = crate::protocol::one_line_description(raw);
                     if normalized.chars().count() > MAX_SERVER_DESCRIPTION_CHARS {
                         return Applied::Refused;

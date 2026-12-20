@@ -78,7 +78,11 @@ impl TextEditor {
         self.choice.label()
     }
 
-    /// How long the text is against the most it may be: `12 / 2,000`.
+    pub(super) fn single_line(&self) -> bool {
+        self.choice.single_line()
+    }
+
+    /// How long the text is against the most it may be.
     pub(super) fn counter(&self) -> String {
         self.choice.counter(&self.text)
     }
@@ -124,7 +128,7 @@ impl TextEditor {
     /// Puts `text` where the caret stands, its lines broken alike whichever
     /// platform wrote them, and the caret after it.
     pub(super) fn insert(&mut self, text: &str) {
-        let text = self.choice.normalized(text);
+        let text = self.choice.clean_input(text);
         self.text.insert_str(self.cursor, &text);
         self.cursor += text.len();
         self.edited();

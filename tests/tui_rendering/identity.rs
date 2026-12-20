@@ -56,7 +56,7 @@ fn prose(application: &Application) -> String {
 
 /// What the identity modal says, read inside its box alone with its wrapped
 /// Rows joined, or nothing where it is not drawn.
-fn modal_prose(application: &Application) -> String {
+pub(super) fn modal_prose(application: &Application) -> String {
     let rows = rendered_application_rows_at(application, 160, 30)
         .into_iter()
         .map(|row| row.chars().collect::<Vec<_>>())
@@ -99,7 +99,7 @@ fn software(tier: SoftwareFallbackTier, hardware_available: bool) -> IdentityBac
     }
 }
 
-fn standing(backing: IdentityBacking) -> IdentityStanding {
+pub(super) fn standing(backing: IdentityBacking) -> IdentityStanding {
     IdentityStanding {
         backing,
         allow_software: None,
@@ -117,7 +117,7 @@ fn standing(backing: IdentityBacking) -> IdentityStanding {
     }
 }
 
-fn problem(disposition: IdentityProblemDisposition) -> IdentityKeyProblem {
+pub(super) fn problem(disposition: IdentityProblemDisposition) -> IdentityKeyProblem {
     IdentityKeyProblem {
         disposition,
         hardware_backend: Some("TPM 2.0".to_owned()),
@@ -127,7 +127,7 @@ fn problem(disposition: IdentityProblemDisposition) -> IdentityKeyProblem {
     }
 }
 
-fn hear(application: &mut Application, standing: IdentityStanding) {
+pub(super) fn hear(application: &mut Application, standing: IdentityStanding) {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::IdentityStanding(
             standing,

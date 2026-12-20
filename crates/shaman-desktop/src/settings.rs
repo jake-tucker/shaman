@@ -3236,7 +3236,8 @@ fn group_content(
         .child(
             text(if group == SettingGroup::RemoteAccess {
                 format!(
-                    "Remote access · {}",
+                    "{} · {}",
+                    group.label(),
                     shaman_client_model::settings::local_machine_label(window.model.settings())
                 )
             } else {

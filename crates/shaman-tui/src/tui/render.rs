@@ -3289,7 +3289,11 @@ fn render_text_editor(
     lines.push(Line::styled(truncate_to_width(said, width), style));
     lines.push(Line::styled(
         truncate_to_width(
-            "Enter save · Shift+Enter or Ctrl+J new line · Esc cancel",
+            if editor.single_line() {
+                "Enter save · Esc cancel"
+            } else {
+                "Enter save · Shift+Enter or Ctrl+J new line · Esc cancel"
+            },
             width,
         ),
         theme.text.subdued,
