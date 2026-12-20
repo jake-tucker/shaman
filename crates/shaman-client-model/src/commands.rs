@@ -1426,6 +1426,9 @@ pub struct ToggleTitles {
 pub struct ListedCommand {
     /// The group this command stands in.
     pub group: CommandGroup,
+    /// A command may have a slash name in both clients but be listed
+    /// only in the terminal, where no window menu offers it.
+    terminal_only: bool,
     /// Where the command's act undoes itself, the two titles it alternates
     /// between; the model says which holds right now. `None` where the command
     /// keeps one fixed title.
@@ -1447,10 +1450,18 @@ impl ListedCommand {
     pub const fn in_group(group: CommandGroup) -> Self {
         Self {
             group,
+            terminal_only: false,
             toggle_titles: None,
             window_title: None,
             search_aliases: &[],
             opens_picker: false,
+        }
+    }
+
+    const fn terminal(group: CommandGroup) -> Self {
+        Self {
+            terminal_only: true,
+            ..Self::in_group(group)
         }
     }
 
@@ -1668,9 +1679,13 @@ pub fn descriptors() -> impl Iterator<Item = &'static SemanticCommandDescriptor>
         .chain(NUMERIC_INSERT_COMMANDS.iter())
 }
 
-/// Every listed Semantic Command, in the order the Command Palette and the
-/// macOS menu bar present them: Session, Workspace, Agent, View, and App.
+/// The desktop palette and menu bar's catalog, in presentation order.
 pub fn listed_commands() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
+    all_listings().filter(|command| command.listed.is_some_and(|listing| !listing.terminal_only))
+}
+
+/// All listed commands, including entries listed only in the terminal.
+pub(crate) fn all_listings() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {
     LISTED_ORDER.iter().map(|&id| descriptor(id))
 }
 

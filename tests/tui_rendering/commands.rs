@@ -1090,7 +1090,7 @@ fn palette_deletion_confirms_the_open_session_and_escape_keeps_the_draft() {
     let mut app = Application::new(workspace.path(), Default::default());
     let (id, _) = enter_session(&mut app, workspace.path());
     type_terminal_text(&mut app, "keep this");
-    for confirm in [false, true] {
+    for attempt in 0..3 {
         invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
         type_terminal_text(&mut app, "delete session");
         assert_eq!(
@@ -1099,17 +1099,26 @@ fn palette_deletion_confirms_the_open_session_and_escape_keeps_the_draft() {
         );
         let frame = rendered_application_rows(&app).join("\n");
         assert!(frame.contains("Delete session?"), "{frame}");
-        if confirm {
+        if attempt == 2 {
             assert_eq!(
                 key(&mut app, KeyCode::Enter),
                 ApplicationTransition::DeleteSession(SessionReference::new(Outlook::Local, id))
             );
         } else {
-            key(&mut app, KeyCode::Esc);
+            if attempt == 0 {
+                key(&mut app, KeyCode::Esc);
+            } else {
+                app.handle_terminal_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char('x'),
+                    KeyModifiers::CONTROL,
+                )))
+                .unwrap();
+                key(&mut app, KeyCode::Char('/'));
+            }
+            let frame = rendered_application_rows(&app).join("\n");
             assert!(
-                rendered_application_rows(&app)
-                    .join("\n")
-                    .contains("keep this")
+                frame.contains("keep this") && !frame.contains("Delete session?"),
+                "{frame}"
             );
         }
     }

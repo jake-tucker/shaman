@@ -32,6 +32,8 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::QueuedPromptsOpen,
     SemanticCommandId::ApprovalOpen,
     SemanticCommandId::SubagentBrowse,
+    SemanticCommandId::QuestionnaireOpen,
+    SemanticCommandId::VisualSaveHtml,
     // Workspace
     SemanticCommandId::WorkspaceList,
     SemanticCommandId::WorkspaceBrowse,
@@ -47,6 +49,8 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::ModelList,
     SemanticCommandId::ModelOptionReasoningCycle,
     SemanticCommandId::ApprovalPostureCycle,
+    SemanticCommandId::ApprovalPostureOpen,
+    SemanticCommandId::ModelOptions,
     // View
     SemanticCommandId::CommandPaletteOpen,
     SemanticCommandId::SidebarToggle,
@@ -58,6 +62,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::TranscriptFoldsToggle,
     SemanticCommandId::TranscriptGroupsToggle,
     SemanticCommandId::ComposerPasteExpand,
+    SemanticCommandId::ThemeList,
     // App
     SemanticCommandId::SettingsOpen,
     SemanticCommandId::UpdateOpen,
@@ -67,20 +72,10 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::RemoteRetry,
     SemanticCommandId::ServerRestart,
     SemanticCommandId::ApplicationExit,
-];
-
-/// Additional entries in the terminal's palette. Some are available by
-/// slash command in both clients but have no desktop palette or menu entry.
-pub(crate) const TERMINAL_LISTINGS: &[(SemanticCommandId, CommandGroup)] = &[
-    (SemanticCommandId::QuestionnaireOpen, CommandGroup::Session),
-    (SemanticCommandId::VisualSaveHtml, CommandGroup::Session),
-    (SemanticCommandId::ApprovalPostureOpen, CommandGroup::Agent),
-    (SemanticCommandId::ModelOptions, CommandGroup::Agent),
-    (SemanticCommandId::ThemeList, CommandGroup::View),
-    (SemanticCommandId::ConnectOpen, CommandGroup::App),
-    (SemanticCommandId::PairOpen, CommandGroup::App),
-    (SemanticCommandId::ServeOpen, CommandGroup::App),
-    (SemanticCommandId::RelayOpen, CommandGroup::App),
+    SemanticCommandId::ConnectOpen,
+    SemanticCommandId::PairOpen,
+    SemanticCommandId::ServeOpen,
+    SemanticCommandId::RelayOpen,
 ];
 
 const fn numeric_insert_descriptor(
@@ -262,7 +257,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Origin,
         description: "Choose every provider-native approval posture value or follow settings",
         only: None,
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::Agent)),
         slash: Some(SlashCommand {
             name: "posture",
             aliases: &["approvals"],
@@ -534,7 +529,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Origin,
         description: "Open the structured answer panel",
         only: None,
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::Session)),
         slash: Some(SlashCommand {
             name: "questions",
             aliases: &["answer"],
@@ -690,7 +685,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Client,
         description: "Search and preview themes",
         only: Some(ClientKind::Tui),
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::View)),
         slash: Some(SlashCommand {
             name: "themes",
             aliases: &["theme"],
@@ -729,7 +724,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Origin,
         description: "Configure the current model's options",
         only: None,
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::Agent)),
         slash: Some(SlashCommand {
             name: "options",
             aliases: &["variants"],
@@ -2539,7 +2534,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Client,
         description: "Turn the outlook toward a paired remote or Local",
         only: Some(ClientKind::Tui),
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::App)),
         slash: Some(SlashCommand {
             name: "connect",
             aliases: &[],
@@ -2555,7 +2550,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Client,
         description: "Find your machines at your relays, or redeem an invite from another",
         only: Some(ClientKind::Tui),
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::App)),
         slash: Some(SlashCommand {
             name: "pair",
             aliases: &[],
@@ -2811,7 +2806,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Client,
         description: "Manage the peers paired with this machine and issue an invite",
         only: Some(ClientKind::Tui),
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::App)),
         slash: Some(SlashCommand {
             name: "serve",
             aliases: &["peers"],
@@ -3381,7 +3376,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Client,
         description: "List this server's relays, add one, log in there, or remove one",
         only: Some(ClientKind::Tui),
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::App)),
         slash: Some(SlashCommand {
             name: "relay",
             aliases: &[],
@@ -4149,7 +4144,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Origin,
         description: "Export a published visual from the open session as a standalone HTML file",
         only: None,
-        listed: None,
+        listed: Some(ListedCommand::terminal(CommandGroup::Session)),
         slash: Some(SlashCommand {
             name: "export-visual",
             aliases: &["export"],

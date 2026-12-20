@@ -651,6 +651,7 @@ pub struct TuiState {
     pub(super) model_picker: ModelPicker,
     pub(super) approval_posture_picker: ApprovalPosturePicker,
     pub(super) palette: palette::TerminalPalette,
+    pub(super) confirm_delete: Option<SessionReference>,
     pub(super) theme_picker: ThemePicker,
     pub(super) session_picker: SessionPicker,
     pub(super) workspace_picker: WorkspacePickerView,
@@ -902,6 +903,7 @@ impl TuiState {
             model_picker: ModelPicker::default(),
             approval_posture_picker: ApprovalPosturePicker::default(),
             palette: palette::TerminalPalette::default(),
+            confirm_delete: None,
             theme_picker: ThemePicker::default(),
             session_picker: SessionPicker::new(workspace.clone()),
             workspace_picker: WorkspacePickerView::default(),
@@ -1120,7 +1122,7 @@ impl TuiState {
     /// What the TUI's own surfaces give up as the main view leaves a Session,
     /// once the model has left it.
     fn leave_route_surfaces(&mut self) {
-        self.model.command_palette_mut().close();
+        self.close_palette();
         self.text_selection.set(None);
         self.composers_mut().clear_selections();
         self.left_press = None;
@@ -1497,6 +1499,13 @@ impl TuiState {
         self.pending_workspace_resolutions
             .remove(&surface)
             .is_some()
+    }
+
+    fn clear_submitted_draft(&mut self, submitted: Option<DraftKey>) {
+        if let Some(key) = submitted {
+            self.composers_mut().clear(key);
+            self.sync_composer_completion();
+        }
     }
 
     pub(super) fn sync_composer_completion(&mut self) {
@@ -3943,7 +3952,7 @@ impl TuiState {
     /// opened over it, and the row it stands on goes on saying which row it
     /// acts upon.
     pub(super) fn overlay_owns_input(&self) -> bool {
-        self.model.command_palette().is_open()
+        self.palette_visible()
             || self.metrics_view.is_open()
             || self.identity_modal.is_open()
             || self.update.is_open()
@@ -6107,9 +6116,7 @@ impl Application {
             self.state.questionnaires.hide();
             return;
         }
-        if self.state.model.command_palette().is_open()
-            || self.state.surface_above_interventions().is_some()
-        {
+        if self.state.palette_visible() || self.state.surface_above_interventions().is_some() {
             return;
         }
         // An arrival waits rather than replacing work already in progress.
@@ -7943,12 +7950,7 @@ impl Application {
                     | CommandId::SubmitQueue
                     | CommandId::SelectSession
                     | CommandId::SelectModel
-                    | CommandId::InvokeSemantic(
-                        SemanticCommandId::SessionList
-                            | SemanticCommandId::SessionNew
-                            | SemanticCommandId::SessionSidekick
-                            | SemanticCommandId::ModelOptionsApply
-                    )
+                    | CommandId::InvokeSemantic(SemanticCommandId::ModelOptionsApply)
             ),
         }
     }
@@ -8226,6 +8228,17 @@ impl Application {
     fn command_availability(&self, command: SemanticCommandId) -> CommandAvailability {
         self.state
             .with_availability(|context| self.state.model.command_availability(command, context))
+    }
+
+    fn refuse_pending_selection(&mut self, command: SemanticCommandId) -> bool {
+        self.state.model.selection_update_pending()
+            && matches!(
+                command,
+                SemanticCommandId::SessionList
+                    | SemanticCommandId::SessionNew
+                    | SemanticCommandId::SessionSidekick
+            )
+            && self.refuse_if_unavailable(command)
     }
 
     /// Refuses `command` on the composer line with the shared model's sentence
@@ -9584,14 +9597,7 @@ impl Application {
         };
         match confirmation {
             CompletionConfirmation::InvokeSemantic(command) => {
-                if self.state.model.selection_update_pending()
-                    && matches!(
-                        command,
-                        SemanticCommandId::SessionList
-                            | SemanticCommandId::SessionNew
-                            | SemanticCommandId::SessionSidekick
-                    )
-                {
+                if self.refuse_pending_selection(command) {
                     return Ok(ApplicationTransition::Continue);
                 }
                 let key = self.state.composer_key();
@@ -11668,14 +11674,10 @@ impl Application {
         if self.refuse_if_not_allowed(command, &invocation.subject) {
             return Ok(ApplicationTransition::Continue);
         }
-        if self.state.model.selection_update_pending()
-            && match command {
-                SemanticCommandId::SessionList
-                | SemanticCommandId::SessionNew
-                | SemanticCommandId::SessionSidekick => true,
-                SemanticCommandId::DirectoryBrowserChoose => self.state.browser_choice_lands(),
-                _ => false,
-            }
+        if self.refuse_pending_selection(command)
+            || (command == SemanticCommandId::DirectoryBrowserChoose
+                && self.state.model.selection_update_pending()
+                && self.state.browser_choice_lands())
         {
             return Ok(ApplicationTransition::Continue);
         }
@@ -13244,9 +13246,8 @@ impl Application {
                 } else {
                     self.state.model.unwatch_pull_request()
                 };
-                if asked && let Some(key) = submitted {
-                    self.state.composers_mut().clear(key);
-                    self.state.sync_composer_completion();
+                if asked {
+                    self.state.clear_submitted_draft(submitted);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -13271,10 +13272,7 @@ impl Application {
                     _ => None,
                 };
                 self.open_pull_request_checkout(reference);
-                if let Some(key) = submitted {
-                    self.state.composers_mut().clear(key);
-                    self.state.sync_composer_completion();
-                }
+                self.state.clear_submitted_draft(submitted);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::LandingIssueDetach => {
@@ -15167,19 +15165,20 @@ impl Application {
     /// Translates a terminal event through the active input mode. `None` means
     /// the event changes nothing, so callers can skip redrawing.
     pub fn command_for_terminal_input(&self, event: InputEvent) -> Option<CommandId> {
-        // While an apply is watched its overlay covers the whole frame, and
-        // only leaving reaches past it.
-        if self.state.model.update().applying_overlay().is_some() {
-            return super::keymap::command_for_applying_overlay_event(event);
+        if self.state.model.update().applying_overlay().is_some()
+            || self.state.reconnect_overlay_visible()
+        {
+            return super::keymap::command_for_blocking_overlay_event(event);
         }
         if let InputEvent::Key(key) = &event
-            && palette::opens(*key)
+            && key.kind == KeyEventKind::Press
+            && super::commands::is_palette_key(*key)
         {
             return Some(CommandId::InvokeSemantic(
                 SemanticCommandId::CommandPaletteOpen,
             ));
         }
-        if self.state.model.command_palette().is_open() {
+        if self.state.palette_visible() {
             return self.state.palette_input(event);
         }
         self.refresh_text_selection();
@@ -15666,7 +15665,7 @@ impl Application {
     /// Moves Row Focus onto the entry drawn under the pointer in the list the
     /// pointer drives, answering whether it moved.
     fn point_at(&mut self, position: Position) -> bool {
-        if self.state.model.command_palette().is_open() {
+        if self.state.palette_visible() {
             return false;
         }
         match self.state.pointer_list() {

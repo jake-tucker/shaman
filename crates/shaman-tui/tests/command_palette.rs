@@ -154,3 +154,42 @@ fn wheel_and_click_use_only_the_drawn_palette() {
     );
     assert!(!screen(&app).contains("Command palette"));
 }
+
+#[test]
+fn clicking_a_disabled_row_selects_it_to_explain_why_it_cannot_run() {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut app = Application::default();
+    fallback(&mut app);
+    let y = rows(&app, 80, 20)
+        .iter()
+        .position(|line| line.contains("Rename session"))
+        .unwrap() as u16;
+    mouse(&mut app, Down(Left), 16, y);
+    mouse(&mut app, Up(Left), 16, y);
+    let frame = screen(&app);
+    assert!(
+        frame.contains("› Rename session") && frame.contains("Open a session"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn very_short_terminals_keep_the_selection_visible() {
+    let mut app = Application::default();
+    fallback(&mut app);
+    type_terminal_text(&mut app, "rename");
+    for height in 1..5 {
+        assert!(
+            rows(&app, 44, height)
+                .join("\n")
+                .contains("Terminal too small")
+        );
+    }
+    for height in 5..=7 {
+        let frame = rows(&app, 44, height).join("\n");
+        assert!(
+            frame.contains("Rename session") && frame.contains("Open a session"),
+            "{height}: {frame}"
+        );
+    }
+}

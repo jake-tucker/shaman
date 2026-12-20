@@ -336,9 +336,8 @@ pub(super) fn command_for_update_event(event: InputEvent, confirming: bool) -> O
     Some(CommandId::InvokeSemantic(command))
 }
 
-/// The overlay an apply is watched through covers the whole frame and takes
-/// no key, save Ctrl+C, which leaves.
-pub(super) fn command_for_applying_overlay_event(event: InputEvent) -> Option<CommandId> {
+/// While applying an update or reconnecting, only Ctrl+C to leave is handled.
+pub(super) fn command_for_blocking_overlay_event(event: InputEvent) -> Option<CommandId> {
     match event {
         InputEvent::Key(key)
             if key.kind == KeyEventKind::Press

@@ -426,6 +426,15 @@ fn the_browser_opens_and_closes_by_its_command_its_chord_and_its_way_back() {
 }
 
 #[test]
+fn palette_shortcut_over_issues_leaves_the_next_key_to_issues() {
+    let mut desk = Desk::arrive();
+    desk.lead('/');
+    assert!(!desk.frame(WIDE).contains("Command palette"));
+    desk.press(KeyCode::Esc);
+    assert!(!desk.app.issues().is_open());
+}
+
+#[test]
 fn three_columns_hold_the_inbox_the_reader_and_the_inspector() {
     let mut desk = Desk::on_an_issue();
     let frame = desk.frame(WIDE);

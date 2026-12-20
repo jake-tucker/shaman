@@ -23,23 +23,19 @@ pub(in crate::tui) struct TerminalPalette {
     pub(in crate::tui) area: Cell<ratatui::layout::Rect>,
     pub(in crate::tui) targets: crate::tui::pointer_targets::PointerTargets<SemanticCommandId>,
     press: Option<Position>,
-    pub(in crate::tui) deleting: Option<SessionReference>,
-}
-
-/// Terminals can send either case with Shift, and macOS Command as Super.
-/// Leave plain Ctrl+P to the lists that use it for the previous row.
-pub(super) fn opens(key: KeyEvent) -> bool {
-    key.kind == KeyEventKind::Press
-        && matches!(key.code, KeyCode::Char('p' | 'P'))
-        && [KeyModifiers::CONTROL, KeyModifiers::SUPER]
-            .into_iter()
-            .any(|modifier| {
-                key.modifiers == modifier | KeyModifiers::SHIFT
-                    || key.code == KeyCode::Char('P') && key.modifiers == modifier
-            })
 }
 
 impl TuiState {
+    pub(in crate::tui) fn palette_visible(&self) -> bool {
+        self.model.command_palette().is_open() || self.confirm_delete.is_some()
+    }
+
+    pub(super) fn close_palette(&mut self) {
+        self.model.command_palette_mut().close();
+        self.confirm_delete = None;
+        self.palette = TerminalPalette::default();
+    }
+
     pub(super) fn palette_input(&self, event: InputEvent) -> Option<CommandId> {
         use crate::tui::{
             commands::{command_for_leader_key, is_leader},
@@ -52,16 +48,22 @@ impl TuiState {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => PaletteInput::Press(position),
                     MouseEventKind::Up(MouseButton::Left) => PaletteInput::Release(position),
-                    MouseEventKind::ScrollUp if self.palette.area.get().contains(position) => {
+                    MouseEventKind::ScrollUp
+                        if self.confirm_delete.is_none()
+                            && self.palette.area.get().contains(position) =>
+                    {
                         PaletteInput::Wheel(ScrollDirection::Up)
                     }
-                    MouseEventKind::ScrollDown if self.palette.area.get().contains(position) => {
+                    MouseEventKind::ScrollDown
+                        if self.confirm_delete.is_none()
+                            && self.palette.area.get().contains(position) =>
+                    {
                         PaletteInput::Wheel(ScrollDirection::Down)
                     }
                     _ => return None,
                 }
             }
-            InputEvent::Paste(_) if self.palette.deleting.is_some() => return None,
+            InputEvent::Paste(_) if self.confirm_delete.is_some() => return None,
             InputEvent::Paste(text) => PaletteInput::Edit(TextEdit::Insert(text)),
             InputEvent::Key(key) if key.kind == KeyEventKind::Press => {
                 if key.code == KeyCode::Esc
@@ -71,40 +73,43 @@ impl TuiState {
                 {
                     return Some(close);
                 }
-                if self.palette.deleting.is_some() {
-                    return (key.code == KeyCode::Enter && key.modifiers.is_empty()).then_some(
-                        CommandId::Palette(PaletteInput::Activate(
-                            SemanticCommandId::SessionDelete,
-                        )),
-                    );
-                }
-                if let Some(step) = match (key.code, key.modifiers) {
+                match (key.code, key.modifiers) {
+                    _ if is_leader(key) => PaletteInput::Leader,
+                    (KeyCode::Enter, KeyModifiers::NONE) if self.confirm_delete.is_some() => {
+                        PaletteInput::Activate(SemanticCommandId::SessionDelete)
+                    }
+                    _ if self.confirm_delete.is_some() => return None,
                     (KeyCode::Up, KeyModifiers::NONE)
-                    | (KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(PaletteInput::Step(-1)),
+                    | (KeyCode::Char('p'), KeyModifiers::CONTROL) => PaletteInput::Step(-1),
                     (KeyCode::Down, KeyModifiers::NONE)
-                    | (KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(PaletteInput::Step(1)),
-                    (KeyCode::PageUp, KeyModifiers::NONE) => Some(PaletteInput::Page(-1)),
-                    (KeyCode::PageDown, KeyModifiers::NONE) => Some(PaletteInput::Page(1)),
-                    _ => None,
-                } {
-                    step
-                } else if is_leader(key) {
-                    PaletteInput::Leader
-                } else if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-                    PaletteInput::Activate(self.model.active_palette_command(&self.palette_rows())?)
-                } else if !key
-                    .modifiers
-                    .intersects(KeyModifiers::SUPER | KeyModifiers::ALT)
-                {
-                    PaletteInput::Edit(text_edit(key)?)
-                } else {
-                    return None;
+                    | (KeyCode::Char('n'), KeyModifiers::CONTROL) => PaletteInput::Step(1),
+                    (KeyCode::PageUp, KeyModifiers::NONE) => PaletteInput::Page(-1),
+                    (KeyCode::PageDown, KeyModifiers::NONE) => PaletteInput::Page(1),
+                    (KeyCode::Enter, KeyModifiers::NONE) => PaletteInput::Activate(
+                        self.model.active_palette_command(&self.palette_rows())?,
+                    ),
+                    (_, modifiers)
+                        if !modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::ALT) =>
+                    {
+                        PaletteInput::Edit(text_edit(key)?)
+                    }
+                    _ => return None,
                 }
             }
             _ => return None,
         };
         Some(CommandId::Palette(command))
     }
+
+    pub(in crate::tui) fn can_confirm_delete(&self, target: &SessionReference) -> bool {
+        self.model.open().reference() == Some(target)
+            && self.with_availability(|ctx| {
+                self.model
+                    .command_availability(SemanticCommandId::SessionDelete, ctx)
+                    .is_available()
+            })
+    }
+
     pub(in crate::tui) fn with_availability<R>(
         &self,
         read: impl FnOnce(&AvailabilityContext<'_>) -> R,
@@ -143,8 +148,12 @@ impl TuiState {
     }
 
     pub(super) fn toggle_palette(&mut self) {
-        if self.model.command_palette().is_open() {
-            self.model.command_palette_mut().close();
+        if matches!(self.model.composer_mode(), ComposerMode::Leader) {
+            self.close_composer_mode();
+        }
+
+        if self.palette_visible() {
+            self.close_palette();
         } else if !self.reconnect_overlay_visible()
             && self.model.update().applying_overlay().is_none()
             && !self.approval_posture_picker.is_open()
@@ -157,9 +166,6 @@ impl TuiState {
                 ComposerMode::InterruptConfirmation { .. }
             )
         {
-            if matches!(self.model.composer_mode(), ComposerMode::Leader) {
-                self.close_composer_mode();
-            }
             self.palette = TerminalPalette::default();
             self.palette.window.open();
             self.model.command_palette_mut().open();
@@ -170,7 +176,7 @@ impl TuiState {
 impl Application {
     pub(super) fn handle_palette(&mut self, input: PaletteInput) -> Result<ApplicationTransition> {
         let state = &mut self.state;
-        if !state.model.command_palette().is_open() {
+        if !state.palette_visible() {
             return Ok(ApplicationTransition::Continue);
         }
         state.palette.leader = false;
@@ -182,11 +188,11 @@ impl Application {
                 };
                 let area = state.palette.area.get();
                 if !area.contains(position) && !area.contains(start) {
-                    state.model.command_palette_mut().close();
+                    state.close_palette();
                 } else if let Some(id) = state.palette.targets.at(position)
                     && state.palette.targets.at(start) == Some(id)
                 {
-                    return self.handle_palette(PaletteInput::Activate(id));
+                    return self.activate_palette_command(id);
                 }
             }
             PaletteInput::Wheel(direction) => {
@@ -242,39 +248,42 @@ impl Application {
                         plain.len()
                     });
             }
-            PaletteInput::Activate(id) => {
-                // Recheck availability against the live session even when the
-                // pointer named an entry drawn before the last server event.
-                if state.palette_rows().iter().any(
-                    |row| matches!(row,PaletteRow::Command(cmd) if cmd.id==id&&!cmd.is_dimmed()),
-                ) {
-                    if id == SemanticCommandId::SessionDelete {
-                        let Some(open) = state.model.open().reference().cloned() else {
-                            return Ok(ApplicationTransition::Continue);
-                        };
-                        if let Some(target) = state.palette.deleting.take() {
-                            state.model.command_palette_mut().close();
-                            if target == open {
-                                return self.invoke_semantic(id.on_session(target));
-                            }
-                        } else {
-                            state.palette.deleting = Some(open);
-                            state.palette.targets.forget();
-                        }
-                    } else {
-                        state.model.command_palette_mut().close();
-                        let id = if id == SemanticCommandId::SessionSettle
-                            && state.model.open_session_is_settled()
-                        {
-                            SemanticCommandId::SessionUnsettle
-                        } else {
-                            id
-                        };
-                        return self.invoke_semantic(id);
-                    }
-                }
-            }
+            PaletteInput::Activate(id) => return self.activate_palette_command(id),
         }
         Ok(ApplicationTransition::Continue)
+    }
+
+    fn activate_palette_command(&mut self, id: SemanticCommandId) -> Result<ApplicationTransition> {
+        if let Some(target) = self.state.confirm_delete.as_ref() {
+            if id != SemanticCommandId::SessionDelete || !self.state.can_confirm_delete(target) {
+                return Ok(ApplicationTransition::Continue);
+            }
+            let invocation = id.on_session(target.clone());
+            self.state.close_palette();
+            return self.invoke_semantic(invocation);
+        }
+        // A pointer may name an entry drawn before the last server event.
+        let rows = self.state.palette_rows();
+        let Some(PaletteRow::Command(command)) = rows
+            .iter()
+            .find(|row| matches!(row, PaletteRow::Command(cmd) if cmd.id == id))
+        else {
+            return Ok(ApplicationTransition::Continue);
+        };
+        self.state.model.command_palette_mut().select(id);
+        if command.is_dimmed() {
+            return Ok(ApplicationTransition::Continue);
+        }
+        self.state.close_palette();
+        match id {
+            SemanticCommandId::SessionDelete => {
+                self.state.confirm_delete = self.state.model.open().reference().cloned();
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::SessionSettle if self.state.model.open_session_is_settled() => {
+                self.invoke_semantic(SemanticCommandId::SessionUnsettle)
+            }
+            _ => self.invoke_semantic(id),
+        }
     }
 }

@@ -3,47 +3,8 @@ use crate::tui::list_window::WindowEntry;
 use shaman_client_model::palette::PaletteRow;
 
 pub(super) fn render(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
-    if let Some(session) = &state.palette.deleting {
-        let (title, _) = state.titled(session);
-        let area = centered_rect(
-            frame.area(),
-            frame.area().width.saturating_sub(2).min(60),
-            5,
-        );
-        state.palette.area.set(area);
-        let width = usize::from(area.width.saturating_sub(2));
-        let title = if title.is_empty() {
-            "Current session"
-        } else {
-            &title
-        };
-        let enabled = state.model.open().reference() == Some(session)
-            && state.with_availability(|ctx| {
-                state
-                    .model
-                    .command_availability(SemanticCommandId::SessionDelete, ctx)
-                    .is_available()
-            });
-        let prompt = if enabled {
-            state.palette.targets.record_row(
-                area.inner(ratatui::layout::Margin::new(1, 1)),
-                area.y + 3,
-                SemanticCommandId::SessionDelete,
-            );
-            "Enter delete"
-        } else {
-            "Cannot delete session"
-        };
-        clear_over(frame, state, area);
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::styled(truncate_to_width(title, width), theme.text.primary),
-                Line::styled("Esc cancel", theme.text.subdued),
-                Line::styled(prompt, theme.text.primary),
-            ])
-            .block(titled_overlay_block(" Delete session? ", theme)),
-            area,
-        );
+    if let Some(session) = &state.confirm_delete {
+        render_delete_confirmation(frame, state, theme, session);
         return;
     }
     let rows = state.palette_rows();
@@ -52,13 +13,14 @@ pub(super) fn render(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
         .iter()
         .position(|row| matches!(row, PaletteRow::Command(cmd) if Some(cmd.id)==active));
     let screen = frame.area();
+    // At the terminal's five-row minimum, use the top margin for the reason.
+    let margin = u16::from(screen.height > MINIMUM_TERMINAL_HEIGHT);
     let width = screen.width.saturating_sub(2).min(76);
-    let height = screen.height.saturating_sub(1).min(16);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
-        screen.y + 1,
+        screen.y + margin,
         width,
-        height,
+        (screen.height - margin).min(16),
     );
     state.palette.area.set(area);
     let inner = area.inner(ratatui::layout::Margin::new(1, 1));
@@ -105,19 +67,14 @@ pub(super) fn render(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
                     .record_row(inner, inner.y + lines.len() as u16, cmd.id);
                 let selected = focus == Some(index);
                 let marker = if selected { "› " } else { "  " };
-                let style = if selected {
-                    theme.selection.focused
-                } else if cmd.is_dimmed() {
+                let style = if cmd.is_dimmed() {
                     theme.text.subdued
+                } else if selected {
+                    theme.selection.focused
                 } else {
                     theme.text.primary
                 };
-                let desc = crate::tui::commands::descriptor(cmd.id);
-                let hint = if desc.only == Some(crate::protocol::ClientKind::Desktop) {
-                    "in the desktop app"
-                } else {
-                    desc.terminal.map_or("", |binding| binding.label)
-                };
+                let hint = cmd.terminal_hint();
                 let hint = if width >= hint.len() + 14 { hint } else { "" };
                 let title = truncate_to_width(cmd.title, width.saturating_sub(3 + hint.len()));
                 let gap = width.saturating_sub(2 + title.width() + hint.len());
@@ -141,6 +98,47 @@ pub(super) fn render(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
     clear_over(frame, state, area);
     frame.render_widget(
         Paragraph::new(lines).block(titled_overlay_block(" Command palette ", theme)),
+        area,
+    );
+}
+
+fn render_delete_confirmation(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    theme: &Theme,
+    session: &crate::protocol::SessionReference,
+) {
+    let (title, _) = state.titled(session);
+    let area = centered_rect(
+        frame.area(),
+        frame.area().width.saturating_sub(2).min(60),
+        5,
+    );
+    state.palette.area.set(area);
+    let width = usize::from(area.width.saturating_sub(2));
+    let title = if title.is_empty() {
+        "Current session"
+    } else {
+        &title
+    };
+    let prompt = if state.can_confirm_delete(session) {
+        state.palette.targets.record_row(
+            area.inner(ratatui::layout::Margin::new(1, 1)),
+            area.y + 3,
+            SemanticCommandId::SessionDelete,
+        );
+        "Enter delete"
+    } else {
+        "Cannot delete session"
+    };
+    clear_over(frame, state, area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(truncate_to_width(title, width), theme.text.primary),
+            Line::styled("Esc cancel", theme.text.subdued),
+            Line::styled(prompt, theme.text.primary),
+        ])
+        .block(titled_overlay_block(" Delete session? ", theme)),
         area,
     );
 }

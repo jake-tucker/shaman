@@ -930,6 +930,41 @@ fn recovering_view_retains_the_landing_composer_and_last_server_identity() {
 }
 
 #[test]
+fn palette_yields_ctrl_c_to_the_reconnect_overlay() {
+    use super::support::{grace_elapses, invoke};
+    use shaman::{protocol::Outlook, tui::SemanticCommandId};
+    let workspace = workspace_dir();
+    let mut app = connected_application(workspace.path());
+    invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
+    assert!(
+        rendered_application_rows(&app)
+            .join("\n")
+            .contains("Command palette")
+    );
+    app.handle_event(ApplicationEvent::Managed(ManagedEvent::Recovering(
+        RecoveryStatus {
+            attempt: 1,
+            retry_in: Duration::from_millis(50),
+            unreachable: None,
+        },
+    )))
+    .unwrap();
+    grace_elapses(&mut app, Outlook::Local);
+    assert!(
+        rendered_application_rows(&app)
+            .join("\n")
+            .contains("Reconnecting to Shaman")
+    );
+    let quit = app
+        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )))
+        .unwrap();
+    assert_eq!(quit, ApplicationTransition::Exit);
+}
+
+#[test]
 fn reconnect_overlay_waits_for_the_grace_period_and_blocks_composer_input() {
     let workspace = workspace_dir();
     let instance_id = fixture_instance_id();

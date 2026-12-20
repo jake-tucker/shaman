@@ -251,6 +251,25 @@ fn command_for_terminal_key(key: KeyEvent, after_leader: bool) -> Option<Semanti
     })
 }
 
+/// Accept either desktop chord when forwarded by a terminal. Shifted
+/// letters arrive as a capital, a lowercase letter with Shift, or both.
+pub(super) fn is_palette_key(key: KeyEvent) -> bool {
+    use shaman_client_model::chord::Platform;
+    let Some(binding) = descriptor(SemanticCommandId::CommandPaletteOpen).window else {
+        return false;
+    };
+    let (code, modifiers) = as_reported(key);
+    let code = match code {
+        KeyCode::Char(ch) if modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char(ch.to_ascii_uppercase())
+        }
+        _ => code,
+    };
+    [Platform::MacOs, Platform::Windows, Platform::Linux]
+        .into_iter()
+        .any(|platform| binding.on(platform).map(terminal_key) == Some((code, modifiers)))
+}
+
 /// Whether `key` begins a Leader sequence: the model's [`LEADER`], as a
 /// terminal sends it.
 pub(super) fn is_leader(key: KeyEvent) -> bool {

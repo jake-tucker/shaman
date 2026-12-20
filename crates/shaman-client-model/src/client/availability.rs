@@ -13,7 +13,8 @@ use shaman_protocol::{
     TurnStatus,
 };
 
-use super::ClientModel;
+use super::{ClientModel, operates_sessions};
+use crate::keys::FocusedSurface;
 use crate::{
     commands::{SemanticCommandId, SemanticReach, descriptor, tui_command_unavailable_message},
     compaction::compaction_refusal_text,
@@ -241,12 +242,37 @@ impl ClientModel {
         client: ClientKind,
         panes: PaneVisibility,
     ) -> &'static str {
+        self.command_title_with_focus(id, client, panes, self.focused_surface())
+    }
+
+    pub(crate) fn command_title_with_focus(
+        &self,
+        id: SemanticCommandId,
+        client: ClientKind,
+        panes: PaneVisibility,
+        focus: FocusedSurface,
+    ) -> &'static str {
         let command = descriptor(id);
         if let Some(listed) = command.listed
             && let Some(toggle) = listed.toggle_titles
         {
             let active = match id {
                 SemanticCommandId::SessionSettle => self.open_session_is_settled(),
+                SemanticCommandId::SidebarToggle
+                    if client == ClientKind::Tui
+                        && panes.sidebar_shown
+                        && focus != FocusedSurface::Sidebar =>
+                {
+                    return "Focus sidebar";
+                }
+                SemanticCommandId::AsideToggle
+                    if client == ClientKind::Tui
+                        && panes.aside_shown
+                        && focus != FocusedSurface::Aside
+                        && (self.open().route().is_some() || self.provisional().is_some()) =>
+                {
+                    return "Focus aside";
+                }
                 SemanticCommandId::SidebarToggle => panes.sidebar_shown,
                 SemanticCommandId::AsideToggle => panes.aside_shown,
                 SemanticCommandId::TranscriptFoldsToggle => self.open_fold_posture_is_open(),
@@ -299,6 +325,42 @@ impl ClientModel {
     /// what acts on it, the Outlook's otherwise — with the sentence the TUI
     /// already says.
     pub fn command_availability(
+        &self,
+        id: SemanticCommandId,
+        ctx: &AvailabilityContext<'_>,
+    ) -> CommandAvailability {
+        let availability = self.command_requirements(id, ctx);
+        if ctx.client != ClientKind::Tui || !availability.is_available() {
+            return availability;
+        }
+        if descriptor(id).is_listed()
+            && self.is_subagent_session()
+            && operates_sessions(id)
+            && !matches!(
+                id,
+                SemanticCommandId::ApprovalOpen | SemanticCommandId::QuestionnaireOpen
+            )
+        {
+            return CommandAvailability::Unavailable(
+                "This command is unavailable in a subagent session".to_owned(),
+            );
+        }
+        if self.selection_update_pending()
+            && matches!(
+                id,
+                SemanticCommandId::SessionNew
+                    | SemanticCommandId::SessionSidekick
+                    | SemanticCommandId::SessionList
+            )
+        {
+            return CommandAvailability::Unavailable(
+                "Wait for the agent selection to finish changing".to_owned(),
+            );
+        }
+        availability
+    }
+
+    fn command_requirements(
         &self,
         id: SemanticCommandId,
         ctx: &AvailabilityContext<'_>,

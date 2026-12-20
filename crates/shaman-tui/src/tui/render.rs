@@ -607,7 +607,7 @@ fn render_overlays(
         // The modal dims the whole frame, so it covers every strip.
         state.attachment_previews.cover(frame.area());
         render_reconnect_overlay(frame, theme);
-    } else if state.model.command_palette().is_open() {
+    } else if state.palette_visible() && state.model.update().applying_overlay().is_none() {
         palette::render(frame, state, theme);
     } else if !state.session_picker.is_open()
         && !state.model.workspace_picker().is_open()

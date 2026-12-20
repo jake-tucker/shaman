@@ -581,12 +581,13 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         .collect();
     assert_eq!(actual, expected);
 
-    // Every descriptor with `listed: Some(_)` appears in `listed_commands()`.
+    // Both clients draw their listed commands from this one order.
     let flagged: HashSet<_> = descriptors()
         .filter(|command| command.is_listed())
         .map(|command| command.id)
         .collect();
-    let ordered: HashSet<_> = expected.iter().map(|(id, _)| *id).collect();
+    let ordered: HashSet<_> = all_listings().map(|cmd| cmd.id).collect();
+    assert_eq!(ordered.len(), all_listings().count());
     assert_eq!(flagged, ordered);
 }
 

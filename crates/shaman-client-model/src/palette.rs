@@ -10,12 +10,10 @@
 use shaman_protocol::ClientKind;
 
 use crate::{
-    client::{
-        AvailabilityContext, ClientModel, CommandAvailability, PaneVisibility, operates_sessions,
-    },
+    client::{AvailabilityContext, ClientModel, CommandAvailability, PaneVisibility},
     commands::{
-        CommandGroup, SemanticCommandDescriptor, SemanticCommandId, catalog::TERMINAL_LISTINGS,
-        descriptor, listed_commands,
+        CommandGroup, SemanticCommandDescriptor, SemanticCommandId, all_listings, descriptor,
+        listed_commands, tui_slash_commands,
     },
     keys::FocusedSurface,
     matching::fuzzy_score,
@@ -57,6 +55,16 @@ impl PaletteCommand {
     /// Whether this row is dimmed (cannot act right now).
     pub const fn is_dimmed(&self) -> bool {
         !self.availability.is_available()
+    }
+
+    /// What the terminal shows in the shortcut column.
+    pub fn terminal_hint(&self) -> &'static str {
+        let command = descriptor(self.id);
+        if command.only == Some(ClientKind::Desktop) {
+            "in the desktop app"
+        } else {
+            command.terminal.map_or("", |binding| binding.label)
+        }
     }
 
     /// The refusal sentence when dimmed, or `None` when the command can act.
@@ -171,16 +179,14 @@ impl ClientModel {
             .strip_prefix('/')
             .filter(|rest| !rest.is_empty())
             .unwrap_or(trimmed);
-        let entries = listed_commands()
-            .filter_map(|cmd| Some((cmd, cmd.group()?)))
-            .chain(TERMINAL_LISTINGS.iter().filter_map(|&(id, group)| {
-                let cmd = descriptor(id);
-                (ctx.client == ClientKind::Tui || cmd.only == Some(ClientKind::Tui))
-                    .then_some((cmd, group))
-            }));
-        let mut groups = CommandGroup::ALL.map(|_| Vec::new());
+        let entries: Vec<_> = match ctx.client {
+            ClientKind::Tui => all_listings().collect(),
+            ClientKind::Desktop => listed_commands().chain(tui_slash_commands()).collect(),
+        };
+        let mut rows = Vec::new();
         let mut matched = Vec::new();
-        for (command, group) in entries {
+        let mut previous_group = None;
+        for command in entries {
             let id = command.id;
             if id == SemanticCommandId::CommandPaletteOpen || !command.offered_on(ctx.platform) {
                 continue;
@@ -189,34 +195,22 @@ impl ClientModel {
             if foreign && trimmed.is_empty() {
                 continue;
             }
-            let title = match (ctx.client, id) {
-                (ClientKind::Tui, SemanticCommandId::SidebarToggle)
-                    if panes.sidebar_shown && focus != FocusedSurface::Sidebar =>
-                {
-                    "Focus sidebar"
-                }
-                (ClientKind::Tui, SemanticCommandId::AsideToggle)
-                    if panes.aside_shown
-                        && focus != FocusedSurface::Aside
-                        && (self.open().route().is_some() || self.provisional().is_some()) =>
-                {
-                    "Focus aside"
-                }
-                _ => self.command_title(id, ctx.client, panes),
-            };
+            let title = self.command_title_with_focus(id, ctx.client, panes, focus);
             let row = || PaletteCommand {
                 id,
                 title,
                 description: self.command_description(id),
-                availability: self.palette_availability(id, ctx),
+                availability: self.command_availability(id, ctx),
                 tui_only: foreign && ctx.client == ClientKind::Desktop,
             };
             if trimmed.is_empty() {
-                let index = CommandGroup::ALL
-                    .iter()
-                    .position(|g| *g == group)
-                    .expect("catalog group");
-                groups[index].push(PaletteRow::Command(row()));
+                if command.group() != previous_group
+                    && let Some(group) = command.group()
+                {
+                    rows.push(PaletteRow::Header(group));
+                    previous_group = Some(group);
+                }
+                rows.push(PaletteRow::Command(row()));
             } else if let Some(score) = palette_score(trimmed, slash_query, command, title) {
                 let cmd = row();
                 let tier = if foreign {
@@ -228,54 +222,10 @@ impl ClientModel {
             }
         }
         if trimmed.is_empty() {
-            let mut rows = Vec::new();
-            for (group, commands) in CommandGroup::ALL.into_iter().zip(groups) {
-                if !commands.is_empty() {
-                    rows.push(PaletteRow::Header(group));
-                    rows.extend(commands);
-                }
-            }
             return rows;
         }
         matched.sort_by_key(|(tier, score, _)| (*tier, *score));
         matched.into_iter().map(|(_, _, row)| row).collect()
-    }
-
-    /// Keep the terminal's read-only subagent view intact. A pending
-    /// intervention belongs to the child itself and remains answerable there.
-    fn palette_availability(
-        &self,
-        id: SemanticCommandId,
-        ctx: &AvailabilityContext<'_>,
-    ) -> CommandAvailability {
-        let availability = self.command_availability(id, ctx);
-        if ctx.client != ClientKind::Tui || !availability.is_available() {
-            return availability;
-        }
-        if self.is_subagent_session()
-            && operates_sessions(id)
-            && !matches!(
-                id,
-                SemanticCommandId::ApprovalOpen | SemanticCommandId::QuestionnaireOpen
-            )
-        {
-            return CommandAvailability::Unavailable(
-                "This command is unavailable in a subagent session".to_owned(),
-            );
-        }
-        if self.selection_update_pending()
-            && matches!(
-                id,
-                SemanticCommandId::SessionNew
-                    | SemanticCommandId::SessionSidekick
-                    | SemanticCommandId::SessionList
-            )
-        {
-            return CommandAvailability::Unavailable(
-                "Wait for the agent selection to finish changing".to_owned(),
-            );
-        }
-        availability
     }
 
     /// The rows for the Command Palette's current query.
