@@ -50,6 +50,10 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// Bonjour discovery group ID, released by the UI when leaving inspection.
   func networkMapSensitiveDetails(_ targetId: String) -> NetworkMapSensitiveDetails?
 
+  /// Reveals scoped identifying details for one currently disclosed live remote connection strictly over an
+  /// existing outgoing connection, released on leaving inspection and rejecting late replies after revocation.
+  func networkMapRemoteConnectionDetails(_ targetId: String) async -> NetworkMapRemoteConnectionDetails
+
   /// Formats a user-initiated redacted diagnostic copy using the strict allowlist (excluding addresses, hostnames,
   /// relay URLs, interface names, machine aliases, fingerprints, traffic rates, credentials, and raw errors).
   func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String

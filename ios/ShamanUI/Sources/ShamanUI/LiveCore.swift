@@ -69,6 +69,10 @@ public final class LiveCore: DeviceCore {
     client.networkMapSensitiveDetails(targetId: targetId)
   }
 
+  public func networkMapRemoteConnectionDetails(_ targetId: String) async -> NetworkMapRemoteConnectionDetails {
+    await client.networkMapRemoteConnectionDetails(targetId: targetId)
+  }
+
   public func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String {
     client.networkMapRedactedDiagnostics(machineId: machineId, connectionId: connectionId)
   }

@@ -254,4 +254,63 @@ final class NetworkMapTests: XCTestCase {
     checkButton.tap()
     XCTAssertTrue(waitForLabel("map.evidence.checkStanding", containing: "Reachable", in: app))
   }
+
+  @MainActor
+  func testAuthorisedRemoteNetworkCoverageTailscaleRevealDisagreementAndRevocationPurge() {
+    let app = launched("authorisedNetwork")
+
+    let openMap = app.buttons["servers.networkMap"]
+    XCTAssertTrue(openMap.waitForExistence(timeout: 20))
+    openMap.tap()
+
+    // Verify coverage pill and tap to inspect distinct paired server gaps.
+    let coverage = app.buttons["map.coverage"]
+    XCTAssertTrue(coverage.waitForExistence(timeout: 20))
+    XCTAssertTrue(waitForLabel("map.coverage", containing: "2 of 4 servers reporting", in: app))
+    coverage.tap()
+
+    XCTAssertTrue(waitForLabel("map.coverage.summary", equals: "2 of 4 servers reporting", in: app))
+    XCTAssertTrue(waitForLabel("map.coverage.row.homelab", containing: "homelab", in: app))
+    XCTAssertTrue(waitForLabel("map.coverage.row.scratch", containing: "Access restricted", in: app))
+    let done = app.buttons["map.coverage.done"]
+    XCTAssertTrue(done.waitForExistence(timeout: 20))
+    done.tap()
+
+    // Switch to accessible list to inspect report-only machine NAS and reveal desktop Tailscale observation.
+    let listToggle = app.buttons["map.list"]
+    XCTAssertTrue(listToggle.waitForExistence(timeout: 20))
+    listToggle.tap()
+    let listView = app.collectionViews["map.list.view"]
+    let nasRow = app.scrolled(to: app.buttons["map.list.remote.NAS"], over: listView)
+    nasRow.tap()
+
+    XCTAssertTrue(waitForLabel("map.title", equals: "NAS", in: app))
+    XCTAssertTrue(element("map.remote.noAccess", in: app).waitForExistence(timeout: 20))
+
+    let raise = app.buttons["map.raise"]
+    raise.tap()
+    let sheetScroll = app.scrollViews.firstMatch
+    let revealRemote = app.scrolled(to: app.buttons["map.remote.toggleDetails.A"], over: sheetScroll)
+    revealRemote.tap()
+    XCTAssertTrue(element("map.remote.revealedDetails", in: app).waitForExistence(timeout: 20))
+    let tailscaleObs = app.scrolled(
+      to: element("map.remote.observation.Tailscale observation", in: app), over: sheetScroll)
+    XCTAssertTrue(tailscaleObs.label.contains("Reported by Studio"))
+    XCTAssertTrue(tailscaleObs.label.contains("Exact flow carriage is unknown"))
+
+    // Trigger endpoint disagreement -> Reports differ appears.
+    notify_post("com.jaketucker.shaman.fake.mapDisagree")
+    let lower = app.buttons["map.lower"]
+    lower.tap()
+    let studioLaptopRel = app.scrolled(to: app.buttons["map.list.rel.Studio.laptop"], over: listView)
+    XCTAssertTrue(studioLaptopRel.label.contains("Reports differ"))
+
+    // Select attic (reported solely by Studio), then revoke Studio mid-inspection -> attic purged cleanly.
+    let atticRow = app.scrolled(to: app.buttons["map.list.remote.attic"], over: listView)
+    atticRow.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "attic", in: app))
+
+    notify_post("com.jaketucker.shaman.fake.mapRevokeStudio")
+    XCTAssertTrue(waitForLabel("map.title", equals: "This iPhone", in: app))
+  }
 }

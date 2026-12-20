@@ -443,6 +443,129 @@ struct NetworkMapTests {
     #expect(phoneCopy.contains("Shaman network diagnostics (redacted)"))
   }
 
+  @Test(
+    "Authorised remote network reports coverage gaps, report-only machines, correlation, disagreement, and Tailscale reveal"
+  )
+  func authorisedRemoteNetworkCoverageDisagreementAndTailscaleReveal() async throws {
+    let core = FakeCore(.authorisedNetwork)
+    let model = NetworkMapModel(device: core, focusRemote: nil)
+    let task = Task { await model.follow() }
+    defer { task.cancel() }
+
+    try await waitUntil { model.snapshot?.coverageSummary == "2 of 4 servers reporting" }
+    let snapshot = try #require(model.snapshot)
+    #expect(snapshot.coverage.count == 4)
+    let homelabCov = try #require(snapshot.coverage.first(where: { $0.reporterName == "homelab" }))
+    #expect(homelabCov.state == .reporterNeedsUpdate)
+    #expect(homelabCov.statusLabel.contains("homelab"))
+    #expect(!homelabCov.statusLabel.lowercased().contains("version"))
+    #expect(!homelabCov.statusLabel.lowercased().contains("floor"))
+
+    let scratchCov = try #require(snapshot.coverage.first(where: { $0.reporterName == "scratch" }))
+    #expect(scratchCov.state == .accessRestricted)
+
+    // Report-only machines (NAS and attic) are discovered without granting administration or session access.
+    #expect(snapshot.remoteMachines.contains(where: { $0.name == "NAS" && $0.badge == "Discovered" }))
+    #expect(snapshot.remoteMachines.contains(where: { $0.name == "attic" && $0.badge == "Discovered" }))
+    let nas = try #require(snapshot.remoteMachines.first(where: { $0.name == "NAS" }))
+    #expect(nas.noAccessNote.contains("No administration or session access"))
+
+    // Reveal scoped remote connection details on Studio -> NAS: shows attributed desktop Tailscale observation.
+    model.selectMachine(nas.id)
+    let studioToNas = try #require(
+      model.remoteRelationships(for: nas.id).first(where: { $0.sourceName == "Studio" && $0.targetName == "NAS" }))
+    let conn = try #require(studioToNas.connections.first)
+    let targetId = try #require(conn.detailTargetId)
+    #expect(model.revealedRemoteDetails == nil)
+
+    await model.revealRemoteDetails(targetId: targetId)
+    let revealed = try #require(model.revealedRemoteDetails)
+    #expect(revealed.status == .loaded)
+    #expect(
+      revealed.observations.contains(where: { obs in
+        obs.kindLabel == "Tailscale observation"
+          && obs.attribution == "Reported by Studio"
+          && (obs.flowCarriageNote?.contains("Exact flow carriage is unknown") == true)
+      }))
+
+    // Redacted diagnostics for report-only machine never leak machine names or addresses.
+    let redacted = model.copyDiagnostics()
+    #expect(redacted.contains("Shaman network diagnostics (redacted)"))
+    #expect(!redacted.contains("192.168.1.40"))
+    #expect(!redacted.contains("100.64.0.12"))
+    #expect(!redacted.contains("NAS"))
+
+    // Disagreement exposes "Reports differ" with source ages while preserving local precedence on This iPhone -> Studio.
+    core.triggerNetworkMapDisagreement()
+    try await waitUntil {
+      model.snapshot?.remoteRelationships.contains(where: { $0.hasDisagreement }) == true
+    }
+    let disagreeSnap = try #require(model.snapshot)
+    let studioLaptopRel = try #require(
+      disagreeSnap.remoteRelationships.first(where: { $0.sourceName == "Studio" && $0.targetName == "laptop" }))
+    #expect(studioLaptopRel.hasDisagreement)
+    #expect(studioLaptopRel.disagreementSummary?.contains("Reports differ") == true)
+    #expect(studioLaptopRel.disagreementSummary?.contains("Studio") == true)
+    #expect(studioLaptopRel.disagreementSummary?.contains("laptop") == true)
+
+    let studioServer = try #require(disagreeSnap.servers.first(where: { $0.name == "Studio" }))
+    let localStudioConn = try #require(studioServer.connections.first)
+    #expect(localStudioConn.reconciliationBadge == "Reports differ")
+    #expect(localStudioConn.reconciliationNote?.contains("this machine's observation") == true)
+
+    // Stale reporting withdraws live claims without declaring local Studio disconnected.
+    core.triggerNetworkMapStaleStudio()
+    try await waitUntil {
+      model.snapshot?.coverage.first(where: { $0.reporterName == "Studio" })?.stale == true
+    }
+    let staleSnap = try #require(model.snapshot)
+    let staleStudioCov = try #require(staleSnap.coverage.first(where: { $0.reporterName == "Studio" }))
+    #expect(staleStudioCov.staleNote?.contains("does not prove remote machines disconnected") == true)
+    #expect(staleSnap.servers.first(where: { $0.name == "Studio" })?.standing == .connected)
+  }
+
+  @Test(
+    "Revoking reporter while inspecting purges report-only machine from selection and Back history and rejects late detail replies"
+  )
+  func revokeMidInspectionPurgesReportOnlyMachineAndRejectsLateReply() async throws {
+    let core = FakeCore(.authorisedNetwork)
+    let model = NetworkMapModel(device: core, focusRemote: nil)
+    let task = Task { await model.follow() }
+    defer { task.cancel() }
+
+    try await waitUntil { model.snapshot?.remoteMachines.contains(where: { $0.name == "attic" }) == true }
+    let studio = try #require(model.snapshot?.servers.first(where: { $0.name == "Studio" }))
+    let attic = try #require(model.snapshot?.remoteMachines.first(where: { $0.name == "attic" }))
+
+    // Navigate This iPhone -> Studio -> attic so attic is selected and Studio is in history.
+    model.selectMachine(studio.id)
+    model.selectMachine(attic.id)
+    #expect(model.selectedRemoteMachine?.name == "attic")
+
+    // Start an in-flight detail reveal for Studio -> attic, then revoke Studio BEFORE the reply lands.
+    let atticRel = try #require(model.remoteRelationships(for: attic.id).first)
+    let targetId = try #require(atticRel.connections.first?.detailTargetId)
+    core.holdNextRemoteDetailReply()
+    let revealTask = Task { await model.revealRemoteDetails(targetId: targetId) }
+    try await Task.sleep(for: .milliseconds(50))
+
+    // Revoke Studio mid-inspection.
+    core.triggerNetworkMapRevokeStudio()
+    try await waitUntil { model.selection.machineId == NetworkMapModel.phoneNodeId }
+
+    // Now release the delayed detail reply and confirm it is rejected.
+    core.releaseDelayedRemoteDetailReply()
+    await revealTask.value
+
+    #expect(model.revealedRemoteDetails == nil)
+    #expect(model.selectedRemoteMachine == nil)
+    #expect(!model.history.contains(where: { $0.machineId == attic.id }))
+    // Independent local Studio evidence and laptop's report for NAS remain intact.
+    #expect(model.snapshot?.servers.contains(where: { $0.name == "Studio" }) == true)
+    #expect(model.snapshot?.remoteMachines.contains(where: { $0.name == "NAS" }) == true)
+    #expect(model.snapshot?.remoteMachines.contains(where: { $0.name == "attic" }) == false)
+  }
+
   private func waitUntil(
     timeout: Duration = .seconds(3),
     _ condition: @MainActor () -> Bool

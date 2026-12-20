@@ -158,7 +158,15 @@ while keeping ended A separate, `com.jaketucker.shaman.fake.mapWake` marks obser
 readiness and Bonjour matches, `com.jaketucker.shaman.fake.mapFresh` restores fresh observations,
 `com.jaketucker.shaman.fake.mapDenyLocalNetwork` confirms local network denial with an Open Settings banner while
 retaining independently known connections, and `com.jaketucker.shaman.fake.mapAllowLocalNetwork` restores Bonjour
-matches. In `sidekick` the `several` phone also lists a Sidekick's
+matches. In `authorisedNetwork` the phone is paired with Studio (reporting), laptop (reporting), homelab (needs
+updating), and scratch (access restricted) showing "2 of 4 servers reporting", report-only machines (NAS reported by
+Studio and laptop, attic reported solely by Studio), correlated connections (`This iPhone → Studio` and
+`Studio → laptop`), attributed desktop Tailscale observations revealed only on demand during inspection, and redacted
+diagnostics; posting `com.jaketucker.shaman.fake.mapRevokeStudio` revokes Studio's read access mid-inspection and
+purges attic from selection, history, and Back while preserving local Studio evidence and laptop's report for NAS,
+`com.jaketucker.shaman.fake.mapStaleStudio` marks Studio's report stale without declaring a disconnection,
+`com.jaketucker.shaman.fake.mapDisagree` introduces endpoint disagreement ("Reports differ" with source ages), and
+`com.jaketucker.shaman.fake.mapRestoreRemote` restores fresh reporting. In `sidekick` the `several` phone also lists a Sidekick's
 Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone,
 `/20.2` working and `/20.1` settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed
 as a row of its own. In `longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items

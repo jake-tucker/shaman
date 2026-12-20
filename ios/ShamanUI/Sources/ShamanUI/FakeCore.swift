@@ -117,6 +117,11 @@
       /// laptop and homelab (direct), and scratch (idle outgoing pairing), for network map inspection, handoff,
       /// replacement, and stale/fresh verification.
       case networkMap
+      /// A phone paired with Studio (reporting), laptop (reporting), homelab (needs update), and scratch (access
+      /// restricted) showing 2 of 4 servers reporting, report-only machines (NAS reported by Studio and laptop, attic
+      /// reported solely by Studio), correlated connections with disagreement and source ages, attributed desktop
+      /// Tailscale observations on reveal, revocation mid-inspection, and stale reporting.
+      case authorisedNetwork
     }
 
     /// What has the workstation of `pausedThere` pause the phone, and let it go on again, each time it is posted as a
@@ -130,6 +135,11 @@
     public static let mapFresh = "com.jaketucker.shaman.fake.mapFresh"
     public static let mapDenyLocalNetwork = "com.jaketucker.shaman.fake.mapDenyLocalNetwork"
     public static let mapAllowLocalNetwork = "com.jaketucker.shaman.fake.mapAllowLocalNetwork"
+    /// Darwin notifications driving live remote network map transitions in the `authorisedNetwork` scenario.
+    public static let mapRevokeStudio = "com.jaketucker.shaman.fake.mapRevokeStudio"
+    public static let mapStaleStudio = "com.jaketucker.shaman.fake.mapStaleStudio"
+    public static let mapDisagree = "com.jaketucker.shaman.fake.mapDisagree"
+    public static let mapRestoreRemote = "com.jaketucker.shaman.fake.mapRestoreRemote"
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
     public static let relay = "https://relay.example.com"
@@ -157,9 +167,15 @@
       var freshness: NetworkMapFreshness = .fresh
       var discoveryStanding: NetworkMapDiscoveryStanding = .active
       var browseGeneration: UInt64 = 1
+      var studioRevoked = false
+      var studioStale = false
+      var reportsDisagree = false
+      var remoteGeneration: UInt64 = 1
       var latest: NetworkMapSnapshot?
     }
     private let mapState = Mutex(FakeMapState())
+    private let delayedDetailGate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    private let shouldDelayNextDetail = Mutex(false)
     /// Every window handed out, while it lives.
     private let windows = Mutex<[Held]>([])
     /// Every Session the fake's Remotes hold, the most recently begun first.
@@ -298,7 +314,8 @@
           .limited:
           [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
         case .emptyServer: [Self.scratch]
-        case .networkMap: [Self.workstation(named: "Studio"), Self.laptop, Self.homelab, Self.scratch]
+        case .networkMap, .authorisedNetwork:
+          [Self.workstation(named: "Studio"), Self.laptop, Self.homelab, Self.scratch]
         }
       sidekick = scenario == .sidekick
       onAnAcpProvider = scenario == .acpProvider || scenario == .acpLimited
@@ -355,7 +372,7 @@
           }
         }
       }
-      if scenario == .networkMap {
+      if scenario == .networkMap || scenario == .authorisedNetwork {
         let mapNotifications: [(String, @Sendable (FakeCore) -> Void)] = [
           (Self.mapHandoff, { $0.triggerNetworkMapHandoff() }),
           (Self.mapReplace, { $0.triggerNetworkMapReplacement() }),
@@ -363,6 +380,10 @@
           (Self.mapFresh, { $0.triggerNetworkMapFresh() }),
           (Self.mapDenyLocalNetwork, { $0.triggerNetworkMapLocalNetworkDenied() }),
           (Self.mapAllowLocalNetwork, { $0.triggerNetworkMapLocalNetworkAllowed() }),
+          (Self.mapRevokeStudio, { $0.triggerNetworkMapRevokeStudio() }),
+          (Self.mapStaleStudio, { $0.triggerNetworkMapStaleStudio() }),
+          (Self.mapDisagree, { $0.triggerNetworkMapDisagreement() }),
+          (Self.mapRestoreRemote, { $0.triggerNetworkMapRestoreRemote() }),
         ]
         for (name, action) in mapNotifications {
           var token: Int32 = 0
@@ -1062,6 +1083,139 @@
       mapProjector.redactedDiagnostics(machineId: machineId, connectionId: connectionId)
     }
 
+    /// Holds the next `networkMapRemoteConnectionDetails` call until `releaseDelayedRemoteDetailReply()` is called,
+    /// allowing unit tests to verify late-reply rejection across mid-flight revocation or leaving inspection.
+    public func holdNextRemoteDetailReply() {
+      shouldDelayNextDetail.withLock { $0 = true }
+    }
+
+    public func releaseDelayedRemoteDetailReply() {
+      let gate = delayedDetailGate.withLock { continuation -> CheckedContinuation<Void, Never>? in
+        let c = continuation
+        continuation = nil
+        return c
+      }
+      gate?.resume()
+    }
+
+    public func networkMapRemoteConnectionDetails(_ targetId: String) async -> NetworkMapRemoteConnectionDetails {
+      let startGen = mapState.withLock { $0.remoteGeneration }
+      let shouldHold = shouldDelayNextDetail.withLock { flag -> Bool in
+        let was = flag
+        flag = false
+        return was
+      }
+      if shouldHold {
+        await withCheckedContinuation { continuation in
+          delayedDetailGate.withLock { $0 = continuation }
+        }
+      }
+
+      let state = mapState.withLock { $0 }
+      let parts = targetId.split(separator: "|", maxSplits: 4).map(String.init)
+      guard parts.count == 5, parts[0] == "remote-detail" else {
+        return networkMapFormatRemoteDetails(
+          status: .referenceExpired,
+          reporterName: "server",
+          primaryDetail: nil,
+          backupDetails: [],
+          addresses: [],
+          interfaces: [],
+          observations: [])
+      }
+      let reporterFp = parts[1]
+      let peerFp = parts[3]
+      let rows = currentServers().remotes
+      let reporterName = rows.first(where: { $0.fingerprint == reporterFp })?.name ?? "Studio"
+
+      // Reject late replies if generation moved (revocation, staleness, wake) while in flight.
+      if state.remoteGeneration != startGen {
+        return networkMapFormatRemoteDetails(
+          status: .referenceExpired,
+          reporterName: reporterName,
+          primaryDetail: nil,
+          backupDetails: [],
+          addresses: [],
+          interfaces: [],
+          observations: [])
+      }
+      if reporterName == "Studio" && state.studioRevoked {
+        return networkMapFormatRemoteDetails(
+          status: .accessRestricted,
+          reporterName: reporterName,
+          primaryDetail: nil,
+          backupDetails: [],
+          addresses: [],
+          interfaces: [],
+          observations: [])
+      }
+      if reporterName == "Studio" && state.studioStale {
+        return networkMapFormatRemoteDetails(
+          status: .referenceExpired,
+          reporterName: reporterName,
+          primaryDetail: nil,
+          backupDetails: [],
+          addresses: [],
+          interfaces: [],
+          observations: [])
+      }
+
+      let peerLabel = peerFp == "nas-report-only-fp" ? "NAS" : (peerFp == "attic-report-only-fp" ? "attic" : "laptop")
+      var observations: [NetworkMapRemoteObservationInput] = []
+      if reporterName == "Studio" && (peerLabel == "NAS" || peerLabel == "attic") {
+        observations.append(
+          NetworkMapRemoteObservationInput(
+            isTailscale: true,
+            kindLabel: nil,
+            attribution: "Reported by Studio",
+            value: "Tailscale peer online · direct via 100.64.0.12:41641 (seen 3s ago)"))
+      }
+      return networkMapFormatRemoteDetails(
+        status: .loaded,
+        reporterName: reporterName,
+        primaryDetail: "Direct · QUIC · latency 14 ms · last response 2s ago",
+        backupDetails: ["Relay · QUIC · Ready · latency 42 ms · validated 15s ago"],
+        addresses: [
+          "Direct address · 192.168.1.40:51820 (Observed endpoint)",
+          "Relay address · relay.example.com (Offered way)",
+        ],
+        interfaces: ["en0 · Wi-Fi"],
+        observations: observations)
+    }
+
+    public func triggerNetworkMapRevokeStudio() {
+      updateNetworkMap { state in
+        state.studioRevoked = true
+        state.studioStale = false
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapStaleStudio() {
+      updateNetworkMap { state in
+        state.studioStale = true
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapDisagreement() {
+      updateNetworkMap { state in
+        state.reportsDisagree = true
+        state.studioRevoked = false
+        state.studioStale = false
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapRestoreRemote() {
+      updateNetworkMap { state in
+        state.studioRevoked = false
+        state.studioStale = false
+        state.reportsDisagree = false
+        state.remoteGeneration &+= 1
+      }
+    }
+
     public func triggerNetworkMapHandoff() {
       updateNetworkMap { state in
         state.step = .handoff
@@ -1358,12 +1512,266 @@
       }
 
       let discovery = NetworkMapDiscoveryObservation(
-        standing: scenario == .networkMap ? state.discoveryStanding : .idle,
+        standing: (scenario == .networkMap || scenario == .authorisedNetwork) ? state.discoveryStanding : .idle,
         browseGeneration: state.browseGeneration,
         groups: discoveryGroups)
 
+      if scenario == .authorisedNetwork {
+        return projectAuthorisedNetworkLocked(
+          state: state,
+          rows: rows,
+          serverObs: serverObs,
+          localConnections: connections,
+          discovery: discovery,
+          freshness: freshness)
+      }
+
       return mapProjector.project(
         servers: serverObs, connections: connections, discovery: discovery, freshness: freshness)
+    }
+
+    private func projectAuthorisedNetworkLocked(
+      state: FakeMapState,
+      rows: [ServerRow],
+      serverObs: [NetworkMapServerObservation],
+      localConnections: [NetworkMapConnectionObservation],
+      discovery: NetworkMapDiscoveryObservation,
+      freshness: NetworkMapFreshness
+    ) -> NetworkMapSnapshot {
+      let phoneFp = "this-iphone-fake-fp"
+      let studioFp = rows.first(where: { $0.name == "Studio" })?.fingerprint ?? "studio-fp"
+      let laptopFp = rows.first(where: { $0.name == "laptop" })?.fingerprint ?? "laptop-fp"
+      let homelabFp = rows.first(where: { $0.name == "homelab" })?.fingerprint ?? "homelab-fp"
+      let scratchFp = rows.first(where: { $0.name == "scratch" })?.fingerprint ?? "scratch-fp"
+      let nasFp = "nas-report-only-fp"
+      let atticFp = "attic-report-only-fp"
+
+      let correlations = ["conn-Studio=corr-iphone-studio-a"]
+      var coverage: [NetworkMapReporterCoverageInput] = []
+      var reports: [NetworkMapRemoteReportInput] = []
+
+      let studioState: NetworkMapReporterCoverageState =
+        if state.studioRevoked {
+          .accessRestricted
+        } else if state.studioStale {
+          .stale
+        } else {
+          .reporting
+        }
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: studioFp,
+          reporterName: "Studio",
+          state: studioState,
+          stale: state.studioStale,
+          delayed: false,
+          lastProgressAgeMs: state.studioRevoked ? nil : 2_000,
+          disclosedRelationshipCount: state.studioRevoked ? 0 : 4))
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: laptopFp,
+          reporterName: "laptop",
+          state: .reporting,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: 4_000,
+          disclosedRelationshipCount: 2))
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: homelabFp,
+          reporterName: "homelab",
+          state: .reporterNeedsUpdate,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: nil,
+          disclosedRelationshipCount: 0))
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: scratchFp,
+          reporterName: "scratch",
+          state: .accessRestricted,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: nil,
+          disclosedRelationshipCount: 0))
+
+      if !state.studioRevoked {
+        let studioRels: [NetworkMapRemoteRelationshipInput] = [
+          // Studio's incoming view of This iPhone -> Studio (correlates with local conn-Studio).
+          NetworkMapRemoteRelationshipInput(
+            direction: .incoming,
+            peerFingerprint: phoneFp,
+            peerName: "This iPhone",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-in-iphone",
+                  correlationId: "corr-iphone-studio-a",
+                  draining: false,
+                  primaryKind: state.reportsDisagree ? .relayQuic : .directQuic,
+                  primaryLatencyMs: 12,
+                  primaryLatencyAgeMs: 1_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [],
+            historyTruncated: false),
+          // Studio -> laptop (also reported by laptop so reconciliation matches by correlation_id).
+          NetworkMapRemoteRelationshipInput(
+            direction: .outgoing,
+            peerFingerprint: laptopFp,
+            peerName: "laptop",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-to-laptop-1",
+                  correlationId: "corr-studio-laptop-1",
+                  draining: false,
+                  primaryKind: .directQuic,
+                  primaryLatencyMs: 9,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [
+              NetworkMapHistoryEvent(
+                sequence: 1,
+                summary: "Path changed · Direct · QUIC",
+                explanation: "Studio moved to Direct · QUIC.")
+            ],
+            historyTruncated: false),
+          // Studio -> NAS (report-only machine shared with laptop).
+          NetworkMapRemoteRelationshipInput(
+            direction: .outgoing,
+            peerFingerprint: nasFp,
+            peerName: "NAS",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-to-nas-1",
+                  correlationId: "corr-studio-nas-1",
+                  draining: false,
+                  primaryKind: .directQuic,
+                  primaryLatencyMs: 14,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [
+                    NetworkMapBackupObservation(
+                      pathId: "backup-nas-relay",
+                      kind: .relayQuic,
+                      thisDeviceCarrier: .udp,
+                      remoteCarrier: .udp,
+                      ready: true,
+                      awaitingValidation: false,
+                      lastValidationAgeMs: 15_000,
+                      latencyMs: 42,
+                      latencyAgeMs: 5_000)
+                  ],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [
+              NetworkMapHistoryEvent(
+                sequence: 2,
+                summary: "Connected · Direct · QUIC",
+                explanation: "Studio connected to NAS.")
+            ],
+            historyTruncated: false),
+          // Studio -> attic (report-only machine reported SOLELY by Studio; purged on Studio revocation).
+          NetworkMapRemoteRelationshipInput(
+            direction: .outgoing,
+            peerFingerprint: atticFp,
+            peerName: "attic",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-to-attic-1",
+                  correlationId: "corr-studio-attic-1",
+                  draining: false,
+                  primaryKind: .relayQuic,
+                  primaryLatencyMs: 38,
+                  primaryLatencyAgeMs: 3_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [],
+            historyTruncated: false),
+        ]
+        reports.append(
+          NetworkMapRemoteReportInput(
+            reporterFingerprint: studioFp,
+            reporterName: "Studio",
+            stale: state.studioStale,
+            delayed: false,
+            lastProgressAgeMs: 2_000,
+            historyGap: false,
+            relationships: studioRels))
+      }
+
+      // laptop always reports Studio -> laptop (incoming) and laptop -> NAS (outgoing).
+      let laptopRels: [NetworkMapRemoteRelationshipInput] = [
+        NetworkMapRemoteRelationshipInput(
+          direction: .incoming,
+          peerFingerprint: studioFp,
+          peerName: "Studio",
+          connectivity: .connected,
+          connections: [
+            NetworkMapRemoteConnectionInput(
+              connectionId: "laptop-from-studio-1",
+              correlationId: "corr-studio-laptop-1",
+              draining: false,
+              primaryKind: state.reportsDisagree ? .relayQuic : .directQuic,
+              primaryLatencyMs: 11,
+              primaryLatencyAgeMs: 4_000,
+              primaryLatencyAwaiting: false,
+              backups: [],
+              backupEvidenceComplete: true,
+              canRevealDetails: true)
+          ],
+          recentChanges: [],
+          historyTruncated: false),
+        NetworkMapRemoteRelationshipInput(
+          direction: .outgoing,
+          peerFingerprint: nasFp,
+          peerName: "NAS",
+          connectivity: .idle,
+          connections: [],
+          recentChanges: [],
+          historyTruncated: false),
+      ]
+      reports.append(
+        NetworkMapRemoteReportInput(
+          reporterFingerprint: laptopFp,
+          reporterName: "laptop",
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: 4_000,
+          historyGap: false,
+          relationships: laptopRels))
+
+      return mapProjector.projectWithRemote(
+        localPhoneFingerprint: phoneFp,
+        servers: serverObs,
+        connections: localConnections,
+        discovery: discovery,
+        freshness: freshness,
+        connectionCorrelations: correlations,
+        coverage: coverage,
+        remoteReports: reports)
     }
 
     public func traversalDiagnosticsCopy() -> String {

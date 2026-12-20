@@ -38,13 +38,20 @@ use shaman_client_model::{
 };
 use shaman_protocol::{
     BackupEvidence, BackupPathObservation, BackupPathState, ConnectionDirection,
-    ConnectionWorkState, LiveConnectionRecord, LocalDiscoveryAssociation,
+    ConnectionWorkState, DisclosedDirection, LiveConnectionRecord, LocalDiscoveryAssociation,
     LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind, LocalDiscoverySnapshot,
     LocalDiscoveryStanding, PathInstance, PathLatencyReading, PathLossReading, RelayLegCarrier,
-    Remote, RemoteConnectivitySnapshot, ServingPathKind, TrafficRateReading, TrafficRateSampler,
-    Way, format_elapsed_age,
+    Remote, RemoteConnectivitySnapshot, RemoteNetworkTopologySnapshot, ServingPathKind,
+    TrafficRateReading, TrafficRateSampler, Way, format_elapsed_age,
 };
 use tokio::sync::watch;
+
+use crate::network_map_remote::{
+    LocalConnectionReconciliation, NetworkMapAttributedAccount, NetworkMapRemoteMachine,
+    NetworkMapRemoteRelationship, NetworkMapRemoteReportInput, NetworkMapReporterCoverage,
+    NetworkMapReporterCoverageInput, project_remote_topology,
+    redacted_diagnostics_for_remote_machine, snapshot_from_uniffi_remote_inputs,
+};
 
 /// Stable node identifier for this iPhone at the centre of the map.
 pub const THIS_IPHONE_NODE_ID: &str = "this-iphone";
@@ -207,6 +214,16 @@ pub struct NetworkMapWords {
     pub no_recent_changes_message: String,
     pub local_observations_heading: String,
     pub ended_connection_badge: String,
+    pub coverage_heading: String,
+    pub discovered_machines_heading: String,
+    pub reported_connections_heading: String,
+    pub reported_by_heading: String,
+    pub attributed_accounts_heading: String,
+    pub remote_observations_heading: String,
+    pub remote_addresses_heading: String,
+    pub remote_interfaces_heading: String,
+    pub loading_details_label: String,
+    pub remote_details_heading: String,
 }
 
 /// Returns the core-owned words for the iPhone network map.
@@ -259,6 +276,16 @@ pub fn network_map_words() -> NetworkMapWords {
         no_recent_changes_message: "No recent changes recorded.".to_owned(),
         local_observations_heading: "Observed by this iPhone".to_owned(),
         ended_connection_badge: "Ended".to_owned(),
+        coverage_heading: "Server coverage".to_owned(),
+        discovered_machines_heading: "Discovered through servers".to_owned(),
+        reported_connections_heading: "Reported connections".to_owned(),
+        reported_by_heading: "Reported by".to_owned(),
+        attributed_accounts_heading: "Endpoint reports".to_owned(),
+        remote_observations_heading: "Desktop network observations".to_owned(),
+        remote_addresses_heading: "Available addresses".to_owned(),
+        remote_interfaces_heading: "Observed interfaces".to_owned(),
+        loading_details_label: "Loading network details…".to_owned(),
+        remote_details_heading: "Reported connection details".to_owned(),
     }
 }
 
@@ -326,6 +353,10 @@ pub struct NetworkMapConnection {
     pub evidence_limitations: Vec<String>,
     pub accessibility_label: String,
     pub accessibility_announcement: Option<String>,
+    pub reconciliation_badge: Option<String>,
+    pub reconciliation_summary: Option<String>,
+    pub reconciliation_note: Option<String>,
+    pub attributed_accounts: Vec<NetworkMapAttributedAccount>,
 }
 
 /// One paired outgoing server shown around this iPhone on the map.
@@ -376,6 +407,7 @@ pub struct NetworkMapServer {
     /// details to reveal on demand.
     pub has_sensitive_details: bool,
     pub connections: Vec<NetworkMapConnection>,
+    pub unmatched_accounts_note: Option<String>,
     pub accessibility_label: String,
 }
 
@@ -390,6 +422,11 @@ pub struct NetworkMapSnapshot {
     pub discovery_groups: Vec<NetworkMapDiscoveryGroup>,
     pub phone: NetworkMapPhone,
     pub servers: Vec<NetworkMapServer>,
+    pub coverage_summary: String,
+    pub coverage_note: String,
+    pub coverage: Vec<NetworkMapReporterCoverage>,
+    pub remote_machines: Vec<NetworkMapRemoteMachine>,
+    pub remote_relationships: Vec<NetworkMapRemoteRelationship>,
     pub words: NetworkMapWords,
 }
 
@@ -607,6 +644,36 @@ impl NetworkMapProjectorHandle {
         discovery: NetworkMapDiscoveryObservation,
         freshness: NetworkMapFreshness,
     ) -> NetworkMapSnapshot {
+        self.project_with_remote(
+            THIS_IPHONE_NODE_ID.to_owned(),
+            servers,
+            connections,
+            discovery,
+            freshness,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_with_remote(
+        &self,
+        local_phone_fingerprint: String,
+        servers: Vec<NetworkMapServerObservation>,
+        connections: Vec<NetworkMapConnectionObservation>,
+        discovery: NetworkMapDiscoveryObservation,
+        freshness: NetworkMapFreshness,
+        connection_correlations: Vec<String>,
+        coverage: Vec<NetworkMapReporterCoverageInput>,
+        remote_reports: Vec<NetworkMapRemoteReportInput>,
+    ) -> NetworkMapSnapshot {
+        let mut correlation_by_conn_id: HashMap<String, String> = HashMap::new();
+        for pair in connection_correlations {
+            if let Some((conn_id, corr_id)) = pair.split_once('=') {
+                correlation_by_conn_id.insert(conn_id.to_owned(), corr_id.to_owned());
+            }
+        }
         let server_inputs: Vec<ServerProjectionInput> = servers
             .into_iter()
             .map(|server| {
@@ -747,9 +814,10 @@ impl NetworkMapProjectorHandle {
                 } else {
                     ConnectionWorkState::Idle
                 };
+                let correlation_id = correlation_by_conn_id.get(&conn.connection_id).cloned();
                 LiveConnectionRecord {
                     connection_id: conn.connection_id,
-                    correlation_id: None,
+                    correlation_id,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: conn.peer_fingerprint,
                     remote_alias: None,
@@ -805,10 +873,14 @@ impl NetworkMapProjectorHandle {
             inferred_groups: Vec::new(),
         };
 
+        let (remote_snapshot, revealable) =
+            snapshot_from_uniffi_remote_inputs(coverage, remote_reports);
+
         self.projector
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .project_full(
+                &local_phone_fingerprint,
                 &server_inputs,
                 &live_records,
                 &discovery_snapshot,
@@ -816,6 +888,10 @@ impl NetworkMapProjectorHandle {
                 freshness,
                 &explicit_replacements,
                 Some(&traffic_overrides),
+                &remote_snapshot,
+                |rep, dir, peer, cid| {
+                    revealable.contains(&(rep.to_owned(), dir, peer.to_owned(), cid.to_owned()))
+                },
             )
     }
 
@@ -924,6 +1000,7 @@ pub(crate) struct NetworkMapProjector {
     last_servers: HashMap<String, ServerProjectionInput>,
     last_live_by_fp: HashMap<String, Vec<LiveConnectionRecord>>,
     last_discovery_groups: Vec<RetainedDiscoveryGroup>,
+    last_remote_snapshot: RemoteNetworkTopologySnapshot,
 }
 
 impl NetworkMapProjector {
@@ -938,6 +1015,7 @@ impl NetworkMapProjector {
             last_servers: HashMap::new(),
             last_live_by_fp: HashMap::new(),
             last_discovery_groups: Vec::new(),
+            last_remote_snapshot: RemoteNetworkTopologySnapshot::default(),
         }
     }
 
@@ -953,7 +1031,9 @@ impl NetworkMapProjector {
         freshness: NetworkMapFreshness,
     ) -> NetworkMapSnapshot {
         let empty_discovery = LocalDiscoverySnapshot::default();
+        let empty_remote = RemoteNetworkTopologySnapshot::default();
         self.project_full(
+            THIS_IPHONE_NODE_ID,
             servers,
             live_connections,
             &empty_discovery,
@@ -961,12 +1041,15 @@ impl NetworkMapProjector {
             freshness,
             &HashMap::new(),
             None,
+            &empty_remote,
+            |_, _, _, _| false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn project_full(
+    pub(crate) fn project_full<F>(
         &mut self,
+        local_phone_fingerprint: &str,
         servers: &[ServerProjectionInput],
         live_connections: &[LiveConnectionRecord],
         local_discovery: &LocalDiscoverySnapshot,
@@ -974,10 +1057,16 @@ impl NetworkMapProjector {
         freshness: NetworkMapFreshness,
         explicit_replacements: &HashMap<String, String>,
         traffic_overrides: Option<&HashMap<String, TrafficRateReading>>,
-    ) -> NetworkMapSnapshot {
+        remote_snapshot: &RemoteNetworkTopologySnapshot,
+        can_reveal_remote_detail: F,
+    ) -> NetworkMapSnapshot
+    where
+        F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
+    {
         self.revision = self.revision.saturating_add(1);
         self.last_freshness = freshness;
         self.last_discovery_standing = local_discovery.standing;
+        self.last_remote_snapshot = remote_snapshot.clone();
 
         if freshness == NetworkMapFreshness::Refreshing {
             self.traffic_sampler.invalidate_all();
@@ -1044,6 +1133,18 @@ impl NetworkMapProjector {
                     "Local network access denied. {LOCAL_NETWORK_PERMISSION_REMEDY}"
                 ),
             });
+
+        let paired_pairs: Vec<(String, String)> = servers
+            .iter()
+            .map(|s| (s.fingerprint.clone(), s.remote_name.clone()))
+            .collect();
+        let projected_remote = project_remote_topology(
+            local_phone_fingerprint,
+            &paired_pairs,
+            &live_by_fp,
+            remote_snapshot,
+            can_reveal_remote_detail,
+        );
 
         let mut projected_servers = Vec::with_capacity(servers.len());
         let mut connected_count = 0usize;
@@ -1269,6 +1370,11 @@ impl NetworkMapProjector {
                 let traffic = traffic_overrides
                     .and_then(|map| map.get(&conn.connection_id).copied())
                     .unwrap_or_else(|| self.traffic_sampler.reading_for(&conn.connection_id));
+                let reconciliation = projected_remote
+                    .local_reconciliation
+                    .get(&(server.fingerprint.clone(), conn.connection_id.clone()))
+                    .cloned()
+                    .unwrap_or_default();
                 projected_connections.push(project_live_connection(
                     conn,
                     &server.remote_name,
@@ -1281,6 +1387,7 @@ impl NetworkMapProjector {
                     &timeline,
                     &local_notes,
                     announcement,
+                    reconciliation,
                 ));
             }
 
@@ -1458,6 +1565,10 @@ impl NetworkMapProjector {
                 evidence_limitations,
                 has_sensitive_details,
                 connections: projected_connections,
+                unmatched_accounts_note: projected_remote
+                    .server_unmatched_notes
+                    .get(&server.fingerprint)
+                    .cloned(),
                 accessibility_label,
             });
         }
@@ -1516,6 +1627,11 @@ impl NetworkMapProjector {
             discovery_groups,
             phone,
             servers: projected_servers,
+            coverage_summary: projected_remote.coverage_summary,
+            coverage_note: projected_remote.coverage_note,
+            coverage: projected_remote.coverage,
+            remote_machines: projected_remote.remote_machines,
+            remote_relationships: projected_remote.remote_relationships,
             words: network_map_words(),
         }
     }
@@ -1575,6 +1691,13 @@ impl NetworkMapProjector {
         connection_id: Option<&str>,
     ) -> String {
         let Some(server) = self.last_servers.get(machine_id) else {
+            if let Some(remote_diag) = redacted_diagnostics_for_remote_machine(
+                machine_id,
+                connection_id,
+                &self.last_remote_snapshot,
+            ) {
+                return remote_diag;
+            }
             return format_redacted_diagnostics(&RedactedDiagnosticsInput {
                 scope: RedactedDiagnosticsScope::OutgoingPairing,
                 access: RedactedAccessCategory::Unknown,
@@ -1934,6 +2057,7 @@ fn project_live_connection(
     timeline: &[PresentedHistoryEvent],
     local_notes: &[NetworkMapHistoryEvent],
     announcement: Option<String>,
+    reconciliation: LocalConnectionReconciliation,
 ) -> NetworkMapConnection {
     let stale = freshness == NetworkMapFreshness::Refreshing;
     let state = if stale {
@@ -2143,6 +2267,10 @@ fn project_live_connection(
         evidence_limitations,
         accessibility_label,
         accessibility_announcement: announcement,
+        reconciliation_badge: reconciliation.badge,
+        reconciliation_summary: reconciliation.summary,
+        reconciliation_note: reconciliation.note,
+        attributed_accounts: reconciliation.accounts,
     }
 }
 
@@ -2203,6 +2331,10 @@ fn project_ended_connection(
         ],
         accessibility_label,
         accessibility_announcement: announcement,
+        reconciliation_badge: None,
+        reconciliation_summary: None,
+        reconciliation_note: None,
+        attributed_accounts: Vec::new(),
     }
 }
 
@@ -2293,7 +2425,9 @@ impl NetworkMapTracker {
     pub(crate) fn new() -> Self {
         let mut projector = NetworkMapProjector::new();
         let empty_discovery = LocalDiscoverySnapshot::default();
+        let empty_remote = RemoteNetworkTopologySnapshot::default();
         let initial = projector.project_full(
+            THIS_IPHONE_NODE_ID,
             &[],
             &[],
             &empty_discovery,
@@ -2301,6 +2435,8 @@ impl NetworkMapTracker {
             NetworkMapFreshness::Fresh,
             &HashMap::new(),
             None,
+            &empty_remote,
+            |_, _, _, _| false,
         );
         let (shown, _) = watch::channel(initial);
         Self {
@@ -2341,14 +2477,20 @@ impl NetworkMapTracker {
     /// return) and publishes immediately so no old backup reads as ready and
     /// no old discovery or measurement survives while awaiting fresh post-wake
     /// transport evidence (`connectivity_seq` > `pre_wake_connectivity_seq`).
-    pub(crate) fn mark_refreshing(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mark_refreshing<F>(
         &self,
+        local_phone_fingerprint: &str,
         pre_wake_connectivity_seq: u64,
         servers: &[ServerProjectionInput],
         live_connections: &[LiveConnectionRecord],
         local_discovery: &LocalDiscoverySnapshot,
         discovery_standing: NetworkMapDiscoveryStanding,
-    ) {
+        remote_snapshot: &RemoteNetworkTopologySnapshot,
+        can_reveal: F,
+    ) where
+        F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
+    {
         let snapshot = {
             let mut inner = self
                 .state
@@ -2358,6 +2500,7 @@ impl NetworkMapTracker {
             inner.awaiting_connectivity_seq_after = Some(pre_wake_connectivity_seq);
             inner.projector.invalidate_measurements();
             inner.projector.project_full(
+                local_phone_fingerprint,
                 servers,
                 live_connections,
                 local_discovery,
@@ -2365,6 +2508,8 @@ impl NetworkMapTracker {
                 NetworkMapFreshness::Refreshing,
                 &HashMap::new(),
                 None,
+                remote_snapshot,
+                can_reveal,
             )
         };
         self.shown.send_replace(snapshot);
@@ -2373,14 +2518,20 @@ impl NetworkMapTracker {
     /// Projects fresh passive observations on initial open or after genuine
     /// post-wake transport observation evidence arrives (`connectivity_seq`
     /// strictly newer than the pre-wake sequence).
-    pub(crate) fn refresh_on_connectivity_change(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_on_connectivity_change<F>(
         &self,
+        local_phone_fingerprint: &str,
         connectivity_seq: u64,
         servers: &[ServerProjectionInput],
         live_connections: &[LiveConnectionRecord],
         local_discovery: &LocalDiscoverySnapshot,
         discovery_standing: NetworkMapDiscoveryStanding,
-    ) {
+        remote_snapshot: &RemoteNetworkTopologySnapshot,
+        can_reveal: F,
+    ) where
+        F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
+    {
         let snapshot = {
             let mut inner = self
                 .state
@@ -2396,6 +2547,7 @@ impl NetworkMapTracker {
             }
             let freshness = inner.freshness;
             inner.projector.project_full(
+                local_phone_fingerprint,
                 servers,
                 live_connections,
                 local_discovery,
@@ -2403,22 +2555,30 @@ impl NetworkMapTracker {
                 freshness,
                 &HashMap::new(),
                 None,
+                remote_snapshot,
+                can_reveal,
             )
         };
         self.shown.send_replace(snapshot);
     }
 
     /// Re-projects using the current freshness standing (used when pairings,
-    /// discovery permission, explicit checks, or listing re-renders change
-    /// without fresh post-wake transport evidence). Never clears `Refreshing`
-    /// back to `Fresh`.
-    pub(crate) fn refresh_preserving_freshness(
+    /// discovery permission, explicit checks, remote topology reports, or
+    /// listing re-renders change without fresh post-wake transport evidence).
+    /// Never clears `Refreshing` back to `Fresh`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_preserving_freshness<F>(
         &self,
+        local_phone_fingerprint: &str,
         servers: &[ServerProjectionInput],
         live_connections: &[LiveConnectionRecord],
         local_discovery: &LocalDiscoverySnapshot,
         discovery_standing: NetworkMapDiscoveryStanding,
-    ) {
+        remote_snapshot: &RemoteNetworkTopologySnapshot,
+        can_reveal: F,
+    ) where
+        F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
+    {
         let snapshot = {
             let mut inner = self
                 .state
@@ -2426,6 +2586,7 @@ impl NetworkMapTracker {
                 .unwrap_or_else(|poison| poison.into_inner());
             let freshness = inner.freshness;
             inner.projector.project_full(
+                local_phone_fingerprint,
                 servers,
                 live_connections,
                 local_discovery,
@@ -2433,6 +2594,8 @@ impl NetworkMapTracker {
                 freshness,
                 &HashMap::new(),
                 None,
+                remote_snapshot,
+                can_reveal,
             )
         };
         self.shown.send_replace(snapshot);
@@ -2632,6 +2795,7 @@ mod tests {
         };
 
         let snap = projector.project_full(
+            THIS_IPHONE_NODE_ID,
             std::slice::from_ref(&studio),
             &[live_conn(
                 "conn-a",
@@ -2645,6 +2809,8 @@ mod tests {
             NetworkMapFreshness::Fresh,
             &HashMap::new(),
             None,
+            &RemoteNetworkTopologySnapshot::default(),
+            |_, _, _, _| false,
         );
 
         let srv = &snap.servers[0];
@@ -2747,6 +2913,7 @@ mod tests {
         // Confirmed denial withdraws discovery groups, shows Settings banner,
         // and retains the working relay connection.
         let denied_snap = projector.project_full(
+            THIS_IPHONE_NODE_ID,
             std::slice::from_ref(&studio),
             std::slice::from_ref(&relay_conn),
             &LocalDiscoverySnapshot {
@@ -2757,6 +2924,8 @@ mod tests {
             NetworkMapFreshness::Fresh,
             &HashMap::new(),
             None,
+            &RemoteNetworkTopologySnapshot::default(),
+            |_, _, _, _| false,
         );
         assert!(denied_snap.discovery_groups.is_empty());
         let banner = denied_snap
@@ -2773,6 +2942,7 @@ mod tests {
 
         // Wake withdraws old discovery groups even if stale data was passed.
         let wake_snap = projector.project_full(
+            THIS_IPHONE_NODE_ID,
             std::slice::from_ref(&studio),
             std::slice::from_ref(&relay_conn),
             &discovery,
@@ -2780,6 +2950,8 @@ mod tests {
             NetworkMapFreshness::Refreshing,
             &HashMap::new(),
             None,
+            &RemoteNetworkTopologySnapshot::default(),
+            |_, _, _, _| false,
         );
         assert!(wake_snap.discovery_groups.is_empty());
         assert_eq!(
@@ -2819,6 +2991,7 @@ mod tests {
         let mut replacements = HashMap::new();
         replacements.insert("conn-a".to_owned(), "conn-c".to_owned());
         let replaced = projector.project_full(
+            THIS_IPHONE_NODE_ID,
             std::slice::from_ref(&studio),
             &[
                 live_conn(
@@ -2841,6 +3014,8 @@ mod tests {
             NetworkMapFreshness::Fresh,
             &replacements,
             None,
+            &RemoteNetworkTopologySnapshot::default(),
+            |_, _, _, _| false,
         );
 
         let conns = &replaced.servers[0].connections;

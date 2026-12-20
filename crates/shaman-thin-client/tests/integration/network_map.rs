@@ -18,8 +18,9 @@ use std::{
 use shaman::protocol::Way;
 use shaman_thin_client::{
     AppSceneState, LanDiscoveryPermission, NetworkMapDiscoveryStanding, NetworkMapFreshness,
-    NetworkMapListener, NetworkMapSnapshot, NetworkPathUpdate, NetworkUnsatisfiedReason,
-    PairingOutcome, RemoteViewingMode,
+    NetworkMapListener, NetworkMapRemoteDetailStatus, NetworkMapReporterCoverageState,
+    NetworkMapSnapshot, NetworkPathUpdate, NetworkUnsatisfiedReason, PairingOutcome,
+    RemoteViewingMode,
 };
 use tokio::sync::watch;
 
@@ -272,4 +273,96 @@ async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal()
     })
     .await;
     assert_eq!(removed.phone.node_detail, "No paired servers");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authorised_remote_network_shares_one_subscription_and_clears_on_last_departure_or_background()
+ {
+    let server = ServingServer::start("thin-netmap-remote-studio").await;
+    let phone = Phone::new();
+
+    // Pair with Studio so an existing authenticated outgoing connection opens.
+    let invite = server
+        .invite(vec![Way::Direct(server.serving_address())])
+        .await;
+    let outcome = phone
+        .window
+        .confirm_pairing_reviewed(invite, "Studio".to_owned(), "Pocket".to_owned(), true)
+        .await;
+    assert_eq!(
+        outcome,
+        PairingOutcome::Paired {
+            name: "Studio".to_owned()
+        }
+    );
+
+    // Report scene foreground active.
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+
+    // Open two foreground network map watchers sharing one subscription.
+    let (collector_a, mut rx_a) = SnapshotCollector::new();
+    let sub_a = phone.core.watch_network_map(collector_a.clone());
+    let (collector_b, mut rx_b) = SnapshotCollector::new();
+    let sub_b = phone.core.watch_network_map(collector_b.clone());
+
+    let reporting_a = wait_for_history("Studio reporting on A", &collector_a, &mut rx_a, |s| {
+        s.coverage_summary == "1 of 1 server reporting"
+            && s.coverage.iter().any(|c| {
+                c.reporter_name == "Studio" && c.state == NetworkMapReporterCoverageState::Reporting
+            })
+    })
+    .await;
+    assert_eq!(reporting_a.coverage.len(), 1);
+    let studio_id = reporting_a.coverage[0].reporter_id.clone();
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle,
+        "remote network map subscription must never add active viewing demand"
+    );
+
+    let reporting_b = wait_for_history("Studio reporting on B", &collector_b, &mut rx_b, |s| {
+        s.coverage_summary == "1 of 1 server reporting"
+    })
+    .await;
+    assert_eq!(reporting_b.coverage.len(), 1);
+
+    // Invalid/unknown detail target is rejected uniformly with plain-English copy.
+    let invalid_detail = phone
+        .core
+        .network_map_remote_connection_details("invalid-target".to_owned())
+        .await;
+    assert_eq!(
+        invalid_detail.status,
+        NetworkMapRemoteDetailStatus::ReferenceExpired
+    );
+    let note = invalid_detail.status_note.expect("status note present");
+    assert!(!note.to_lowercase().contains("version"));
+    assert!(!note.to_lowercase().contains("floor"));
+
+    // Closing one foreground map while another remains open keeps reporting active.
+    sub_a.cancel();
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle
+    );
+
+    // Backgrounding the app cancels subscriptions and clears remote state while
+    // preserving local paired server evidence.
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::Background);
+    let backgrounded = wait_for_history("cleared on background", &collector_b, &mut rx_b, |s| {
+        s.revision > reporting_b.revision
+            && s.coverage_summary == "0 of 1 server reporting"
+            && s.remote_machines.is_empty()
+            && s.remote_relationships.is_empty()
+            && s.servers.iter().any(|srv| srv.name == "Studio")
+    })
+    .await;
+    assert_eq!(backgrounded.servers.len(), 1);
+
+    // Closing the last foreground map cleans up completely.
+    sub_b.cancel();
 }

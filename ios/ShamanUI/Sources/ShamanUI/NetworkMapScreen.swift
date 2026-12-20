@@ -59,6 +59,12 @@ public final class NetworkMapModel {
   public var presentationMode: PresentationMode = .graph
   public var sheetLevel: SheetLevel
   public private(set) var revealedDetails: NetworkMapSensitiveDetails?
+  public private(set) var revealedRemoteDetails: NetworkMapRemoteConnectionDetails?
+  public private(set) var revealedRemoteDetailTargetId: String?
+  public private(set) var isLoadingRemoteDetails = false
+  public private(set) var remoteDetailError: String?
+  public var showingCoverage = false
+  private var inspectionToken: UInt64 = 0
   public private(set) var copiedDiagnostics = false
   public var selectedHistorySequence: UInt64?
   public private(set) var checkError: String?
@@ -109,14 +115,21 @@ public final class NetworkMapModel {
       }
     }
 
-    // Prune removed machines and withdrawn discovery groups from Back history.
-    let validMachineIds = Set([next.phone.id] + next.servers.map(\.id))
+    // Prune removed machines (including purged report-only machines) and withdrawn discovery groups from Back history.
+    let validMachineIds = Set(
+      [next.phone.id] + next.servers.map(\.id) + next.remoteMachines.map(\.id))
     let validGroupIds = Set(next.discoveryGroups.map(\.id))
     history.removeAll { entry in
       if let groupId = entry.discoveryGroupId {
         return !validGroupIds.contains(groupId)
       }
       return !validMachineIds.contains(entry.machineId)
+    }
+
+    // If a revealed remote connection detail target is no longer live/permitted (e.g. revoked or stale), purge it
+    // immediately and bump inspectionToken so any in-flight late reply is rejected.
+    if let activeTarget = revealedRemoteDetailTargetId, !isRemoteDetailTargetLive(activeTarget, in: next) {
+      clearRemoteDetails()
     }
 
     // If a selected discovery group was withdrawn (e.g. denial or wake), return cleanly to this iPhone.
@@ -172,6 +185,16 @@ public final class NetworkMapModel {
     return snapshot?.servers.first(where: { $0.id == selection.machineId })
   }
 
+  public var selectedRemoteMachine: NetworkMapRemoteMachine? {
+    guard selection.discoveryGroupId == nil else { return nil }
+    return snapshot?.remoteMachines.first(where: { $0.id == selection.machineId })
+  }
+
+  public func remoteRelationships(for machineId: String) -> [NetworkMapRemoteRelationship] {
+    guard let snapshot else { return [] }
+    return snapshot.remoteRelationships.filter { $0.sourceId == machineId || $0.targetId == machineId }
+  }
+
   public var selectedConnection: NetworkMapConnection? {
     guard let server = selectedServer else { return nil }
     if let connId = selection.connectionId, let match = server.connections.first(where: { $0.id == connId }) {
@@ -189,6 +212,9 @@ public final class NetworkMapModel {
 
   public var inspectorTitle: String {
     guard let snapshot else { return networkMapWords().title }
+    if showingCoverage {
+      return snapshot.words.coverageHeading
+    }
     if let group = selectedDiscoveryGroup {
       return group.title
     }
@@ -198,14 +224,32 @@ public final class NetworkMapModel {
     if let server = selectedServer {
       return server.name
     }
+    if let remoteMachine = selectedRemoteMachine {
+      return remoteMachine.name
+    }
     return snapshot.phone.name
   }
 
   private func resetInspection() {
     hideDetails()
+    showingCoverage = false
     copiedDiagnostics = false
     selectedHistorySequence = nil
     checkError = nil
+  }
+
+  public func openCoverage() {
+    hideDetails()
+    showingCoverage = true
+    if sheetLevel == .collapsed {
+      sheetLevel = .half
+    }
+    focusHeadingTick &+= 1
+  }
+
+  public func closeCoverage() {
+    showingCoverage = false
+    focusHeadingTick &+= 1
   }
 
   public func selectMachine(_ machineId: String, connectionId: String? = nil) {
@@ -330,9 +374,68 @@ public final class NetworkMapModel {
     revealedDetails = device.networkMapSensitiveDetails(targetId)
   }
 
-  /// Immediately hides and releases any revealed sensitive technical details.
+  /// Immediately hides and releases any revealed local or remote technical details and invalidates in-flight reveals.
   public func hideDetails() {
     revealedDetails = nil
+    clearRemoteDetails()
+  }
+
+  private func clearRemoteDetails() {
+    inspectionToken &+= 1
+    revealedRemoteDetails = nil
+    revealedRemoteDetailTargetId = nil
+    isLoadingRemoteDetails = false
+    remoteDetailError = nil
+  }
+
+  private func isRemoteDetailTargetLive(_ targetId: String, in snapshot: NetworkMapSnapshot) -> Bool {
+    for rel in snapshot.remoteRelationships where !rel.stale {
+      for conn in rel.connections {
+        if conn.detailTargetId == targetId {
+          return true
+        }
+        if conn.accounts.contains(where: { $0.detailTargetId == targetId }) {
+          return true
+        }
+      }
+    }
+    for server in snapshot.servers {
+      for conn in server.connections {
+        if conn.attributedAccounts.contains(where: { $0.detailTargetId == targetId }) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  /// Reveals scoped remote connection details strictly on explicit request during inspection, rejecting late replies
+  /// if revoked, superseded, stale, or after leaving inspection.
+  public func revealRemoteDetails(targetId: String) async {
+    if revealedRemoteDetailTargetId == targetId && (revealedRemoteDetails != nil || isLoadingRemoteDetails) {
+      clearRemoteDetails()
+      return
+    }
+    clearRemoteDetails()
+    let token = inspectionToken
+    revealedRemoteDetailTargetId = targetId
+    isLoadingRemoteDetails = true
+
+    let details = await device.networkMapRemoteConnectionDetails(targetId)
+
+    // Reject late reply if inspection changed, details were dismissed, or target disappeared while in flight.
+    guard token == inspectionToken, let current = snapshot, isRemoteDetailTargetLive(targetId, in: current) else {
+      return
+    }
+    isLoadingRemoteDetails = false
+    if details.status == .loaded {
+      revealedRemoteDetails = details
+      remoteDetailError = nil
+    } else {
+      revealedRemoteDetails = nil
+      revealedRemoteDetailTargetId = nil
+      remoteDetailError = details.statusNote
+    }
   }
 
   public func toggleDetails() {
@@ -343,11 +446,11 @@ public final class NetworkMapModel {
     }
   }
 
-  /// Builds the redacted diagnostic copy for the currently selected server or connection (strictly allowlisted,
-  /// even when sensitive details are revealed).
+  /// Builds the redacted diagnostic copy for the currently selected server, report-only machine, or connection
+  /// (strictly allowlisted, even when sensitive details are revealed).
   @discardableResult
   public func copyDiagnostics() -> String {
-    let machineId = selectedServer?.id ?? (snapshot?.phone.id ?? Self.phoneNodeId)
+    let machineId = selectedServer?.id ?? selectedRemoteMachine?.id ?? (snapshot?.phone.id ?? Self.phoneNodeId)
     let text = device.networkMapRedactedDiagnostics(
       machineId: machineId, connectionId: selectedConnection?.id)
     copiedDiagnostics = true
@@ -394,10 +497,20 @@ public enum NetworkMapLayout {
     }
   }
 
+  public static func remoteMachinePosition(index: Int, total: Int) -> CGPoint {
+    let count = max(total, 1)
+    let angle = (Double(index) / Double(count)) * (2.0 * .pi) + (.pi / 4.0)
+    let radius: CGFloat = total > 4 ? 320 : 285
+    return CGPoint(x: cos(angle) * radius, y: sin(angle) * radius)
+  }
+
   public static func point(for machineId: String, in snapshot: NetworkMapSnapshot) -> CGPoint {
     if machineId == snapshot.phone.id { return .zero }
     if let index = snapshot.servers.firstIndex(where: { $0.id == machineId }) {
       return serverPosition(index: index, total: snapshot.servers.count)
+    }
+    if let index = snapshot.remoteMachines.firstIndex(where: { $0.id == machineId }) {
+      return remoteMachinePosition(index: index, total: snapshot.remoteMachines.count)
     }
     return .zero
   }
@@ -509,7 +622,7 @@ public struct NetworkMapScreen: View {
     GeometryReader { bounds in
       VStack(spacing: 0) {
         header
-        if let failure = model.checkError {
+        if let failure = model.checkError ?? model.remoteDetailError {
           Banner(text: failure)
             .accessibilityIdentifier("map.errorBanner")
         }
@@ -620,6 +733,20 @@ public struct NetworkMapScreen: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .accessibilityIdentifier("map.freshness")
+        } else if let snapshot = model.snapshot, !snapshot.coverage.isEmpty {
+          Button {
+            withAnimation(motion) {
+              model.openCoverage()
+            }
+          } label: {
+            Label(snapshot.coverageSummary, systemImage: "antenna.radiowaves.left.and.right")
+              .font(.caption.weight(.medium))
+              .lineLimit(1)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+          .labelStyle(.titleAndIcon)
+          .accessibilityIdentifier("map.coverage")
         }
         Spacer()
         Button(words.centreOnIphoneLabel, systemImage: "location.viewfinder") {
@@ -777,6 +904,26 @@ public struct NetworkMapScreen: View {
           }
         }
 
+        if !snapshot.coverage.isEmpty {
+          Section(snapshot.words.coverageHeading) {
+            Button {
+              model.openCoverage()
+            } label: {
+              HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(verbatim: snapshot.coverageSummary).font(.subheadline.weight(.medium))
+                  Text(verbatim: snapshot.coverageNote).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary)
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("map.list.coverage")
+          }
+        }
+
         // Matching Bonjour interface sections in List mode (#1275, #1302).
         ForEach(snapshot.discoveryGroups, id: \.id) { group in
           let groupSelected = model.selection.discoveryGroupId == group.id
@@ -823,6 +970,72 @@ public struct NetworkMapScreen: View {
               .buttonStyle(.plain)
               .accessibilityLabel(member.accessibilityLabel)
               .accessibilityIdentifier("map.list.group.\(group.id).\(member.serverId)")
+            }
+          }
+        }
+
+        if !snapshot.remoteMachines.isEmpty {
+          Section(snapshot.words.discoveredMachinesHeading) {
+            ForEach(snapshot.remoteMachines, id: \.id) { machine in
+              let selected = model.selection.discoveryGroupId == nil && model.selection.machineId == machine.id
+              Button {
+                model.selectMachine(machine.id)
+              } label: {
+                HStack {
+                  VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                      Text(verbatim: machine.name).font(.headline)
+                      Text(verbatim: machine.badge)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.16), in: Capsule())
+                    }
+                    Text(verbatim: machine.collapsedSummary).font(.subheadline).foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                  if selected {
+                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                  }
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .id(machine.id)
+              .accessibilityLabel(machine.accessibilityLabel)
+              .accessibilityAddTraits(selected ? .isSelected : [])
+              .accessibilityIdentifier("map.list.remote.\(machine.name)")
+            }
+          }
+        }
+
+        if !snapshot.remoteRelationships.isEmpty {
+          Section(snapshot.words.reportedConnectionsHeading) {
+            ForEach(snapshot.remoteRelationships, id: \.id) { rel in
+              Button {
+                model.selectMachine(rel.targetId)
+              } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                  HStack {
+                    Text(verbatim: rel.directionLabel).font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text(verbatim: rel.edgeLabel)
+                      .font(.caption.weight(.semibold))
+                      .foregroundStyle(rel.hasDisagreement ? Color.orange : Color.secondary)
+                  }
+                  if let disagreement = rel.disagreementSummary {
+                    Text(verbatim: disagreement).font(.caption).foregroundStyle(.orange)
+                  } else if let stale = rel.staleNote {
+                    Text(verbatim: stale).font(.caption).foregroundStyle(.secondary)
+                  } else if let reporter = rel.reporters.first {
+                    Text(verbatim: reporter).font(.caption).foregroundStyle(.secondary)
+                  }
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel(rel.accessibilityLabel)
+              .accessibilityIdentifier("map.list.rel.\(rel.sourceName).\(rel.targetName)")
             }
           }
         }
@@ -987,6 +1200,51 @@ public struct NetworkMapScreen: View {
             )
             .position(x: center + pos.x, y: center + pos.y)
           }
+
+          // Tappable pills for reported remote relationships.
+          ForEach(snapshot.remoteRelationships, id: \.id) { rel in
+            let start = NetworkMapLayout.point(for: rel.sourceId, in: snapshot)
+            let end = NetworkMapLayout.point(for: rel.targetId, in: snapshot)
+            let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
+            Button {
+              withAnimation(motion) {
+                model.selectMachine(rel.targetId)
+              }
+            } label: {
+              Text(verbatim: rel.edgeLabel)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(
+                  rel.hasDisagreement ? Color.orange : (rel.edgeMuted ? Color.secondary : Color.primary)
+                )
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.background, in: Capsule())
+                .overlay {
+                  Capsule().stroke(
+                    rel.hasDisagreement ? Color.orange : Color.secondary.opacity(0.45),
+                    style: StrokeStyle(lineWidth: 1.2, dash: rel.edgeDashed ? [4, 3] : []))
+                }
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(rel.accessibilityLabel)
+            .accessibilityIdentifier("map.remoteWire.\(rel.sourceName).\(rel.targetName)")
+            .position(x: center + mid.x, y: center + mid.y)
+          }
+
+          // Report-only discovered machine nodes in outer ring (#1251, #1303).
+          ForEach(Array(snapshot.remoteMachines.enumerated()), id: \.element.id) { index, machine in
+            let pos = NetworkMapLayout.remoteMachinePosition(index: index, total: snapshot.remoteMachines.count)
+            machineNode(
+              id: machine.id,
+              title: machine.name,
+              detail: "\(machine.badge) · \(machine.nodeDetail)",
+              symbol: machine.symbolName,
+              accessibilityLabel: machine.accessibilityLabel,
+              identifier: "map.node.\(machine.name)"
+            )
+            .position(x: center + pos.x, y: center + pos.y)
+          }
         }
         .frame(width: 1000, height: 1000)
         .dynamicTypeSize(.large)
@@ -1099,6 +1357,21 @@ public struct NetworkMapScreen: View {
           }
         }
       }
+
+      // Authorised remote relationship wires (paired-to-paired and discovered machines).
+      for rel in snapshot.remoteRelationships {
+        let startCenter = NetworkMapLayout.point(for: rel.sourceId, in: snapshot)
+        let endCenter = NetworkMapLayout.point(for: rel.targetId, in: snapshot)
+        let angle = atan2(endCenter.y - startCenter.y, endCenter.x - startCenter.x)
+        let start = CGPoint(x: startCenter.x + cos(angle) * 38, y: startCenter.y + sin(angle) * 30)
+        let end = CGPoint(x: endCenter.x - cos(angle) * 38, y: endCenter.y - sin(angle) * 30)
+        let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
+        let selected =
+          model.selection.discoveryGroupId == nil
+          && (model.selection.machineId == rel.sourceId || model.selection.machineId == rel.targetId)
+        drawWire(
+          from: start, via: mid, to: end, dashed: rel.edgeDashed, muted: rel.edgeMuted, highlight: selected)
+      }
     }
     .frame(width: 1000, height: 1000)
     .allowsHitTesting(false)
@@ -1172,7 +1445,7 @@ public struct NetworkMapScreen: View {
       .padding(.horizontal, 18)
       .padding(.bottom, 6)
 
-      if let failure = model.checkError {
+      if let failure = model.checkError ?? model.remoteDetailError {
         Banner(text: failure)
           .accessibilityIdentifier("map.sheet.errorBanner")
       }
@@ -1185,10 +1458,14 @@ public struct NetworkMapScreen: View {
                 .accessibilityIdentifier("map.sheet.freshness")
             }
 
-            if let group = model.selectedDiscoveryGroup {
+            if model.showingCoverage {
+              coverageSheetContent(snapshot)
+            } else if let group = model.selectedDiscoveryGroup {
               discoveryGroupSheetContent(group, words: snapshot.words)
             } else if let server = model.selectedServer {
               serverSheetContent(server, snapshot: snapshot)
+            } else if let remoteMachine = model.selectedRemoteMachine {
+              remoteMachineSheetContent(remoteMachine, snapshot: snapshot)
             } else {
               phoneSheetContent(snapshot)
             }
@@ -1198,7 +1475,7 @@ public struct NetworkMapScreen: View {
           .padding(.bottom, 16)
         }
       }
-      .id(model.selection.discoveryGroupId ?? model.selection.machineId)
+      .id(model.showingCoverage ? "coverage" : (model.selection.discoveryGroupId ?? model.selection.machineId))
     }
   }
 
@@ -1348,8 +1625,29 @@ public struct NetworkMapScreen: View {
         }
       }
 
+      if let selected = model.selectedConnection, let badge = selected.reconciliationBadge {
+        callout(selected.reconciliationSummary ?? badge, symbol: "arrow.left.arrow.right")
+          .accessibilityIdentifier("map.sheet.reconciliation")
+      }
+      if let unmatched = server.unmatchedAccountsNote {
+        Text(verbatim: unmatched)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("map.sheet.unmatched")
+      }
+
       if model.sheetLevel == .expanded {
         expandedEvidence(server: server, connection: model.selectedConnection, words: snapshot.words)
+      }
+
+      let serverRemoteRels = model.remoteRelationships(for: server.id)
+      if !serverRemoteRels.isEmpty {
+        Text(verbatim: snapshot.words.reportedConnectionsHeading)
+          .font(.headline)
+          .padding(.top, 4)
+        ForEach(serverRemoteRels, id: \.id) { rel in
+          remoteRelationshipCard(rel, words: snapshot.words)
+        }
       }
 
       Text(verbatim: snapshot.words.relatedMachinesHeading)
@@ -1368,6 +1666,26 @@ public struct NetworkMapScreen: View {
       }
       .buttonStyle(.plain)
       .accessibilityIdentifier("map.related.phone")
+
+      ForEach(serverRemoteRels, id: \.id) { rel in
+        let peerId = rel.sourceId == server.id ? rel.targetId : rel.sourceId
+        let peerName = rel.sourceId == server.id ? rel.targetName : rel.sourceName
+        if peerId != snapshot.phone.id {
+          Button {
+            withAnimation(motion) { model.selectMachine(peerId) }
+          } label: {
+            HStack {
+              Text(verbatim: peerName).foregroundStyle(.primary)
+              Spacer()
+              Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("map.related.\(peerName)")
+        }
+      }
 
       if model.sheetLevel == .half {
         Button(snapshot.words.showEvidenceLabel) {
@@ -1485,6 +1803,26 @@ public struct NetworkMapScreen: View {
         Text(verbatim: words.trafficNote)
           .font(.caption2)
           .foregroundStyle(.secondary)
+
+        if !conn.attributedAccounts.isEmpty {
+          Text(verbatim: words.attributedAccountsHeading)
+            .font(.subheadline.bold())
+            .padding(.top, 2)
+          if let note = conn.reconciliationNote {
+            Text(verbatim: note)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+          }
+          ForEach(Array(conn.attributedAccounts.enumerated()), id: \.offset) { _, account in
+            VStack(alignment: .leading, spacing: 2) {
+              Text(verbatim: "\(account.sourceName) · \(account.ageLabel)")
+                .font(.footnote.bold())
+              Text(verbatim: account.summary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
 
         if !conn.missingEvidence.isEmpty {
           ForEach(Array(conn.missingEvidence.enumerated()), id: \.offset) { _, missing in
@@ -1726,5 +2064,259 @@ public struct NetworkMapScreen: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(10)
       .background(.blue.opacity(0.09), in: .rect(cornerRadius: 12))
+  }
+
+  // MARK: Coverage & Remote machine inspector (#1303)
+
+  @ViewBuilder
+  private func coverageSheetContent(_ snapshot: NetworkMapSnapshot) -> some View {
+    HStack {
+      Text(verbatim: snapshot.coverageSummary)
+        .font(.headline)
+        .accessibilityIdentifier("map.coverage.summary")
+      Spacer()
+      Button("Done") {
+        withAnimation(motion) { model.closeCoverage() }
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .accessibilityIdentifier("map.coverage.done")
+    }
+    Text(verbatim: snapshot.coverageNote)
+      .font(.footnote)
+      .foregroundStyle(.secondary)
+      .accessibilityIdentifier("map.coverage.note")
+
+    Divider()
+    ForEach(snapshot.coverage, id: \.reporterId) { entry in
+      VStack(alignment: .leading, spacing: 3) {
+        HStack {
+          Text(verbatim: entry.reporterName).font(.subheadline.bold())
+          Spacer()
+          if let age = entry.lastProgressAgeLabel {
+            Text(verbatim: age).font(.caption).foregroundStyle(.secondary)
+          }
+        }
+        Text(verbatim: entry.statusLabel)
+          .font(.footnote)
+          .foregroundStyle(entry.state == .reporting ? Color.secondary : Color.orange)
+        if let stale = entry.staleNote {
+          Text(verbatim: stale)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(10)
+      .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(entry.accessibilityLabel)
+      .accessibilityIdentifier("map.coverage.row.\(entry.reporterName)")
+    }
+  }
+
+  @ViewBuilder
+  private func remoteMachineSheetContent(_ machine: NetworkMapRemoteMachine, snapshot: NetworkMapSnapshot) -> some View
+  {
+    HStack(spacing: 8) {
+      Text(verbatim: machine.badge)
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Color.secondary.opacity(0.16), in: Capsule())
+        .accessibilityIdentifier("map.remote.badge")
+      Text(verbatim: machine.nodeDetail)
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+    }
+
+    Text(verbatim: machine.collapsedSummary)
+      .font(.headline)
+      .accessibilityIdentifier("map.sheet.summary")
+
+    Text(verbatim: machine.noAccessNote)
+      .font(.footnote)
+      .foregroundStyle(.secondary)
+      .accessibilityIdentifier("map.remote.noAccess")
+
+    if let staleNote = machine.staleNote {
+      callout(staleNote, symbol: "clock.badge.exclamationmark")
+        .accessibilityIdentifier("map.remote.stale")
+    }
+
+    if !machine.reportedByLabels.isEmpty {
+      Text(verbatim: snapshot.words.reportedByHeading)
+        .font(.subheadline.bold())
+        .padding(.top, 2)
+      ForEach(Array(machine.reportedByLabels.enumerated()), id: \.offset) { _, line in
+        Text(verbatim: line)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+    }
+
+    let rels = model.remoteRelationships(for: machine.id)
+    if !rels.isEmpty {
+      Divider()
+      Text(verbatim: snapshot.words.reportedConnectionsHeading)
+        .font(.headline)
+      ForEach(rels, id: \.id) { rel in
+        remoteRelationshipCard(rel, words: snapshot.words)
+      }
+    }
+
+    Divider()
+    Button(model.copiedDiagnostics ? snapshot.words.copiedDiagnosticsLabel : snapshot.words.copyDiagnosticsLabel) {
+      UIPasteboard.general.string = model.copyDiagnostics()
+    }
+    .buttonStyle(.bordered)
+    .controlSize(.small)
+    .accessibilityIdentifier("map.evidence.copyDiagnostics")
+  }
+
+  @ViewBuilder
+  private func remoteRelationshipCard(_ rel: NetworkMapRemoteRelationship, words: NetworkMapWords) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text(verbatim: rel.directionLabel).font(.subheadline.bold())
+        Spacer()
+        Text(verbatim: rel.connectivityLabel)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(rel.stale ? Color.orange : Color.secondary)
+      }
+
+      if let disagreement = rel.disagreementSummary {
+        callout(disagreement, symbol: "exclamationmark.triangle")
+          .accessibilityIdentifier("map.remote.disagreement")
+      }
+      if let unmatched = rel.unmatchedNote {
+        Text(verbatim: unmatched)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      if let staleNote = rel.staleNote {
+        Text(verbatim: staleNote)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+
+      ForEach(rel.connections, id: \.id) { conn in
+        VStack(alignment: .leading, spacing: 4) {
+          HStack {
+            Text(verbatim: conn.badge)
+              .font(.caption.bold())
+              .frame(width: 24, height: 22)
+              .background(Color.secondary.opacity(0.14), in: .rect(cornerRadius: 6))
+            Text(verbatim: conn.routeLabel).font(.subheadline.weight(.medium))
+            Spacer()
+            Text(verbatim: conn.latencyLabel).font(.caption).foregroundStyle(.secondary)
+          }
+          Text(verbatim: conn.backupLabel)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          if let reconciliation = conn.reconciliationLabel {
+            Text(verbatim: reconciliation)
+              .font(.caption)
+              .foregroundStyle(conn.reportsDiffer ? Color.orange : Color.secondary)
+          }
+          ForEach(Array(conn.accounts.enumerated()), id: \.offset) { _, account in
+            Text(verbatim: "\(account.sourceName) (\(account.ageLabel)) · \(account.summary)")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+
+          if conn.canRevealDetails, let targetId = conn.detailTargetId {
+            let isRevealed = model.revealedRemoteDetailTargetId == targetId && model.revealedRemoteDetails != nil
+            let isLoading = model.revealedRemoteDetailTargetId == targetId && model.isLoadingRemoteDetails
+            Button(
+              isLoading
+                ? words.loadingDetailsLabel
+                : (isRevealed ? words.hideNetworkDetailsLabel : words.showNetworkDetailsLabel)
+            ) {
+              Task { await model.revealRemoteDetails(targetId: targetId) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isLoading)
+            .accessibilityIdentifier("map.remote.toggleDetails.\(conn.badge)")
+
+            if isRevealed, let revealed = model.revealedRemoteDetails {
+              revealedRemoteDetailsBox(revealed, words: words)
+            }
+          }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.06), in: .rect(cornerRadius: 10))
+      }
+
+      if !rel.recentChanges.isEmpty {
+        recentChangesSection(events: rel.recentChanges, words: words)
+      } else {
+        Text(verbatim: rel.emptyHistoryNote)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      if let gap = rel.historyGapNote {
+        Text(verbatim: gap)
+          .font(.caption)
+          .foregroundStyle(.orange)
+      }
+      Text(verbatim: rel.latencyLocalOnlyNote)
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(10)
+    .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 12))
+  }
+
+  private func revealedRemoteDetailsBox(
+    _ revealed: NetworkMapRemoteConnectionDetails,
+    words: NetworkMapWords
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(verbatim: revealed.heading).font(.caption.bold())
+      Text(verbatim: revealed.attributionLabel).font(.caption2).foregroundStyle(.secondary)
+      if let primary = revealed.primaryDetail {
+        Text(verbatim: primary).font(.caption)
+      }
+      ForEach(Array(revealed.backupDetails.enumerated()), id: \.offset) { _, backup in
+        Text(verbatim: backup).font(.caption).foregroundStyle(.secondary)
+      }
+      if !revealed.addresses.isEmpty {
+        Text(verbatim: words.remoteAddressesHeading).font(.caption2.bold()).foregroundStyle(.secondary)
+        ForEach(Array(revealed.addresses.enumerated()), id: \.offset) { _, addr in
+          Text(verbatim: addr).font(.caption.monospaced())
+        }
+      }
+      if !revealed.interfaces.isEmpty {
+        Text(verbatim: words.remoteInterfacesHeading).font(.caption2.bold()).foregroundStyle(.secondary)
+        ForEach(Array(revealed.interfaces.enumerated()), id: \.offset) { _, iface in
+          Text(verbatim: iface).font(.caption.monospaced())
+        }
+      }
+      if !revealed.observations.isEmpty {
+        Text(verbatim: words.remoteObservationsHeading).font(.caption2.bold()).foregroundStyle(.secondary)
+        ForEach(Array(revealed.observations.enumerated()), id: \.offset) { _, obs in
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: "\(obs.kindLabel) · \(obs.attribution)").font(.caption.bold())
+            Text(verbatim: obs.value).font(.caption)
+            if let note = obs.flowCarriageNote {
+              Text(verbatim: note).font(.caption2).foregroundStyle(.secondary)
+            }
+          }
+          .accessibilityElement(children: .combine)
+          .accessibilityIdentifier("map.remote.observation.\(obs.kindLabel)")
+        }
+      }
+      if let empty = revealed.emptyMessage {
+        Text(verbatim: empty).font(.caption).foregroundStyle(.secondary)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(8)
+    .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 8))
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("map.remote.revealedDetails")
   }
 }
