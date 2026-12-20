@@ -19,12 +19,17 @@ import Testing
     #expect(workstation.networkSharing.effective == .privateLocal)
     #expect(workstation.networkSharing.effectiveLabel == "Private on this machine")
 
-    // Expansion review explains no local serving and no remote reader list fetch.
+    // Expansion review explains no local serving, inspection disclosures, and no remote reader list fetch.
+    #expect(workstation.networkSharing.canEnable == true)
+    #expect(workstation.networkSharing.canWithdraw == false)
+    #expect(networkSharingWords().shareToggleLabel == "Share connection details")
+    #expect(networkSharingSelectedCount(count: 2) == "2 selected")
     model.openSingleReview(workstation.remote)
     let review = try #require(model.pendingReview?.review)
     #expect(review.eligibleNames == ["workstation"])
     #expect(review.localReadersSummary.contains("does not serve"))
     #expect(review.explanation.contains("does not fetch workstation"))
+    #expect(review.explanation.contains("addresses, interfaces, transports, relays, Tailscale observations"))
 
     let applied = await model.confirmExpansion(review.eligibleRemotes)
     #expect(applied)

@@ -1259,11 +1259,7 @@
         OfferedWay(address: "100.64.0.7:7791", note: nil, login: nil),
         OfferedWay(address: "[fe80::1c2b:3a4d:5e6f:7a8b%7]:7791", note: "not dialled from a phone", login: nil),
       ]
-      let sharingNote =
-        "Lets \(displayName) disclose this directed pairing — including machine names, full identity fingerprints, "
-        + "pairing direction, connection state, and path changes — to its current and future authorised viewers if "
-        + "both sides agree. This phone does not serve and never fetches \(displayName)’s reader list. If "
-        + "\(displayName) needs an update to support network sharing, this pairing stays private."
+      let sharingNote = pairingSharingNoteFor(otherName: displayName)
       return .readable(
         invite: ReadInvite(
           hostname: "workstation", fingerprint: Self.fingerprint,
@@ -1275,6 +1271,7 @@
           },
           deviceName: device.withLock { $0.name },
           initialShareConnectionDetails: existingShare,
+          sharingToggleLabel: networkSharingWords().shareToggleLabel,
           sharingNote: sharingNote))
     }
 
@@ -1419,48 +1416,14 @@
       let needsUpdate = scenario == .releases && row.name == "homelab"
       let state = fakeSharingState(for: row.remote)
       let networkReadAllowed = !paused && accessSummary != "Observe" && !needsUpdate
-      let networkReadLabel =
-        paused ? "Network read: paused" : networkReadAllowed ? "Network read: allowed" : "Network read: off"
-      let effective: EffectiveSharingKind =
-        if paused {
-          .paused
-        } else if needsUpdate {
-          .otherNeedsUpdate
-        } else if !state.localShare {
-          .privateLocal
-        } else if state.remoteShare {
-          .shared
-        } else {
-          .privateRemote
-        }
-      let effectiveLabel: String =
-        switch effective {
-        case .shared: "Shared"
-        case .paused: "Paused"
-        case .otherNeedsUpdate: "Update \(row.name)"
-        case .privateLocal: "Private on this machine"
-        case .privateRemote: "Private on \(row.name)"
-        case .waitingForOther: "Waiting for \(row.name)"
-        }
-      let warning: String? =
-        (!state.localShare && state.pendingWithdrawal)
-        ? "\(row.name) may still share this pairing until it receives your change."
-        : nil
-      let eligibleForBulkEnable = !paused && !needsUpdate && !state.localShare
-      return NetworkSharingInfo(
-        networkReadLabel: networkReadLabel,
+      return fakeNetworkSharingInfo(
+        name: row.name,
+        paused: paused,
+        needsUpdate: needsUpdate,
         networkReadAllowed: networkReadAllowed,
         localShare: state.localShare,
-        localLabel: state.localShare ? "Local sharing: on" : "Local sharing: off",
-        effective: effective,
-        effectiveLabel: effectiveLabel,
-        statusLine: "Connection sharing: \(effectiveLabel)",
-        pendingWithdrawalWarning: warning,
-        eligibleForBulkEnable: eligibleForBulkEnable,
-        toggleLabel: state.localShare ? "Stop sharing" : "Share connection details",
-        toggleA11yLabel: state.localShare
-          ? "Stop sharing connection details for \(row.name)"
-          : "Share connection details for \(row.name)")
+        remoteShare: state.remoteShare,
+        pendingWithdrawal: state.pendingWithdrawal)
     }
 
     public func reviewNetworkSharingExpansion(_ remotes: [String]) -> NetworkSharingExpansionReview {
@@ -1476,49 +1439,21 @@
           if isBulk { excluded.append("\(row.name) (already sharing)") }
           continue
         }
-        if row.networkSharing.effective == .otherNeedsUpdate {
+        if !row.networkSharing.canEnable {
           excluded.append("\(row.name) (update required)")
           continue
         }
-        if isBulk && row.networkSharing.effective == .paused {
+        if isBulk && !row.networkSharing.eligibleForBulkEnable {
           excluded.append("\(row.name) (paused)")
           continue
         }
         eligibleNames.append(row.name)
         eligibleRemotes.append(row.remote)
       }
-      let excludedNote: String? =
-        excluded.isEmpty
-        ? nil
-        : "Skipped: \(excluded.joined(separator: ", ")). Paused pairings and servers that need an update are not "
-          + "enabled in bulk."
-      let localReadersSummary = "This phone does not serve, so it has no local authorised readers."
-      let explanation: String =
-        if eligibleNames.count == 1 {
-          "Sharing lets either endpoint disclose this directed pairing — including machine names, full identity "
-            + "fingerprints, pairing direction, connection state, and path changes — to its authorised viewers, "
-            + "including \(eligibleNames[0])’s viewers and future authorised viewers on either machine. This machine "
-            + "does not fetch \(eligibleNames[0])’s reader list. Credentials, session content and activity, grants, "
-            + "and administration are never included."
-        } else {
-          "Sharing lets each selected server disclose its directed pairing with this phone — including machine names, "
-            + "full identity fingerprints, pairing direction, connection state, and path changes — to its current and "
-            + "future authorised viewers. This phone does not fetch another machine’s reader list. Credentials, "
-            + "session content and activity, grants, and administration are never included."
-        }
-      let confirmLabel =
-        eligibleNames.count == 1
-        ? "I understand this pairing may be shared with current and future authorised viewers"
-        : "I understand these pairings may be shared with current and future authorised viewers"
-      return NetworkSharingExpansionReview(
-        heading: "Review connection sharing",
+      return fakeNetworkSharingExpansionReview(
         eligibleNames: eligibleNames,
         eligibleRemotes: eligibleRemotes,
-        excludedNote: excludedNote,
-        localReadersSummary: localReadersSummary,
-        explanation: explanation,
-        confirmLabel: confirmLabel,
-        enableLabel: "Share connection details")
+        excludedReasons: excluded)
     }
 
     public func setNetworkSharing(_ remote: String, share: Bool) async throws(ActError) {
@@ -1641,18 +1576,14 @@
     }
 
     private static func defaultNetworkSharing(named name: String) -> NetworkSharingInfo {
-      NetworkSharingInfo(
-        networkReadLabel: "Network read: allowed",
+      fakeNetworkSharingInfo(
+        name: name,
+        paused: false,
+        needsUpdate: false,
         networkReadAllowed: true,
         localShare: false,
-        localLabel: "Local sharing: off",
-        effective: .privateLocal,
-        effectiveLabel: "Private on this machine",
-        statusLine: "Connection sharing: Private on this machine",
-        pendingWithdrawalWarning: nil,
-        eligibleForBulkEnable: true,
-        toggleLabel: "Share connection details",
-        toggleA11yLabel: "Share connection details for \(name)")
+        remoteShare: true,
+        pendingWithdrawal: false)
     }
 
     private static func workstation(named name: String) -> ServerRow {

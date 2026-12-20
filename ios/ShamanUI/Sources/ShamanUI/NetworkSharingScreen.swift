@@ -7,9 +7,12 @@ import SwiftUI
 /// readers.
 struct NetworkSharingScreen: View {
   @State private var model: NetworkSharingModel
+  private let focusedRemote: String?
+  private let words = networkSharingWords()
 
-  init(device: any DeviceCore) {
+  init(device: any DeviceCore, focusedRemote: String? = nil) {
     _model = State(initialValue: NetworkSharingModel(device: device))
+    self.focusedRemote = focusedRemote
   }
 
   var body: some View {
@@ -17,7 +20,7 @@ struct NetworkSharingScreen: View {
       if let remotes = model.remotes {
         if remotes.isEmpty {
           Section {
-            Text("No paired servers")
+            Text(verbatim: words.emptyMessage)
               .foregroundStyle(.secondary)
               .accessibilityIdentifier("networkSharing.empty")
           }
@@ -54,7 +57,7 @@ struct NetworkSharingScreen: View {
         .accessibilityIdentifier("networkSharing.selectAll")
         Spacer()
         if !model.selected.isEmpty {
-          Text("\(model.selected.count) selected")
+          Text(verbatim: networkSharingSelectedCount(count: UInt32(model.selected.count)))
             .font(.footnote)
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("networkSharing.selectedCount")
@@ -74,9 +77,7 @@ struct NetworkSharingScreen: View {
         .accessibilityIdentifier("networkSharing.bulkWithdraw")
       }
     } footer: {
-      Text(
-        "This phone does not serve or administer readers. Expanding sharing requires review; stopping sharing takes "
-          + "effect locally right away.")
+      Text(verbatim: words.footer)
     }
   }
 
@@ -84,6 +85,7 @@ struct NetworkSharingScreen: View {
     Section("Paired servers") {
       ForEach(remotes, id: \.remote) { remote in
         let sharing = remote.networkSharing
+        let isFocused = focusedRemote == remote.remote
         VStack(alignment: .leading, spacing: 6) {
           HStack(alignment: .firstTextBaseline, spacing: 10) {
             Button {
@@ -123,7 +125,7 @@ struct NetworkSharingScreen: View {
               .accessibilityIdentifier("networkSharing.\(remote.name).warning")
           }
 
-          if sharing.localShare {
+          if sharing.canWithdraw {
             Button(sharing.toggleLabel, role: .destructive) {
               Task { await model.withdraw(remote.remote) }
             }
@@ -138,12 +140,13 @@ struct NetworkSharingScreen: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(model.busy || sharing.effective == .otherNeedsUpdate)
+            .disabled(model.busy || !sharing.canEnable)
             .accessibilityLabel(sharing.toggleA11yLabel)
             .accessibilityIdentifier("networkSharing.\(remote.name).toggle")
           }
         }
         .padding(.vertical, 2)
+        .listRowBackground(isFocused ? Color.accentColor.opacity(0.08) : nil)
       }
     }
   }
@@ -277,7 +280,7 @@ final class NetworkSharingModel {
   }
 
   func canWithdrawSelected(in remotes: [ServerRow]) -> Bool {
-    remotes.contains { selected.contains($0.remote) && $0.networkSharing.localShare }
+    remotes.contains { selected.contains($0.remote) && $0.networkSharing.canWithdraw }
   }
 
   func openSingleReview(_ remote: String) {

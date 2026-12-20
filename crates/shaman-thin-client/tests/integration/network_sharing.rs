@@ -25,7 +25,7 @@ use shaman::{
     server::PairingProtocol,
 };
 use shaman_thin_client::{
-    ActError, AppSceneState, EffectiveSharingKind, InviteReading, PairingOutcome,
+    ActError, AppSceneState, EffectiveSharingKind, InviteReading, PairingOutcome, RemoteViewingMode,
 };
 
 use crate::support::{self, Gate, Phone, ServingServer};
@@ -86,9 +86,14 @@ async fn reviewed_pairing_supports_sharing_and_declining_while_unreviewed_stays_
         panic!("expected readable invite");
     };
     assert!(read.initial_share_connection_details);
+    assert_eq!(read.sharing_toggle_label, "Share connection details");
     assert!(
-        read.sharing_note.contains("does not serve") && read.sharing_note.contains("never fetches"),
-        "pairing note should explain no serving / no remote reader fetch: {}",
+        read.sharing_note.contains("does not serve")
+            && read.sharing_note.contains("never fetches")
+            && read
+                .sharing_note
+                .contains("addresses, interfaces, transports, relays, Tailscale observations"),
+        "pairing note should explain inspection disclosures, no serving, and no remote reader fetch: {}",
         read.sharing_note
     );
 
@@ -303,6 +308,9 @@ async fn offline_withdrawal_survives_background_and_restart_without_spontaneous_
     // Simulate going to background, cutting the network, and withdrawing offline.
     phone
         .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    phone
+        .core
         .report_scene_state("scene-1".to_owned(), AppSceneState::Background);
     gate.shut_now();
 
@@ -335,12 +343,21 @@ async fn offline_withdrawal_survives_background_and_restart_without_spontaneous_
         Some("Studio may still share this pairing until it receives your change.")
     );
 
-    // No spontaneous dial was triggered by withdrawing offline.
+    // No spontaneous dial and no viewing demand were triggered by withdrawing offline.
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         gate.dialled(),
         dials_before_withdraw,
         "offline withdrawal must not dial spontaneously"
+    );
+    assert_eq!(
+        phone.core.viewing_mode(&remote_id),
+        RemoteViewingMode::Background,
+        "offline withdrawal must not add viewing demand"
+    );
+    assert_eq!(
+        servers.remotes[0].connection.validated_backup, None,
+        "offline withdrawal must not create standby viewing demand"
     );
 
     // Simulate iOS background task expiration + process restart.
@@ -358,14 +375,15 @@ async fn offline_withdrawal_survives_background_and_restart_without_spontaneous_
     );
 
     // Reopen the network and let an independent authenticated connection form
-    // (explicit foreground wake / normal reconnection).
+    // (explicit foreground wake / normal reconnection, with no session opened).
     gate.open_now();
     phone
         .core
         .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
     phone.core.came_to_front();
 
-    // Pending withdrawal clears once Studio acknowledges, and Studio stops sharing.
+    // Pending withdrawal clears once Studio acknowledges, Studio stops sharing,
+    // and synchronising never adds active viewing demand.
     let servers = phone
         .servers_until(|s| {
             !s.remotes[0].network_sharing.local_share
@@ -378,6 +396,15 @@ async fn offline_withdrawal_survives_background_and_restart_without_spontaneous_
     assert_eq!(
         servers.remotes[0].network_sharing.effective,
         EffectiveSharingKind::PrivateLocal
+    );
+    assert_eq!(
+        phone.core.viewing_mode(&remote_id),
+        RemoteViewingMode::ForegroundIdle,
+        "delayed sharing sync must not add active viewing demand"
+    );
+    assert_eq!(
+        servers.remotes[0].connection.validated_backup, None,
+        "delayed sharing sync must not maintain a viewing-dependent standby"
     );
     tokio::time::timeout(support::PROGRESS_DEADLINE, async {
         loop {

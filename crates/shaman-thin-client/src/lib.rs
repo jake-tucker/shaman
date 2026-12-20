@@ -103,7 +103,9 @@ pub use models::{
     ModelSelector, ModelSheet, ModelTile,
 };
 pub use network_sharing::{
-    EffectiveSharingKind, NetworkSharingExpansionReview, NetworkSharingInfo,
+    EffectiveSharingKind, NetworkSharingExpansionReview, NetworkSharingInfo, NetworkSharingWords,
+    fake_network_sharing_expansion_review, fake_network_sharing_info,
+    network_sharing_selected_count, network_sharing_words, pairing_sharing_note_for,
 };
 pub use notices::Notice;
 pub use pairing::{InviteReading, OfferedWay, PairingOutcome, ReadInvite, ScanWords, TryInstead};

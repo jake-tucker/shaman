@@ -234,9 +234,10 @@ impl NetworkSharingReview {
             "Sharing lets either endpoint disclose this directed pairing — including machine \
              names, full identity fingerprints, pairing direction, connection state, and path \
              changes — to its authorised viewers, including {other_name}’s viewers and future \
-             authorised viewers on either machine. This machine does not fetch {other_name}’s \
-             reader list. Credentials, session content and activity, grants, and administration \
-             are never included."
+             authorised viewers on either machine. Inspection can reveal addresses, interfaces, \
+             transports, relays, Tailscale observations, latency, primary paths, backups, and \
+             handoffs. This machine does not fetch {other_name}’s reader list. Credentials, \
+             session content and activity, grants, and administration are never included."
         );
         Self {
             heading: "Review connection sharing",

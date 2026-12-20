@@ -116,12 +116,14 @@ naming its Watch, and `laptop-key/4` waits on two Approvals, presented one by on
 never read, so its loading mark stands; and in `unreachable`, the home lab no longer answers, so `homelab-key/2` opens
 with its composer taking nothing and saying why. In `unreachable` the home lab, every way to which is on the local
 network, stands as a slim row at the foot of the listing and answers once tried again; in `offline` the phone has no
-network, so its one Remote reads Unreachable however often it is tried; in `unreadTree` and `unreadableTree` the
+network, so its one Remote reads Unreachable however often it is tried and withdrawing connection sharing leaves a
+pending withdrawal warning; in `unreadTree` and `unreadableTree` the
 `paired` phone's trees are never read, or cannot be, so `/12`'s sheet stands at "Loading" or says why; and in
 `subagentStopRefused` every Subagent's stop is refused, which `/12`'s sheet says in its own banner. In `releases` the
 `several` phone pairs across releases: the laptop no longer works with an app as old as this one and the home lab's
 Shaman is too old for the app, so each stands at the listing's foot where an Unreachable row would, naming the side to
-update, and trying either again is refused saying so; a Session on either opens unread, saying why where its
+update, and trying either again is refused saying so; in Network sharing the home lab reads "Update homelab" and is
+excluded from bulk enablement; a Session on either opens unread, saying why where its
 conversation would be, its composer taking nothing; and the workstation is newer, which a quiet banner beneath the bar
 says once, at launch, until it is tapped away or has stood on screen a while, a sheet over it stopping that while;
 `--notice-stands <seconds>` makes the while as long as a UI test needs. In `subagentWaits` `/12` waits on an Approval of
@@ -140,7 +142,8 @@ home lab holds Parser to less than its spawner would have it take, which its hea
 it only read, so a Session there has a line in its composer's place and `/3`'s Approval presents no sheet; the laptop
 holds it to routine work, which `laptop-key/4`, waiting on two Approvals, and `/5`, at rest, run above, so a banner over
 the composer lowers each in one tap; and the home lab has paused it, so "homelab [access paused]" stands in place of its
-Sessions and `homelab-key/2` opens saying why it cannot be read. In `pausedThere` the `paired` phone's workstation
+Sessions, `homelab-key/2` opens saying why it cannot be read, and in Network sharing the home lab reads "Network read:
+paused" and "Connection sharing: Paused" and is excluded from bulk enablement. In `pausedThere` the `paired` phone's workstation
 pauses it as `com.jaketucker.shaman.fake.pause` is posted on the simulator, by a UI test at the moment it chooses or by
 `xcrun simctl spawn "$UDID" notifyutil -p` and that name, and lets it go on again as `com.jaketucker.shaman.fake.resume`
 is, so a Session open stays readable and then heals by itself. In `sidekick` the `several` phone also lists a Sidekick's

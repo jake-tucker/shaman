@@ -56,8 +56,15 @@ pub struct ReadInvite {
     /// existing local choice when re-pairing a server this phone already
     /// holds).
     pub initial_share_connection_details: bool,
+    /// Core-owned label for the pairing confirmation screen's sharing toggle.
+    pub sharing_toggle_label: String,
     /// Core-owned explanation shown beside the pairing confirmation screen's
     /// network sharing control.
+    ///
+    /// Note: #1294 provides the phone's sharing review on the confirmation
+    /// screen and clamps older servers to private on commit; #1292 will
+    /// upgrade this to post-preparation actual proposed read access and both
+    /// sharing choices once two-phase prepare-before-commit lands.
     pub sharing_note: String,
 }
 
@@ -219,6 +226,8 @@ fn build_read_invite(
         hostname,
         device_name: inner.device.borrow().name.clone(),
         initial_share_connection_details,
+        sharing_toggle_label: shaman_client_model::paired_peers::SHARE_CONNECTION_DETAILS_LABEL
+            .to_owned(),
         sharing_note,
     }
 }

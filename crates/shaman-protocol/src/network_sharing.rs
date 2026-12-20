@@ -105,18 +105,34 @@ impl NetworkSharingState {
     /// endpoint's choice, sequence number, and prior acknowledgements so both
     /// ends must re-confirm agreement on the new pairing lifetime (#1291).
     pub fn retain_local_for_reenrollment(&self) -> Self {
-        Self {
+        self.for_reenrollment(None)
+    }
+
+    /// Computes the state for a retained or fresh pairing's re-enrollment,
+    /// resetting remote knowledge and prior acknowledgements while applying an
+    /// optional explicitly reviewed choice `reviewed` via
+    /// [`Self::set_local_share`] so any flip monotonically advances
+    /// [`Self::local_seq`] (#1291, #1294).
+    pub fn for_reenrollment(&self, reviewed: Option<bool>) -> Self {
+        let mut next = Self {
             local_share: self.local_share,
-            local_seq: if self.local_share {
-                self.local_seq.max(1)
-            } else {
-                0
-            },
+            local_seq: self.local_seq,
             acked_local_seq: 0,
             remote_share: None,
             remote_seq: 0,
             remote_supported: None,
+        };
+        if let Some(desired) = reviewed {
+            next.set_local_share(desired);
+            if desired && next.local_seq == 0 {
+                next.local_seq = 1;
+            }
+        } else if next.local_share {
+            next.local_seq = next.local_seq.max(1);
+        } else {
+            next.local_seq = 0;
         }
+        next
     }
 
     /// Applies an acknowledgement `ack_seq` from the other endpoint for this
@@ -292,6 +308,31 @@ mod tests {
         assert_eq!(state.remote_share, Some(false));
         assert_eq!(state.remote_seq, 2);
         assert!(!state.is_confirmed_shared(false));
+    }
+
+    #[test]
+    fn reviewed_redemption_bumps_seq_when_re_enabling_previously_declined_choice() {
+        let mut state = NetworkSharingState::default();
+        // Enable (seq 1), decline (seq 2), enable (seq 3), decline (seq 4).
+        state.set_local_share(true);
+        state.set_local_share(false);
+        state.set_local_share(true);
+        state.set_local_share(false);
+        state.apply_ack(4);
+        assert!(!state.local_share);
+        assert_eq!(state.local_seq, 4);
+
+        // Re-pairing with reviewed=Some(true) must bump local_seq beyond 4 so
+        // the other endpoint does not reject the update as stale.
+        let re_enabled = state.for_reenrollment(Some(true));
+        assert!(re_enabled.local_share);
+        assert_eq!(re_enabled.local_seq, 5);
+        assert_eq!(re_enabled.acked_local_seq, 0);
+        assert_eq!(re_enabled.remote_share, None);
+
+        // Applying again with the same reviewed choice is idempotent.
+        let idempotent = re_enabled.for_reenrollment(Some(true));
+        assert_eq!(idempotent, re_enabled);
     }
 
     #[test]

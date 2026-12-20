@@ -333,7 +333,7 @@ struct ConfirmationScreen: View {
       name("This device", text: $model.deviceName, refusal: model.deviceRefusal, identifier: "confirm.deviceName")
     }
     Section("Network sharing") {
-      Toggle("Share connection details", isOn: $model.shareConnectionDetails)
+      Toggle(invite.sharingToggleLabel, isOn: $model.shareConnectionDetails)
         .disabled(model.pairing)
         .accessibilityIdentifier("confirm.shareConnectionDetails")
       Text(verbatim: invite.sharingNote)

@@ -246,23 +246,12 @@ fn apply_redemption_sharing(
     reviewed: Option<bool>,
     server_protocol_version: u32,
 ) -> NetworkSharingState {
-    let mut state = base.retain_local_for_reenrollment();
     if server_protocol_version < NETWORK_SHARING_SINCE {
-        state.local_share = false;
-        state.local_seq = 0;
-        state.acked_local_seq = 0;
+        let mut state = NetworkSharingState::default();
         state.mark_remote_supported(false);
         return state;
     }
-    if let Some(desired) = reviewed {
-        if desired {
-            state.local_share = true;
-            state.local_seq = state.local_seq.max(1);
-        } else if state.local_share {
-            state.set_local_share(false);
-        }
-    }
-    state
+    base.for_reenrollment(reviewed)
 }
 
 /// Shared default Phase 1 Check connectivity concurrency limit for direct

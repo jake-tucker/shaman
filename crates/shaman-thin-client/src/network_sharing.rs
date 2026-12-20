@@ -10,12 +10,13 @@
 
 use shaman_client_model::{
     paired_peers::{
-        EffectiveSharingStatus, NetworkSharingReview, PeerNetworkReadRight, PresentedNetworkSharing,
+        EffectiveSharingStatus, NetworkSharingReview, PeerNetworkReadRight,
+        PresentedNetworkSharing, SHARE_CONNECTION_DETAILS_LABEL,
     },
     remote_access::{Barred, RemoteAccess},
 };
 use shaman_pairing::StoredRemote;
-use shaman_protocol::Remote;
+use shaman_protocol::{NetworkSharingState, Remote};
 
 /// Confirmed effective sharing status of a directed pairing, mirroring
 /// [`EffectiveSharingStatus`] across UniFFI.
@@ -42,8 +43,41 @@ impl From<EffectiveSharingStatus> for EffectiveSharingKind {
     }
 }
 
+/// Core-owned screen copy for the iPhone Network sharing management view so
+/// Swift holds no screen prose of its own (`ios/AGENTS.md`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkSharingWords {
+    /// Shown when this phone holds no paired servers.
+    pub empty_message: String,
+    /// Footer explaining that this phone does not serve or administer readers,
+    /// that expanding sharing requires review, and that stopping sharing takes
+    /// effect locally right away.
+    pub footer: String,
+    /// Shared toggle/action label for enabling connection sharing.
+    pub share_toggle_label: String,
+}
+
+/// Returns the core-owned screen words for the iPhone Network sharing screen.
+#[uniffi::export]
+pub fn network_sharing_words() -> NetworkSharingWords {
+    NetworkSharingWords {
+        empty_message: "No paired servers".to_owned(),
+        footer: "This phone does not serve or administer readers. Expanding sharing requires \
+                 review; stopping sharing takes effect locally right away."
+            .to_owned(),
+        share_toggle_label: SHARE_CONNECTION_DETAILS_LABEL.to_owned(),
+    }
+}
+
+/// Formats the selected server count shown on the Network sharing screen.
+#[uniffi::export]
+pub fn network_sharing_selected_count(count: u32) -> String {
+    format!("{count} selected")
+}
+
 /// Per-server network read access, local sharing choice, confirmed effective
-/// sharing status, and pending offline withdrawal warning (#1274, #1294).
+/// sharing status, eligibility flags, and pending offline withdrawal warning
+/// (#1274, #1294).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct NetworkSharingInfo {
     /// Granted `network:read` access from this server, separate from ordinary
@@ -68,6 +102,12 @@ pub struct NetworkSharingInfo {
     /// Warning shown when this phone withdrew sharing locally and is still
     /// waiting for confirmation that the server received the change.
     pub pending_withdrawal_warning: Option<String>,
+    /// Whether this pairing may be individually enabled right now (local
+    /// sharing is off and the server is not known to need an update).
+    pub can_enable: bool,
+    /// Whether this pairing may be individually withdrawn right now (local
+    /// sharing is on).
+    pub can_withdraw: bool,
     /// Whether this pairing is eligible for bulk enablement (not paused, not
     /// known to need an update, and local sharing is currently off).
     pub eligible_for_bulk_enable: bool,
@@ -87,11 +127,26 @@ impl NetworkSharingInfo {
             Some(grant) => PeerNetworkReadRight::of(&grant),
             None => PeerNetworkReadRight::NotAllowed,
         };
-        let presented = PresentedNetworkSharing::of(&remote.network_sharing, &remote.name, paused);
+        Self::from_parts(
+            &remote.name,
+            &remote.network_sharing,
+            paused,
+            network_read_right,
+        )
+    }
+
+    fn from_parts(
+        name: &str,
+        state: &NetworkSharingState,
+        paused: bool,
+        network_read_right: PeerNetworkReadRight,
+    ) -> Self {
+        let presented = PresentedNetworkSharing::of(state, name, paused);
         let effective = EffectiveSharingKind::from(presented.effective);
-        let eligible_for_bulk_enable = !paused
-            && !matches!(effective, EffectiveSharingKind::OtherNeedsUpdate)
-            && !presented.local_share;
+        let can_enable =
+            !presented.local_share && !matches!(effective, EffectiveSharingKind::OtherNeedsUpdate);
+        let can_withdraw = presented.local_share;
+        let eligible_for_bulk_enable = !paused && can_enable;
         Self {
             network_read_label: network_read_right.label().to_owned(),
             network_read_allowed: network_read_right == PeerNetworkReadRight::Allowed,
@@ -101,11 +156,49 @@ impl NetworkSharingInfo {
             effective_label: presented.effective_label.clone(),
             status_line: presented.status_line.clone(),
             pending_withdrawal_warning: presented.pending_withdrawal_warning.clone(),
+            can_enable,
+            can_withdraw,
             eligible_for_bulk_enable,
             toggle_label: presented.toggle_action_label().to_owned(),
-            toggle_a11y_label: presented.toggle_a11y_label(&remote.name),
+            toggle_a11y_label: presented.toggle_a11y_label(name),
         }
     }
+}
+
+/// Builds a [`NetworkSharingInfo`] using the core's own projection rules so
+/// debug fake scenarios never duplicate core prose or eligibility logic.
+#[uniffi::export]
+pub fn fake_network_sharing_info(
+    name: String,
+    paused: bool,
+    needs_update: bool,
+    network_read_allowed: bool,
+    local_share: bool,
+    remote_share: bool,
+    pending_withdrawal: bool,
+) -> NetworkSharingInfo {
+    let mut state = NetworkSharingState::default();
+    if needs_update {
+        state.mark_remote_supported(false);
+    } else {
+        state.apply_remote_choice(remote_share, 1);
+        if local_share {
+            state.set_local_share(true);
+            state.apply_ack(1);
+        } else if pending_withdrawal {
+            state.set_local_share(true);
+            state.apply_ack(1);
+            state.set_local_share(false);
+        }
+    }
+    let read_right = if paused {
+        PeerNetworkReadRight::Paused
+    } else if network_read_allowed {
+        PeerNetworkReadRight::Allowed
+    } else {
+        PeerNetworkReadRight::NotAllowed
+    };
+    NetworkSharingInfo::from_parts(&name, &state, paused, read_right)
 }
 
 /// Core-owned expansion review shown before enabling connection sharing for
@@ -169,11 +262,11 @@ pub(crate) fn review_expansion(
             }
             continue;
         }
-        if info.effective == EffectiveSharingKind::OtherNeedsUpdate {
+        if !info.can_enable {
             excluded_reasons.push(format!("{} (update required)", stored.remote.name));
             continue;
         }
-        if is_bulk && info.effective == EffectiveSharingKind::Paused {
+        if is_bulk && !info.eligible_for_bulk_enable {
             excluded_reasons.push(format!("{} (paused)", stored.remote.name));
             continue;
         }
@@ -181,6 +274,26 @@ pub(crate) fn review_expansion(
         eligible_remotes.push(stored.remote.fingerprint.clone());
     }
 
+    build_expansion_review(eligible_names, eligible_remotes, excluded_reasons)
+}
+
+/// Builds a [`NetworkSharingExpansionReview`] from pre-classified eligible
+/// names/remotes and excluded reason strings so debug fake scenarios share
+/// the exact core prose.
+#[uniffi::export]
+pub fn fake_network_sharing_expansion_review(
+    eligible_names: Vec<String>,
+    eligible_remotes: Vec<String>,
+    excluded_reasons: Vec<String>,
+) -> NetworkSharingExpansionReview {
+    build_expansion_review(eligible_names, eligible_remotes, excluded_reasons)
+}
+
+fn build_expansion_review(
+    eligible_names: Vec<String>,
+    eligible_remotes: Vec<String>,
+    excluded_reasons: Vec<String>,
+) -> NetworkSharingExpansionReview {
     let excluded_note = (!excluded_reasons.is_empty()).then(|| {
         format!(
             "Skipped: {}. Paused pairings and servers that need an update are not enabled in bulk.",
@@ -207,9 +320,11 @@ pub(crate) fn review_expansion(
 
     let explanation = "Sharing lets each selected server disclose its directed pairing with this \
          phone — including machine names, full identity fingerprints, pairing direction, \
-         connection state, and path changes — to its current and future authorised viewers. This \
-         phone does not fetch another machine’s reader list. Credentials, session content and \
-         activity, grants, and administration are never included."
+         connection state, and path changes — to its current and future authorised viewers. \
+         Inspection can reveal addresses, interfaces, transports, relays, Tailscale observations, \
+         latency, primary paths, backups, and handoffs. This phone does not fetch another \
+         machine’s reader list. Credentials, session content and activity, grants, and \
+         administration are never included."
         .to_owned();
 
     NetworkSharingExpansionReview {
@@ -222,7 +337,7 @@ pub(crate) fn review_expansion(
         confirm_label:
             "I understand these pairings may be shared with current and future authorised viewers"
                 .to_owned(),
-        enable_label: "Share connection details".to_owned(),
+        enable_label: SHARE_CONNECTION_DETAILS_LABEL.to_owned(),
     }
 }
 
@@ -232,10 +347,20 @@ pub(crate) fn pairing_sharing_note(other_name: &str) -> String {
     format!(
         "Lets {other_name} disclose this directed pairing — including machine names, full \
          identity fingerprints, pairing direction, connection state, and path changes — to its \
-         current and future authorised viewers if both sides agree. This phone does not serve and \
-         never fetches {other_name}’s reader list. If {other_name} needs an update to support \
-         network sharing, this pairing stays private."
+         current and future authorised viewers if both sides agree. Inspection can reveal \
+         addresses, interfaces, transports, relays, Tailscale observations, latency, primary \
+         paths, backups, and handoffs. This phone does not serve and never fetches \
+         {other_name}’s reader list. Credentials, session content and activity, grants, and \
+         administration are never included. If {other_name} needs an update to support network \
+         sharing, this pairing stays private."
     )
+}
+
+/// Exported wrapper around [`pairing_sharing_note`] so debug fake invites use
+/// the core's exact wording without duplicating prose in Swift.
+#[uniffi::export]
+pub fn pairing_sharing_note_for(other_name: String) -> String {
+    pairing_sharing_note(&other_name)
 }
 
 #[cfg(test)]
@@ -284,6 +409,8 @@ mod tests {
         assert_eq!(info.effective_label, "Shared");
         assert_eq!(info.status_line, "Connection sharing: Shared");
         assert_eq!(info.pending_withdrawal_warning, None);
+        assert!(!info.can_enable);
+        assert!(info.can_withdraw);
         assert!(!info.eligible_for_bulk_enable);
         assert_eq!(info.toggle_label, "Stop sharing");
     }
@@ -299,6 +426,8 @@ mod tests {
         assert_eq!(paused_info.network_read_label, "Network read: paused");
         assert!(!paused_info.network_read_allowed);
         assert_eq!(paused_info.effective, EffectiveSharingKind::Paused);
+        assert!(paused_info.can_enable);
+        assert!(!paused_info.can_withdraw);
         assert!(!paused_info.eligible_for_bulk_enable);
 
         let mut old_state = NetworkSharingState::default();
@@ -309,6 +438,8 @@ mod tests {
         assert_eq!(old_info.effective_label, "Update legacy");
         assert!(!old_info.effective_label.to_lowercase().contains("version"));
         assert!(!old_info.effective_label.to_lowercase().contains("floor"));
+        assert!(!old_info.can_enable);
+        assert!(!old_info.can_withdraw);
         assert!(!old_info.eligible_for_bulk_enable);
     }
 
@@ -326,6 +457,34 @@ mod tests {
         assert_eq!(
             info.pending_withdrawal_warning.as_deref(),
             Some("Studio may still share this pairing until it receives your change.")
+        );
+    }
+
+    #[test]
+    fn disclosure_copy_names_what_inspection_reveals_and_excludes() {
+        let note = pairing_sharing_note("Studio");
+        assert!(note.contains("addresses, interfaces, transports, relays, Tailscale observations"));
+        assert!(note.contains("Credentials"));
+
+        let single = fake_network_sharing_expansion_review(
+            vec!["Studio".to_owned()],
+            vec!["fp-studio".to_owned()],
+            Vec::new(),
+        );
+        assert!(
+            single
+                .explanation
+                .contains("addresses, interfaces, transports, relays, Tailscale observations")
+        );
+
+        let bulk = fake_network_sharing_expansion_review(
+            vec!["Studio".to_owned(), "Workstation".to_owned()],
+            vec!["fp-studio".to_owned(), "fp-workstation".to_owned()],
+            Vec::new(),
+        );
+        assert!(
+            bulk.explanation
+                .contains("addresses, interfaces, transports, relays, Tailscale observations")
         );
     }
 }
