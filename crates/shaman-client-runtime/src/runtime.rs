@@ -1577,6 +1577,14 @@ impl<C: Client> Runtime<C> {
                 self.updates.clone(),
                 self.arrivals.clone(),
             ),
+            RuntimeRequest::RelayEntries(request) => {
+                let local = self.managed.administration();
+                let arrivals = self.arrivals.clone();
+                tokio::spawn(async move {
+                    let answer = crate::relays::run(local, request).await;
+                    let _ = arrivals.send(Arrival::Answer(RuntimeEvent::RelayEntries(answer)));
+                });
+            }
             RuntimeRequest::Wsl(ask) => crate::spawn::spawn_wsl_ask(
                 self.managed.administration(),
                 ask,

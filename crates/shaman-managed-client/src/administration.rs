@@ -763,6 +763,17 @@ impl Administration {
         decode_api_response(response, "Relay Serve-through choice").await
     }
 
+    pub async fn remove_reviewed_relay(
+        &self,
+        address: &str,
+        review: shaman_protocol::RelayReview,
+    ) -> Result<RelayRemoval> {
+        let response = self
+            .send(reqwest::Method::DELETE, &["relays", address], Some(&review))
+            .await
+            .context("send reviewed relay removal")?;
+        decode_api_response(response, "Relay removal").await
+    }
     pub async fn remove_relay(&self, address: &str) -> Result<RelayRemoval> {
         let response = self
             .send(reqwest::Method::DELETE, &["relays", address], None::<&()>)

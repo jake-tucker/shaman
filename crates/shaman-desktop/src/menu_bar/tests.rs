@@ -142,7 +142,7 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
             MenuEntry::Item(spec) => spec.location == MenuLocation::App,
         })
         .collect();
-    assert_eq!(app_entries.len(), 8);
+    assert_eq!(app_entries.len(), 9);
     assert_eq!(app_entries[0], &MenuEntry::Separator(MenuLocation::App));
     let settings = match app_entries[1] {
         MenuEntry::Item(spec) => spec,
@@ -167,15 +167,20 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
     };
     assert_eq!(check.id, SemanticCommandId::UpdateCheck);
     assert_eq!(check.title, "Check for updates");
-    let onboarding = match app_entries[4] {
+    let MenuEntry::Item(relays) = app_entries[4] else {
+        panic!("expected Relays… item")
+    };
+    assert_eq!(relays.id, SemanticCommandId::RelayOpen);
+    assert_eq!(relays.title, "Relays…");
+    let onboarding = match app_entries[5] {
         MenuEntry::Item(spec) => spec,
         other => panic!("expected Onboarding item, got {other:?}"),
     };
     assert_eq!(onboarding.id, SemanticCommandId::OnboardingOpen);
     assert_eq!(onboarding.title, "Onboarding");
     assert_eq!(onboarding.key_equivalent, None);
-    assert_eq!(app_entries[5], &MenuEntry::Separator(MenuLocation::App));
-    let retry = match app_entries[6] {
+    assert_eq!(app_entries[6], &MenuEntry::Separator(MenuLocation::App));
+    let retry = match app_entries[7] {
         MenuEntry::Item(spec) => spec,
         other => panic!("expected Retry remote item, got {other:?}"),
     };
@@ -185,7 +190,7 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
         retry.key_equivalent,
         Some(Shortcut::parse_on("cmd+r", KeyPlatform::Mac).unwrap())
     );
-    let restart = match app_entries[7] {
+    let restart = match app_entries[8] {
         MenuEntry::Item(spec) => spec,
         other => panic!("expected Restart server item, got {other:?}"),
     };
@@ -249,6 +254,7 @@ fn picker_items_end_in_ellipsis_and_no_item_carries_a_check_mark() {
     let entries = latest_menu(&recorded);
 
     let expected_ellipsis = [
+        SemanticCommandId::RelayOpen,
         SemanticCommandId::SettingsOpen,
         SemanticCommandId::UpdateOpen,
         SemanticCommandId::SessionRename,

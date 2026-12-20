@@ -207,7 +207,6 @@ fn desktop_shows_terminal_commands_only_on_a_match_last_and_dimmed() {
         ("connect", SemanticCommandId::ConnectOpen),
         ("pair", SemanticCommandId::PairOpen),
         ("serve", SemanticCommandId::ServeOpen),
-        ("relay", SemanticCommandId::RelayOpen),
         ("themes", SemanticCommandId::ThemeList),
     ];
 

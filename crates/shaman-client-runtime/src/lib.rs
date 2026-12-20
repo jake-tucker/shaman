@@ -49,6 +49,7 @@ mod client;
 mod events;
 pub mod owed;
 mod refusals;
+pub mod relays;
 mod runtime;
 mod spawn;
 pub mod taking;

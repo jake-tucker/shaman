@@ -1618,6 +1618,7 @@ impl RunLoop {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Update(answer), asks)?;
             }
+            RuntimeEvent::RelayEntries(_) => unreachable!("desktop relay answer"),
             RuntimeEvent::Wsl(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Wsl(answer), asks)?;

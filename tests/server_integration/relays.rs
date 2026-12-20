@@ -2467,3 +2467,33 @@ async fn a_login_under_way_is_let_go_at_the_relay_before_it_is_asked_to_forget()
     relay.abort();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_review_cannot_remove_a_replacement_at_the_same_address() {
+    let server = TestServer::start("relay-review").await;
+    let first = server.client.administration();
+    let other = ManagedClient::connect(
+        ManagedClientConfig::new(server.state.path(), &server.channel).unwrap(),
+    )
+    .await
+    .unwrap();
+    let second = other.administration();
+    let url = "https://relay.example";
+    first.add_relay(url.into()).await.unwrap();
+    let before = first.list_relays().await.unwrap();
+    second.remove_relay(url).await.unwrap();
+    second.add_relay(url.into()).await.unwrap();
+    assert!(
+        first
+            .remove_reviewed_relay(url, before.review())
+            .await
+            .is_err()
+    );
+    let after = first.list_relays().await.unwrap();
+    assert_eq!(after.relays, before.relays);
+    let removal = first
+        .remove_reviewed_relay(url, after.review())
+        .await
+        .unwrap();
+    assert!(!removal.held_login);
+}

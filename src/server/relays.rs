@@ -181,11 +181,16 @@ async fn remove_relay(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(address): AxumPath<String>,
+    review: Option<Json<crate::protocol::RelayReview>>,
 ) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match state.relays.remove(&address).await {
+    match state
+        .relays
+        .remove(&address, review.map(|Json(review)| review))
+        .await
+    {
         Ok(removal) => Json(removal).into_response(),
         Err(failure) => failure_response(failure),
     }

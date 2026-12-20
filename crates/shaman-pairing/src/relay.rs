@@ -943,13 +943,22 @@ impl<H: RelayHooks> RelayClient<H> {
     /// so one stored at an address no Relay is reached at, however that is
     /// written, is removed by it, its Relay asked nothing.
     pub async fn remove(&self, address: &str) -> std::result::Result<RelayRemoval, RelayFailure> {
+        self.remove_checked(address, || Ok(())).await
+    }
+    /// Check the reviewed facts after acquiring this entry's operation lock,
+    /// under the same lock that protects the first destructive action.
+    pub async fn remove_checked(
+        &self,
+        address: &str,
+        check: impl FnOnce() -> std::result::Result<(), RelayFailure>,
+    ) -> std::result::Result<RelayRemoval, RelayFailure> {
         let address = if self.operations(address).is_ok() {
             address.to_owned()
         } else {
             relay_address(address)?
         };
         let operations = self.operations(&address)?;
-        self.remove_holding(address, operations).await
+        self.remove_holding(address, operations, check).await
     }
 
     /// Removes the entry for the Relay at `address` once nothing else holds
@@ -958,6 +967,7 @@ impl<H: RelayHooks> RelayClient<H> {
         &self,
         address: String,
         operations: Arc<AsyncMutex<()>>,
+        check: impl FnOnce() -> std::result::Result<(), RelayFailure>,
     ) -> std::result::Result<RelayRemoval, RelayFailure> {
         let _serialised = operations.lock().await;
         let (login, held_login) = {
@@ -966,6 +976,7 @@ impl<H: RelayHooks> RelayClient<H> {
             if let Some(refusal) = self.hooks.refuses_removal(held) {
                 return Err(refusal);
             }
+            check()?;
             // A Login the Relay came to refuse is one it may still hold, and a
             // login begun may have formed one nothing here has heard of.
             let held_login = held.stored.logged_in || held.login.is_some();
@@ -1019,7 +1030,11 @@ impl<H: RelayHooks> RelayClient<H> {
             }
             self.hooks.taken_back(self, held);
             self.hooks.changed(&relays);
-            return Err(records_failure(error));
+            let mut failure = records_failure(error);
+            if held_login {
+                failure.message=if acknowledged {"The relay forgot the login, but local removal failed. Login needed. Fix local storage and try removing again."}else{"Local removal failed and the relay did not confirm forgetting the login. Fix local storage and try again."}.into();
+            }
+            return Err(failure);
         }
         self.hooks.changed(&relays);
         Ok(RelayRemoval {
@@ -2002,7 +2017,7 @@ mod tests {
         relays.add(&address, |_| ()).expect("add the Relay again");
 
         let stale_removal = relays
-            .remove_holding(address.clone(), removed_entry.clone())
+            .remove_holding(address.clone(), removed_entry.clone(), || Ok(()))
             .await;
         assert_eq!(
             stale_removal.err().map(|failure| failure.code),

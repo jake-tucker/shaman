@@ -54,8 +54,8 @@ use crate::protocol::{
     Relay, RelayListing, RelayLogin, RelayLoginOutcome, RelayRemoval, RelayState,
     relay_pinned_message,
 };
-use crate::relay_said;
 pub(super) use crate::relay_said::serve_through_status;
+use shaman_client_model::relays::removal_message;
 
 use super::list_window::ListWindow;
 
@@ -78,7 +78,7 @@ pub(super) struct RelayOverlay {
     relays: Vec<Relay>,
     /// The run of the Server, and the revision there, that the Relays held
     /// were pictured at.
-    held: Option<Pictured>,
+    held: Option<crate::protocol::RelayReview>,
     /// The run of the Server the Client is attached to, as its pushes say:
     /// each comes from the Server attached now, so a picture from any other
     /// run is an earlier one's.
@@ -156,23 +156,6 @@ impl RelayOutcome {
 struct Follower {
     request: RelayRequest,
     login: RelayLogin,
-}
-
-/// Where a picture of the Relays was taken: in which run of the Server, and
-/// at which revision there.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Pictured {
-    instance: Uuid,
-    revision: u64,
-}
-
-impl Pictured {
-    fn of(listing: &RelayListing) -> Self {
-        Self {
-            instance: listing.instance,
-            revision: listing.revision,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -602,7 +585,12 @@ impl RelayOverlay {
             .relays
             .get(self.selected)
             .map(|relay| relay.address.clone());
-        self.held = Some(Pictured::of(&listing));
+        if self.held != Some(listing.review()) && self.removal_armed() {
+            self.state = Self::listing(Some(ListNote::failed(
+                "Relays changed. Review the entry again.".into(),
+            )));
+        }
+        self.held = Some(listing.review());
         self.relays = listing.relays;
         self.pictures_taken += 1;
         if let Some(index) = self
@@ -618,13 +606,26 @@ impl RelayOverlay {
         }
         self.clamp_selection();
         let relays = &self.relays;
+        if let RelayOverlayState::LoginDisplay { address, .. } = &self.state
+            && !relays.iter().any(|entry| entry.address == *address)
+        {
+            let address = address.clone();
+            self.returned(
+                &address,
+                Some(ListNote::failed(format!(
+                    "Login stopped because {address} was removed."
+                ))),
+            );
+        }
+        let relays = &self.relays;
         self.followers.retain(|address, follower| {
-            !relays.iter().any(|relay| {
-                &relay.address == address
-                    && relay.login.as_ref().is_some_and(|login| {
-                        login.attempt == follower.login.attempt && login.outcome.is_settled()
-                    })
-            })
+            relays.iter().any(|r| r.address == *address)
+                && !relays.iter().any(|relay| {
+                    &relay.address == address
+                        && relay.login.as_ref().is_some_and(|login| {
+                            login.attempt == follower.login.attempt && login.outcome.is_settled()
+                        })
+                })
         });
         self.resolve_display();
     }
@@ -697,6 +698,18 @@ impl RelayOverlay {
                 let address = address.trim().to_owned();
                 if address.is_empty() {
                     *error = Some("Type a relay's address first".to_owned());
+                    return None;
+                }
+                if self.asked_by.is_none()
+                    && let Some(index) =
+                        shaman_client_model::relays::duplicate(&self.relays, &address)
+                {
+                    self.selected = index;
+                    self.window.reveal();
+                    self.state = Self::listing(Some(ListNote::said(format!(
+                        "Already listed · {}",
+                        self.relays[index].address
+                    ))));
                     return None;
                 }
                 let request = self.issue();
@@ -772,6 +785,9 @@ impl RelayOverlay {
             return None;
         }
         let relay = self.relays.get(self.selected)?;
+        if !shaman_client_model::relays::usable(relay) {
+            return None;
+        }
         let (address, afresh) = (
             relay.address.clone(),
             relay.state != RelayState::LoginNeeded,
@@ -1030,7 +1046,9 @@ impl RelayOverlay {
     /// it, answering the request that removes it. One a Config Document pins,
     /// as the Server last pictured it, is refused at either press, saying
     /// where it is pinned.
-    pub(super) fn remove_selected(&mut self) -> Option<(RelayRequest, String)> {
+    pub(super) fn remove_selected(
+        &mut self,
+    ) -> Option<(RelayRequest, String, crate::protocol::RelayReview)> {
         let RelayOverlayState::Listing { armed, note } = &mut self.state else {
             return None;
         };
@@ -1048,7 +1066,7 @@ impl RelayOverlay {
         }
         let request = self.issue();
         self.state = RelayOverlayState::Removing { request };
-        Some((request, address))
+        Some((request, address, self.held?))
     }
 
     /// Puts down an armed removal and clears the note something finished
@@ -1076,14 +1094,7 @@ impl RelayOverlay {
         removal: &RelayRemoval,
     ) -> RelayRequest {
         if self.awaits_removal(request) {
-            let address = &removal.address;
-            self.state = Self::listing(Some(ListNote::said(if removal.acknowledged {
-                format!("Removed {address}")
-            } else if removal.address_unusable {
-                relay_said::removed_untold(address)
-            } else {
-                format!("Removed {address} here; the relay did not answer")
-            })));
+            self.state = Self::listing(Some(ListNote::said(removal_message(removal))));
         }
         self.ask_for_listing()
     }
@@ -1107,6 +1118,9 @@ impl RelayOverlay {
             return None;
         }
         let relay = self.relays.get(self.selected)?;
+        if !shaman_client_model::relays::usable(relay) {
+            return None;
+        }
         let (address, serve_through) = (relay.address.clone(), !relay.serve_through);
         Some(self.ask_serve_through(address, serve_through))
     }
@@ -1171,6 +1185,7 @@ impl RelayOverlay {
     pub(super) fn selected_serve_through(&self) -> Option<bool> {
         self.relays()
             .get(self.selected)
+            .filter(|relay| shaman_client_model::relays::usable(relay))
             .map(|relay| relay.serve_through)
     }
 
@@ -1232,6 +1247,9 @@ impl RelayOverlay {
     /// offered no login.
     pub(super) fn selected_offer(&self) -> Option<&'static str> {
         let relay = self.relays().get(self.selected)?;
+        if !shaman_client_model::relays::usable(relay) {
+            return None;
+        }
         if is_pending(relay.login.as_ref()) || self.under_way(&relay.address).is_some() {
             Some("Enter show login")
         } else if relay.state == RelayState::LoginNeeded {

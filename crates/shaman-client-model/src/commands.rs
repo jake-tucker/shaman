@@ -1762,10 +1762,6 @@ pub fn tui_command_unavailable_message(id: SemanticCommandId) -> Option<String> 
             "/{slash} isn't in the desktop app yet. Run `shaman serve invite`, or run `shaman` in a terminal and use /{slash} there."
                 .replace("{slash}", slash)
         }
-        SemanticCommandId::RelayOpen => {
-            "/{slash} isn't in the desktop app yet. Run `shaman relay`, or run `shaman` in a terminal and use /{slash} there."
-                .replace("{slash}", slash)
-        }
         _ => format!(
             "/{slash} isn't in the desktop app yet. Run `shaman` in a terminal and use /{slash} there."
         ),

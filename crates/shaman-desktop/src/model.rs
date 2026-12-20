@@ -242,6 +242,7 @@ impl Window {
         }
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
+        asks.extend(self.relay_asks());
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
         asks.extend(self.work_asks());
@@ -285,6 +286,7 @@ impl Window {
         self.collect_visible_visual_asks(&mut asks);
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
+        asks.extend(self.relay_asks());
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
         asks.extend(self.work_asks());
@@ -564,6 +566,10 @@ impl Window {
                 }
                 return Vec::new();
             }
+            RuntimeEvent::RelayEntries(answer) => {
+                self.relay_answer(answer, tx);
+                return Vec::new();
+            }
             RuntimeEvent::Wsl(answer) => {
                 self.model.wsl_mut().take_answer(answer);
                 self.sync_wsl_after_update(tx);
@@ -836,6 +842,15 @@ impl Window {
         let was = self.pinned();
         let had_settings = self.model.settings_received();
         let before_origins = self.catalog_origins();
+        if matches!(&event, ManagedEvent::Remotes(_))
+            && self.settings.relays.entries.review.take().is_some()
+        {
+            self.settings.relays.entries.notice =
+                "Machines changed. Review the entry again.".into();
+        }
+        if let ManagedEvent::Relays(list) = &event {
+            self.settings.relays.entries.receive(list.clone());
+        }
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
         let pairings_told = peers_told || matches!(event, ManagedEvent::Remotes(_));

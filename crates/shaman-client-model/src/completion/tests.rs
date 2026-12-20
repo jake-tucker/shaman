@@ -97,13 +97,16 @@ fn an_empty_slash_list_offers_at_most_the_limit_with_pairing_inside_it() {
 }
 
 #[test]
-fn desktop_slash_completions_omit_the_five_tui_commands_and_include_metrics_and_onboarding() {
+fn desktop_slash_completions_omit_the_four_tui_commands_and_include_metrics_and_onboarding() {
     for query in ["", "connect", "pair", "serve", "relay", "themes"] {
         let names: Vec<_> = command_matches_for(ClientKind::Desktop, query)
             .into_iter()
             .map(|id| descriptor(id).slash.expect("slash").name)
             .collect();
-        for tui_only in ["connect", "pair", "serve", "relay", "themes"] {
+        if query == "relay" {
+            assert!(names.contains(&"relay"));
+        }
+        for tui_only in ["connect", "pair", "serve", "themes"] {
             assert!(
                 !names.contains(&tui_only),
                 "desktop slash completion for {query:?} must omit /{tui_only}: {names:?}"
