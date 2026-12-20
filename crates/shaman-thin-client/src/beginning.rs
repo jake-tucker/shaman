@@ -783,6 +783,7 @@ fn prompt(text: String) -> InitialPrompt {
     InitialPrompt {
         id: shaman_protocol::PromptId::new(),
         text,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     }

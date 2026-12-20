@@ -1058,6 +1058,7 @@ pub(crate) const SCENES: &[Scene] = &[
         snapshot.prompts.push(shaman_protocol::Prompt {
             id: first,
             text: "Run cargo clippy across all targets after the tests pass".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: shaman_protocol::PromptDelivery::Queue,
@@ -1071,6 +1072,7 @@ pub(crate) const SCENES: &[Scene] = &[
         snapshot.prompts.push(shaman_protocol::Prompt {
             id: second,
             text: "Check the changelog entry for the new settings".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: shaman_protocol::PromptDelivery::Queue,
@@ -1096,6 +1098,7 @@ pub(crate) const SCENES: &[Scene] = &[
         snapshot.prompts.push(shaman_protocol::Prompt {
             id: queued,
             text: "Summarize the diff once the build is green".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: shaman_protocol::PromptDelivery::Queue,
@@ -1109,6 +1112,7 @@ pub(crate) const SCENES: &[Scene] = &[
         snapshot.prompts.push(shaman_protocol::Prompt {
             id: refused,
             text: "Keep the existing key names in composer.rs".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: shaman_protocol::PromptDelivery::Steer,
@@ -1138,6 +1142,14 @@ pub(crate) const SCENES: &[Scene] = &[
         w.composer = rune::TextEdit::new("/");
         w.composer.focused = true;
         w.composed();
+    }),
+    ("composer-completions-references", |w| {
+        let mut world = pose_pull_requests(w, shaman_protocol::SidebarRowDensity::Detailed);
+        w.composer = rune::TextEdit::new("Compare #");
+        w.composer.focused = true;
+        w.composed();
+        world.settle(w);
+        w.sync_composer_completion_only();
     }),
     // Skill completion list over the Transcript while typing `$re` in a Prompt.
     ("composer-completions-skills", |w| {
@@ -4643,6 +4655,7 @@ fn open_picture_scene(
             status: shaman_protocol::MessageStatus::Completed,
             content: prompt_text.to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: bindings,
             pictures: Vec::new(),
@@ -4656,6 +4669,7 @@ fn open_picture_scene(
             status: shaman_protocol::MessageStatus::Completed,
             content: agent_content.to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: agent_pictures,
@@ -4901,6 +4915,7 @@ fn pose_pictures_tool_call(window: &mut Window) {
             status: shaman_protocol::MessageStatus::Completed,
             content: "Capture the dashboard.".to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -4914,6 +4929,7 @@ fn pose_pictures_tool_call(window: &mut Window) {
             status: shaman_protocol::MessageStatus::Completed,
             content: "Captured the current dashboard view.".to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),

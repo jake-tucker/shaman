@@ -113,6 +113,8 @@ pub enum PullRequestMergeability {
 #[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(rename_all = "snake_case")]
 pub enum PullRequestLinkSource {
+    /// A user prompt named it (ADR-0127).
+    Referenced,
     /// A person linked it.
     Manual,
     /// The Session created it.
@@ -130,6 +132,7 @@ impl PullRequestLinkSource {
     /// The word a source is stored and spelled as.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Referenced => "referenced",
             Self::Manual => "manual",
             Self::Created => "created",
             Self::Checkout => "checkout",

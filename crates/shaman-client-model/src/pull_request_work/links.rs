@@ -86,12 +86,14 @@ impl SessionLinks {
 }
 
 /// The pull request a Session is told by where there is room for one: one
-/// whose Watch holds the Session Monitoring first, then an open one, and the
+/// watched first, then deliberately linked, then open, and the
 /// latest linked of those alike.
 pub fn primary_pull_request(links: &[SessionPullRequestLink]) -> Option<&SessionPullRequestLink> {
     links.iter().max_by_key(|link| {
         (
             link.watch.is_some_and(|watch| watch.holding),
+            link.watch.is_some(),
+            link.source != PullRequestLinkSource::Referenced,
             link.snapshot
                 .as_ref()
                 .is_none_or(|snapshot| snapshot.state == PullRequestState::Open),
@@ -467,6 +469,7 @@ const fn mergeability_words(
 
 const fn source_words(source: PullRequestLinkSource) -> &'static str {
     match source {
+        PullRequestLinkSource::Referenced => "referenced in a prompt",
         PullRequestLinkSource::Manual => "linked by you",
         PullRequestLinkSource::Created => "opened here",
         PullRequestLinkSource::Checkout => "checked out",
@@ -1087,7 +1090,10 @@ impl PullRequestWork {
     }
 
     fn link_pull_request(&mut self, links: &SessionLinks, named: PullRequestRef) {
-        if links.pull_request(&named).is_some() {
+        if links
+            .pull_request(&named)
+            .is_some_and(|link| link.source != PullRequestLinkSource::Referenced)
+        {
             return self.refuse_link(format!("#{} is linked already", named.number));
         }
         let url = Some(named.page());
@@ -1111,11 +1117,9 @@ impl PullRequestWork {
 
     fn link_issue(&mut self, links: &SessionLinks, issue: IssueRef) {
         let normalized = issue.normalized();
-        if links
-            .issues
-            .iter()
-            .any(|link| link.issue.normalized() == normalized)
-        {
+        if links.issues.iter().any(|link| {
+            link.source != IssueLinkSource::Referenced && link.issue.normalized() == normalized
+        }) {
             return self.refuse_link("That issue is linked already");
         }
         let id = self.change_links(

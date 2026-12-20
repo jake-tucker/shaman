@@ -248,6 +248,57 @@ impl Draft {
         Some(end)
     }
 
+    pub fn insert_reference(
+        &mut self,
+        range: Range<usize>,
+        target: &shaman_protocol::ComposerReference,
+        label: &str,
+    ) -> Option<usize> {
+        if !target.matches_marker(label) {
+            return None;
+        }
+        let start = range.start;
+        let end = self.replace(range, &format!("{label} "))?;
+        self.bindings
+            .bind_reference(&shaman_protocol::ReferenceBinding {
+                span: (start..start + label.len()).into(),
+                target: target.clone(),
+            });
+        Some(end)
+    }
+
+    pub fn bind_reference(&mut self, reference: &shaman_protocol::ReferenceBinding) -> bool {
+        if self
+            .text
+            .get(reference.span.range())
+            .is_some_and(|s| reference.target.matches_marker(s))
+            && self.bindings.bind_reference(reference)
+        {
+            self.invalidate_retry_after_edit();
+            return true;
+        }
+        false
+    }
+
+    pub fn retain_references(&mut self, keep: impl FnMut(&Range<usize>) -> bool) {
+        if self.bindings.retain_references(keep) {
+            self.invalidate_retry_after_edit()
+        }
+    }
+
+    pub fn paste_text(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        label: impl FnMut(&shaman_protocol::ComposerReference) -> String,
+    ) -> Option<usize> {
+        let (written, references) = crate::text_binding::reference_paste(text, label);
+        let start = range.start;
+        let end = self.replace(range, &written)?;
+        self.bindings.insert_references(start, references);
+        Some(end)
+    }
+
     /// Writes `$name` and a space in place of `range`, bound to `skill`, and
     /// answers where the edit ends.
     pub fn insert_skill(&mut self, range: Range<usize>, skill: &SkillDescriptor) -> Option<usize> {
@@ -409,7 +460,7 @@ impl Draft {
     /// label, as ordinary text, and answers where they end.
     pub fn expand_paste(&mut self, span: Range<usize>) -> Option<usize> {
         let pasted = self.bindings.pasted_text(&span)?.to_owned();
-        self.replace(span, &pasted)
+        self.paste_text(span, &pasted, shaman_protocol::ComposerReference::label)
     }
 
     /// Recalls the Prompt before the one recalled, or the latest where no walk
@@ -681,7 +732,7 @@ impl Draft {
 
     /// Whether the draft would be sent as the words `prompt` carries.
     fn reads_as(&self, prompt: &InitialPrompt) -> bool {
-        self.expanded_text() == prompt.text
+        self.bindings.prompt_text(&self.text) == prompt.text
     }
 
     /// Forgets the Session, for a draft handed to the Landing: there a binding

@@ -198,6 +198,7 @@ fn a_refusal_of_a_creation_not_awaited_answers_nothing() {
     let stray = InitialPrompt {
         id: PromptId::new(),
         text: "stray".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };

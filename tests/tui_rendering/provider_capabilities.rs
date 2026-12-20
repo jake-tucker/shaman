@@ -129,6 +129,7 @@ fn a_prompt_to_a_working_turn_of_a_provider_taking_no_steer_is_queued_and_never_
     held.prompts.push(Prompt {
         id: request.prompt.id,
         text: request.prompt.text,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,

@@ -295,6 +295,7 @@ impl SessionStore {
         let restored = Prompt {
             id: PromptId::new(),
             text: prompt.text,
+            references: prompt.references,
             skill_invocations: prompt.skill_invocations,
             attachments: prompt.attachments,
             delivery: PromptDelivery::Queue,
@@ -338,6 +339,7 @@ impl SessionStore {
             PromptOwner {
                 session_id,
                 text: restored.text,
+                references: restored.references,
                 skill_invocations: restored.skill_invocations,
                 attachments: restored.attachments,
                 agent_selection: None,

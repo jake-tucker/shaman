@@ -119,6 +119,7 @@ async fn a_server_whose_state_directory_is_removed_stops_and_shuts_its_providers
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep working until the state directory goes".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

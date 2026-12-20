@@ -448,6 +448,7 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
             snapshot.prompts.push(Prompt {
                 id: queued_id,
                 text: "Run clippy next".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 delivery: PromptDelivery::Queue,

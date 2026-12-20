@@ -263,6 +263,7 @@ async fn selection_preserves_working_measurement_but_a_new_model_invalidates_it(
             prompt: shaman::protocol::InitialPrompt {
                 id: shaman::protocol::PromptId::new(),
                 text: "New model".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -328,6 +329,7 @@ async fn selection_preserves_working_measurement_but_a_new_model_invalidates_it(
             prompt: shaman::protocol::InitialPrompt {
                 id: shaman::protocol::PromptId::new(),
                 text: "Same model".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

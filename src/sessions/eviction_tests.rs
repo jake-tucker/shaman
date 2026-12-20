@@ -63,6 +63,7 @@ fn working(store: &SessionStore, workspace: &Path) -> (SessionId, TurnId) {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Map the storage writer".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -95,6 +96,7 @@ fn reply(turn_id: TurnId, content: &str) -> SessionChange {
             status: MessageStatus::Completed,
             content: content.to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -244,6 +246,7 @@ async fn a_tree_anything_holds_stays_until_nothing_does() {
                 prompt: InitialPrompt {
                     id: queued,
                     text: "And the tests".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -548,6 +551,7 @@ async fn retrying_a_creation_after_its_tree_was_evicted_finds_the_session_it_mad
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Map the storage writer".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -608,6 +612,7 @@ fn bind(store: &SessionStore, session_id: SessionId, attachment: &AttachmentDesc
                     prompt: crate::protocol::Prompt {
                         id: PromptId::new(),
                         text: label.to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: vec![crate::protocol::AttachmentBinding {
                             attachment_id: attachment.id.clone(),
@@ -808,6 +813,7 @@ async fn prices_answered_while_a_tree_stood_evicted_are_taken_for_its_next_read_
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Read the parser".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

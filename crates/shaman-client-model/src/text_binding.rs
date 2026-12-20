@@ -14,6 +14,8 @@
 
 mod attachment;
 mod paste;
+mod reference;
+pub use reference::{pasted_references, reference_paste};
 mod skill;
 
 use std::ops::Range;
@@ -34,6 +36,7 @@ pub struct TextBinding {
 /// What a span of text is bound to.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum BindingKind {
+    Reference(shaman_protocol::ComposerReference),
     /// A Skill Invocation, standing in the text as `$skill-name`.
     Skill(skill::BoundSkill),
     /// An uploaded Attachment, standing in the text as its label.
@@ -49,6 +52,7 @@ impl BindingKind {
     fn is_written_as(&self, text: &str) -> bool {
         match self {
             Self::Skill(skill) => skill.is_written_as(text),
+            Self::Reference(target) => target.matches_marker(text),
             Self::Attachment(attachment) => attachment.is_written_as(text),
             Self::Paste(paste) => paste.is_written_as(text),
         }
@@ -60,7 +64,7 @@ impl BindingKind {
     fn is_unit(&self) -> bool {
         match self {
             Self::Skill(_) => false,
-            Self::Attachment(_) | Self::Paste(_) => true,
+            Self::Attachment(_) | Self::Paste(_) | Self::Reference(_) => true,
         }
     }
 }
@@ -75,21 +79,21 @@ impl TextBinding {
     fn skill(&self) -> Option<(&Range<usize>, &skill::BoundSkill)> {
         match &self.kind {
             BindingKind::Skill(skill) => Some((&self.span, skill)),
-            BindingKind::Attachment(_) | BindingKind::Paste(_) => None,
+            BindingKind::Attachment(_) | BindingKind::Paste(_) | BindingKind::Reference(_) => None,
         }
     }
 
     fn skill_mut(&mut self) -> Option<(&Range<usize>, &mut skill::BoundSkill)> {
         match &mut self.kind {
             BindingKind::Skill(skill) => Some((&self.span, skill)),
-            BindingKind::Attachment(_) | BindingKind::Paste(_) => None,
+            BindingKind::Attachment(_) | BindingKind::Paste(_) | BindingKind::Reference(_) => None,
         }
     }
 
     fn attachment(&self) -> Option<(&Range<usize>, &attachment::BoundAttachment)> {
         match &self.kind {
             BindingKind::Attachment(attachment) => Some((&self.span, attachment)),
-            BindingKind::Skill(_) | BindingKind::Paste(_) => None,
+            BindingKind::Skill(_) | BindingKind::Paste(_) | BindingKind::Reference(_) => None,
         }
     }
 }
@@ -101,22 +105,35 @@ pub struct TextBindings(Vec<TextBinding>);
 impl TextBindings {
     /// The bindings a Prompt carries beside its text.
     pub fn from_prompt(prompt: &InitialPrompt) -> Self {
-        Self::from_lists(&prompt.skill_invocations, &prompt.attachments)
+        Self::from_lists(
+            &prompt.skill_invocations,
+            &prompt.attachments,
+            &prompt.references,
+        )
     }
 
     /// The bindings a Message carries beside its content.
     pub fn from_message(message: &Message) -> Self {
-        Self::from_lists(&message.skill_invocations, &message.attachments)
+        Self::from_lists(
+            &message.skill_invocations,
+            &message.attachments,
+            &message.references,
+        )
     }
 
     fn from_lists(
         skill_invocations: &[SkillInvocation],
         attachments: &[AttachmentBinding],
+        references: &[shaman_protocol::ReferenceBinding],
     ) -> Self {
         let mut bindings = skill_invocations
             .iter()
             .map(skill::BoundSkill::binding)
             .chain(attachments.iter().map(attachment::BoundAttachment::binding))
+            .chain(references.iter().map(|r| TextBinding {
+                span: r.span.range(),
+                kind: BindingKind::Reference(r.target.clone()),
+            }))
             .collect::<Vec<_>>();
         bindings.sort_by_key(|binding| binding.span.start);
         Self(bindings)
@@ -130,6 +147,7 @@ impl TextBindings {
         InitialPrompt {
             id,
             text,
+            references: carried.references(),
             skill_invocations: carried.skill_invocations(),
             attachments: carried.attachment_bindings(),
         }
@@ -139,6 +157,7 @@ impl TextBindings {
     fn are_carried_by(&self, prompt: &InitialPrompt) -> bool {
         self.skill_invocations() == prompt.skill_invocations
             && self.attachment_bindings() == prompt.attachments
+            && shaman_protocol::same_references(&self.references(), &prompt.references)
     }
 
     fn skill_invocations(&self) -> Vec<SkillInvocation> {
@@ -350,6 +369,7 @@ mod tests {
         InitialPrompt {
             id: PromptId::new(),
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations,
             attachments: Vec::new(),
         }

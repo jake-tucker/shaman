@@ -1734,6 +1734,7 @@ pub(crate) fn initial_prompt(prompt: &Prompt) -> InitialPrompt {
     InitialPrompt {
         id: prompt.id,
         text: prompt.text.clone(),
+        references: prompt.references.clone(),
         skill_invocations: prompt.skill_invocations.clone(),
         attachments: prompt.attachments.clone(),
     }

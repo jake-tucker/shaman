@@ -1136,6 +1136,7 @@ async fn a_session_is_created_prompted_and_streamed_through_a_relay_as_directly(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Map the Remote workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1201,6 +1202,7 @@ async fn a_session_is_created_prompted_and_streamed_through_a_relay_as_directly(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Continue on the Remote".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2523,6 +2525,7 @@ impl RemoteApi {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Map the Remote workspace".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -2573,6 +2576,7 @@ impl RemoteApi {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

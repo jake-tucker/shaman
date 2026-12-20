@@ -217,6 +217,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: "Split the work between two Subagents".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -415,6 +416,7 @@ mod tests {
                     prompt: InitialPrompt {
                         id: next_prompt,
                         text: "And now the tests".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },

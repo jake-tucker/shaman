@@ -300,6 +300,7 @@ fn selected_answers_have_compact_expandable_history_and_panel_keeps_transcript_n
         status: shaman::protocol::MessageStatus::Completed,
         content: (0..70).map(|i| format!("Context line {i}\n")).collect(),
         model: None,
+        references: Vec::new(),
         skill_invocations: vec![],
         attachments: Vec::new(),
         pictures: Vec::new(),

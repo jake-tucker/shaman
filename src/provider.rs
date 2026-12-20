@@ -20,8 +20,9 @@ use crate::protocol::{
     AgentIdentity, AgentSelection, ApprovalPosture, Cost, CostBasis, CostCoverage,
     EffectiveSettings, FileChange, ManualCompaction, ModelDescriptor, ModelId, ModelOptionKind,
     ModelOptionRole, ModelOptionSelection, ModelShare, ProviderCapabilities, ProviderId,
-    ProviderKind, ProviderSource, ProviderUnavailability, SkillCatalog, SkillCatalogCapabilities,
-    SkillCatalogStatus, SkillId, SkillInvocation, SkillPromptDelivery, TextSpan, Usage,
+    ProviderKind, ProviderSource, ProviderUnavailability, ReferenceBinding, SkillCatalog,
+    SkillCatalogCapabilities, SkillCatalogStatus, SkillId, SkillInvocation, SkillPromptDelivery,
+    TextSpan, Usage,
 };
 
 mod acp;
@@ -874,10 +875,12 @@ impl ProviderPrompt {
     }
 
     pub(crate) fn from_user_prompt(
-        text: String,
+        mut text: String,
+        references: &[ReferenceBinding],
         skill_invocations: Vec<SkillInvocation>,
         attachments: Vec<ProviderAttachment>,
     ) -> Self {
+        append_references(&mut text, references);
         let mut ordered = Vec::<ProviderSkillInvocation>::new();
         for invocation in skill_invocations {
             if let Some(existing) = ordered
@@ -928,6 +931,49 @@ impl ProviderPrompt {
             next_start = start;
         }
         Ok(text)
+    }
+}
+
+/// Keep every byte of the original request in place, including the markers
+/// adapters use to invoke skills. Name the exact occurrence the user chose
+/// even when the same number appears elsewhere in the prompt (ADR-0127).
+fn append_references(text: &mut String, references: &[ReferenceBinding]) {
+    if references.is_empty() {
+        return;
+    }
+    const TAG: &str = "github-title";
+    text.push_str(
+        "\n\nNote from Shaman. The GitHub references below identify the user's choices \
+         by UTF-8 byte range in the original request, end exclusive.",
+    );
+    if references
+        .iter()
+        .any(|binding| binding.target.title.is_some())
+    {
+        text.push(' ');
+        text.push_str(&quoted::news_by_others(TAG, "on GitHub"));
+    }
+    for ReferenceBinding { span, target } in references {
+        let kind = if target.pull_request {
+            "Pull request"
+        } else {
+            "Issue"
+        };
+        let page = target.page();
+        text.push_str(&format!(
+            "\n\n{kind} {} (bytes {}..{})\n{page}",
+            target.label(),
+            span.start,
+            span.end
+        ));
+        if target.url != page {
+            text.push('\n');
+            text.push_str(&crate::forge::hygiene::masked(&target.url));
+        }
+        if let Some(title) = &target.title {
+            text.push('\n');
+            text.push_str(&Quoted::new(TAG, title).to_string());
+        }
     }
 }
 

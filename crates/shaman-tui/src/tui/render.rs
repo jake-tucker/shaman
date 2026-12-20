@@ -237,6 +237,7 @@ pub(super) fn render_with_slots(
     state.model_picker.list().forget_placement();
     state.session_picker.targets().forget();
     state.composer_completion.targets().forget();
+    state.transcript_references.forget();
     state.approval_posture_picker.targets().forget();
     state.worktree_picker.targets.forget();
     state.model_options.targets().forget();
@@ -454,6 +455,24 @@ pub(super) fn render_with_slots(
     }
     if state.composer_completion.is_visible() && !state.reconnect_overlay_visible() {
         render_composer_completion(frame, state, composer.area, theme);
+    } else if let Some((position, reference)) = state.hovered_reference() {
+        let words = super::text_binding::reference_description(&reference);
+        let width = u16::try_from(words.width())
+            .unwrap_or(u16::MAX)
+            .min(main.width);
+        let x = position.x.min(main.right().saturating_sub(width));
+        let y = if position.y > main.y {
+            position.y - 1
+        } else {
+            position.y.saturating_add(1)
+        };
+        let area = Rect::new(x, y, width, 1).intersection(main);
+        clear_over(frame, state, area);
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&words, usize::from(width)))
+                .style(theme.surface.elevated.patch(theme.accent.primary)),
+            area,
+        );
     }
     render_overlays(frame, state, main, &composer, theme, truecolor);
 }
@@ -6677,6 +6696,7 @@ fn completion_row_line(
             format!("/{}  {}{description}", slash.name, command.title)
         }
         CompletionRow::Insertion(canonical) => canonical.to_owned(),
+        CompletionRow::Reference(target) => super::text_binding::reference_description(target),
         CompletionRow::Skill(skill) => format!(
             "${}{}",
             skill.name,
@@ -8169,9 +8189,8 @@ fn render_landing(
         Layout::vertical([Constraint::Min(1), Constraint::Length(footer.height())]).areas(area);
     let content = horizontally_inset(main, horizontal_padding(area.width));
     let key = state.composer_key();
-    let composer_text = state.composers().text(key.clone());
-    let composer_cursor = state.composers().cursor(key.clone());
-    let bindings = state.composers().bindings(key.clone());
+    let (text, composer_cursor, bindings) = state.composers().presentation(&key);
+    let composer_text = text.as_ref();
     let attachments = state
         .composers()
         .attachment_rows(key.clone(), &state.attachment_previews);
@@ -8492,9 +8511,8 @@ fn render_opening_session(
     let content_width = content_column.width;
     let key = state.composer_key();
     let read_only = read_only_lines(state, content_width, theme);
-    let composer_text = state.composers().text(key.clone());
-    let composer_cursor = state.composers().cursor(key.clone());
-    let bindings = state.composers().bindings(key.clone());
+    let (text, composer_cursor, bindings) = state.composers().presentation(&key);
+    let composer_text = text.as_ref();
     let attachments = state
         .composers()
         .attachment_rows(key.clone(), &state.attachment_previews);
@@ -8802,9 +8820,8 @@ fn render_session_surface(
     let subagent_view = snapshot.session.is_subagent();
     let read_only = read_only_lines(state, content_width, theme).filter(|_| !subagent_view);
     let drawn_key = state.composer_key();
-    let composer_text = state.composers().text(drawn_key.clone());
-    let composer_cursor = state.composers().cursor(drawn_key.clone());
-    let bindings = state.composers().bindings(drawn_key.clone());
+    let (text, composer_cursor, bindings) = state.composers().presentation(&drawn_key);
+    let composer_text = text.as_ref();
     let attachments = state
         .composers()
         .attachment_rows(drawn_key.clone(), &state.attachment_previews);
@@ -9155,15 +9172,17 @@ fn render_session_surface(
         }
     }
     for link in &window.hyperlinks {
-        super::event_loop::frame_backend::register_hyperlink(
-            buffer,
-            transcript_area
-                .x
-                .saturating_add(u16::try_from(link.column).unwrap_or(u16::MAX)),
-            content_top.saturating_add(u16::try_from(link.row).unwrap_or(u16::MAX)),
-            u16::try_from(link.width).unwrap_or(u16::MAX),
-            &link.target,
-        );
+        let x = transcript_area
+            .x
+            .saturating_add(u16::try_from(link.column).unwrap_or(u16::MAX));
+        let y = content_top.saturating_add(u16::try_from(link.row).unwrap_or(u16::MAX));
+        let width = u16::try_from(link.width).unwrap_or(u16::MAX);
+        if let Some(reference) = &link.reference {
+            state
+                .transcript_references
+                .record(Rect::new(x, y, width, 1), reference.clone());
+        }
+        super::event_loop::frame_backend::register_hyperlink(buffer, x, y, width, &link.target);
     }
     // The refusal is drawn after the projected rows rather than among them: it
     // resembles Transcript content without ever becoming part of it.

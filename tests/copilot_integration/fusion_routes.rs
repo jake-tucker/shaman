@@ -647,6 +647,7 @@ async fn a_stored_transcript_reads_back_the_same() {
             prompt: shaman::protocol::InitialPrompt {
                 id: shaman::protocol::PromptId::new(),
                 text: "Do it".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -698,6 +699,7 @@ async fn the_turn_after_a_route_begins_again_and_settles_on_its_own_idle() {
                 prompt: shaman::protocol::InitialPrompt {
                     id: shaman::protocol::PromptId::new(),
                     text: "Carry on".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

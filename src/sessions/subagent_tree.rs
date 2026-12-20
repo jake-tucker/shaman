@@ -1275,6 +1275,7 @@ mod tests {
             status: MessageStatus::Completed,
             content: "Found it.".to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -1410,6 +1411,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Delegate the mapping".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

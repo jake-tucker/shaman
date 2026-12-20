@@ -139,6 +139,7 @@ async fn begin_session_on(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Render a chart".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

@@ -106,6 +106,7 @@ pub struct Runtime<C: Client> {
     timings: RuntimeTimings,
     whereabouts: Whereabouts,
     tasks: SessionTasks,
+    reference_search: Option<tokio::task::AbortHandle>,
     arrivals: Arrivals,
     arrived: UnboundedReceiver<Arrival>,
     thumbnails: UnboundedSender<ThumbnailArrival<C>>,
@@ -255,6 +256,7 @@ impl<C: Client> Runtime<C> {
             apply_spawn: ApplySpawn::ByServer,
             client,
             timings,
+            reference_search: None,
             whereabouts,
             tasks: SessionTasks::default(),
             arrivals: Arrivals::new(arrivals),
@@ -1630,6 +1632,7 @@ impl<C: Client> Runtime<C> {
                 self.commands_for(ask.origin.clone()),
                 *ask,
                 self.arrivals.clone(),
+                &mut self.reference_search,
             ),
             RuntimeRequest::ReadUsageMetrics {
                 origin,

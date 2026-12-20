@@ -41,6 +41,7 @@ fn send(
     let prompt = Prompt {
         id: request.prompt.id,
         text: request.prompt.text,
+        references: request.prompt.references,
         skill_invocations: request.prompt.skill_invocations,
         attachments: request.prompt.attachments,
         delivery: request.delivery,

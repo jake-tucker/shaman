@@ -60,6 +60,7 @@ fn waiting(prompt: &InitialPrompt, delivery: PromptDelivery, order: u64) -> Prom
     Prompt {
         id: prompt.id,
         text: prompt.text.clone(),
+        references: prompt.references.clone(),
         skill_invocations: prompt.skill_invocations.clone(),
         attachments: prompt.attachments.clone(),
         delivery,
@@ -244,6 +245,7 @@ fn a_queued_prompt_another_client_wrote_shows_as_the_server_reports_it() {
         &InitialPrompt {
             id: PromptId::new(),
             text: "Written in another client".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },

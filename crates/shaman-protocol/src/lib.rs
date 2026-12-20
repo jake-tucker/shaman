@@ -119,7 +119,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 154;
+pub const PROTOCOL_VERSION: u32 = 155;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -164,6 +164,7 @@ mod posture_level;
 mod provider_inventory;
 mod pull_requests;
 mod reading;
+mod references;
 mod relay;
 mod source_control;
 mod standing;
@@ -195,6 +196,7 @@ pub use posture_level::{PostureColumn, PostureLevel};
 pub use provider_inventory::*;
 pub use pull_requests::*;
 pub use reading::*;
+pub use references::*;
 pub use relay::*;
 pub use source_control::*;
 pub use standing::{SessionStanding, StandingReading, Waiting};
@@ -7747,6 +7749,9 @@ pub struct Prompt {
     pub id: PromptId,
     pub text: String,
     pub skill_invocations: Vec<SkillInvocation>,
+    /// Explicit issue and pull request references in the user's words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ReferenceBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentBinding>,
     pub delivery: PromptDelivery,
@@ -8470,6 +8475,9 @@ pub struct Message {
     /// Safe invocation records captured with a user Message. Agent Messages
     /// and Delegations always carry an empty list.
     pub skill_invocations: Vec<SkillInvocation>,
+    /// Explicit issue and pull request references in the user's words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ReferenceBinding>,
     /// The Attachments bound to labels in a user Message's content, carried
     /// from the Prompt it was delivered from. Agent Messages and Delegations
     /// always carry an empty list.
@@ -9331,6 +9339,9 @@ pub struct InitialPrompt {
     pub id: PromptId,
     pub text: String,
     pub skill_invocations: Vec<SkillInvocation>,
+    /// Explicit issue and pull request references in the user's words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ReferenceBinding>,
     /// Each Attachment, already uploaded, bound to its label in `text`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentBinding>,

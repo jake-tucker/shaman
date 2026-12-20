@@ -1131,6 +1131,7 @@ async fn headless_slash_settle_sets_the_open_session_aside_on_a_real_server() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain this workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

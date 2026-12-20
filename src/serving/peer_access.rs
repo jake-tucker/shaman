@@ -58,7 +58,7 @@ impl PeerAccess {
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
-pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 104] = {
+pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 105] = {
     use PeerAccess::{Enrolled, Requires, RequiresBoth};
     use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
     const READ: PeerAccess = Requires(SessionsRead);
@@ -118,6 +118,7 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 104] = {
         // own sign-in (ADR-0109, ADR-0110, ADR-0114).
         ("GET", "/v1/forge/status", FORGE),
         ("GET", "/v1/forge/media", FORGE),
+        ("POST", "/v1/composer/references", FORGE),
         ("GET", "/v1/issues/scopes", FORGE),
         ("POST", "/v1/issues/list", FORGE),
         ("POST", "/v1/issues/resolve-url", FORGE),

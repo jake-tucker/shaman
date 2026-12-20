@@ -1282,6 +1282,7 @@ async fn remote_proxy_creates_prompts_and_streams_a_session_on_the_serving_serve
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Map the Remote workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1348,6 +1349,7 @@ async fn remote_proxy_creates_prompts_and_streams_a_session_on_the_serving_serve
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Continue on the Remote".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1499,6 +1501,7 @@ async fn remote_proxy_uploads_fetches_and_binds_attachments_on_the_serving_serve
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "[Image 1]".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: vec![binding.clone()],
             },
@@ -1525,6 +1528,7 @@ async fn remote_proxy_uploads_fetches_and_binds_attachments_on_the_serving_serve
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "x".repeat(96 * 1024),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1577,6 +1581,7 @@ async fn disabling_serving_ends_a_live_peer_stream_without_disturbing_local_clie
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Hold this Session stream open".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1852,6 +1857,7 @@ async fn outlook_client_runs_session_commands_and_streams_against_its_remote() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Begin through the Outlook-aware Client".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1973,6 +1979,7 @@ async fn a_remote_session_is_moved_by_its_owning_server() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Begin on the Remote".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2325,6 +2332,7 @@ async fn catalog_subscriptions_hold_independent_interest_in_two_remotes() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep the second catalog live".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2619,6 +2627,7 @@ async fn revocation_stops_retries_when_a_remote_session_is_the_only_interest() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Hold only this Remote Session".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2684,6 +2693,7 @@ async fn a_remote_session_as_the_only_interest_recovers_with_the_injected_backof
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Recover this Remote Session".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2798,6 +2808,7 @@ async fn outlook_client_resolves_workspace_paths_on_its_remote() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Use selected Remote checkout".to_owned(),
+                references: Vec::new(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
@@ -2891,6 +2902,7 @@ async fn a_remote_workspace_s_description_is_set_at_its_origin() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Begin on the Remote".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -5544,6 +5556,7 @@ async fn a_database_from_before_descriptions_keeps_its_workspaces_and_their_icon
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the seam".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -6694,6 +6707,7 @@ async fn the_subagent_tree_streams_through_a_remote_outlook() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Delegate through the Remote".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

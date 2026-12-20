@@ -112,6 +112,7 @@ mod tests {
             status,
             content: content.to_owned(),
             attachments: Vec::new(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             pictures: Vec::new(),
             truncated: false,

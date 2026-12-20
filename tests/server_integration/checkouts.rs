@@ -42,6 +42,7 @@ async fn create(client: &OutlookClient, path: &Path) -> SessionId {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Checkout observation".into(),
+                references: Vec::new(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
@@ -480,6 +481,7 @@ async fn checkout_observation_is_shared_and_stops_when_catalog_interest_ends() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Observe shared checkout".into(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },
@@ -654,6 +656,7 @@ async fn discovery_persists_branch_and_detached_recovery_before_any_catalog_inte
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Retain discovered checkout".into(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },
@@ -821,6 +824,7 @@ async fn remote_concurrent_prompts_recover_one_checkout_on_the_owning_server() {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Recover remotely".into(),
+            references: Vec::new(),
             skill_invocations: vec![],
             attachments: Vec::new(),
         },

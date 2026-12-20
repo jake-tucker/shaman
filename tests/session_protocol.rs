@@ -491,6 +491,7 @@ fn safe_skill_invocations_round_trip_beside_the_original_prompt_text() {
         id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
         text: "$code-review check this".to_owned(),
         attachments: Vec::new(),
+        references: Vec::new(),
         skill_invocations: vec![SkillInvocation {
             skill_id: SkillId::new("01J-safe-opaque-id"),
             name: "code-review".to_owned(),
@@ -756,6 +757,7 @@ fn session_snapshot_fixture() -> SessionSnapshot {
         prompts: vec![Prompt {
             id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
             text: "Explain this workspace".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -809,6 +811,7 @@ fn session_snapshot_fixture() -> SessionSnapshot {
             status: MessageStatus::Completed,
             content: "Explain this workspace".to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -1012,6 +1015,7 @@ fn a_delegation_message_names_its_delegating_agent_apart_from_user_and_agent_mes
         status: MessageStatus::Completed,
         content: "Tighten the second paragraph.".to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),
@@ -1090,6 +1094,7 @@ fn a_prompt_a_sidekick_sent_and_its_message_name_the_sidekick_and_the_users_own_
         status: MessageStatus::Completed,
         content: "Pick this back up.".to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),
@@ -1123,6 +1128,7 @@ fn a_prompt_a_sidekick_sent_and_its_message_name_the_sidekick_and_the_users_own_
     let prompt = Prompt {
         id: PromptId::from_uuid(fixture_id("0198b27e-1f22-7b0c-9d3e-6f1a2b3c4d5e")),
         text: "Pick this back up.".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,
@@ -1839,6 +1845,7 @@ fn agent_message_streaming_uses_one_stable_provider_neutral_identity() {
                     status: MessageStatus::Streaming,
                     content: String::new(),
                     model: None,
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                     pictures: Vec::new(),
@@ -2927,6 +2934,7 @@ fn initial_session_command_round_trips_through_json() {
         prompt: InitialPrompt {
             id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
             text: "Explain this workspace".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -3035,6 +3043,7 @@ fn attachment_bindings_round_trip_beside_the_prompt_text_and_stay_off_the_wire_w
     let prompt = InitialPrompt {
         id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
         text: "Compare [Image 1]".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: vec![AttachmentBinding {
             attachment_id: AttachmentId::new(hash),
@@ -3260,6 +3269,7 @@ fn prompt_admission_command_round_trips_with_its_client_generated_identity() {
         prompt: InitialPrompt {
             id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
             text: "Steer the current Session".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -3766,6 +3776,7 @@ fn a_prompt_the_session_withdrew_carries_why_and_the_turn_it_was_held_behind() {
     let withdrawn = Prompt {
         id: prompt_id,
         text: "Now the lexer".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,
@@ -4111,6 +4122,7 @@ fn a_request_from_a_newer_peer_is_read_past_every_field_it_adds() {
         prompt: InitialPrompt {
             id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
             text: "Explain $review this workspace".to_owned(),
+            references: Vec::new(),
             skill_invocations: vec![SkillInvocation {
                 skill_id: SkillId::new("review"),
                 name: "review".to_owned(),
@@ -4180,6 +4192,7 @@ fn create_session_request_approval_posture_is_optional_on_the_wire() {
         prompt: InitialPrompt {
             id: PromptId::from_uuid(fixture_id("0198b27e-2a7e-7562-b80d-54aa50c360f9")),
             text: "Hello".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },

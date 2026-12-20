@@ -416,6 +416,7 @@ async fn each_prompt_held_behind_a_failed_scheduled_compaction_begins_a_turn_of_
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: vec![crate::support::attachments::bound(
                     &screenshot,

@@ -206,8 +206,8 @@ async fn run_loop(
             // Relay needing a login is claimed of the Server.
             run.claim_relay_notices(&mut after_frame);
         }
-        // The terminal reports the pointer's every move only while a list on
-        // screen follows it; one that cannot leaves such lists to clicks.
+        // Ask for pointer motion only while a list follows it or a
+        // reference can tell the reader more on hover.
         let wanted = run.application.wants_pointer_motion();
         if let Err(error) = run
             .pointer_motion
@@ -3958,6 +3958,7 @@ mod tests {
                         status: MessageStatus::Completed,
                         content: "Some **chosen** words".into(),
                         model: None,
+                        references: Vec::new(),
                         skill_invocations: vec![],
                         attachments: Vec::new(),
                         pictures: Vec::new(),

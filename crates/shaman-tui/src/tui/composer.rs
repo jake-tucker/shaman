@@ -12,11 +12,11 @@ use shaman_client_model::draft::{Draft, Drafts};
 
 use super::{
     attachment_preview::{AttachmentPreviews, AttachmentRows},
-    text_binding::{BoundAttachment, TextBinding, UnitEdge, collapses},
+    text_binding::{BindingKind, BoundAttachment, MarkedText, TextBinding, UnitEdge, collapses},
     text_layout::{CursorTarget, RowDirection, TextLayout},
 };
 
-use crate::protocol::{AttachmentDescriptor, AttachmentId, SkillDescriptor};
+use crate::protocol::{AttachmentDescriptor, AttachmentId, ComposerReference, SkillDescriptor};
 
 pub(super) use shaman_client_model::draft::{DraftGeneration, DraftKey};
 
@@ -159,15 +159,20 @@ impl Caret {
         width: u16,
         direction: RowDirection,
     ) -> Option<(CursorTarget, u16)> {
-        let layout = TextLayout::new(draft.text(), width);
+        let marked = MarkedText::new(draft.text(), draft.bindings());
+        let layout = TextLayout::new(&marked.text, width);
+        let cursor = marked.displayed(self.cursor);
         let column = self.preferred_display_column.unwrap_or_else(|| {
             layout
-                .cursor_position_with_affinity(self.cursor, self.prefer_previous_row)
+                .cursor_position_with_affinity(cursor, self.prefer_previous_row)
                 .1
         });
         layout
-            .adjacent_cursor_target(self.cursor, self.prefer_previous_row, column, direction)
-            .map(|target| (target, column))
+            .adjacent_cursor_target(cursor, self.prefer_previous_row, column, direction)
+            .map(|mut target| {
+                target.offset = marked.written(target.offset);
+                (target, column)
+            })
     }
 
     fn move_vertical(&mut self, draft: &Draft, width: u16, direction: RowDirection) -> bool {
@@ -262,8 +267,8 @@ impl<'a> Composers<'a> {
     pub(super) fn selection_frame(&self) -> Option<super::selection::SelectionFrame> {
         let frame = self.carets.frame.borrow();
         let frame = frame.as_ref()?;
-        let text = self.text(frame.key.clone());
-        let layout = TextLayout::new(text, frame.area.width);
+        let text = self.marked(&frame.key).text;
+        let layout = TextLayout::new(&text, frame.area.width);
         Some(super::selection::SelectionFrame {
             surface: super::selection::SelectionSurface::Composer,
             area: frame.area,
@@ -274,7 +279,7 @@ impl<'a> Composers<'a> {
                     super::selection::SelectionRow::flush(row.start..row.start + row.text.len())
                 })
                 .collect(),
-            text: text.to_owned(),
+            text: text.into_owned(),
         })
     }
 
@@ -293,7 +298,7 @@ impl<'a> Composers<'a> {
             return;
         };
         if let Some(frame) = self.selection_frame() {
-            frame.highlight_range(range, buffer);
+            frame.highlight_range(self.marked(&recorded.key).span(&range), buffer);
         }
     }
 
@@ -343,12 +348,13 @@ impl<'a> Composers<'a> {
         if frame.key != key || !frame.area.contains(position) {
             return None;
         }
-        Some(
-            TextLayout::new(self.text(key), frame.area.width).cursor_target(
-                frame.scroll.saturating_add(position.y - frame.area.y),
-                position.x - frame.area.x,
-            ),
-        )
+        let marked = self.marked(&key);
+        let mut target = TextLayout::new(&marked.text, frame.area.width).cursor_target(
+            frame.scroll.saturating_add(position.y - frame.area.y),
+            position.x - frame.area.x,
+        );
+        target.offset = marked.written(target.offset);
+        Some(target)
     }
 
     pub(super) fn prefers_previous_row(&self, key: DraftKey) -> bool {
@@ -368,7 +374,60 @@ impl<'a> Composers<'a> {
         self.draft(&key).and_then(Draft::skill_issue)
     }
 
-    pub(super) fn bindings(&self, key: DraftKey) -> ComposerBindings {
+    /// Only a token in ordinary text may start a search. The same words
+    /// might be an issue already chosen, including after history recall.
+    pub(super) fn reference_trigger(&self, key: &DraftKey) -> Option<(String, Range<usize>)> {
+        let draft = self.draft(key)?;
+        let (token, range) = shaman_client_model::completion::reference_trigger(
+            draft.text(),
+            self.carets.caret(draft).cursor,
+        )?;
+        if draft
+            .bindings()
+            .iter()
+            .any(|binding| binding.span.start < range.end && binding.span.end > range.start)
+        {
+            return None;
+        }
+        Some((token.to_owned(), range))
+    }
+
+    pub(super) fn references(
+        &self,
+        key: &DraftKey,
+    ) -> impl Iterator<Item = (&'a Range<usize>, &'a ComposerReference)> {
+        self.draft(key)
+            .into_iter()
+            .flat_map(|draft| draft.bindings().iter())
+            .filter_map(|binding| match &binding.kind {
+                BindingKind::Reference(target) => Some((&binding.span, target)),
+                _ => None,
+            })
+    }
+
+    pub(super) fn marked(&self, key: &DraftKey) -> MarkedText<'a> {
+        self.draft(key)
+            .map(|draft| MarkedText::new(draft.text(), draft.bindings()))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn presentation(
+        &self,
+        key: &DraftKey,
+    ) -> (std::borrow::Cow<'a, str>, usize, ComposerBindings) {
+        let marked = self.marked(key);
+        let cursor = marked.displayed(self.cursor(key.clone()));
+        let mut bindings = self.bindings(key.clone());
+        for binding in &mut bindings.bound {
+            binding.span = marked.span(&binding.span);
+        }
+        for error in &mut bindings.invalid {
+            *error = marked.span(error);
+        }
+        (marked.text, cursor, bindings)
+    }
+
+    fn bindings(&self, key: DraftKey) -> ComposerBindings {
         let Some(draft) = self.draft(&key) else {
             return ComposerBindings::default();
         };
@@ -615,13 +674,19 @@ impl ComposersMut<'_> {
     /// Pastes `text` where the draft's cursor stands. Where `collapse`
     /// is asked and the text is large, it goes in as a Collapsed
     /// Paste: the next `[Paste N: …]` label and a space, bound to the text.
-    pub(super) fn paste(&mut self, key: DraftKey, text: &str, collapse: bool) {
+    pub(super) fn paste(
+        &mut self,
+        key: DraftKey,
+        text: &str,
+        collapse: bool,
+        label: impl FnMut(&ComposerReference) -> String,
+    ) {
         self.edit(key, |draft, caret| {
             let range = caret.edited_range(draft);
             let end = if collapse && collapses(text) {
                 draft.insert_paste(range, text)
             } else {
-                draft.replace(range, text)
+                draft.paste_text(range, text, label)
             };
             caret.follow_edit(end);
         });
@@ -631,6 +696,18 @@ impl ComposersMut<'_> {
         self.edit(key, |draft, caret| {
             caret.follow_edit(draft.replace(range, text))
         })
+    }
+
+    pub(super) fn insert_reference(
+        &mut self,
+        key: DraftKey,
+        range: Range<usize>,
+        target: &ComposerReference,
+        label: &str,
+    ) {
+        self.edit(key, |draft, caret| {
+            caret.follow_edit(draft.insert_reference(range, target, label));
+        });
     }
 
     pub(super) fn insert_skill(

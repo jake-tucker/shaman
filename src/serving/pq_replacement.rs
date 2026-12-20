@@ -2172,6 +2172,7 @@ mod tests {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "heard old peer".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -2207,6 +2208,7 @@ mod tests {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "local target".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -2355,6 +2357,7 @@ mod tests {
                         prompt: InitialPrompt {
                             id: PromptId::new(),
                             text: "try bypass".to_owned(),
+                            references: Vec::new(),
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                         },

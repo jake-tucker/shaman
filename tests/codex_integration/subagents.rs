@@ -805,6 +805,7 @@ async fn prompts_arriving_during_native_continuation_interruption_each_get_a_tur
                     prompt: InitialPrompt {
                         id: prompt_id,
                         text: "Continue new work".into(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -823,6 +824,7 @@ async fn prompts_arriving_during_native_continuation_interruption_each_get_a_tur
                     prompt: InitialPrompt {
                         id: second_id,
                         text: "Then more work".into(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -917,6 +919,7 @@ async fn a_continuation_selection_failure_preserves_the_error_and_delivers_queue
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Continue new work".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -2621,6 +2624,7 @@ async fn a_send_after_a_restart_resumes_the_child_in_the_session_it_spawned_into
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Delegate the audit".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2655,6 +2659,7 @@ async fn a_send_after_a_restart_resumes_the_child_in_the_session_it_spawned_into
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Send the auditor back".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

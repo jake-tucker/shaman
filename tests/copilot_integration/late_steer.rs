@@ -118,6 +118,7 @@ async fn steer_late(live: &mut LiveTurn, text: &str) -> PromptId {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -233,6 +234,7 @@ async fn a_steer_copilot_takes_up_after_its_loop_went_idle_is_answered_in_the_tu
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Say CHARLIE".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

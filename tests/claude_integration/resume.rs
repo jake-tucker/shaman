@@ -580,6 +580,7 @@ async fn an_evicted_session_stops_its_claude_and_resumes_under_the_settings_in_f
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Open a conversation to leave idle".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -606,6 +607,7 @@ async fn an_evicted_session_stops_its_claude_and_resumes_under_the_settings_in_f
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Carry on after the eviction".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

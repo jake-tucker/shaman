@@ -34,7 +34,9 @@ use shaman_client_model::attachments::{
     too_many_attachments_message,
 };
 use shaman_client_model::draft::{DraftGeneration, DraftKey};
-use shaman_client_model::text_binding::{attachment_name, collapses, image_label, paste_label};
+use shaman_client_model::text_binding::{
+    attachment_name, collapses, image_label, paste_label, reference_paste,
+};
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{AttachmentDescriptor, AttachmentId, MAX_ATTACHMENT_BYTES, Outlook};
 
@@ -42,6 +44,7 @@ use super::completion::{AttachmentPillState, PillKind};
 use crate::os::DroppedFileRead;
 use crate::pictures::{PictureState, PictureStore};
 use crate::run::Ask;
+use crate::transcript::COPY_LINK;
 use crate::window::Window;
 
 /// Element key for the Attachment thumbnail tray at the head of `composer-box`.
@@ -702,8 +705,34 @@ impl Window {
                 self.insert_collapsed_paste(normalized);
                 return true;
             }
+            return self.insert_reference_paste(&normalized);
         }
         false
+    }
+
+    /// Keep the entire paste in one undo step. Let Rune handle plain text itself.
+    fn insert_reference_paste(&mut self, pasted: &str) -> bool {
+        let (written, references) = reference_paste(pasted, self.model.reference_labeler());
+        if references.is_empty() {
+            return false;
+        }
+        self.composer.undo_group(|edit| {
+            let mut offset = 0;
+            for reference in references {
+                let span = reference.span.range();
+                if offset < span.start {
+                    edit.insert(&written[offset..span.start]);
+                }
+                let id = self.composer_pills.register_reference(reference.target);
+                offset = span.end;
+                edit.insert_pill(id, &written[span]);
+            }
+            if offset < written.len() {
+                edit.insert(&written[offset..]);
+            }
+        });
+        self.composed();
+        true
     }
 
     /// Inserts `pasted` into the composer as an atomic Collapsed Paste pill
@@ -1121,13 +1150,20 @@ impl Window {
         let mut menu = PopupMenu::new();
         if kind == PillKind::Paste {
             menu = menu.item(PopupItem::new(EXPAND_PASTE_ITEM.0, EXPAND_PASTE_ITEM.1));
+        } else if kind == PillKind::Reference {
+            menu = menu.item(PopupItem::new(COPY_LINK.0, COPY_LINK.1));
         }
         menu = menu.item(PopupItem::new(REMOVE_PILL_ITEM.0, REMOVE_PILL_ITEM.1));
         let target_id = pill_id.to_owned();
         tx.popup_menu(
             menu,
             press,
-            move |window: &mut Window, picked, _| match picked {
+            move |window: &mut Window, picked, tx| match picked {
+                Some(id) if id == COPY_LINK.0 => {
+                    if let Some(target) = window.composer_pills.reference(&target_id) {
+                        window.services.clipboard.copy(tx, target.url.clone());
+                    }
+                }
                 Some(id) if id == EXPAND_PASTE_ITEM.0 => {
                     window.expand_paste_pill_by_id(&target_id);
                 }
@@ -1180,9 +1216,7 @@ impl Window {
             self.model.say(MOVE_BESIDE_PASTE_MESSAGE);
             return true;
         };
-        self.composer.set_selection(span.start, span.end);
-        self.composer.insert(&expanded);
-        self.composed();
+        self.expand_paste_at(span, &expanded);
         true
     }
 
@@ -1199,9 +1233,15 @@ impl Window {
         let Some(span) = self.pill_span(pill_id) else {
             return;
         };
+        self.expand_paste_at(span, &pasted);
+    }
+
+    fn expand_paste_at(&mut self, span: Range<usize>, pasted: &str) {
         self.composer.set_selection(span.start, span.end);
-        self.composer.insert(&pasted);
-        self.composed();
+        if !self.insert_reference_paste(pasted) {
+            self.composer.insert(pasted);
+            self.composed();
+        }
     }
 
     /// Removes the pill identified by `pill_id` from the composer (and, for an

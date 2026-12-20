@@ -37,6 +37,8 @@ pub struct WorkAsk {
 /// What an ask asks.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkRequest {
+    /// `POST /v1/composer/references`.
+    References(shaman_protocol::ReferenceSearchRequest),
     /// `POST /v1/git/working-tree-status`.
     WorkingTree { directory: PathBuf },
     /// `POST /v1/git/branch-pr-status`.
@@ -114,6 +116,7 @@ pub enum WorkRequest {
 /// What a Server answered, by what it was asked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkResponse {
+    References(shaman_protocol::ReferenceSearchResults),
     WorkingTree(Box<WorkingTreeStatus>),
     BranchPullRequest(Box<BranchPullRequestStatus>),
     Checks(PullRequestStatuses),

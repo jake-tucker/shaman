@@ -596,6 +596,7 @@ fn prompt(order: u64, text: &str, delivery: PromptDelivery) -> Prompt {
     Prompt {
         id: PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery,

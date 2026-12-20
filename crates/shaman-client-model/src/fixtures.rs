@@ -174,6 +174,7 @@ pub(crate) fn holding(
     next.prompts.push(shaman_protocol::Prompt {
         id: prompt.id,
         text: prompt.text.clone(),
+        references: prompt.references.clone(),
         skill_invocations: prompt.skill_invocations.clone(),
         attachments: prompt.attachments.clone(),
         delivery,
@@ -553,6 +554,7 @@ pub(crate) fn queued_prompt(text: &str, order: u64) -> shaman_protocol::Prompt {
     shaman_protocol::Prompt {
         id: shaman_protocol::PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: shaman_protocol::PromptDelivery::Queue,

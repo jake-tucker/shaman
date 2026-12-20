@@ -1863,6 +1863,7 @@ mod tests {
                 status: MessageStatus::Completed,
                 content: content.to_owned(),
                 model: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 pictures: Vec::new(),

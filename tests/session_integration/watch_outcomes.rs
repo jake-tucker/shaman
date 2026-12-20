@@ -123,6 +123,7 @@ async fn admit_prompt(descriptor: &RuntimeDescriptor, session_id: SessionId, tex
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

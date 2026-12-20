@@ -46,13 +46,13 @@ use shaman_client_model::{
 use crate::{
     protocol::{
         Activity, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
-        AttachmentId, CreateSessionRequest, EffectiveSettings, ListenerState, MAX_TITLE_CHARS,
-        MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId, QuestionnaireId, RelayState,
-        ResolveWorkspaceRequest, SessionErrorCode, SessionId, SessionListItem, SessionReference,
-        SessionSnapshot, SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog,
-        SkillCatalogRequest, TextSelectionCopy, UnreachableReason, UpdateAgentSelectionRequest,
-        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
-        settings::SettingChoiceSurface,
+        AttachmentId, ComposerReference, CreateSessionRequest, EffectiveSettings, ListenerState,
+        MAX_TITLE_CHARS, MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId,
+        QuestionnaireId, RelayState, ResolveWorkspaceRequest, SessionErrorCode, SessionId,
+        SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SettingsDiagnostic,
+        SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy, UnreachableReason,
+        UpdateAgentSelectionRequest, UsageMetricsBreakdown, UsageMetricsModelView, Workspace,
+        WorkspaceId, one_line_title, settings::SettingChoiceSurface,
     },
     terminal::{CellSize, GraphicsProtocol, TerminalFacts},
     theme::{Theme, ThemeCatalog},
@@ -545,6 +545,10 @@ pub struct TuiState {
     /// The cell the terminal last reported the pointer over, so motion that
     /// reports the cell it already stood on moves no focus.
     last_pointer: Option<Position>,
+    /// Only references painted in the transcript open a page. The composer
+    /// keeps a press for placing its cursor.
+    pub(super) transcript_references:
+        super::pointer_targets::PointerTargets<Arc<ComposerReference>>,
     click_interval: Duration,
     pub(super) text_selection: Cell<Option<TextSelection>>,
     pub(super) selection_frames: RefCell<Vec<SelectionFrame>>,
@@ -853,6 +857,7 @@ impl TuiState {
             left_press: None,
             last_click: None,
             last_pointer: None,
+            transcript_references: Default::default(),
             click_interval: CLICK_INTERVAL,
             text_selection: Cell::new(None),
             selection_frames: RefCell::new(Vec::new()),
@@ -1509,6 +1514,12 @@ impl TuiState {
     }
 
     pub(super) fn sync_composer_completion(&mut self) {
+        self.refresh_composer(true);
+    }
+
+    /// Paste and recall still need local bindings resolved, but the words
+    /// they put at the cursor must not launch a remote search.
+    fn refresh_composer(&mut self, search: bool) {
         let key = self.composer_key();
         if let DraftKey::Session(reference) = &key
             && let Some(directory) = self
@@ -1536,6 +1547,17 @@ impl TuiState {
         if issue_said.is_some() && self.model.composer_line() == issue_said.as_deref() {
             self.model
                 .set_composer_line(self.composers().skill_issue(key.clone()).map(str::to_owned));
+        }
+        if let Some((token, replacement)) = self.composers().reference_trigger(&key) {
+            self.composer_completion
+                .references(token, replacement, |token| {
+                    if search {
+                        self.model.reference_completions(token)
+                    } else {
+                        Vec::new()
+                    }
+                });
+            return;
         }
         let bound_skills = self.composers().valid_skill_ids(key.clone());
         let composers = Composers {
@@ -1718,17 +1740,15 @@ impl TuiState {
     /// Pastes `text` into the composer with the keys, as a Collapsed Paste
     /// where it is large and the reader has those on.
     fn paste_into_composer(&mut self, text: &str) {
-        let collapse = self.model.settings().composer.collapse_pastes;
-        self.edit_composer_without_completion(|composers, key| {
-            composers.paste(key, text, collapse);
-        });
+        self.paste_into_draft(self.composer_key(), text);
     }
 
     /// Pastes `text` into `draft` as a bracketed paste into it would.
     fn paste_into_draft(&mut self, draft: DraftKey, text: &str) {
         let collapse = self.model.settings().composer.collapse_pastes;
+        let label = self.model.reference_labeler();
         self.edit_draft_without_completion(draft, |composers, key| {
-            composers.paste(key, text, collapse);
+            composers.paste(key, text, collapse, label);
         });
     }
 
@@ -1844,7 +1864,7 @@ impl TuiState {
         let key = self.composer_key();
         edit(&mut self.composers_mut(), key);
         self.model.clear_composer_line();
-        self.sync_composer_completion();
+        self.refresh_composer(false);
         self.composer_completion.dismiss_active();
     }
 
@@ -3939,6 +3959,38 @@ impl TuiState {
             return surface == overlay;
         }
         !surface.is_overlay() && !self.overlay_owns_input()
+    }
+
+    fn can_hover_references(&self) -> bool {
+        (!self.transcript_references.is_empty()
+            || self
+                .composers()
+                .references(&self.composer_key())
+                .next()
+                .is_some())
+            && !self.overlay_owns_input()
+            && !self.reconnect_overlay_visible()
+            && self.top_selection_overlay().is_none()
+    }
+
+    fn reference_at(&self, position: Position) -> Option<Arc<ComposerReference>> {
+        if let Some(reference) = self.transcript_references.at(position) {
+            return Some(reference);
+        }
+        let key = self.composer_key();
+        let offset = self.composers().hit(key.clone(), position)?.offset;
+        self.composers()
+            .references(&key)
+            .find(|(span, _)| span.contains(&offset))
+            .map(|(_, target)| Arc::new(target.clone()))
+    }
+
+    pub(super) fn hovered_reference(&self) -> Option<(Position, Arc<ComposerReference>)> {
+        let position = self.last_pointer?;
+        if !self.can_hover_references() {
+            return None;
+        }
+        Some((position, self.reference_at(position)?))
     }
 
     /// Whether a surface opened over the main view holds the keys. These are
@@ -8680,6 +8732,25 @@ impl Application {
                 subject: SemanticSubject::ComposerCursor(target),
             });
         }
+        if let Some(target) = self.state.transcript_references.at(position)
+            && target.url == target.page()
+            && let Some(issue) = target.issue_ref()
+            && self
+                .state
+                .model
+                .access_in_view()
+                .allows(crate::protocol::PeerCapability::ForgeRead)
+        {
+            let origin = self.state.model.open_origin().clone();
+            self.invoke_semantic(SemanticCommandId::IssuesToggle)?;
+            if self.state.model.issues().is_open() {
+                self.state
+                    .model
+                    .issues_mut()
+                    .show_issue(shaman_client_model::issues::IssueAt::new(origin, &issue));
+                return Ok(ApplicationTransition::Continue);
+            }
+        }
         if let Some(target) = self.transcript_hyperlink(position) {
             return self.invoke_semantic(SemanticCommandId::HyperlinkOpen.on_hyperlink(target));
         }
@@ -9612,6 +9683,16 @@ impl Application {
                 let inserted = format!("{canonical} ");
                 self.state.edit_composer(|composers, key| {
                     composers.replace(key, replacement, &inserted);
+                });
+                Ok(ApplicationTransition::Continue)
+            }
+            CompletionConfirmation::InsertReference {
+                replacement,
+                target,
+            } => {
+                let label = self.state.model.reference_label(&target);
+                self.state.edit_composer(|composers, key| {
+                    composers.insert_reference(key, replacement, &target, &label);
                 });
                 Ok(ApplicationTransition::Continue)
             }
@@ -11486,6 +11567,8 @@ impl Application {
                 };
                 self.state.text_selection.set(None);
                 let key = self.state.composer_key();
+                let marked = self.state.composers().marked(&key);
+                let (anchor, focus) = (marked.written(anchor), marked.written(focus));
                 self.state.composers_mut().select(key, anchor, focus);
             }
             return;
@@ -14799,10 +14882,17 @@ impl Application {
     pub fn take_terminal_event(&mut self, event: InputEvent) -> Result<TerminalEventTaken> {
         if let InputEvent::Mouse(mouse) = &event {
             let position = Position::new(mouse.column, mouse.row);
-            let moved = self.state.last_pointer.replace(position) != Some(position);
+            let previous = self.state.last_pointer.replace(position);
             if mouse.kind == MouseEventKind::Moved {
+                let changed = previous != Some(position)
+                    && (self.point_at(position)
+                        || self.state.can_hover_references()
+                            && (self.state.reference_at(position).is_some()
+                                || previous.is_some_and(|previous| {
+                                    self.state.reference_at(previous).is_some()
+                                })));
                 return Ok(TerminalEventTaken {
-                    changed: moved && self.point_at(position),
+                    changed,
                     transition: ApplicationTransition::Continue,
                 });
             }
@@ -15478,6 +15568,8 @@ impl Application {
             };
         }
         if self.state.composer_completion.is_visible()
+            && !(self.state.composer_completion.enter_submits()
+                && matches!(&event, InputEvent::Key(key) if key.code == KeyCode::Enter))
             && let Some(command) = command_for_completion_event(event.clone())
         {
             return Some(command);
@@ -15655,11 +15747,10 @@ impl Application {
         self.state.origins_awaiting_grace()
     }
 
-    /// Whether a list that follows the pointer stands over the screen, which
-    /// is when the run loop asks the terminal to report the pointer's every
-    /// move rather than only its presses and drags.
+    /// Ask the terminal for pointer motion when a list follows it or
+    /// an issue or pull request can show more on hover.
     pub fn wants_pointer_motion(&self) -> bool {
-        self.state.pointer_list().is_some()
+        self.state.pointer_list().is_some() || self.state.can_hover_references()
     }
 
     /// Moves Row Focus onto the entry drawn under the pointer in the list the

@@ -125,6 +125,7 @@ fn creation(preparation: &PreparedCheckout, text: &str) -> CreateSessionRequest 
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: vec![],
             attachments: Vec::new(),
         },

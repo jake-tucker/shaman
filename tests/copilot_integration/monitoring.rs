@@ -515,6 +515,7 @@ async fn the_session_idle_copilot_held_back_for_a_background_shell_settles_no_la
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Carry on".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

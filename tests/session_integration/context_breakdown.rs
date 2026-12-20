@@ -361,6 +361,7 @@ async fn switching_to_another_model_clears_a_sessions_recorded_breakdown() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Second turn on another model".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

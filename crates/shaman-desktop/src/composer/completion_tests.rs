@@ -628,6 +628,7 @@ fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit
     idle.prompts.push(shaman_protocol::Prompt {
         id: prompt.id,
         text: prompt.text,
+        references: prompt.references,
         skill_invocations: prompt.skill_invocations,
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,
@@ -1024,6 +1025,7 @@ fn recalling_prompt_forward_from_history_does_not_open_completion_or_hijack_down
         idle.prompts.push(shaman_protocol::Prompt {
             id: prompt.id,
             text: prompt.text,
+            references: prompt.references,
             skill_invocations: prompt.skill_invocations,
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -1383,4 +1385,80 @@ fn short_window_keyboard_navigation_reveals_selection_while_pointer_move_does_no
         before, after,
         "moving the pointer over a partly-clipped row must not auto-scroll it"
     );
+}
+
+#[test]
+fn reference_suggestions_require_explicit_selection_and_enter_can_still_send_shorthand() {
+    use shaman_client_model::pull_request_work::{WorkAnswer, WorkRequest};
+
+    for choice in ["send", "down", "tab", "click", "escape"] {
+        let mut idle = session("Reference suggestions", 1, false);
+        let workspace = fixtures::workspace();
+        let repo = fixtures::in_a_repository(&workspace, &workspace, "main");
+        idle.session.workspace = repo.workspace;
+        idle.session.checkout = repo.checkout;
+        let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
+        let query = if choice == "send" { "#128" } else { "#" };
+        typed(&mut rt, &format!("Compare {query}"));
+        let ask = asked(&mut replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::Work(ask))
+                    if matches!(&ask.request, WorkRequest::References(request) if request.token == query) =>
+                {
+                    Some(ask)
+                }
+                _ => None,
+            })
+            .expect("look up references in this workspace");
+        let world =
+            fixtures::pr::World::new(shaman_protocol::SessionTimestamp(crate::testing::NOW));
+        hand(
+            &mut rt,
+            RuntimeEvent::Work(Box::new(WorkAnswer {
+                id: ask.id,
+                result: world.answer(&ask).unwrap(),
+            })),
+        );
+        settle(&mut rt);
+        let keys = completion_option_keys(&rt);
+        assert_eq!(keys.len(), if query == "#128" { 1 } else { 2 });
+        assert_eq!(active_descendant(&rt), Some(keys[0].clone()));
+        assert!(element(&rt, &keys[0]).label.unwrap().contains("Issue #128"));
+        match choice {
+            "down" => {
+                tap(&mut rt, Key::Down);
+                tap(&mut rt, Key::Enter);
+            }
+            "tab" => tap(&mut rt, Key::Tab),
+            "click" => press(&mut rt, &keys[1]),
+            "escape" => {
+                tap(&mut rt, Key::Escape);
+                typed(&mut rt, "128");
+                assert!(find(&rt, COMPLETION_PANEL_KEY).is_none());
+            }
+            _ => {}
+        }
+        tap(&mut rt, Key::Enter);
+        let requests = admitted(&mut replies);
+        let prompt = &requests[0].prompt;
+        match choice {
+            "send" | "escape" => {
+                assert!(prompt.references.is_empty());
+                assert_eq!(prompt.text, "Compare #128");
+            }
+            _ => {
+                assert_eq!(prompt.references.len(), 1);
+                assert_eq!(prompt.references[0].target.pull_request, choice != "tab");
+                assert_eq!(
+                    prompt.text,
+                    if choice == "tab" {
+                        "Compare #128 "
+                    } else {
+                        "Compare #142 "
+                    }
+                );
+            }
+        }
+    }
 }

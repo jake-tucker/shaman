@@ -309,6 +309,9 @@ pub(super) struct StyledSpan {
     pub(super) source: Option<super::markdown::copy::SourceRange>,
     /// A validated hyperlink carried by the cells this span paints.
     pub(super) target: Option<String>,
+    /// One chosen occurrence. A wrap shares it across rows so copying a
+    /// fragment takes its full destination exactly once.
+    pub(super) reference: Option<std::sync::Arc<crate::protocol::ComposerReference>>,
 }
 
 impl StyledSpan {
@@ -319,6 +322,7 @@ impl StyledSpan {
             chrome: false,
             source: None,
             target: None,
+            reference: None,
         }
     }
 
@@ -329,6 +333,7 @@ impl StyledSpan {
             chrome: true,
             source: None,
             target: None,
+            reference: None,
         }
     }
 
@@ -350,6 +355,7 @@ impl StyledSpan {
             chrome: self.chrome,
             source: self.source.as_ref().map(|source| source.slice(range)),
             target: self.target.clone(),
+            reference: self.reference.clone(),
         }
     }
 }

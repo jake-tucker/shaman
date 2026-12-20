@@ -140,6 +140,7 @@ async fn installed_codex_launches_runs_one_text_turn_and_shuts_down() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Reply with a short confirmation that the smoke test completed.".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -452,6 +453,7 @@ impl RecoveryFixture {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: initial_prompt.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -513,6 +515,7 @@ impl RecoveryFixture {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: prompt.to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -648,6 +651,7 @@ async fn a_moved_sessions_next_turn_resumes_its_thread_in_the_new_directory() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Begin where the work first was".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -676,6 +680,7 @@ async fn a_moved_sessions_next_turn_resumes_its_thread_in_the_new_directory() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Carry on where the work is now".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

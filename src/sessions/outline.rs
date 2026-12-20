@@ -66,11 +66,13 @@ fn outlined(snapshot: &SessionSnapshot) -> SessionSnapshot {
     for message in &mut outlined.messages {
         message.content.clear();
         message.skill_invocations.clear();
+        message.references.clear();
         message.attachments.clear();
     }
     for prompt in &mut outlined.prompts {
         prompt.text.clear();
         prompt.skill_invocations.clear();
+        prompt.references.clear();
         prompt.attachments.clear();
     }
     outlined.activities.retain_mut(|activity| match activity {

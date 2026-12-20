@@ -326,6 +326,7 @@ async fn a_message_cut_off_by_an_interrupt_keeps_its_pictures_and_a_prompts_path
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Look at ![asked](docs/asked.png) and `docs/asked.png`".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

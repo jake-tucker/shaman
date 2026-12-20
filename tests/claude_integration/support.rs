@@ -981,6 +981,7 @@ pub async fn opened_session_in(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1123,6 +1124,7 @@ impl LiveTurn {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: prompt.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1290,6 +1292,7 @@ impl DurableSession {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Open a durable Claude conversation".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1373,6 +1376,7 @@ impl DurableSession {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: prompt.to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },

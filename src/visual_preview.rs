@@ -2284,6 +2284,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Draw latency chart".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -2573,6 +2574,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Draw chart with bundled library".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

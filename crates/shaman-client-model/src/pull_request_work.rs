@@ -139,6 +139,7 @@ pub enum WorkOutcome {
 /// What an ask not yet answered is for.
 #[derive(Clone, Debug)]
 enum Pending {
+    References,
     Tree(WorktreeAt),
     /// A branch's pull request, of one of the Server's.
     Branch(Outlook),
@@ -165,12 +166,22 @@ enum Pending {
     },
 }
 
+#[derive(Clone, Debug)]
+struct ReferenceSearch {
+    origin: Outlook,
+    request: shaman_protocol::ReferenceSearchRequest,
+    id: u64,
+    primary: Option<(String, String)>,
+    entries: Vec<shaman_protocol::ComposerReference>,
+}
+
 /// The work on pull requests, as it stands.
 #[derive(Clone, Debug, Default)]
 pub struct PullRequestWork {
     now: u64,
     /// How many asks have been made, which numbers the next.
     asked: u64,
+    references: Option<ReferenceSearch>,
     asks: Vec<WorkAsk>,
     pending: BTreeMap<u64, Pending>,
     /// Where the reader stands.
@@ -306,6 +317,54 @@ impl PullRequestWork {
         std::mem::take(&mut self.statuses_wanted)
     }
 
+    pub(crate) fn forget_references(&mut self) {
+        if let Some(previous) = self.references.take() {
+            self.pending.remove(&previous.id);
+            self.asks.retain(|ask| ask.id != previous.id);
+        }
+    }
+
+    pub(crate) fn reference_primary(
+        &self,
+        origin: &Outlook,
+        workspace: &shaman_protocol::WorkspaceId,
+    ) -> Option<(String, String)> {
+        self.references
+            .as_ref()
+            .filter(|search| &search.origin == origin && &search.request.workspace_id == workspace)?
+            .primary
+            .clone()
+    }
+
+    pub(crate) fn reference_completions(
+        &mut self,
+        origin: Outlook,
+        request: shaman_protocol::ReferenceSearchRequest,
+    ) -> Vec<shaman_protocol::ComposerReference> {
+        // Re-reading after any answer, even a failure, must not start another search.
+        if let Some(search) = &self.references
+            && search.origin == origin
+            && search.request == request
+        {
+            return search.entries.clone();
+        }
+        let primary = self.reference_primary(&origin, &request.workspace_id);
+        self.forget_references();
+        let id = self.ask(
+            &origin,
+            Pending::References,
+            WorkRequest::References(request.clone()),
+        );
+        self.references = Some(ReferenceSearch {
+            origin,
+            request,
+            id,
+            primary,
+            entries: vec![],
+        });
+        vec![]
+    }
+
     fn ask(&mut self, origin: &Outlook, pending: Pending, request: WorkRequest) -> u64 {
         self.asked += 1;
         self.pending.insert(self.asked, pending);
@@ -328,6 +387,25 @@ impl PullRequestWork {
         let WorkAnswer { id, result } = answer;
         let pending = self.pending.remove(&id)?;
         match pending {
+            Pending::References => {
+                if let Some(search) = &mut self.references
+                    && let Ok(WorkResponse::References(results)) = result
+                {
+                    search.primary = Some((results.host, results.repository));
+                    search.entries = results
+                        .entries
+                        .into_iter()
+                        .filter(|entry| entry.matches_destination())
+                        .take(crate::completion::AUTOCOMPLETE_LIMIT)
+                        .map(|mut entry| {
+                            use crate::issues::plain::one_line_within;
+                            entry.title = entry.title.as_deref().map(|s| one_line_within(s, 512));
+                            entry.state = entry.state.as_deref().map(|s| one_line_within(s, 32));
+                            entry
+                        })
+                        .collect();
+                }
+            }
             Pending::Tree(at) => self.take_tree(id, &at, result),
             Pending::Branch(origin) => {
                 if let Ok(WorkResponse::BranchPullRequest(status)) = result {
@@ -386,6 +464,7 @@ impl PullRequestWork {
         // Settling one may have asked for another, which nobody carries out.
         self.asks.clear();
         self.pending.clear();
+        self.forget_references();
         self.statuses_wanted.clear();
         self.forget_owed_trees();
         self.forget_owed_links();
@@ -396,6 +475,13 @@ impl PullRequestWork {
     /// Forgets what was read through a Server `kept` does not pick out, as one
     /// no longer paired, and closes what stood open on it.
     pub fn keep_origins(&mut self, kept: impl Fn(&Outlook) -> bool) {
+        if self
+            .references
+            .as_ref()
+            .is_some_and(|search| !kept(&search.origin))
+        {
+            self.forget_references();
+        }
         self.trees.retain(|at, _| kept(&at.origin));
         self.branches.retain(|(origin, _, _), _| kept(origin));
         self.checks.retain(|(origin, _), _| kept(origin));
@@ -429,6 +515,9 @@ impl PullRequestWork {
                     (at, held)
                 })
                 .collect();
+        }
+        if let Some(search) = &mut self.references {
+            renames.apply_origin(&mut search.origin);
         }
         rekey(&mut self.trees, renames);
         rekey(&mut self.drafts, renames);
@@ -495,7 +584,10 @@ impl PullRequestWork {
                 | Pending::WatchWorkflow(session) => {
                     renames.apply_reference(session);
                 }
-                Pending::Worktrees | Pending::CheckoutFound | Pending::Watches => {}
+                Pending::References
+                | Pending::Worktrees
+                | Pending::CheckoutFound
+                | Pending::Watches => {}
             }
         }
     }

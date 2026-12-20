@@ -3,8 +3,9 @@
 //! Worktree it is of, and what a header and a listed Session's row say of it.
 
 use shaman_protocol::{
-    CheckoutAssociation, GitStackedAction, Outlook, PullRequestWatchUntil, SessionPullRequestLink,
-    SessionReference, SessionSummary, SessionTimestamp,
+    CheckoutAssociation, ComposerReference, GitStackedAction, Outlook, PullRequestLinkSource,
+    PullRequestWatchUntil, ReferenceSearchRequest, SessionPullRequestLink, SessionReference,
+    SessionSummary, SessionTimestamp, WorkspaceId,
     settings::{SCHEMA, keys},
 };
 
@@ -101,6 +102,61 @@ impl ClientModel {
     /// links take them from [`Self::shown_links`].
     pub fn work_mut(&mut self) -> &mut PullRequestWork {
         &mut self.pull_request_work
+    }
+
+    fn reference_workspace(&self) -> Option<(&Outlook, &WorkspaceId)> {
+        if let Some(snapshot) = self.open.snapshot() {
+            return Some((
+                &self.open.reference()?.origin,
+                &snapshot.session.workspace.id,
+            ));
+        }
+        if self.open.route().is_some() || self.provisional().is_some() {
+            return None;
+        }
+        Some((&self.outlook, &self.landing.workspace().id))
+    }
+
+    /// Read suggestions for the current token, asking once when it changes.
+    pub fn reference_completions(&mut self, token: &str) -> Vec<ComposerReference> {
+        let Some((origin, workspace)) = self.reference_workspace() else {
+            return vec![];
+        };
+        if !self
+            .access_on(origin)
+            .allows(shaman_protocol::PeerCapability::ForgeRead)
+        {
+            self.pull_request_work.forget_references();
+            return vec![];
+        }
+        let request = ReferenceSearchRequest {
+            workspace_id: workspace.clone(),
+            token: token.to_owned(),
+        };
+        let origin = origin.clone();
+        self.pull_request_work
+            .reference_completions(origin, request)
+    }
+
+    pub fn reference_label(&self, target: &ComposerReference) -> String {
+        self.reference_labeler()(target)
+    }
+
+    /// Own the primary repository so paste can borrow the draft mutably.
+    pub fn reference_labeler(&self) -> impl Fn(&ComposerReference) -> String + use<> {
+        let primary = self.reference_workspace().and_then(|(origin, workspace)| {
+            self.pull_request_work.reference_primary(origin, workspace)
+        });
+        move |target| {
+            if primary.as_ref().is_some_and(|(host, repo)| {
+                host.eq_ignore_ascii_case(&target.host)
+                    && repo.eq_ignore_ascii_case(&target.repository)
+            }) {
+                format!("#{}", target.number)
+            } else {
+                target.label()
+            }
+        }
     }
 
     fn workplace_of(
@@ -459,14 +515,24 @@ impl ClientModel {
             self.say_refusal(Self::links_refusal);
             return false;
         };
-        let watched = primary_pull_request(&links.pull_requests)
+        let primary = primary_pull_request(&links.pull_requests);
+        let watched = primary
+            .filter(|link| link.watch.is_some() || link.source != PullRequestLinkSource::Referenced)
             .map(|link| link.pull_request.clone())
             .or_else(|| {
                 let place = self.workplace()?;
                 let held = self.pull_request_work.branch_pull_request(&place.at)?;
                 Some(held.pull_request.clone())
+            })
+            .or_else(|| match links.pull_requests.as_slice() {
+                [only] => Some(only.pull_request.clone()),
+                _ => None,
             });
         let Some(watched) = watched else {
+            if !links.pull_requests.is_empty() {
+                self.say("Several pull requests were referenced — choose one to watch in /links");
+                return false;
+            }
             self.say(
                 "No pull request is linked to watch — link one with /links, or open one with /pr",
             );

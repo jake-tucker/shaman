@@ -824,6 +824,7 @@ fn sent_prompt_attachment_renders_thumbnail_in_bubble_and_opens_viewer() {
         status: MessageStatus::Completed,
         model: None,
         truncated: false,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: submitted.attachments.clone(),
         pictures: Vec::new(),
@@ -900,6 +901,7 @@ fn recalled_prompt_attachments_checked_with_server_and_demoted_when_missing() {
     snapshot.prompts.push(shaman_protocol::Prompt {
         id: prompt.id,
         text: prompt.text,
+        references: prompt.references,
         skill_invocations: prompt.skill_invocations,
         attachments: prompt.attachments,
         delivery: request.delivery,
@@ -1711,4 +1713,95 @@ fn a_landing_turned_to_a_provider_taking_no_images_keeps_its_image_under_a_stand
     choose_for_landing(&mut rt, "codex");
     assert_ne!(said_by(&rt, "composer-line").as_deref(), Some(warning));
     assert!(rt.state.composer.text.contains("[Image 1]"));
+}
+
+#[test]
+fn pasted_reference_copies_the_deep_link_and_undo_restores_its_identity_after_backspace() {
+    let (mut rt, mut replies, _) = open_session(&idle_session("Pasted reference"), Platform::Mac);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let url = "https://github.com/other/tools/pull/123#discussion_r789";
+    rt.paste(format!("compare #123 with {url}"));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "compare #123 with other/tools#123");
+    assert_eq!(rt.state.composer.pills().count(), 1);
+    rt.key(key_event(Key::Backspace, BARE));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "compare #123 with ");
+    rt.key(primary_chord(Platform::Mac, 'z'));
+    settle(&mut rt);
+    rt.key(primary_chord(Platform::Mac, 'a'));
+    rt.frame(0.0);
+    rt.key(primary_chord(Platform::Mac, 'c'));
+    rt.frame(0.0);
+    assert_eq!(
+        clipboard.content().unwrap().text(),
+        format!("compare #123 with {url}")
+    );
+
+    rt.key(key_event(Key::Enter, BARE));
+    settle(&mut rt);
+    let prompt = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt { request, .. }) => Some(request.prompt),
+            _ => None,
+        })
+        .expect("prompt submitted");
+    assert_eq!(prompt.references.len(), 1);
+    assert_eq!(prompt.references[0].target.url, url);
+    assert_eq!(
+        prompt.references[0].span.range().start,
+        "compare #123 with ".len()
+    );
+}
+
+#[test]
+fn expanding_a_collapsed_paste_restores_each_reference_and_keeps_code_literal() {
+    let (mut rt, mut replies, _) =
+        open_session(&idle_session("Collapsed references"), Platform::Mac);
+    let pasted = "> https://github.com/other/tools/issues/3\n- https://github.com/other/tools/pull/6\n`https://github.com/other/tools/issues/7`";
+    rt.paste(pasted);
+    settle(&mut rt);
+    assert!(rt.state.composer.text.contains("2 references"));
+    rt.key(primary_chord(Platform::Mac, 'e'));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.composer.text,
+        "> other/tools#3\n- other/tools#6\n`https://github.com/other/tools/issues/7` "
+    );
+    assert_eq!(rt.state.composer.pills().count(), 2);
+    rt.key(primary_chord(Platform::Mac, 'z'));
+    settle(&mut rt);
+    assert!(rt.state.composer.text.contains("2 references"));
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    let prompt = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt { request, .. }) => Some(request.prompt),
+            _ => None,
+        })
+        .expect("prompt submitted");
+    assert_eq!(prompt.references.len(), 2);
+    assert_eq!(prompt.references[0].target.number, 3);
+    assert_eq!(prompt.references[1].target.number, 6);
+}
+
+#[test]
+fn copying_a_reference_from_its_pill_menu_keeps_the_fragment_and_draft_intact() {
+    let (mut rt, _, recorded) = open_session(&idle_session("Copy link"), Platform::Mac);
+    let url = "https://github.com/other/tools/issues/123#issuecomment-45";
+    rt.paste(url);
+    settle(&mut rt);
+    let (x, y) = pill_center_in_composer(&rt);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(popup_titles(&rt), ["Copy link", "Remove"]);
+    rt.resolve_popup(Some(crate::transcript::COPY_LINK.0))
+        .unwrap();
+    rt.frame(0.0);
+    assert_eq!(recorded.copied.borrow().as_slice(), [url]);
+    assert_eq!(rt.state.composer.text, "other/tools#123");
 }

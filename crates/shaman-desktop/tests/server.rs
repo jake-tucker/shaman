@@ -1134,6 +1134,7 @@ fn killing_the_server_under_an_open_session_recovers_and_stays_in_it() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Survive a killed server".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1647,6 +1648,7 @@ printf '%s' "$mark"
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Survive a server restart".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

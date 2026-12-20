@@ -1929,6 +1929,7 @@ fn prompt_history_walks_multi_entry_and_multiline_history_without_losing_a_draft
     snapshot.prompts.push(shaman::protocol::Prompt {
         id: request.prompt.id,
         text: request.prompt.text.clone(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: request.delivery,

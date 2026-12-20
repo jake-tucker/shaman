@@ -129,6 +129,7 @@ fn a_working_turn_of_a_provider_taking_no_steer_queues_what_return_sends_and_off
     let queued = shaman_protocol::Prompt {
         id: shaman_protocol::PromptId::new(),
         text: "Waiting already".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,

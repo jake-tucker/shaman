@@ -117,6 +117,7 @@ fn creation(
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments,
         },
@@ -141,6 +142,7 @@ async fn admit(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments,
             },
@@ -938,6 +940,7 @@ async fn prompts_whose_attachment_bindings_cannot_stand_are_refused() {
                 prompt: InitialPrompt {
                     id: ten.id,
                     text: crowded.clone(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments,
                 },

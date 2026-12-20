@@ -60,6 +60,7 @@ async fn agent_selection_changes_do_not_rewrite_an_active_turn_identity() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep this Turn on its effective Agent".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -212,6 +213,7 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Use the existing default".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -286,6 +288,7 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Reuse my remembered selection".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -350,6 +353,7 @@ async fn agent_selection_commands_are_idempotent_and_converge_across_clients() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Wait for a selected Turn".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -562,6 +566,7 @@ async fn rapid_reasoning_cycles_serialize_coalesce_and_converge_across_clients()
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Cycle Reasoning Effort rapidly".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -781,6 +786,7 @@ async fn concurrent_clients_converge_in_server_acceptance_order() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Wait while clients select concurrently".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -895,6 +901,7 @@ async fn turn_boundaries_capture_the_latest_selection_while_steers_keep_the_acti
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Begin on A".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -933,6 +940,7 @@ async fn turn_boundaries_capture_the_latest_selection_while_steers_keep_the_acti
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Steer the A Turn".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -951,6 +959,7 @@ async fn turn_boundaries_capture_the_latest_selection_while_steers_keep_the_acti
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Queue a new Turn".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1044,6 +1053,7 @@ async fn provider_effective_selection_reconciles_the_active_turn_with_visible_ac
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Use the selected Model".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1184,6 +1194,7 @@ async fn rejected_selection_fails_visibly_and_prepares_a_fresh_prompt_for_retry(
             prompt: InitialPrompt {
                 id: original_prompt_id,
                 text: "$retry deliberately".to_owned(),
+                references: Vec::new(),
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },

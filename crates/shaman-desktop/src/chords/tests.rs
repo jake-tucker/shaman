@@ -938,6 +938,7 @@ fn esc_follows_the_specs_exact_six_step_order_never_clears_draft_and_never_leave
         snap.prompts = vec![Prompt {
             id: PromptId::new(),
             text: "Queued follow-up".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,
@@ -1548,6 +1549,7 @@ fn shift_tab_from_composer_reaches_queued_prompts_and_esc_returns_to_composer() 
             Prompt {
                 id: first_id,
                 text: "First queued".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 delivery: PromptDelivery::Queue,
@@ -1561,6 +1563,7 @@ fn shift_tab_from_composer_reaches_queued_prompts_and_esc_returns_to_composer() 
             Prompt {
                 id: second_id,
                 text: "Second queued".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 delivery: PromptDelivery::Queue,
@@ -1762,6 +1765,7 @@ fn subagent_picker_to_queued_prompts_via_shift_tab_and_command_closes_picker_and
             Prompt {
                 id: first_id,
                 text: "First queued".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 delivery: PromptDelivery::Queue,
@@ -1775,6 +1779,7 @@ fn subagent_picker_to_queued_prompts_via_shift_tab_and_command_closes_picker_and
             Prompt {
                 id: second_id,
                 text: "Second queued".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 delivery: PromptDelivery::Queue,

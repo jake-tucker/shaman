@@ -414,6 +414,7 @@ async fn metered_session_with_pricing(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -521,6 +522,7 @@ async fn codex_cumulative_readings_become_per_turn_deltas_priced_from_the_rate_t
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Meter another Turn".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -598,6 +600,7 @@ async fn a_reading_no_turn_is_waiting_on_sets_where_the_next_turn_measures_from(
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Meter after the replay".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -929,6 +932,7 @@ async fn a_settled_turns_late_reading_does_not_truncate_the_turn_now_running() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Meter through a straggler".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1005,6 +1009,7 @@ async fn usage_survives_a_restart_and_the_reattach_replay_is_not_counted_again()
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Meter after the restart".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

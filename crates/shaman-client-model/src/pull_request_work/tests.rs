@@ -3017,3 +3017,42 @@ fn checked_out_it_begins_a_session_where_its_reader_waits_and_is_only_said_where
         "The branch is checked out in the main worktree"
     );
 }
+
+#[test]
+fn explicitly_linking_referenced_items_requests_manual_links() {
+    let mut links = links(vec![link(142)]);
+    links.pull_requests[0].source = PullRequestLinkSource::Referenced;
+    links.issues[0].source = IssueLinkSource::Referenced;
+
+    let mut work = work();
+    work.open_links(&links);
+    work.open_link_form();
+    work.set_text(named(142).page());
+    work.submit_link(&links);
+    assert!(
+        matches!(asked(&mut work,is_links).request, WorkRequest::LinkPullRequest {request,..} if request.source == PullRequestLinkSource::Manual)
+    );
+
+    let mut issue_work = PullRequestWork::default();
+    issue_work.open_links(&links);
+    issue_work.open_link_form();
+    issue_work.set_text(links.issues[0].url.clone());
+    issue_work.submit_link(&links);
+    let lookup = asked(&mut issue_work, |request| {
+        matches!(request, WorkRequest::ResolveIssueUrl(_))
+    });
+    answer_with(
+        &mut issue_work,
+        &links,
+        &lookup,
+        WorkResponse::IssueUrl(Box::new(shaman_protocol::ResolvedIssueUrl {
+            issue: issue("7"),
+            display_key: "#7".into(),
+            writable: true,
+            workspace_ids: vec![links.workspace.clone()],
+        })),
+    );
+    assert!(
+        matches!(asked(&mut issue_work,is_links).request, WorkRequest::LinkIssue {request,..} if request.source == IssueLinkSource::Manual)
+    );
+}

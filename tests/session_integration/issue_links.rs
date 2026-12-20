@@ -35,6 +35,8 @@ use shaman::{
 };
 use tokio::time::timeout;
 
+mod references;
+
 const PROVIDER: &str = "controlled";
 const MODEL: &str = "controlled-default";
 
@@ -49,6 +51,7 @@ fn prompt(text: &str) -> InitialPrompt {
     InitialPrompt {
         id: PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     }
@@ -197,6 +200,16 @@ impl Begun {
         text: &str,
         issues: Vec<IssueLinkRequest>,
     ) -> Self {
+        Self::starting(fake, channel, prompt(text), issues, Vec::new()).await
+    }
+
+    async fn starting(
+        fake: FakeGithub,
+        channel: &'static str,
+        initial: InitialPrompt,
+        issues: Vec<IssueLinkRequest>,
+        linked_pull_requests: Vec<shaman::protocol::SessionPullRequestLink>,
+    ) -> Self {
         let timings = on_forge(github_at(&fake));
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let home = tempfile::tempdir().expect("create the Server's home");
@@ -211,13 +224,13 @@ impl Begun {
         let client = connected_client(state_dir.path(), channel).await;
         let created = client
             .create_session(CreateSessionRequest {
-                linked_pull_requests: Vec::new(),
+                linked_pull_requests,
                 linked_issues: issues,
                 session_id: None,
                 preparation_id: None,
                 agent_selection: Some(hosted_selection(PROVIDER, MODEL)),
                 execution_directory: ExecutionDirectory { path: origin },
-                prompt: prompt(text),
+                prompt: initial,
                 approval_posture: None,
             })
             .await

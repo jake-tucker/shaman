@@ -197,6 +197,7 @@ fn a_queued_prompt_another_client_wrote_shows_as_the_server_reports_it() {
     let theirs = InitialPrompt {
         id: shaman_protocol::PromptId::new(),
         text: "Written elsewhere".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };

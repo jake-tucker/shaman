@@ -107,7 +107,18 @@ impl SessionStore {
         let now = state.next_timestamp();
         let held = state.linked_pull_requests(session_id)?;
         link.linked_at = now;
-        let links = with_link(held.clone(), link)?;
+        // Only an explicit link promotes a reference. Starting a watch also
+        // uses with_link, but must leave a link already there as it was.
+        let mut links = held.clone();
+        if link.source == PullRequestLinkSource::Manual
+            && let Some(reference) = links.iter_mut().find(|held| {
+                held.source == PullRequestLinkSource::Referenced
+                    && held.pull_request.same_as(&link.pull_request)
+            })
+        {
+            reference.source = PullRequestLinkSource::Manual;
+        }
+        let links = with_link(links, link)?;
         if links == held {
             return Ok(links);
         }
@@ -344,10 +355,6 @@ impl super::SessionStoreState {
                 SessionChange::LinkedPullRequestsChanged {
                     linked_pull_requests: links.clone(),
                 },
-                SessionCatalogChange::LinkedPullRequestsChanged {
-                    session_id,
-                    linked_pull_requests: links.clone(),
-                },
             )
             .map_err(|error| {
                 tracing::warn!(%session_id, "pull request links could not be recorded: {error:#}");
@@ -515,6 +522,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Work on PR #7: Fix it".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

@@ -169,6 +169,7 @@ fn open_session_state_transitions_announce_working_finished_failed_and_stopped_p
                 content: "Streaming reply".to_owned(),
                 status: MessageStatus::Streaming,
                 author: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 model: None,
@@ -276,6 +277,7 @@ fn intervention_arrivals_in_open_session_announce_assertively_and_never_repeat()
                 content: "Waiting".to_owned(),
                 status: MessageStatus::Completed,
                 author: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 model: None,
@@ -341,6 +343,7 @@ fn newly_created_session_announces_working_once() {
     created.prompts.push(Prompt {
         id: prompt_id,
         text: "Hello".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,

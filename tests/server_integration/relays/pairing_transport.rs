@@ -212,6 +212,7 @@ fn new_session(workspace: &Path, text: &str) -> CreateSessionRequest {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -375,6 +376,7 @@ async fn read_and_act(commands: &SessionCommands, provider: &mut ControlledProvi
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Then the tests".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -555,6 +557,7 @@ async fn a_session_is_read_live_over_a_pairing_with_compression_on_and_off() {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "Then the tests".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -1484,6 +1487,7 @@ async fn exact_request_session_creation_repeats_without_duplicating_state_over_r
         prompt: InitialPrompt {
             id: prompt_id,
             text: "exact request idempotency".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -1578,6 +1582,7 @@ async fn exact_request_session_creation_repeats_without_duplicating_state_over_r
                 prompt: InitialPrompt {
                     id: extra_prompt_id,
                     text: "lost prompt reply".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

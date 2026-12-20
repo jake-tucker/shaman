@@ -1084,6 +1084,7 @@ impl PromptRow {
             "Prompt payload",
             &StoredPromptPayload {
                 text: Cow::Borrowed(&prompt.text),
+                references: Cow::Borrowed(&prompt.references),
                 skill_invocations: stored_skill_invocations(&prompt.skill_invocations),
                 attachments: Cow::Borrowed(&prompt.attachments),
                 delivery: prompt.delivery,
@@ -1102,6 +1103,7 @@ impl PromptRow {
         Ok(Prompt {
             id: parse_id(&self.id, "Prompt ID", PromptId::from_uuid)?,
             text: payload.text.into_owned(),
+            references: payload.references.into_owned(),
             skill_invocations: skill_invocations(payload.skill_invocations),
             attachments: payload.attachments.into_owned(),
             delivery: payload.delivery,
@@ -1222,6 +1224,7 @@ impl MessageRow {
                 status: message.status,
                 content: Cow::Borrowed(&message.content),
                 model: message.model.clone(),
+                references: Cow::Borrowed(&message.references),
                 skill_invocations: stored_skill_invocations(&message.skill_invocations),
                 attachments: Cow::Borrowed(&message.attachments),
                 pictures: Cow::Borrowed(&message.pictures),
@@ -1242,6 +1245,7 @@ impl MessageRow {
                 status: payload.status,
                 content: payload.content.into_owned(),
                 model: payload.model,
+                references: payload.references.into_owned(),
                 skill_invocations: skill_invocations(payload.skill_invocations),
                 attachments: payload.attachments.into_owned(),
                 pictures: payload.pictures.into_owned(),
@@ -1531,6 +1535,8 @@ impl From<StoredModelOptionValue> for ModelOptionValue {
 struct StoredPromptPayload<'a> {
     text: Cow<'a, str>,
     skill_invocations: Vec<StoredSkillInvocation>,
+    #[serde(default, skip_serializing_if = "no_references")]
+    references: Cow<'a, [crate::protocol::ReferenceBinding]>,
     /// Absent when the Prompt binds none.
     #[serde(default, skip_serializing_if = "binds_none")]
     attachments: Cow<'a, [AttachmentBinding]>,
@@ -1655,6 +1661,10 @@ fn stored_skill_invocations(invocations: &[SkillInvocation]) -> Vec<StoredSkillI
     invocations.iter().cloned().map(Into::into).collect()
 }
 
+fn no_references(references: &[crate::protocol::ReferenceBinding]) -> bool {
+    references.is_empty()
+}
+
 fn binds_none(attachments: &[AttachmentBinding]) -> bool {
     attachments.is_empty()
 }
@@ -1695,6 +1705,8 @@ struct StoredMessagePayload<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<crate::protocol::ModelAttribution>,
     skill_invocations: Vec<StoredSkillInvocation>,
+    #[serde(default, skip_serializing_if = "no_references")]
+    references: Cow<'a, [crate::protocol::ReferenceBinding]>,
     /// Absent when the Message binds none.
     #[serde(default, skip_serializing_if = "binds_none")]
     attachments: Cow<'a, [AttachmentBinding]>,
@@ -2437,6 +2449,7 @@ mod tests {
         let withdrawn = Prompt {
             id: PromptId::new(),
             text: "Now the lexer".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -2497,6 +2510,7 @@ mod tests {
         let prompt = Prompt {
             id: PromptId::new(),
             text: "Pick this back up".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,
@@ -2517,6 +2531,7 @@ mod tests {
             status: MessageStatus::Completed,
             content: prompt.text.clone(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),

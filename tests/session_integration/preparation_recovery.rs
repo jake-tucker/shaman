@@ -341,6 +341,7 @@ async fn persisted_initial_session_shell_resumes_original_prompt_once_after_rest
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Unrelated history".into(),
+                references: Vec::new(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },

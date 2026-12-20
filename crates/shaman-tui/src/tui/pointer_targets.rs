@@ -26,6 +26,10 @@ impl<K> Default for PointerTargets<K> {
 }
 
 impl<K: Clone> PointerTargets<K> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.drawn.borrow().is_empty()
+    }
+
     /// Gives up what the last frame drew.
     pub(super) fn forget(&self) {
         self.drawn.borrow_mut().clear();

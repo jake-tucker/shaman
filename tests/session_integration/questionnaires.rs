@@ -1225,6 +1225,7 @@ async fn restart_requires_a_genuinely_reissued_live_request_and_does_not_revive_
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Start".into(),
+                references: Vec::new(),
                 skill_invocations: vec![],
                 attachments: Vec::new(),
             },
@@ -1338,6 +1339,7 @@ async fn restart_requires_a_genuinely_reissued_live_request_and_does_not_revive_
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Resume".into(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },

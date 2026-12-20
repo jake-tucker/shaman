@@ -243,6 +243,7 @@ pub(crate) fn say(
         status,
         content: content.to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         truncated: false,

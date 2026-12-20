@@ -131,6 +131,7 @@ async fn the_next_turn_adopts_the_sessions_current_permission_posture() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "First".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -158,6 +159,7 @@ async fn the_next_turn_adopts_the_sessions_current_permission_posture() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Second".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -922,6 +924,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Start under allowAll".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -985,6 +988,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Second turn after restart".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1022,6 +1026,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Third turn after reset".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1084,6 +1089,7 @@ async fn copilot_server_refuses_mismatched_or_unknown_posture_without_creating_a
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Should be refused".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1564,6 +1570,7 @@ async fn kept_write_approval_is_not_stored_and_asks_again_after_restart() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "First turn".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1612,6 +1619,7 @@ async fn kept_write_approval_is_not_stored_and_asks_again_after_restart() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Second turn after restart".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

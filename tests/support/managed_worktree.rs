@@ -63,6 +63,7 @@ pub fn creation(plan: &PreparedCheckout) -> CreateSessionRequest {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Work from this prepared root".to_owned(),
+            references: Vec::new(),
             skill_invocations: vec![],
             attachments: Vec::new(),
         },
@@ -102,6 +103,7 @@ pub async fn recover(client: &ManagedClient, session: SessionId, checkout: &Path
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Resume after Worktree recovery".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },

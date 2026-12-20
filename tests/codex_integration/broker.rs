@@ -139,6 +139,7 @@ impl ResumedThread {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Which Providers could you delegate to?".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -158,6 +159,7 @@ impl ResumedThread {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "And now?".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -448,6 +450,7 @@ async fn first_thread_start(channel: &str, sidekick: bool) -> (Value, Vec<String
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "What is going on across my work?".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -712,6 +715,7 @@ async fn a_codex_subagent_of_a_claude_session_set_to_bypass_permissions_starts_i
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Hand the Codex seam to a Codex Agent".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -844,6 +848,7 @@ async fn a_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_parent() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Delegate the survey".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -967,6 +972,7 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Get the auth suite fixed".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1006,6 +1012,7 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Look over the auth suite".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1140,6 +1147,7 @@ async fn a_report_reaching_a_working_parent_leaves_as_a_turn_steer_pinned_to_its
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Delegate the survey".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1374,6 +1382,7 @@ impl NativeCodexChild {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Map the crates".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

@@ -24,6 +24,7 @@ fn message(turn_id: TurnId, role: MessageRole, status: MessageStatus, content: &
         status,
         content: content.to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         truncated: false,

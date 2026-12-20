@@ -468,6 +468,7 @@ async fn a_turn_after_a_respawn_attributes_none_of_the_replaced_childs_messages(
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Try again".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

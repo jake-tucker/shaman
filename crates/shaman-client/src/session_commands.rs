@@ -331,6 +331,19 @@ impl SessionCommands {
             .await
     }
 
+    /// Search issues and pull requests for a composer token.
+    pub async fn composer_references(
+        &self,
+        request: &crate::protocol::ReferenceSearchRequest,
+    ) -> Result<crate::protocol::ReferenceSearchResults> {
+        self.post_json(
+            crate::protocol::COMPOSER_REFERENCES_PATH,
+            request,
+            "composer references",
+        )
+        .await
+    }
+
     /// A page of issues across the Server's Issue Scopes.
     pub async fn list_issues(
         &self,

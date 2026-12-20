@@ -102,6 +102,7 @@ async fn provider_session_receives_safe_skill_invocations_and_history_keeps_them
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "$review $explain $review this change".to_owned(),
+                references: Vec::new(),
                 skill_invocations: historical_invocations.clone(),
                 attachments: Vec::new(),
             },
@@ -200,6 +201,7 @@ async fn provider_session_drives_initial_prompt_through_snapshot_first_sse_for_m
             prompt: InitialPrompt {
                 id: prompt_id,
                 text: "Explain the provider seam".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -468,6 +470,7 @@ async fn provider_session_drives_initial_prompt_through_snapshot_first_sse_for_m
                 prompt: InitialPrompt {
                     id: failing_prompt_id,
                     text: "Fail while a command is active".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -587,6 +590,7 @@ async fn provider_streams_store_only_printable_text_newlines_sgr_and_osc_8() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Normalize provider output".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -835,6 +839,7 @@ async fn reasoning_streams_into_a_titled_transcript_activity_that_settles_with_a
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the Transcript".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -971,6 +976,7 @@ async fn an_interrupted_command_stores_its_final_unterminated_output_line() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Report progress".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1098,6 +1104,7 @@ async fn a_provider_actor_ending_settles_the_command_it_left_in_flight() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Report progress".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1232,6 +1239,7 @@ async fn a_restart_settles_the_turn_it_cut_off_and_the_command_it_left_in_flight
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Report progress".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1393,6 +1401,7 @@ async fn provider_session_steers_the_active_turn_only_after_provider_acceptance(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Begin through the Provider seam".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1408,6 +1417,7 @@ async fn provider_session_steers_the_active_turn_only_after_provider_acceptance(
                 prompt: InitialPrompt {
                     id: preactive_prompt_id,
                     text: "Remain pending across Provider startup".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1451,6 +1461,7 @@ async fn provider_session_steers_the_active_turn_only_after_provider_acceptance(
                 prompt: InitialPrompt {
                     id: accepted_prompt_id,
                     text: "$review this steer".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![steer_invocation.clone()],
                     attachments: Vec::new(),
                 },
@@ -1492,6 +1503,7 @@ async fn provider_session_steers_the_active_turn_only_after_provider_acceptance(
                 prompt: InitialPrompt {
                     id: rejected_prompt_id,
                     text: "Reject this steer".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1514,6 +1526,7 @@ async fn provider_session_steers_the_active_turn_only_after_provider_acceptance(
                 prompt: InitialPrompt {
                     id: following_prompt_id,
                     text: "Accept the steer after rejection".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1631,6 +1644,7 @@ async fn provider_failures_fail_only_the_affected_turn_and_leave_the_session_usa
             prompt: InitialPrompt {
                 id: initial_prompt_id,
                 text: "Fail during startup".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1682,6 +1696,7 @@ async fn provider_failures_fail_only_the_affected_turn_and_leave_the_session_usa
                 prompt: InitialPrompt {
                     id: execution_prompt_id,
                     text: "Fail while starting the Turn".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1748,6 +1763,7 @@ async fn provider_failures_fail_only_the_affected_turn_and_leave_the_session_usa
                 prompt: InitialPrompt {
                     id: recovery_prompt_id,
                     text: "Succeed after both failures".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1826,6 +1842,7 @@ async fn turn_timing_spans_the_delivery_commit_and_every_settle_path() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Complete this Turn".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1881,6 +1898,7 @@ async fn turn_timing_spans_the_delivery_commit_and_every_settle_path() {
                         prompt: InitialPrompt {
                             id: PromptId::new(),
                             text: prompt_text.to_owned(),
+                            references: Vec::new(),
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                         },
@@ -2009,6 +2027,7 @@ async fn a_listed_summary_says_when_its_running_turn_began_and_stops_once_it_set
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Work on this".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2154,6 +2173,7 @@ async fn turn_liveness_is_announced_on_the_session_catalog_stream() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Work on this".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2279,6 +2299,7 @@ async fn events_attributed_to_an_unknown_subagent_leave_the_session_untouched() 
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Work while a stranger speaks".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2404,6 +2425,7 @@ async fn each_prompt_names_the_turn_that_took_it_and_a_refused_steer_the_next_tu
     let asking = |text: &str| InitialPrompt {
         id: PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };

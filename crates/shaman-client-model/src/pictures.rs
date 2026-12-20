@@ -860,6 +860,7 @@ mod tests {
             status: MessageStatus::Completed,
             content: "Check [Image 1]".to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: vec![AttachmentBinding {
                 attachment_id: att.id.clone(),
@@ -893,6 +894,7 @@ mod tests {
             content: "![Arch](docs/arch.png)\n\nSee `docs/tile.png` and `docs/huge.png`."
                 .to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: vec![

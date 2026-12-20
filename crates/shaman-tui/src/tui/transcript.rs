@@ -29,6 +29,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     path::Path,
+    sync::Arc,
 };
 
 use ratatui::{
@@ -57,8 +58,8 @@ use shaman_client_model::visuals::{
 use crate::{
     ansi::{AnsiScanner, FragmentRole},
     protocol::{
-        Activity, AttachmentDescriptor, Author, Delegator, FileChange, Message, MessageId,
-        MessageRole, MessageStatus, ModelAttribution, ModelId, Outlook, ProviderId,
+        Activity, AttachmentDescriptor, Author, ComposerReference, Delegator, FileChange, Message,
+        MessageId, MessageRole, MessageStatus, ModelAttribution, ModelId, Outlook, ProviderId,
         PublishVisualResult, RouteDecision, SessionId, SessionRevision, SessionSnapshot, VisualId,
     },
     theme::Theme,
@@ -71,7 +72,7 @@ use super::{
     slots::{SlotText, truncate_slot_text},
     spinner,
     subagent_place::{Separator, SpawnPlaces},
-    text_binding::{BindingStyle as _, TextBindings},
+    text_binding::{BindingKind, BindingStyle as _, MarkedText, TextBindings},
     text_layout::{StyledLayout, StyledLine, StyledRow, StyledSpan, TextLayout},
     visual_preview::{VisualPresentationState, VisualPreviews},
 };
@@ -714,6 +715,7 @@ impl TranscriptView {
         }
         let mut parts = Vec::new();
         let mut copied = String::new();
+        let mut copied_reference = None;
         let mut has_source_line = false;
         let mut markdown: Option<std::sync::Arc<markdown::copy::Document>> = None;
         let mut ranges = Vec::new();
@@ -788,6 +790,14 @@ impl TranscriptView {
                             entry.push_str(&span.content);
                             painted_last_line.insert(node, index);
                         }
+                    }
+                } else if let Some(reference) = &span.reference {
+                    if !copied_reference
+                        .as_ref()
+                        .is_some_and(|last| Arc::ptr_eq(reference, last))
+                    {
+                        copied.push_str(&reference.url);
+                        copied_reference = Some(Arc::clone(reference));
                     }
                 } else {
                     copied.push_str(&span.content);
@@ -1369,6 +1379,7 @@ pub(super) struct VisibleHyperlink {
     pub(super) column: usize,
     pub(super) width: usize,
     pub(super) target: String,
+    pub(super) reference: Option<Arc<ComposerReference>>,
 }
 
 pub(super) fn hyperlink_ranges(
@@ -1403,6 +1414,7 @@ pub(super) fn hyperlink_ranges(
                         column,
                         width,
                         target: target.clone(),
+                        reference: span.reference.clone(),
                     });
                 }
             }
@@ -2577,6 +2589,16 @@ fn provisional_fingerprint(provisional: &[&PendingPrompt]) -> u64 {
 /// escape or control sequence is left out, as the styled path
 /// ([`output_lines`]) leaves out what it does not read.
 fn sanitize_content(text: &str) -> std::borrow::Cow<'_, str> {
+    sanitize_bound_content(text, std::iter::empty())
+}
+
+/// Follow the spans across expanded tabs and stripped control sequences.
+/// The same scanner reads each piece so splitting at a marker cannot
+/// restart an escape sequence in the middle of a message.
+fn sanitize_bound_content<'a, 'b>(
+    text: &'a str,
+    spans: impl Iterator<Item = &'b mut std::ops::Range<usize>>,
+) -> std::borrow::Cow<'a, str> {
     if !text
         .chars()
         .any(|character| character != '\n' && (character.is_control() || character == '\u{7f}'))
@@ -2584,17 +2606,33 @@ fn sanitize_content(text: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    for fragment in AnsiScanner::default().feed(text) {
-        match fragment.into_role() {
-            FragmentRole::Text(text) => out.push_str(&text),
-            FragmentRole::Tab => out.push_str("    "),
-            FragmentRole::LineBreak => out.push('\n'),
-            FragmentRole::Sgr(_)
-            | FragmentRole::Hyperlink(_)
-            | FragmentRole::CarriageReturn
-            | FragmentRole::Invisible => {}
+    let mut scanner = AnsiScanner::default();
+    let mut through = 0;
+    let mut append = |end: usize| {
+        for fragment in scanner.feed(&text[through..end]) {
+            match fragment.into_role() {
+                FragmentRole::Text(text) => out.push_str(&text),
+                FragmentRole::Tab => out.push_str("    "),
+                FragmentRole::LineBreak => out.push('\n'),
+                FragmentRole::Sgr(_)
+                | FragmentRole::Hyperlink(_)
+                | FragmentRole::CarriageReturn
+                | FragmentRole::Invisible => {}
+            }
         }
+        through = end;
+        out.len()
+    };
+    let mut previous = 0;
+    for span in spans {
+        if span.start < previous {
+            *span = 0..0;
+            continue;
+        }
+        previous = span.end;
+        *span = append(span.start)..append(span.end);
     }
+    append(text.len());
     std::borrow::Cow::Owned(out)
 }
 
@@ -2762,7 +2800,7 @@ fn push_answered_by(
     let heading_width = heading.width();
     push_message_block_row(
         lines,
-        vec![(subdued, heading)],
+        vec![StyledSpan::text(heading, subdued)],
         heading_width,
         available_width,
         block,
@@ -4574,21 +4612,22 @@ fn push_user_message(
     theme: &Theme,
     available_width: u16,
 ) -> Option<usize> {
-    let content = sanitize_content(content);
     let surface = theme.surface.elevated.patch(theme.text.primary);
     let subdued = theme.surface.elevated.patch(theme.text.subdued);
     let accent = theme.surface.elevated.patch(theme.accent.primary);
-    let bound = matches!(&content, std::borrow::Cow::Borrowed(_))
-        .then(|| {
-            bindings
-                .recognized_in(&content)
-                .map(|binding| {
-                    let style = theme.surface.elevated.patch(binding.kind.style(theme));
-                    (binding.span.clone(), style)
-                })
-                .collect::<Vec<_>>()
+    let marked = MarkedText::new(content, bindings);
+    let mut bound = bindings
+        .recognized_in(content)
+        .map(|binding| {
+            let style = theme.surface.elevated.patch(binding.kind.style(theme));
+            let reference = match &binding.kind {
+                BindingKind::Reference(target) => Some(Arc::new(target.clone())),
+                _ => None,
+            };
+            (marked.span(&binding.span), style, reference)
         })
-        .unwrap_or_default();
+        .collect::<Vec<_>>();
+    let content = sanitize_bound_content(&marked.text, bound.iter_mut().map(|(span, _, _)| span));
     let block = MessageBlock {
         gutter: USER_MESSAGE_GUTTER,
         gutter_style: accent,
@@ -4602,8 +4641,10 @@ fn push_user_message(
         |byte| {
             bound
                 .iter()
-                .find(|(span, _)| span.contains(&byte))
-                .map_or(surface, |(_, style)| *style)
+                .find(|(span, _, _)| span.contains(&byte))
+                .map_or((surface, None), |(_, style, reference)| {
+                    (*style, reference.as_ref())
+                })
         },
         available_width,
     );
@@ -4614,7 +4655,7 @@ fn push_user_message(
                     lines,
                     &sanitize_content(line),
                     block,
-                    |_| subdued,
+                    |_| (subdued, None),
                     available_width,
                 );
             }
@@ -4631,7 +4672,7 @@ fn push_user_message(
                         lines,
                         &sanitize_content(line),
                         block,
-                        |_| subdued,
+                        |_| (subdued, None),
                         available_width,
                     );
                 }
@@ -4674,10 +4715,10 @@ fn push_attributed_message(
         lines,
         &sanitize_content(heading),
         block,
-        |_| subdued,
+        |_| (subdued, None),
         available_width,
     );
-    push_message_block(lines, &content, block, |_| surface, available_width);
+    push_message_block(lines, &content, block, |_| (surface, None), available_width);
     if truncated {
         push_truncation_marker(lines, CappedStream::Message, "  ", theme);
     }
@@ -4696,11 +4737,11 @@ struct MessageBlock {
 /// and a Delegation share — styling each character by its byte offset, and
 /// marking each row that wraps a written line rather than starting one, so a
 /// copy joins what wrapping split.
-fn push_message_block(
+fn push_message_block<'a>(
     lines: &mut Vec<StyledLine>,
     content: &str,
     block: MessageBlock,
-    style_at: impl Fn(usize) -> Style,
+    style_at: impl Fn(usize) -> (Style, Option<&'a Arc<ComposerReference>>),
     available_width: usize,
 ) {
     // The gutter takes two columns and the air at the right edge one, so what
@@ -4711,12 +4752,28 @@ fn push_message_block(
     let layout = TextLayout::new(content, u16::try_from(content_width).unwrap_or(u16::MAX));
     let mut previous_end = 0;
     for row in layout.rows() {
-        let mut segments = Vec::<(Style, String)>::new();
+        let mut segments = Vec::<StyledSpan>::new();
         for (offset, character) in row.text.char_indices() {
-            let style = style_at(row.start + offset);
+            let (style, reference) = style_at(row.start + offset);
             match segments.last_mut() {
-                Some((last_style, text)) if *last_style == style => text.push(character),
-                _ => segments.push((style, character.to_string())),
+                // Two adjacent references may name the very same URL. They
+                // still copy separately, unlike two rows of one occurrence.
+                Some(last)
+                    if last.style == style
+                        && last.reference.as_ref().map(Arc::as_ptr)
+                            == reference.map(Arc::as_ptr) =>
+                {
+                    last.content.push(character);
+                }
+                _ => {
+                    let mut span = StyledSpan::text(character.to_string(), style);
+                    if let Some(reference) = reference {
+                        span.target = super::clipboard::safe_hyperlink_target(&reference.url)
+                            .map(str::to_owned);
+                        span.reference = Some(Arc::clone(reference));
+                    }
+                    segments.push(span);
+                }
             }
         }
         push_message_block_row(lines, segments, row.width, available_width, block);
@@ -4741,7 +4798,7 @@ fn push_reserved_row(lines: &mut Vec<StyledLine>, available_width: usize, block:
 
 fn push_message_block_row(
     lines: &mut Vec<StyledLine>,
-    segments: Vec<(Style, String)>,
+    segments: Vec<StyledSpan>,
     row_width: usize,
     available_width: usize,
     block: MessageBlock,
@@ -4752,11 +4809,7 @@ fn push_message_block_row(
     if segments.is_empty() {
         spans.push(StyledSpan::text("", block.surface));
     }
-    spans.extend(
-        segments
-            .into_iter()
-            .map(|(style, text)| StyledSpan::text(text, style)),
-    );
+    spans.extend(segments);
     spans.push(StyledSpan::chrome(" ".repeat(padding), block.surface));
     lines.push(StyledLine::from(spans));
 }
@@ -6051,6 +6104,7 @@ mod tests {
             status: MessageStatus::Completed,
             content: "```\nfenced code\n".to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -6146,6 +6200,7 @@ mod tests {
             status: MessageStatus::Completed,
             content: format!("prose\n\n{}\n", CappedStream::Message.truncation_marker()),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -6257,6 +6312,7 @@ mod tests {
             status: MessageStatus::Completed,
             content: content.to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),

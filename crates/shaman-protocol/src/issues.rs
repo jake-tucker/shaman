@@ -1212,6 +1212,8 @@ pub struct IssueReactions {
 #[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(rename_all = "snake_case")]
 pub enum IssueLinkSource {
+    /// A user prompt named it (ADR-0127).
+    Referenced,
     /// The user linked it.
     Manual,
     /// The Session was started from the issue, or the issue filed from the
@@ -1228,6 +1230,7 @@ impl IssueLinkSource {
     /// The source, as the Session database spells it.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Referenced => "referenced",
             Self::Manual => "manual",
             Self::Created => "created",
             Self::Agent => "agent",
@@ -1238,6 +1241,7 @@ impl IssueLinkSource {
     /// The source `name` spells.
     pub fn parse(name: &str) -> Self {
         match name {
+            "referenced" => Self::Referenced,
             "manual" => Self::Manual,
             "created" => Self::Created,
             "agent" => Self::Agent,

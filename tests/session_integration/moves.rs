@@ -69,6 +69,7 @@ fn prompt(text: &str) -> InitialPrompt {
     InitialPrompt {
         id: PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     }
@@ -876,6 +877,7 @@ async fn the_skill_catalog_after_a_move_is_the_destinations() {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "$deploy".to_owned(),
+            references: Vec::new(),
             skill_invocations: vec![SkillInvocation {
                 skill_id: deploy.id.clone(),
                 name: deploy.name.clone(),
@@ -2118,6 +2120,7 @@ fn invoking(skill: &SkillDescriptor) -> AdmitPromptRequest {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "$deploy".to_owned(),
+            references: Vec::new(),
             skill_invocations: vec![SkillInvocation {
                 skill_id: skill.id.clone(),
                 name: skill.name.clone(),

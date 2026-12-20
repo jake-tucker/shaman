@@ -44,6 +44,7 @@ fn create_request(
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: prompt.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -113,6 +114,7 @@ fn later_prompt(text: &str) -> AdmitPromptRequest {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },

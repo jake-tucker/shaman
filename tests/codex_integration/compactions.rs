@@ -703,6 +703,7 @@ async fn prompt(opened: &crate::codex_integration::support::OpenedSession, text:
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

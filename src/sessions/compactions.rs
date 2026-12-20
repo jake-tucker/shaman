@@ -423,6 +423,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Read the parser".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

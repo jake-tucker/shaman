@@ -215,6 +215,7 @@ async fn unknown_server_request_gets_method_not_found_without_corrupting_respons
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep routing the Codex Turn".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -301,6 +302,7 @@ async fn unsupported_elicitation_and_dynamic_tools_are_rejected_without_ending_t
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Continue after unsupported callback".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -469,6 +471,7 @@ async fn assert_provider_failure(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Surface the Provider failure".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

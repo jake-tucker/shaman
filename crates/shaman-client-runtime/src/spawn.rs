@@ -2251,8 +2251,13 @@ pub(crate) fn spawn_pull_request_statuses(
 }
 
 /// Carries out one ask of the work on pull requests on the Server `commands`
-/// reach, each apart from every other.
-pub(crate) fn spawn_work_ask(commands: SessionCommands, ask: WorkAsk, arrivals: Arrivals) {
+/// reach. A new composer search supersedes the previous one.
+pub(crate) fn spawn_work_ask(
+    commands: SessionCommands,
+    ask: WorkAsk,
+    arrivals: Arrivals,
+    reference_search: &mut Option<tokio::task::AbortHandle>,
+) {
     let WorkAsk { id, request, .. } = ask;
     let answer = move |arrivals: &Arrivals, result| {
         arrivals
@@ -2284,12 +2289,25 @@ pub(crate) fn spawn_work_ask(commands: SessionCommands, ask: WorkAsk, arrivals: 
         });
         return;
     }
-    tokio::spawn(async move {
+    let searching = matches!(request, WorkRequest::References(_));
+    if searching && let Some(previous) = reference_search.take() {
+        previous.abort();
+    }
+    let task = tokio::spawn(async move {
+        if searching {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if arrivals.is_closed() {
+                return;
+            }
+        }
         let result = carry_out_work(&commands, request)
             .await
             .map_err(work_failure);
         answer(&arrivals, result);
     });
+    if searching {
+        *reference_search = Some(task.abort_handle());
+    }
 }
 
 async fn carry_out_work(
@@ -2298,6 +2316,9 @@ async fn carry_out_work(
 ) -> anyhow::Result<WorkResponse> {
     use {WorkRequest as Request, WorkResponse as Response};
     Ok(match request {
+        Request::References(request) => {
+            Response::References(commands.composer_references(&request).await?)
+        }
         Request::WorkingTree { directory } => Response::WorkingTree(Box::new(
             commands
                 .working_tree_status(&shaman_protocol::WorkingTreeStatusRequest { directory })

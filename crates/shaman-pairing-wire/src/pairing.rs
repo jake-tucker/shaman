@@ -266,6 +266,12 @@ fn issues(wire: &mut WireSchema) {
         IssueUrlRequest, LinkSessionIssueRequest, ResolvedIssueUrl, SESSION_ISSUES_PATH,
         SessionIssueLinks, SetIssueStateRequest, UnlinkSessionIssueRequest, UpdateIssueRequest,
     };
+    wire.api(&format!(
+        "POST {}",
+        shaman_protocol::COMPOSER_REFERENCES_PATH
+    ))
+    .body::<shaman_protocol::ReferenceSearchRequest>()
+    .answer::<shaman_protocol::ReferenceSearchResults>();
     wire.api(&format!("GET {ISSUE_SCOPES_PATH}"))
         .answer::<IssueScopes>();
     wire.api(&format!("POST {ISSUE_LIST_PATH}"))

@@ -90,6 +90,7 @@ impl Session {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Measure context".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },

@@ -448,6 +448,9 @@ impl Application {
     pub(super) fn take_work_answer(&mut self, answer: WorkAnswer) -> ApplicationTransition {
         self.settle_work();
         let outcome = self.state.model.take_work_answer(answer);
+        if self.state.composer_completion.is_reference_completion() {
+            self.state.sync_composer_completion();
+        }
         self.after_work(outcome)
     }
 

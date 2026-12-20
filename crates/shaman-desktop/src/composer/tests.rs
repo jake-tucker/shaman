@@ -198,6 +198,7 @@ fn delivered(
     snapshot.prompts.push(shaman_protocol::Prompt {
         id: prompt.id,
         text: prompt.text,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: request.delivery,

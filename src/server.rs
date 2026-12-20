@@ -95,6 +95,7 @@ mod pull_request_watches;
 mod pull_requests;
 mod reads_apart;
 mod reclaim;
+mod references;
 mod registry_standing;
 mod relays;
 mod root_directories;
@@ -1337,6 +1338,7 @@ impl AgentOutputSink {
                     status: MessageStatus::Streaming,
                     content: String::new(),
                     model: None,
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                     pictures: Vec::new(),
@@ -4785,6 +4787,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .get("/v1/models", list_models)
         .post("/v1/models/refresh", refresh_models)
         .post("/v1/models/warm", warm_models)
+        .post(
+            crate::protocol::COMPOSER_REFERENCES_PATH,
+            references::search,
+        )
         .post("/v1/skills", list_skills)
         .post("/v1/skills/refresh", refresh_skills)
         .put(
@@ -5186,7 +5192,11 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
         Err(response) => return response,
     };
     let headers = request.headers().clone();
-    let request =
+    let may_read = match reads_forge(&state, request.headers()) {
+        Ok(allowed) => allowed,
+        Err(response) => return response,
+    };
+    let mut request =
         match decode_posture_command::<CreateSessionRequest>(&state, request, "Session creation")
             .await
         {
@@ -5205,15 +5215,32 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
     {
         return refused;
     }
+    if let Some(response) = references::prepare(&state, &mut request.prompt, may_read).await {
+        return response;
+    }
     match state
         .operations
         .begin_session(request, peer.as_deref())
         .await
     {
-        Ok(StoreOutcome::Created(snapshot)) => {
-            (StatusCode::CREATED, Json(snapshot)).into_response()
-        }
-        Ok(StoreOutcome::Existing(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(StoreOutcome::Created(snapshot)) => (
+            StatusCode::CREATED,
+            Json(if may_read {
+                snapshot
+            } else {
+                snapshot.without_forge()
+            }),
+        )
+            .into_response(),
+        Ok(StoreOutcome::Existing(snapshot)) => (
+            StatusCode::OK,
+            Json(if may_read {
+                snapshot
+            } else {
+                snapshot.without_forge()
+            }),
+        )
+            .into_response(),
         Err(refusal) => prompt_refusal_response(&state, refusal),
     }
 }
@@ -5458,7 +5485,11 @@ async fn admit_prompt(
         Ok(peer) => peer,
         Err(response) => return response,
     };
-    let request =
+    let may_read = match reads_forge(&state, request.headers()) {
+        Ok(allowed) => allowed,
+        Err(response) => return response,
+    };
+    let mut request =
         match decode_session_command::<AdmitPromptRequest>(&state, request, "Prompt admission")
             .await
         {
@@ -5467,6 +5498,12 @@ async fn admit_prompt(
         };
     if request.delivery == crate::protocol::PromptDelivery::Unknown {
         return too_old_for_this();
+    }
+    if author.is_some() {
+        request.prompt.references.clear();
+    }
+    if let Some(response) = references::prepare(&state, &mut request.prompt, may_read).await {
+        return response;
     }
     match state
         .operations
@@ -5486,12 +5523,22 @@ async fn admit_prompt(
                         .name(),
                 ),
             )],
-            Json(admitted.prompt),
+            Json(if may_read {
+                admitted.prompt
+            } else {
+                admitted.prompt.without_forge()
+            }),
         )
             .into_response(),
-        Ok(StoreOutcome::Existing(admitted)) => {
-            (StatusCode::OK, Json(admitted.prompt)).into_response()
-        }
+        Ok(StoreOutcome::Existing(admitted)) => (
+            StatusCode::OK,
+            Json(if may_read {
+                admitted.prompt
+            } else {
+                admitted.prompt.without_forge()
+            }),
+        )
+            .into_response(),
         Err(refusal) => prompt_refusal_response(&state, refusal),
     }
 }

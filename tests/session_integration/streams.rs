@@ -44,6 +44,7 @@ async fn authenticated_session_stream_starts_with_a_complete_revisioned_snapshot
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain this workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -149,6 +150,7 @@ async fn real_session_stream_appends_and_completes_one_stable_agent_message() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the stream".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -194,6 +196,7 @@ async fn real_session_stream_appends_and_completes_one_stable_agent_message() {
                         status: PromptStatus::Delivered,
                         withdrawal: None,
                         taken: None,
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,
@@ -225,6 +228,7 @@ async fn real_session_stream_appends_and_completes_one_stable_agent_message() {
                         status: MessageStatus::Completed,
                         content: "Continue with an active Agent".to_owned(),
                         model: None,
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         pictures: Vec::new(),
@@ -348,6 +352,7 @@ async fn active_session_stream_does_not_delay_graceful_server_shutdown() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain this workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

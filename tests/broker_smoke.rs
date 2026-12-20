@@ -515,6 +515,7 @@ impl Live {
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: prompt.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

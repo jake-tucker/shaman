@@ -44,6 +44,7 @@ pub(super) fn quiet_request(directory: &Path, prompt: &str) -> CreateSessionRequ
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: prompt.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -1123,6 +1124,7 @@ pub(super) async fn prompt_again(client: &ManagedClient, session_id: SessionId) 
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Once more".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

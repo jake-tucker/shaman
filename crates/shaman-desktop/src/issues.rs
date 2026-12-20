@@ -257,6 +257,19 @@ impl Window {
         }
     }
 
+    /// Open an issue identified independently of the current workspace and session links.
+    pub(crate) fn show_linked_issue(
+        &mut self,
+        at: shaman_client_model::issues::IssueAt,
+        tx: &mut Tx,
+    ) {
+        self.open_issues_quietly();
+        self.model.issues_mut().show_issue(at);
+        self.settle_issues();
+        tx.focus_when_shown(reader::READER_KEY, false);
+        self.reply(Vec::new());
+    }
+
     pub(crate) fn open_issues(&mut self, tx: &mut Tx) {
         if self.issues_open() {
             return;

@@ -2247,6 +2247,7 @@ fn a_remote_renamed_by_another_hand_under_the_outlook_is_followed_under_its_new_
         withdrawal: None,
         taken: None,
         refused_in: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     });

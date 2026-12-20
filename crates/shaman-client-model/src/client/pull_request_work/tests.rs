@@ -692,3 +692,97 @@ fn the_watches_sheet_opens_a_run_and_stops_only_the_selected_watch() {
     });
     assert!(matches!(stop.request, WorkRequest::StopServerWatch{request,..} if request.id == "w"));
 }
+
+#[test]
+fn reference_suggestions_follow_the_latest_token_on_landing_and_in_session() {
+    use shaman_protocol::{ComposerReference, ReferenceSearchResults};
+    let target = ComposerReference {
+        host: "github.com".into(),
+        repository: "acme/app".into(),
+        number: 42,
+        pull_request: false,
+        url: "https://github.com/acme/app/issues/42".into(),
+        title: None,
+        state: None,
+    };
+    for mut client in [model(), open_on(&session())] {
+        let ask = |client: &mut ClientModel, token: &str| {
+            assert!(client.reference_completions(token).is_empty());
+            client
+                .take_work_asks()
+                .into_iter()
+                .find_map(|ask| match ask.request {
+                    WorkRequest::References(search) if search.token == token => Some(ask.id),
+                    _ => None,
+                })
+                .expect("the new token is looked up")
+        };
+        let first = ask(&mut client, "#4");
+        let last = ask(&mut client, "#42");
+        let reply = |id, entries| WorkAnswer {
+            id,
+            result: Ok(WorkResponse::References(ReferenceSearchResults {
+                host: "github.com".into(),
+                repository: "acme/app".into(),
+                entries,
+            })),
+        };
+        client.take_work_answer(reply(last, vec![target.clone()]));
+        client.take_work_answer(reply(first, vec![]));
+        assert_eq!(client.reference_completions("#42"), vec![target.clone()]);
+        assert_eq!(client.reference_label(&target), "#42");
+        assert_eq!(
+            client.reference_labeler()(&ComposerReference {
+                repository: "other/app".into(),
+                ..target.clone()
+            }),
+            "other/app#42"
+        );
+        let empty = ask(&mut client, "#missing");
+        client.take_work_answer(reply(empty, vec![]));
+        assert!(client.reference_completions("#missing").is_empty());
+        let failed = ask(&mut client, "#error");
+        client.take_work_answer(WorkAnswer {
+            id: failed,
+            result: Err(Default::default()),
+        });
+        assert!(client.reference_completions("#error").is_empty());
+        assert!(client.take_work_asks().is_empty());
+    }
+}
+
+#[test]
+fn watch_uses_references_only_when_unambiguous_and_no_branch_or_deliberate_link_wins() {
+    let referenced = |n| SessionPullRequestLink {
+        source: shaman_protocol::PullRequestLinkSource::Referenced,
+        ..link(n)
+    };
+    let watched = |mut client: ClientModel| {
+        assert!(client.watch_pull_request(None));
+        client
+            .take_work_asks()
+            .into_iter()
+            .find_map(|ask| match ask.request {
+                WorkRequest::Watch { request, .. } => Some(request.pull_request.number),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let client = open_on(&linking(vec![link(9), referenced(123)]));
+    assert!(matches!(
+        client.links_pill(),
+        Some(LinksPill::PullRequest { number: 9, .. })
+    ));
+    assert_eq!(watched(client), 9);
+    let mut client = open_on(&linking(vec![referenced(123)]));
+    stands(&mut client, tree(&[]));
+    own_lifecycle(
+        &mut client,
+        ManagedEvent::BranchPullRequestChanged(branch_status(Some(PullRequestState::Open), NOW.0)),
+    );
+    assert_eq!(watched(client), 142);
+    assert_eq!(watched(open_on(&linking(vec![referenced(123)]))), 123);
+    let mut client = open_on(&linking(vec![referenced(123), referenced(124)]));
+    assert!(!client.watch_pull_request(None));
+    assert!(client.composer_line().unwrap().contains("/links"));
+}

@@ -39,6 +39,7 @@ pub(crate) mod pull_request_reading;
 pub(crate) mod pull_request_writes;
 pub mod pull_requests;
 pub mod rate_limit;
+pub(crate) mod references;
 mod tokens;
 pub mod transport;
 pub(crate) mod workflows;
@@ -256,6 +257,8 @@ struct Inner {
     /// so a good credential never reads as unauthenticated for want of
     /// quota, until the host answers or refuses it.
     viewers: ReadCache<TokenScope, Option<String>>,
+    /// Short-lived, credential-scoped results selected in a composer.
+    references: references::Cache,
     media: media::SignedUrls,
     /// How far each host's clock was last seen ahead of this Server's, in
     /// milliseconds, or behind it.
@@ -306,6 +309,7 @@ impl Forge {
                     timings.pause_longest,
                 ),
                 etags: transport::Etags::new(timings.etag_ttl),
+                references: ReadCache::new(clock.clone(), 256, cache::ttl::LAST_GOOD),
                 media: media::SignedUrls::new(timings.signed_url_ttl),
                 access,
                 clock: clock.clone(),

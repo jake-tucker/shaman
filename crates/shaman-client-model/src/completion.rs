@@ -160,6 +160,35 @@ pub fn command_matches_for_on(
         .collect()
 }
 
+/// The current shorthand, including any repository qualifier. It remains
+/// ordinary text until a suggestion is chosen.
+pub fn reference_trigger(text: &str, cursor: usize) -> Option<(&str, Range<usize>)> {
+    let prefix = text.get(..cursor)?;
+    let start = prefix
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{'))
+        .map_or(0, |i| i + prefix[i..].chars().next().unwrap().len_utf8());
+    let token = &prefix[start..];
+    let (repo, query) = token.split_once('#')?;
+    if !repo.is_empty()
+        && (repo.matches('/').count() > 1
+            || repo.split('/').any(|part| {
+                matches!(part, "" | "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }))
+    {
+        return None;
+    }
+    if !query
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some((token, start..cursor))
+}
+
 /// The Skill name a draft is completing where the caret stands, and the span
 /// a chosen Skill replaces: a `$` that can begin a Skill Invocation, within
 /// the token the caret ends, and what follows it up to the caret.

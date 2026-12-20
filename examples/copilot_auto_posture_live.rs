@@ -78,6 +78,7 @@ async fn main() -> Result<ExitCode, Failure> {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: PROMPT.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

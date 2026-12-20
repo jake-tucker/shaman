@@ -50,6 +50,7 @@ async fn active_posture_update_reports_next_turn_and_leaves_existing_approval_an
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "work".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -138,6 +139,7 @@ async fn active_posture_update_reports_next_turn_and_leaves_existing_approval_an
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "next".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -199,6 +201,7 @@ async fn an_unpinned_active_session_adopts_server_posture_without_losing_its_del
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "work".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -291,6 +294,7 @@ async fn a_late_settings_batch_ack_cannot_restore_a_delay_after_the_next_turn_ap
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: text.into(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -340,6 +344,7 @@ async fn a_late_settings_batch_ack_cannot_restore_a_delay_after_the_next_turn_ap
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "apply now".into(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -437,6 +442,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "first".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -530,6 +536,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "second".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -623,6 +630,7 @@ async fn an_override_for_another_provider_is_rejected() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "work".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -682,6 +690,7 @@ async fn a_pinned_approval_posture_survives_server_restart() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "persist".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -773,6 +782,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "delegate".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -939,6 +949,7 @@ async fn a_request_naming_a_kind_this_server_does_not_know_is_refused_as_too_old
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "work".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -971,6 +982,7 @@ async fn a_request_naming_a_kind_this_server_does_not_know_is_refused_as_too_old
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "later".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1048,6 +1060,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "work under override".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1146,6 +1159,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "continue after restart".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1273,6 +1287,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "wrong provider explicit".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1305,6 +1320,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "wrong provider default".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1345,6 +1361,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "matching default provider".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1405,6 +1422,7 @@ async fn retrying_a_session_beginning_under_a_posture_answers_with_the_existing_
         prompt: InitialPrompt {
             id: prompt_id,
             text: "begin with retry".into(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -1659,6 +1677,7 @@ async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "work".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1770,6 +1789,7 @@ async fn an_acp_posture_naming_a_native_provider_is_refused_as_another_providers
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "work".into(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -1866,6 +1886,7 @@ async fn a_provider_takes_the_posture_of_the_kind_it_is_hosted_as_not_of_its_id(
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "work".into(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },

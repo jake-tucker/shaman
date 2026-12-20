@@ -352,6 +352,7 @@ fn push_message(
         status,
         model: None,
         content: content.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),

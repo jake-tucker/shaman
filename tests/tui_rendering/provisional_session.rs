@@ -54,6 +54,7 @@ pub fn created_session_snapshot(
         prompts: vec![Prompt {
             id: prompt.id,
             text: prompt.text.clone(),
+            references: prompt.references.clone(),
             skill_invocations: prompt.skill_invocations.clone(),
             attachments: prompt.attachments.clone(),
             delivery: PromptDelivery::Steer,
@@ -561,6 +562,7 @@ fn admitted_steer(text: &str, order: u64, id: PromptId) -> Prompt {
     Prompt {
         id,
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,
@@ -608,6 +610,7 @@ fn open_working_session(
         &InitialPrompt {
             id: PromptId::new(),
             text: "Held session".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -814,6 +817,7 @@ fn a_session_carrying_another_prompt_neither_replaces_the_claim_nor_takes_its_in
     let stranger = InitialPrompt {
         id: PromptId::new(),
         text: "Someone else's ask".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };

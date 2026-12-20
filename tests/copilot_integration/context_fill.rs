@@ -44,6 +44,7 @@ async fn ephemeral_context_is_live_independent_replaceable_and_durable() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Measure context".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -182,6 +183,7 @@ async fn context_tracks_a_continuation_and_its_post_idle_snapshot() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Delegate".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -297,6 +299,7 @@ async fn failed_start_keeps_context_invalidated(reject_send: bool) {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Delegate".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -352,6 +355,7 @@ async fn failed_start_keeps_context_invalidated(reject_send: bool) {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Use the other Model".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

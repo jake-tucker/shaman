@@ -370,6 +370,7 @@ async fn a_resume_relaunch_after_a_restart_carries_a_fresh_token() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Open a conversation to come back to".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -399,6 +400,7 @@ async fn a_resume_relaunch_after_a_restart_carries_a_fresh_token() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Carry on".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -589,6 +591,7 @@ async fn a_sidekick_report_leaves_as_a_stdin_user_message_waking_the_idle_sideki
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Get the auth suite fixed".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -623,6 +626,7 @@ async fn a_sidekick_report_leaves_as_a_stdin_user_message_waking_the_idle_sideki
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Look over the auth suite".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

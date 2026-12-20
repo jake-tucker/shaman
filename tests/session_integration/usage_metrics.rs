@@ -436,6 +436,7 @@ async fn errand_is_read_over_the_api(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Count what Shaman's own work costs".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

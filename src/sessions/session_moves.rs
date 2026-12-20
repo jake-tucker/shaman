@@ -1093,6 +1093,7 @@ mod tests {
         InitialPrompt {
             id,
             text: "Map the provider seams".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         }

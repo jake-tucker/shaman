@@ -35,6 +35,7 @@ async fn queue(fixture: &WorkingTurn, text: &str) -> Prompt {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -68,6 +69,7 @@ async fn steer_binding(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: text.to_owned(),
+                references: Vec::new(),
                 skill_invocations,
                 attachments: Vec::new(),
             },

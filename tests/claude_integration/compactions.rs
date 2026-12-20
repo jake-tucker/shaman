@@ -446,6 +446,7 @@ async fn a_prompt_delivered_during_a_compaction_begun_after_the_turn_settled_sto
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Now the lexer".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1218,6 +1219,7 @@ async fn interrupting_a_requested_compaction_stops_claudes_compact_and_settles_b
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "Now the lexer".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },

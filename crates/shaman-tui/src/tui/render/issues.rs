@@ -1321,6 +1321,7 @@ fn render_inspector(
         };
         let source = match session.source {
             IssueLinkSource::Manual => "linked by you",
+            IssueLinkSource::Referenced => "referenced in a prompt",
             IssueLinkSource::Created => "started here",
             IssueLinkSource::Agent => "linked by agent",
             IssueLinkSource::Unknown => "linked",

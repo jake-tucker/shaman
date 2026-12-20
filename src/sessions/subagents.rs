@@ -774,6 +774,7 @@ pub(super) fn delegation_message(
         status: MessageStatus::Completed,
         content: text.content,
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),

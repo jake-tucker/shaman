@@ -309,6 +309,7 @@ async fn an_interrupted_turn_takes_its_steer_with_it_and_keeps_nothing_that_land
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Answer in French instead".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -343,6 +344,7 @@ async fn an_interrupted_turn_takes_its_steer_with_it_and_keeps_nothing_that_land
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Start over".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -434,6 +436,7 @@ async fn an_interrupt_between_a_steered_turns_loops_settles_it_interrupted() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Answer in French instead".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

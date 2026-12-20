@@ -66,7 +66,8 @@ impl<'a> CompletionDetails<'a> {
                 }
                 skill.description.as_str()
             }
-            CompletionRow::Insertion(_)
+            CompletionRow::Reference(_)
+            | CompletionRow::Insertion(_)
             | CompletionRow::StaleSkill(_)
             | CompletionRow::DisabledSkill(_)
             | CompletionRow::Message(_) => return None,

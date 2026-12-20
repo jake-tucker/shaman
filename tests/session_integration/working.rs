@@ -43,6 +43,7 @@ fn creation(workspace: &std::path::Path, prompt: PromptId, text: &str) -> Create
         prompt: InitialPrompt {
             id: prompt,
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -380,6 +381,7 @@ async fn a_follow_up_prompt_on_an_idle_session_is_working_and_withdrawable() {
             prompt: InitialPrompt {
                 id: follow_up,
                 text: "Try that again".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

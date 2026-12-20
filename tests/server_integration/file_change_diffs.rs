@@ -33,6 +33,7 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Edit the file".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -146,6 +147,7 @@ async fn a_remote_stopping_mid_answer_fails_the_diff_ask_cleanly() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Write a large file".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

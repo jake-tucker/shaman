@@ -77,6 +77,7 @@ impl Live {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Ask structured questions".into(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },

@@ -234,6 +234,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: "Draw a chart".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

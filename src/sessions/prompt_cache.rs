@@ -1225,6 +1225,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Read the parser".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1282,6 +1283,7 @@ mod tests {
                     prompt: InitialPrompt {
                         id: next_prompt,
                         text: "And the lexer".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },

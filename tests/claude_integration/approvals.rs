@@ -121,6 +121,7 @@ async fn an_existing_session_applies_permission_mode_over_the_native_control_cha
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Second".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -209,6 +210,7 @@ async fn a_failed_live_mode_update_is_visible_and_retried_without_restarting_on_
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Retry".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -2018,6 +2020,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Start under bypassPermissions".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2082,6 +2085,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Resume after restart".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -2164,6 +2168,7 @@ async fn claude_server_refuses_mismatched_or_unknown_posture_without_creating_a_
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Should be refused".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

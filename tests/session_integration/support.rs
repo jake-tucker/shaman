@@ -334,6 +334,7 @@ async fn working_turn_hooked(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Delegate the mapping".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -398,6 +399,7 @@ pub async fn working_turn_owing(
                         prompt: InitialPrompt {
                             id: PromptId::new(),
                             text,
+                            references: Vec::new(),
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                         },

@@ -237,6 +237,7 @@ async fn server_shutdown_interrupts_active_codex_and_allows_cooperative_exit() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep working until Shaman shuts down".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -345,6 +346,7 @@ async fn server_shutdown_interrupts_a_turn_whose_start_response_is_pending() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Shut down while Codex accepts this Turn".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -406,6 +408,7 @@ async fn server_shutdown_releases_pending_rpc_and_forces_an_unresponsive_codex_t
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Remain unresponsive during shutdown".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -481,6 +484,7 @@ async fn server_shutdown_takes_down_a_codex_that_ignores_being_stopped_with_ever
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Ignore every request to stop".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -564,6 +568,7 @@ async fn server_shutdown_closes_transport_with_a_startup_request_pending() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Shut down during Codex initialization".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -798,6 +803,7 @@ async fn a_stop_held_up_by_an_upload_and_a_heedless_codex_is_cut_short_at_its_de
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Ignore every request to stop".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1329,6 +1335,7 @@ async fn serve_working_codex<'a>(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep working until the Server is signalled".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

@@ -375,6 +375,7 @@ fn working_session(server: &RunningServer, home: &Home, provider: &str) {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Work on this".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

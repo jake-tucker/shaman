@@ -10,7 +10,7 @@ use shaman_protocol::InitialPrompt;
 
 use crate::figures::grouped_count;
 
-use super::{BindingKind, TextBinding, TextBindings, shift};
+use super::{BindingKind, TextBinding, TextBindings, pasted_references, reference_paste, shift};
 
 /// A paste of this many written lines or more is collapsed.
 const COLLAPSED_FROM_LINES: usize = 3;
@@ -53,11 +53,19 @@ pub fn collapses(text: &str) -> bool {
 /// saying how much it folds away: its lines, or the characters of a single
 /// long line.
 pub fn paste_label(number: u32, text: &str) -> String {
+    let suffix = match pasted_references(text).len() {
+        0 => String::new(),
+        1 => ", 1 reference".into(),
+        count => format!(", {count} references"),
+    };
     let lines = written_lines(text);
     if lines > 1 {
-        format!("[Paste {number}: {} lines]", grouped(lines))
+        format!("[Paste {number}: {} lines{suffix}]", grouped(lines))
     } else {
-        format!("[Paste {number}: {} chars]", grouped(text.chars().count()))
+        format!(
+            "[Paste {number}: {} chars{suffix}]",
+            grouped(text.chars().count())
+        )
     }
 }
 
@@ -81,7 +89,7 @@ impl TextBinding {
     fn paste(&self) -> Option<(&Range<usize>, &BoundPaste)> {
         match &self.kind {
             BindingKind::Paste(paste) => Some((&self.span, paste)),
-            BindingKind::Skill(_) | BindingKind::Attachment(_) => None,
+            BindingKind::Reference(_) | BindingKind::Skill(_) | BindingKind::Attachment(_) => None,
         }
     }
 }
@@ -181,12 +189,18 @@ impl TextBindings {
     pub fn expanded(&self, text: &str, range: Range<usize>) -> String {
         let mut expanded = String::new();
         let mut copied = range.start;
-        for (span, paste) in self.pastes_in(text) {
+        for binding in self.recognized_in(text) {
+            let span = &binding.span;
+            let replacement = match &binding.kind {
+                BindingKind::Paste(paste) => paste.text(),
+                BindingKind::Reference(target) => &target.url,
+                _ => continue,
+            };
             if span.start < copied || span.end > range.end {
                 continue;
             }
             expanded.push_str(&text[copied..span.start]);
-            expanded.push_str(&paste.text);
+            expanded.push_str(replacement);
             copied = span.end;
         }
         expanded.push_str(&text[copied..range.end]);
@@ -200,7 +214,8 @@ impl TextBindings {
         if !self.has_pastes() {
             return (text, self);
         }
-        let lowered = self.expanded(&text, 0..text.len());
+        let mut lowered = String::new();
+        let mut through = 0;
         let mut grown = 0isize;
         let mut carried = Vec::with_capacity(self.0.len());
         for binding in self.0 {
@@ -209,7 +224,19 @@ impl TextBindings {
             match kind {
                 BindingKind::Paste(paste) => {
                     if recognized {
-                        grown += paste.text.len() as isize - span.len() as isize;
+                        lowered.push_str(&text[through..span.start]);
+                        let (words, references) = reference_paste(
+                            paste.text(),
+                            shaman_protocol::ComposerReference::label,
+                        );
+                        let start = lowered.len();
+                        carried.extend(references.into_iter().map(|r| TextBinding {
+                            span: start + r.span.start as usize..start + r.span.end as usize,
+                            kind: BindingKind::Reference(r.target),
+                        }));
+                        lowered.push_str(&words);
+                        through = span.end;
+                        grown += words.len() as isize - span.len() as isize;
                     }
                 }
                 kind => carried.push(TextBinding {
@@ -218,7 +245,12 @@ impl TextBindings {
                 }),
             }
         }
+        lowered.push_str(&text[through..]);
         (lowered, Self(carried))
+    }
+
+    pub(crate) fn prompt_text(&self, text: &str) -> String {
+        self.clone().lowered(text.to_owned()).0
     }
 
     /// Whether a draft of `text` bound as these are would be sent as exactly
@@ -238,7 +270,13 @@ impl TextBindings {
     /// where it stands among the labels. `None` where the Prompt no longer
     /// reads as that draft did, so its own text is all there is to show.
     pub fn folded_over(&self, text: &str, prompt: &InitialPrompt) -> Option<Self> {
-        if self.expanded(text, 0..text.len()) != prompt.text {
+        // Returning references as separate units lets the reader edit their
+        // targets and keeps the metadata the server supplied for them.
+        if self
+            .pastes_in(text)
+            .any(|(_, paste)| !pasted_references(paste.text()).is_empty())
+            || self.prompt_text(text) != prompt.text
+        {
             return None;
         }
         // Each paste as the Prompt's text holds it, with how much longer the
@@ -249,8 +287,9 @@ impl TextBindings {
             .pastes_in(text)
             .map(|(span, paste)| {
                 let start = shift(span.start, grown);
-                grown += paste.text.len() as isize - span.len() as isize;
-                (start..start + paste.text.len(), grown)
+                let len = paste.text.len();
+                grown += len as isize - span.len() as isize;
+                (start..start + len, grown)
             })
             .collect::<Vec<_>>();
         let mut folded = Self::from_prompt(prompt)
@@ -305,6 +344,7 @@ mod tests {
                 invocation("review", 25..32),
                 invocation("fix", 54..58),
             ],
+            &[],
             &[],
         );
         bindings.bind_paste(6..24, "[Paste 1: 3 lines]".to_owned(), "a\nb\nc".to_owned());

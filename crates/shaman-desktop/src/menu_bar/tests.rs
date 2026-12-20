@@ -551,6 +551,7 @@ fn working_subagent_queued_approval_paste_and_unreachable_remote_availability_re
     snapshot.prompts.push(Prompt {
         id: PromptId::new(),
         text: "queued follow-up".into(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,

@@ -53,6 +53,7 @@ async fn authenticated_creation_returns_pending_before_async_provider_failure() 
             prompt: InitialPrompt {
                 id: prompt_id,
                 text: "Explain this workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -139,6 +140,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
         prompt: InitialPrompt {
             id: prompt_id,
             text: "Explain this workspace".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -188,6 +190,7 @@ async fn client_generated_prompt_ids_make_session_creation_retries_idempotent() 
             prompt: InitialPrompt {
                 id: prompt_id,
                 text: "Different content".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -274,6 +277,7 @@ async fn admitted_steers_stream_once_and_exact_retries_do_not_duplicate_them() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Initial Prompt".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -323,6 +327,7 @@ async fn admitted_steers_stream_once_and_exact_retries_do_not_duplicate_them() {
         prompt: InitialPrompt {
             id: prompt_id,
             text: "$smaller-interface use it".to_owned(),
+            references: Vec::new(),
             skill_invocations: vec![invocation.clone()],
             attachments: Vec::new(),
         },
@@ -419,6 +424,7 @@ async fn admitted_steers_stream_once_and_exact_retries_do_not_duplicate_them() {
             prompt: InitialPrompt {
                 id: prompt_id,
                 text: "Conflicting content".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -471,6 +477,7 @@ async fn admitted_steers_stream_once_and_exact_retries_do_not_duplicate_them() {
                 id: prompt_id,
                 text: command.prompt.text.clone(),
                 attachments: Vec::new(),
+                references: Vec::new(),
                 skill_invocations: vec![SkillInvocation {
                     skill_id: SkillId::new("different-safe-id"),
                     ..invocation
@@ -520,6 +527,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Initial Prompt".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -551,6 +559,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                         status: PromptStatus::Delivered,
                         withdrawal: None,
                         taken: None,
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,
@@ -584,6 +593,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                         pictures: Vec::new(),
                         truncated: false,
                         model: None,
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,
@@ -618,6 +628,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                             status: PromptStatus::Delivered,
                             withdrawal: None,
                             taken: None,
+                            references: Vec::new(),
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                             author: None,
@@ -665,6 +676,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Run this later".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -680,6 +692,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Run this after the first queue".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -695,6 +708,7 @@ async fn active_turn_admission_preserves_order_and_safe_steer_delivery() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Change direction now".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -832,6 +846,7 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Long-running work".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -864,6 +879,7 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Promote this Prompt".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -879,6 +895,7 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Cancel this Prompt".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -900,6 +917,7 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "$review after interruption".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![queued_invocation.clone()],
                     attachments: Vec::new(),
                 },
@@ -1129,6 +1147,7 @@ async fn consecutive_prompt_admissions_and_failures_do_not_collapse_revisions() 
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Initial Prompt".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1183,6 +1202,7 @@ async fn consecutive_prompt_admissions_and_failures_do_not_collapse_revisions() 
                     prompt: InitialPrompt {
                         id: prompt_id,
                         text: format!("Consecutive steer {}", index + 1),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -1249,6 +1269,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain this workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1274,6 +1295,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: " \n\t ".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1307,6 +1329,7 @@ async fn invalid_workspace_and_blank_prompt_are_rejected_before_session_creation
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain this workspace".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

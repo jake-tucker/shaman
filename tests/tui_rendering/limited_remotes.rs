@@ -286,6 +286,7 @@ fn nothing_is_asked_of_a_queued_prompt_where_sessions_may_only_be_read() {
     snapshot.prompts.push(Prompt {
         id: PromptId::new(),
         text: "wait your turn".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,
@@ -1040,6 +1041,7 @@ fn at_work(
             status: PromptStatus::Pending,
             withdrawal: None,
             taken: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             author: None,

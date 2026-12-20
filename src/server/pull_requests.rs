@@ -1612,7 +1612,10 @@ async fn link_pull_request(
     let link = SessionPullRequestLink {
         url: request.pull_request.normalized().map(|named| named.page()),
         pull_request: request.pull_request,
-        source: request.source,
+        source: match request.source {
+            PullRequestLinkSource::Referenced => PullRequestLinkSource::Manual,
+            source => source,
+        },
         linked_at: crate::protocol::SessionTimestamp(0),
         snapshot: None,
         watch: None,

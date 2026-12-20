@@ -1234,6 +1234,7 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
             prompt: shaman::protocol::InitialPrompt {
                 id: shaman::protocol::PromptId::new(),
                 text: "Publish older Chart.js visual".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2076,6 +2077,7 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
             prompt: shaman::protocol::InitialPrompt {
                 id: shaman::protocol::PromptId::new(),
                 text: "Publish combined five-library visual".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2430,6 +2432,7 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
             prompt: shaman::protocol::InitialPrompt {
                 id: shaman::protocol::PromptId::new(),
                 text: "Publish and export standalone HTML".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

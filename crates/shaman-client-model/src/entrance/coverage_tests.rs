@@ -485,6 +485,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
         withdrawal: None,
         taken: None,
         refused_in: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     });

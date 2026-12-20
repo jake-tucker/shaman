@@ -24,6 +24,7 @@ pub(super) async fn own_session(server: &mut HostedServer) -> SessionId {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Look around.".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

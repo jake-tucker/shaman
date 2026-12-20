@@ -456,6 +456,7 @@ async fn run_one_scenario(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: spec.prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

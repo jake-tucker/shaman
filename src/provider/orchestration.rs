@@ -4372,6 +4372,7 @@ async fn run_provider_session(
                 let initial = crate::protocol::InitialPrompt {
                     id: pending.id,
                     text: pending.text.clone(),
+                    references: pending.references.clone(),
                     skill_invocations: pending.skill_invocations.clone(),
                     attachments: pending.attachments.clone(),
                 };
@@ -5072,6 +5073,7 @@ async fn run_provider_session(
                     steered = provider_session.steer_turn(ProviderSteerInput {
                         input: ProviderInput::from_prompt(ProviderPrompt::from_user_prompt(
                             prompt.text.clone(),
+                            &prompt.references,
                             prompt.skill_invocations.clone(),
                             delivered_attachments,
                         )),
@@ -6794,6 +6796,7 @@ fn provider_turn_start(
             turn_id,
             input: ProviderInput::from_prompt(ProviderPrompt::from_user_prompt(
                 delivered.prompt.text,
+                &delivered.prompt.references,
                 delivered.prompt.skill_invocations,
                 attachments,
             ))
@@ -6994,6 +6997,7 @@ async fn revalidate_prompt_skills(
     let prompt = crate::protocol::InitialPrompt {
         id: prompt.id,
         text: prompt.text.clone(),
+        references: prompt.references.clone(),
         skill_invocations: prompt.skill_invocations.clone(),
         attachments: prompt.attachments.clone(),
     };
@@ -7224,6 +7228,7 @@ fn project_provider_event(
                                     status: MessageStatus::Streaming,
                                     content: String::new(),
                                     model: None,
+                                    references: Vec::new(),
                                     skill_invocations: Vec::new(),
                                     attachments: Vec::new(),
                                     pictures: Vec::new(),
@@ -8373,6 +8378,7 @@ mod tests {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "S waits as the Turn completes".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -8483,6 +8489,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: prompt.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -9126,6 +9133,7 @@ running 1 test",
                         status: MessageStatus::Completed,
                         content: answer.to_owned(),
                         model: None,
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         pictures: Vec::new(),
@@ -9939,6 +9947,7 @@ running 1 test",
                     prompt: InitialPrompt {
                         id: prompt,
                         text: text.to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -10012,6 +10021,7 @@ running 1 test",
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: "And also.".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -11076,6 +11086,7 @@ running 1 test",
                     prompt: InitialPrompt {
                         id: second,
                         text: "Second".to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },

@@ -6,7 +6,7 @@
 //! [`links`](super::links)'s.
 
 use crate::protocol::{
-    IssueLinkedSession, IssueLinkedSessionsEntry, IssueRef, SessionCatalogChange, SessionChange,
+    IssueLinkSource, IssueLinkedSession, IssueLinkedSessionsEntry, IssueRef, SessionChange,
     SessionId, SessionIssueLink,
 };
 use crate::provider::IssueContext;
@@ -72,8 +72,8 @@ impl SessionStore {
     }
 
     /// Links `link` to `session_id`, whose history must be held, answering
-    /// every link it holds after. An issue it already links stays as it was
-    /// linked.
+    /// every link it holds after. An explicit link promotes a reference in
+    /// place, keeping its original link time.
     pub(crate) fn link_issue(
         &self,
         session_id: SessionId,
@@ -82,7 +82,16 @@ impl SessionStore {
         self.may_link_issues(session_id)?;
         link.issue = link.issue.normalized();
         self.change_links(session_id, move |links| {
-            if links.iter().any(|held| held.issue.same_issue(&link.issue)) {
+            if let Some(held) = links
+                .iter_mut()
+                .find(|held| held.issue.same_issue(&link.issue))
+            {
+                if held.source == IssueLinkSource::Referenced
+                    && link.source == IssueLinkSource::Manual
+                {
+                    held.source = IssueLinkSource::Manual;
+                    return Ok(true);
+                }
                 return Ok(false);
             }
             if links.len() >= MOST_LINKS {
@@ -133,10 +142,6 @@ impl SessionStore {
                 &self.storage,
                 session_id,
                 SessionChange::LinkedIssuesChanged {
-                    linked_issues: links.clone(),
-                },
-                SessionCatalogChange::LinkedIssuesChanged {
-                    session_id,
                     linked_issues: links.clone(),
                 },
             )

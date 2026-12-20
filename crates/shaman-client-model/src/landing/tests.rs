@@ -285,6 +285,7 @@ fn taking_a_created_session_clears_a_spent_worktree_intent() {
         created.prompts.push(shaman_protocol::Prompt {
             id: prompt_id,
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -558,6 +559,7 @@ pub(crate) fn session_of(
     snapshot.prompts = vec![shaman_protocol::Prompt {
         id: prompt.id,
         text: prompt.text.clone(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,

@@ -155,6 +155,7 @@ pub(crate) fn earliest_pending_prompt<'a>(
 pub(super) struct PromptOwner {
     pub(super) session_id: SessionId,
     pub(super) text: String,
+    pub(super) references: Vec<crate::protocol::ReferenceBinding>,
     pub(super) skill_invocations: Vec<SkillInvocation>,
     pub(super) attachments: Vec<AttachmentBinding>,
     pub(super) agent_selection: Option<AgentSelection>,
@@ -423,6 +424,7 @@ impl SessionStore {
             };
             if owner.text != request.prompt.text
                 || owner.skill_invocations != request.prompt.skill_invocations
+                || !crate::protocol::same_references(&owner.references, &request.prompt.references)
                 || owner.attachments != request.prompt.attachments
                 || request
                     .session_id
@@ -607,6 +609,7 @@ impl SessionStore {
         let prompt = Prompt {
             id: request.prompt.id,
             text: request.prompt.text.clone(),
+            references: request.prompt.references.clone(),
             skill_invocations: request.prompt.skill_invocations.clone(),
             attachments: request.prompt.attachments.clone(),
             delivery: PromptDelivery::Steer,
@@ -701,6 +704,7 @@ impl SessionStore {
             PromptOwner {
                 session_id,
                 text: request.prompt.text,
+                references: request.prompt.references,
                 skill_invocations: request.prompt.skill_invocations,
                 attachments: request.prompt.attachments,
                 agent_selection: request.agent_selection,
@@ -860,6 +864,7 @@ impl SessionStore {
         let prompt = Prompt {
             id: request.prompt.id,
             text: request.prompt.text.clone(),
+            references: request.prompt.references.clone(),
             skill_invocations: request.prompt.skill_invocations.clone(),
             attachments: request.prompt.attachments.clone(),
             delivery: request.delivery,
@@ -940,6 +945,7 @@ impl SessionStore {
             PromptOwner {
                 session_id,
                 text: request.prompt.text,
+                references: request.prompt.references,
                 skill_invocations: request.prompt.skill_invocations,
                 attachments: request.prompt.attachments,
                 agent_selection: None,
@@ -1037,7 +1043,13 @@ impl SessionStore {
             );
         }
         changes.extend(state.owed_remote_notices(session_id, delivered.turn_id));
-        state.commit(&self.storage, session_id, changes)?;
+        state.commit_delivery(
+            &self.storage,
+            session_id,
+            delivered.turn_id,
+            std::slice::from_ref(&delivered.prompt),
+            changes,
+        )?;
         state.forget_owed_remote_notices(session_id);
         let record = state
             .sessions
@@ -1125,7 +1137,13 @@ impl SessionStore {
         let mut changes = Vec::with_capacity(2);
         append_steer_delivery_changes(&mut changes, &prompt, turn_id);
         changes.push(taken(prompt_id, turn_id));
-        state.commit(&self.storage, session_id, changes)?;
+        state.commit_delivery(
+            &self.storage,
+            session_id,
+            turn_id,
+            std::slice::from_ref(&prompt),
+            changes,
+        )?;
         let record = state
             .sessions
             .get_mut(&session_id)
@@ -1318,7 +1336,7 @@ impl SessionStore {
                 taken(prompt.id, turn_id),
             ]);
         }
-        state.commit(&self.storage, session_id, changes)?;
+        state.commit_delivery(&self.storage, session_id, turn_id, &delivered, changes)?;
         Ok(delivered
             .into_iter()
             .map(|mut prompt| {
@@ -1666,6 +1684,7 @@ fn delivered_message(prompt: &Prompt, turn_id: TurnId) -> Message {
         status: MessageStatus::Completed,
         content: prompt.text.clone(),
         model: None,
+        references: prompt.references.clone(),
         skill_invocations: prompt.skill_invocations.clone(),
         attachments: prompt.attachments.clone(),
         pictures: Vec::new(),
@@ -1745,6 +1764,7 @@ impl PromptOwner {
     fn canonical_creation_directory(&self, request: &CreateSessionRequest) -> Option<PathBuf> {
         if self.text != request.prompt.text
             || self.skill_invocations != request.prompt.skill_invocations
+            || !crate::protocol::same_references(&self.references, &request.prompt.references)
             || self.attachments != request.prompt.attachments
             || request
                 .session_id
@@ -1777,6 +1797,7 @@ impl PromptOwner {
         self.session_id == session_id
             && self.text == request.prompt.text
             && self.skill_invocations == request.prompt.skill_invocations
+            && crate::protocol::same_references(&self.references, &request.prompt.references)
             && self.attachments == request.prompt.attachments
             && self.author.as_ref() == author
             && matches!(&self.origin, PromptOrigin::Admission(delivery) if *delivery == request.delivery)
@@ -2046,6 +2067,7 @@ mod promotion_tests {
         InitialPrompt {
             id: PromptId::new(),
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         }

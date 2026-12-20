@@ -131,6 +131,7 @@ async fn read_across_a_restart(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Answer the question".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

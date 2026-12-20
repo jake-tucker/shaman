@@ -166,6 +166,7 @@ async fn deliver(opened: &Opened, text: &str, delivery: PromptDelivery) {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -3371,6 +3372,7 @@ async fn a_scheduled_compaction_is_copilots_manual_compact_asked_ahead_of_its_re
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep going".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

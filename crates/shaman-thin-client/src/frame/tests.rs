@@ -43,6 +43,7 @@ pub(super) fn prompt(text: &str, delivery: PromptDelivery, order: u64) -> Prompt
     Prompt {
         id: PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery,
@@ -1387,6 +1388,7 @@ fn a_lost_stop_gives_back_a_steer_its_turn_ended_under_only_where_this_screen_se
     let withdrawn = |text: &str, withdrawal| Prompt {
         id: shaman_protocol::PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: shaman_protocol::PromptDelivery::Steer,

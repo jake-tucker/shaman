@@ -570,6 +570,7 @@ pub(super) fn restored_record(
         prompts.entry(prompt.id).or_insert_with(|| PromptOwner {
             session_id: persisted.snapshot.session.id,
             text: prompt.text.clone(),
+            references: prompt.references.clone(),
             skill_invocations: prompt.skill_invocations.clone(),
             attachments: prompt.attachments.clone(),
             agent_selection: None,

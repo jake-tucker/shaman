@@ -171,6 +171,7 @@ async fn create_session(client: &ManagedClient, workspace: &std::path::Path) -> 
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: FIRST_PROMPT.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -363,6 +364,7 @@ async fn a_bound_skill_marker_is_plain_text_in_a_codex_title_errand() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: PROMPT.to_owned(),
+                references: Vec::new(),
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },

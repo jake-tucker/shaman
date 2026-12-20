@@ -149,6 +149,7 @@ impl Entry {
                 status: MessageStatus::Completed,
                 content: content.to_owned(),
                 model: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 pictures: Vec::new(),
@@ -651,6 +652,7 @@ fn prompts_not_yet_delivered_follow_the_plan_keyed_by_their_prompt() {
     let pending = PendingPrompt::users(InitialPrompt {
         id: PromptId::new(),
         text: "And test it".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     });
@@ -759,6 +761,7 @@ fn a_unit_that_leads_into_a_session_carries_it_in_its_key() {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "And then".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -975,6 +978,7 @@ fn push_msg(
         status,
         model: None,
         content: content.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),

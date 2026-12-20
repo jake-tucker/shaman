@@ -47,6 +47,7 @@ impl Built {
             status: MessageStatus::Completed,
             content: content.to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -314,6 +315,7 @@ fn a_live_turns_card_names_the_activity_running_now_and_its_answer_streams_outsi
         status: MessageStatus::Streaming,
         content: "The flag is".to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),
@@ -642,6 +644,7 @@ fn the_model_that_answered_is_named_where_it_differs_from_the_one_selected() {
             selected: ModelId::new(selected),
             actual: ModelId::new(actual),
         }),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),
@@ -867,6 +870,7 @@ fn a_bubble_says_what_its_message_carried_beside_its_text() {
         status: MessageStatus::Completed,
         content: "$review this".to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: vec![SkillInvocation {
             skill_id: SkillId::new("review"),
             name: "review".to_owned(),
@@ -949,6 +953,7 @@ fn a_prompt_sent_and_not_yet_delivered_stands_at_the_foot_as_the_message_it_will
     let prompt = |delivery, status| shaman_protocol::Prompt {
         id: shaman_protocol::PromptId::new(),
         text: format!("{delivery:?} {status:?}"),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery,
@@ -1231,6 +1236,7 @@ fn streaming_visual_placement_keeps_stable_ids_renders_unresolved_as_labels_and_
         pictures: Vec::new(),
         truncated: false,
         author: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         model: None,
     });

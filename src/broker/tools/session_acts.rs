@@ -257,6 +257,7 @@ impl BrokerTools {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: send.prompt,
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },

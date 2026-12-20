@@ -896,6 +896,7 @@ async fn a_sidekicks_interrupt_that_only_withdraws_carried_steers_leaves_it_owed
             prompt: shaman::protocol::InitialPrompt {
                 id: shaman::protocol::PromptId::new(),
                 text: "$review the login change".to_owned(),
+                references: Vec::new(),
                 skill_invocations: vec![shaman::protocol::SkillInvocation {
                     skill_id: shaman::protocol::SkillId::new("safe-review-id"),
                     name: "review".to_owned(),

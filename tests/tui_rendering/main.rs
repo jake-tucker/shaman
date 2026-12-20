@@ -27,6 +27,7 @@ mod image_paste;
 mod integrations;
 mod interactive_pairing;
 mod interventions;
+mod issue_references;
 mod issues;
 mod issues_served;
 mod landing_notice;

@@ -701,6 +701,7 @@ fn esc_outside_press_and_chord_shut_palette_and_restore_keys_to_where_they_were(
         snap.prompts.push(Prompt {
             id: PromptId::new(),
             text: "Queued follow-up".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,

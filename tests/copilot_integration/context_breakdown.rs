@@ -204,6 +204,7 @@ async fn a_session_reopened_after_a_restart_answers_from_its_recorded_breakdown(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Measure context".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

@@ -1,4 +1,4 @@
-//! Composer completions for Slash Commands (`/word`) and Skills (`$word`), plus
+//! Composer completions for Slash Commands, Skills and issue or pull request references, plus
 //! atomic Skill Invocation pill bookkeeping and Skill Catalog state (spec E4,
 //! E10, E11, E16).
 //!
@@ -29,13 +29,13 @@ use shaman_client_model::commands::{
     SemanticCommandId, descriptor, slash_command_invocation_on, tui_command_unavailable_message,
 };
 use shaman_client_model::completion::{
-    AUTOCOMPLETE_LIMIT, SkillCompletion, command_matches_for_on, skill_completion, skill_trigger,
-    slash_trigger,
+    AUTOCOMPLETE_LIMIT, SkillCompletion, command_matches_for_on, reference_trigger,
+    skill_completion, skill_trigger, slash_trigger,
 };
 use shaman_client_model::text_binding::BindingKind;
 use shaman_protocol::{
-    AttachmentId, ClientKind, Outlook, SkillCatalog, SkillCatalogCapabilities, SkillCatalogRequest,
-    SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation, TextSpan,
+    AttachmentId, ClientKind, ComposerReference, Outlook, SkillCatalog, SkillCatalogCapabilities,
+    SkillCatalogRequest, SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation, TextSpan,
 };
 
 use crate::chords::command_label;
@@ -76,6 +76,7 @@ pub(crate) fn skill_row_key(id: &SkillId) -> String {
 pub(crate) enum CompletionKind {
     Commands,
     Skills,
+    References,
 }
 
 /// The matched token being completed and the byte span a chosen item replaces.
@@ -90,12 +91,17 @@ pub(crate) struct CompletionTrigger {
 pub(crate) enum CompletionCandidate {
     Command(SemanticCommandId),
     Skill(SkillDescriptor),
+    Reference(ComposerReference),
 }
 
 /// What confirming the selected completion asks the window to do.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CompletionConfirmation {
     InvokeCommand(SemanticCommandId),
+    InsertReference {
+        replacement: Range<usize>,
+        target: ComposerReference,
+    },
     InsertSkill {
         replacement: Range<usize>,
         skill: SkillDescriptor,
@@ -109,6 +115,7 @@ pub(crate) struct CompletionMode {
     pub(crate) trigger: CompletionTrigger,
     pub(crate) candidates: Vec<CompletionCandidate>,
     pub(crate) selected: usize,
+    navigated: bool,
     pub(crate) disabled: Vec<SkillDescriptor>,
     pub(crate) stale: Vec<SkillDescriptor>,
     pub(crate) message: Option<String>,
@@ -126,6 +133,12 @@ impl CompletionMode {
     fn confirmation(&self) -> Option<CompletionConfirmation> {
         match self.candidates.get(self.selected)? {
             CompletionCandidate::Command(id) => Some(CompletionConfirmation::InvokeCommand(*id)),
+            CompletionCandidate::Reference(target) => {
+                Some(CompletionConfirmation::InsertReference {
+                    replacement: self.trigger.replacement.clone(),
+                    target: target.clone(),
+                })
+            }
             CompletionCandidate::Skill(skill) => Some(CompletionConfirmation::InsertSkill {
                 replacement: self.trigger.replacement.clone(),
                 skill: skill.clone(),
@@ -137,6 +150,7 @@ impl CompletionMode {
         match self.candidates.get(self.selected)? {
             CompletionCandidate::Command(id) => Some(command_row_key(*id)),
             CompletionCandidate::Skill(skill) => Some(skill_row_key(&skill.id)),
+            CompletionCandidate::Reference(target) => Some(reference_row_key(target)),
         }
     }
 
@@ -163,7 +177,7 @@ struct DismissedToken {
     start: usize,
 }
 
-/// Desktop-side state for the composer's Slash Command and Skill completion list.
+/// One list shared by Slash Commands, Skills and references.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ComposerCompletion {
     mode: Option<CompletionMode>,
@@ -199,6 +213,12 @@ impl ComposerCompletion {
         self.mode()?.active_row_key()
     }
 
+    /// An unconfirmed number can always be sent as written, even with one exact suggestion.
+    pub(crate) fn accepts_enter(&self) -> bool {
+        self.mode()
+            .is_some_and(|mode| mode.kind != CompletionKind::References || mode.navigated)
+    }
+
     /// The confirmation for the currently highlighted candidate, if any.
     pub(crate) fn selected_confirmation(&self) -> Option<CompletionConfirmation> {
         self.mode()?.confirmation()
@@ -208,6 +228,7 @@ impl ComposerCompletion {
     pub(crate) fn select_previous(&mut self) {
         if let Some(mode) = self.mode.as_mut() {
             mode.select_previous();
+            mode.navigated = true;
         }
     }
 
@@ -215,6 +236,7 @@ impl ComposerCompletion {
     pub(crate) fn select_next(&mut self) {
         if let Some(mode) = self.mode.as_mut() {
             mode.select_next();
+            mode.navigated = true;
         }
     }
 
@@ -248,6 +270,49 @@ impl ComposerCompletion {
     pub(crate) fn reset(&mut self) {
         self.mode = None;
         self.dismissed = None;
+    }
+
+    fn sync_references(
+        &mut self,
+        query: &str,
+        replacement: Range<usize>,
+        model: &mut shaman_client_model::client::ClientModel,
+    ) {
+        if self.dismissed
+            == Some(DismissedToken {
+                kind: CompletionKind::References,
+                start: replacement.start,
+            })
+        {
+            self.mode = None;
+            return;
+        }
+        self.dismissed = None;
+        let trigger = CompletionTrigger {
+            query: query.to_owned(),
+            replacement,
+        };
+        let candidates: Vec<_> = model
+            .reference_completions(query)
+            .into_iter()
+            .take(AUTOCOMPLETE_LIMIT)
+            .map(CompletionCandidate::Reference)
+            .collect();
+        let previous = self.mode.as_ref().filter(|mode| {
+            mode.kind == CompletionKind::References
+                && mode.trigger == trigger
+                && mode.candidates == candidates
+        });
+        self.mode = Some(CompletionMode {
+            kind: CompletionKind::References,
+            trigger,
+            selected: previous.map_or(0, |mode| mode.selected),
+            navigated: previous.is_some_and(|mode| mode.navigated),
+            candidates,
+            disabled: Vec::new(),
+            stale: Vec::new(),
+            message: None,
+        });
     }
 
     /// Recomputes the completion state for the composer's current text,
@@ -304,6 +369,7 @@ impl ComposerCompletion {
             let selected = selected.min(offered.len().saturating_sub(1));
             self.mode = Some(CompletionMode {
                 kind: CompletionKind::Skills,
+                navigated: false,
                 trigger,
                 candidates: offered
                     .into_iter()
@@ -374,6 +440,7 @@ impl ComposerCompletion {
             .min(matches.len().saturating_sub(1));
         self.mode = Some(CompletionMode {
             kind: CompletionKind::Commands,
+            navigated: false,
             trigger,
             candidates: matches
                 .into_iter()
@@ -504,18 +571,20 @@ pub(crate) struct PillPaste {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PillKind {
     Skill,
+    Reference,
     AttachmentUploading,
     AttachmentUploaded,
     Paste,
 }
 
 /// Maps Rune `Mark::Pill` IDs in the composer back to their Skill Invocation,
-/// Attachment, or Collapsed Paste metadata so Undo, Copy/Cut, tray rendering,
+/// reference, Attachment, or Collapsed Paste metadata so Undo, Copy/Cut, tray rendering,
 /// and editor sync preserve exact identity across edits.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ComposerPills {
     next_id: u64,
     skills: HashMap<String, SkillInvocation>,
+    references: HashMap<String, ComposerReference>,
     attachments: HashMap<String, PillAttachment>,
     pastes: HashMap<String, PillPaste>,
 }
@@ -526,6 +595,7 @@ impl ComposerPills {
     /// `next_id` monotonic so IDs are never reused.
     pub(crate) fn clear(&mut self) {
         self.skills.clear();
+        self.references.clear();
         self.attachments.clear();
         self.pastes.clear();
     }
@@ -553,6 +623,17 @@ impl ComposerPills {
         let id = format!("{SKILL_PILL_PREFIX}{}", self.next_id);
         self.skills.insert(id.clone(), invocation.clone());
         id
+    }
+
+    pub(crate) fn register_reference(&mut self, target: ComposerReference) -> String {
+        self.next_id += 1;
+        let id = format!("reference:{}", self.next_id);
+        self.references.insert(id.clone(), target);
+        id
+    }
+
+    pub(crate) fn reference(&self, id: &str) -> Option<&ComposerReference> {
+        self.references.get(id)
     }
 
     /// Allocates a unique pill ID for an Attachment whose upload is in flight.
@@ -652,19 +733,12 @@ impl ComposerPills {
         self.pastes.get(id)
     }
 
-    /// Snapshot of Collapsed Paste pill IDs -> expanded text, handed to Rune's
-    /// `El::pill_copy_text` so Copy/Cut takes a Collapsed Paste's words.
-    pub(crate) fn paste_copy_map(&self) -> HashMap<String, String> {
-        self.pastes
-            .iter()
-            .map(|(id, paste)| (id.clone(), paste.text.clone()))
-            .collect()
-    }
-
     /// Returns the pill kind for `id`, if known.
     pub(crate) fn kind_of(&self, id: &str) -> Option<PillKind> {
         if self.skills.contains_key(id) {
             Some(PillKind::Skill)
+        } else if self.references.contains_key(id) {
+            Some(PillKind::Reference)
         } else if let Some(attachment) = self.attachments.get(id) {
             match attachment.state {
                 AttachmentPillState::Uploading { .. } => Some(PillKind::AttachmentUploading),
@@ -678,7 +752,7 @@ impl ComposerPills {
         }
     }
 
-    /// Builds Rune `MarkRange`s for every explicit Skill Invocation, uploaded
+    /// Builds Rune `MarkRange`s for every reference, explicit Skill Invocation, uploaded
     /// Attachment, Collapsed Paste, and still-uploading Attachment placeholder
     /// in `draft`, registering each in this table.
     pub(crate) fn marks_for_draft(
@@ -696,6 +770,13 @@ impl ComposerPills {
                         start: binding.span.start,
                         end: binding.span.end,
                         mark: Mark::Pill(pill_id),
+                    });
+                }
+                BindingKind::Reference(target) => {
+                    marks.push(MarkRange {
+                        start: binding.span.start,
+                        end: binding.span.end,
+                        mark: Mark::Pill(self.register_reference(target.clone())),
                     });
                 }
                 BindingKind::Attachment(attachment) => {
@@ -802,6 +883,7 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     let list_label = match mode.kind {
         CompletionKind::Commands => "Slash commands",
         CompletionKind::Skills => "Skills",
+        CompletionKind::References => "Issues and pull requests",
     };
 
     let row_count = mode.candidates.len() + mode.disabled.len() + mode.stale.len();
@@ -864,6 +946,9 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
             let row_el = match candidate {
                 CompletionCandidate::Command(id) => {
                     command_row(window, *id, index, is_active, layout, kit)
+                }
+                CompletionCandidate::Reference(target) => {
+                    reference_row(target, index, is_active, layout, kit)
                 }
                 CompletionCandidate::Skill(skill) => skill_row(
                     skill,
@@ -1032,6 +1117,75 @@ fn command_row(
                 .nowrap()
                 .a11y_hidden(),
         );
+    }
+    bind_candidate_row(item, index)
+}
+
+fn reference_row_key(target: &ComposerReference) -> String {
+    format!("composer-completion-reference-{}", target.number)
+}
+
+fn reference_row(
+    target: &ComposerReference,
+    index: usize,
+    is_active: bool,
+    layout: RowLayout,
+    kit: &Kit,
+) -> El {
+    use shaman_client_model::issues::plain::one_line;
+    let title = one_line(target.title.as_deref().unwrap_or_default());
+    let state = one_line(target.state.as_deref().unwrap_or_default());
+    let kind = if target.pull_request {
+        "Pull request"
+    } else {
+        "Issue"
+    };
+    let number = format!("#{}", target.number);
+    let mut item = row()
+        .key(reference_row_key(target))
+        .role("option")
+        .label(format!("{kind} {number}, {title}, {state}"))
+        .position_in_set(layout.position, layout.total)
+        .focus_selected(is_active)
+        .w_full()
+        .h(layout.height)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(layout.radius)
+        .cursor(Cursor::Pointer)
+        .preserve_focus_on_press(true)
+        .child(
+            rune::icon(super::reference_icon(target), 14.0)
+                .color(kit.c.icon_base)
+                .a11y_hidden(),
+        )
+        .child(
+            text(number)
+                .font(kit.ty.ui_compact)
+                .color(kit.c.text_base)
+                .nowrap()
+                .a11y_hidden(),
+        )
+        .child(
+            text(title)
+                .font(kit.ty.small)
+                .color(kit.c.text_base)
+                .grow(1.0)
+                .shrink()
+                .truncate()
+                .min_w(0.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(state)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .nowrap()
+                .a11y_hidden(),
+        );
+    if is_active {
+        item = item.fill(kit.c.hover);
     }
     bind_candidate_row(item, index)
 }
@@ -1227,10 +1381,14 @@ impl Window {
         })
     }
 
-    /// Re-requests a failed or stale Skill Catalog when the caret newly enters
-    /// a Skill completion token.
-    pub(crate) fn retry_failed_skills_if_entering(&mut self, was_skill_completion: bool) {
-        if !was_skill_completion && let Some(request) = self.skill_catalog_retry_request() {
+    /// Forward searches queued by the model on local edits and selection changes.
+    /// Server events already carry outstanding work in their own reply.
+    pub(crate) fn request_completions(&mut self, was_skill_completion: bool) {
+        if self.composer_completion.mode.as_ref().is_some_and(|mode| {
+            mode.kind == CompletionKind::References && mode.candidates.is_empty()
+        }) {
+            self.reply(Vec::new());
+        } else if !was_skill_completion && let Some(request) = self.skill_catalog_retry_request() {
             self.reply(vec![self.refresh_skills_ask(request)]);
         }
     }
@@ -1240,7 +1398,7 @@ impl Window {
     pub(crate) fn composer_selection_changed(&mut self) {
         let was_skill_completion = self.composer_completion.is_skill_completion();
         self.sync_composer_completion_only();
-        self.retry_failed_skills_if_entering(was_skill_completion);
+        self.request_completions(was_skill_completion);
     }
 
     /// Stores a freshly arrived Skill Catalog if it matches the current view,
@@ -1329,6 +1487,21 @@ impl Window {
             .map_or_else(HashSet::new, |draft| draft.valid_skill_ids());
         let pill_ranges: Vec<Range<usize>> =
             self.composer.pills().map(|(range, _)| range).collect();
+        // A session change lands before its editor is swapped. Never send the
+        // previous draft's partial query to the newly selected workspace.
+        if self.composing.as_ref() == Some(&key)
+            && self.model.drafts().text(&key) == self.composer.text
+            && self.composer.anchor == self.composer.focus
+            && let Some((query, range)) =
+                reference_trigger(&self.composer.text, self.composer.focus)
+            && !pill_ranges
+                .iter()
+                .any(|pill| pill.start < range.end && range.start < pill.end)
+        {
+            self.composer_completion
+                .sync_references(query, range, &mut self.model);
+            return;
+        }
         self.composer_completion.sync(
             &self.composer.text,
             (self.composer.anchor, self.composer.focus),
@@ -1345,29 +1518,43 @@ impl Window {
         self.composer_completion.dismiss_active();
     }
 
-    /// Takes the currently selected completion: either runs the Slash Command
-    /// or inserts the Skill Invocation as one atomic Rune pill plus a space.
+    /// Runs a Slash Command or inserts one atomic pill and a space in a single undo step.
     pub(crate) fn accept_completion(&mut self, tx: &mut Tx) -> bool {
         let Some(confirmation) = self.composer_completion.selected_confirmation() else {
             return false;
         };
-        match confirmation {
+        let (replacement, pill_id, written) = match confirmation {
             CompletionConfirmation::InvokeCommand(command) => {
                 self.composer_completion.dismiss_active();
                 self.execute_slash_command(command, None, tx);
-                true
+                return true;
+            }
+            CompletionConfirmation::InsertReference {
+                replacement,
+                target,
+            } => {
+                let written = self.model.reference_label(&target);
+                (
+                    replacement,
+                    self.composer_pills.register_reference(target),
+                    written,
+                )
             }
             CompletionConfirmation::InsertSkill { replacement, skill } => {
                 let written = format!("${}", skill.name);
-                let pill_id = self.composer_pills.register_skill(&skill);
-                self.composer.undo_group(|edit| {
-                    edit.replace_with_pill(replacement, pill_id, &written);
-                    edit.insert(" ");
-                });
-                self.composer_completion.reset();
-                self.composed();
-                true
+                (
+                    replacement,
+                    self.composer_pills.register_skill(&skill),
+                    written,
+                )
             }
-        }
+        };
+        self.composer.undo_group(|edit| {
+            edit.replace_with_pill(replacement, pill_id, &written);
+            edit.insert(" ");
+        });
+        self.composer_completion.reset();
+        self.composed();
+        true
     }
 }

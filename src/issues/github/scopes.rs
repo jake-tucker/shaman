@@ -17,10 +17,11 @@ use reqwest::Url;
 use super::GitHubIssues;
 use crate::{
     forge::{
-        BatchNode, ForgeHost, Priority, is_repository_word, remote_forge_host, repository_path,
+        BatchNode, Forge, ForgeHost, Priority, is_repository_word, remote_forge_host,
+        repository_path,
     },
-    issues::{WorkspaceRepository, remotes},
-    protocol::{IssueRef, IssueScopeEntry, IssueScopeRef, IssueTrackerKind},
+    issues::{IssueTrackers, WorkspaceRepository, remotes},
+    protocol::{IssueRef, IssueScopeEntry, IssueScopeRef, IssueTrackerKind, WorkspaceId},
 };
 
 /// The issue `url` names on one of `hosts`, and its display key:
@@ -73,35 +74,70 @@ struct Derived {
     remote: String,
 }
 
-impl GitHubIssues {
-    /// The scope `remote` derives, where it names a repository on a Forge
-    /// Host turned on that Shaman reaches as GitHub.
-    async fn derived(&self, remote: &remotes::Remote) -> Option<Derived> {
-        let settings = self.forge().settings();
-        let host = remote_forge_host(
-            &remote.url,
-            settings
-                .hosts
-                .iter()
-                .map(|(host, config)| (host.as_str(), config)),
-        )?;
-        let config = settings.hosts.get(host.as_str());
-        if config.is_some_and(|config| !config.enabled) {
-            return None;
+impl IssueTrackers {
+    /// Derive only this workspace's primary repository, without probing GitHub
+    /// for issue settings or inspecting the remotes of other workspaces.
+    pub(crate) async fn primary_github_repository(
+        &self,
+        forge: &Forge,
+        workspace: &WorkspaceId,
+    ) -> Option<(ForgeHost, String)> {
+        let repository = (self.inner.repositories)()
+            .into_iter()
+            .find(|repo| &repo.workspace_id == workspace)
+            .or_else(|| {
+                if self.own_client {
+                    self.opened()
+                        .iter()
+                        .find(|repo| &repo.workspace_id == workspace)
+                        .cloned()
+                } else {
+                    None
+                }
+            })?;
+        let remotes =
+            tokio::task::spawn_blocking(move || remotes::remotes(&repository.metadata_directory))
+                .await
+                .ok()?;
+        for name in ["upstream", "origin"] {
+            if let Some(remote) = remotes.iter().find(|remote| remote.name == name)
+                && let Some(primary) = derived(forge, remote).await
+            {
+                return Some((primary.host, primary.scope));
+            }
         }
-        let recognised = host.is_github_cloud()
-            || config.is_some()
-            || self.forge().credential(&host, None).await.is_ok();
-        if !recognised {
-            return None;
-        }
-        Some(Derived {
-            scope: repository_path(&remote.url)?,
-            host,
-            remote: remote.name.clone(),
-        })
+        None
     }
+}
 
+/// The scope `remote` derives, where it names a repository on a Forge
+/// Host turned on that Shaman reaches as GitHub.
+async fn derived(forge: &Forge, remote: &remotes::Remote) -> Option<Derived> {
+    let settings = forge.settings();
+    let host = remote_forge_host(
+        &remote.url,
+        settings
+            .hosts
+            .iter()
+            .map(|(host, config)| (host.as_str(), config)),
+    )?;
+    let config = settings.hosts.get(host.as_str());
+    if config.is_some_and(|config| !config.enabled) {
+        return None;
+    }
+    let recognised =
+        host.is_github_cloud() || config.is_some() || forge.credential(&host, None).await.is_ok();
+    if !recognised {
+        return None;
+    }
+    Some(Derived {
+        scope: repository_path(&remote.url)?,
+        host,
+        remote: remote.name.clone(),
+    })
+}
+
+impl GitHubIssues {
     /// The Issue Scopes `repositories` derive, each Workspace's primary
     /// first, and whether each takes issues where GitHub said.
     pub(super) async fn derive_scopes(
@@ -127,11 +163,11 @@ impl GitHubIssues {
         for (repository, remotes) in repositories.iter().zip(read) {
             let named = |name: &str| remotes.iter().find(|remote| remote.name == name);
             let upstream = match named("upstream") {
-                Some(remote) => self.derived(remote).await,
+                Some(remote) => derived(self.forge(), remote).await,
                 None => None,
             };
             let origin = match named("origin") {
-                Some(remote) => self.derived(remote).await,
+                Some(remote) => derived(self.forge(), remote).await,
                 None => None,
             };
             let mut derived = Vec::new();

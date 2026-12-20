@@ -61,6 +61,7 @@ fn queued_prompt(text: &str, order: u64) -> Prompt {
     Prompt {
         id: PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,
@@ -77,6 +78,7 @@ fn refused_steer(text: &str, order: u64, turn_id: TurnId) -> Prompt {
     Prompt {
         id: PromptId::new(),
         text: text.to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,
@@ -514,6 +516,7 @@ fn a_steer_just_sent_stands_at_the_transcript_foot_and_when_refused_moves_to_fir
             prompt: Prompt {
                 id: steer_id,
                 text: "Change direction".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 delivery: PromptDelivery::Steer,
@@ -599,6 +602,7 @@ fn returned_steers_restore_into_composer_or_history_and_say_why_once_on_the_comp
                 prompt: Prompt {
                     id: steer_id,
                     text: "Steer back".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                     delivery: PromptDelivery::Steer,
@@ -656,6 +660,7 @@ fn returned_steers_restore_into_composer_or_history_and_say_why_once_on_the_comp
                 prompt: Prompt {
                     id: steer_id2,
                     text: "Steer to history".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                     delivery: PromptDelivery::Steer,
@@ -1089,4 +1094,44 @@ fn a_queued_prompt_is_let_alone_where_its_session_may_only_be_read() {
             prompt_id: queued.id,
         }]
     );
+}
+
+#[test]
+fn editing_a_queued_prompt_restores_only_the_explicit_reference_and_recall_keeps_the_plain_draft() {
+    let (mut snapshot, _) = working_session("References");
+    let mut queued = queued_prompt("Compare #42 and #42", 1);
+    let target = shaman_protocol::ComposerReference::of_page(
+        "https://github.com/other/tools/pull/42#discussion_r7",
+    )
+    .unwrap();
+    queued.references.push(shaman_protocol::ReferenceBinding {
+        span: (8..11).into(),
+        target,
+    });
+    snapshot.prompts.push(queued.clone());
+    let (mut rt, _) = open_session(&snapshot);
+    send_key(&mut rt, Key::Text(queued.text.clone()), BARE);
+    hover_card(&mut rt, queued.id);
+    press(&mut rt, &card_edit_key(queued.id));
+    updates(
+        &mut rt,
+        &mut snapshot,
+        vec![SessionChange::PromptStatusChanged {
+            prompt_id: queued.id,
+            status: PromptStatus::Cancelled,
+        }],
+    );
+    assert_eq!(
+        rt.state
+            .composer
+            .pills()
+            .map(|(r, _)| r)
+            .collect::<Vec<_>>(),
+        vec![8..11]
+    );
+    rt.update(|window, _| window.composer.set_caret(0));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Up, BARE);
+    assert_eq!(rt.state.composer.text, "Compare #42 and #42");
+    assert_eq!(rt.state.composer.pills().count(), 0);
 }

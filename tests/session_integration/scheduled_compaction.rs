@@ -455,6 +455,7 @@ async fn admit_prompt(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Carry on".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

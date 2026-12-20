@@ -44,6 +44,7 @@ fn create_request(workspace: &std::path::Path, prompt: &str) -> CreateSessionReq
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: prompt.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -718,6 +719,7 @@ async fn a_session_with_no_agent_selection_asks_for_no_errand_at_all() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the seam".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1120,6 +1122,7 @@ async fn a_pinned_selection_titles_a_session_that_has_selected_no_provider() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the seam".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

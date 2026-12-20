@@ -329,6 +329,7 @@ fn a_prompt_awaiting_delivery_lists_its_attachments_as_its_message_will() {
                 prompt: Prompt {
                     id: PromptId::new(),
                     text: text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: vec![bound(&diagram(), text, "[Image 1]")],
                     delivery: PromptDelivery::Steer,
@@ -427,6 +428,7 @@ async fn every_client_draws_the_same_rows_from_the_snapshot_even_after_a_restart
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: vec![
                     bound(&wide, text, "[Image 1]"),

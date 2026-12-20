@@ -88,6 +88,7 @@ async fn titled_session_with_timings(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: FIRST_PROMPT.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

@@ -118,6 +118,7 @@ async fn delegating_in(server: &mut HostedServer, directory: &std::path::Path) -
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Plan the work".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },

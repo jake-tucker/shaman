@@ -147,6 +147,7 @@ async fn send_prompt(fixture: &WorkingTurn) {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Carry on".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -442,6 +443,7 @@ async fn prompt_restarted(
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Carry on".into(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -826,6 +828,7 @@ async fn a_turn_left_open_by_a_stop_or_failed_before_it_began_leaves_the_moment_
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Carry on".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

@@ -383,6 +383,7 @@ fn prompted_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
     snapshot.prompts.push(Prompt {
         id: prompt_id,
         text: "Cover the empty input as well.".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,
@@ -406,6 +407,7 @@ fn prompted_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
         status: MessageStatus::Completed,
         content: "Cover the empty input as well.".to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),
@@ -538,6 +540,7 @@ fn awaiting_a_sidekicks_prompt(
     snapshot.prompts.push(Prompt {
         id: PromptId::new(),
         text: "Cover the empty input as well.".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,
@@ -583,6 +586,7 @@ fn queued_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
         snapshot.prompts.push(Prompt {
             id: PromptId::new(),
             text: text.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,
@@ -826,6 +830,7 @@ fn answered_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
     snapshot.prompts.push(Prompt {
         id: prompt_id,
         text: "Run the tests.".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Steer,
@@ -849,6 +854,7 @@ fn answered_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
         status: MessageStatus::Completed,
         content: "Run the tests.".to_owned(),
         model: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         pictures: Vec::new(),

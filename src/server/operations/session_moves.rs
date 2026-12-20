@@ -851,6 +851,7 @@ impl SessionOperations {
             let waiting = InitialPrompt {
                 id: prompt.id,
                 text: prompt.text.clone(),
+                references: prompt.references.clone(),
                 skill_invocations: prompt.skill_invocations.clone(),
                 attachments: prompt.attachments.clone(),
             };

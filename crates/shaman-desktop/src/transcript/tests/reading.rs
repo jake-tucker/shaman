@@ -810,3 +810,57 @@ fn a_link_opens_in_the_systems_browser_and_a_secondary_press_on_it_offers_copy_l
         ["https://example.com/rune"]
     );
 }
+
+#[test]
+fn prompt_references_open_the_issue_in_shaman_and_preserve_a_deep_link_for_open_and_copy() {
+    use shaman_protocol::{ComposerReference, ReferenceBinding};
+    let (mut snapshot, _, _) = worked();
+    let prompt = &mut snapshot.messages[0];
+    let key = text_key(&message_key(prompt.id));
+    let issue = "https://github.com/other/tools/issues/123";
+    let review = "https://github.com/acme/widgets/pull/142#discussion_r77";
+    prompt.content = "See #123 and #142, also #123".to_owned();
+    prompt.references = vec![
+        ReferenceBinding {
+            span: (4..8).into(),
+            target: ComposerReference::of_page(issue).unwrap(),
+        },
+        ReferenceBinding {
+            span: (13..17).into(),
+            target: ComposerReference {
+                title: Some("Fix the menu".to_owned()),
+                state: Some("Merged".to_owned()),
+                ..ComposerReference::of_page(review).unwrap()
+            },
+        },
+    ];
+    let (mut rt, _, recorded) = read(&snapshot);
+    let point = rt
+        .find(review)
+        .expect("the prompt holds a link to the review");
+    rt.pointer_move(point.0, point.1);
+    rt.frame(0.0);
+    rt.frame(1.0);
+    let (tip, _) = rt
+        .help_tooltip()
+        .expect("hover describes the selected pull request");
+    assert!(tip.contains("Fix the menu") && tip.contains("Merged"));
+    secondary_press_at(&mut rt, point);
+    assert_eq!(menu(&rt), ["Copy link"]);
+    rt.resolve_popup(Some(COPY_LINK.0)).unwrap();
+    rt.frame(0.0);
+    assert_eq!(recorded.copied.borrow().as_slice(), [review]);
+    press(&mut rt, review);
+    assert_eq!(recorded.opened.borrow().as_slice(), [review]);
+    drag_across(&mut rt, &key, &key);
+    assert_eq!(
+        rt.selected_text().unwrap(),
+        format!("See {issue} and {review}, also #123")
+    );
+    press(&mut rt, issue);
+    assert!(rt.state.issues_open());
+    let selected = rt.state.model.issues().selected().unwrap();
+    assert_eq!(selected.issue.scope, "other/tools");
+    assert_eq!(selected.issue.key, "123");
+    assert_eq!(recorded.opened.borrow().as_slice(), [review]);
+}

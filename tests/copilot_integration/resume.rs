@@ -87,6 +87,7 @@ impl RestartedSession {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Establish durable Copilot context".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -134,6 +135,7 @@ impl RestartedSession {
                     prompt: InitialPrompt {
                         id: PromptId::new(),
                         text: prompt.to_owned(),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -388,6 +390,7 @@ async fn resumed_copilot_sessions_register_and_answer_native_questionnaires() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Ask me".into(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },
@@ -474,6 +477,7 @@ async fn a_moved_sessions_next_turn_resumes_its_copilot_session_in_the_new_direc
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Begin where the work first was".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -506,6 +510,7 @@ async fn a_moved_sessions_next_turn_resumes_its_copilot_session_in_the_new_direc
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Carry on where the work is now".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

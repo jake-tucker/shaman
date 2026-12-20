@@ -1306,6 +1306,7 @@ impl SessionOperations {
                 &InitialPrompt {
                     id: prompt.id,
                     text: prompt.text.clone(),
+                    references: prompt.references.clone(),
                     skill_invocations: prompt.skill_invocations.clone(),
                     attachments: prompt.attachments.clone(),
                 },
@@ -1757,6 +1758,7 @@ impl SessionOperations {
             let initial = InitialPrompt {
                 id: prompt.id,
                 text: prompt.text.clone(),
+                references: prompt.references.clone(),
                 skill_invocations: prompt.skill_invocations.clone(),
                 attachments: prompt.attachments.clone(),
             };

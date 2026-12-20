@@ -43,7 +43,6 @@
 //! time ends, and the runtime's timer wakes the window then (`Wants::opening_loading`).
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1168,28 +1167,102 @@ pub(crate) fn prompt_with_attachments(
             .collect();
         crate::pictures::markdown::tiles_row(&specs, origin.clone(), k, window)
     });
-    let pills = pilled_spans(said, bindings);
-    prompt_bubble(key, said, &pills, attachments.len(), strip, k, pending)
+    let words = prompt_words(key, said, bindings, origin, k, pending);
+    prompt_bubble(words, attachments.len(), strip, k, pending)
 }
 
-/// The spans of `said` drawn as pills, as the composer drew them before it was sent: each Skill Invocation and
-/// Attachment label `bindings` still read as there.
-pub(crate) fn pilled_spans(said: &str, bindings: &TextBindings) -> Vec<Range<usize>> {
+fn pilled_spans<'a>(
+    said: &'a str,
+    bindings: &'a TextBindings,
+) -> impl Iterator<Item = &'a shaman_client_model::text_binding::TextBinding> {
     bindings
         .recognized_in(said)
-        .filter(|binding| match binding.kind {
-            BindingKind::Skill(_) | BindingKind::Attachment(_) => true,
-            // A Prompt carries its Collapsed Pastes put back into its text.
-            BindingKind::Paste(_) => false,
+        .filter(|binding| !matches!(binding.kind, BindingKind::Paste(_)))
+}
+
+/// Author the selectable text with the destinations, letting Rune display each
+/// shorter label in place. Even a drag across several rows then copies full URLs.
+fn prompt_words(
+    key: &str,
+    said: &str,
+    bindings: &TextBindings,
+    origin: &Outlook,
+    k: &Kit,
+    pending: bool,
+) -> El {
+    let mut source = String::with_capacity(said.len());
+    let mut pills = Vec::new();
+    let mut references = Vec::new();
+    let mut offset = 0;
+    for binding in pilled_spans(said, bindings) {
+        let span = &binding.span;
+        let Some(before) = said.get(offset..span.start) else {
+            continue;
+        };
+        source.push_str(before);
+        let start = source.len();
+        let written = &said[span.clone()];
+        let mut style = crate::composer::bound_pill(k);
+        if let BindingKind::Reference(target) = &binding.kind {
+            source.push_str(&target.url);
+            references.push((start..source.len(), written, target));
+            style = style.icon(crate::composer::reference_icon(target));
+        } else {
+            source.push_str(written);
+        }
+        pills.push((start..source.len(), style));
+        offset = span.end;
+    }
+    source.push_str(&said[offset..]);
+    let mut words = text(source)
+        .key(text_key(key))
+        .font(k.ty.body)
+        .color(if pending {
+            k.c.text_muted
+        } else {
+            k.c.text_base
         })
-        .map(|binding| binding.span.clone())
-        .collect()
+        .pills(pills)
+        .selectable(true)
+        .wrap()
+        .min_w(0.0);
+    if references.is_empty() {
+        return words;
+    }
+    for (range, label, target) in references {
+        words = words
+            .replace_range(range.clone(), label)
+            .link(crate::composer::reference_link(range, target));
+    }
+    let origin = origin.clone();
+    words
+        .preserve_focus_on_press(true)
+        .on_link(move |window: &mut Window, url, tx| {
+            // Only the issue itself is addressable by the in-app reader.
+            if let Some(target) = shaman_protocol::ComposerReference::of_page(url)
+                && target.page() == url
+                && let Some(issue) = target.issue_ref()
+                && window
+                    .model
+                    .access_on(&origin)
+                    .allows(shaman_protocol::PeerCapability::ForgeRead)
+                && !window.model.connection().is_unreachable(&origin)
+            {
+                window.show_linked_issue(
+                    shaman_client_model::issues::IssueAt::new(origin.clone(), &issue),
+                    tx,
+                );
+            } else if let Some(url) = shaman_client_model::issues::plain::web_url(url) {
+                window.services.links.open(tx, url);
+            }
+        })
+        .on_link_secondary(|window: &mut Window, url, press, tx| {
+            window.offer_copy(press, Some(url.to_owned()), tx);
+        })
 }
 
 fn prompt_bubble(
-    key: &str,
-    said: &str,
-    pills: &[Range<usize>],
+    words: El,
     attachments: usize,
     thumbnails: Option<El>,
     k: &Kit,
@@ -1214,24 +1287,7 @@ fn prompt_bubble(
         1 => bubble = bubble.description("1 attachment"),
         many => bubble = bubble.description(format!("{many} attachments")),
     }
-    bubble = bubble.child(
-        text(said.to_owned())
-            .key(text_key(key))
-            .font(k.ty.body)
-            .color(if pending {
-                k.c.text_muted
-            } else {
-                k.c.text_base
-            })
-            .pills(
-                pills
-                    .iter()
-                    .map(|span| (span.clone(), crate::composer::bound_pill(k))),
-            )
-            .selectable(true)
-            .wrap()
-            .min_w(0.0),
-    );
+    bubble = bubble.child(words);
     if let Some(thumbnails) = thumbnails {
         bubble = bubble.child(thumbnails);
     }

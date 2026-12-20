@@ -226,6 +226,7 @@ pub async fn begin_sidekick(client: &ManagedClient) -> SessionId {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "What is going on across my work?".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

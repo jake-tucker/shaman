@@ -156,6 +156,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
     let prompt = InitialPrompt {
         id: PromptId::new(),
         text: "Hello".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };
@@ -285,6 +286,10 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         "attachment_exists" => commands.attachment_exists(&attachment).await,
         "forge_status" => commands.forge_status().await,
         "issue_scopes" => commands.issue_scopes().await,
+        "composer_references" => commands.composer_references(&crate::protocol::ReferenceSearchRequest {
+            workspace_id: workspace.clone(),
+            token: "#".to_owned(),
+        }).await,
         "list_issues" => commands.list_issues(&Default::default()).await,
         "resolve_issue_url" => commands
             .resolve_issue_url("https://github.com/o/r/issues/1")

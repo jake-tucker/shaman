@@ -120,6 +120,7 @@ impl Hosted {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Split the work".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -189,6 +190,7 @@ impl Hosted {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "And again".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

@@ -357,6 +357,7 @@ fn a_streaming_message_with_a_short_last_line_settles_without_clipping_or_fading
                 status: MessageStatus::Streaming,
                 content: "`shaman-client-model` tests passed. Now waiting for the TUI (`integration`) and `shaman-desktop` watch outcome tests to build and run.".to_owned(),
                 model: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 truncated: false,
@@ -575,6 +576,7 @@ fn working_indicator_stays_fixed_at_bottom_once_it_reaches_the_composer_while_st
                 status: MessageStatus::Streaming,
                 content: "A follow-up streaming paragraph that arrives mid-turn while the Session still works.".to_owned(),
                 model: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 truncated: false,
@@ -612,6 +614,7 @@ fn working_indicator_stays_fixed_at_bottom_once_it_reaches_the_composer_while_st
                     status: MessageStatus::Completed,
                     content: "All done.".to_owned(),
                     model: None,
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                     truncated: false,
@@ -838,6 +841,7 @@ fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
                 status: MessageStatus::Streaming,
                 content: "And another Message below.".to_owned(),
                 model: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 truncated: false,
@@ -1055,6 +1059,7 @@ fn a_prompt_the_model_gives_back_lands_in_the_composer() {
         next.prompts.push(shaman_protocol::Prompt {
             id: prompt.id,
             text: prompt.text.clone(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: shaman_protocol::PromptDelivery::Steer,
@@ -1125,6 +1130,7 @@ fn sent_waiting(
     held.prompts.push(shaman_protocol::Prompt {
         id: prompt.id,
         text: prompt.text.clone(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: shaman_protocol::PromptDelivery::Steer,
@@ -1551,15 +1557,13 @@ fn a_sent_prompt_pills_each_skill_it_invokes_where_it_is_written() {
     let bindings = TextBindings::from_message(message);
 
     let pilled = pilled_spans(&message.content, &bindings)
-        .into_iter()
-        .map(|span| &said[span])
+        .map(|binding| &said[binding.span.clone()])
         .collect::<Vec<_>>();
     assert_eq!(pilled, skills);
     // A span no longer reading as its Skill, as in words cut short before it, is drawn as the words it is.
     let cut = &said[..said.find("$lint").unwrap() + 2];
     let pilled = pilled_spans(cut, &bindings)
-        .into_iter()
-        .map(|span| &cut[span])
+        .map(|binding| &cut[binding.span.clone()])
         .collect::<Vec<_>>();
     assert_eq!(pilled, ["$review"]);
 }

@@ -216,6 +216,7 @@ async fn the_pinned_reasoning_summary_setting_is_what_a_turn_asks_codex_for() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the pinned Setting".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -281,6 +282,7 @@ async fn a_mutated_reasoning_summary_setting_governs_the_next_turn() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the changed Setting".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -337,6 +339,7 @@ async fn scripted_codex_runs_initial_prompt_through_stdio_and_session_sse() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Explain the native harness".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -744,6 +747,7 @@ async fn abrupt_restart_keeps_completed_turns_and_idle_coalesced_tail() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Commit this Turn boundary".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -821,6 +825,7 @@ async fn abrupt_restart_keeps_completed_turns_and_idle_coalesced_tail() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Flush this streaming tail on idle".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -983,6 +988,7 @@ async fn reopened_session_resumes_its_persisted_codex_thread_after_a_server_rest
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Establish durable Codex context".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1032,6 +1038,7 @@ async fn reopened_session_resumes_its_persisted_codex_thread_after_a_server_rest
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Continue durable Codex context".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1214,6 +1221,7 @@ async fn run_terminal_fixture(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Reach the requested terminal state".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

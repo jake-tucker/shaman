@@ -1703,6 +1703,7 @@ impl Acting {
             prompt: InitialPrompt {
                 id,
                 text: text.clone(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -3760,6 +3761,7 @@ mod tests {
         let prompt = shaman_protocol::Prompt {
             id: PromptId::new(),
             text: "Tidy the build".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -4404,6 +4406,7 @@ mod tests {
                 status,
                 content: content.to_owned(),
                 model: None,
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 pictures: Vec::new(),
@@ -4559,6 +4562,7 @@ mod tests {
         let admitted = shaman_protocol::Prompt {
             id: request.prompt.id,
             text: request.prompt.text.clone(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: request.delivery,

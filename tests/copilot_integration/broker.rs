@@ -102,6 +102,7 @@ async fn created_then_resumed(channel: &'static str, document: &str) -> CreatedT
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Which Providers could you delegate to?".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -132,6 +133,7 @@ async fn created_then_resumed(channel: &'static str, document: &str) -> CreatedT
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "And now?".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -290,6 +292,7 @@ async fn session_created_in(channel: &str, sidekick: bool) -> (Value, Vec<String
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "What is going on across my work?".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -736,6 +739,7 @@ async fn a_sidekick_report_leaves_as_an_immediate_session_send_waking_the_idle_s
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Get the auth suite fixed".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -771,6 +775,7 @@ async fn a_sidekick_report_leaves_as_an_immediate_session_send_waking_the_idle_s
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Look over the auth suite".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

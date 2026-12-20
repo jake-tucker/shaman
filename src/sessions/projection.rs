@@ -1447,6 +1447,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: prompt,
                     text: "Map the provider seams".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1465,6 +1466,7 @@ mod tests {
             prompt: InitialPrompt {
                 id: prompt,
                 text: "And the tests".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1533,6 +1535,7 @@ mod tests {
                             status: MessageStatus::Streaming,
                             content: String::new(),
                             model: None,
+                            references: Vec::new(),
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                             pictures: Vec::new(),
@@ -1844,6 +1847,7 @@ mod tests {
                 prompt: InitialPrompt {
                     id: first,
                     text: "Map the provider seams".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1879,6 +1883,7 @@ mod tests {
                             prompt: InitialPrompt {
                                 id: prompt_id,
                                 text: "And again".to_owned(),
+                                references: Vec::new(),
                                 skill_invocations: Vec::new(),
                                 attachments: Vec::new(),
                             },

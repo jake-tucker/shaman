@@ -81,11 +81,32 @@ fn watches_without_forge(watches: &mut [WatchSummary]) {
     }
 }
 
+fn withhold_reference_details(references: &mut [crate::ReferenceBinding]) {
+    for binding in references {
+        binding.target.title = None;
+        binding.target.state = None;
+    }
+}
+
+impl crate::Prompt {
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        withhold_reference_details(&mut self.references);
+        self
+    }
+}
+
 impl SessionSnapshot {
     /// The Session as such a reader is told of it.
     #[must_use]
     pub fn without_forge(mut self) -> Self {
         links_without_forge(&mut self.linked_issues, &mut self.linked_pull_requests);
+        for prompt in &mut self.prompts {
+            withhold_reference_details(&mut prompt.references);
+        }
+        for message in &mut self.messages {
+            withhold_reference_details(&mut message.references);
+        }
         watches_without_forge(&mut self.watches);
         self
     }
@@ -109,6 +130,13 @@ impl SessionChange {
     #[must_use]
     pub fn without_forge(self) -> Self {
         match self {
+            Self::PromptAdded { prompt } => Self::PromptAdded {
+                prompt: prompt.without_forge(),
+            },
+            Self::MessageAdded { mut message } => {
+                withhold_reference_details(&mut message.references);
+                Self::MessageAdded { message }
+            }
             Self::SessionWatchesChanged { mut watches } => {
                 watches_without_forge(&mut watches);
                 Self::SessionWatchesChanged { watches }
@@ -334,5 +362,43 @@ mod tests {
         for withheld in ["Rotate the vault key", "release", "\"is_draft\":true"] {
             assert!(!told.contains(withheld), "{withheld}: {told}");
         }
+    }
+
+    #[test]
+    fn a_message_reference_keeps_its_destination_but_withholds_what_github_said() {
+        use crate::{
+            ComposerReference, Message, MessageId, MessageRole, MessageStatus, ReferenceBinding,
+            SessionChange, TurnId,
+        };
+        let mut target =
+            ComposerReference::of_page("https://github.com/acme/app/issues/7").unwrap();
+        target.title = Some("Private title".into());
+        target.state = Some("open".into());
+        let change = SessionChange::MessageAdded {
+            message: Message {
+                id: MessageId::new(),
+                turn_id: TurnId::new(),
+                role: MessageRole::User,
+                content: "#7".into(),
+                status: MessageStatus::Completed,
+                model: None,
+                references: vec![ReferenceBinding {
+                    span: (0..2).into(),
+                    target,
+                }],
+                skill_invocations: vec![],
+                attachments: vec![],
+                pictures: vec![],
+                truncated: false,
+                author: None,
+            },
+        };
+        let SessionChange::MessageAdded { message } = change.without_forge() else {
+            panic!()
+        };
+        let reference = &message.references[0].target;
+        assert_eq!(reference.url, "https://github.com/acme/app/issues/7");
+        assert_eq!(reference.title, None);
+        assert_eq!(reference.state, None);
     }
 }

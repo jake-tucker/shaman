@@ -434,6 +434,7 @@ async fn the_next_delivered_prompt_settles_a_stale_continuation() {
             prompt: InitialPrompt {
                 id: prompt_id,
                 text: "Now try the harness".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -508,6 +509,7 @@ async fn a_prompt_begins_a_turn_while_an_earlier_turns_subagent_works_on() {
             prompt: InitialPrompt {
                 id: prompt_id,
                 text: "Keep going".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

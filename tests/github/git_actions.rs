@@ -594,6 +594,7 @@ impl Served {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: asked.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

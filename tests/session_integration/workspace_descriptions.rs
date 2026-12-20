@@ -44,6 +44,7 @@ fn errand_request(workspace: &std::path::Path, prompt: &str) -> CreateSessionReq
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: prompt.to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },

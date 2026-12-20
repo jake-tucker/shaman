@@ -1443,6 +1443,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         admission_order: PromptOrder(1),
         taken: None,
         refused_in: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         author: None,

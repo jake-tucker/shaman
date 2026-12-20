@@ -113,6 +113,7 @@ async fn remote_preparation_retries_reuse_owning_servers_checkout_and_admission(
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "First request".into(),
+            references: Vec::new(),
             skill_invocations: vec![],
             attachments: Vec::new(),
         },

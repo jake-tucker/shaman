@@ -142,6 +142,7 @@ fn shift_tab_from_draft_lands_on_queue_then_transcript_latest_row_and_is_one_tab
     snapshot.prompts.push(Prompt {
         id: prompt_id,
         text: "Follow up after this".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,
@@ -487,6 +488,7 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
         content: "Check these screenshots".to_owned(),
         status: MessageStatus::Completed,
         author: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: vec![
             AttachmentBinding {
@@ -526,6 +528,7 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
         ),
         status: MessageStatus::Completed,
         author: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         model: Some(ModelAttribution {
@@ -647,6 +650,7 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
         content: "Streaming partial output".to_owned(),
         status: MessageStatus::Streaming,
         author: None,
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         model: None,

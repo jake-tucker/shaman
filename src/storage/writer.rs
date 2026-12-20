@@ -1346,6 +1346,7 @@ mod tests {
             status,
             content: content.to_owned(),
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -1398,6 +1399,7 @@ mod tests {
         let prompt = Prompt {
             id: PromptId::new(),
             text: "Map the storage writer".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,
@@ -2072,6 +2074,7 @@ mod tests {
         let pending = |order| Prompt {
             id: PromptId::new(),
             text: format!("Prompt {order}"),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,

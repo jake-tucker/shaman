@@ -104,6 +104,7 @@ mod tests {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "work".into(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

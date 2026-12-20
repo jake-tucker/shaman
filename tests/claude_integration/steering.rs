@@ -110,6 +110,7 @@ async fn steer(live: &mut LiveTurn, text: &str) -> PromptId {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -160,6 +161,7 @@ async fn a_steer_prompt_joins_the_running_turn_rather_than_beginning_another() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Answer in French instead".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

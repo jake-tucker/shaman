@@ -500,10 +500,7 @@ impl Window {
             WorkOutcome::OpenLink(url) => self.services.links.open(tx, &url),
             WorkOutcome::OpenIssue(at) => {
                 self.close_work_quietly();
-                self.open_issues(tx);
-                self.model.issues_mut().show_issue(at);
-                self.settle_issues();
-                tx.focus_when_shown(crate::issues::reader::READER_KEY, false);
+                self.show_linked_issue(at, tx);
             }
             WorkOutcome::Land(land) => {
                 let LandInCheckout {

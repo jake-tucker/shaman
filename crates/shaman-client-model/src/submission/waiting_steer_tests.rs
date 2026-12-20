@@ -268,6 +268,7 @@ fn a_steer_another_client_wrote_is_shown_withdrawn_and_given_back_to_no_one_here
     let elsewhere = InitialPrompt {
         id: shaman_protocol::PromptId::new(),
         text: "Written on another Client".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };
@@ -382,6 +383,7 @@ fn an_interrupter_who_did_not_write_the_carried_steer_is_handed_nothing() {
     let elsewhere = InitialPrompt {
         id: shaman_protocol::PromptId::new(),
         text: "Written on another Client".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };

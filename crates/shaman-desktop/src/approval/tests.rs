@@ -709,6 +709,7 @@ fn queued_prompts_stack_above_approval_panel_as_they_do_above_composer() {
     snapshot.prompts.push(Prompt {
         id: prompt_id,
         text: "Follow up after tests pass".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: PromptDelivery::Queue,

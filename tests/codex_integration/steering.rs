@@ -142,6 +142,7 @@ impl SteeringFixture {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Begin the steering fixture".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -283,6 +284,7 @@ async fn scripted_codex_delivers_the_authoritative_queue_once_in_admission_order
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Run the initial Turn".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -301,6 +303,7 @@ async fn scripted_codex_delivers_the_authoritative_queue_once_in_admission_order
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Run the first queued Turn".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -310,6 +313,7 @@ async fn scripted_codex_delivers_the_authoritative_queue_once_in_admission_order
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Cancel this queued Turn".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -319,6 +323,7 @@ async fn scripted_codex_delivers_the_authoritative_queue_once_in_admission_order
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Run the second queued Turn".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -496,6 +501,7 @@ async fn scripted_codex_accepts_one_idempotent_steer_before_delivering_its_promp
         prompt: InitialPrompt {
             id: prompt_id,
             text: "Change course".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
@@ -585,6 +591,7 @@ async fn scripted_codex_rejection_keeps_the_steer_waiting_marked_refused_and_rep
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: "Try a rejected course correction".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -641,6 +648,7 @@ async fn scripted_codex_transport_loss_during_steering_withdraws_the_steer_with_
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: "Steer across a broken transport".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -717,6 +725,7 @@ async fn scripted_codex_begins_the_next_turn_with_a_steer_waiting_through_the_st
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Run after the terminal boundary".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -733,6 +742,7 @@ async fn scripted_codex_begins_the_next_turn_with_a_steer_waiting_through_the_st
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Apply this steer before continuing".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -856,6 +866,7 @@ async fn assert_terminal_steering_race(
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: "Race the terminal boundary".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

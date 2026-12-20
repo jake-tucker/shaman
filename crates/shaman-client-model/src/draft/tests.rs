@@ -218,3 +218,36 @@ fn a_line_of_commands_is_kept_apart_from_the_draft_it_stands_over() {
     }
     assert_eq!(session.commands().origin(&Outlook::Local), &studio);
 }
+
+#[test]
+fn a_folded_paste_counts_references_and_preserves_each_destination_on_retry() {
+    let mut drafts = Drafts::default();
+    let key = session();
+    let draft = drafts.draft_mut(key.clone());
+    let pasted = "α https://github.com/acme/app/issues/4,\n[diff](https://github.com/acme/app/pull/5/files#L3)\n`https://github.com/acme/app/issues/6`";
+    draft.insert_paste(0..0, pasted).unwrap();
+    assert_eq!(draft.text(), "[Paste 1: 3 lines, 2 references] ");
+    assert_eq!(draft.expanded_text().trim(), pasted);
+    let prompt = drafts.begin_submission(key.clone());
+    assert_eq!(
+        prompt.text.trim(),
+        "α acme/app#4,\n[diff](acme/app#5)\n`https://github.com/acme/app/issues/6`"
+    );
+    drafts.admission_failed(key.clone(), &prompt);
+    assert_eq!(drafts.begin_submission(key), prompt);
+}
+
+#[test]
+fn editing_a_queued_paste_restores_individual_references() {
+    let mut drafts = Drafts::default();
+    let key = session();
+    let draft = drafts.draft_mut(key.clone());
+    let original = "See\nhttps://github.com/acme/tools/pull/4/files\nnow";
+    draft.insert_paste(0..0, original).unwrap();
+    let prompt = drafts.begin_submission(key.clone());
+    let draft = drafts.draft_mut(key);
+    draft.edit_queued_prompt(&prompt);
+    assert_eq!(draft.text(), "See\nacme/tools#4\nnow ");
+    assert_eq!(draft.bindings().unit_after(4), Some(4..16));
+    assert_eq!(draft.expanded_text().trim(), original);
+}

@@ -201,6 +201,25 @@ impl World {
     /// What `ask` comes to, or nothing where it is left unanswered: an action followed says what a test has it say.
     pub(crate) fn answer(&self, ask: &WorkAsk) -> Option<Result<WorkResponse, WorkFailure>> {
         Some(Ok(match &ask.request {
+            WorkRequest::References(request) => {
+                let issue = issue_link(self.now);
+                let pages = [(issue.url, issue.title), (named(NUMBER).page(), TITLE.to_owned())];
+                let entries = pages.into_iter()
+                    .filter_map(|(url, title)| {
+                        let target = shaman_protocol::ComposerReference::of_page(&url)?;
+                        (request.token == "#" || request.token == format!("#{}", target.number))
+                            .then_some(shaman_protocol::ComposerReference {
+                                title: Some(title),
+                                state: Some("Open".to_owned()),
+                                ..target
+                            })
+                    }).collect();
+                WorkResponse::References(shaman_protocol::ReferenceSearchResults {
+                    host: "github.com".to_owned(),
+                    repository: "acme/widgets".to_owned(),
+                    entries,
+                })
+            }
             WorkRequest::WorkingTree { .. } => {
                 WorkResponse::WorkingTree(Box::new(self.tree.clone()))
             }

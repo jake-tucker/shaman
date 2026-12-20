@@ -2444,6 +2444,7 @@ mod tests {
             status: MessageStatus::Streaming,
             content: String::new(),
             model: Some(invalid.clone()),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             pictures: Vec::new(),
@@ -2475,6 +2476,7 @@ mod tests {
         snapshot.prompts.push(Prompt {
             id: prompt_id,
             text: "Now the lexer".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -2515,6 +2517,7 @@ mod tests {
         snapshot.prompts.push(Prompt {
             id: prompt_id,
             text: "Change course".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -2561,6 +2564,7 @@ mod tests {
             snapshot.prompts.push(Prompt {
                 id,
                 text: "Change course".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
                 delivery,
@@ -2604,6 +2608,7 @@ mod tests {
                     status: MessageStatus::Streaming,
                     content: String::new(),
                     model: None,
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                     pictures: Vec::new(),
@@ -2646,6 +2651,7 @@ mod tests {
                             status: MessageStatus::Streaming,
                             content: String::new(),
                             model: None,
+                            references: Vec::new(),
                             skill_invocations: Vec::new(),
                             attachments: Vec::new(),
                             pictures: Vec::new(),
@@ -2755,6 +2761,7 @@ mod tests {
         snapshot.prompts.push(Prompt {
             id: prompt_id,
             text: "Work on this".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Steer,
@@ -2865,6 +2872,7 @@ mod tests {
         Prompt {
             id: prompt_id,
             text: "Work on this".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,
@@ -3605,6 +3613,7 @@ mod tests {
         snapshot.prompts.push(Prompt {
             id: PromptId::new(),
             text: "Compact this".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             delivery: PromptDelivery::Queue,

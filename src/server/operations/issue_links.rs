@@ -112,7 +112,7 @@ impl SessionOperations {
     ) -> Result<Vec<SessionIssueLink>, IssueLinkError> {
         self.sessions.may_link_issues(session_id)?;
         let source = match request.source {
-            IssueLinkSource::Unknown => IssueLinkSource::Manual,
+            IssueLinkSource::Unknown | IssueLinkSource::Referenced => IssueLinkSource::Manual,
             source => source,
         };
         let link = self

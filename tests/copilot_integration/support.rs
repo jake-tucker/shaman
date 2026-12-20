@@ -814,6 +814,7 @@ impl LiveTurn {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: prompt.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -948,6 +949,7 @@ async fn open_session(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

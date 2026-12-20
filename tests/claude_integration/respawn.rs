@@ -141,6 +141,7 @@ async fn prompt_the_respawned_child(client: &ManagedClient, session_id: SessionI
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Carry on under another Model".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

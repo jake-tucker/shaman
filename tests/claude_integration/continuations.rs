@@ -308,6 +308,7 @@ async fn a_prompt_during_resumed_reasoning_waits_for_the_native_interrupt_bounda
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: "How did the run go?".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -375,6 +376,7 @@ async fn buffered_native_work_cannot_complete_a_queued_prompt() {
                 prompt: InitialPrompt {
                     id: prompt_id,
                     text: "Next question".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },

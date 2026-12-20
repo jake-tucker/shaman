@@ -1526,6 +1526,16 @@ impl Window {
             .iter()
             .map(|invocation| invocation.span.range())
             .collect();
+        let pill_references: Vec<_> = self
+            .composer
+            .pills()
+            .filter_map(|(span, id)| {
+                Some(shaman_protocol::ReferenceBinding {
+                    target: self.composer_pills.reference(id)?.clone(),
+                    span: span.into(),
+                })
+            })
+            .collect();
         let pill_attachments: Vec<_> = self
             .composer
             .pills()
@@ -1555,6 +1565,10 @@ impl Window {
         for invocation in &pill_invocations {
             draft.bind_skill_invocation(invocation);
         }
+        draft.retain_references(|span| pill_references.iter().any(|r| r.span.range() == *span));
+        for reference in &pill_references {
+            draft.bind_reference(reference);
+        }
         draft.retain_attachments(|span, bound| {
             pill_attachments.iter().any(|(s, id, label)| {
                 s == span && id == bound.attachment_id() && label == bound.label()
@@ -1570,7 +1584,7 @@ impl Window {
         self.composing = Some(key);
         self.reconcile_uploading_pills();
         self.sync_composer_skills_and_completion();
-        self.retry_failed_skills_if_entering(was_skill_completion);
+        self.request_completions(was_skill_completion);
     }
 
     /// Shows the draft of the Session in view in the composer, where the Session in view is another than the one it

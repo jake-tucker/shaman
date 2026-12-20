@@ -320,6 +320,7 @@ fn session(linked: &LinkedSessionReading, kit: &Kit) -> El {
     let mut about = match linked.source {
         IssueLinkSource::Manual | IssueLinkSource::Unknown => "Linked by hand".to_owned(),
         IssueLinkSource::Created => "Started from this issue".to_owned(),
+        IssueLinkSource::Referenced => "Referenced in a prompt".to_owned(),
         IssueLinkSource::Agent => "Linked by its agent".to_owned(),
     };
     if let Some(remote) = linked.session.origin.remote_name() {

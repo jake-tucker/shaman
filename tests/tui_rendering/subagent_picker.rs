@@ -175,6 +175,7 @@ fn child_with_working_subagent(
             pictures: Vec::new(),
             truncated: false,
             model: None,
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
             author: None,

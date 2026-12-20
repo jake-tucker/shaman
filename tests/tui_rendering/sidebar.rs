@@ -9831,6 +9831,7 @@ fn the_session_left_behind_is_never_drawn_under_the_one_being_opened() {
                         pictures: Vec::new(),
                         truncated: false,
                         model: None,
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                         author: None,

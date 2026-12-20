@@ -31,6 +31,7 @@ fn create_request(workspace: &std::path::Path) -> CreateSessionRequest {
         prompt: InitialPrompt {
             id: PromptId::new(),
             text: "Remember that I opened this".to_owned(),
+            references: Vec::new(),
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },

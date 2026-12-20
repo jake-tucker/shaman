@@ -104,6 +104,7 @@ async fn admit_prompt(descriptor: &RuntimeDescriptor, session_id: SessionId, tex
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -1507,6 +1508,7 @@ async fn a_prompt_sent_during_a_requested_compaction_is_never_steered_into_it() 
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
@@ -1900,6 +1902,7 @@ async fn a_compaction_request_is_refused_while_a_prompt_waits_for_its_turn() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Map the parser".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

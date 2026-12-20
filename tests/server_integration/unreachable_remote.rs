@@ -230,6 +230,7 @@ async fn create_remote_session(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

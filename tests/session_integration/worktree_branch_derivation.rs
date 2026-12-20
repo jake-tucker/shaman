@@ -246,6 +246,7 @@ impl Fixture {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "Please fix the reasoning flicker in $review".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![],
                     attachments: Vec::new(),
                 },

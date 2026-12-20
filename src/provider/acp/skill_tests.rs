@@ -219,6 +219,7 @@ fn invoking(text: &str, skill: &SkillDescriptor) -> ProviderTurnInput {
         turn_id: TurnId::new(),
         input: ProviderInput::from_prompt(ProviderPrompt::from_user_prompt(
             text.to_owned(),
+            &[],
             vec![SkillInvocation {
                 skill_id: skill.id.clone(),
                 name: skill.name.clone(),

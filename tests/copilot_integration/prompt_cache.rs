@@ -38,6 +38,7 @@ async fn the_latest_reported_lapse_of_the_sessions_conversation_becomes_its_laps
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Cache this".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

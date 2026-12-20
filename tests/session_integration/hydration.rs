@@ -40,6 +40,7 @@ impl History {
                     prompt: InitialPrompt {
                         id: shaman::protocol::PromptId::new(),
                         text: format!("Keep durable history {index}"),
+                        references: Vec::new(),
                         skill_invocations: Vec::new(),
                         attachments: Vec::new(),
                     },
@@ -268,6 +269,7 @@ async fn prompt_identity_in_an_unopened_session_cannot_be_reused_by_creation_or_
     let collision = InitialPrompt {
         id: owner.prompts[0].id,
         text: "Different work using an existing Prompt identity".to_owned(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
     };

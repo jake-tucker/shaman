@@ -218,6 +218,7 @@ async fn codex_skill_changes_force_refresh_server_authority() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Notice native Skill changes".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -349,6 +350,7 @@ async fn codex_delivers_ordered_distinct_skills_with_visible_skill_only_transcri
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: visible_prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: invocations.clone(),
                 attachments: Vec::new(),
             },
@@ -462,6 +464,7 @@ async fn codex_preserves_skill_bindings_through_queue_and_steer_delivery() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Hold the active Turn".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -498,6 +501,7 @@ async fn codex_preserves_skill_bindings_through_queue_and_steer_delivery() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: queued_text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: queued_invocations.clone(),
                     attachments: Vec::new(),
                 },
@@ -521,6 +525,7 @@ async fn codex_preserves_skill_bindings_through_queue_and_steer_delivery() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: steer_text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: steer_invocations.clone(),
                     attachments: Vec::new(),
                 },
@@ -683,6 +688,7 @@ async fn codex_receives_attachments_as_data_url_images_after_the_text_on_start_a
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: initial_text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: vec![invocation(review, 0, 7)],
                 // Bound out of label order: Codex receives them in the order their labels stand.
                 attachments: vec![
@@ -716,6 +722,7 @@ async fn codex_receives_attachments_as_data_url_images_after_the_text_on_start_a
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: steer_text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: vec![bound(&screenshot, steer_text, "[Image 1]")],
                 },
@@ -856,6 +863,7 @@ async fn codex_does_not_retry_rejected_structured_skills_as_plain_text() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: visible_prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: invocations.clone(),
                 attachments: Vec::new(),
             },

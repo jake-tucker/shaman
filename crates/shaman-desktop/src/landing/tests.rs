@@ -282,6 +282,7 @@ fn created(request: &CreateSessionRequest) -> SessionSnapshot {
     snapshot.prompts.push(shaman_protocol::Prompt {
         id: request.prompt.id,
         text: request.prompt.text.clone(),
+        references: Vec::new(),
         skill_invocations: Vec::new(),
         attachments: Vec::new(),
         delivery: shaman_protocol::PromptDelivery::Steer,

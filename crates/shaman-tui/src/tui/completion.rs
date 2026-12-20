@@ -8,7 +8,7 @@ use std::{collections::HashSet, ops::Range};
 
 use shaman_client_model::completion::{SkillCompletion, skill_completion, skill_trigger};
 
-use crate::protocol::{SkillCatalog, SkillDescriptor, SkillId};
+use crate::protocol::{ComposerReference, SkillCatalog, SkillDescriptor, SkillId};
 
 use super::commands::{
     SemanticCommandDescriptor, SemanticCommandId, command_matches_for_on, descriptor, slash_trigger,
@@ -40,6 +40,7 @@ enum CompletionKind {
     Commands,
     Insertion,
     Skills,
+    References,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +48,7 @@ enum CompletionCandidate {
     Command(SemanticCommandId),
     Insert(String),
     Skill(SkillDescriptor),
+    Reference(ComposerReference),
 }
 
 /// The trigger, typed candidates, and selection belonging to one active
@@ -160,6 +162,12 @@ impl CompletionMode {
                 replacement: self.trigger.replacement.clone(),
                 canonical: canonical.clone(),
             }),
+            CompletionCandidate::Reference(target) => {
+                Some(CompletionConfirmation::InsertReference {
+                    replacement: self.trigger.replacement.clone(),
+                    target: target.clone(),
+                })
+            }
             CompletionCandidate::Skill(skill) => Some(CompletionConfirmation::InsertSkill {
                 replacement: self.trigger.replacement.clone(),
                 skill: skill.clone(),
@@ -172,6 +180,7 @@ impl CompletionMode {
             CompletionKind::Commands => " Commands ",
             CompletionKind::Insertion => " Completion ",
             CompletionKind::Skills => " Skills ",
+            CompletionKind::References => " Issues and pull requests · Tab to insert ",
         }
     }
 
@@ -198,6 +207,7 @@ impl CompletionMode {
                     }
                     CompletionCandidate::Insert(canonical) => CompletionRow::Insertion(canonical),
                     CompletionCandidate::Skill(skill) => CompletionRow::Skill(skill),
+                    CompletionCandidate::Reference(target) => CompletionRow::Reference(target),
                 };
                 (index == self.selected, row)
             })
@@ -223,6 +233,10 @@ pub(super) enum CompletionConfirmation {
         replacement: Range<usize>,
         canonical: String,
     },
+    InsertReference {
+        replacement: Range<usize>,
+        target: ComposerReference,
+    },
     InsertSkill {
         replacement: Range<usize>,
         skill: SkillDescriptor,
@@ -234,6 +248,7 @@ pub(super) enum CompletionRow<'a> {
     Command(&'static SemanticCommandDescriptor),
     Insertion(&'a str),
     Skill(&'a SkillDescriptor),
+    Reference(&'a ComposerReference),
     StaleSkill(&'a SkillDescriptor),
     DisabledSkill(&'a SkillDescriptor),
     Message(&'a str),
@@ -251,6 +266,8 @@ pub(super) struct ShownCompletion<'a> {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ComposerCompletion {
     mode: Option<CompletionMode>,
+    /// Enter submits shorthand until an explicit keystroke navigates the list.
+    navigated: bool,
     dismissed: Option<(CompletionKind, usize)>,
     /// The window over the rows, which opens afresh whenever what the reader
     /// typed makes them another list.
@@ -261,6 +278,54 @@ pub(super) struct ComposerCompletion {
 }
 
 impl ComposerCompletion {
+    pub(super) fn references(
+        &mut self,
+        query: String,
+        replacement: Range<usize>,
+        candidates: impl FnOnce(&str) -> Vec<ComposerReference>,
+    ) {
+        if self.dismissed == Some((CompletionKind::References, replacement.start)) {
+            self.hide();
+            return;
+        }
+        self.dismissed = None;
+        let trigger = CompletionTrigger::new(query, replacement);
+        let candidates = candidates(&trigger.query)
+            .into_iter()
+            .take(10)
+            .map(CompletionCandidate::Reference)
+            .collect::<Vec<_>>();
+        if self.mode.as_ref().is_some_and(|mode| {
+            mode.kind == CompletionKind::References
+                && mode.trigger == trigger
+                && mode.candidates == candidates
+        }) {
+            return;
+        }
+        self.window.open();
+        self.targets.forget();
+        self.navigated = false;
+        self.mode = Some(CompletionMode {
+            kind: CompletionKind::References,
+            trigger,
+            candidates,
+            selected: 0,
+            presentations: Vec::new(),
+            disabled: Vec::new(),
+            message: None,
+        });
+    }
+
+    pub(super) fn is_reference_completion(&self) -> bool {
+        self.mode
+            .as_ref()
+            .is_some_and(|mode| mode.kind == CompletionKind::References)
+    }
+
+    pub(super) fn enter_submits(&self) -> bool {
+        self.is_reference_completion() && !self.navigated
+    }
+
     pub(super) fn sync(
         &mut self,
         text: &str,
@@ -355,6 +420,7 @@ impl ComposerCompletion {
 
     pub(super) fn select_previous(&mut self) {
         if let Some(mode) = self.mode.as_mut() {
+            self.navigated = true;
             mode.select_previous();
             self.window.reveal();
         }
@@ -362,6 +428,7 @@ impl ComposerCompletion {
 
     pub(super) fn select_next(&mut self) {
         if let Some(mode) = self.mode.as_mut() {
+            self.navigated = true;
             mode.select_next();
             self.window.reveal();
         }

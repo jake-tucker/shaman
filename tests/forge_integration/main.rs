@@ -12,6 +12,7 @@ mod batching;
 mod broker;
 mod broker_attacks;
 mod broker_remotes;
+mod composer_references;
 mod composite;
 mod conditional;
 mod credentials;

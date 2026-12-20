@@ -32,7 +32,7 @@
 //! queued Prompts' cards over the composer (#872); an Approval in the composer's place (#873); and the reading under
 //! the field beside the button (E7).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use rune::{Chord, KeyPlatform, PillStyle};
@@ -216,17 +216,24 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
     let neutral_fg = kit.c.text_base;
     let muted_fg = kit.c.text_muted;
     let border_base = kit.c.border_base;
-    let pill_kinds: std::collections::HashMap<String, PillKind> = window
-        .composer
-        .pills()
-        .filter_map(|(_, id)| {
-            window
-                .composer_pills
-                .kind_of(id)
-                .map(|kind| (id.to_owned(), kind))
-        })
-        .collect();
-    let paste_copy_map = window.composer_pills.paste_copy_map();
+    // Pills absent from the editor remain registered for undo. Only keep
+    // clipboard text and link metadata for the ones currently visible.
+    let mut pill_kinds = HashMap::new();
+    let mut pill_copy_map = HashMap::new();
+    let mut reference_icons = HashMap::new();
+    let mut links = Vec::new();
+    for (range, id) in window.composer.pills() {
+        if let Some(kind) = window.composer_pills.kind_of(id) {
+            pill_kinds.insert(id.to_owned(), kind);
+        }
+        if let Some(target) = window.composer_pills.reference(id) {
+            reference_icons.insert(id.to_owned(), reference_icon(target));
+            links.push(reference_link(range, target));
+            pill_copy_map.insert(id.to_owned(), target.url.clone());
+        } else if let Some(paste) = window.composer_pills.paste(id) {
+            pill_copy_map.insert(id.to_owned(), paste.text.clone());
+        }
+    }
 
     let area_metrics = kit
         .metrics
@@ -267,10 +274,11 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
                     .fg(neutral_fg)
                     .ring(border_base, 1.0)
                     .radius(5.0),
-                Some(PillKind::Skill | PillKind::AttachmentUploaded) | None => bound,
+                Some(PillKind::Skill | PillKind::Reference | PillKind::AttachmentUploaded)
+                | None => bound,
             }
         })
-        .pill_copy_text(move |id| paste_copy_map.get(id).cloned())
+        .pill_copy_text(move |id| pill_copy_map.get(id).cloned())
         .on_edit(|window: &mut Window| &mut window.composer)
         .on_input_change(|window: &mut Window, tx| {
             window.composed();
@@ -294,6 +302,14 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         }
         if let Some(active_key) = window.composer_completion.active_row_key() {
             field = field.active_descendant(active_key);
+        }
+    }
+    if !links.is_empty() {
+        field = field
+            .pill_icon(move |id| reference_icons.get(id).copied())
+            .link_menu(false);
+        for link in links {
+            field = field.link(link);
         }
     }
     let field_viewport = ScrollBar::scroll_bar_styled(
@@ -776,7 +792,9 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if bare(ev.mods) && matches!(ev.key, Key::Enter | Key::Tab) {
-            if window.accept_completion(tx) {
+            if (ev.key == Key::Tab || window.composer_completion.accepts_enter())
+                && window.accept_completion(tx)
+            {
                 return true;
             }
             if ev.key == Key::Tab {
@@ -974,4 +992,34 @@ impl Window {
         self.sync_composer_skills_and_completion();
         self.fetch_draft_attachment_thumbnails();
     }
+}
+
+pub(crate) fn reference_icon(target: &shaman_protocol::ComposerReference) -> &'static rune::Icon {
+    if target.pull_request {
+        &crate::pr::parts::PR_ICON
+    } else {
+        &crate::issues::ISSUES_ICON
+    }
+}
+
+pub(crate) fn reference_link(
+    range: std::ops::Range<usize>,
+    target: &shaman_protocol::ComposerReference,
+) -> rune::Link {
+    let kind = if target.pull_request {
+        "Pull request"
+    } else {
+        "Issue"
+    };
+    let mut label = format!("{kind} {}", target.label());
+    for detail in [target.title.as_deref(), target.state.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        label.push_str(" · ");
+        label.push_str(&shaman_client_model::issues::plain::one_line(detail));
+    }
+    rune::Link::new(range, target.url.clone())
+        .label(label.clone())
+        .help(label)
 }

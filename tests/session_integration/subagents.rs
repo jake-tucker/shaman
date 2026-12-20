@@ -1024,6 +1024,7 @@ async fn a_child_session_refuses_prompts() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Steer the Subagent".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -2038,6 +2039,7 @@ async fn a_resume_arriving_with_no_turn_active_and_nothing_owed_begins_a_continu
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Summarise the map".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -3198,6 +3200,7 @@ async fn a_resume_after_a_restart_lands_in_the_subagents_original_session() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Send the explorer back in".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -3388,6 +3391,7 @@ async fn a_resume_state_revised_mid_connection_is_what_the_next_start_resumes_fr
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Carry on".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

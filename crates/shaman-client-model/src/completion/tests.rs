@@ -303,3 +303,24 @@ fn a_skill_completion_offers_at_most_the_limit() {
     assert_eq!(completion.offered.len(), AUTOCOMPLETE_LIMIT);
     assert_eq!(completion.offered[0].name, "skill-00");
 }
+
+#[test]
+fn references_replace_the_qualified_token_at_a_boundary_only() {
+    for token in ["#", "#auth", "app#", "tools#19", "org/app#bug"] {
+        let text = format!("α {token}");
+        assert_eq!(
+            super::reference_trigger(&text, text.len()),
+            Some((token, 3..text.len()))
+        );
+    }
+    for text in [
+        "##",
+        "foo##123",
+        "https://example.com/a#42",
+        "dir/path/name#1",
+        "x=#123",
+        "`#123",
+    ] {
+        assert_eq!(super::reference_trigger(text, text.len()), None, "{text}");
+    }
+}

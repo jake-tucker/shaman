@@ -1013,3 +1013,22 @@ fn a_remote_can_allow_listing_and_stopping_watches_without_starting_one() {
         Some("Reading GitHub is not allowed on studio")
     );
 }
+
+#[test]
+fn a_composer_with_only_session_access_never_asks_for_reference_suggestions() {
+    let mut model = open_there(
+        &snapshot(),
+        PeerGrant::new(
+            [
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+            ],
+            PostureCeiling::Routine,
+        ),
+    );
+    assert!(model.reference_completions("#42").is_empty());
+    assert!(!model.take_work_asks().iter().any(|ask| matches!(
+        ask.request,
+        crate::pull_request_work::WorkRequest::References(_)
+    )));
+}

@@ -160,6 +160,7 @@ pub async fn opened_session_configured(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: prompt.to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },

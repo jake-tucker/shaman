@@ -210,6 +210,7 @@ async fn claude_rejects_seven_distinct_skills_before_starting_native_input() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text,
+                references: Vec::new(),
                 skill_invocations: invocations,
                 attachments: Vec::new(),
             },
@@ -285,6 +286,7 @@ async fn claude_delivers_ordered_distinct_skills_for_initial_and_queued_prompts(
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: initial_text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: initial_invocations.clone(),
                 attachments: Vec::new(),
             },
@@ -317,6 +319,7 @@ async fn claude_delivers_ordered_distinct_skills_for_initial_and_queued_prompts(
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "$review".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![invocation(review, 0, 7)],
                     attachments: Vec::new(),
                 },
@@ -442,6 +445,7 @@ async fn claude_receives_attachments_as_image_blocks_before_the_final_text_block
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: initial_text.to_owned(),
+                references: Vec::new(),
                 skill_invocations: vec![invocation(review, 0, 7)],
                 // Bound out of label order: Claude receives them in the order their labels stand.
                 attachments: vec![
@@ -480,6 +484,7 @@ async fn claude_receives_attachments_as_image_blocks_before_the_final_text_block
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: steer_text.to_owned(),
+                    references: Vec::new(),
                     skill_invocations: Vec::new(),
                     attachments: vec![bound(&screenshot, steer_text, "[Image 1]")],
                 },
@@ -571,6 +576,7 @@ async fn claude_reports_native_skill_rejection_without_plain_text_retry() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "$review".to_owned(),
+                references: Vec::new(),
                 skill_invocations: vec![invocation.clone()],
                 attachments: Vec::new(),
             },
@@ -646,6 +652,7 @@ async fn claude_rejects_skill_steers_atomically_with_queue_guidance() {
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep working".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -683,6 +690,7 @@ async fn claude_rejects_skill_steers_atomically_with_queue_guidance() {
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "$review improve this".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![invocation(review, 0, 7)],
                     attachments: Vec::new(),
                 },
@@ -755,6 +763,7 @@ async fn claude_refuses_promoting_a_queued_skill_prompt_to_steer_and_keeps_it_qu
             prompt: InitialPrompt {
                 id: PromptId::new(),
                 text: "Keep working".to_owned(),
+                references: Vec::new(),
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -790,6 +799,7 @@ async fn claude_refuses_promoting_a_queued_skill_prompt_to_steer_and_keeps_it_qu
                 prompt: InitialPrompt {
                     id: PromptId::new(),
                     text: "$review improve this".to_owned(),
+                    references: Vec::new(),
                     skill_invocations: vec![invocation(review, 0, 7)],
                     attachments: Vec::new(),
                 },
