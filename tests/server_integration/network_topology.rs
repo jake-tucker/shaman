@@ -6,9 +6,10 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use shaman::protocol::{
-    DisclosedConnectivity, DisclosedDirection, NETWORK_TOPOLOGY_CHANGED_EVENT,
-    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SNAPSHOT_EVENT,
-    NetworkTopologyEvent, NetworkTopologySnapshot, PeerCapability, ReporterCoverageState,
+    ConnectionDirection, ConnectionWorkState, DisclosedConnectivity, DisclosedDirection,
+    NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
+    NETWORK_TOPOLOGY_SINCE, NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NetworkTopologyEvent,
+    NetworkTopologySnapshot, PROTOCOL_FLOOR, PeerCapability, ReporterCoverageState,
     UpdatePeerRequest,
 };
 use tokio::time::{Duration, Instant, timeout};
@@ -18,6 +19,7 @@ use super::*;
 struct ManagedServer {
     _state_dir: tempfile::TempDir,
     _config_dir: tempfile::TempDir,
+    data_dir: std::path::PathBuf,
     server: server::RunningServer,
     client: ManagedClient,
     serving_address: Option<SocketAddr>,
@@ -30,6 +32,7 @@ impl ManagedServer {
         let config = ServerConfig::new(state_dir.path(), name)
             .expect("configure server")
             .with_config_dir(config_dir.path());
+        let data_dir = config.data_dir().to_path_buf();
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             checkout_observation_interval: Duration::from_millis(15),
@@ -69,6 +72,7 @@ impl ManagedServer {
         Self {
             _state_dir: state_dir,
             _config_dir: config_dir,
+            data_dir,
             server,
             client,
             serving_address,
@@ -744,4 +748,507 @@ async fn passive_coverage_never_dials_when_no_existing_connection_and_checks_sna
     let body: NetworkTopologySnapshot = direct.json().await.expect("decode snapshot");
     assert_eq!(body.reporter_fingerprint, studio_fp);
     assert!(body.relationships.is_empty());
+}
+
+#[tokio::test]
+async fn mid_stream_network_read_revocation_surfaces_access_restricted() {
+    let mac = ManagedServer::spawn("mac-revoke", false).await;
+    let studio = ManagedServer::spawn("studio-revoke", true).await;
+    let nas = ManagedServer::spawn("nas-revoke", true).await;
+
+    let (studio_fp, mac_peer_id) = mac.pair_to(&studio, "Studio").await;
+    let (nas_fp, studio_peer_id_on_nas) = studio.pair_to(&nas, "NAS").await;
+
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant sessions:read + network:read");
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_peer_id_on_nas)
+        .await;
+
+    // Keep a standing Mac -> Studio connection open (ordinary session-events).
+    let http = support::loopback_client();
+    let _standing = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open standing Mac -> Studio stream");
+
+    let mut events = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe to Mac loopback remote topology events");
+
+    let initial = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap.reports.iter().any(|r| {
+                r.relationships
+                    .iter()
+                    .any(|rel| rel.peer_fingerprint == nas_fp)
+            }) {
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("Mac sees Studio -> NAS before revocation");
+    assert_ne!(initial.server_epoch, 0, "server_epoch must be non-zero");
+
+    // Revoke ONLY `network:read` mid-stream while keeping `sessions:read`
+    // (standing carrier stays open and ordinary work continues).
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([PeerCapability::SessionsRead]),
+        )
+        .await
+        .expect("revoke network:read only");
+
+    let revoked = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap.reports.is_empty()
+                && snap.coverage.iter().any(|c| {
+                    c.reporter_fingerprint == studio_fp
+                        && c.state == ReporterCoverageState::AccessRestricted
+                })
+            {
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("mid-stream network:read revocation must surface AccessRestricted, not Unavailable");
+    assert!(revoked.reports.is_empty());
+    assert_eq!(revoked.server_epoch, initial.server_epoch);
+}
+
+#[tokio::test]
+async fn idle_connection_stays_idle_while_topology_events_stream_is_open() {
+    let mac = ManagedServer::spawn("mac-idle", false).await;
+    let studio = ManagedServer::spawn("studio-idle", true).await;
+
+    let (studio_fp, mac_peer_id) = mac.pair_to(&studio, "Studio").await;
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant sessions:read + network:read");
+
+    // Establish an idle standing connection with a one-shot RPC (not a session stream).
+    let http = support::loopback_client();
+    let models = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/models",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("one-shot models RPC");
+    assert_eq!(models.status(), reqwest::StatusCode::OK);
+    let _ = models.bytes().await;
+
+    // Verify connection is Idle with zero bound subscriptions before opening topology stream.
+    let before_mac = mac
+        .client
+        .administration()
+        .local_connectivity_snapshot()
+        .await
+        .expect("Mac connectivity snapshot before");
+    let mac_out_before = before_mac
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Outgoing && c.peer_fingerprint == studio_fp)
+        .expect("Mac has an outgoing standing connection to Studio");
+    assert_eq!(mac_out_before.work_state, ConnectionWorkState::Idle);
+    assert!(mac_out_before.subscriptions.is_empty());
+
+    // Open the remote topology SSE stream over that standing connection and wait for initial event.
+    let topo_resp = http
+        .get(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_EVENTS_PATH}",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open topology SSE stream");
+    assert_eq!(topo_resp.status(), reqwest::StatusCode::OK);
+    let mut sse = topo_resp.bytes_stream().eventsource();
+    let first = timeout(PROGRESS_DEADLINE, sse.next())
+        .await
+        .expect("initial topology snapshot")
+        .expect("stream open")
+        .expect("valid SSE");
+    assert_eq!(first.event, NETWORK_TOPOLOGY_SNAPSHOT_EVENT);
+
+    // While the topology SSE stream remains open, BOTH Mac and Studio must
+    // still report the connection as Idle with zero session subscriptions!
+    let during_mac = mac
+        .client
+        .administration()
+        .local_connectivity_snapshot()
+        .await
+        .expect("Mac connectivity snapshot during topology stream");
+    let mac_out_during = during_mac
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Outgoing && c.peer_fingerprint == studio_fp)
+        .expect("Mac outgoing connection still open");
+    assert_eq!(
+        mac_out_during.work_state,
+        ConnectionWorkState::Idle,
+        "topology observation stream must not make an idle outgoing connection look busy"
+    );
+    assert!(mac_out_during.subscriptions.is_empty());
+
+    let during_studio = studio
+        .client
+        .administration()
+        .local_connectivity_snapshot()
+        .await
+        .expect("Studio connectivity snapshot during topology stream");
+    let studio_in_during = during_studio
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Incoming)
+        .expect("Studio incoming connection still open");
+    assert_eq!(
+        studio_in_during.work_state,
+        ConnectionWorkState::Idle,
+        "topology observation stream must not make an idle incoming connection look busy"
+    );
+    assert!(studio_in_during.subscriptions.is_empty());
+}
+
+#[tokio::test]
+async fn mixed_releases_old_peer_v156_and_older_reporter_404_preserve_ordinary_work() {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::{Method, Request, StatusCode};
+    use shaman_pairing::{
+        EnrollmentResponse, PAIRING_FLOOR_HEADER, PAIRING_PROTOCOL_HEADER, PairingHealth,
+        PairingProtocol,
+    };
+
+    // Direction A: An older peer (v156, <= 156 and >= floor 151) talking to a
+    // v157 Serving Server keeps ordinary work working.
+    let mac = ManagedServer::spawn("mac-mixed-a", false).await;
+    let studio = ManagedServer::spawn("studio-mixed-a", true).await;
+    let (_studio_fp, mac_peer_id) = mac.pair_to(&studio, "Studio").await;
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant sessions:read + network:read");
+
+    let mac_identity = identity_in(&mac.data_dir);
+    let studio_identity = identity_in(&studio.data_dir);
+    let studio_addr = studio.serving_address.expect("studio address");
+    let tcp = tokio::net::TcpStream::connect(studio_addr)
+        .await
+        .expect("connect TCP to studio");
+    let tls = support::serving_connection::paired_tls(tcp, &mac_identity, &studio_identity)
+        .await
+        .expect("pinned TLS handshake");
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tls),
+    )
+    .await
+    .expect("HTTP/2 handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let old_protocol = PairingProtocol {
+        version: NETWORK_TOPOLOGY_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/pairing/proxy/v1/models")
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build old peer request");
+    req.headers_mut()
+        .insert(PAIRING_PROTOCOL_HEADER, old_protocol.header_value());
+    req.headers_mut().insert(
+        PAIRING_FLOOR_HEADER,
+        hyper::header::HeaderValue::from(old_protocol.floor),
+    );
+    let resp = sender
+        .send_request(req)
+        .await
+        .expect("old v156 peer ordinary request");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "older v156 peer must keep ordinary work usable against v157 server"
+    );
+    let _ = resp.into_body().collect().await;
+    conn_task.abort();
+
+    // Direction B: A v157 viewer querying an older v156 reporter that returns
+    // 404 Not Found on /v1/network/topology and /events keeps ordinary work
+    // working and classifies coverage as ReporterNeedsUpdate ("Shaman on
+    // OldStudio needs updating", never saying "version" or "floor").
+    #[derive(Debug)]
+    struct AllowAnyClient;
+    impl shaman_pairing::pq::ClientEligibility for AllowAnyClient {
+        fn is_eligible(
+            &self,
+            _identity: &shaman_identity::CanonicalIdentity,
+            _enrollment_token: Option<&shaman_pairing::invite_v2::InviteToken>,
+        ) -> bool {
+            true
+        }
+    }
+
+    let old_identity = fresh_identity();
+    let old_pin = old_identity.fingerprint();
+    let pq = shaman_pairing::pq::pq_server_config(
+        &old_identity,
+        std::sync::Arc::new(AllowAnyClient),
+        vec![b"h2".to_vec()],
+        true,
+    )
+    .expect("build old reporter TLS config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(pq.config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind old reporter listener");
+    let old_addr = listener.local_addr().expect("old reporter addr");
+
+    let old_grant = shaman::protocol::StatedGrant::from(shaman::protocol::PeerGrant::new(
+        [PeerCapability::SessionsRead, PeerCapability::NetworkRead],
+        shaman::protocol::PostureCeiling::Routine,
+    ));
+    let old_server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let old_grant = old_grant.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service =
+                    hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let path = req.uri().path().to_owned();
+                        let old_grant = old_grant.clone();
+                        async move {
+                            let base = || {
+                                hyper::Response::builder()
+                                    .header(PAIRING_PROTOCOL_HEADER, old_protocol.header_value())
+                            };
+                            let resp = match path.as_str() {
+                                "/health" => base()
+                                    .status(StatusCode::OK)
+                                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(bytes::Bytes::from(
+                                        serde_json::to_vec(&PairingHealth {
+                                            protocol_version: old_protocol.version,
+                                            host: None,
+                                            grant: old_grant,
+                                            transport_support: Default::default(),
+                                        })
+                                        .unwrap(),
+                                    )))
+                                    .unwrap()
+                                    .map(|b| {
+                                        http_body_util::BodyExt::boxed_unsync(
+                                            http_body_util::BodyExt::map_err(
+                                                b,
+                                                |never| match never {},
+                                            ),
+                                        )
+                                    }),
+                                "/v1/pairing/enroll" => base()
+                                    .status(StatusCode::OK)
+                                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(bytes::Bytes::from(
+                                        serde_json::to_vec(&EnrollmentResponse {
+                                            hostname: "OldStudio".to_owned(),
+                                            protocol_version: old_protocol.version,
+                                            grant: old_grant,
+                                            discovery_secret: None,
+                                        })
+                                        .unwrap(),
+                                    )))
+                                    .unwrap()
+                                    .map(|b| {
+                                        http_body_util::BodyExt::boxed_unsync(
+                                            http_body_util::BodyExt::map_err(
+                                                b,
+                                                |never| match never {},
+                                            ),
+                                        )
+                                    }),
+                                "/v1/pairing/proxy/v1/models" => base()
+                                    .status(StatusCode::OK)
+                                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(bytes::Bytes::from_static(
+                                        br#"{"providers":[]}"#,
+                                    )))
+                                    .unwrap()
+                                    .map(|b| {
+                                        http_body_util::BodyExt::boxed_unsync(
+                                            http_body_util::BodyExt::map_err(
+                                                b,
+                                                |never| match never {},
+                                            ),
+                                        )
+                                    }),
+                                "/v1/pairing/proxy/v1/session-events" => {
+                                    // Keep one ordinary standing stream open so the standing
+                                    // carrier remains live for passive topology observation.
+                                    let pending = futures_util::stream::once(async {
+                                        Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
+                                            bytes::Bytes::from_static(b": keepalive\n\n"),
+                                        ))
+                                    })
+                                    .chain(futures_util::stream::pending());
+                                    base()
+                                        .status(StatusCode::OK)
+                                        .header(hyper::header::CONTENT_TYPE, "text/event-stream")
+                                        .body(http_body_util::BodyExt::boxed_unsync(
+                                            http_body_util::StreamBody::new(pending),
+                                        ))
+                                        .unwrap()
+                                }
+                                // Older v156 server lacks /v1/network/topology and /events -> 404.
+                                _ => base()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(bytes::Bytes::new()))
+                                    .unwrap()
+                                    .map(|b| {
+                                        http_body_util::BodyExt::boxed_unsync(
+                                            http_body_util::BodyExt::map_err(
+                                                b,
+                                                |never| match never {},
+                                            ),
+                                        )
+                                    }),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                        .await;
+            });
+        }
+    });
+
+    // Build an invite pointing at the older v156 mock reporter and redeem on Mac.
+    let old_invite = shaman_pairing::invite_v2::encode_invite_v2_with_policy(
+        &shaman_pairing::invite_v2::InviteV2 {
+            serving_pin: shaman_pairing::invite_v2::IdentityPin::from_bytes(*old_pin.as_bytes()),
+            token: shaman_pairing::invite_v2::InviteToken::from_bytes([0x11; 32]),
+            hostname: "OldStudio".to_owned(),
+            ways: vec![Way::Direct(old_addr)],
+        },
+        shaman::protocol::DirectAddressPolicy::ALLOWING_LOOPBACK,
+    )
+    .expect("encode v2 invite for older reporter");
+    let viewer = ManagedServer::spawn("mac-mixed-b", false).await;
+    viewer
+        .client
+        .administration()
+        .redeem_invite(RedeemInviteRequest {
+            invite: old_invite,
+            name: Some("OldStudio".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .expect("redeem invite to older v156 reporter");
+
+    // Ordinary work (GET /v1/models and standing GET /v1/session-events)
+    // succeeds against the older v156 reporter and keeps a standing carrier open!
+    let http = support::loopback_client();
+    let ordinary = http
+        .get(format!(
+            "{}/v1/remotes/OldStudio/v1/models",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("ordinary request to older v156 reporter");
+    assert_eq!(ordinary.status(), reqwest::StatusCode::OK);
+    let _standing_old = http
+        .get(format!(
+            "{}/v1/remotes/OldStudio/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("standing session-events stream to older v156 reporter");
+    assert_eq!(_standing_old.status(), reqwest::StatusCode::OK);
+
+    // Remote topology snapshot classifies OldStudio as ReporterNeedsUpdate.
+    let snap = viewer
+        .client
+        .administration()
+        .local_remote_topology_snapshot()
+        .await
+        .expect("read remote topology snapshot against older reporter");
+    assert_eq!(snap.coverage.len(), 1);
+    assert_eq!(
+        snap.coverage[0].state,
+        ReporterCoverageState::ReporterNeedsUpdate
+    );
+    assert!(snap.reports.is_empty());
+
+    let label = shaman_client_model::network_topology::coverage_state_label(
+        snap.coverage[0].state,
+        &snap.coverage[0].reporter_name,
+    );
+    assert_eq!(label, "Shaman on OldStudio needs updating");
+    assert!(!label.to_ascii_lowercase().contains("version"));
+    assert!(!label.to_ascii_lowercase().contains("floor"));
+
+    old_server_task.abort();
 }

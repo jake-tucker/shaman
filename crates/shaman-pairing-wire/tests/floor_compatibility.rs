@@ -1015,8 +1015,20 @@ fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
     const {
         assert!(PROTOCOL_VERSION >= NETWORK_TOPOLOGY_SINCE);
         assert!(PROTOCOL_FLOOR == 151);
-        assert!(156 >= PROTOCOL_FLOOR);
     }
+
+    // Mixed releases in both directions remain mutually compatible across the
+    // unchanged floor: a v157 server accepts a v156 peer, and a v156 peer
+    // accepts a v157 server.
+    let current = shaman_pairing::PairingProtocol::CURRENT;
+    let previous = shaman_pairing::PairingProtocol {
+        version: NETWORK_TOPOLOGY_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(previous.version));
+    assert!(previous.speaks_with(current.version));
+    assert!(current.judge_peer(&previous.stated()).is_ok());
+    assert!(previous.judge_peer(&current.stated()).is_ok());
 
     // Unknown direction and connectivity kinds fall back tolerantly.
     let event: NetworkTopologyEvent = serde_json::from_value(json!({

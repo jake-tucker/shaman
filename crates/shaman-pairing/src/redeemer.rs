@@ -1363,6 +1363,7 @@ impl Redeemer {
                 Err(_) => return ExistingTopologyStreamOpen::Unavailable,
             };
         request.headers_mut().extend(self.protocol.stated());
+        let connection_id = carrier.observation.connection_id();
         let response =
             match tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request)).await
             {
@@ -1371,7 +1372,7 @@ impl Redeemer {
             };
         match classify_topology_status(&response, self.protocol) {
             TopologyStatus::Ok => ExistingTopologyStreamOpen::Stream(
-                NetworkTopologyEventStream::new(response.into_body()),
+                NetworkTopologyEventStream::new(connection_id, response.into_body()),
             ),
             TopologyStatus::AccessRestricted => ExistingTopologyStreamOpen::AccessRestricted,
             TopologyStatus::ReporterNeedsUpdate => ExistingTopologyStreamOpen::ReporterNeedsUpdate,
@@ -7330,18 +7331,27 @@ fn classify_topology_status(
 /// Bounded SSE reader for `GET /v1/network/topology/events` over an existing
 /// standing carrier (`#1295`). Drops cleanly when the consumer stops listening.
 pub struct NetworkTopologyEventStream {
+    connection_id: String,
     body: AnswerBody,
     buffer: Vec<u8>,
     ended: bool,
 }
 
 impl NetworkTopologyEventStream {
-    fn new(body: AnswerBody) -> Self {
+    fn new(connection_id: String, body: AnswerBody) -> Self {
         Self {
+            connection_id,
             body,
             buffer: Vec::new(),
             ended: false,
         }
+    }
+
+    /// Process-local opaque connection ID of the standing carrier carrying
+    /// this topology stream, so the viewer can drop the stream immediately if
+    /// that carrier is retired/draining (`#1295`).
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
     }
 
     /// Reads the next valid [`NetworkTopologyEvent`] from the SSE stream, or

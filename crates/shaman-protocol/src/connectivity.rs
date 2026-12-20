@@ -1817,6 +1817,20 @@ mod tests {
             classify_subscription_path(true, "/v1/pairing/updates"),
             None
         );
+        // Network map topology observation streams MUST NOT count as carrying
+        // work or make an idle connection look busy (#1250, #1295).
+        assert_eq!(
+            classify_subscription_path(true, "/v1/network/topology"),
+            None
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/network/topology/events"),
+            None
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/pairing/proxy/v1/network/topology/events"),
+            None
+        );
     }
 
     #[test]

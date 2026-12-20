@@ -87,8 +87,12 @@ pub(crate) struct NetworkMapHost {
     /// window is open. Cleared immediately when the last map closes (`#1295`).
     remote_topology: shaman_protocol::RemoteNetworkTopologySnapshot,
     /// Monotonic revision of the last accepted remote topology snapshot (never
-    /// reset on purge/close so delayed replies cannot resurrect withdrawn data).
+    /// reset on purge/close within the same Server epoch so delayed replies
+    /// cannot resurrect withdrawn data).
     remote_topology_revision: u64,
+    /// Per-Server-process epoch of the last accepted remote topology snapshot;
+    /// a new non-zero epoch from a restarted Server resets the revision fence.
+    remote_topology_epoch: u64,
 }
 
 impl Default for NetworkMapHost {
@@ -127,6 +131,7 @@ impl Default for NetworkMapHost {
             last_connectivity_tick_sec: None,
             remote_topology: empty_remote,
             remote_topology_revision: 0,
+            remote_topology_epoch: 0,
         }
     }
 }
@@ -541,7 +546,8 @@ impl Window {
     }
 
     /// Lands a revisioned remote topology & source coverage snapshot from the
-    /// loopback SSE stream, rejecting delayed/superseded replies and ignoring
+    /// loopback SSE stream, accepting a fresh Server epoch after restart while
+    /// rejecting delayed/superseded replies within the same epoch and ignoring
     /// updates when no map window is open (`#1295`).
     pub(crate) fn land_remote_topology_snapshot(
         &mut self,
@@ -550,11 +556,26 @@ impl Window {
         if !self.network_map.any_open() {
             return;
         }
-        if snapshot.revision <= self.network_map.remote_topology_revision {
+        let new_epoch = snapshot.server_epoch != 0
+            && snapshot.server_epoch != self.network_map.remote_topology_epoch;
+        if !new_epoch && snapshot.revision <= self.network_map.remote_topology_revision {
             return;
+        }
+        if snapshot.server_epoch != 0 {
+            self.network_map.remote_topology_epoch = snapshot.server_epoch;
         }
         self.network_map.remote_topology_revision = snapshot.revision;
         self.network_map.remote_topology = snapshot;
+        self.reconcile_network_map();
+    }
+
+    /// Clears remote topology state and resets the Server epoch/revision fence
+    /// when attaching to a newly connected/restarted local Server (`#1295`).
+    pub(crate) fn reset_remote_topology_epoch(&mut self) {
+        self.network_map.remote_topology_epoch = 0;
+        self.network_map.remote_topology_revision = 0;
+        self.network_map.remote_topology =
+            shaman_protocol::RemoteNetworkTopologySnapshot::default();
         self.reconcile_network_map();
     }
 

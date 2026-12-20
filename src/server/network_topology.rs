@@ -21,7 +21,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use axum::{
@@ -40,18 +43,28 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use super::{AppState, is_authenticated, session_error_response};
 use crate::{
     protocol::{
-        ConnectionDirection, DisclosedConnectivity, DisclosedDirection, DisclosedRelationship,
-        NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
-        NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NetworkTopologyEvent, NetworkTopologySnapshot,
-        PeerCapability, REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT, REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH,
-        REMOTE_NETWORK_TOPOLOGY_PATH, REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT, Remote,
-        RemoteNetworkTopologySnapshot, RemoteStatus, RemoteTopologyReport, ReporterCoverage,
-        ReporterCoverageState, SessionErrorCode,
+        ConnectionDirection, ConnectionWorkState, DisclosedConnectivity, DisclosedDirection,
+        DisclosedRelationship, NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_EVENTS_PATH,
+        NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NetworkTopologyEvent,
+        NetworkTopologySnapshot, PeerCapability, REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT,
+        REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH, REMOTE_NETWORK_TOPOLOGY_PATH,
+        REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT, Remote, RemoteNetworkTopologySnapshot,
+        RemoteStatus, RemoteTopologyReport, ReporterCoverage, ReporterCoverageState,
+        SessionErrorCode,
     },
     serving::capability_refusal,
 };
 
 static NEXT_REMOTE_TOPOLOGY_REVISION: AtomicU64 = AtomicU64::new(1);
+static SERVER_REMOTE_TOPOLOGY_EPOCH: OnceLock<u64> = OnceLock::new();
+
+fn server_remote_topology_epoch() -> u64 {
+    *SERVER_REMOTE_TOPOLOGY_EPOCH.get_or_init(|| {
+        let raw = uuid::Uuid::new_v4().as_u128();
+        let folded = (raw as u64) ^ ((raw >> 64) as u64);
+        folded.max(1)
+    })
+}
 
 pub(super) fn routes() -> crate::route_table::Routes<AppState> {
     crate::route_table::Routes::new()
@@ -358,17 +371,30 @@ struct DistinctOutgoingServer {
     pin: Option<Fingerprint>,
     primary_name: String,
     static_block: Option<ReporterCoverageState>,
-    has_existing_connection: bool,
+    /// Non-draining standing connection IDs currently open to this server.
+    active_connection_ids: HashSet<String>,
+}
+
+impl DistinctOutgoingServer {
+    fn has_existing_connection(&self) -> bool {
+        !self.active_connection_ids.is_empty()
+    }
 }
 
 fn distinct_outgoing_servers(state: &AppState) -> Vec<DistinctOutgoingServer> {
     let remotes = state.serving.redeemer().committed_remotes();
     let live_outgoing = state.serving.redeemer().live_outgoing_connections();
-    let live_fps: HashSet<&str> = live_outgoing
-        .iter()
-        .filter(|c| c.direction == ConnectionDirection::Outgoing)
-        .map(|c| c.peer_fingerprint.as_str())
-        .collect();
+    let mut live_ids_by_fp: HashMap<&str, HashSet<String>> = HashMap::new();
+    for conn in &live_outgoing {
+        if conn.direction == ConnectionDirection::Outgoing
+            && conn.work_state != ConnectionWorkState::Draining
+        {
+            live_ids_by_fp
+                .entry(conn.peer_fingerprint.as_str())
+                .or_default()
+                .insert(conn.connection_id.clone());
+        }
+    }
 
     let mut by_fp: BTreeMap<String, Vec<Remote>> = BTreeMap::new();
     for remote in remotes {
@@ -403,13 +429,16 @@ fn distinct_outgoing_servers(state: &AppState) -> Vec<DistinctOutgoingServer> {
         };
 
         let pin = Fingerprint::from_hex(&fingerprint).ok();
-        let has_existing_connection = live_fps.contains(fingerprint.as_str());
+        let active_connection_ids = live_ids_by_fp
+            .get(fingerprint.as_str())
+            .cloned()
+            .unwrap_or_default();
         servers.push(DistinctOutgoingServer {
             fingerprint,
             pin,
             primary_name,
             static_block,
-            has_existing_connection,
+            active_connection_ids,
         });
     }
 
@@ -518,6 +547,7 @@ async fn remote_network_topology_snapshot(
 
     let revision = NEXT_REMOTE_TOPOLOGY_REVISION.fetch_add(1, Ordering::AcqRel);
     Json(RemoteNetworkTopologySnapshot {
+        server_epoch: server_remote_topology_epoch(),
         revision,
         coverage,
         reports,
@@ -526,6 +556,11 @@ async fn remote_network_topology_snapshot(
 }
 
 enum WorkerMessage {
+    Bound {
+        reporter_fingerprint: String,
+        generation: u64,
+        connection_id: String,
+    },
     Snapshot {
         reporter_fingerprint: String,
         generation: u64,
@@ -540,6 +575,7 @@ enum WorkerMessage {
 
 struct ActiveReporterWorker {
     generation: u64,
+    bound_connection_id: Option<String>,
     handle: JoinHandle<()>,
 }
 
@@ -584,25 +620,36 @@ impl RemoteTopologyAggregator {
 
         for server in &servers {
             let can_subscribe = server.static_block.is_none()
-                && server.has_existing_connection
+                && server.has_existing_connection()
                 && server.pin.is_some();
 
             if !can_subscribe {
                 // Immediately cancel any active subscription and purge its
                 // report on pause, access loss, incompatibility, or carrier
-                // closure.
+                // closure/drain.
                 self.workers.remove(&server.fingerprint);
                 self.reports.remove(&server.fingerprint);
                 if let Some(blocked) = server.static_block {
                     self.worker_states
                         .insert(server.fingerprint.clone(), blocked);
-                } else if !server.has_existing_connection {
+                } else if !server.has_existing_connection() {
                     self.worker_states.insert(
                         server.fingerprint.clone(),
                         ReporterCoverageState::NoExistingConnection,
                     );
                 }
                 continue;
+            }
+
+            // If the carrier carrying this worker's SSE stream has retired or
+            // started draining, release the subscription immediately so map
+            // observation never prolongs a retiring carrier (`#1295`).
+            if let Some(worker) = self.workers.get(&server.fingerprint)
+                && let Some(bound_id) = worker.bound_connection_id.as_deref()
+                && !server.active_connection_ids.contains(bound_id)
+            {
+                self.workers.remove(&server.fingerprint);
+                self.reports.remove(&server.fingerprint);
             }
 
             // Eligible with an existing connection: ensure one shared worker.
@@ -624,6 +671,11 @@ impl RemoteTopologyAggregator {
                 let handle = tokio::spawn(async move {
                     match redeemer.open_existing_network_topology_events(pin).await {
                         ExistingTopologyStreamOpen::Stream(mut stream) => {
+                            let _ = tx.send(WorkerMessage::Bound {
+                                reporter_fingerprint: fp.clone(),
+                                generation,
+                                connection_id: stream.connection_id().to_owned(),
+                            });
                             let mut last_seq = 0u64;
                             while let Some(event) = stream.next_event().await {
                                 // Reject delayed or non-monotonic events.
@@ -645,10 +697,33 @@ impl RemoteTopologyAggregator {
                                     return;
                                 }
                             }
+                            // Drop the ended stream before checking whether the
+                            // still-open carrier now refuses `network:read`
+                            // (mid-stream revocation or pause) — never dials.
+                            drop(stream);
+                            let ended_state =
+                                match redeemer.fetch_existing_network_topology(pin).await {
+                                    ExistingTopologyFetch::AccessRestricted => {
+                                        ReporterCoverageState::AccessRestricted
+                                    }
+                                    ExistingTopologyFetch::ReporterNeedsUpdate => {
+                                        ReporterCoverageState::ReporterNeedsUpdate
+                                    }
+                                    ExistingTopologyFetch::LocalNeedsUpdate => {
+                                        ReporterCoverageState::LocalNeedsUpdate
+                                    }
+                                    ExistingTopologyFetch::NoExistingConnection => {
+                                        ReporterCoverageState::NoExistingConnection
+                                    }
+                                    ExistingTopologyFetch::Snapshot(_)
+                                    | ExistingTopologyFetch::Unavailable => {
+                                        ReporterCoverageState::Unavailable
+                                    }
+                                };
                             let _ = tx.send(WorkerMessage::Ended {
                                 reporter_fingerprint: fp,
                                 generation,
-                                state: ReporterCoverageState::Unavailable,
+                                state: ended_state,
                             });
                         }
                         ExistingTopologyStreamOpen::NoExistingConnection => {
@@ -690,7 +765,11 @@ impl RemoteTopologyAggregator {
                 });
                 self.workers.insert(
                     server.fingerprint.clone(),
-                    ActiveReporterWorker { generation, handle },
+                    ActiveReporterWorker {
+                        generation,
+                        bound_connection_id: None,
+                        handle,
+                    },
                 );
             }
         }
@@ -703,6 +782,18 @@ impl RemoteTopologyAggregator {
         msg: WorkerMessage,
     ) -> Option<RemoteNetworkTopologySnapshot> {
         match msg {
+            WorkerMessage::Bound {
+                reporter_fingerprint,
+                generation,
+                connection_id,
+            } => {
+                let worker = self.workers.get_mut(&reporter_fingerprint)?;
+                if worker.generation != generation {
+                    return None;
+                }
+                worker.bound_connection_id = Some(connection_id);
+                return None;
+            }
             WorkerMessage::Snapshot {
                 reporter_fingerprint,
                 generation,
@@ -768,7 +859,7 @@ impl RemoteTopologyAggregator {
                     .worker_states
                     .get(&server.fingerprint)
                     .copied()
-                    .unwrap_or(if server.has_existing_connection {
+                    .unwrap_or(if server.has_existing_connection() {
                         ReporterCoverageState::Unavailable
                     } else {
                         ReporterCoverageState::NoExistingConnection
@@ -783,6 +874,7 @@ impl RemoteTopologyAggregator {
         }
         let revision = NEXT_REMOTE_TOPOLOGY_REVISION.fetch_add(1, Ordering::AcqRel);
         RemoteNetworkTopologySnapshot {
+            server_epoch: server_remote_topology_epoch(),
             revision,
             coverage,
             reports,

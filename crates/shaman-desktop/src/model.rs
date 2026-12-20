@@ -836,6 +836,7 @@ impl Window {
             self.restart.clear_overlay();
             self.settings.clear_transient();
             self.settings.serving.reset_passive_connectivity();
+            self.reset_remote_topology_epoch();
             self.reconcile_network_map();
             self.onboarding.reset_for_connection();
             if self.platform == crate::platform::Platform::Windows {

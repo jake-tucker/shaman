@@ -220,6 +220,11 @@ pub struct RemoteTopologyReport {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RemoteNetworkTopologySnapshot {
+    /// Random non-zero per-Server-process epoch so a restarted Server's fresh
+    /// revision sequence is accepted immediately while older revisions within
+    /// the same epoch are rejected (`#1295`).
+    #[serde(default)]
+    pub server_epoch: u64,
     /// Monotonically increasing loopback revision for rejecting delayed replies.
     pub revision: u64,
     /// Coverage across every distinct outgoing paired server on this viewer.

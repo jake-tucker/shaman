@@ -3444,7 +3444,7 @@ fn remote_topology_scenes_display_attributed_identities_directions_coverage_and_
 
 #[test]
 fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_delayed_replies_and_clears_on_last_close()
-{
+ {
     use crate::testing::pose;
     use shaman_protocol::{
         DisclosedConnectivity, DisclosedDirection, DisclosedRelationship,
@@ -3461,6 +3461,7 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
 
     // 1. Land revision 1 where BOTH Studio and Laptop report NAS independently.
     let rev1 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
         revision: 1,
         coverage: vec![
             ReporterCoverage {
@@ -3522,6 +3523,7 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
 
     // 2. Studio withdraws (revision 2), while Laptop still independently reports NAS.
     let rev2 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
         revision: 2,
         coverage: vec![
             ReporterCoverage {
@@ -3576,6 +3578,7 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
 
     // Select NAS again, then withdraw Laptop's report too (revision 3).
     let rev3 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
         revision: 3,
         coverage: vec![
             ReporterCoverage {
@@ -3639,6 +3642,7 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
     // 4. Land rev4 with NAS, then close the last map window -> remote state is
     //    immediately cleared and subsequent updates while closed are ignored!
     let rev4 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
         revision: 4,
         coverage: vec![ReporterCoverage {
             reporter_fingerprint: STUDIO_FP.to_owned(),
@@ -3679,6 +3683,7 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
 
     // A late snapshot arriving after last map close must also be rejected.
     let rev5 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
         revision: 5,
         coverage: vec![ReporterCoverage {
             reporter_fingerprint: STUDIO_FP.to_owned(),
@@ -3691,5 +3696,100 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
     rt.update(|w, _| {
         w.land_remote_topology_snapshot(rev5);
     });
+    assert!(rt.state.network_map.snapshot().coverage.is_empty());
+}
+
+#[test]
+fn remote_topology_accepts_restarted_server_new_epoch_while_rejecting_stale_same_epoch_revisions() {
+    use crate::testing::pose;
+    use shaman_protocol::{
+        DisclosedConnectivity, DisclosedDirection, DisclosedRelationship,
+        RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage,
+        ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+    const NAS_FP: &str = "dddd4444eeee5555ffff66667777888899990000aaaa1111bbbb2222cccc3333";
+
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "network-map");
+
+    // 1. Land revision 5 from Server epoch 100.
+    let epoch1_rev5 = RemoteNetworkTopologySnapshot {
+        server_epoch: 100,
+        revision: 5,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Reporting,
+            disclosed_relationship_count: 1,
+        }],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Outgoing,
+                peer_fingerprint: NAS_FP.to_owned(),
+                peer_name: "NAS".to_owned(),
+                connectivity: DisclosedConnectivity::Idle,
+            }],
+        }],
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(epoch1_rev5));
+    assert_eq!(rt.state.network_map.snapshot().discovered_machines.len(), 1);
+
+    // 2. Delayed older revision 3 within the SAME epoch 100 is rejected.
+    let epoch1_rev3 = RemoteNetworkTopologySnapshot {
+        server_epoch: 100,
+        revision: 3,
+        coverage: Vec::new(),
+        reports: Vec::new(),
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(epoch1_rev3));
+    assert_eq!(
+        rt.state.network_map.snapshot().discovered_machines.len(),
+        1,
+        "stale revision within the same server epoch must be rejected"
+    );
+
+    // 3. Server restarts with a fresh random epoch 200 and revision 1 -> MUST be accepted immediately!
+    let epoch2_rev1 = RemoteNetworkTopologySnapshot {
+        server_epoch: 200,
+        revision: 1,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::NoExistingConnection,
+            disclosed_relationship_count: 0,
+        }],
+        reports: Vec::new(),
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(epoch2_rev1));
+    assert!(
+        rt.state
+            .network_map
+            .snapshot()
+            .discovered_machines
+            .is_empty(),
+        "restarted server (new epoch, revision 1) must be accepted immediately"
+    );
+    assert_eq!(
+        rt.state.network_map.snapshot().coverage[0].state,
+        ReporterCoverageState::NoExistingConnection
+    );
+
+    // 4. Duplicate revision 1 within epoch 200 is still rejected.
+    let epoch2_dup = RemoteNetworkTopologySnapshot {
+        server_epoch: 200,
+        revision: 1,
+        coverage: Vec::new(),
+        reports: Vec::new(),
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(epoch2_dup));
+    assert_eq!(rt.state.network_map.snapshot().coverage.len(), 1);
+
+    // 5. Reconnecting (ManagedEvent::Connected -> reset_remote_topology_epoch)
+    //    clears remote state and resets epoch fence.
+    rt.update(|w, _| w.reset_remote_topology_epoch());
     assert!(rt.state.network_map.snapshot().coverage.is_empty());
 }

@@ -81,6 +81,7 @@ pub fn pairing_wire() -> Value {
     wire.message::<SessionError>("refusal");
     listener(&mut wire);
     workspaces(&mut wire);
+    network(&mut wire);
     issues(&mut wire);
     sessions(&mut wire);
     session(&mut wire);
@@ -229,8 +230,11 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api(&format!("POST {PULL_REQUEST_CI_LOGS_PATH}"))
         .body::<PullRequestCiLogsRequest>()
         .answer::<PullRequestCiLogs>();
-    // Authorised filtered network topology reported by this Server to Peers
-    // holding live `network:read` (ADR-0106, #1295).
+}
+
+/// Authorised filtered network topology reported by this Server to Peers
+/// holding live `network:read` (ADR-0106, #1295).
+fn network(wire: &mut WireSchema) {
     wire.api(&format!("GET {NETWORK_TOPOLOGY_PATH}"))
         .answer::<NetworkTopologySnapshot>();
     wire.api(&format!("GET {NETWORK_TOPOLOGY_EVENTS_PATH}"))

@@ -7116,6 +7116,7 @@ fn pose_network_map_remote_topology(
         presentation,
     );
     w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
         revision: 1,
         coverage: vec![
             ReporterCoverage {
