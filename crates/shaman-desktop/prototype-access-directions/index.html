@@ -146,8 +146,8 @@ function byRow(data){
    (last?'warn':peer&&m.idle?'':'ok')+'">'+status+'</small>'
  }
  return '<div class="group"><table aria-label="Paired machines"><thead><tr><th>Machine</th>'+
-  '<th><span class="wide">Desk → machine</span><span class="compact">From desk</span></th>'+
-  '<th><span class="wide">Machine → desk</span><span class="compact">To desk</span></th><th aria-label="Actions"></th></tr></thead><tbody>'+
+  '<th scope="col" title="From desk to the listed machine">Outbound</th>'+
+  '<th scope="col" title="From the listed machine to desk">Inbound</th><th aria-label="Actions"></th></tr></thead><tbody>'+
   data.map(m=>'<tr><th scope="row">'+m.name+'<code>'+m.id+'</code></th><td>'+cell(m,'remote')+'</td><td>'+cell(m,'peer')+
    '</td><td><button data-id="'+m.id+'" data-action="manage" aria-label="Manage '+m.name+' '+m.id+'"><span class="wide">Manage</span><span class="compact">•••</span></button></td></tr>').join('')+'</tbody></table></div>'
 }
