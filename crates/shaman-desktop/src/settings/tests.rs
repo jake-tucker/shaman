@@ -457,11 +457,11 @@ fn real_schema_lists_all_nine_groups_and_all_desktop_fixed_client_and_server_set
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 45 (30 Fixed + 4 pure Numeric + 5 hybrid Numeric +
-    // serving.bindAddress + 3 TextList + 1 Text + 1 AgentSelection, including worktree.newForIssues, visuals.display,
+    // Total non-Providers listed Settings offered to Desktop: 46 (30 Fixed + 4 pure Numeric + 5 hybrid Numeric +
+    // serving.bindAddress + 3 TextList + 2 Text + 1 AgentSelection, including worktree.newForIssues, visuals.display,
     // visuals.previewBrowser, serving.udpPort, serving.hostnames, serving.discovery, networkMap.tailscale, and
     // interactive_pairing).
-    assert_eq!(all_seen.len(), 45);
+    assert_eq!(all_seen.len(), 46);
 
     // All Fixed Server and Desktop visual Settings plus the 4 pure Numeric, 5 hybrid Numeric, serving.bindAddress,
     // 3 TextList, and AgentSelection Open Settings are present.
@@ -483,6 +483,7 @@ fn real_schema_lists_all_nine_groups_and_all_desktop_fixed_client_and_server_set
         "serving.relays",
         "serving.hostnames",
         "serving.discovery",
+        "server.description",
         "workspace.roots",
         "provider.copilot.fusionTiers",
         "compaction.scheduled.enabled",
@@ -957,56 +958,102 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
 #[test]
 fn remote_access_keeps_the_remote_session_and_selected_draft() {
     for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
-        let (mut rt, mut replies) = attached_window(platform);
-        crate::testing::pose(&mut rt, "band-remote");
-        rt.update(move |w, _| w.platform = platform);
-        rt.set_viewport((600.0, 700.0), 2.0);
-        settled(&mut rt);
-        let route = rt.state.model.open().route().unwrap().clone();
-        send_text(&mut rt, "unsent draft");
-        rt.update(|w, _| w.composer.set_selection(7, 12));
-        rt.frame(0.0);
-        assert_eq!(rt.state.composer.selected(), "draft");
-        let _ = asked(&mut replies);
-        send_char(&mut rt, ',', primary_mods(platform));
-        let previous = Mods {
-            ctrl: true,
-            shift: true,
-            ..BARE
-        };
-        send_key(&mut rt, Key::Tab, previous);
-        send_key(&mut rt, Key::Tab, previous);
-        assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
-        assert_eq!(
-            text_of(&rt, &group_key(SettingGroup::RemoteAccess)),
-            "Remote access · This machine"
-        );
-        assert!(matches!(
-            asked(&mut replies).as_slice(),
-            [Ask::Own(
-                crate::run::OwnRequest::ReadPassiveServingDiagnostics { .. }
-            )]
-        ));
-        send_key(&mut rt, Key::Escape, BARE);
-        assert_eq!(rt.state.model.open().route(), Some(&route));
-        assert!(rt.state.composer.focused);
-        assert_eq!(
-            rt.state
-                .model
-                .drafts()
-                .text(&rt.state.model.draft_in_view()),
-            "unsent draft"
-        );
-        assert_eq!(rt.state.composer.selected(), "draft", "{platform:?}");
-        send_text(&mut rt, "replacement");
-        assert_eq!(
-            rt.state
-                .model
-                .drafts()
-                .text(&rt.state.model.draft_in_view()),
-            "unsent replacement"
-        );
+        for configured in [false, true] {
+            check_remote_draft_return(platform, configured);
+        }
     }
+}
+
+fn check_remote_draft_return(platform: Platform, configured: bool) {
+    let (mut rt, mut replies) = attached_window(platform);
+    crate::testing::pose(&mut rt, "band-remote");
+    rt.update(move |w, _| {
+        w.platform = platform;
+        if configured {
+            let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+                snapshot.settings.server.description = "Desk".into();
+                snapshot.settings.serving.port = 8443;
+                snapshot
+                    .pinned
+                    .insert("server.description".into(), "shaman.jsonc".into());
+            }));
+        }
+    });
+    rt.set_viewport((520.0, 700.0), 2.0);
+    settled(&mut rt);
+    let route = rt.state.model.open().route().unwrap().clone();
+    send_text(&mut rt, "unsent draft");
+    rt.update(|w, _| w.composer.set_selection(7, 12));
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.selected(), "draft");
+    let _ = asked(&mut replies);
+    if configured {
+        send_char(
+            &mut rt,
+            'p',
+            Mods {
+                shift: true,
+                ..primary_mods(platform)
+            },
+        );
+        send_text(&mut rt, "settings");
+        press(
+            &mut rt,
+            &crate::palette::palette_row_key(SemanticCommandId::SettingsOpen),
+        );
+    } else {
+        send_char(&mut rt, ',', primary_mods(platform));
+    }
+    let previous = Mods {
+        ctrl: true,
+        shift: true,
+        ..BARE
+    };
+    send_key(&mut rt, Key::Tab, previous);
+    send_key(&mut rt, Key::Tab, previous);
+    assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
+    assert_eq!(
+        text_of(&rt, &group_key(SettingGroup::RemoteAccess)),
+        if configured {
+            "Remote access · This machine · Desk"
+        } else {
+            "Remote access · This machine"
+        }
+    );
+    assert!(rect(&rt, SETTINGS_SHEET_KEY).w < 560.0);
+    assert!(
+        rect(&rt, &row_control_key("serving.enabled")).y
+            >= rect(&rt, &row_description_key("serving.enabled")).bottom()
+    );
+    assert_eq!(
+        find(&rt, &row_reset_key("server.description")).is_some(),
+        configured
+    );
+    assert!(matches!(
+        asked(&mut replies).as_slice(),
+        [Ask::Own(
+            crate::run::OwnRequest::ReadPassiveServingDiagnostics { .. }
+        )]
+    ));
+    send_key(&mut rt, Key::Escape, BARE);
+    assert_eq!(rt.state.model.open().route(), Some(&route));
+    assert!(rt.state.composer.focused);
+    assert_eq!(
+        rt.state
+            .model
+            .drafts()
+            .text(&rt.state.model.draft_in_view()),
+        "unsent draft"
+    );
+    assert_eq!(rt.state.composer.selected(), "draft", "{platform:?}");
+    send_text(&mut rt, "replacement");
+    assert_eq!(
+        rt.state
+            .model
+            .drafts()
+            .text(&rt.state.model.draft_in_view()),
+        "unsent replacement"
+    );
 }
 
 // ---- Criterion 7: All entry and exit paths ----
@@ -5139,7 +5186,7 @@ fn synthetic_novel_agent_selection_descriptor_renders_and_edits_with_zero_specia
 // ---- #1022: Combined Orchestration scene, 40-setting completeness, and Open+diagnostics+info responsive sweep ----
 
 #[test]
-fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() {
+fn broker_and_remote_scenes_show_their_own_pinned_values() {
     let mut rt = Opening::new().open().rt;
     crate::testing::pose(&mut rt, "settings-orchestration");
     settled(&mut rt);
@@ -5224,10 +5271,10 @@ fn all_in_scope_schema_settings_render_across_all_nine_groups_with_no_duplicates
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 53);
+    assert_eq!(expected_in_scope.len(), 54);
     assert_eq!(
         expected_unlisted,
-        std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
+        std::collections::BTreeSet::from([keys::FORGE_HOSTS])
     );
     assert_eq!(expected_tui_only.len(), 8);
 
@@ -5640,6 +5687,54 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
 /// The writing instructions stand beneath the writing style whichever is in force, and say quietly where they have no
 /// effect. What is written there is a draft until it is saved, counted as it is typed, kept where a save fails, and
 /// given up with `Esc`.
+#[test]
+fn remote_access_edits_the_local_description_as_one_line_and_resets_its_pin() {
+    use super::text_setting::{row_text_counter_key, row_text_input_key};
+    let key = shaman_protocol::settings::keys::SERVER_DESCRIPTION;
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    press(&mut rt, GEAR_BUTTON_KEY);
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
+    let index = group_rows(SCHEMA, SettingGroup::RemoteAccess)
+        .iter()
+        .position(|d| d.key == key)
+        .unwrap();
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Enter, BARE);
+    assert_eq!(focused(&rt), Some(row_text_input_key(key)));
+    send_text(&mut rt, "Desk  upstairs");
+    assert_eq!(text_of(&rt, &row_text_counter_key(key)), "13 / 300");
+    send_key(&mut rt, Key::Enter, BARE);
+    let changes = setting_mutations(&mut replies);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].1,
+        SettingMutation::ServerDescription {
+            value: Some("Desk upstairs".into())
+        }
+    );
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.server.description = "Desk upstairs".into();
+    snapshot.pinned.insert(key.into(), "shaman.jsonc".into());
+    land(
+        &mut rt,
+        handed(RuntimeEvent::SettingMutated {
+            request_id: changes[0].0,
+            snapshot: Box::new(snapshot),
+        }),
+    );
+    assert_eq!(
+        text_of(&rt, &group_key(SettingGroup::RemoteAccess)),
+        "Remote access · This machine · Desk upstairs"
+    );
+    scroll_list_to(&mut rt, &row_reset_key(key));
+    press(&mut rt, &row_reset_key(key));
+    assert!(matches!(
+        setting_mutations(&mut replies).as_slice(),
+        [(_, SettingMutation::ServerDescription { value: None })]
+    ));
+}
+
 #[test]
 fn writing_instructions_are_always_shown_counted_saved_kept_on_failure_and_reset() {
     use super::text_setting::{

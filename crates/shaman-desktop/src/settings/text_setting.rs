@@ -217,7 +217,9 @@ pub(super) fn controls(
             w.settings.errors.remove(key);
         })
         .on_input_key(move |w: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
-            if matches_chord(w.platform, ev, SAVE_CHORD) {
+            if matches_chord(w.platform, ev, SAVE_CHORD)
+                || (choice.single_line() && ev.key == RuneKey::Enter)
+            {
                 if !tx.key_repeat() {
                     w.save_text_draft(target, tx);
                 }
@@ -265,7 +267,11 @@ pub(super) fn controls(
             },
         )
         .child(ScrollBar::scroll_bar_styled(
-            auto_grow(field, LINES.0, LINES.1),
+            auto_grow(
+                field,
+                if choice.single_line() { 1 } else { LINES.0 },
+                LINES.1,
+            ),
             ScrollBarStyle::from_kit(kit),
         ));
     if !inner_active {

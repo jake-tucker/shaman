@@ -1667,6 +1667,106 @@ fn space_cycles_appearance_mode_through_system_dark_and_light_then_wraps() {
 }
 
 #[test]
+fn remote_access_returns_to_studios_draft_and_edits_only_the_local_description() {
+    use shaman::protocol::SessionReference;
+    let workspace = workspace_dir();
+    let mut app = application_looking_at_studio();
+    let snapshot =
+        super::support::navigable_session_snapshot(SessionId::new(), workspace.path(), 1);
+    app.handle_event(ApplicationEvent::OriginSessionAttached {
+        reference: SessionReference::new(Outlook::Remote("studio".into()), snapshot.session.id),
+        snapshot,
+    })
+    .unwrap();
+    let mut settings = EffectiveSettings::default();
+    settings.server.description = "Desk".into();
+    deliver_snapshot(&mut app, settings, &["server.description"]);
+    type_terminal_text(&mut app, "unsent draft");
+    open_remote_access_tab(&mut app);
+    assert!(screen(&app).contains("This machine · Desk"));
+    focus_setting(&mut app, "server.description");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    type_terminal_text(&mut app, "  upstairs");
+    assert_eq!(
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::ServerDescription {
+            value: Some("Desk upstairs".into())
+        })
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    type_terminal_text(&mut app, " here");
+    assert!(
+        screen(&app).contains("unsent draft here"),
+        "{}",
+        screen(&app)
+    );
+}
+
+#[test]
+fn remote_access_reads_peers_passively_and_resumes_inviting_after_identity_setup() {
+    use super::identity::{hear, standing};
+    use shaman::protocol::{IdentityBacking, LocalIdentityRecordState};
+    use shaman::tui::{FirstUseProbeResult, FirstUseTarget};
+    let mut app = Application::default();
+    let mut absent = standing(IdentityBacking::None);
+    absent.record = Some(LocalIdentityRecordState::Absent);
+    hear(&mut app, absent);
+    open_remote_access_tab(&mut app);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE),
+        ApplicationTransition::Continue
+    );
+    assert!(!screen(&app).contains("This machine's identity"));
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE),
+        ApplicationTransition::BeginFirstUseIdentity { follow: None }
+    ));
+    assert!(screen(&app).contains("This machine's identity"));
+    let target = FirstUseTarget::HardwareMlDsa87;
+    assert_eq!(
+        app.handle_event(ApplicationEvent::IdentityFirstUseProbed(
+            FirstUseProbeResult::HardwareReady {
+                target,
+                storage_label: "hardware".into(),
+                folded_summary: "Checked hardware".into()
+            }
+        ))
+        .unwrap(),
+        ApplicationTransition::PrepareFirstUseIdentity(target)
+    );
+    assert!(matches!(
+        app.handle_event(ApplicationEvent::IdentityFirstUsePrepared { notice: None })
+            .unwrap(),
+        ApplicationTransition::BeginServing { .. }
+    ));
+}
+
+#[test]
+fn remote_access_offers_recovery_only_when_inviting_with_a_refused_key() {
+    use super::identity::{hear, modal_prose, problem, standing};
+    use shaman::protocol::{IdentityBacking, IdentityProblemDisposition};
+    let mut app = Application::default();
+    let mut refused = standing(IdentityBacking::Hardware {
+        backend: "TPM".into(),
+        fingerprint: "sha256:hard".into(),
+    });
+    refused.runtime_permanent_failure =
+        Some(problem(IdentityProblemDisposition::ConfirmedPermanentLoss));
+    hear(&mut app, refused);
+    open_remote_access_tab(&mut app);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE),
+        ApplicationTransition::Continue
+    );
+    assert!(modal_prose(&app).is_empty());
+    assert_eq!(
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE),
+        ApplicationTransition::Continue
+    );
+    assert!(modal_prose(&app).contains("This server's identity key is lost for good"));
+}
+
+#[test]
 fn the_remote_access_tab_stands_before_the_experimental_one_and_presents_the_serving_settings() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);

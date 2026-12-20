@@ -2024,10 +2024,10 @@ pub(crate) const SCENES: &[Scene] = &[
         pose_settings_source_control(w);
     }),
     ("settings-orchestration", |w| {
-        pose_access_settings(w, shaman_protocol::settings::SettingGroup::Orchestration);
+        pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::Orchestration);
     }),
     ("settings-remote-access", |w| {
-        pose_access_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
+        pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
     }),
     // "Paired peers" at the foot of Remote access: one connected, one paused, one too old to be let in.
     ("settings-peers", |w| {
@@ -5986,7 +5986,7 @@ fn pose_settings_diagnostics(w: &mut Window) {
 }
 
 /// The same saved pins viewed from either group.
-fn pose_access_settings(w: &mut Window, group: shaman_protocol::settings::SettingGroup) {
+fn pose_broker_and_remote_settings(w: &mut Window, group: shaman_protocol::settings::SettingGroup) {
     working(w, Platform::current());
     let config_file = std::path::PathBuf::from("~/.config/shaman/shaman.jsonc");
     let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
