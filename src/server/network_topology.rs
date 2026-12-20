@@ -1678,8 +1678,19 @@ impl RemoteTopologyAggregator {
                 generation,
                 reason,
             } => {
-                let active_gen = self.workers.get(&reporter_fingerprint)?.generation;
-                if active_gen != generation {
+                // Only ignore if a strictly newer worker generation has
+                // already taken over; never drop a withdrawal just because
+                // `reconcile` already removed the draining carrier's worker.
+                if let Some(worker) = self.workers.get(&reporter_fingerprint) {
+                    if worker.generation != generation {
+                        return None;
+                    }
+                    self.workers.remove(&reporter_fingerprint);
+                } else if self
+                    .ended_generations
+                    .get(&reporter_fingerprint)
+                    .is_some_and(|&ended| ended > generation)
+                {
                     return None;
                 }
                 // Known withdrawal: purge immediately. Map known revocation to
@@ -1691,7 +1702,6 @@ impl RemoteTopologyAggregator {
                     }
                     NetworkTopologyWithdrawalReason::Unknown => ReporterCoverageState::Unavailable,
                 };
-                self.workers.remove(&reporter_fingerprint);
                 self.clear_pending_for(&reporter_fingerprint);
                 self.reports.remove(&reporter_fingerprint);
                 self.worker_states.insert(reporter_fingerprint, state);
