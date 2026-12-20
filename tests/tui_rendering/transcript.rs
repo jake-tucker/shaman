@@ -2789,6 +2789,53 @@ fn a_command_fold_opens_in_stages_and_folds_back_from_the_header() {
 }
 
 #[test]
+fn compact_progress_keeps_the_failure_count_when_a_long_command_is_shortened() {
+    let workspace = workspace_dir();
+    let (mut snapshot, _) = command_activity_session(
+        workspace.path(),
+        ActivityStatus::Failed,
+        &numbered_output(12),
+        false,
+    );
+    let Activity::Command {
+        command,
+        exit_status,
+        ..
+    } = &mut snapshot.activities[0]
+    else {
+        panic!("the session's activity is a command");
+    };
+    *command = "cargo nextest run --locked --test integration_tui --no-fail-fast".to_owned();
+    *exit_status = Some(1);
+    let mut application = session_opened_under(
+        workspace.path(),
+        EffectiveSettings::default(),
+        &[],
+        snapshot,
+    );
+
+    let narrow = rendered_application_rows_at(&application, 28, 24);
+    let failure = &narrow[rendered_row(&narrow, "1 failed")];
+    assert!(
+        failure.contains("Failed") && !failure.contains("1 command"),
+        "{failure}"
+    );
+
+    let rows = rendered_application_rows_at(&application, 48, 24);
+    let marker = rendered_row(&rows, "Failed cargo");
+    assert!(
+        rows[marker].contains("… · 1 failed · 1 command"),
+        "{rows:?}"
+    );
+    assert!(!rows.join("\n").contains("output line"));
+
+    left_click_at(&mut application, marker as u16).expect("open live progress");
+    let opened = rendered_application_rows_at(&application, 48, 24).join("\n");
+    assert!(opened.contains("output line 12"), "{opened}");
+    assert!(!opened.contains("output line 6"), "{opened}");
+}
+
+#[test]
 fn a_failed_command_opens_to_its_peek_by_default() {
     let workspace = workspace_dir();
     let (mut snapshot, activity_id) = command_activity_session(

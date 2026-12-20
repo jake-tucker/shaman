@@ -487,6 +487,18 @@ fn live_action(member: &Activity, workspace: &Path) -> Option<String> {
 }
 
 impl TurnMarker {
+    /// The count to keep when a live marker has too little room for all its counts.
+    pub fn failure_count(&self) -> Option<String> {
+        let TurnState::Working(progress) = &self.state else {
+            return None;
+        };
+        progress
+            .settled
+            .counts()
+            .into_iter()
+            .find_map(|(way, count)| (way == CutShort::Failed).then_some(count))
+    }
+
     /// What the marker reads, which is the outcome word alone where the Turn
     /// carries no duration: a Turn stored before Shaman recorded Turn timing
     /// still says how it ended, only not how long it took.

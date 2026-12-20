@@ -3403,14 +3403,31 @@ fn render_turn_fold(
         TurnState::Interrupted | TurnState::Failed => "× ",
     };
     let style = role_style(WorkStanding::of_turn(&marker.state).role(), theme);
-    let label = if marker.is_live() {
+    let prefix = format!("  {glyph}");
+    let label = if let Some(failed) = marker.failure_count() {
+        // Shorten the action first. If the counts alone fill the row, keep
+        // the failure count and give the remaining space back to the action.
+        let available = usize::from(width).saturating_sub(prefix.width());
+        let mut counts = marker.counts().join(" · ");
+        let separator = " · ";
+        if counts.width() + separator.width() >= available {
+            counts = failed;
+        }
+        let budget = available.saturating_sub(counts.width() + separator.width());
+        if budget == 0 {
+            counts
+        } else {
+            let (action, _) = clamp_to_one_row(&marker.label(), budget);
+            format!("{action}{separator}{counts}")
+        }
+    } else if marker.is_live() {
         marker.counted()
     } else {
         marker.label()
     };
     lines.push(disclosure_header(
         vec![
-            SlotText::new(format!("  {glyph}"), style),
+            SlotText::new(prefix, style),
             SlotText::new(label, theme.action.primary),
         ],
         width,
