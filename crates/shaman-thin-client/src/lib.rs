@@ -938,6 +938,7 @@ impl ThinClient {
             PathChange::IgnoredStale | PathChange::NoOp => {}
             PathChange::ConstraintsOnly { low_data_mode } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.remote_topology.set_low_data_mode(low_data_mode);
                 self.inner.set_network_map_low_data_mode(low_data_mode);
             }
             PathChange::ConnectivityLost {
@@ -946,6 +947,7 @@ impl ThinClient {
                 ..
             } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.remote_topology.set_low_data_mode(low_data_mode);
                 self.inner.set_network_map_low_data_mode(low_data_mode);
                 if local_network_denied {
                     self.inner.listing.set_local_network_denied(true);
@@ -958,6 +960,7 @@ impl ThinClient {
             }
             PathChange::ConnectivityRestored { low_data_mode, .. } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.remote_topology.set_low_data_mode(low_data_mode);
                 self.inner.set_network_map_low_data_mode(low_data_mode);
                 self.inner.remotes.forget_all_ways();
                 self.inner.remotes.refresh();
@@ -977,6 +980,7 @@ impl ThinClient {
                 ..
             } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.remote_topology.set_low_data_mode(low_data_mode);
                 self.inner.set_network_map_low_data_mode(low_data_mode);
                 self.inner.listing.set_local_network_denied(
                     directive.permission == LanDiscoveryPermission::Denied || local_network_denied,
@@ -1397,6 +1401,37 @@ impl ThinClient {
                     return;
                 };
                 inner.refresh_network_map_preserving_freshness();
+            }
+        });
+        // Flush deferred Low Data Mode routine measurement snapshots once
+        // `low_data_measurement_min_interval` elapses so deferred readings are
+        // never dropped permanently (`#1251`, `#1304`).
+        let deferred_notify = inner.network_map.deferred_notify();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            loop {
+                let deadline = {
+                    let Some(inner) = shown.upgrade() else {
+                        return;
+                    };
+                    inner.network_map.deferred_deadline()
+                };
+                match deadline {
+                    Some(at) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
+                                let Some(inner) = shown.upgrade() else {
+                                    return;
+                                };
+                                inner.network_map.flush_deferred_at(std::time::Instant::now());
+                            }
+                            _ = deferred_notify.notified() => {}
+                        }
+                    }
+                    None => {
+                        deferred_notify.notified().await;
+                    }
+                }
             }
         });
         // Refresh the passive network map whenever reachability or server

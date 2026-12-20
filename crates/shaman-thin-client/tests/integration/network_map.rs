@@ -24,7 +24,7 @@ use shaman_thin_client::{
 };
 use tokio::sync::watch;
 
-use crate::support::{Phone, ServingServer};
+use crate::support::{Gate, Phone, ServingServer};
 
 struct SnapshotCollector {
     tx: watch::Sender<Option<NetworkMapSnapshot>>,
@@ -483,11 +483,12 @@ fn cellular_path(generation: u64, is_constrained: bool) -> NetworkPathUpdate {
 async fn two_windows_with_foreground_session_release_backup_demand_and_match_closed_map_transport()
 {
     let studio = ServingServer::start("thin-netmap-two-win-studio").await;
+    let gate = Gate::open(studio.serving_address()).await;
     let phone = Phone::new();
 
-    let invite = studio
-        .invite(vec![Way::Direct(studio.serving_address())])
-        .await;
+    // Pair Phone -> Studio through `gate` and wait for listing + standing
+    // connection to settle with ZERO maps open.
+    let invite = studio.invite(vec![Way::Direct(gate.address())]).await;
     let outcome = phone
         .window
         .confirm_pairing_reviewed(invite, "Studio".to_owned(), "Pocket".to_owned(), true)
@@ -516,23 +517,26 @@ async fn two_windows_with_foreground_session_release_backup_demand_and_match_clo
         .core
         .report_scene_state("scene-2".to_owned(), AppSceneState::ForegroundActive);
     phone.core.network_path_updated(wifi_path(1, false));
+    // Wait for Studio's standing connection AND listing to finish settling
+    // with ZERO maps open before comparing open-vs-closed transport counts.
+    let _ = win2
+        .listing_until(|l| l.active.iter().any(|r| r.session == session_ref))
+        .await;
+    let _ = phone
+        .servers_until(|s| {
+            s.remotes
+                .iter()
+                .any(|r| r.name == "Studio" && r.connection.selected_work_path.is_some())
+        })
+        .await;
 
-    // Baseline with ZERO maps open: idle without session, ActiveViewing with
-    // foreground session, back to ForegroundIdle when leaving the session.
+    // Baseline with ZERO maps open: idle without session, zero extra dials.
     assert_eq!(
         phone.core.viewing_mode(&studio_id),
         RemoteViewingMode::ForegroundIdle
     );
-    phone.window.set_visible_session(Some(session_ref.clone()));
-    assert_eq!(
-        phone.core.viewing_mode(&studio_id),
-        RemoteViewingMode::ActiveViewing
-    );
-    phone.window.set_visible_session(None);
-    assert_eq!(
-        phone.core.viewing_mode(&studio_id),
-        RemoteViewingMode::ForegroundIdle
-    );
+    let dials_closed_idle = gate.dialled();
+    let attempts_closed_idle = gate.attempted();
 
     // Open TWO network map watchers (simulating two windows inspecting the map)
     // alongside the foreground session in window 1.
@@ -550,10 +554,21 @@ async fn two_windows_with_foreground_session_release_backup_demand_and_match_clo
     })
     .await;
 
-    // Opening both maps adds zero viewing demand.
+    // Opening both maps adds zero viewing demand and zero extra dials/attempts
+    // compared to closed-map idle baseline.
     assert_eq!(
         phone.core.viewing_mode(&studio_id),
         RemoteViewingMode::ForegroundIdle
+    );
+    assert_eq!(
+        gate.dialled(),
+        dials_closed_idle,
+        "opening two network maps must not dial extra connections"
+    );
+    assert_eq!(
+        gate.attempted(),
+        attempts_closed_idle,
+        "opening two network maps must not initiate extra transport attempts"
     );
 
     // Foreground session in window 1 independently elevates viewing demand
@@ -573,24 +588,11 @@ async fn two_windows_with_foreground_session_release_backup_demand_and_match_clo
         "leaving the session must release backup viewing demand even while two maps stay open"
     );
 
-    // Switching from Wi-Fi to cellular immediately marks both maps Refreshing
-    // and invalidates stale local paths/backups.
-    phone.core.network_path_updated(cellular_path(2, false));
-    let cell_a = wait_for_history("cellular refreshing on A", &collector_a, &mut rx_a, |s| {
-        s.freshness == NetworkMapFreshness::Refreshing
-    })
-    .await;
-    let cell_b = wait_for_history("cellular refreshing on B", &collector_b, &mut rx_b, |s| {
-        s.freshness == NetworkMapFreshness::Refreshing
-    })
-    .await;
-    assert!(cell_a.freshness_banner.is_some());
-    assert!(cell_b.freshness_banner.is_some());
-    assert!(!cell_a.low_data_mode);
-
-    // Enabling Low Data Mode on cellular updates both maps with the Low Data
-    // Mode banner and keeps viewing demand identical to closed-map behaviour.
-    phone.core.network_path_updated(cellular_path(3, true));
+    // Toggle Low Data Mode (`ConstraintsOnly`) while BOTH maps are open:
+    // updates both maps with the Low Data Mode banner and triggers zero extra
+    // dials compared to closed-map behaviour.
+    let dials_before_low_data = gate.dialled();
+    phone.core.network_path_updated(wifi_path(2, true));
     let low_data_a = wait_for_history("low data on A", &collector_a, &mut rx_a, |s| {
         s.low_data_mode && s.low_data_banner.is_some()
     })
@@ -606,10 +608,30 @@ async fn two_windows_with_foreground_session_release_backup_demand_and_match_clo
         phone.core.viewing_mode(&studio_id),
         RemoteViewingMode::ForegroundIdle
     );
+    assert_eq!(
+        gate.dialled(),
+        dials_before_low_data,
+        "Low Data Mode with maps open must not dial extra connections"
+    );
+
+    // Switching from Wi-Fi to cellular immediately marks both maps Refreshing
+    // and invalidates stale local paths/backups while preserving Low Data Mode.
+    phone.core.network_path_updated(cellular_path(3, true));
+    let cell_a = wait_for_history("cellular refreshing on A", &collector_a, &mut rx_a, |s| {
+        s.freshness == NetworkMapFreshness::Refreshing && s.low_data_mode
+    })
+    .await;
+    let cell_b = wait_for_history("cellular refreshing on B", &collector_b, &mut rx_b, |s| {
+        s.freshness == NetworkMapFreshness::Refreshing && s.low_data_mode
+    })
+    .await;
+    assert!(cell_a.freshness_banner.is_some());
+    assert!(cell_b.freshness_banner.is_some());
 
     sub_a.cancel();
     sub_b.cancel();
-    // Transport viewing/Low Data state is identical after closing both maps.
+    // Transport viewing and Low Data Mode match closed-map behaviour after
+    // closing both maps.
     assert!(phone.core.is_low_data_mode());
     assert_eq!(
         phone.core.viewing_mode(&studio_id),
@@ -621,6 +643,7 @@ async fn two_windows_with_foreground_session_release_backup_demand_and_match_clo
 async fn background_last_map_withdraw_access_and_change_network_requires_fresh_authorised_snapshots()
  {
     let studio = ServingServer::start("thin-netmap-bg-studio").await;
+    let gate = Gate::open(studio.serving_address()).await;
     let nas = ServingServer::start("thin-netmap-bg-nas").await;
     let phone = Phone::new();
 
@@ -636,10 +659,8 @@ async fn background_last_map_withdraw_access_and_change_network_requires_fresh_a
     nas.set_peer_network_sharing(&studio_fp_on_nas, true).await;
     studio.probe_remote("NAS").await;
 
-    // Pair Phone -> Studio with mutual sharing.
-    let invite = studio
-        .invite(vec![Way::Direct(studio.serving_address())])
-        .await;
+    // Pair Phone -> Studio through `gate` with mutual sharing.
+    let invite = studio.invite(vec![Way::Direct(gate.address())]).await;
     let outcome = phone
         .window
         .confirm_pairing_reviewed(invite, "Studio".to_owned(), "Pocket".to_owned(), true)
@@ -663,6 +684,15 @@ async fn background_last_map_withdraw_access_and_change_network_requires_fresh_a
         .core
         .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
     phone.core.network_path_updated(wifi_path(1, false));
+    // Wait for Studio's standing connection to settle before snapshotting
+    // transport dial counts.
+    let _ = phone
+        .servers_until(|s| {
+            s.remotes
+                .iter()
+                .any(|r| r.name == "Studio" && r.connection.selected_work_path.is_some())
+        })
+        .await;
 
     let (collector, mut rx) = SnapshotCollector::new();
     let sub = phone.core.watch_network_map(collector.clone());
@@ -674,6 +704,20 @@ async fn background_last_map_withdraw_access_and_change_network_requires_fresh_a
     })
     .await;
     let stale_detail_target = before_bg.live_remote_detail_target_ids[0].clone();
+
+    // Start a REAL in-flight detail fetch while the gate is muted so the
+    // request enters flight BEFORE backgrounding and access withdrawal, then
+    // unmute AFTER backgrounding + withdrawal and verify the late reply is
+    // rejected!
+    gate.mute_now();
+    let core_for_inflight = Arc::clone(&phone.core);
+    let target_for_inflight = stale_detail_target.clone();
+    let inflight_detail = tokio::spawn(async move {
+        core_for_inflight
+            .network_map_remote_connection_details(target_for_inflight)
+            .await
+    });
+    tokio::task::yield_now().await;
 
     // 1. Background the last map: remote topology & detail targets purge at once.
     phone
@@ -687,11 +731,22 @@ async fn background_last_map_withdraw_access_and_change_network_requires_fresh_a
     })
     .await;
 
-    // 2. While backgrounded: withdraw access on Studio AND switch networks from
-    //    Wi-Fi to cellular with Low Data Mode enabled.
+    // 2. While backgrounded: withdraw access on Studio, unmute the gate so the
+    //    in-flight detail reply arrives late, AND switch networks from Wi-Fi
+    //    to cellular with Low Data Mode enabled.
     studio
         .grant(&phone_fp, PeerGrant::new([], PostureCeiling::Routine))
         .await;
+    gate.unmute_now();
+    let inflight_result = tokio::time::timeout(Duration::from_secs(5), inflight_detail)
+        .await
+        .expect("in-flight detail request finished")
+        .expect("in-flight detail task joined");
+    assert_ne!(
+        inflight_result.status,
+        NetworkMapRemoteDetailStatus::Loaded,
+        "in-flight detail reply arriving after backgrounding and withdrawal must be rejected"
+    );
     phone.core.network_path_updated(cellular_path(2, true));
 
     // 3. Return to foreground: immediately shows Refreshing network with

@@ -21,7 +21,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -44,7 +44,7 @@ use shaman_protocol::{
     Remote, RemoteConnectivitySnapshot, RemoteNetworkTopologySnapshot, ServingPathKind,
     TrafficRateReading, TrafficRateSampler, Way, format_elapsed_age,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::network_map_remote::{
     LocalConnectionReconciliation, NetworkMapAttributedAccount, NetworkMapRelatedMachine,
@@ -2460,6 +2460,7 @@ pub(crate) fn remote_access_fields(
 pub(crate) struct NetworkMapTracker {
     state: Mutex<TrackerInner>,
     shown: watch::Sender<NetworkMapSnapshot>,
+    deferred_notify: Arc<Notify>,
 }
 
 struct TrackerInner {
@@ -2470,17 +2471,103 @@ struct TrackerInner {
     awaiting_connectivity_seq_after: Option<u64>,
     low_data_measurement_min_interval: Duration,
     last_routine_measurement_publish: Option<Instant>,
+    /// Latest routine measurement-only snapshot deferred during Low Data Mode,
+    /// flushed once `deferred_deadline` elapses so deferred readings are never
+    /// dropped permanently (`#1251`, `#1304`).
+    deferred_snapshot: Option<NetworkMapSnapshot>,
+    deferred_deadline: Option<Instant>,
+}
+
+impl TrackerInner {
+    fn clear_deferred(&mut self) {
+        self.deferred_snapshot = None;
+        self.deferred_deadline = None;
+    }
+
+    /// Decides whether `candidate` should publish immediately or be held as
+    /// `deferred_snapshot` until `low_data_measurement_min_interval` elapses.
+    /// Returns `(Some(snapshot), false)` when publishing immediately, or
+    /// `(None, true)` when held for deferred flush.
+    fn admit(
+        &mut self,
+        prev: &NetworkMapSnapshot,
+        candidate: NetworkMapSnapshot,
+        now: Instant,
+    ) -> (Option<NetworkMapSnapshot>, bool) {
+        if self.projector.is_low_data_mode() && is_routine_measurement_only_change(prev, &candidate)
+        {
+            if let Some(last) = self.last_routine_measurement_publish {
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed < self.low_data_measurement_min_interval {
+                    self.deferred_snapshot = Some(candidate);
+                    self.deferred_deadline = Some(last + self.low_data_measurement_min_interval);
+                    return (None, true);
+                }
+            }
+            self.clear_deferred();
+            self.last_routine_measurement_publish = Some(now);
+            (Some(candidate), false)
+        } else {
+            self.clear_deferred();
+            if self.projector.is_low_data_mode() {
+                self.last_routine_measurement_publish = Some(now);
+            }
+            (Some(candidate), false)
+        }
+    }
+}
+
+fn remote_relationships_structurally_equal(
+    prev: &[NetworkMapRemoteRelationship],
+    next: &[NetworkMapRemoteRelationship],
+) -> bool {
+    if prev.len() != next.len() {
+        return false;
+    }
+    for (pr, nr) in prev.iter().zip(next) {
+        if pr.id != nr.id
+            || pr.source_id != nr.source_id
+            || pr.target_id != nr.target_id
+            || pr.connectivity_label != nr.connectivity_label
+            || pr.edge_label != nr.edge_label
+            || pr.edge_dashed != nr.edge_dashed
+            || pr.edge_muted != nr.edge_muted
+            || pr.stale != nr.stale
+            || pr.has_disagreement != nr.has_disagreement
+            || pr.count_label != nr.count_label
+            || pr.reporters != nr.reporters
+            || pr.recent_changes.len() != nr.recent_changes.len()
+            || pr.history_gap_note != nr.history_gap_note
+            || pr.connections.len() != nr.connections.len()
+        {
+            return false;
+        }
+        for (pc, nc) in pr.connections.iter().zip(&nr.connections) {
+            if pc.id != nc.id
+                || pc.badge != nc.badge
+                || pc.state_label != nc.state_label
+                || pc.route_label != nc.route_label
+                || pc.backup_label != nc.backup_label
+                || pc.reports_differ != nc.reports_differ
+                || pc.can_reveal_details != nc.can_reveal_details
+                || pc.detail_target_id != nc.detail_target_id
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Returns `true` when `next` differs from `prev` ONLY in routine measurement
-/// readings (latency, packet loss, traffic rates, or validation ages) and
-/// carries no topology, standing, handoff, replacement, coverage, freshness,
-/// Low Data Mode, discovery, or withdrawal change.
+/// readings (local or remote latency, packet loss, traffic rates, or progress/
+/// validation ages) and carries no topology, standing, handoff, replacement,
+/// coverage, freshness, Low Data Mode, discovery, or withdrawal change.
 ///
 /// While Low Data Mode (`NWPath.isConstrained`) is active, routine
-/// measurement-only snapshots are throttled to reduce churn, while topology
-/// changes, handoffs, replacements, coverage updates, and withdrawals are
-/// always published immediately (`#1251`, `#1304`).
+/// measurement-only snapshots are deferred until the throttle window expires,
+/// while topology changes, handoffs, replacements, coverage updates, and
+/// withdrawals are always published immediately (`#1251`, `#1304`).
 pub(crate) fn is_routine_measurement_only_change(
     prev: &NetworkMapSnapshot,
     next: &NetworkMapSnapshot,
@@ -2490,11 +2577,45 @@ pub(crate) fn is_routine_measurement_only_change(
         || prev.discovery_standing != next.discovery_standing
         || prev.discovery_banner != next.discovery_banner
         || prev.coverage_summary != next.coverage_summary
-        || prev.coverage != next.coverage
-        || prev.remote_machines != next.remote_machines
-        || prev.remote_relationships != next.remote_relationships
         || prev.live_remote_detail_target_ids != next.live_remote_detail_target_ids
     {
+        return false;
+    }
+
+    if prev.coverage.len() != next.coverage.len() {
+        return false;
+    }
+    for (pc, nc) in prev.coverage.iter().zip(&next.coverage) {
+        if pc.reporter_id != nc.reporter_id
+            || pc.reporter_name != nc.reporter_name
+            || pc.state != nc.state
+            || pc.stale != nc.stale
+            || pc.delayed != nc.delayed
+            || pc.disclosed_relationship_count != nc.disclosed_relationship_count
+        {
+            return false;
+        }
+    }
+
+    if prev.remote_machines.len() != next.remote_machines.len() {
+        return false;
+    }
+    for (pm, nm) in prev.remote_machines.iter().zip(&next.remote_machines) {
+        if pm.id != nm.id
+            || pm.name != nm.name
+            || pm.badge != nm.badge
+            || pm.stale != nm.stale
+            || pm.reported_by_labels.len() != nm.reported_by_labels.len()
+            || !remote_relationships_structurally_equal(&pm.relationships, &nm.relationships)
+        {
+            return false;
+        }
+    }
+
+    if !remote_relationships_structurally_equal(
+        &prev.remote_relationships,
+        &next.remote_relationships,
+    ) {
         return false;
     }
 
@@ -2580,13 +2701,51 @@ impl NetworkMapTracker {
                 awaiting_connectivity_seq_after: None,
                 low_data_measurement_min_interval,
                 last_routine_measurement_publish: None,
+                deferred_snapshot: None,
+                deferred_deadline: None,
             }),
             shown,
+            deferred_notify: Arc::new(Notify::new()),
         }
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<NetworkMapSnapshot> {
         self.shown.subscribe()
+    }
+
+    pub(crate) fn deferred_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.deferred_notify)
+    }
+
+    pub(crate) fn deferred_deadline(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .deferred_deadline
+    }
+
+    /// Publishes any held routine measurement-only snapshot whose throttle
+    /// window has expired at `now`. Returns `true` when a deferred snapshot
+    /// was flushed.
+    pub(crate) fn flush_deferred_at(&self, now: Instant) -> bool {
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if inner
+            .deferred_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            inner.deferred_deadline = None;
+            if let Some(snapshot) = inner.deferred_snapshot.take() {
+                if inner.projector.is_low_data_mode() {
+                    inner.last_routine_measurement_publish = Some(now);
+                }
+                self.shown.send_replace(snapshot);
+                return true;
+            }
+        }
+        false
     }
 
     /// Updates Low Data Mode (`NWPath.isConstrained`) without invalidating
@@ -2605,30 +2764,29 @@ impl NetworkMapTracker {
     ) where
         F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
     {
-        let snapshot = {
-            let mut inner = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if inner.projector.is_low_data_mode() == enabled {
-                return;
-            }
-            inner.projector.set_low_data_mode(enabled);
-            inner.last_routine_measurement_publish = enabled.then(Instant::now);
-            let freshness = inner.freshness;
-            inner.projector.project_full(
-                local_phone_fingerprint,
-                servers,
-                live_connections,
-                local_discovery,
-                discovery_standing,
-                freshness,
-                &HashMap::new(),
-                None,
-                remote_snapshot,
-                can_reveal,
-            )
-        };
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if inner.projector.is_low_data_mode() == enabled {
+            return;
+        }
+        inner.projector.set_low_data_mode(enabled);
+        inner.clear_deferred();
+        inner.last_routine_measurement_publish = enabled.then(Instant::now);
+        let freshness = inner.freshness;
+        let snapshot = inner.projector.project_full(
+            local_phone_fingerprint,
+            servers,
+            live_connections,
+            local_discovery,
+            discovery_standing,
+            freshness,
+            &HashMap::new(),
+            None,
+            remote_snapshot,
+            can_reveal,
+        );
         self.shown.send_replace(snapshot);
     }
 
@@ -2670,27 +2828,26 @@ impl NetworkMapTracker {
     ) where
         F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
     {
-        let snapshot = {
-            let mut inner = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            inner.freshness = NetworkMapFreshness::Refreshing;
-            inner.awaiting_connectivity_seq_after = Some(pre_wake_connectivity_seq);
-            inner.projector.invalidate_measurements();
-            inner.projector.project_full(
-                local_phone_fingerprint,
-                servers,
-                live_connections,
-                local_discovery,
-                discovery_standing,
-                NetworkMapFreshness::Refreshing,
-                &HashMap::new(),
-                None,
-                remote_snapshot,
-                can_reveal,
-            )
-        };
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        inner.freshness = NetworkMapFreshness::Refreshing;
+        inner.awaiting_connectivity_seq_after = Some(pre_wake_connectivity_seq);
+        inner.clear_deferred();
+        inner.projector.invalidate_measurements();
+        let snapshot = inner.projector.project_full(
+            local_phone_fingerprint,
+            servers,
+            live_connections,
+            local_discovery,
+            discovery_standing,
+            NetworkMapFreshness::Refreshing,
+            &HashMap::new(),
+            None,
+            remote_snapshot,
+            can_reveal,
+        );
         self.shown.send_replace(snapshot);
     }
 
@@ -2739,12 +2896,12 @@ impl NetworkMapTracker {
     ) where
         F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
     {
-        let prev = self.shown.borrow().clone();
-        let maybe_snapshot = {
+        let deferred = {
             let mut inner = self
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            let prev = self.shown.borrow().clone();
             if let Some(pre_wake) = inner.awaiting_connectivity_seq_after {
                 if connectivity_seq > pre_wake {
                     inner.freshness = NetworkMapFreshness::Fresh;
@@ -2766,27 +2923,14 @@ impl NetworkMapTracker {
                 remote_snapshot,
                 can_reveal,
             );
-            if inner.projector.is_low_data_mode()
-                && is_routine_measurement_only_change(&prev, &candidate)
-            {
-                let within_window = inner.last_routine_measurement_publish.is_some_and(|last| {
-                    now.saturating_duration_since(last) < inner.low_data_measurement_min_interval
-                });
-                if within_window {
-                    None
-                } else {
-                    inner.last_routine_measurement_publish = Some(now);
-                    Some(candidate)
-                }
-            } else {
-                if inner.projector.is_low_data_mode() {
-                    inner.last_routine_measurement_publish = Some(now);
-                }
-                Some(candidate)
+            let (maybe_snapshot, deferred) = inner.admit(&prev, candidate, now);
+            if let Some(snapshot) = maybe_snapshot {
+                self.shown.send_replace(snapshot);
             }
+            deferred
         };
-        if let Some(snapshot) = maybe_snapshot {
-            self.shown.send_replace(snapshot);
+        if deferred {
+            self.deferred_notify.notify_one();
         }
     }
 
@@ -2807,13 +2951,38 @@ impl NetworkMapTracker {
     ) where
         F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
     {
-        let prev = self.shown.borrow().clone();
-        let now = Instant::now();
-        let maybe_snapshot = {
+        self.refresh_preserving_freshness_at(
+            Instant::now(),
+            local_phone_fingerprint,
+            servers,
+            live_connections,
+            local_discovery,
+            discovery_standing,
+            remote_snapshot,
+            can_reveal,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_preserving_freshness_at<F>(
+        &self,
+        now: Instant,
+        local_phone_fingerprint: &str,
+        servers: &[ServerProjectionInput],
+        live_connections: &[LiveConnectionRecord],
+        local_discovery: &LocalDiscoverySnapshot,
+        discovery_standing: NetworkMapDiscoveryStanding,
+        remote_snapshot: &RemoteNetworkTopologySnapshot,
+        can_reveal: F,
+    ) where
+        F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
+    {
+        let deferred = {
             let mut inner = self
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            let prev = self.shown.borrow().clone();
             let freshness = inner.freshness;
             let candidate = inner.projector.project_full(
                 local_phone_fingerprint,
@@ -2827,27 +2996,14 @@ impl NetworkMapTracker {
                 remote_snapshot,
                 can_reveal,
             );
-            if inner.projector.is_low_data_mode()
-                && is_routine_measurement_only_change(&prev, &candidate)
-            {
-                let within_window = inner.last_routine_measurement_publish.is_some_and(|last| {
-                    now.saturating_duration_since(last) < inner.low_data_measurement_min_interval
-                });
-                if within_window {
-                    None
-                } else {
-                    inner.last_routine_measurement_publish = Some(now);
-                    Some(candidate)
-                }
-            } else {
-                if inner.projector.is_low_data_mode() {
-                    inner.last_routine_measurement_publish = Some(now);
-                }
-                Some(candidate)
+            let (maybe_snapshot, deferred) = inner.admit(&prev, candidate, now);
+            if let Some(snapshot) = maybe_snapshot {
+                self.shown.send_replace(snapshot);
             }
+            deferred
         };
-        if let Some(snapshot) = maybe_snapshot {
-            self.shown.send_replace(snapshot);
+        if deferred {
+            self.deferred_notify.notify_one();
         }
     }
 }
@@ -3314,6 +3470,16 @@ mod tests {
             assert!(!lower.contains("version"), "leaked version: {text}");
             assert!(!lower.contains("floor"), "leaked floor: {text}");
         }
+
+        let mut projector = NetworkMapProjector::new();
+        projector.set_low_data_mode(true);
+        let low_data_snap = projector.project(&[], &[], NetworkMapFreshness::Fresh);
+        let banner = low_data_snap
+            .low_data_banner
+            .expect("low data banner present");
+        let lower = banner.to_ascii_lowercase();
+        assert!(!lower.contains("version"), "leaked version: {banner}");
+        assert!(!lower.contains("floor"), "leaked floor: {banner}");
     }
 
     #[test]
@@ -3385,7 +3551,8 @@ mod tests {
         assert!(after_low_data.low_data_banner.is_some());
         assert_eq!(after_low_data.freshness, NetworkMapFreshness::Fresh);
 
-        // Routine measurement-only change within `min_interval` is suppressed.
+        // Routine measurement-only change within `min_interval` is deferred
+        // (held rather than dropped permanently).
         tracker.refresh_on_connectivity_change_at(
             t0 + Duration::from_millis(100),
             THIS_IPHONE_NODE_ID,
@@ -3402,10 +3569,32 @@ mod tests {
             after_low_data.revision,
             "routine measurement-only update must be throttled inside Low Data Mode window"
         );
+        assert!(tracker.deferred_deadline().is_some());
+        assert!(
+            !tracker.flush_deferred_at(t0 + Duration::from_millis(250)),
+            "deferred reading must not flush before the window expires"
+        );
 
-        // Once `min_interval` elapses, routine measurement updates publish again.
+        // Once the window expires, the held deferred reading flushes without
+        // requiring another incoming event — never dropped permanently!
+        let deadline = tracker.deferred_deadline().unwrap();
+        assert!(
+            tracker.flush_deferred_at(deadline),
+            "held deferred measurement must flush once the Low Data Mode window expires"
+        );
+        let after_flush = rx.borrow().clone();
+        assert!(after_flush.revision > after_low_data.revision);
+        assert!(
+            after_flush.servers[0].connections[0]
+                .primary_latency_label
+                .contains("19 ms")
+        );
+        assert!(tracker.deferred_deadline().is_none());
+
+        // Another routine measurement update after the next window publishes too.
+        let t_next = deadline + Duration::from_millis(600);
         tracker.refresh_on_connectivity_change_at(
-            t0 + Duration::from_millis(600),
+            t_next,
             THIS_IPHONE_NODE_ID,
             3,
             std::slice::from_ref(&studio),
@@ -3416,7 +3605,7 @@ mod tests {
             |_, _, _, _| false,
         );
         let after_window = rx.borrow().clone();
-        assert!(after_window.revision > after_low_data.revision);
+        assert!(after_window.revision > after_flush.revision);
         assert!(
             after_window.servers[0].connections[0]
                 .primary_latency_label
@@ -3426,7 +3615,7 @@ mod tests {
         // A handoff (Direct -> Relay, backup promoted) lands IMMEDIATELY even
         // 10ms after the last routine publish!
         tracker.refresh_on_connectivity_change_at(
-            t0 + Duration::from_millis(610),
+            t_next + Duration::from_millis(10),
             THIS_IPHONE_NODE_ID,
             4,
             std::slice::from_ref(&studio),
@@ -3447,7 +3636,7 @@ mod tests {
 
         // A withdrawal (server removed) also lands IMMEDIATELY even 5ms later.
         tracker.refresh_on_connectivity_change_at(
-            t0 + Duration::from_millis(615),
+            t_next + Duration::from_millis(15),
             THIS_IPHONE_NODE_ID,
             5,
             &[],

@@ -17,7 +17,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -216,6 +219,7 @@ enum TakeDetailRefOutcome {
 struct SharedHubControl {
     watcher_count: usize,
     backgrounded: bool,
+    low_data_mode: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
     tx: watch::Sender<RemoteNetworkTopologySnapshot>,
     live_refs: Arc<Mutex<LiveDetailRefStore>>,
@@ -237,6 +241,7 @@ impl SharedHubControl {
                 let tx = self.tx.clone();
                 let live_refs = Arc::clone(&self.live_refs);
                 let reconcile_notify = Arc::clone(&self.reconcile_notify);
+                let low_data_mode = Arc::clone(&self.low_data_mode);
                 let redeemer = self.redeemer.clone();
                 let remotes = self.remotes.clone();
                 let timings = self.timings;
@@ -245,6 +250,7 @@ impl SharedHubControl {
                         redeemer,
                         remotes,
                         reconcile_notify,
+                        low_data_mode,
                         tx,
                         live_refs,
                         timings,
@@ -311,6 +317,7 @@ impl ThinRemoteTopologyHub {
             control: Arc::new(Mutex::new(SharedHubControl {
                 watcher_count: 0,
                 backgrounded: false,
+                low_data_mode: Arc::new(AtomicBool::new(false)),
                 task: None,
                 tx,
                 live_refs: Arc::new(Mutex::new(LiveDetailRefStore::default())),
@@ -392,6 +399,14 @@ impl ThinRemoteTopologyHub {
         if guard.should_run() {
             guard.reconcile_notify.notify_one();
         }
+    }
+
+    /// Updates Low Data Mode (`NWPath.isConstrained`) so routine background
+    /// ticks slow down while topology, handoff, and withdrawal events remain
+    /// immediate (`#1251`, `#1304`).
+    pub(crate) fn set_low_data_mode(&self, enabled: bool) {
+        let guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        guard.low_data_mode.store(enabled, Ordering::Release);
     }
 
     /// Called when the app genuinely leaves the foreground: cancels all
@@ -1411,6 +1426,7 @@ async fn run_thin_topology_hub(
     redeemer: Redeemer,
     remotes: Remotes,
     reconcile_notify: Arc<Notify>,
+    low_data_mode: Arc<AtomicBool>,
     tx: watch::Sender<RemoteNetworkTopologySnapshot>,
     live_refs: Arc<Mutex<LiveDetailRefStore>>,
     timings: ThinRemoteTopologyTimings,
@@ -1437,6 +1453,7 @@ async fn run_thin_topology_hub(
         .min(Duration::from_secs(5));
     let mut tick = tokio::time::interval(tick_period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut low_data_skip_tick = false;
 
     loop {
         tokio::select! {
@@ -1447,6 +1464,14 @@ async fn run_thin_topology_hub(
                 runner.handle_worker_message(msg);
             }
             _ = tick.tick() => {
+                if low_data_mode.load(Ordering::Acquire) {
+                    low_data_skip_tick = !low_data_skip_tick;
+                    if low_data_skip_tick {
+                        continue;
+                    }
+                } else {
+                    low_data_skip_tick = false;
+                }
                 runner.check_staleness_and_expiry();
             }
         }
@@ -1859,6 +1884,98 @@ mod tests {
             live_refs.lock().unwrap().by_reporter["fp-studio"]
                 .refs
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_detail_reply_arriving_after_revocation_or_background_is_rejected() {
+        let live_refs = Arc::new(Mutex::new(LiveDetailRefStore::default()));
+        let key = (
+            DisclosedDirection::Outgoing,
+            "fp-nas".to_owned(),
+            "c1".to_owned(),
+        );
+        {
+            let mut store = live_refs.lock().unwrap();
+            let mut live_connections = HashSet::new();
+            live_connections.insert(key.clone());
+            let mut refs = HashMap::new();
+            refs.insert(key.clone(), "tok-inflight-1".to_owned());
+            store.by_reporter.insert(
+                "fp-studio".to_owned(),
+                ReporterDetailRefState {
+                    generation: 1,
+                    supports_details: true,
+                    stale: false,
+                    coverage_state: ReporterCoverageState::Reporting,
+                    live_connections,
+                    refs,
+                },
+            );
+        }
+
+        // Start an async detail reveal that acquires `tok-inflight-1` at
+        // generation 1 and suspends waiting for the remote server reply.
+        let (in_flight_tx, in_flight_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        let refs_for_task = Arc::clone(&live_refs);
+        let fetch_task = tokio::spawn(async move {
+            let generation = {
+                let mut store = refs_for_task.lock().unwrap();
+                match store.take_detail_ref(
+                    "fp-studio",
+                    DisclosedDirection::Outgoing,
+                    "fp-nas",
+                    "c1",
+                ) {
+                    TakeDetailRefOutcome::Ready {
+                        generation,
+                        detail_ref,
+                    } => {
+                        assert_eq!(detail_ref, "tok-inflight-1");
+                        generation
+                    }
+                    TakeDetailRefOutcome::Status(other) => {
+                        panic!("expected Ready, got {other:?}")
+                    }
+                }
+            };
+            let _ = in_flight_tx.send(());
+            // Suspend while the remote reply is genuinely in flight.
+            let next_ref = reply_rx.await.expect("reply delivered");
+            let mut store = refs_for_task.lock().unwrap();
+            store.commit_detail_reply(
+                "fp-studio",
+                DisclosedDirection::Outgoing,
+                "fp-nas",
+                "c1",
+                generation,
+                next_ref,
+            )
+        });
+
+        // Wait until the detail request is genuinely in flight.
+        in_flight_rx.await.expect("request entered flight");
+
+        // Background / withdraw access WHILE the detail request is in flight.
+        {
+            let mut store = live_refs.lock().unwrap();
+            store.by_reporter.clear();
+        }
+
+        // Now deliver the late server reply carrying a fresh next_detail_ref.
+        reply_tx
+            .send(Some("tok-inflight-2".to_owned()))
+            .expect("send late reply");
+
+        let committed = fetch_task.await.expect("fetch task completed");
+        assert!(
+            !committed,
+            "late in-flight detail reply arriving after withdrawal/backgrounding must be rejected"
+        );
+        assert!(
+            live_refs.lock().unwrap().by_reporter.is_empty(),
+            "rejected late reply must never restore detail_ref or reporter state"
         );
     }
 }
