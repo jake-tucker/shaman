@@ -272,14 +272,20 @@ impl NetworkMapHost {
         self.detached.remove(key);
     }
 
-    fn refresh_snapshot(&mut self, snapshot: NetworkMapSnapshot) {
+    fn refresh_snapshot(
+        &mut self,
+        snapshot: NetworkMapSnapshot,
+        handoff_emphasis_duration: std::time::Duration,
+    ) {
         self.local_group_labels
             .retain(|group_id, _| snapshot.discovery_group(group_id).is_some());
         self.snapshot = snapshot;
         if let Some(in_place) = &mut self.in_place {
+            in_place.handoff_emphasis_duration = handoff_emphasis_duration;
             in_place.reconcile(&self.snapshot);
         }
         for detached in self.detached.values_mut() {
+            detached.handoff_emphasis_duration = handoff_emphasis_duration;
             detached.reconcile(&self.snapshot);
         }
     }
@@ -453,11 +459,11 @@ fn detached_focus(window: &mut Window, focused: bool, tx: &mut Tx) {
 /// refreshes while any network map window (in-place or detached) is open
 /// (`#1286`). Performs zero work when all map windows are closed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
-    let dt_secs = window
+    let dt = window
         .network_map
         .last_clock
-        .map(|prev| (clock - prev).max(0.0) as f32)
-        .unwrap_or(0.0);
+        .map(|prev| std::time::Duration::from_secs_f64((clock - prev).max(0.0)))
+        .unwrap_or(std::time::Duration::ZERO);
     window.network_map.last_clock = Some(clock);
     let any_visible = (window.network_map.is_open_in_place() && tx.window_visible())
         || window.network_map.detached.values().any(|w| w.visible);
@@ -474,7 +480,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
 
     // 0. Count down and expire any brief handoff emphasis banners (#1284).
     if let Some(in_place) = window.network_map.in_place.as_mut() {
-        let (expired, wake) = in_place.advance_handoff_emphasis(dt_secs);
+        let (expired, wake) = in_place.advance_handoff_emphasis(dt);
         if expired {
             changed = true;
         }
@@ -486,7 +492,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     for detached in window.network_map.detached.values_mut() {
-        let (expired, wake) = detached.advance_handoff_emphasis(dt_secs);
+        let (expired, wake) = detached.advance_handoff_emphasis(dt);
         if expired {
             changed = true;
         }
@@ -701,7 +707,8 @@ impl Window {
                 tailscale_sample_ttl_ms: self.settings.serving.tailscale_sample_ttl_ms(),
             },
         );
-        self.network_map.refresh_snapshot(snapshot);
+        self.network_map
+            .refresh_snapshot(snapshot, self.timings.network_map_handoff_emphasis);
     }
 
     /// Lands a revisioned remote topology & source coverage snapshot from the

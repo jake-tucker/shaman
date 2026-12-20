@@ -2835,13 +2835,12 @@ pub(crate) enum SourceFilter {
 
 /// Brief handoff emphasis state triggered when the selected connection promotes
 /// or changes its active path (`#1253`, `#1284`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HandoffEmphasis {
     pub(crate) connection_id: String,
     pub(crate) path_label: String,
-    /// Remaining emphasis duration in seconds under normal motion; immediately
-    /// `0.0` (static, non-animated) under Reduce Motion.
-    pub(crate) remaining_secs: f32,
+    /// Remaining emphasis duration before the banner expires and clears.
+    pub(crate) remaining: std::time::Duration,
 }
 
 /// What is selected in a network map window, preserved across graph and list views.
@@ -3215,6 +3214,8 @@ pub(crate) struct NetworkMapWindow {
     /// Brief handoff emphasis on a newly promoted path (`#1253`, `#1284`).
     /// Animated under normal motion; static (no motion/travel) under Reduce Motion.
     pub(crate) handoff_emphasis: Option<HandoffEmphasis>,
+    /// Configured handoff emphasis lifetime mirrored from `Window::timings`.
+    pub(crate) handoff_emphasis_duration: std::time::Duration,
     selected_meaningful_state: Option<SelectedMeaningfulState>,
     pub(crate) group_rename: Option<GroupRenameDraft>,
     /// Receiving interface indices of the currently selected discovery group,
@@ -3285,6 +3286,7 @@ impl Default for NetworkMapWindow {
             notice: None,
             announcement: None,
             handoff_emphasis: None,
+            handoff_emphasis_duration: std::time::Duration::from_millis(1200),
             selected_meaningful_state: None,
             group_rename: None,
             selected_group_interfaces: Vec::new(),
@@ -3677,23 +3679,22 @@ impl NetworkMapWindow {
         true
     }
 
-    /// Counts down the brief handoff emphasis banner by `dt_secs`, clearing it
+    /// Counts down the brief handoff emphasis banner by `dt`, clearing it
     /// once expired. Returns `(expired_now, next_wake)` so `poll` can schedule
     /// a wakeup for exact expiry without keeping the banner permanently.
     pub(crate) fn advance_handoff_emphasis(
         &mut self,
-        dt_secs: f32,
+        dt: std::time::Duration,
     ) -> (bool, Option<std::time::Duration>) {
         let Some(emph) = &mut self.handoff_emphasis else {
             return (false, None);
         };
-        emph.remaining_secs -= dt_secs.max(0.0);
-        if emph.remaining_secs <= 0.0 {
+        emph.remaining = emph.remaining.saturating_sub(dt);
+        if emph.remaining.is_zero() {
             self.handoff_emphasis = None;
             (true, None)
         } else {
-            let wake = std::time::Duration::from_secs_f32(emph.remaining_secs.max(0.001));
-            (false, Some(wake))
+            (false, Some(emph.remaining))
         }
     }
 
@@ -4226,11 +4227,13 @@ impl NetworkMapWindow {
                                 "Connection {} moved to {}.",
                                 live.connection_id, next_label
                             ));
-                            self.handoff_emphasis = Some(HandoffEmphasis {
-                                connection_id: live.connection_id.clone(),
-                                path_label: next_label.to_owned(),
-                                remaining_secs: 1.2,
-                            });
+                            if !self.handoff_emphasis_duration.is_zero() {
+                                self.handoff_emphasis = Some(HandoffEmphasis {
+                                    connection_id: live.connection_id.clone(),
+                                    path_label: next_label.to_owned(),
+                                    remaining: self.handoff_emphasis_duration,
+                                });
+                            }
                         } else if prev.ready_backup_kinds != next_meaningful.ready_backup_kinds {
                             self.handoff_emphasis = None;
                             let count = next_meaningful.ready_backup_kinds.len();

@@ -8921,14 +8921,11 @@ fn handoff_emphasis_expires_on_timer_and_clears_on_selection_change_and_connecti
 
     let mut rt = Opening::new().open().rt;
     rt.set_viewport((1120.0, 780.0), 2.0);
+    // Inject a millisecond-scale timing via Window::timings instead of assuming a hardcoded default.
+    let emphasis_duration = std::time::Duration::from_millis(200);
     rt.update(|w, _| {
+        w.timings.network_map_handoff_emphasis = emphasis_duration;
         crate::scenes::pose_network_map_crowded(w, 5, MapPresentation::Graph);
-    });
-    rt.frame(1.0 / 60.0);
-
-    // Seed initial poll clock at t = 10.0s.
-    rt.update(|w, tx| {
-        super::poll(w, 10.0, tx);
     });
     rt.frame(1.0 / 60.0);
 
@@ -8967,21 +8964,21 @@ fn handoff_emphasis_expires_on_timer_and_clears_on_selection_change_and_connecti
         };
 
     // 1. Promote A -> emphasis banner appears, remains mid-duration, then expires cleanly
-    //    after > 1.2s through the normal frame poll loop.
+    //    after Timings::network_map_handoff_emphasis through the normal frame poll loop.
     set_a_path(&mut rt, 2, ServingPathKind::RelayQuic);
     assert!(
         rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some(),
         "handoff promotion must show the emphasis banner"
     );
-    rt.frame(0.5);
+    rt.frame(emphasis_duration.as_secs_f32() * 0.4);
     assert!(
         rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some(),
         "emphasis banner should still be visible mid-duration"
     );
-    rt.frame(0.8);
+    rt.frame(emphasis_duration.as_secs_f32() * 0.7);
     assert!(
         rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_none(),
-        "emphasis banner must expire and clear after its duration"
+        "emphasis banner must expire and clear after its configured Timings duration"
     );
 
     // 2. Promote back to DirectQuic -> changing selection clears the banner immediately.
