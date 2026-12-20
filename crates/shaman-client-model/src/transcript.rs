@@ -1011,9 +1011,6 @@ struct TurnFolding {
     /// A disclosed entry renders in the member gutter, so the disclosure
     /// reads as subordinate to the marker it folds back into.
     disclosed: Vec<bool>,
-    /// A failed action stays visible during live progress, even when its
-    /// neighbouring work would otherwise form a collapsed group.
-    live_failures: HashSet<usize>,
     /// The Turn whose marker stands at a Transcript position, which is the
     /// position of the first entry that Turn's fold covers, or of its final
     /// agent Message when every covered entry trails that — so the marker
@@ -1092,7 +1089,6 @@ impl TurnFolding {
         let mut disclosed = vec![false; snapshot.transcript.len()];
         let mut markers = HashMap::new();
         let mut run_starts = HashMap::new();
-        let mut live_failures = HashSet::new();
         let mut covered_by = HashMap::new();
         for (turn_id, positions) in positions {
             let template = &foldable[&turn_id];
@@ -1155,10 +1151,6 @@ impl TurnFolding {
                         // Interventions, errors, subagent links and status updates remain
                         // actionable while the agent is working.
                         if template.is_live() {
-                            if activity.status() == Some(shaman_protocol::ActivityStatus::Failed) {
-                                live_failures.insert(position);
-                                continue;
-                            }
                             if WorkKind::of(activity).is_none()
                                 && !matches!(activity, Activity::Reasoning { .. })
                             {
@@ -1256,7 +1248,6 @@ impl TurnFolding {
         Self {
             hidden,
             disclosed,
-            live_failures,
             markers,
             run_starts,
         }
@@ -1471,10 +1462,9 @@ fn plan_units(
                     units.push(in_turn_gutter(PlannedUnit::Message(index), disclosed));
                 }
                 TranscriptEntry::Activity(index, activity) => {
-                    match GroupableKind::joined_by(activity).filter(|_| {
-                        disclosure.grouping == Grouping::Formed
-                            && !folding.live_failures.contains(&position)
-                    }) {
+                    match GroupableKind::joined_by(activity)
+                        .filter(|_| disclosure.grouping == Grouping::Formed)
+                    {
                         Some(kind) => {
                             if run.as_ref().is_some_and(|open| open.kind != kind) {
                                 close_run(&mut units, &mut run, groups);

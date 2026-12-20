@@ -570,6 +570,42 @@ fn a_turn_folds_marker_counts_the_work_it_stands_for_open_or_shut() {
 }
 
 #[test]
+fn compact_progress_keeps_failed_work_in_the_fold_and_standalone_errors_in_view() {
+    let snapshot = session(
+        TurnStatus::Active,
+        vec![
+            Entry::Command("cargo test", ActivityStatus::Failed),
+            Entry::Error("Retrying the connection"),
+        ],
+    );
+    let mut view = View::opening_at(GroupPosture::Expanded);
+    view.settings.compact_progress = true;
+    let planner = TranscriptPlanner::default();
+    let turn = snapshot.turns[0].id;
+    let activities = activity_ids(&snapshot);
+    let error = UnitKey::Activity(activities[1]);
+
+    let units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(keys(&units), vec![UnitKey::TurnFold(turn), error]);
+    let TranscriptUnit::TurnFold(marker) = &units[0] else {
+        unreachable!("the first unit is the live marker")
+    };
+    assert_eq!(marker.counted(), "Failed cargo test · 1 failed · 1 command");
+
+    view.turns.toggle(turn);
+    let opened = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&opened),
+        vec![
+            UnitKey::TurnFold(turn),
+            UnitKey::Group(activities[0]),
+            UnitKey::Activity(activities[0]),
+            error,
+        ]
+    );
+}
+
+#[test]
 fn an_active_turn_has_no_fold_with_compact_progress_off() {
     let snapshot = session(
         TurnStatus::Active,
