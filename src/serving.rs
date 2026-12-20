@@ -3488,12 +3488,15 @@ impl ServingController {
         hostname: String,
         outcome: EnrollmentOutcome,
     ) -> shaman_pairing::EnrollmentResponse {
+        let supports_sharing = self.protocol.version >= shaman_protocol::NETWORK_SHARING_SINCE;
+        let supports_review =
+            self.protocol.version >= shaman_protocol::PAIRING_SHARING_REVIEW_SINCE;
         match phase {
             EnrollmentPhase::Prepare => shaman_pairing::EnrollmentResponse::prepare_with_sharing(
                 hostname,
                 self.protocol.version,
                 outcome.grant.into(),
-                Some(outcome.serving_share),
+                supports_review.then_some(outcome.serving_share),
                 outcome.server_retained_identity,
             ),
             EnrollmentPhase::Commit => {
@@ -3505,9 +3508,11 @@ impl ServingController {
                     self.protocol.version,
                     outcome.grant.into(),
                     secret,
-                    Some(outcome.serving_share),
+                    supports_review.then_some(outcome.serving_share),
                     outcome.server_retained_identity,
-                    outcome.committed_sharing,
+                    supports_sharing
+                        .then_some(outcome.committed_sharing)
+                        .flatten(),
                 )
             }
         }
@@ -4510,16 +4515,20 @@ impl ServingController {
                     request.network_sharing_reviewed,
                     request.retained_identity,
                 );
-                if supports_review
-                    && request.network_sharing_reviewed
-                    && let Some(peer_share) = request.network_sharing
+                if let Some(peer_share) = request.network_sharing
+                    && ((supports_review && request.network_sharing_reviewed)
+                        || (!peer_share
+                            && request.protocol_version >= shaman_protocol::NETWORK_SHARING_SINCE))
                 {
                     let peer_seq =
                         request
                             .network_sharing_seq
                             .unwrap_or(if peer_share { 1 } else { 0 });
                     network_sharing.apply_remote_choice(peer_share, peer_seq);
-                    if request.acked_serving_share == Some(network_sharing.local_share) {
+                    if supports_review
+                        && request.network_sharing_reviewed
+                        && request.acked_serving_share == Some(network_sharing.local_share)
+                    {
                         network_sharing.apply_ack(network_sharing.local_seq);
                     }
                 }

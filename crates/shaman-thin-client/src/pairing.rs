@@ -457,10 +457,15 @@ pub(crate) async fn confirm(
         .prepared_pairings
         .lock()
         .unwrap()
-        .remove(&prepared_key);
+        .get(&prepared_key)
+        .copied();
     let (network_sharing_reviewed, effective_sharing, acked_serving_share) =
         match (reviewed_network_sharing, prepared_state) {
             (Some(choice), Some((true, serving_share))) => (true, Some(choice), serving_share),
+            // Always honour an explicit `false` (declining/withdrawing sharing)
+            // even without preparation, without claiming review or activating
+            // network:read (#1292).
+            (Some(false), _) => (false, Some(false), None),
             _ => (false, None, None),
         };
     let replaced = held_as(inner, &invite);
@@ -476,7 +481,14 @@ pub(crate) async fn confirm(
     )
     .await
     {
-        Ok(remote) => remote,
+        Ok(remote) => {
+            inner
+                .prepared_pairings
+                .lock()
+                .unwrap()
+                .remove(&prepared_key);
+            remote
+        }
         Err(failure) => {
             // Whatever was shown of it while it was under way goes.
             inner.remotes.refresh();

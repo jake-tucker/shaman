@@ -1759,12 +1759,12 @@ async fn tailscale_derp_transition_keeps_shaman_direct_and_status_failure_keeps_
         .await
         .expect("issue invite");
     conn_client
-        .redeem_invite(RedeemInviteRequest {
-            invite: invite.invite,
-            name: Some("workstation".to_owned()),
-            ways: vec![Way::Direct(serving_addr)],
-            pair_back: false,
-        })
+        .redeem_invite(RedeemInviteRequest::unreviewed(
+            invite.invite,
+            Some("workstation".to_owned()),
+            vec![Way::Direct(serving_addr)],
+            false,
+        ))
         .await
         .expect("redeem invite");
 

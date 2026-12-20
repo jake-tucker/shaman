@@ -1485,7 +1485,7 @@ async fn unprepared_phone_confirm_stays_private_and_prepared_review_activates_sh
 
     // 2. Running `prepare_pairing` first, then `confirm_pairing_reviewed(..., true)`,
     //    activates `network:read` and confirms mutual sharing.
-    let invite_prepared = server.invite_reviewed(ways).await;
+    let invite_prepared = server.invite_reviewed(ways.clone()).await;
     let phone_prepared = Phone::new();
     let PreparePairingOutcome::Prepared { prepared } = phone_prepared
         .window
@@ -1532,6 +1532,41 @@ async fn unprepared_phone_confirm_stays_private_and_prepared_review_activates_sh
         prepared_peer.network_sharing.is_confirmed_shared(false),
         "prepared & reviewed phone must mutually confirm sharing: {:?}",
         prepared_peer.network_sharing
+    );
+
+    // 3. Re-pairing the already-shared phone with an explicit `share = false`
+    //    even WITHOUT calling `prepare_pairing` first MUST still honour the
+    //    withdrawal and leave the pairing private on both sides (#1292).
+    let invite_withdraw = server.invite_reviewed(ways).await;
+    let withdraw_outcome = phone_prepared
+        .window
+        .confirm_pairing_reviewed(
+            invite_withdraw,
+            DESK.to_owned(),
+            "Prepared-Phone".to_owned(),
+            false,
+        )
+        .await;
+    assert_eq!(
+        withdraw_outcome,
+        PairingOutcome::Paired {
+            name: DESK.to_owned()
+        }
+    );
+    let phone_servers = phone_prepared.servers().await;
+    assert!(
+        !phone_servers.remotes[0].network_sharing.local_share,
+        "explicit off toggle without prepare must withdraw local sharing on phone"
+    );
+    let peers = server.peers().await;
+    let withdrawn_peer = peers
+        .iter()
+        .find(|p| p.name == "Prepared-Phone")
+        .expect("re-paired phone enrolled");
+    assert!(
+        !withdrawn_peer.network_sharing.is_confirmed_shared(false),
+        "explicit off toggle without prepare must leave pairing private on server too: {:?}",
+        withdrawn_peer.network_sharing
     );
 
     phone_prepared.shutdown();

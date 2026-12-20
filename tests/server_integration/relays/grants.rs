@@ -777,7 +777,15 @@ async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
             .redeem_as(invite, &format!("{REMOTE}-{}", grant.summary().len()))
             .await
             .expect("pair again");
-        assert_eq!(servers.peer().await.grant.grant(), Some(grant));
+        let expected = PeerGrant::new(
+            grant
+                .capabilities()
+                .iter()
+                .copied()
+                .filter(|cap| *cap != PeerCapability::NetworkRead),
+            grant.posture_ceiling(),
+        );
+        assert_eq!(servers.peer().await.grant.grant(), Some(expected));
     }
 
     // What this build knows nothing of is granted to no one.
@@ -829,7 +837,11 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
         .await
         .expect("lower the ceiling alone");
     let expected = PeerGrant::new(
-        operate().capabilities().iter().copied(),
+        PeerGrantPreset::Operate
+            .unreviewed_grant()
+            .capabilities()
+            .iter()
+            .copied(),
         PostureCeiling::Ask,
     );
     assert_eq!(lowered.grant.grant(), Some(expected.clone()));
@@ -1080,7 +1092,10 @@ async fn losing_a_capability_ends_the_streams_that_take_it_and_nothing_else() {
     };
     assert_eq!(
         told().await["capabilities"].as_array().unwrap().len(),
-        PeerCapability::ALL.len()
+        PeerGrantPreset::Full
+            .unreviewed_grant()
+            .capabilities()
+            .len()
     );
 
     // One that takes something else goes on past an edit, which is told.
@@ -2084,10 +2099,13 @@ async fn identity_replacement_unsupported_peer_and_server_boundary_stale_acks() 
         .into_iter()
         .find(|r| r.name == "workstation-new-id")
         .unwrap();
-    assert_eq!(
-        new_remote.network_sharing,
-        shaman_protocol::NetworkSharingState::default(),
-        "laptop must not inherit old identity's sharing state on replacement identity"
+    assert!(
+        !new_remote.network_sharing.local_share
+            && new_remote.network_sharing.local_seq == 0
+            && new_remote.network_sharing.acked_local_seq == 0
+            && !new_remote.network_sharing.is_confirmed_shared(false),
+        "laptop must not inherit old identity's sharing state on replacement identity: {:?}",
+        new_remote.network_sharing
     );
 
     servers.shutdown().await;

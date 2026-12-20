@@ -4212,13 +4212,19 @@ impl Redeemer {
         let identity = self.identity.material().await?;
         let redeemer_reviewed =
             redemption.network_sharing_reviewed || request.network_sharing_reviewed;
-        let reviewed_sharing = redeemer_reviewed
-            .then(|| {
-                redemption
-                    .reviewed_network_sharing
-                    .or(request.network_sharing)
-            })
-            .flatten();
+        let requested_sharing = redemption
+            .reviewed_network_sharing
+            .or(request.network_sharing);
+        // Always honour an explicit `false` (declining/withdrawing sharing)
+        // even without preparation so turning sharing off on an already-shared
+        // pairing never leaves it shared (#1292).
+        let reviewed_sharing = if redeemer_reviewed {
+            requested_sharing
+        } else if requested_sharing == Some(false) {
+            Some(false)
+        } else {
+            None
+        };
         let existing_sharing = self.network_sharing_for_pin(invite.server_pin);
         let prepare = EnrollmentRequest {
             protocol_version: self.protocol.version,
@@ -4320,6 +4326,7 @@ impl Redeemer {
             initial_direct_ways,
         )?;
 
+        let send_share = redeemer_reviewed || reviewed_sharing == Some(false);
         let commit = EnrollmentRequest {
             protocol_version: self.protocol.version,
             phase: EnrollmentPhase::Commit,
@@ -4327,9 +4334,9 @@ impl Redeemer {
             offer: offer_id,
             network_sharing_reviewed: redeemer_reviewed,
             retained_identity: existing_sharing.is_some(),
-            network_sharing: commit_share.filter(|_| redeemer_reviewed),
-            network_sharing_seq: commit_share_seq.filter(|_| redeemer_reviewed),
-            acked_serving_share: commit_acked_serving_share,
+            network_sharing: commit_share.filter(|_| send_share),
+            network_sharing_seq: commit_share_seq.filter(|_| send_share),
+            acked_serving_share: commit_acked_serving_share.filter(|_| redeemer_reviewed),
             offer_network_read,
             offer_network_sharing,
         };
@@ -4360,7 +4367,9 @@ impl Redeemer {
         // stands, and is answered as made — unless the key it was made under
         // was given up meanwhile, which took its record with it.
         let replaced = self.committed(generation, replaced, epoch, grant, saved_identity)?;
-        let committed_ns = enrolled.network_sharing;
+        let committed_ns = (enrolled.protocol_version >= NETWORK_SHARING_SINCE)
+            .then_some(enrolled.network_sharing)
+            .flatten();
         let _ = self.change_remotes(|remotes| {
             for stored in remotes.iter_mut().filter(|stored| {
                 !stored.uncommitted
