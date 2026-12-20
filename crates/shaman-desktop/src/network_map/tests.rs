@@ -5506,7 +5506,38 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
     });
     rt.frame(1.0 / 60.0);
 
-    // 1. Complete an explicit check -> inspector shows "Reachable".
+    // 1a. Timed-out / failed check followed by a post-check snapshot with `last_check_age_ms: None`
+    //     (server never recorded `Some`) MUST keep displaying "Check timed out".
+    rt.update(|w, _| {
+        w.check_remote_connectivity("Studio");
+        w.land_remote_connectivity_checked(
+            "Studio".to_owned(),
+            Err(crate::run::own::ProviderFailure {
+                kind: None,
+                message: "connectivity check timed out after 10s".to_owned(),
+            }),
+        );
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 2,
+            connections: Vec::new(),
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                last_check_age_ms: None,
+                ..Default::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let timed_out_check = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
+    assert!(
+        timed_out_check.contains("Check timed out"),
+        "timed-out check must survive post-check None snapshot: {timed_out_check}"
+    );
+
+    // 1b. Complete a successful check whose post-check server snapshot records
+    //     `last_check_age_ms: Some(1_000)` -> inspector shows "Reachable".
     rt.update(|w, _| {
         w.check_remote_connectivity("Studio");
         w.land_remote_connectivity_checked(
@@ -5519,17 +5550,28 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
                 wrong_pin: false,
             }),
         );
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 3,
+            connections: Vec::new(),
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                last_check_age_ms: Some(1_000),
+                ..Default::default()
+            }],
+            incoming_history: Vec::new(),
+        });
     });
     rt.frame(1.0 / 60.0);
     let fresh_check = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
     assert!(fresh_check.contains("Reachable"), "{fresh_check}");
 
-    // 2. Server invalidates check age on wake / network roam (`last_check_age_ms: None`):
+    // 2. Server invalidates check age on wake / network roam (`Some -> None`):
     //    cached "Reachable" observation MUST be withdrawn immediately.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             server_epoch: 1,
-            revision: 2,
+            revision: 4,
             connections: Vec::new(),
             remotes: vec![RemoteConnectivitySnapshot {
                 remote: "Studio".to_owned(),
@@ -5742,6 +5784,10 @@ fn copied_diagnostics_aligns_connection_slot_distinguishes_quic_loss_and_classif
     rt.frame(1.0 / 60.0);
     press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
     let h2_copy = copied_log.borrow().last().cloned().unwrap();
+    assert!(
+        h2_copy.contains("Connection unnumbered-1 (live)"),
+        "connection with no history slot must use unnumbered fallback to avoid slot collision: {h2_copy}"
+    );
     assert!(
         h2_copy.contains("Estimated packet loss is unsupported on this transport."),
         "HTTP/2 path should explain unsupported loss: {h2_copy}"

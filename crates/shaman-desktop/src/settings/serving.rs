@@ -248,14 +248,24 @@ impl ServingView {
     }
 
     /// Withdraws cached explicit check observations whenever the Server clears
-    /// `last_check_age_ms` for that remote (e.g. on wake, roam, or network
-    /// invalidation; `#1283`).
-    fn reconcile_observations_with_connectivity(&mut self) {
+    /// a previously recorded `last_check_age_ms` (`Some(_) -> None`, e.g. on
+    /// wake, roam, or network invalidation; `#1283`). Preserves failed,
+    /// timed-out, or wrong-pin observations whose post-check snapshot never had
+    /// `last_check_age_ms: Some(_)`.
+    fn reconcile_observations_with_connectivity(&mut self, previously_recorded: &HashSet<String>) {
         for (remote, snapshot) in &self.connectivity {
-            if snapshot.last_check_age_ms.is_none() {
+            if snapshot.last_check_age_ms.is_none() && previously_recorded.contains(remote) {
                 self.observations.remove(remote);
             }
         }
+    }
+
+    fn remotes_with_server_check_age(&self) -> HashSet<String> {
+        self.connectivity
+            .iter()
+            .filter(|(_, snap)| snap.last_check_age_ms.is_some())
+            .map(|(remote, _)| remote.clone())
+            .collect()
     }
 
     /// Computes typed explicit-check standings for every outgoing remote with
@@ -445,6 +455,7 @@ impl Window {
             None => true,
         };
         if apply_connectivity {
+            let previously_recorded = self.settings.serving.remotes_with_server_check_age();
             self.settings.serving.connectivity.clear();
             for snapshot in connectivity {
                 self.settings
@@ -454,7 +465,7 @@ impl Window {
             }
             self.settings
                 .serving
-                .reconcile_observations_with_connectivity();
+                .reconcile_observations_with_connectivity(&previously_recorded);
             self.settings.serving.passive_diagnostics_loaded = true;
             changed = true;
         }
@@ -485,6 +496,7 @@ impl Window {
         self.settings.serving.connectivity_received_at_clock = clock;
         self.settings.serving.connectivity_stream_progress_at_clock = clock;
         self.settings.serving.connectivity_stream_stale = false;
+        let previously_recorded = self.settings.serving.remotes_with_server_check_age();
         self.settings.serving.connectivity.clear();
         for remote in snapshot.remotes {
             self.settings
@@ -494,7 +506,7 @@ impl Window {
         }
         self.settings
             .serving
-            .reconcile_observations_with_connectivity();
+            .reconcile_observations_with_connectivity(&previously_recorded);
         self.settings.serving.incoming_history.clear();
         for peer in snapshot.incoming_history {
             self.settings
@@ -537,6 +549,7 @@ impl Window {
         self.settings.serving.local_connectivity_revision = snapshot.revision;
         self.settings.serving.live_connections = snapshot.connections;
         self.settings.serving.connectivity_received_at_clock = clock;
+        let previously_recorded = self.settings.serving.remotes_with_server_check_age();
         self.settings.serving.connectivity.clear();
         for remote in snapshot.remotes {
             self.settings
@@ -546,7 +559,7 @@ impl Window {
         }
         self.settings
             .serving
-            .reconcile_observations_with_connectivity();
+            .reconcile_observations_with_connectivity(&previously_recorded);
         self.settings.serving.passive_diagnostics_loaded = true;
         self.network_map.sample_traffic_rates(
             self.settings.serving.local_connectivity_epoch,

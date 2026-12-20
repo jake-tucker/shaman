@@ -35,8 +35,7 @@ use shaman_protocol::{
     DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, LiveConnectionRecord,
     LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
     LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerCapability,
-    PeerGrant,
-    RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
+    PeerGrant, RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
     RemoteDiagnosticReason, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
     ServingPathKind, SessionTimestamp, TrafficRateReading, TrafficRateSampler, Way,
 };
@@ -2242,7 +2241,8 @@ fn resolve_group_label(
 
 /// Resolves an anonymous connection reference (`conn-{slot}`) aligned with
 /// `RedactedHistoryEntry::connection_slot` when available, falling back to
-/// the connection's 1-based position on the pairing (`#1283`).
+/// `unnumbered-{n}` so an unnumbered connection can never collide with a
+/// process-wide history slot in the same diagnostic copy (`#1283`).
 fn anonymous_connection_ref(
     connection_id: &str,
     history: &[RedactedHistoryEntry],
@@ -2255,7 +2255,7 @@ fn anonymous_connection_ref(
     {
         format!("conn-{slot}")
     } else {
-        format!("conn-{}", fallback_index + 1)
+        format!("unnumbered-{}", fallback_index + 1)
     }
 }
 
