@@ -2770,8 +2770,115 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
         "delayed update must be rejected"
     );
 
-    // Step 4: Pose connection-ended scene (A ends while fresh HTTP/2 replacement C and B are live).
-    crate::testing::pose(&mut rt, "network-map-connection-ended");
+    // Step 4: Fresh HTTP/2 replacement C opens while A transitions to Draining (revision 28).
+    // Both A (Draining, still selected, keeping its surviving subscription) and C (Direct · TCP,
+    // distinct opaque connection_id and path_id, No backup) appear simultaneously.
+    let conn_b_for_drain = rt
+        .state
+        .network_map
+        .snapshot()
+        .connection(
+            STUDIO_FP,
+            ConnectionDirection::Outgoing,
+            "Studio",
+            "conn-out-B",
+        )
+        .unwrap()
+        .clone();
+    let conn_c = LiveConnectionRecord {
+        connection_id: "conn-out-C".to_owned(),
+        direction: ConnectionDirection::Outgoing,
+        peer_fingerprint: STUDIO_FP.to_owned(),
+        remote_alias: Some("Studio".to_owned()),
+        peer_id: None,
+        primary: Some(PathInstance::new(
+            "path-out-C-h2",
+            ServingPathKind::DirectTcp,
+        )),
+        backups: Vec::new(),
+        backup_evidence: BackupEvidence::Complete,
+        work_state: ConnectionWorkState::CarryingWork,
+        subscriptions: vec![BoundSubscription {
+            subscription_id: "sub-out-C".to_owned(),
+            kind: SubscriptionKind::SessionEvents,
+            session_id: Some("sess-handoff".to_owned()),
+        }],
+        missing_evidence: Vec::new(),
+    };
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 28,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-A".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance {
+                        path_id: "path-out-A-r2".to_owned(),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::WebSocket),
+                        remote_carrier: None,
+                    }),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::Draining,
+                    subscriptions: vec![BoundSubscription {
+                        subscription_id: "sub-out-A".to_owned(),
+                        kind: SubscriptionKind::SessionEvents,
+                        session_id: Some("sess-handoff".to_owned()),
+                    }],
+                    missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+                },
+                conn_b_for_drain.clone(),
+                conn_c.clone(),
+            ],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    {
+        let snap = rt.state.network_map.snapshot();
+        assert_eq!(snap.live_connection_count(), 3);
+        let draining_a = snap
+            .connection(
+                STUDIO_FP,
+                ConnectionDirection::Outgoing,
+                "Studio",
+                "conn-out-A",
+            )
+            .expect("draining A still live beside C");
+        assert_eq!(draining_a.work_state, ConnectionWorkState::Draining);
+        let live_c = snap
+            .connection(
+                STUDIO_FP,
+                ConnectionDirection::Outgoing,
+                "Studio",
+                "conn-out-C",
+            )
+            .expect("fresh HTTP/2 replacement C live beside draining A");
+        assert_eq!(
+            live_c.primary.as_ref().unwrap().kind,
+            ServingPathKind::DirectTcp
+        );
+        assert!(live_c.has_complete_no_backup());
+        let draining_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+        assert!(
+            draining_inspector.contains("Draining"),
+            "selected A must show Draining beside C: {draining_inspector}"
+        );
+    }
+
+    // Step 5: A actually closes (revision 29) -> A stays selected showing "Connection ended"
+    // with fresh HTTP/2 replacement C linked separately.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 29,
+            connections: vec![conn_b_for_drain, conn_c],
+            remotes: Vec::new(),
+        });
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(
         element(&rt, "network-map-connection-ended-status")
@@ -2797,6 +2904,16 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
         }
     );
     assert!(map_after_c.ended_connection.is_none());
+
+    // Also verify the named `network-map-connection-ended` scene poses cleanly on its own.
+    crate::testing::pose(&mut rt, "network-map-connection-ended");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element(&rt, "network-map-connection-ended-status")
+            .text
+            .as_deref(),
+        Some("Connection ended")
+    );
 }
 
 #[test]

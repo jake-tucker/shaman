@@ -6740,6 +6740,7 @@ fn pose_network_map_handoff(w: &mut Window) {
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     studio_out.hear_grant(Some(PeerGrantPreset::Operate.grant()));
     let studio_in = Peer {
@@ -6753,6 +6754,7 @@ fn pose_network_map_handoff(w: &mut Window) {
         last_seen_at: None,
         grant: StatedGrant::from(PeerGrantPreset::Operate.grant()),
         identity: None,
+        network_sharing: Default::default(),
     };
 
     w.model
@@ -6902,6 +6904,7 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     studio_out.hear_grant(Some(PeerGrantPreset::Operate.grant()));
 

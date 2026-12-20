@@ -99,12 +99,26 @@ impl DirectH3Carrier {
         let (traversal_demand, upgrades) = tokio::sync::watch::channel(None);
         let mut viewing = tokio::task::JoinSet::new();
         if let Some(paths) = conn.paths() {
+            let passive_demand = rx.clone();
+            let mut observed_paths = paths.handle.observed_paths();
             viewing.spawn(crate::packet::follow_viewing(
                 paths.clone(),
                 rx,
                 upgrades,
                 packet,
             ));
+            // Strictly passive observer task: forwards atomic primary/backup
+            // observation changes to the loopback connectivity change counter
+            // without waking `follow_viewing`'s standby/upgrade loop (`#1279`).
+            viewing.spawn(async move {
+                let _ = observed_paths.borrow_and_update();
+                while observed_paths.changed().await.is_ok() {
+                    let _ = observed_paths.borrow_and_update();
+                    if let Some(demand) = passive_demand.borrow().as_ref() {
+                        demand.changes.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                }
+            });
         }
         Arc::new(Self {
             conn,
@@ -290,6 +304,8 @@ impl CustomCarrier for DirectH3Carrier {
 
     fn observed_paths(&self) -> Option<shaman_pairing::CustomCarrierPaths> {
         let Some(paths) = self.conn.paths() else {
+            // Single-path direct QUIC without a multipath coordinator cannot
+            // hold a multipath standby, so empty backups is complete negative evidence.
             return Some(shaman_pairing::CustomCarrierPaths {
                 observation_seq: 1,
                 primary_route_id: None,

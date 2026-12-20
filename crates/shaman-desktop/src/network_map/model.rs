@@ -26,8 +26,8 @@ use shaman_protocol::{
     BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
     LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
     LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, PathInstance, Peer, PeerActivePath,
-    PeerGrant, RelayLegCarrier, Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind,
-    SessionTimestamp, Way,
+    PeerGrant, Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind, SessionTimestamp,
+    Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -2172,24 +2172,11 @@ impl NetworkMapWindow {
                 if out.connections.is_empty() {
                     let offset = lane_offset(lane, total_edges);
                     lane += 1;
-                    let edge_id = out.edge_id();
                     let tone = if out.access.is_paused() && !out.connectivity.is_active() {
                         PortTone::Warning
                     } else {
                         out.connectivity.tone()
                     };
-                    centre_node.ports.push(
-                        PortSpec::output(edge_id.clone(), "")
-                            .side(centre_side)
-                            .offset(offset)
-                            .tone(tone),
-                    );
-                    node.ports.push(
-                        PortSpec::input(edge_id.clone(), "")
-                            .side(peer_side)
-                            .offset(offset)
-                            .tone(tone),
-                    );
                     let mut label = out.edge_label();
                     if let Some(backup_kind) = out.aggregate_backup {
                         label.push_str(&format!(
@@ -2197,15 +2184,17 @@ impl NetworkMapWindow {
                             backup_kind.label()
                         ));
                     }
-                    let edge = GraphEdge::new(
-                        edge_id.clone(),
-                        PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id.clone()),
-                        PortEndpoint::new(machine.fingerprint.clone(), edge_id),
-                    )
-                    .tone(tone)
-                    .style(EdgeStyle::Straight)
-                    .label(label);
-                    graph.add_edge(edge);
+                    add_graph_edge(
+                        &mut graph,
+                        &mut centre_node,
+                        &mut node,
+                        out.edge_id(),
+                        (centre_side, offset),
+                        (peer_side, offset),
+                        tone,
+                        EdgeStyle::Straight,
+                        label,
+                    );
                 } else {
                     for conn in &out.connections {
                         let offset = lane_offset(lane, total_edges);
@@ -2217,86 +2206,51 @@ impl NetworkMapWindow {
                         {
                             let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                             relay_lane += 1;
-                            let local_id = format!(
-                                "conn-leg:local:out:{}:{}:{}",
-                                out.fingerprint, out.alias, conn.connection_id
-                            );
-                            let far_id = format!(
-                                "conn-leg:far:out:{}:{}:{}",
-                                out.fingerprint, out.alias, conn.connection_id
-                            );
                             let (local_lbl, far_lbl) =
                                 relay_edge_leg_labels(conn, primary, false, out.access.is_paused());
-                            centre_node.ports.push(
-                                PortSpec::output(local_id.clone(), "")
-                                    .side(centre_side)
-                                    .offset(offset)
-                                    .tone(tone),
+                            add_graph_edge(
+                                &mut graph,
+                                &mut centre_node,
+                                relay,
+                                format!(
+                                    "conn-leg:local:out:{}:{}:{}",
+                                    out.fingerprint, out.alias, conn.connection_id
+                                ),
+                                (centre_side, offset),
+                                (PortSide::Bottom, r_off),
+                                tone,
+                                EdgeStyle::Straight,
+                                local_lbl,
                             );
-                            relay.ports.push(
-                                PortSpec::input(local_id.clone(), "")
-                                    .side(PortSide::Bottom)
-                                    .offset(r_off)
-                                    .tone(tone),
-                            );
-                            graph.add_edge(
-                                GraphEdge::new(
-                                    local_id.clone(),
-                                    PortEndpoint::new(THIS_MACHINE_NODE_ID, local_id.clone()),
-                                    PortEndpoint::new(RELAY_NODE_ID, local_id),
-                                )
-                                .tone(tone)
-                                .style(EdgeStyle::Straight)
-                                .label(local_lbl),
-                            );
-                            relay.ports.push(
-                                PortSpec::output(far_id.clone(), "")
-                                    .side(PortSide::Right)
-                                    .offset(r_off)
-                                    .tone(tone),
-                            );
-                            node.ports.push(
-                                PortSpec::input(far_id.clone(), "")
-                                    .side(peer_side)
-                                    .offset(offset)
-                                    .tone(tone),
-                            );
-                            graph.add_edge(
-                                GraphEdge::new(
-                                    far_id.clone(),
-                                    PortEndpoint::new(RELAY_NODE_ID, far_id.clone()),
-                                    PortEndpoint::new(machine.fingerprint.clone(), far_id),
-                                )
-                                .tone(tone)
-                                .style(EdgeStyle::Straight)
-                                .label(far_lbl),
+                            add_graph_edge(
+                                &mut graph,
+                                relay,
+                                &mut node,
+                                format!(
+                                    "conn-leg:far:out:{}:{}:{}",
+                                    out.fingerprint, out.alias, conn.connection_id
+                                ),
+                                (PortSide::Right, r_off),
+                                (peer_side, offset),
+                                tone,
+                                EdgeStyle::Straight,
+                                far_lbl,
                             );
                         } else {
-                            let edge_id = format!(
-                                "conn:out:{}:{}:{}",
-                                out.fingerprint, out.alias, conn.connection_id
+                            add_graph_edge(
+                                &mut graph,
+                                &mut centre_node,
+                                &mut node,
+                                format!(
+                                    "conn:out:{}:{}:{}",
+                                    out.fingerprint, out.alias, conn.connection_id
+                                ),
+                                (centre_side, offset),
+                                (peer_side, offset),
+                                tone,
+                                EdgeStyle::Straight,
+                                connection_edge_label(conn, out.access.is_paused()),
                             );
-                            centre_node.ports.push(
-                                PortSpec::output(edge_id.clone(), "")
-                                    .side(centre_side)
-                                    .offset(offset)
-                                    .tone(tone),
-                            );
-                            node.ports.push(
-                                PortSpec::input(edge_id.clone(), "")
-                                    .side(peer_side)
-                                    .offset(offset)
-                                    .tone(tone),
-                            );
-                            let edge = GraphEdge::new(
-                                edge_id.clone(),
-                                PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id.clone()),
-                                PortEndpoint::new(machine.fingerprint.clone(), edge_id),
-                            )
-                            .tone(tone)
-                            .style(EdgeStyle::Straight)
-                            .label(connection_edge_label(conn, out.access.is_paused()));
-                            graph.add_edge(edge);
                         }
 
                         for backup in &conn.backups {
@@ -2308,91 +2262,64 @@ impl NetworkMapWindow {
                             {
                                 let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                                 relay_lane += 1;
-                                let local_id = format!(
-                                    "backup-leg:local:out:{}:{}:{}:{}",
-                                    out.fingerprint, out.alias, conn.connection_id, backup.path_id
-                                );
-                                let far_id = format!(
-                                    "backup-leg:far:out:{}:{}:{}:{}",
-                                    out.fingerprint, out.alias, conn.connection_id, backup.path_id
-                                );
                                 let (local_lbl, far_lbl) =
                                     relay_edge_leg_labels(conn, backup, true, false);
-                                centre_node.ports.push(
-                                    PortSpec::output(local_id.clone(), "")
-                                        .side(centre_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
+                                add_graph_edge(
+                                    &mut graph,
+                                    &mut centre_node,
+                                    relay,
+                                    format!(
+                                        "backup-leg:local:out:{}:{}:{}:{}",
+                                        out.fingerprint,
+                                        out.alias,
+                                        conn.connection_id,
+                                        backup.path_id
+                                    ),
+                                    (centre_side, b_offset),
+                                    (PortSide::Bottom, r_off),
+                                    b_tone,
+                                    EdgeStyle::Bezier,
+                                    local_lbl,
                                 );
-                                relay.ports.push(
-                                    PortSpec::input(local_id.clone(), "")
-                                        .side(PortSide::Bottom)
-                                        .offset(r_off)
-                                        .tone(b_tone),
-                                );
-                                graph.add_edge(
-                                    GraphEdge::new(
-                                        local_id.clone(),
-                                        PortEndpoint::new(THIS_MACHINE_NODE_ID, local_id.clone()),
-                                        PortEndpoint::new(RELAY_NODE_ID, local_id),
-                                    )
-                                    .tone(b_tone)
-                                    .style(EdgeStyle::Bezier)
-                                    .label(local_lbl),
-                                );
-                                relay.ports.push(
-                                    PortSpec::output(far_id.clone(), "")
-                                        .side(PortSide::Right)
-                                        .offset(r_off)
-                                        .tone(b_tone),
-                                );
-                                node.ports.push(
-                                    PortSpec::input(far_id.clone(), "")
-                                        .side(peer_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
-                                );
-                                graph.add_edge(
-                                    GraphEdge::new(
-                                        far_id.clone(),
-                                        PortEndpoint::new(RELAY_NODE_ID, far_id.clone()),
-                                        PortEndpoint::new(machine.fingerprint.clone(), far_id),
-                                    )
-                                    .tone(b_tone)
-                                    .style(EdgeStyle::Bezier)
-                                    .label(far_lbl),
+                                add_graph_edge(
+                                    &mut graph,
+                                    relay,
+                                    &mut node,
+                                    format!(
+                                        "backup-leg:far:out:{}:{}:{}:{}",
+                                        out.fingerprint,
+                                        out.alias,
+                                        conn.connection_id,
+                                        backup.path_id
+                                    ),
+                                    (PortSide::Right, r_off),
+                                    (peer_side, b_offset),
+                                    b_tone,
+                                    EdgeStyle::Bezier,
+                                    far_lbl,
                                 );
                             } else {
-                                let edge_id = format!(
-                                    "backup:out:{}:{}:{}:{}",
-                                    out.fingerprint, out.alias, conn.connection_id, backup.path_id
-                                );
-                                centre_node.ports.push(
-                                    PortSpec::output(edge_id.clone(), "")
-                                        .side(centre_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
-                                );
-                                node.ports.push(
-                                    PortSpec::input(edge_id.clone(), "")
-                                        .side(peer_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
-                                );
-                                graph.add_edge(
-                                    GraphEdge::new(
-                                        edge_id.clone(),
-                                        PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id.clone()),
-                                        PortEndpoint::new(machine.fingerprint.clone(), edge_id),
-                                    )
-                                    .tone(b_tone)
-                                    .style(EdgeStyle::Bezier)
-                                    .label(format!(
+                                add_graph_edge(
+                                    &mut graph,
+                                    &mut centre_node,
+                                    &mut node,
+                                    format!(
+                                        "backup:out:{}:{}:{}:{}",
+                                        out.fingerprint,
+                                        out.alias,
+                                        conn.connection_id,
+                                        backup.path_id
+                                    ),
+                                    (centre_side, b_offset),
+                                    (peer_side, b_offset),
+                                    b_tone,
+                                    EdgeStyle::Bezier,
+                                    format!(
                                         "{} Backup ready · {} · {}",
                                         conn.direction.arrow(),
                                         backup.label(),
                                         conn.connection_id
-                                    )),
+                                    ),
                                 );
                             }
                         }
@@ -2404,33 +2331,22 @@ impl NetworkMapWindow {
                 if inc.connections.is_empty() {
                     let offset = lane_offset(lane, total_edges);
                     lane += 1;
-                    let edge_id = inc.edge_id();
                     let tone = if inc.access.is_paused() && !inc.connectivity.is_active() {
                         PortTone::Warning
                     } else {
                         inc.connectivity.tone()
                     };
-                    node.ports.push(
-                        PortSpec::output(edge_id.clone(), "")
-                            .side(peer_side)
-                            .offset(offset)
-                            .tone(tone),
+                    add_graph_edge(
+                        &mut graph,
+                        &mut node,
+                        &mut centre_node,
+                        inc.edge_id(),
+                        (peer_side, offset),
+                        (centre_side, offset),
+                        tone,
+                        EdgeStyle::Straight,
+                        inc.edge_label(),
                     );
-                    centre_node.ports.push(
-                        PortSpec::input(edge_id.clone(), "")
-                            .side(centre_side)
-                            .offset(offset)
-                            .tone(tone),
-                    );
-                    let edge = GraphEdge::new(
-                        edge_id.clone(),
-                        PortEndpoint::new(machine.fingerprint.clone(), edge_id.clone()),
-                        PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id),
-                    )
-                    .tone(tone)
-                    .style(EdgeStyle::Straight)
-                    .label(inc.edge_label());
-                    graph.add_edge(edge);
                 } else {
                     for conn in &inc.connections {
                         let offset = lane_offset(lane, total_edges);
@@ -2442,86 +2358,51 @@ impl NetworkMapWindow {
                         {
                             let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                             relay_lane += 1;
-                            let far_id = format!(
-                                "conn-leg:far:in:{}:{}:{}",
-                                inc.fingerprint, inc.peer_id, conn.connection_id
-                            );
-                            let local_id = format!(
-                                "conn-leg:local:in:{}:{}:{}",
-                                inc.fingerprint, inc.peer_id, conn.connection_id
-                            );
                             let (local_lbl, far_lbl) =
                                 relay_edge_leg_labels(conn, primary, false, inc.access.is_paused());
-                            node.ports.push(
-                                PortSpec::output(far_id.clone(), "")
-                                    .side(peer_side)
-                                    .offset(offset)
-                                    .tone(tone),
+                            add_graph_edge(
+                                &mut graph,
+                                &mut node,
+                                relay,
+                                format!(
+                                    "conn-leg:far:in:{}:{}:{}",
+                                    inc.fingerprint, inc.peer_id, conn.connection_id
+                                ),
+                                (peer_side, offset),
+                                (PortSide::Right, r_off),
+                                tone,
+                                EdgeStyle::Straight,
+                                far_lbl,
                             );
-                            relay.ports.push(
-                                PortSpec::input(far_id.clone(), "")
-                                    .side(PortSide::Right)
-                                    .offset(r_off)
-                                    .tone(tone),
-                            );
-                            graph.add_edge(
-                                GraphEdge::new(
-                                    far_id.clone(),
-                                    PortEndpoint::new(machine.fingerprint.clone(), far_id.clone()),
-                                    PortEndpoint::new(RELAY_NODE_ID, far_id),
-                                )
-                                .tone(tone)
-                                .style(EdgeStyle::Straight)
-                                .label(far_lbl),
-                            );
-                            relay.ports.push(
-                                PortSpec::output(local_id.clone(), "")
-                                    .side(PortSide::Bottom)
-                                    .offset(r_off)
-                                    .tone(tone),
-                            );
-                            centre_node.ports.push(
-                                PortSpec::input(local_id.clone(), "")
-                                    .side(centre_side)
-                                    .offset(offset)
-                                    .tone(tone),
-                            );
-                            graph.add_edge(
-                                GraphEdge::new(
-                                    local_id.clone(),
-                                    PortEndpoint::new(RELAY_NODE_ID, local_id.clone()),
-                                    PortEndpoint::new(THIS_MACHINE_NODE_ID, local_id),
-                                )
-                                .tone(tone)
-                                .style(EdgeStyle::Straight)
-                                .label(local_lbl),
+                            add_graph_edge(
+                                &mut graph,
+                                relay,
+                                &mut centre_node,
+                                format!(
+                                    "conn-leg:local:in:{}:{}:{}",
+                                    inc.fingerprint, inc.peer_id, conn.connection_id
+                                ),
+                                (PortSide::Bottom, r_off),
+                                (centre_side, offset),
+                                tone,
+                                EdgeStyle::Straight,
+                                local_lbl,
                             );
                         } else {
-                            let edge_id = format!(
-                                "conn:in:{}:{}:{}",
-                                inc.fingerprint, inc.peer_id, conn.connection_id
+                            add_graph_edge(
+                                &mut graph,
+                                &mut node,
+                                &mut centre_node,
+                                format!(
+                                    "conn:in:{}:{}:{}",
+                                    inc.fingerprint, inc.peer_id, conn.connection_id
+                                ),
+                                (peer_side, offset),
+                                (centre_side, offset),
+                                tone,
+                                EdgeStyle::Straight,
+                                connection_edge_label(conn, inc.access.is_paused()),
                             );
-                            node.ports.push(
-                                PortSpec::output(edge_id.clone(), "")
-                                    .side(peer_side)
-                                    .offset(offset)
-                                    .tone(tone),
-                            );
-                            centre_node.ports.push(
-                                PortSpec::input(edge_id.clone(), "")
-                                    .side(centre_side)
-                                    .offset(offset)
-                                    .tone(tone),
-                            );
-                            let edge = GraphEdge::new(
-                                edge_id.clone(),
-                                PortEndpoint::new(machine.fingerprint.clone(), edge_id.clone()),
-                                PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id),
-                            )
-                            .tone(tone)
-                            .style(EdgeStyle::Straight)
-                            .label(connection_edge_label(conn, inc.access.is_paused()));
-                            graph.add_edge(edge);
                         }
 
                         for backup in &conn.backups {
@@ -2533,106 +2414,64 @@ impl NetworkMapWindow {
                             {
                                 let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
                                 relay_lane += 1;
-                                let far_id = format!(
-                                    "backup-leg:far:in:{}:{}:{}:{}",
-                                    inc.fingerprint,
-                                    inc.peer_id,
-                                    conn.connection_id,
-                                    backup.path_id
-                                );
-                                let local_id = format!(
-                                    "backup-leg:local:in:{}:{}:{}:{}",
-                                    inc.fingerprint,
-                                    inc.peer_id,
-                                    conn.connection_id,
-                                    backup.path_id
-                                );
                                 let (local_lbl, far_lbl) =
                                     relay_edge_leg_labels(conn, backup, true, false);
-                                node.ports.push(
-                                    PortSpec::output(far_id.clone(), "")
-                                        .side(peer_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
+                                add_graph_edge(
+                                    &mut graph,
+                                    &mut node,
+                                    relay,
+                                    format!(
+                                        "backup-leg:far:in:{}:{}:{}:{}",
+                                        inc.fingerprint,
+                                        inc.peer_id,
+                                        conn.connection_id,
+                                        backup.path_id
+                                    ),
+                                    (peer_side, b_offset),
+                                    (PortSide::Right, r_off),
+                                    b_tone,
+                                    EdgeStyle::Bezier,
+                                    far_lbl,
                                 );
-                                relay.ports.push(
-                                    PortSpec::input(far_id.clone(), "")
-                                        .side(PortSide::Right)
-                                        .offset(r_off)
-                                        .tone(b_tone),
-                                );
-                                graph.add_edge(
-                                    GraphEdge::new(
-                                        far_id.clone(),
-                                        PortEndpoint::new(
-                                            machine.fingerprint.clone(),
-                                            far_id.clone(),
-                                        ),
-                                        PortEndpoint::new(RELAY_NODE_ID, far_id),
-                                    )
-                                    .tone(b_tone)
-                                    .style(EdgeStyle::Bezier)
-                                    .label(far_lbl),
-                                );
-                                relay.ports.push(
-                                    PortSpec::output(local_id.clone(), "")
-                                        .side(PortSide::Bottom)
-                                        .offset(r_off)
-                                        .tone(b_tone),
-                                );
-                                centre_node.ports.push(
-                                    PortSpec::input(local_id.clone(), "")
-                                        .side(centre_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
-                                );
-                                graph.add_edge(
-                                    GraphEdge::new(
-                                        local_id.clone(),
-                                        PortEndpoint::new(RELAY_NODE_ID, local_id.clone()),
-                                        PortEndpoint::new(THIS_MACHINE_NODE_ID, local_id),
-                                    )
-                                    .tone(b_tone)
-                                    .style(EdgeStyle::Bezier)
-                                    .label(local_lbl),
+                                add_graph_edge(
+                                    &mut graph,
+                                    relay,
+                                    &mut centre_node,
+                                    format!(
+                                        "backup-leg:local:in:{}:{}:{}:{}",
+                                        inc.fingerprint,
+                                        inc.peer_id,
+                                        conn.connection_id,
+                                        backup.path_id
+                                    ),
+                                    (PortSide::Bottom, r_off),
+                                    (centre_side, b_offset),
+                                    b_tone,
+                                    EdgeStyle::Bezier,
+                                    local_lbl,
                                 );
                             } else {
-                                let edge_id = format!(
-                                    "backup:in:{}:{}:{}:{}",
-                                    inc.fingerprint,
-                                    inc.peer_id,
-                                    conn.connection_id,
-                                    backup.path_id
-                                );
-                                node.ports.push(
-                                    PortSpec::output(edge_id.clone(), "")
-                                        .side(peer_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
-                                );
-                                centre_node.ports.push(
-                                    PortSpec::input(edge_id.clone(), "")
-                                        .side(centre_side)
-                                        .offset(b_offset)
-                                        .tone(b_tone),
-                                );
-                                graph.add_edge(
-                                    GraphEdge::new(
-                                        edge_id.clone(),
-                                        PortEndpoint::new(
-                                            machine.fingerprint.clone(),
-                                            edge_id.clone(),
-                                        ),
-                                        PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id),
-                                    )
-                                    .tone(b_tone)
-                                    .style(EdgeStyle::Bezier)
-                                    .label(format!(
+                                add_graph_edge(
+                                    &mut graph,
+                                    &mut node,
+                                    &mut centre_node,
+                                    format!(
+                                        "backup:in:{}:{}:{}:{}",
+                                        inc.fingerprint,
+                                        inc.peer_id,
+                                        conn.connection_id,
+                                        backup.path_id
+                                    ),
+                                    (peer_side, b_offset),
+                                    (centre_side, b_offset),
+                                    b_tone,
+                                    EdgeStyle::Bezier,
+                                    format!(
                                         "{} Backup ready · {} · {}",
                                         conn.direction.arrow(),
                                         backup.label(),
                                         conn.connection_id
-                                    )),
+                                    ),
                                 );
                             }
                         }
@@ -2773,20 +2612,56 @@ fn lane_offset(lane: usize, total: usize) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn add_graph_edge(
+    graph: &mut NodeGraphState,
+    from_node: &mut GraphNode,
+    to_node: &mut GraphNode,
+    edge_id: String,
+    (from_side, from_offset): (PortSide, f32),
+    (to_side, to_offset): (PortSide, f32),
+    tone: PortTone,
+    style: EdgeStyle,
+    label: String,
+) {
+    from_node.ports.push(
+        PortSpec::output(edge_id.clone(), "")
+            .side(from_side)
+            .offset(from_offset)
+            .tone(tone),
+    );
+    to_node.ports.push(
+        PortSpec::input(edge_id.clone(), "")
+            .side(to_side)
+            .offset(to_offset)
+            .tone(tone),
+    );
+    graph.add_edge(
+        GraphEdge::new(
+            edge_id.clone(),
+            PortEndpoint::new(from_node.id.clone(), edge_id.clone()),
+            PortEndpoint::new(to_node.id.clone(), edge_id),
+        )
+        .tone(tone)
+        .style(style)
+        .label(label),
+    );
+}
+
 fn relay_edge_leg_labels(
     conn: &LiveConnectionRecord,
     path: &PathInstance,
     is_backup: bool,
     paused: bool,
 ) -> (String, String) {
-    let local = path
-        .this_device_carrier
-        .and_then(RelayLegCarrier::label)
-        .unwrap_or("Unknown");
-    let far = path
-        .remote_carrier
-        .and_then(RelayLegCarrier::label)
-        .unwrap_or("Unknown");
+    let (local_leg, far_leg) = path
+        .relay_leg_labels(&conn.connection_id)
+        .unwrap_or_else(|| {
+            (
+                format!("{} · Local leg: Unknown", conn.connection_id),
+                format!("{} · Far leg: Unknown", conn.connection_id),
+            )
+        });
     let prefix = if is_backup {
         format!(
             "{} Backup ready · {}",
@@ -2796,22 +2671,14 @@ fn relay_edge_leg_labels(
     } else {
         format!("{} {}", conn.direction.arrow(), path.kind.label())
     };
-    let mut local_parts = vec![
-        conn.connection_id.clone(),
-        prefix.clone(),
-        format!("Local leg: {local}"),
-    ];
+    let mut local_parts = vec![local_leg, prefix.clone()];
     if !is_backup {
         local_parts.push(conn.work_state.label().to_owned());
         if paused {
             local_parts.push("Paused".to_owned());
         }
     }
-    let far_parts = [
-        conn.connection_id.clone(),
-        prefix,
-        format!("Far leg: {far}"),
-    ];
+    let far_parts = [far_leg, prefix];
     (local_parts.join(" · "), far_parts.join(" · "))
 }
 

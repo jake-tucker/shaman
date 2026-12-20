@@ -2863,7 +2863,40 @@ async fn observed_paths_promotes_relay_backup_atomically_across_stream_markers_w
         rig_a.read_next_revisions(3, Duration::from_secs(2)).await;
         rig_b.read_next_revisions(2, Duration::from_secs(2)).await;
 
-        // 5. Explicit fresh on-path revalidation on A's old direct primary succeeds cleanly.
+        // 5. Fresh post-demotion on-path validation on A's old direct primary (while relay
+        //    REMAINS primary) restores the old direct path into `validated_backups` on BOTH
+        //    client and server.
+        rig_a
+            .client_conn
+            .path(PathId::ZERO)
+            .expect("client Path 0 exists")
+            .probe()
+            .expect("client sends fresh on-path PATH_CHALLENGE on demoted Path 0");
+        rig_a
+            .server_conn
+            .path(PathId::ZERO)
+            .expect("server Path 0 exists")
+            .probe()
+            .expect("server sends fresh on-path PATH_CHALLENGE on demoted Path 0");
+        wait_async_until(Duration::from_secs(2), || {
+            let c = client_obs_a.clone();
+            let s = server_obs_a.clone();
+            async move {
+                let cv = c.borrow().clone();
+                let sv = s.borrow().clone();
+                cv.primary == Some((standby_route_a, relay_a))
+                    && cv.validated_backups == vec![(rig_a.initial_route_id, RouteOwner::Direct)]
+                    && sv.primary.is_some_and(|(_, o)| o == relay_a)
+                    && sv
+                        .validated_backups
+                        .iter()
+                        .any(|(_, o)| *o == RouteOwner::Direct)
+            }
+        })
+        .await;
+
+        // 6. Explicit fresh on-path revalidation and switch-back to A's direct primary also
+        //    moves direct back to primary cleanly.
         assert_eq!(
             rig_a
                 .client_coord

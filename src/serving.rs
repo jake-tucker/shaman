@@ -986,29 +986,37 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                         let mut udp = paths.relay_udp(owner);
                         loop {
                             let local = udp.as_mut().map(|rx| *rx.borrow_and_update());
-                            let backups = snap
-                                .validated_backups
-                                .iter()
-                                .map(|&(b_route, b_owner)| {
-                                    let b_kind = path_kind(b_owner);
-                                    let b_carrier = if b_owner.is_relay() {
-                                        paths.relay_udp(b_owner).map(|rx| {
-                                            if *rx.borrow() {
-                                                crate::protocol::RelayLegCarrier::Udp
-                                            } else {
-                                                crate::protocol::RelayLegCarrier::WebSocket
-                                            }
-                                        })
+                            let mut backups = Vec::with_capacity(snap.validated_backups.len());
+                            let mut backup_evidence = crate::protocol::BackupEvidence::Complete;
+                            for &(b_route, b_owner) in &snap.validated_backups {
+                                let b_kind = path_kind(b_owner);
+                                if b_owner.is_relay() {
+                                    // Require a live proven relay leg on this server before
+                                    // reporting a relay backup as ready; if unobserved, withhold
+                                    // it and mark backup evidence incomplete rather than Complete.
+                                    if let Some(rx) = paths.relay_udp(b_owner) {
+                                        let b_carrier = if *rx.borrow() {
+                                            crate::protocol::RelayLegCarrier::Udp
+                                        } else {
+                                            crate::protocol::RelayLegCarrier::WebSocket
+                                        };
+                                        backups.push(peer_activity::IncomingBackupPath {
+                                            route_instance: b_route.0,
+                                            kind: b_kind,
+                                            this_device_carrier: Some(b_carrier),
+                                        });
                                     } else {
-                                        None
-                                    };
-                                    peer_activity::IncomingBackupPath {
+                                        backup_evidence =
+                                            crate::protocol::BackupEvidence::Incomplete;
+                                    }
+                                } else {
+                                    backups.push(peer_activity::IncomingBackupPath {
                                         route_instance: b_route.0,
                                         kind: b_kind,
-                                        this_device_carrier: b_carrier,
-                                    }
-                                })
-                                .collect();
+                                        this_device_carrier: None,
+                                    });
+                                }
+                            }
                             shaman_pairing::traversal_event!(
                                 "server active client={client} primary={owner:?} route={} relay_udp={local:?}",
                                 route_id.0
@@ -1019,7 +1027,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                                 local,
                                 Some(route_id.0),
                                 backups,
-                                crate::protocol::BackupEvidence::Complete,
+                                backup_evidence,
                             );
                             tokio::select! {
                                 changed = observed_paths.changed() => if changed.is_err() {return;} else {break;},

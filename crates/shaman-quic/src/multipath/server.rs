@@ -484,11 +484,12 @@ impl ServerMultipathDriver {
     }
 
     fn publish_observed_paths(&mut self) {
-        // Clear demoted-awaiting-revalidation if a fresh on-path response
-        // arrived after demotion.
+        // Clear demoted-awaiting-revalidation only after a fresh post-demotion
+        // on-path PATH_RESPONSE arrives on a healthy, both-ends-validated path.
         let demoted: Vec<PathId> = self.demoted_awaiting_revalidation.iter().copied().collect();
         for pid in demoted {
             if let Some(entry) = self.routes.get_mut(&pid)
+                && entry.is_healthy_survivor(true)
                 && let Some(p) = self.conn.path_progress(pid)
                 && !p.abandoned
                 && p.on_path_responses > entry.liveness.last_on_path_responses
@@ -509,7 +510,7 @@ impl ServerMultipathDriver {
                 .filter(|e| {
                     Some(e.path_id) != self.active_primary
                         && e.role == PathRole::Standby
-                        && e.is_healthy_survivor(false)
+                        && e.is_healthy_survivor(true)
                         && !self.demoted_awaiting_revalidation.contains(&e.path_id)
                 })
                 .map(|e| (e.route_id, e.owner))

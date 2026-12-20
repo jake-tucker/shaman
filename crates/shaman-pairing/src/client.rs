@@ -9799,4 +9799,172 @@ mod tests {
         );
         assert!(after_delayed.backups.is_empty());
     }
+
+    #[tokio::test]
+    async fn quic_draining_beside_real_http2_replacement_keeps_distinct_ids_until_closure() {
+        use crate::{CustomCarrier, CustomCarrierPaths, CustomUnanswered};
+        use shaman_protocol::{
+            BackupEvidence, ConnectionWorkState, ServingPathKind, SubscriptionKind,
+        };
+
+        struct DrainingQuicCarrier {
+            closed: AtomicBool,
+            paths: CustomCarrierPaths,
+        }
+
+        impl CustomCarrier for DrainingQuicCarrier {
+            fn send(
+                &self,
+                _request: Request<RequestBody>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                Result<http::Response<crate::BoxAnswerBody>, CustomUnanswered>,
+            > {
+                Box::pin(async {
+                    Err(CustomUnanswered {
+                        delivered: false,
+                        stale: true,
+                    })
+                })
+            }
+
+            fn is_closed(&self) -> bool {
+                self.closed.load(Ordering::Acquire)
+            }
+
+            fn give_up(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+
+            fn kind(&self) -> CarrierKind {
+                CarrierKind::Http3Relay
+            }
+
+            fn observed_paths(&self) -> Option<CustomCarrierPaths> {
+                Some(self.paths.clone())
+            }
+        }
+
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let acceptor = standing_in(&pinned);
+
+        // Real HTTP/2 direct server for replacement connection C.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h2_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(|_req: Request<Incoming>| async {
+                        Ok::<_, std::convert::Infallible>(http::Response::new(Full::new(
+                            Bytes::from_static(b"ok"),
+                        )))
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls_stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: bus.windows_transport(),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
+        };
+        let client = paired_http_client(pinned.fingerprint(), &peer, None, dialer).unwrap();
+
+        // 1. Install QUIC Relay connection A as standing on Way::Direct(addr) and bind a live subscription.
+        let quic_a = Arc::new(DrainingQuicCarrier {
+            closed: AtomicBool::new(false),
+            paths: CustomCarrierPaths {
+                observation_seq: 2,
+                primary_route_id: Some(2),
+                primary_kind: CarrierKind::Http3Relay,
+                primary_local_relay_udp: Some(false),
+                validated_backups: Vec::new(),
+                backup_evidence_complete: true,
+            },
+        });
+        let quic_a_dyn: Arc<dyn CustomCarrier> = quic_a.clone();
+        let carrier_a = Carrier::from_custom(
+            quic_a_dyn,
+            AuthenticatedServerConnection::for_test(pinned.identity().clone()),
+        );
+        let conn_a_id = carrier_a.observation.connection_id();
+        let sub_a = carrier_a.observation.bind_subscription(
+            SubscriptionKind::SessionEvents,
+            Some("sess-handoff".to_owned()),
+        );
+        client.track_carrier(&carrier_a);
+        client.over(&Way::Direct(addr)).install_standing(carrier_a);
+
+        // 2. Retire QUIC connection A so it drains while holding its subscription, then dial a REAL
+        //    HTTP/2 replacement connection C at the exact same address.
+        client.over(&Way::Direct(addr)).retire_standing();
+        let mut asked = Asked::default();
+        let (_, carrier_c) = client
+            .carrier(&[Way::Direct(addr)], &mut asked)
+            .await
+            .expect("real HTTP/2 replacement C connects");
+        let conn_c_id = carrier_c.observation.connection_id();
+        assert_ne!(
+            conn_c_id, conn_a_id,
+            "fresh HTTP/2 replacement C must get a distinct opaque connection_id"
+        );
+
+        // Both draining QUIC A and fresh HTTP/2 C are visible simultaneously.
+        let overlapping = client.live_connection_records("Studio");
+        let rec_a = overlapping
+            .iter()
+            .find(|r| r.connection_id == conn_a_id)
+            .expect("draining QUIC A visible beside replacement C");
+        assert_eq!(rec_a.work_state, ConnectionWorkState::Draining);
+        assert_eq!(
+            rec_a.primary.as_ref().unwrap().kind,
+            ServingPathKind::RelayQuic
+        );
+        assert_eq!(rec_a.subscriptions.len(), 1);
+
+        let rec_c = overlapping
+            .iter()
+            .find(|r| r.connection_id == conn_c_id)
+            .expect("real HTTP/2 replacement C visible beside draining A");
+        assert_eq!(
+            rec_c.primary.as_ref().unwrap().kind,
+            ServingPathKind::DirectTcp
+        );
+        assert_eq!(rec_c.backup_evidence, BackupEvidence::Complete);
+        assert!(rec_c.has_complete_no_backup());
+        assert_ne!(
+            rec_c.primary.as_ref().unwrap().path_id,
+            rec_a.primary.as_ref().unwrap().path_id
+        );
+
+        // 3. Close draining QUIC A -> A disappears while real HTTP/2 replacement C stays live.
+        drop(sub_a);
+        quic_a.give_up();
+        let after_close = client.live_connection_records("Studio");
+        assert!(!after_close.iter().any(|r| r.connection_id == conn_a_id));
+        assert!(after_close.iter().any(|r| r.connection_id == conn_c_id));
+
+        drop(carrier_c);
+        h2_task.abort();
+    }
 }

@@ -39,7 +39,6 @@ pub(crate) async fn follow_viewing(
     mut lease: Option<PacketPath>,
 ) {
     let mut observed = paths.handle.observed.clone();
-    let mut observed_paths = paths.handle.observed_paths();
     let mut network = None;
     loop {
         let current = {
@@ -106,11 +105,6 @@ pub(crate) async fn follow_viewing(
             changed = demand.changed() => if changed.is_err() { return; },
             changed = observed.changed() => {
                 if changed.is_err() { return; }
-                notify(&current);
-            },
-            changed = observed_paths.changed() => {
-                if changed.is_err() { return; }
-                let _ = observed_paths.borrow_and_update();
                 notify(&current);
             },
             lost = loss => {
