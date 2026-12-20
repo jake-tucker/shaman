@@ -2116,6 +2116,28 @@ pub(crate) const SCENES: &[Scene] = &[
         ));
     }),
     // The confirmations before one Peer is removed, and before all of them are.
+    ("settings-remote-removal", |w| {
+        access::pose_peers(w);
+        w.settings
+            .peers
+            .pose_remote_removal(&w.model.remotes().listed()[0]);
+    }),
+    ("settings-end-invite", |w| {
+        access::pose_peers(w);
+        let _ = w
+            .model
+            .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
+                event: Box::new(shaman_client_model::events::ManagedEvent::InviteStanding(
+                    shaman_protocol::InviteStanding {
+                        serial: 1,
+                        state: shaman_protocol::InviteState::Standing,
+                        redeemed_by: None,
+                    },
+                )),
+                moment: std::time::Instant::now(),
+            });
+        w.settings.peers.pose_end_invite();
+    }),
     ("settings-peer-removal", |w| {
         access::pose_peer_removal(w, false);
     }),

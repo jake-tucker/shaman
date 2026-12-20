@@ -172,7 +172,7 @@ pub(super) fn pose_peer_edited(window: &mut Window) {
 /// The confirmation over the settings view before one Peer is removed, or all of them.
 pub(super) fn pose_peer_removal(window: &mut Window, every: bool) {
     pose_managed_peers(window);
-    let one = window.model.peers()[0].id.clone();
+    let one = &window.model.peers()[0];
     window.settings.peers.pose_removal((!every).then_some(one));
 }
 

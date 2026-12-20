@@ -543,6 +543,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeToggleAddress
         | Id::ServeConfirm
         | Id::ServeCopyInvite
+        | Id::ServeEndInvite
         | Id::ServeRemovePeer
         | Id::ServeRemoveEveryPeer
         | Id::ServeShowQrCode

@@ -1,7 +1,7 @@
 //! Application and view state: the Session projection the TUI renders, the
 //! events it accepts, and the transitions it asks the runtime to perform.
 
-use shaman_client_model::access::{PeerAnswer, PeerAsk};
+use shaman_client_model::access::{PeerAnswer, PeerAsk, RemovalTarget};
 mod palette;
 pub use palette::PaletteInput;
 
@@ -36,7 +36,6 @@ use shaman_client_model::{
     keys::{InterruptTarget, QueuedPromptStep},
     model_picker::PostureCycle,
     remote_access::AccessMoved,
-    remotes::removed_from_this_machine,
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
     subagent_picker::SubagentPickerRow,
@@ -4684,12 +4683,6 @@ pub enum ApplicationEvent {
         /// Why the Server's identity key could not be got, where that is why.
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    /// How a Remote's removal ended: the local Server forgot it either way,
-    /// and the removal says whether the Remote itself answered.
-    RemoteRemoved {
-        name: String,
-        result: std::result::Result<crate::protocol::RemoteRemoval, String>,
-    },
     RemoteProbed {
         name: String,
         result: Result<crate::protocol::RemoteHealth, String>,
@@ -5387,9 +5380,6 @@ pub enum ApplicationTransition {
         attempt: uuid::Uuid,
     },
     Peers(PeerAsk<ServeRequest>),
-    /// End the Pairing with the named Remote, which the reader confirmed by
-    /// pressing the removal key a second time.
-    RemoveRemote(String),
     /// Explicitly runs a bounded connectivity check for one Remote in
     /// `/connect` (replaces automatic diagnostic polling on open, ADR-0124).
     CheckRemoteConnectivity(String, u64),
@@ -6823,6 +6813,10 @@ impl Application {
                         .state
                         .serve_overlay
                         .removal_answered(request_id, result),
+                    PeerAnswer::RemoteRemoved { request_id, result } => self
+                        .state
+                        .connect_overlay
+                        .removal_answered(request_id, result),
                     PeerAnswer::NetworkSharingSet { .. } => {} // Only desktop issues this request.
                 }
                 Ok(ApplicationTransition::Continue)
@@ -7016,18 +7010,6 @@ impl Application {
                     ApplicationTransition::Continue
                 }
             }),
-            ApplicationEvent::RemoteRemoved { name, result } => match result {
-                Ok(removal) => {
-                    self.state
-                        .connect_overlay
-                        .remote_removed(&removal.name, removal.acknowledged);
-                    Ok(self.remove_remote_pairing(name).0)
-                }
-                Err(error) => {
-                    self.state.connect_overlay.removal_failed(error);
-                    Ok(ApplicationTransition::Continue)
-                }
-            },
             ApplicationEvent::RemoteProbed { name, result } => {
                 self.state.model.finish_connectivity_check(&name);
                 self.state.connect_overlay.remote_probed(&name, result);
@@ -11296,20 +11278,6 @@ impl Application {
         turned
     }
 
-    /// Settles one removed Remote, returning its transition and whether the
-    /// Outlook had been turned toward it (in which case this machine's Landing
-    /// now shows `"<name> was removed from this machine"`).
-    fn remove_remote_pairing(&mut self, name: String) -> (ApplicationTransition, bool) {
-        let message = removed_from_this_machine(&name);
-        let outlook = Outlook::Remote(name);
-        let was_current = outlook == *self.state.model.outlook();
-        let transition = self.end_pairing(&outlook, &message);
-        if was_current {
-            self.state.settle_remote_failure(message);
-        }
-        (transition, was_current)
-    }
-
     /// The one path a Pairing's end takes, whether the Remote revoked it or
     /// this user removed it: an Outlook turned toward it leaves first, so the
     /// turn's own bookkeeping cannot re-remember what is about to go, then
@@ -11965,6 +11933,9 @@ impl Application {
             && matches!(
                 command,
                 SemanticCommandId::ServeOpen
+                    | SemanticCommandId::ServeEndInvite
+                    | SemanticCommandId::ServeRemovePeer
+                    | SemanticCommandId::ConnectRemoveRemote
                     | SemanticCommandId::ConnectOpen
                     | SemanticCommandId::ConnectEditRemote
                     | SemanticCommandId::RemoteIconChoose
@@ -12501,9 +12472,12 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectRemoveRemote => {
-                Ok(self.state.connect_overlay.remove_remote().map_or(
+                let request_id = self.state.serve_overlay.issue();
+                Ok(self.state.connect_overlay.remove_remote(request_id).map_or(
                     ApplicationTransition::Continue,
-                    ApplicationTransition::RemoveRemote,
+                    |target| {
+                        ApplicationTransition::Peers(RemovalTarget::Remote(target).ask(request_id))
+                    },
                 ))
             }
             SemanticCommandId::ConnectWithdrawOffer => {
@@ -12813,17 +12787,29 @@ impl Application {
                     ApplicationTransition::CopyToClipboard,
                 ))
             }
+            SemanticCommandId::ServeEndInvite => {
+                let invite = &self.state.model.access_reading().invite;
+                let serial = invite.serial;
+                if invite.state != shaman_protocol::InviteState::Standing {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                Ok(self.state.serve_overlay.end_invite(serial).map_or(
+                    ApplicationTransition::Continue,
+                    |request_id| {
+                        ApplicationTransition::Peers(RemovalTarget::Invite(serial).ask(request_id))
+                    },
+                ))
+            }
             SemanticCommandId::ServeRemovePeer => {
                 let removed = self
                     .state
                     .serve_overlay
                     .remove_selected(self.state.model.peers());
                 Ok(
-                    removed.map_or(ApplicationTransition::Continue, |(request_id, peer_id)| {
-                        ApplicationTransition::Peers(PeerAsk::Remove {
-                            request_id,
-                            peer_id,
-                        })
+                    removed.map_or(ApplicationTransition::Continue, |(request_id, peer)| {
+                        ApplicationTransition::Peers(
+                            RemovalTarget::One(peer.id.clone(), peer.paired_at).ask(request_id),
+                        )
                     }),
                 )
             }
@@ -12834,7 +12820,7 @@ impl Application {
                     .remove_every(self.state.model.peers());
                 Ok(
                     remove.map_or(ApplicationTransition::Continue, |request_id| {
-                        ApplicationTransition::Peers(PeerAsk::RemoveEvery { request_id })
+                        ApplicationTransition::Peers(RemovalTarget::Every.ask(request_id))
                     }),
                 )
             }
@@ -15308,7 +15294,8 @@ impl Application {
         {
             changed |= self.state.connect_overlay.disarm_removal();
         }
-        if !aims(SemanticCommandId::ServeRemovePeer)
+        if !aims(SemanticCommandId::ServeEndInvite)
+            && !aims(SemanticCommandId::ServeRemovePeer)
             && !aims(SemanticCommandId::ServeRemoveEveryPeer)
         {
             changed |= self.state.serve_overlay.disarm_removal();

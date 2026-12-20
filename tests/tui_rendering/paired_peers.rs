@@ -662,7 +662,7 @@ fn one_peer_is_removed_by_a_key_pressed_twice() {
     let mut application = opened(true, two_peers());
     press_each(&mut application, [KeyCode::Down, KeyCode::Char('x')]);
     assert_says(&application, "Remove “phone”?");
-    assert_says(&application, "it needs a new invite to pair again.");
+    assert_says(&application, "Ordinary sessions remain.");
     assert_says(&application, "x confirm removal");
     // Every other key puts it down, and does nothing else.
     press_each(&mut application, [KeyCode::Char('i')]);
@@ -675,6 +675,7 @@ fn one_peer_is_removed_by_a_key_pressed_twice() {
 
     press_each(&mut application, [KeyCode::Char('x')]);
     let ApplicationTransition::Peers(PeerAsk::Remove {
+        paired_at: _,
         request_id,
         peer_id,
     }) = press(&mut application, KeyCode::Char('x'))
@@ -696,15 +697,16 @@ fn one_peer_is_removed_by_a_key_pressed_twice() {
 /// the second press.
 #[test]
 fn a_removal_armed_is_of_the_peer_it_was_armed_on_wherever_that_moves() {
-    let mut application = opened(true, two_peers());
+    let mut peers = two_peers();
+    let mut application = opened(true, peers.clone());
     press_each(&mut application, [KeyCode::Char('x')]);
     assert_says(&application, "Remove “desk”?");
-    let mut peers = two_peers();
     peers.insert(0, peer("attic", PeerGrantPreset::Operate.grant()));
     deliver_peers(&mut application, peers);
     assert_says(&application, "Remove “desk”?");
     assert_says(&application, "› desk");
     let ApplicationTransition::Peers(PeerAsk::Remove {
+        paired_at: _,
         request_id: _,
         peer_id,
     }) = press(&mut application, KeyCode::Char('x'))
@@ -769,7 +771,7 @@ fn a_removal_is_asked_for_whole_however_short_the_terminal() {
         let text = said(&application, size);
         for wanted in [
             "Remove “machine-07”?",
-            "it needs a new invite to pair again.",
+            "Ordinary sessions remain.",
             "› machine-07",
             "x confirm removal",
             "any other key cancels",
@@ -825,4 +827,21 @@ fn destructive_confirmation_defaults_to_cancel_and_legacy_pause_requires_selecti
     press_each(&mut app, [KeyCode::Enter, KeyCode::Enter, KeyCode::Right]);
     let (_, _, update) = saving(press(&mut app, KeyCode::Enter));
     assert_eq!(update.add_capabilities, vec![PeerCapability::SessionsRead]);
+}
+
+#[test]
+fn ending_an_invite_is_separate_and_a_replacement_needs_fresh_confirmation() {
+    let mut application = opened(true, two_peers());
+    stands(&mut application, 41, InviteState::Standing);
+    press_each(&mut application, [KeyCode::Char('d')]);
+    assert_says(&application, "End invite?");
+    stands(&mut application, 42, InviteState::Standing);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('d')),
+        ApplicationTransition::Continue
+    );
+    assert!(matches!(
+        press(&mut application, KeyCode::Char('d')),
+        ApplicationTransition::Peers(PeerAsk::EndInvite { serial: 42, .. })
+    ));
 }

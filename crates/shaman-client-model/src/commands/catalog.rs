@@ -3237,6 +3237,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeEndInvite,
+        over_issues: OverIssues::Leaves,
+        title: "End invite",
+        reach: SemanticReach::Client,
+        description: "End the standing invite without changing existing access",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeRemovePeer,
         over_issues: OverIssues::Leaves,
         title: "Remove peer",

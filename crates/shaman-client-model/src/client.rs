@@ -2057,6 +2057,11 @@ impl ClientModel {
     }
 }
 impl ClientModel {
+    pub fn report_removal(&mut self, message: String) {
+        self.say(message.clone());
+        self.access_reading.removal_report = Some(message);
+    }
+
     pub fn access_reading(&self) -> &AccessFlow {
         &self.access_reading
     }

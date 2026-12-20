@@ -97,6 +97,7 @@ pub(crate) enum ReturnedTo {
 /// Skill Invocations and Attachments back with its words.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct HistoryEntry {
+    recovery: Option<String>,
     text: String,
     bindings: TextBindings,
 }
@@ -484,6 +485,14 @@ impl Draft {
         self.paste_text(span, pasted.text(), pasted.scope())
     }
 
+    /// Provenance is presentation only and never part of a submitted prompt.
+    pub fn recovery_label(&self) -> Option<&str> {
+        self.history
+            .get(self.history_position?)?
+            .recovery
+            .as_deref()
+    }
+
     /// Recalls the Prompt before the one recalled, or the latest where no walk
     /// has begun, setting the draft aside at the walk's end. Answers the
     /// Attachments the recalled Prompt brings into the draft, or `None` where
@@ -495,6 +504,7 @@ impl Draft {
         let position = self.history_position.map_or_else(
             || {
                 self.history_scratch = Some(HistoryEntry {
+                    recovery: None,
                     text: self.text.clone(),
                     bindings: self.bindings.clone(),
                 });
@@ -593,7 +603,13 @@ impl Draft {
         let in_draft = self.demote_attachments(|_| true);
         let mut elsewhere = Vec::new();
         for entry in self.history.iter_mut().chain(self.history_scratch.as_mut()) {
-            elsewhere.extend(entry.bindings.drop_attachments(|_| true));
+            let lost = entry.bindings.drop_attachments(|_| true);
+            if !lost.is_empty()
+                && let Some(label) = &mut entry.recovery
+            {
+                label.push_str(". Attachments became labels. Reattach them to use them.");
+            }
+            elsewhere.extend(lost);
         }
         LeftBehind {
             in_draft,
@@ -636,6 +652,7 @@ impl Draft {
             self.sent_folded.insert(
                 id,
                 HistoryEntry {
+                    recovery: None,
                     text: text.clone(),
                     bindings: bindings.clone(),
                 },
@@ -698,6 +715,7 @@ impl Draft {
     fn restore_prompt(&mut self, prompt: &InitialPrompt) {
         if !self.text.is_empty() {
             self.push_history(HistoryEntry {
+                recovery: None,
                 text: self.text.clone(),
                 bindings: self.bindings.clone(),
             });
@@ -779,11 +797,13 @@ impl Draft {
         let folded = self.sent_folded.get(&prompt.id).and_then(|sent| {
             let bindings = sent.bindings.folded_over(&sent.text, prompt)?;
             Some(HistoryEntry {
+                recovery: None,
                 text: sent.text.clone(),
                 bindings,
             })
         });
         let mut returned = folded.unwrap_or_else(|| HistoryEntry {
+            recovery: None,
             text: prompt.text.clone(),
             bindings: TextBindings::from_prompt(prompt),
         });
@@ -1005,12 +1025,17 @@ impl Drafts {
             self.drafts.insert(DraftKey::Session(session), recovered);
             return;
         }
+        if let Some(mut scratch) = recovered.history_scratch.take() {
+            scratch.recovery = Some(format!("Recovered draft · {}", session.session_id));
+            recovered.push_history(scratch);
+        }
         recovered.leave_history_navigation();
         if let Some(landing) = self.drafts.remove(&DraftKey::Landing) {
-            for entry in landing.history {
+            for entry in landing.history.into_iter().chain(landing.history_scratch) {
                 recovered.push_history(entry);
             }
             recovered.push_history(HistoryEntry {
+                recovery: Some("Recovered landing draft".into()),
                 text: landing.text,
                 bindings: landing.bindings,
             });
@@ -1052,13 +1077,52 @@ impl Drafts {
             .collect();
     }
 
-    /// Drops every Session draft belonging to `origin`, leaving the Landing
-    /// draft and other Origins intact.
+    /// Salvage unsent work before the name can belong to another machine.
     pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
-        self.drafts.retain(|key, _| {
-            key.session()
+        let Some(name) = origin.remote_name() else {
+            return;
+        };
+        let mut recovered = Vec::new();
+        self.drafts.retain(|key, draft| {
+            if key
+                .session()
                 .is_none_or(|session| session.origin != *origin)
+            {
+                return true;
+            }
+            if let DraftKey::Session(session) = key {
+                let mut save = |mut entry: HistoryEntry| {
+                    if entry.text.is_empty() {
+                        return;
+                    }
+                    let lost = entry.bindings.drop_attachments(|_| true);
+                    entry.bindings.settle_carried_skills();
+                    let warning = if lost.is_empty() {
+                        ""
+                    } else {
+                        ". Attachments became labels. Reattach them to use them."
+                    };
+                    entry.recovery = Some(format!(
+                        "Recovered from {name} · {}{warning}",
+                        session.session_id
+                    ));
+                    recovered.push(entry);
+                };
+                if let Some(scratch) = draft.history_scratch.take() {
+                    save(scratch);
+                }
+                save(HistoryEntry {
+                    text: std::mem::take(&mut draft.text),
+                    bindings: std::mem::take(&mut draft.bindings),
+                    recovery: None,
+                });
+            }
+            false
         });
+        recovered.sort_by(|a, b| a.recovery.cmp(&b.recovery));
+        for entry in recovered {
+            self.draft_mut(DraftKey::Landing).push_history(entry);
+        }
     }
 }
 

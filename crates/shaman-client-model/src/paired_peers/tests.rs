@@ -305,8 +305,7 @@ fn removing_peers_names_them_and_says_what_it_ends() {
     assert_eq!(one.question, "Remove “laptop”?");
     assert_eq!(
         one.effects,
-        "Its connection is cut, whatever its agents have running here is stopped, and it needs a \
-         new invite to pair again."
+        "Its connection is cut. Its delegated agents and their work here are stopped and deleted. Ordinary sessions remain. A standing invite can be used to pair again."
     );
     assert_eq!(one.confirm, "Remove");
 

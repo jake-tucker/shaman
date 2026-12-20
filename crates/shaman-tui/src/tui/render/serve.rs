@@ -151,6 +151,21 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
             width,
             theme.feedback.warning.add_modifier(Modifier::BOLD),
         ));
+        if !overlay.ending_invite()
+            && !overlay.removes_every()
+            && let Some(peer) = selected.and_then(|i| peers.get(i))
+            && let Some(machine) = state
+                .model
+                .machines()
+                .into_iter()
+                .find(|m| m.fingerprint == peer.fingerprint)
+        {
+            said.extend(wrapped_lines(
+                &machine.removal_effects("this machine"),
+                width,
+                theme.feedback.warning,
+            ));
+        }
         said.extend(wrapped_lines(words.effects, width, theme.feedback.warning));
     } else if overlay.is_removing() {
         said.push(Line::styled("Removing…", theme.text.subdued));
@@ -396,6 +411,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
     if armed {
         let confirm = match overlay.removes_every() {
             true => format!("X confirm removing all {}", peers.len()),
+            false if overlay.ending_invite() => "d confirm ending invite".to_owned(),
             false => "x confirm removal".to_owned(),
         };
         return key_lines(
@@ -415,6 +431,10 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (stale, "r regenerate invite"),
         (live, "Ctrl+C copy invite"),
         (live, "q QR code"),
+        (
+            state.model.access_reading().invite.state == shaman_protocol::InviteState::Standing,
+            "d end invite",
+        ),
         (
             overlay.can_open_interactive(state.settings().interactive_pairing),
             "p interactive pairing",

@@ -2211,9 +2211,6 @@ impl RunLoop {
             PairingResult::RemoteRedeemed { request, remote } => {
                 ApplicationEvent::RemoteRedeemed { request, remote }
             }
-            PairingResult::RemoteRemoved { name, result } => {
-                ApplicationEvent::RemoteRemoved { name, result }
-            }
             PairingResult::InviteRedemptionFailed {
                 request,
                 error,

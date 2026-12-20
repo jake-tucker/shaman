@@ -1,5 +1,7 @@
 //! The connecting user's `/connect` command and Pairing surfaces.
 
+use shaman::tui::ServeRequest;
+use shaman_client_model::access::{PeerAnswer, PeerAsk};
 use std::collections::HashSet;
 
 use crate::tui_rendering::support::{
@@ -1411,7 +1413,16 @@ fn studio_picker() -> Application {
     application
 }
 
-fn removal_in_flight() -> Application {
+fn confirm_studio(application: &mut Application) -> ServeRequest {
+    let ApplicationTransition::Peers(PeerAsk::RemoveRemote { request_id, target }) =
+        press(application, KeyCode::Char('x'))
+    else {
+        panic!("expected remote removal")
+    };
+    assert_eq!(target, (&studio_remote()).into());
+    request_id
+}
+fn removal_in_flight() -> (Application, ServeRequest) {
     let mut application = studio_picker();
     press(&mut application, KeyCode::Down);
     assert_eq!(
@@ -1424,16 +1435,13 @@ fn removal_in_flight() -> Application {
             .join("\n")
             .contains("x confirm removal · any other key cancels")
     );
-    assert_eq!(
-        press(&mut application, KeyCode::Char('x')),
-        ApplicationTransition::RemoveRemote("studio".to_owned())
-    );
+    let request_id = confirm_studio(&mut application);
     assert!(
         rendered_application_rows(&application)
             .join("\n")
             .contains("Removing remote…")
     );
-    application
+    (application, request_id)
 }
 
 /// A redemption asked for, and the request it was asked under.
@@ -1802,22 +1810,23 @@ fn pair_opens_invite_entry_without_waiting_for_the_remote_listing() {
 
 #[test]
 fn removing_a_remote_takes_two_presses_and_says_the_remote_answered() {
-    let mut application = removal_in_flight();
+    let (mut application, request_id) = removal_in_flight();
     assert_eq!(
         SemanticCommandId::ConnectRemoveRemote.as_str(),
         "connect.remove"
     );
 
     application
-        .handle_event(ApplicationEvent::RemoteRemoved {
-            name: "studio".to_owned(),
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::RemoteRemoved {
+            request_id,
             result: Ok(RemoteRemoval {
                 name: "studio".to_owned(),
                 acknowledged: true,
             }),
-        })
+        }))
         .expect("settle the removal");
 
+    hear_remotes(&mut application, vec![]);
     let settled = rendered_application_rows(&application).join("\n");
     assert!(settled.contains("Paired remotes"), "{settled}");
     assert!(!settled.contains("studio  Available"), "{settled}");
@@ -1833,35 +1842,36 @@ fn removing_a_remote_takes_two_presses_and_says_the_remote_answered() {
 
 #[test]
 fn a_remote_that_does_not_answer_its_removal_is_forgotten_here_all_the_same() {
-    let mut application = removal_in_flight();
+    let (mut application, request_id) = removal_in_flight();
 
     application
-        .handle_event(ApplicationEvent::RemoteRemoved {
-            name: "studio".to_owned(),
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::RemoteRemoved {
+            request_id,
             result: Ok(RemoteRemoval {
                 name: "studio".to_owned(),
                 acknowledged: false,
             }),
-        })
+        }))
         .expect("settle the unanswered removal");
 
+    hear_remotes(&mut application, vec![]);
     let settled = rendered_application_rows(&application).join("\n");
     assert!(!settled.contains("studio  Available"), "{settled}");
     assert!(
-        settled.contains("Removed studio here; it did not answer"),
+        settled.contains("Removed studio from this machine."),
         "{settled}"
     );
 }
 
 #[test]
 fn a_refused_removal_keeps_the_remote_listed_with_its_error_on_show() {
-    let mut application = removal_in_flight();
+    let (mut application, request_id) = removal_in_flight();
 
     application
-        .handle_event(ApplicationEvent::RemoteRemoved {
-            name: "studio".to_owned(),
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::RemoteRemoved {
+            request_id,
             result: Err("Server refused the removal".to_owned()),
-        })
+        }))
         .expect("settle the refused removal");
 
     let settled = rendered_application_rows(&application).join("\n");
@@ -1918,6 +1928,7 @@ fn moving_the_selection_disarms_a_removal_and_local_can_never_be_removed() {
 #[test]
 fn removing_the_remote_the_outlook_is_turned_toward_turns_back_to_local() {
     let mut application = application_looking_at_studio();
+    hear_remotes(&mut application, vec![studio_remote()]);
     open_connect(&mut application);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
@@ -1926,27 +1937,24 @@ fn removing_the_remote_the_outlook_is_turned_toward_turns_back_to_local() {
         press(&mut application, KeyCode::Char('x')),
         ApplicationTransition::Continue
     );
-    assert_eq!(
-        press(&mut application, KeyCode::Char('x')),
-        ApplicationTransition::RemoveRemote("studio".to_owned())
-    );
+    let request_id = confirm_studio(&mut application);
 
-    assert_eq!(
-        application
-            .handle_event(ApplicationEvent::RemoteRemoved {
-                name: "studio".to_owned(),
-                result: Ok(RemoteRemoval {
-                    name: "studio".to_owned(),
-                    acknowledged: true,
-                }),
-            })
-            .expect("settle the removal of the current outlook"),
+    application
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::RemoteRemoved {
+            request_id,
+            result: Ok(RemoteRemoval {
+                name: "studio".into(),
+                acknowledged: true,
+            }),
+        }))
+        .unwrap();
+    assert!(matches!(
+        hear_remotes(&mut application, vec![]),
         ApplicationTransition::TurnOutlook {
             outlook: Outlook::Local,
-            catalog_origins: HashSet::new(),
+            ..
         }
-    );
-
+    ));
     assert_eq!(
         press(&mut application, KeyCode::Esc),
         ApplicationTransition::Continue
@@ -1976,55 +1984,36 @@ fn removing_the_current_remote_shows_removal_words_regardless_of_arrival_order()
             press(&mut application, KeyCode::Char('x')),
             ApplicationTransition::Continue
         );
-        assert_eq!(
-            press(&mut application, KeyCode::Char('x')),
-            ApplicationTransition::RemoveRemote("studio".to_owned())
-        );
+        let request_id = confirm_studio(&mut application);
 
-        let removal_event = || ApplicationEvent::RemoteRemoved {
-            name: "studio".to_owned(),
-            result: Ok(RemoteRemoval {
-                name: "studio".to_owned(),
-                acknowledged: true,
-            }),
+        let removal_event = || {
+            ApplicationEvent::Peers(PeerAnswer::RemoteRemoved {
+                request_id,
+                result: Ok(RemoteRemoval {
+                    name: "studio".into(),
+                    acknowledged: true,
+                }),
+            })
         };
-
-        if push_first {
+        if !push_first {
             assert_eq!(
-                hear_remotes(&mut application, Vec::new()),
-                ApplicationTransition::TurnOutlook {
-                    outlook: Outlook::Local,
-                    catalog_origins: HashSet::new(),
-                }
-            );
-            assert_eq!(
-                application
-                    .handle_event(removal_event())
-                    .expect("settle the removal response after the push"),
-                ApplicationTransition::ReconcileCatalogOrigins {
-                    catalog_origins: HashSet::new(),
-                    requests: Vec::new(),
-                }
-            );
-        } else {
-            assert_eq!(
-                application
-                    .handle_event(removal_event())
-                    .expect("settle the removal response before the push"),
-                ApplicationTransition::TurnOutlook {
-                    outlook: Outlook::Local,
-                    catalog_origins: HashSet::new(),
-                }
-            );
-            assert_eq!(
-                hear_remotes(&mut application, Vec::new()),
-                ApplicationTransition::ReconcileCatalogOrigins {
-                    catalog_origins: HashSet::new(),
-                    requests: Vec::new(),
-                }
+                application.handle_event(removal_event()).unwrap(),
+                ApplicationTransition::Continue
             );
         }
-
+        assert!(matches!(
+            hear_remotes(&mut application, vec![]),
+            ApplicationTransition::TurnOutlook {
+                outlook: Outlook::Local,
+                ..
+            }
+        ));
+        if push_first {
+            assert_eq!(
+                application.handle_event(removal_event()).unwrap(),
+                ApplicationTransition::Continue
+            );
+        }
         let picker = rendered_application_rows(&application).join("\n");
         assert!(
             picker.contains("Removed studio"),
@@ -3068,4 +3057,27 @@ fn a_collapsed_inline_invite_never_becomes_a_queued_prompt() {
     let shown = rendered_application_rows(&app).join("\n");
     assert!(shown.contains("Open /pair"), "{shown}");
     assert!(!shown.contains("private-value"));
+}
+
+#[test]
+fn a_late_withdrawal_answer_cannot_remove_a_new_machine_with_the_same_name() {
+    let (mut application, request_id) = removal_in_flight();
+    let mut replacement = studio_remote();
+    replacement.fingerprint = "replacement".into();
+    hear_remotes(&mut application, vec![replacement.clone()]);
+    application
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::RemoteRemoved {
+            request_id,
+            result: Ok(RemoteRemoval {
+                name: "studio".into(),
+                acknowledged: false,
+            }),
+        }))
+        .unwrap();
+    assert_eq!(
+        application.client_model().remotes().listed(),
+        &[replacement]
+    );
+    let picker = rendered_application_rows(&application).join("\n");
+    assert!(picker.contains("studio  Available"), "{picker}");
 }

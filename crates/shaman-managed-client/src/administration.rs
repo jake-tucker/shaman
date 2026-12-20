@@ -458,6 +458,22 @@ impl Administration {
         decode_api_response(response, "Remote network sharing update").await
     }
 
+    pub async fn remove_reviewed_peer(
+        &self,
+        peer_id: &str,
+        paired_at: Option<shaman_protocol::SessionTimestamp>,
+    ) -> Result<()> {
+        let response = self
+            .send_with_query(
+                reqwest::Method::DELETE,
+                &["pairing", "peers", peer_id],
+                Some(&[("paired_at", paired_at.map_or(0, |stamp| stamp.0))]),
+                None::<&()>,
+            )
+            .await?;
+        decode_empty_api_response(response, "Peer removal").await
+    }
+
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {
         let response = self
             .send(
@@ -478,6 +494,33 @@ impl Administration {
             .await
             .context("send the removal of every Peer")?;
         decode_api_response(response, "removal of every Peer").await
+    }
+
+    pub async fn end_invite(&self, serial: u64) -> Result<()> {
+        let response = self
+            .send(
+                reqwest::Method::DELETE,
+                &["pairing", "invites", &serial.to_string()],
+                None::<&()>,
+            )
+            .await?;
+        decode_empty_api_response(response, "End invite").await
+    }
+
+    pub async fn remove_reviewed_remote(
+        &self,
+        name: &str,
+        fingerprint: &str,
+    ) -> Result<RemoteRemoval> {
+        let response = self
+            .send_with_query(
+                reqwest::Method::DELETE,
+                &["pairing", "remotes", name],
+                Some(&[("fingerprint", fingerprint)]),
+                None::<&()>,
+            )
+            .await?;
+        decode_api_response(response, "Remote removal").await
     }
 
     pub async fn remove_remote(&self, name: &str) -> Result<RemoteRemoval> {

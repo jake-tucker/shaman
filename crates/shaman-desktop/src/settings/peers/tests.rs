@@ -349,6 +349,7 @@ fn removing_a_peer_asks_first_with_the_keys_on_cancel() {
     let asked_for = requests(&mut replies);
     let [
         PeersRequest::Remove {
+            paired_at: _,
             request_id,
             peer_id,
         },
@@ -1462,5 +1463,179 @@ fn paused_without_saved_terms_requires_a_choice() {
     press(&mut rt, SAVE_KEY);
     assert!(
         matches!(requests(&mut replies).as_slice(), [PeersRequest::Update { request, .. }] if request.add_capabilities == [PeerCapability::SessionsRead])
+    );
+}
+
+#[test]
+fn removal_scenes_name_the_reviewed_direction_and_invite() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-remote-removal");
+    settled(&mut rt);
+    let effects = text_of(&rt, removal::EFFECTS_KEY);
+    assert!(
+        effects.contains("loses access to studio") && effects.contains("keeps access"),
+        "{effects}"
+    );
+    crate::testing::pose(&mut rt, "settings-end-invite");
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, removal::PROMPT_KEY), "End invite?");
+}
+
+#[test]
+fn remote_removal_starts_on_cancel_and_rejects_a_reused_name() {
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
+    let remote = fixtures::remote(
+        "studio",
+        &laptop().fingerprint,
+        shaman_protocol::RemoteStatus::Unavailable,
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+    let key = super::super::serving::remote_part_key("studio", "remove");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.clone()));
+    settled(&mut rt);
+    press(&mut rt, &key);
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some(removal::CANCEL_KEY));
+    press(&mut rt, removal::CANCEL_KEY);
+    settled(&mut rt);
+    assert!(requests(&mut replies).is_empty());
+    press(&mut rt, &key);
+    settled(&mut rt);
+    let replacement = fixtures::remote(
+        "studio",
+        &phone().fingerprint,
+        shaman_protocol::RemoteStatus::Unavailable,
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(vec![replacement])));
+    settled(&mut rt);
+    assert!(find(&rt, removal::DIALOG_KEY).is_none());
+    assert!(requests(&mut replies).is_empty());
+}
+
+#[test]
+fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
+    use shaman::tui::{Application, ApplicationEvent, CommandId, SemanticCommandId as Id};
+    use shaman_client_model::draft::DraftKey;
+    use shaman_protocol::{Outlook, RemoteStatus};
+
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
+    let remote = fixtures::remote("studio", &laptop().fingerprint, RemoteStatus::Available);
+    let mut terminal = Application::default();
+    let mut deliver = |event| {
+        terminal
+            .handle_event(ApplicationEvent::Managed(event))
+            .unwrap();
+    };
+    deliver(ManagedEvent::Peers(vec![laptop()]));
+    deliver(ManagedEvent::Remotes(vec![remote.clone()]));
+    deliver(ManagedEvent::IdentityStanding(
+        shaman_protocol::IdentityStanding {
+            backing: shaman_protocol::IdentityBacking::None,
+            allow_software: None,
+            release_build: false,
+            blast_radius: Default::default(),
+            startup_serving_blocked: None,
+            runtime_permanent_failure: None,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
+        },
+    ));
+    let command = |id| ApplicationEvent::Command(CommandId::InvokeSemantic(id));
+    terminal.handle_event(command(Id::ConnectOpen)).unwrap();
+    terminal
+        .handle_event(ApplicationEvent::RemotesListed(vec![remote.clone()]))
+        .unwrap();
+    terminal.handle_event(command(Id::ConnectNext)).unwrap();
+    terminal.handle_event(command(Id::OutlookSelect)).unwrap();
+    let origin = Outlook::Remote("studio".into());
+    assert_eq!(terminal.client_model().outlook(), &origin);
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+    rt.update(|w, _| fixtures::turned(w, origin.clone()));
+    for label in ["landing", "background", "open"] {
+        if label != "landing" {
+            let snapshot = fixtures::snapshot(&fixtures::session(), label);
+            terminal
+                .handle_event(ApplicationEvent::SessionAttached(snapshot.clone()))
+                .unwrap();
+            rt.update(|w, _| fixtures::open(w, snapshot));
+        }
+        terminal
+            .handle_event(ApplicationEvent::Command(CommandId::InsertText(format!(
+                "terminal {label}"
+            ))))
+            .unwrap();
+        rt.update(|w, _| {
+            let key = w.model.draft_in_view();
+            w.model
+                .drafts_mut()
+                .draft_mut(key)
+                .replace(0..0, &format!("desktop {label}"))
+                .unwrap();
+        });
+    }
+    let _ = asked(&mut replies);
+    terminal
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![])))
+        .unwrap();
+    land(&mut rt, server(ManagedEvent::Remotes(vec![])));
+    for (model, writer) in [
+        (rt.state.model.as_ref(), "desktop"),
+        (terminal.client_model(), "terminal"),
+    ] {
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.peers().len(), 1);
+        let mut draft = model.drafts().get(&DraftKey::Landing).unwrap().clone();
+        assert_eq!(draft.text(), format!("{writer} open"));
+        draft.recall_previous().unwrap();
+        assert_eq!(draft.text(), format!("{writer} background"));
+        assert!(draft.recovery_label().unwrap().contains("studio"));
+        draft.recall_previous().unwrap();
+        assert_eq!(draft.text(), format!("{writer} landing"));
+    }
+    assert!(requests(&mut replies).is_empty());
+}
+
+#[test]
+fn an_offline_removal_reports_unconfirmed_cleanup_after_the_listing_arrives() {
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
+    let remote = fixtures::remote(
+        "studio",
+        &laptop().fingerprint,
+        shaman_protocol::RemoteStatus::Unavailable,
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
+    let key = super::super::serving::remote_part_key("studio", "remove");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.clone()));
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+    press(&mut rt, &key);
+    settled(&mut rt);
+    press(&mut rt, removal::CONFIRM_KEY);
+    let asks = requests(&mut replies);
+    let [PeersRequest::RemoveRemote { request_id, target }] = asks.as_slice() else {
+        panic!("{asks:?}")
+    };
+    assert_eq!(target.fingerprint, remote.fingerprint);
+    land(&mut rt, server(ManagedEvent::Remotes(vec![])));
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::RemoteRemoved {
+            request_id: *request_id,
+            result: Ok(shaman_protocol::RemoteRemoval {
+                name: "studio".into(),
+                acknowledged: false,
+            }),
+        }),
+    );
+    settled(&mut rt);
+    assert!(find(&rt, removal::DIALOG_KEY).is_none());
+    assert_eq!(rt.state.model.peers(), &[laptop()]);
+    let message = text_of(&rt, "settings-peers-removal-report");
+    assert!(
+        message.contains("may still allow") && message.contains("delegated work"),
+        "{message}"
     );
 }

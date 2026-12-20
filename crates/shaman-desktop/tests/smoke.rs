@@ -130,6 +130,8 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-connection-details",
         "settings-remote-edit",
         "settings-remote-invalid",
+        "settings-remote-removal",
+        "settings-end-invite",
         "settings-relays",
         "settings-relay-pinned",
         "settings-relay-expired",

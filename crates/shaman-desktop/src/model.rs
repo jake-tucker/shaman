@@ -973,6 +973,7 @@ impl Window {
             let action = self.settings.identity.step.ready(notice);
             self.advance_identity(action);
         }
+        self.reconcile_removal();
         if peers_told {
             self.peers_told(tx);
         }

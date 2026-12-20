@@ -276,8 +276,9 @@ struct PeersView {
 /// Which Peers a removal ends the Pairings of.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Removal {
+    Invite(u64),
     /// The Peer by this id.
-    One(String),
+    One(String, Option<shaman_protocol::SessionTimestamp>),
     /// Every one of these, by their ids, which is every Peer there is.
     Every(Vec<String>),
 }
@@ -370,7 +371,10 @@ pub(super) enum ServeInputMode {
     /// The view of the Peers.
     Peers,
     /// The view, with one Peer's removal armed, or every Peer's.
-    RemovalArmed { every: bool },
+    RemovalArmed {
+        every: bool,
+    },
+    EndInviteArmed,
     /// The Invite drawn as a QR code.
     QrCode,
     /// Typing the `L -> D` verification code during interactive pairing.
@@ -1151,7 +1155,7 @@ impl ServeOverlay {
         )
     }
 
-    fn issue(&mut self) -> ServeRequest {
+    pub(super) fn issue(&mut self) -> ServeRequest {
         self.last_request += 1;
         ServeRequest(self.last_request)
     }
@@ -1212,6 +1216,7 @@ impl ServeOverlay {
                 }
             }
             ServeOverlayState::Viewing(_) if self.qr_code().is_some() => ServeInputMode::QrCode,
+            ServeOverlayState::Viewing(_) if self.ending_invite() => ServeInputMode::EndInviteArmed,
             ServeOverlayState::Viewing(view) if view.armed.is_some() => {
                 ServeInputMode::RemovalArmed {
                     every: self.removes_every(),
@@ -2350,6 +2355,9 @@ impl ServeOverlay {
     /// Redeemed, it closes a QR code shown on the overlay, with the keys on the
     /// Peer that paired.
     pub(super) fn hear_invite_standing(&mut self, standing: &InviteStanding) {
+        if self.view().is_some_and(|v| matches!(v.armed, Some(Removal::Invite(serial)) if serial != standing.serial || standing.state != InviteState::Standing)) {
+            self.disarm_removal();
+        }
         let open = self.is_open();
         let Some(shown) = &mut self.invite else {
             return;
@@ -2484,13 +2492,17 @@ impl ServeOverlay {
     /// Ending a Pairing is asked for twice, as it is for a Remote: the first
     /// press arms the removal of the Peer among `peers` the keys are on, and
     /// only the second performs it.
-    pub(super) fn remove_selected(&mut self, peers: &[Peer]) -> Option<(ServeRequest, String)> {
+    pub(super) fn remove_selected<'a>(
+        &mut self,
+        peers: &'a [Peer],
+    ) -> Option<(ServeRequest, &'a Peer)> {
         let view = self.view_mut()?;
-        let peer_id = peers[view.focused(peers)?].id.clone();
+        let peer = &peers[view.focused(peers)?];
+        let peer_id = peer.id.clone();
         // The keys stay on it however the Peers move before the second press.
         view.focus = Some(peer_id.clone());
-        self.press_removal(Removal::One(peer_id.clone()))
-            .map(|request| (request, peer_id))
+        self.press_removal(Removal::One(peer_id, peer.paired_at))
+            .map(|request| (request, peer))
     }
 
     /// The same for every one of `peers`, answering whether to.
@@ -2503,6 +2515,15 @@ impl ServeOverlay {
     }
 
     /// Arms `removal`, or answers to perform it where it is armed already.
+    pub(super) fn ending_invite(&self) -> bool {
+        self.view()
+            .is_some_and(|v| matches!(v.armed, Some(Removal::Invite(_))))
+    }
+
+    pub(super) fn end_invite(&mut self, serial: u64) -> Option<ServeRequest> {
+        self.press_removal(Removal::Invite(serial))
+    }
+
     fn press_removal(&mut self, removal: Removal) -> Option<ServeRequest> {
         let view = self
             .view_mut()
@@ -2528,7 +2549,8 @@ impl ServeOverlay {
     /// What asks for the armed removal's second press, where one is armed.
     pub(super) fn removal_asked(&self, peers: &[Peer]) -> Option<RemovalWords> {
         match self.view()?.armed.as_ref()? {
-            Removal::One(id) => peers
+            Removal::Invite(_) => Some(RemovalWords::invite()),
+            Removal::One(id, _) => peers
                 .iter()
                 .find(|peer| &peer.id == id)
                 .map(RemovalWords::of),
@@ -2563,7 +2585,10 @@ impl ServeOverlay {
             return;
         };
         let stands = match &view.armed {
-            Some(Removal::One(id)) => lists(id),
+            Some(Removal::Invite(_)) => true,
+            Some(Removal::One(id, stamp)) => {
+                peers.iter().any(|p| p.id == *id && p.paired_at == *stamp)
+            }
             Some(Removal::Every(every)) => {
                 every.len() == peers.len() && every.iter().all(|id| lists(id))
             }

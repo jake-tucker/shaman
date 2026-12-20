@@ -4820,7 +4820,28 @@ async fn set_remote_icon(
     }
 }
 
+async fn end_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(serial): AxumPath<u64>,
+) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if state.serving.end_invite(serial) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::CONFLICT.into_response()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteReview {
+    fingerprint: Option<String>,
+}
+
 async fn remove_remote(
+    Query(review): Query<RemoteReview>,
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
@@ -4834,21 +4855,37 @@ async fn remove_remote(
     // Windows's channel-local WSL distro record while preserving the Linux
     // binary, Sessions/DB, identity key, WSL listener state, and reverse
     // `WSL2 -> Windows` Pairing.
-    match state.serving.redeemer().remove_remote(&name).await {
-        Ok(removal) => {
-            if let Err(error) = state.wsl.on_remote_removed(&name).await {
-                tracing::warn!(
-                    remote = %name,
-                    "could not clear WSL distro record after remote removal: {error:#}"
-                );
+    // Once accepted, finish withdrawal and local cleanup even if the client closes.
+    let outcome = tokio::spawn(async move {
+        match state
+            .serving
+            .redeemer()
+            .remove_reviewed_remote(&name, review.fingerprint.as_deref())
+            .await
+        {
+            Ok(removal) => {
+                if let Err(error) = state.wsl.on_remote_removed(&name).await {
+                    tracing::warn!(
+                        remote = %name,
+                        "could not clear WSL distro record after remote removal: {error:#}"
+                    );
+                }
+                Json(removal).into_response()
             }
-            Json(removal).into_response()
+            Err(error) => pairing_error_response(error),
         }
-        Err(error) => pairing_error_response(error),
-    }
+    })
+    .await;
+    outcome.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct PeerReview {
+    paired_at: Option<u64>,
 }
 
 async fn remove_peer(
+    Query(review): Query<PeerReview>,
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(peer_id): AxumPath<String>,
@@ -4856,7 +4893,10 @@ async fn remove_peer(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match state.serving.remove_peer(&peer_id) {
+    match state
+        .serving
+        .remove_reviewed_peer(&peer_id, review.paired_at)
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => pairing_error_response(error),
     }
@@ -5208,6 +5248,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .get("/v1/session-events", session_catalog_events)
         .post("/v1/settings", mutate_setting)
         .post("/v1/pairing/invites", issue_invite)
+        .delete("/v1/pairing/invites/{serial}", end_invite)
         .post("/v1/pairing/invites/preview", preview_invite)
         .post("/v1/pairing/invites/prepare", prepare_invite)
         .get("/v1/pairing/remotes", list_remotes)

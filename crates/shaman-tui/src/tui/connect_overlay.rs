@@ -149,6 +149,7 @@ enum ConnectOverlayState {
         note: Option<PickerNote>,
     },
     Removing {
+        request: super::ServeRequest,
         selected: usize,
     },
     /// An offer the Server holds being accepted, its Remote being named.
@@ -690,7 +691,7 @@ impl ConnectOverlay {
                     *armed = false;
                 }
             }
-            ConnectOverlayState::Removing { selected } => {
+            ConnectOverlayState::Removing { selected, .. } => {
                 let last = self.offers.rows(&self.known_remotes).last();
                 *selected = (*selected).min(last);
             }
@@ -1581,7 +1582,10 @@ impl ConnectOverlay {
     /// Ending a Pairing is asked for twice: the first press arms the selected
     /// Remote's removal and only the second performs it. Local is the one row
     /// no press removes.
-    pub(super) fn remove_remote(&mut self) -> Option<String> {
+    pub(super) fn remove_remote(
+        &mut self,
+        request: super::ServeRequest,
+    ) -> Option<shaman_client_model::access::RemoteTarget> {
         let ConnectOverlayState::RemotePicker {
             selected, armed, ..
         } = &self.state
@@ -1592,7 +1596,7 @@ impl ConnectOverlay {
         let name = selected
             .checked_sub(1)
             .and_then(|index| self.known_remotes.get(index))
-            .map(|remote| remote.name.clone());
+            .map(shaman_client_model::access::RemoteTarget::from);
         let Some(name) = name else {
             self.disarm_removal();
             return None;
@@ -1605,7 +1609,7 @@ impl ConnectOverlay {
             };
             return None;
         }
-        self.state = ConnectOverlayState::Removing { selected };
+        self.state = ConnectOverlayState::Removing { selected, request };
         Some(name)
     }
 
@@ -1620,25 +1624,24 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn remote_removed(&mut self, name: &str, acknowledged: bool) {
-        self.known_names.retain(|known| known != name);
-        self.known_remotes.retain(|remote| remote.name != name);
-        self.remote_statuses.remove(name);
-        self.settle_removal(PickerNote {
-            text: if acknowledged {
-                format!("Removed {name}")
-            } else {
-                format!("Removed {name} here; it did not answer")
+    /// The response settles only this review. The ordered listing owns the
+    /// removal, including when a new pairing already has the same name.
+    pub(super) fn removal_answered(
+        &mut self,
+        request_id: super::ServeRequest,
+        result: Result<shaman_protocol::RemoteRemoval, String>,
+    ) {
+        if !matches!(self.state,ConnectOverlayState::Removing{request,..} if request==request_id) {
+            return;
+        }
+        let note = match result {
+            Ok(removed) => PickerNote {
+                text: shaman_client_model::access::removal_outcome(&removed),
+                failed: false,
             },
-            failed: false,
-        });
-    }
-
-    pub(super) fn removal_failed(&mut self, error: String) {
-        self.settle_removal(PickerNote {
-            text: error,
-            failed: true,
-        });
+            Err(text) => PickerNote { text, failed: true },
+        };
+        self.settle_removal(note);
     }
 
     fn settle_removal(&mut self, note: PickerNote) {
