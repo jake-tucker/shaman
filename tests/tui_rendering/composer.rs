@@ -3924,3 +3924,69 @@ fn the_frame_itself_does_not_change_as_the_caret_blinks() {
     clock.store(HALF_A_BLINK, Ordering::Relaxed);
     assert_eq!(rendered_application_buffer(&application, 80, 15), lit);
 }
+
+#[test]
+fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
+    use shaman::protocol::{
+        ModelAvailability, ModelCatalog, ProviderCatalogStatus, ProviderModelCatalog,
+    };
+    let workspace = workspace_dir();
+    let mut app = Application::new(workspace.path(), Default::default());
+    app.handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
+        ready_health(Uuid::new_v4(), 42).with_landing_agent_selection(Some(AgentSelection {
+            provider: ProviderId::new("codex"),
+            model: ModelId::new("gpt-fixture"),
+            options: vec![],
+        })),
+    )))
+    .unwrap();
+    let catalog = ModelCatalog {
+        providers: vec![ProviderModelCatalog {
+            provider: ProviderId::new("copilot"),
+            display_name: "Copilot".into(),
+            models: vec![crate::tui_rendering::support::model_descriptor(
+                "copilot",
+                "opus-4",
+                "Opus 4",
+                true,
+                ModelAvailability::Available,
+            )],
+            status: ProviderCatalogStatus::Fresh,
+            kind: None,
+            capabilities: None,
+            approval_posture: None,
+        }],
+    };
+    app.handle_event(ApplicationEvent::Command(CommandId::InsertText(
+        "Ask &copilot/op".into(),
+    )))
+    .unwrap();
+    app.handle_event(ApplicationEvent::Managed(ManagedEvent::ModelCatalog(
+        catalog,
+    )))
+    .unwrap();
+    let list = rendered_application_rows(&app).join("\n");
+    assert!(
+        list.contains(" Models ") && list.contains("Opus 4") && list.contains("local"),
+        "{list}"
+    );
+    for command in [
+        CommandId::ConfirmSelectedCompletion,
+        CommandId::DeleteBackward,
+        CommandId::DeleteBackward,
+        CommandId::InsertText("&opu".into()),
+        CommandId::ConfirmSelectedCompletion,
+        CommandId::InsertText("please".into()),
+    ] {
+        app.handle_event(ApplicationEvent::Command(command))
+            .unwrap();
+    }
+    let ApplicationTransition::CreateSession(created) = app
+        .handle_event(ApplicationEvent::Command(CommandId::SubmitSteer))
+        .unwrap()
+    else {
+        panic!("expected a prompt")
+    };
+    assert_eq!(created.prompt.text, "Ask model:copilot/opus-4 please");
+    assert!(created.prompt.skill_invocations.is_empty());
+}

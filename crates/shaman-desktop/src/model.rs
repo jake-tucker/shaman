@@ -1256,7 +1256,18 @@ impl Window {
     /// as one that runs on past a Session left may send, it passes over, asking nothing. A claim it lets go of, however
     /// it ended, sends the Landing back where it stood before the claim moved it, as `worktree.afterCreation` says.
     pub(crate) fn apply(&mut self, event: ClientEvent) -> Applied {
+        let refresh_models = self.composer_completion.completing_model()
+            && match &event {
+                ClientEvent::Catalog { event, .. } | ClientEvent::Lifecycle { event, .. } => {
+                    event.changes_model_mentions()
+                }
+                ClientEvent::GraceElapsed(_) | ClientEvent::OriginGone(_) => true,
+                _ => false,
+            };
         let applied = self.model.apply(event).unwrap_or_default();
+        if refresh_models {
+            self.sync_composer_completion_only();
+        }
         if applied.released.is_some() {
             self.model.return_landing();
         }
@@ -1597,6 +1608,7 @@ impl Window {
         for (span, paste) in pill_pastes {
             draft.bind_paste_in(span, paste.label, paste.text, paste.scope);
         }
+        crate::composer::completion::sync_model_marks(&mut self.composer, draft);
         self.composing = Some(key);
         self.reconcile_uploading_pills();
         self.sync_composer_skills_and_completion();

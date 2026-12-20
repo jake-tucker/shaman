@@ -37,6 +37,8 @@ pub struct TextBinding {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum BindingKind {
     Reference(shaman_protocol::ComposerReference),
+    /// A model mention derives entirely from its text, including after recall.
+    ModelMention,
     /// A Skill Invocation, standing in the text as `$skill-name`.
     Skill(skill::BoundSkill),
     /// An uploaded Attachment, standing in the text as its label.
@@ -51,6 +53,7 @@ impl BindingKind {
     /// span is bound to.
     fn is_written_as(&self, text: &str) -> bool {
         match self {
+            Self::ModelMention => crate::model_mention::reference_len(text) == Some(text.len()),
             Self::Skill(skill) => skill.is_written_as(text),
             Self::Reference(target) => target.matches_marker(text),
             Self::Attachment(attachment) => attachment.is_written_as(text),
@@ -64,7 +67,7 @@ impl BindingKind {
     fn is_unit(&self) -> bool {
         match self {
             Self::Skill(_) => false,
-            Self::Attachment(_) | Self::Paste(_) | Self::Reference(_) => true,
+            Self::Attachment(_) | Self::Paste(_) | Self::Reference(_) | Self::ModelMention => true,
         }
     }
 }
@@ -79,21 +82,30 @@ impl TextBinding {
     fn skill(&self) -> Option<(&Range<usize>, &skill::BoundSkill)> {
         match &self.kind {
             BindingKind::Skill(skill) => Some((&self.span, skill)),
-            BindingKind::Attachment(_) | BindingKind::Paste(_) | BindingKind::Reference(_) => None,
+            BindingKind::Attachment(_)
+            | BindingKind::Paste(_)
+            | BindingKind::Reference(_)
+            | BindingKind::ModelMention => None,
         }
     }
 
     fn skill_mut(&mut self) -> Option<(&Range<usize>, &mut skill::BoundSkill)> {
         match &mut self.kind {
             BindingKind::Skill(skill) => Some((&self.span, skill)),
-            BindingKind::Attachment(_) | BindingKind::Paste(_) | BindingKind::Reference(_) => None,
+            BindingKind::Attachment(_)
+            | BindingKind::Paste(_)
+            | BindingKind::Reference(_)
+            | BindingKind::ModelMention => None,
         }
     }
 
     fn attachment(&self) -> Option<(&Range<usize>, &attachment::BoundAttachment)> {
         match &self.kind {
             BindingKind::Attachment(attachment) => Some((&self.span, attachment)),
-            BindingKind::Skill(_) | BindingKind::Paste(_) | BindingKind::Reference(_) => None,
+            BindingKind::Skill(_)
+            | BindingKind::Paste(_)
+            | BindingKind::Reference(_)
+            | BindingKind::ModelMention => None,
         }
     }
 }
@@ -106,6 +118,7 @@ impl TextBindings {
     /// The bindings a Prompt carries beside its text.
     pub fn from_prompt(prompt: &InitialPrompt) -> Self {
         Self::from_lists(
+            &prompt.text,
             &prompt.skill_invocations,
             &prompt.attachments,
             &prompt.references,
@@ -115,6 +128,7 @@ impl TextBindings {
     /// The bindings a Message carries beside its content.
     pub fn from_message(message: &Message) -> Self {
         Self::from_lists(
+            &message.content,
             &message.skill_invocations,
             &message.attachments,
             &message.references,
@@ -122,6 +136,7 @@ impl TextBindings {
     }
 
     fn from_lists(
+        text: &str,
         skill_invocations: &[SkillInvocation],
         attachments: &[AttachmentBinding],
         references: &[shaman_protocol::ReferenceBinding],
@@ -136,7 +151,26 @@ impl TextBindings {
             }))
             .collect::<Vec<_>>();
         bindings.sort_by_key(|binding| binding.span.start);
-        Self(bindings)
+        let mut result = Self(bindings);
+        result.read_model_mentions(text);
+        result
+    }
+
+    /// Re-read the whole draft because editing a code delimiter can change
+    /// which references are prose well beyond the edit.
+    pub(crate) fn read_model_mentions(&mut self, text: &str) {
+        self.0.retain(|b| b.kind != BindingKind::ModelMention);
+        let mut mentions = crate::model_mention::spans(text)
+            .filter(|span| !self.overlaps(span))
+            .map(|span| TextBinding {
+                span,
+                kind: BindingKind::ModelMention,
+            })
+            .collect::<Vec<_>>();
+        if !mentions.is_empty() {
+            self.0.append(&mut mentions);
+            self.0.sort_by_key(|b| b.span.start);
+        }
     }
 
     /// The Prompt a draft of `text` bound as these are is sent as: its

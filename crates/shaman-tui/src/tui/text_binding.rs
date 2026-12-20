@@ -19,9 +19,11 @@ pub(super) trait BindingStyle {
 impl BindingStyle for BindingKind {
     fn style(&self, theme: &Theme) -> Style {
         match self {
-            Self::Skill(_) | Self::Attachment(_) | Self::Paste(_) | Self::Reference(_) => {
-                theme.accent.primary
-            }
+            Self::Skill(_)
+            | Self::Attachment(_)
+            | Self::Paste(_)
+            | Self::Reference(_)
+            | Self::ModelMention => theme.accent.primary,
         }
     }
 }

@@ -87,6 +87,7 @@ pub mod listing;
 pub mod matching;
 pub mod mermaid;
 pub mod metrics;
+pub mod model_mention;
 pub mod model_picker;
 pub mod moves;
 pub mod network_sharing;

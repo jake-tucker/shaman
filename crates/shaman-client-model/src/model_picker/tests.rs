@@ -2288,3 +2288,36 @@ fn setting_mode_rows_mark_setting_pin_and_selection_readings_resolve_against_loc
         .collect();
     assert_eq!(current_models, vec![model.id.as_str()]);
 }
+
+#[test]
+fn model_mentions_keep_provider_identity_and_highlight_as_machines_answer() {
+    use crate::events::ManagedEvent;
+    let mut client = fixtures::model();
+    fixtures::own_lifecycle(
+        &mut client,
+        ManagedEvent::Remotes(vec![fixtures::paired("desk", "a")]),
+    );
+    let mut catalog = fresh_all_providers_catalog(None, None, None);
+    let mut gpt = codex_model();
+    gpt.provider = ProviderId::new("copilot");
+    catalog.providers[2].models.push(gpt);
+    fixtures::catalog(
+        &mut client,
+        &Outlook::Remote("desk".into()),
+        ManagedEvent::ModelCatalog(catalog.clone()),
+    );
+    let rows = client.model_mentions("copilot/gpt54", None);
+    assert_eq!(rows.offered.len(), 1);
+    assert_eq!(rows.offered[0].reference(), "model:copilot/gpt-5.4");
+    let selected = &rows.offered[0].key;
+    catalog.providers[2].models[1].availability = ModelAvailability::Unavailable;
+    fixtures::own_lifecycle(&mut client, ManagedEvent::ModelCatalog(catalog));
+    let rows = client.model_mentions("gpt54", Some(selected));
+    assert_eq!(rows.offered.len(), 2);
+    assert_eq!(rows.offered[0].reference(), "model:codex/gpt-5.4");
+    assert_eq!(rows.offered[0].machines, ["local", "desk"]);
+    assert_eq!(rows.offered[rows.selected].machines, ["desk"]);
+    assert_eq!(rows.selected, 1);
+    fixtures::own_lifecycle(&mut client, ManagedEvent::Remotes(vec![]));
+    assert_eq!(client.model_mentions("gpt54", None).offered.len(), 1);
+}

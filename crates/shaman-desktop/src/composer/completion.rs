@@ -33,6 +33,10 @@ use shaman_client_model::completion::{
     skill_completion, skill_trigger, slash_trigger,
 };
 use shaman_client_model::text_binding::BindingKind;
+use shaman_client_model::{
+    client::ClientModel,
+    model_mention::{self, MentionCandidate},
+};
 use shaman_protocol::{
     AttachmentId, ClientKind, ComposerReference, Outlook, SkillCatalog, SkillCatalogCapabilities,
     SkillCatalogRequest, SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation, TextSpan,
@@ -56,6 +60,45 @@ const LIST_PAD: f32 = 4.0;
 
 /// Prefix for Skill Invocation pill IDs carried by Rune's `Mark::Pill`.
 const SKILL_PILL_PREFIX: &str = "skill:";
+const MODEL_PILL_PREFIX: &str = "model:";
+
+fn model_pill_id(start: usize) -> String {
+    format!("{MODEL_PILL_PREFIX}{start}")
+}
+
+fn model_mark(span: &Range<usize>) -> MarkRange {
+    MarkRange {
+        start: span.start,
+        end: span.end,
+        mark: Mark::Pill(model_pill_id(span.start)),
+    }
+}
+
+/// Rune keeps the other pills by identity through undo. A model mention
+/// is recoverable from text alone, including on paste and typed edits.
+pub(crate) fn sync_model_marks(
+    edit: &mut rune::TextEdit,
+    draft: &shaman_client_model::draft::Draft,
+) {
+    let mentions = || {
+        draft
+            .bindings()
+            .iter()
+            .filter(|b| b.kind == BindingKind::ModelMention)
+            .map(|b| &b.span)
+    };
+    let present = edit
+        .pills()
+        .filter(|(_, id)| id.starts_with(MODEL_PILL_PREFIX));
+    if present.map(|(span, _)| span).eq(mentions().cloned()) {
+        return;
+    }
+    let mut marks = edit.marks().to_vec();
+    marks.retain(|m| !matches!(&m.mark, Mark::Pill(id) if id.starts_with(MODEL_PILL_PREFIX)));
+    marks.extend(mentions().map(model_mark));
+    marks.sort_by_key(|m| m.start);
+    edit.set_marks(marks);
+}
 /// Prefix for Attachment pill IDs carried by Rune's `Mark::Pill`.
 const ATTACHMENT_PILL_PREFIX: &str = "attach:";
 /// Prefix for Collapsed Paste pill IDs carried by Rune's `Mark::Pill`.
@@ -77,6 +120,7 @@ pub(crate) enum CompletionKind {
     Commands,
     Skills,
     References,
+    Models,
 }
 
 /// The matched token being completed and the byte span a chosen item replaces.
@@ -92,6 +136,7 @@ pub(crate) enum CompletionCandidate {
     Command(SemanticCommandId),
     Skill(SkillDescriptor),
     Reference(ComposerReference),
+    Model(MentionCandidate),
 }
 
 /// What confirming the selected completion asks the window to do.
@@ -101,6 +146,10 @@ pub(crate) enum CompletionConfirmation {
     InsertReference {
         replacement: Range<usize>,
         target: ComposerReference,
+    },
+    InsertModel {
+        replacement: Range<usize>,
+        reference: String,
     },
     InsertSkill {
         replacement: Range<usize>,
@@ -132,6 +181,10 @@ impl CompletionMode {
 
     fn confirmation(&self) -> Option<CompletionConfirmation> {
         match self.candidates.get(self.selected)? {
+            CompletionCandidate::Model(item) => Some(CompletionConfirmation::InsertModel {
+                replacement: self.trigger.replacement.clone(),
+                reference: item.reference(),
+            }),
             CompletionCandidate::Command(id) => Some(CompletionConfirmation::InvokeCommand(*id)),
             CompletionCandidate::Reference(target) => {
                 Some(CompletionConfirmation::InsertReference {
@@ -149,6 +202,7 @@ impl CompletionMode {
     fn active_row_key(&self) -> Option<String> {
         match self.candidates.get(self.selected)? {
             CompletionCandidate::Command(id) => Some(command_row_key(*id)),
+            CompletionCandidate::Model(item) => Some(model_row_key(item)),
             CompletionCandidate::Skill(skill) => Some(skill_row_key(&skill.id)),
             CompletionCandidate::Reference(target) => Some(reference_row_key(target)),
         }
@@ -201,6 +255,56 @@ impl ComposerCompletion {
         self.mode
             .as_ref()
             .is_some_and(|mode| mode.kind == CompletionKind::Skills)
+    }
+
+    pub(crate) fn completing_model(&self) -> bool {
+        self.mode
+            .as_ref()
+            .is_some_and(|mode| mode.kind == CompletionKind::Models)
+    }
+
+    fn sync_model(&mut self, model: &ClientModel, text: &str, cursor: usize) -> bool {
+        let Some((query, replacement)) = model_mention::trigger(text, cursor) else {
+            return false;
+        };
+        if self.dismissed
+            == Some(DismissedToken {
+                kind: CompletionKind::Models,
+                start: replacement.start,
+            })
+        {
+            self.mode = None;
+            return true;
+        }
+        self.dismissed = None;
+        let trigger = CompletionTrigger {
+            query: query.to_owned(),
+            replacement,
+        };
+        let highlighted = self
+            .mode
+            .as_ref()
+            .filter(|m| m.trigger == trigger)
+            .and_then(|m| match m.candidates.get(m.selected)? {
+                CompletionCandidate::Model(item) => Some(&item.key),
+                _ => None,
+            });
+        let rows = model.model_mentions(query, highlighted);
+        self.mode = Some(CompletionMode {
+            kind: CompletionKind::Models,
+            navigated: false,
+            trigger,
+            selected: rows.selected,
+            candidates: rows
+                .offered
+                .into_iter()
+                .map(CompletionCandidate::Model)
+                .collect(),
+            disabled: vec![],
+            stale: vec![],
+            message: None,
+        });
+        true
     }
 
     /// The currently active completion mode, if visible.
@@ -573,6 +677,7 @@ pub(crate) struct PillPaste {
 pub(crate) enum PillKind {
     Skill,
     Reference,
+    Model,
     AttachmentUploading,
     AttachmentUploaded,
     Paste,
@@ -742,7 +847,9 @@ impl ComposerPills {
 
     /// Returns the pill kind for `id`, if known.
     pub(crate) fn kind_of(&self, id: &str) -> Option<PillKind> {
-        if self.skills.contains_key(id) {
+        if id.starts_with(MODEL_PILL_PREFIX) {
+            Some(PillKind::Model)
+        } else if self.skills.contains_key(id) {
             Some(PillKind::Skill)
         } else if self.references.contains_key(id) {
             Some(PillKind::Reference)
@@ -809,6 +916,7 @@ impl ComposerPills {
                         mark: Mark::Pill(pill_id),
                     });
                 }
+                BindingKind::ModelMention => marks.push(model_mark(&binding.span)),
                 BindingKind::Skill(_) => {}
             }
         }
@@ -892,6 +1000,7 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
 
     let list_label = match mode.kind {
         CompletionKind::Commands => "Slash commands",
+        CompletionKind::Models => "Models",
         CompletionKind::Skills => "Skills",
         CompletionKind::References => "Issues and pull requests",
     };
@@ -960,6 +1069,7 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
                 CompletionCandidate::Reference(target) => {
                     reference_row(target, index, is_active, layout, kit)
                 }
+                CompletionCandidate::Model(item) => model_row(item, index, is_active, layout, kit),
                 CompletionCandidate::Skill(skill) => skill_row(
                     skill,
                     SkillRowKind::Offered { index, is_active },
@@ -1065,6 +1175,63 @@ fn bind_candidate_row(item: El, index: usize) -> El {
         window.composer_completion.select_index(index);
         window.accept_completion(tx);
     })
+}
+
+fn model_row_key(item: &MentionCandidate) -> String {
+    format!("composer-completion-{}", item.reference())
+}
+
+fn model_row(
+    item: &MentionCandidate,
+    index: usize,
+    is_active: bool,
+    layout: RowLayout,
+    kit: &Kit,
+) -> El {
+    let title = if item.warning {
+        format!("⚠ {}", item.label)
+    } else {
+        item.label.clone()
+    };
+    let detail = item.detail();
+    let mut el = row()
+        .key(model_row_key(item))
+        .role("option")
+        .label(title.clone())
+        .description(detail.clone())
+        .position_in_set(layout.position, layout.total)
+        .focus_selected(is_active)
+        .w_full()
+        .h(layout.height)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(layout.radius)
+        .cursor(Cursor::Pointer)
+        .preserve_focus_on_press(true)
+        .child(
+            text(title)
+                .font(kit.ty.ui_compact)
+                .color(kit.c.text_base)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(
+            text(detail)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .grow(1.0)
+                .shrink()
+                .truncate()
+                .min_w(0.0)
+                .a11y_hidden(),
+        );
+    if is_active {
+        el = el.fill(kit.c.hover);
+    }
+    bind_candidate_row(el, index)
 }
 
 fn command_row(
@@ -1509,6 +1676,15 @@ impl Window {
                 .sync_references(query, range, &mut self.model);
             return;
         }
+        if self.composer.anchor == self.composer.focus
+            && self.composer_completion.sync_model(
+                &self.model,
+                &self.composer.text,
+                self.composer.focus,
+            )
+        {
+            return;
+        }
         self.composer_completion.sync(
             &self.composer.text,
             (self.composer.anchor, self.composer.focus),
@@ -1546,6 +1722,13 @@ impl Window {
                     self.composer_pills.register_reference(target),
                     written,
                 )
+            }
+            CompletionConfirmation::InsertModel {
+                replacement,
+                reference,
+            } => {
+                let pill_id = model_pill_id(replacement.start);
+                (replacement, pill_id, reference)
             }
             CompletionConfirmation::InsertSkill { replacement, skill } => {
                 let written = format!("${}", skill.name);

@@ -1341,6 +1341,9 @@ impl TuiState {
     pub(super) fn catalog_origins(&self) -> HashSet<Outlook> {
         let mut origins = self.model.sidebar().catalog_origins();
         origins.extend(self.session_picker.catalog_origins());
+        if self.composer_completion.completing_model() {
+            origins.extend(self.model.mention_remotes());
+        }
         origins.extend(self.model.subagent_tree().catalog_origins());
         if matches!(*self.model.outlook(), Outlook::Remote(_)) {
             origins.insert(self.model.outlook().clone());
@@ -1567,6 +1570,13 @@ impl TuiState {
             drafts: self.model.drafts(),
             carets: &self.composer_carets,
         };
+        if self.composer_completion.sync_model(
+            &self.model,
+            composers.text(key.clone()),
+            composers.cursor(key.clone()),
+        ) {
+            return;
+        }
         self.composer_completion.sync(
             composers.text(key.clone()),
             composers.cursor(key.clone()),
@@ -5901,7 +5911,28 @@ impl Application {
         let mutation_failed = matches!(&event, ApplicationEvent::SettingMutationFailed { .. });
         let theme_name = self.state.model.settings().appearance.theme.clone();
         self.state.remember_agent_selection_presentation();
+        let mentioning = self.state.composer_completion.completing_model();
+        let catalog_event = match &event {
+            ApplicationEvent::Managed(event) | ApplicationEvent::OriginCatalog { event, .. } => {
+                event.changes_model_mentions()
+            }
+            ApplicationEvent::ReconnectGraceElapsed(_) => true,
+            _ => false,
+        };
         let transition = self.handle_event_inner(event)?;
+        if mentioning && catalog_event {
+            self.state.sync_composer_completion();
+        }
+        if mentioning != self.state.composer_completion.completing_model()
+            && !self.state.model.remotes().listed().is_empty()
+        {
+            self.state
+                .provider_asks
+                .push(ApplicationTransition::ReconcileCatalogOrigins {
+                    catalog_origins: self.state.catalog_origins(),
+                    requests: Vec::new(),
+                });
+        }
         self.state.hand_on_relay_outcome();
         if let (Some(session), Some(projection)) = (
             self.state.model.open().reference(),
@@ -11249,7 +11280,9 @@ impl Application {
             .subagent_tree()
             .catalog_origins()
             .contains(outlook);
+        let mentioning = self.state.composer_completion.completing_model();
         outlook == self.state.model.outlook()
+            || (mentioning && event.changes_model_mentions())
             // That an Origin is newer is said whichever Outlook is turned to.
             || matches!(event, ManagedEvent::ChangeSkipped)
             || matches!(event, ManagedEvent::WorkspaceListing(_))
@@ -11307,6 +11340,12 @@ impl Application {
     ) -> ApplicationTransition {
         let accepted = self.state.model_picker.is_active_request(request);
         let current = self.state.agent_selection().cloned();
+        if accepted {
+            self.state
+                .model
+                .model_picker_mut()
+                .adopt_catalog(request.outlook().clone(), catalog.clone());
+        }
         self.state.settings_panel.adopt_catalog(request, &catalog);
         self.state
             .model_picker

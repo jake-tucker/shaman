@@ -877,6 +877,22 @@ impl<'a> Renderer<'a> {
                 }
             }
             block.content.push_str(text);
+        } else if !self.image_links && text.contains("model:") {
+            // A Markdown text event has one copy range. Slice it alongside
+            // the painted spans so selecting just the reference stays exact.
+            let source = self.source.take();
+            let style = self.current_style();
+            let mut offset = 0;
+            for span in shaman_client_model::model_mention::spans(text) {
+                self.source = source.as_ref().map(|s| s.slice(offset..span.start));
+                self.push(&text[offset..span.start], style);
+                self.source = source.as_ref().map(|s| s.slice(span.clone()));
+                offset = span.end;
+                self.push(&text[span], style.patch(self.theme.accent.primary));
+            }
+            self.source = source.as_ref().map(|s| s.slice(offset..text.len()));
+            self.push(&text[offset..], style);
+            self.source = source;
         } else {
             self.push(text, self.current_style());
         }

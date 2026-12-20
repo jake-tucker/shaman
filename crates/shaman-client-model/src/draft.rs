@@ -244,6 +244,7 @@ impl Draft {
         self.bindings.follow_edit(range.clone(), replacement.len());
         let end = range.start + replacement.len();
         self.text.replace_range(range, replacement);
+        self.bindings.read_model_mentions(&self.text);
         self.invalidate_retry_after_edit();
         Some(end)
     }
@@ -1058,5 +1059,34 @@ impl Drafts {
             key.session()
                 .is_none_or(|session| session.origin != *origin)
         });
+    }
+}
+
+#[cfg(test)]
+mod model_mention_tests {
+    use super::*;
+
+    #[test]
+    fn model_mentions_are_atomic_in_prose_and_travel_as_plain_text() {
+        let mut draft = Draft::default();
+        let text = "Ask model:acp/org/opus[1m], then `model:a/b`.\n~~~\nmodel:c/d\n~~~\n";
+        draft.replace(0..0, text);
+        let end = text.find(',').unwrap();
+        assert_eq!(draft.bindings().unit_after(4), Some(4..end));
+        assert_eq!(draft.bindings().unit_before(end), Some(4..end));
+        assert_eq!(draft.bindings().iter().count(), 1);
+        let prompt = draft
+            .bindings()
+            .clone()
+            .into_prompt(PromptId::new(), text.to_owned());
+        assert_eq!(prompt.text, text);
+        assert!(prompt.skill_invocations.is_empty() && prompt.attachments.is_empty());
+        assert_eq!(
+            TextBindings::from_prompt(&prompt).unit_before(end),
+            Some(4..end)
+        );
+        draft.replace(4..4, "`");
+        draft.replace(end + 1..end + 1, "`");
+        assert_eq!(draft.bindings().unit_after(5), None);
     }
 }

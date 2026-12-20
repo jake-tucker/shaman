@@ -274,7 +274,12 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
                     .fg(neutral_fg)
                     .ring(border_base, 1.0)
                     .radius(5.0),
-                Some(PillKind::Skill | PillKind::Reference | PillKind::AttachmentUploaded)
+                Some(
+                    PillKind::Model
+                    | PillKind::Skill
+                    | PillKind::Reference
+                    | PillKind::AttachmentUploaded,
+                )
                 | None => bound,
             }
         })

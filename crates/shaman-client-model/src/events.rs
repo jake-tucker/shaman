@@ -288,6 +288,20 @@ impl ManagedEvent {
         !matches!(self, Self::SessionCreated(_) | Self::SessionUsageChanged(_))
     }
 
+    /// Catalog and reachability changes that can alter a running model search.
+    pub const fn changes_model_mentions(&self) -> bool {
+        matches!(
+            self,
+            Self::ModelCatalog(_)
+                | Self::Remotes(_)
+                | Self::Recovering(_)
+                | Self::RemoteRecovered
+                | Self::RemoteForbidden(_)
+                | Self::RemoteRemoved
+                | Self::RemoteFailed { .. }
+        )
+    }
+
     /// Whether this event reports the body of work moving: a Session made,
     /// retitled, deleted, set aside, brought back, worked on, left Monitoring,
     /// or a whole catalog reconciled after a reconnection. A surface listing Sessions is

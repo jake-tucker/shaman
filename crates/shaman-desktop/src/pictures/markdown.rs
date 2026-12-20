@@ -269,7 +269,16 @@ fn build_agent_markdown_chunk(
     let kit = copy_frames.kit;
     let streaming = message.status == shaman_protocol::MessageStatus::Streaming;
     let rewritten = rewrite_unmatched_images(chunk_markdown, &message.pictures);
+    let mentions = shaman_client_model::model_mention::spans(&rewritten).map(|range| {
+        let highlight = rune_kit::markdown::Highlight::new()
+            .bg(kit.c.info.bg)
+            .fg(kit.c.info.fg)
+            .radius(5.0)
+            .key(format!("{element_key}-model-{}", range.start));
+        (range, highlight)
+    });
     let mut md = Markdown::new(rewritten.as_ref())
+        .highlights(mentions)
         .style(markdown_style.clone())
         .selectable(true)
         .copy_source(window.copies_markdown_selection())

@@ -98,7 +98,10 @@ impl TextBinding {
     fn paste(&self) -> Option<(&Range<usize>, &BoundPaste)> {
         match &self.kind {
             BindingKind::Paste(paste) => Some((&self.span, paste)),
-            BindingKind::Reference(_) | BindingKind::Skill(_) | BindingKind::Attachment(_) => None,
+            BindingKind::Reference(_)
+            | BindingKind::ModelMention
+            | BindingKind::Skill(_)
+            | BindingKind::Attachment(_) => None,
         }
     }
 }
@@ -367,6 +370,7 @@ mod tests {
     fn draft() -> (String, TextBindings) {
         let text = "$lint [Paste 1: 3 lines] $review [Paste 2: 500 chars] $fix".to_owned();
         let mut bindings = TextBindings::from_lists(
+            &text,
             &[
                 invocation("lint", 0..5),
                 invocation("review", 25..32),

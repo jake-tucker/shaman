@@ -59,6 +59,15 @@ impl<'a> CompletionDetails<'a> {
                 // model's words, which its caller read.
                 command_description
             }
+            CompletionRow::Model(item) => {
+                pane.line(&item.label, width, heading);
+                pane.line(&item.reference(), width, theme.text.subdued);
+                pane.line(&item.machines.join(", "), width, theme.text.primary);
+                return Some(Self {
+                    pane,
+                    description_row: 2,
+                });
+            }
             CompletionRow::Skill(skill) => {
                 pane.line(&format!("${}", skill.name), width, heading);
                 if let Some(scope) = &skill.scope {

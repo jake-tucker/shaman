@@ -1465,3 +1465,54 @@ fn reference_suggestions_require_explicit_selection_and_enter_can_still_send_sho
         }
     }
 }
+
+#[test]
+fn model_mention_from_a_late_catalog_is_atomic_and_stays_plain_in_the_prompt() {
+    let (mut rt, mut replies, _) = open_session(&session("Mentions", 1, false), Platform::Mac);
+    typed(&mut rt, "Ask &claude/son");
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: Outlook::Local,
+            event: shaman_client_model::events::ManagedEvent::ModelCatalog(
+                fixtures::sample_model_catalog(),
+            ),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(completion_option_keys(&rt).len(), 1);
+    tap(&mut rt, Key::Tab);
+    assert_eq!(draft(&rt), "Ask model:claude/claude-sonnet-4-6 ");
+    assert!(admitted(&mut replies).is_empty());
+    tap(&mut rt, Key::Backspace);
+    tap(&mut rt, Key::Left);
+    assert_eq!(rt.state.composer.focus, 4);
+    tap(&mut rt, Key::Right);
+    tap(&mut rt, Key::Backspace);
+    assert_eq!(draft(&rt), "Ask ");
+    typed(&mut rt, "model:other/org/opus, `model:a/b`");
+    {
+        let mut pills = rt.state.composer.pills();
+        assert_eq!(pills.next().map(|(span, _)| span), Some(4..24));
+        assert!(pills.next().is_none());
+    }
+    tap(&mut rt, Key::Enter);
+    let sent = admitted(&mut replies);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].prompt.text, "Ask model:other/org/opus, `model:a/b`");
+    assert!(sent[0].prompt.skill_invocations.is_empty());
+}
+
+#[test]
+fn model_mentions_in_replies_mark_prose_but_leave_code_alone() {
+    let mut snapshot = session("References", 1, false);
+    snapshot.messages.last_mut().unwrap().content =
+        "Use model:acp/org/opus. Example `model:other/code`\n\n~~~\nmodel:other/fenced\n~~~".into();
+    let (rt, _, _) = open_session(&snapshot, Platform::Mac);
+    let marks = rt
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting && el.role == "mark")
+        .count();
+    assert_eq!(marks, 1);
+}

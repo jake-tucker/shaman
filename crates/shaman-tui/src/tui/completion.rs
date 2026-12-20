@@ -9,6 +9,10 @@ use std::{collections::HashSet, ops::Range};
 use shaman_client_model::completion::{SkillCompletion, skill_completion, skill_trigger};
 
 use crate::protocol::{ComposerReference, SkillCatalog, SkillDescriptor, SkillId};
+use shaman_client_model::{
+    client::ClientModel,
+    model_mention::{self, MentionCandidate},
+};
 
 use super::commands::{
     SemanticCommandDescriptor, SemanticCommandId, command_matches_for_on, descriptor, slash_trigger,
@@ -41,6 +45,7 @@ enum CompletionKind {
     Insertion,
     Skills,
     References,
+    Models,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,6 +54,7 @@ enum CompletionCandidate {
     Insert(String),
     Skill(SkillDescriptor),
     Reference(ComposerReference),
+    Model(MentionCandidate),
 }
 
 /// The trigger, typed candidates, and selection belonging to one active
@@ -158,6 +164,10 @@ impl CompletionMode {
             CompletionCandidate::Command(command) => {
                 Some(CompletionConfirmation::InvokeSemantic(*command))
             }
+            CompletionCandidate::Model(item) => Some(CompletionConfirmation::Insert {
+                replacement: self.trigger.replacement.clone(),
+                canonical: item.reference(),
+            }),
             CompletionCandidate::Insert(canonical) => Some(CompletionConfirmation::Insert {
                 replacement: self.trigger.replacement.clone(),
                 canonical: canonical.clone(),
@@ -181,6 +191,7 @@ impl CompletionMode {
             CompletionKind::Insertion => " Completion ",
             CompletionKind::Skills => " Skills ",
             CompletionKind::References => " Issues and pull requests · Tab to insert ",
+            CompletionKind::Models => " Models ",
         }
     }
 
@@ -208,6 +219,7 @@ impl CompletionMode {
                     CompletionCandidate::Insert(canonical) => CompletionRow::Insertion(canonical),
                     CompletionCandidate::Skill(skill) => CompletionRow::Skill(skill),
                     CompletionCandidate::Reference(target) => CompletionRow::Reference(target),
+                    CompletionCandidate::Model(item) => CompletionRow::Model(item),
                 };
                 (index == self.selected, row)
             })
@@ -249,6 +261,7 @@ pub(super) enum CompletionRow<'a> {
     Insertion(&'a str),
     Skill(&'a SkillDescriptor),
     Reference(&'a ComposerReference),
+    Model(&'a MentionCandidate),
     StaleSkill(&'a SkillDescriptor),
     DisabledSkill(&'a SkillDescriptor),
     Message(&'a str),
@@ -324,6 +337,52 @@ impl ComposerCompletion {
 
     pub(super) fn enter_submits(&self) -> bool {
         self.is_reference_completion() && !self.navigated
+    }
+
+    pub(super) fn completing_model(&self) -> bool {
+        self.mode
+            .as_ref()
+            .is_some_and(|mode| mode.kind == CompletionKind::Models)
+    }
+
+    pub(super) fn sync_model(&mut self, model: &ClientModel, text: &str, cursor: usize) -> bool {
+        let Some((query, replacement)) = model_mention::trigger(text, cursor) else {
+            return false;
+        };
+        if self.dismissed == Some((CompletionKind::Models, replacement.start)) {
+            self.hide();
+            return true;
+        }
+        self.dismissed = None;
+        let trigger = CompletionTrigger::new(query, replacement);
+        let previous = self
+            .mode
+            .as_ref()
+            .filter(|m| m.kind == CompletionKind::Models && m.trigger == trigger);
+        let highlighted = previous.and_then(|m| match m.candidates.get(m.selected)? {
+            CompletionCandidate::Model(item) => Some(&item.key),
+            _ => None,
+        });
+        let matches = model.model_mentions(query, highlighted);
+        if previous.is_none() {
+            self.window.open()
+        } else if previous.is_some_and(|m| m.selected != matches.selected) {
+            self.window.reveal()
+        }
+        self.mode = Some(CompletionMode {
+            kind: CompletionKind::Models,
+            trigger,
+            candidates: matches
+                .offered
+                .into_iter()
+                .map(CompletionCandidate::Model)
+                .collect(),
+            selected: matches.selected,
+            presentations: Vec::new(),
+            disabled: Vec::new(),
+            message: None,
+        });
+        true
     }
 
     pub(super) fn sync(
