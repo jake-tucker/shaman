@@ -8295,10 +8295,9 @@ pub(crate) fn pose_network_map_crowded(
     let mut peers = Vec::new();
     let mut connections = Vec::new();
 
-    // Machine 0 is always Studio with outgoing connections A (direct + validated relay backup),
-    // B (direct), and C (direct + validated backup) plus an idle reverse pairing so crowded
-    // tests and scenes can locate Studio, follow A through promotion, and verify exclusion of A
-    // from remaining direction aggregate counts (#1284).
+    // Machine 0 is always Studio with outgoing connections A (direct + validated relay backup)
+    // and B (direct) plus an idle reverse pairing so crowded tests and scenes can locate Studio
+    // and follow A through promotion while B stays direct and the reverse pairing stays idle (#1284).
     let mut studio = Remote {
         name: "Studio".to_owned(),
         fingerprint: STUDIO_FP.to_owned(),

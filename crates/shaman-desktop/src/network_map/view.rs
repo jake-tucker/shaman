@@ -29,7 +29,11 @@ use super::model::{
     AttributedRelationship, DiscoveredMachineNode, DiscoveryGroupNode, DiscoveryLabelSource,
     EvidenceStanding, IncomingPairing, MIN_ZOOM_SCALE, MachineDiscoveryAssociation, MachineNode,
     MapFilter, MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow,
-    OutgoingPairing, RemoteConnectionDetailState, THIS_MACHINE_NODE_ID, connection_edge_label,
+    EvidenceStanding, IncomingPairing, MIN_ZOOM_SCALE, MachineDiscoveryAssociation, MachineNode,
+    MapFilter, MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow,
+    OutgoingPairing, RemoteConnectionDetailState, SourceFilter, THIS_MACHINE_NODE_ID,
+    TransportFilter, connection_edge_label, short_fingerprint, spoken_backup_label,
+    spoken_connection_label, spoken_incoming_label, spoken_machine_label, spoken_outgoing_label,
     short_fingerprint, spoken_backup_label, spoken_connection_label, spoken_incoming_label,
     spoken_machine_label, spoken_outgoing_label,
 };
@@ -44,8 +48,13 @@ pub(crate) const MAP_FORWARD_KEY: &str = "network-map-forward";
 pub(crate) const MAP_MODE_KEY: &str = "network-map-mode";
 pub(crate) const MAP_SEARCH_KEY: &str = "network-map-search";
 pub(crate) const MAP_CLEAR_FILTERS_KEY: &str = "network-map-clear-filters";
+pub(crate) const MAP_FILTER_DIRECT_KEY: &str = "network-map-filter-direct";
+pub(crate) const MAP_FILTER_RELAYED_KEY: &str = "network-map-filter-relayed";
+pub(crate) const MAP_FILTER_BACKUP_READY_KEY: &str = "network-map-filter-backup-ready";
 pub(crate) const MAP_THIS_MACHINE_ONLY_KEY: &str = "network-map-this-machine-only";
 pub(crate) const MAP_ACTIVE_FILTERS_KEY: &str = "network-map-active-filters";
+pub(crate) const MAP_SELECTION_HIDDEN_KEY: &str = "network-map-selection-hidden";
+pub(crate) const MAP_HANDOFF_EMPHASIS_KEY: &str = "network-map-handoff-emphasis";
 pub(crate) const MAP_ZOOM_OUT_KEY: &str = "network-map-zoom-out";
 pub(crate) const MAP_ZOOM_IN_KEY: &str = "network-map-zoom-in";
 pub(crate) const MAP_ZOOM_LABEL_KEY: &str = "network-map-zoom-level";
@@ -243,6 +252,10 @@ pub(crate) fn group_filter_key(group_id: &str) -> String {
     format!("network-map-filter-group-{group_id}")
 }
 
+pub(crate) fn reporter_filter_key(reporter_fingerprint: &str) -> String {
+    format!("network-map-filter-reporter-{reporter_fingerprint}")
+}
+
 pub(crate) fn inspector_connection_key(connection_id: &str) -> String {
     format!("network-map-inspect-conn-{connection_id}")
 }
@@ -313,6 +326,77 @@ pub(crate) fn view_main(
                         .font(kit.ty.small)
                         .color(c.text_muted)
                         .wrap(),
+                ),
+        );
+    }
+
+    if let Some(emph) = &map.handoff_emphasis {
+        let mut banner = row()
+            .key(MAP_HANDOFF_EMPHASIS_KEY)
+            .role("status")
+            .w_full()
+            .px(16.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .fill(c.layer_02)
+            .border_sides([0.0, 0.0, 2.0, 0.0], c.info.fg)
+            .child(
+                text(format!(
+                    "Handoff active: connection {} now on {}",
+                    emph.connection_id, emph.path_label
+                ))
+                .font(kit.ty.small_medium)
+                .color(c.text_base)
+                .wrap(),
+            );
+        banner = if reduced_motion {
+            banner.transition(rune::Transition::none())
+        } else {
+            banner
+                .transition(rune::Transition::scale(0.95).combined(rune::Transition::opacity()))
+                .enter_in_instant()
+        };
+        root = root.child(banner);
+    }
+
+    if map.selection_hidden_by_filters(snapshot) {
+        let clear_target = target.clone();
+        root = root.child(
+            row()
+                .key(MAP_SELECTION_HIDDEN_KEY)
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .fill(c.layer_01)
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+                .child(
+                    text("Selected item is hidden by the current search or filters.")
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Show selected")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                            mutate_target(w, &clear_target, tx, |m, snap, tx| {
+                                m.clear_filters(snap);
+                                let focus_key = match m.presentation {
+                                    MapPresentation::Graph => MAP_GRAPH_KEY,
+                                    MapPresentation::List => MAP_LIST_KEY,
+                                };
+                                tx.focus(focus_key, false);
+                            });
+                        })
+                        .build(kit)
+                        .key("network-map-selection-hidden-clear"),
                 ),
         );
     }
@@ -550,14 +634,67 @@ fn toolbar(
         );
     }
 
+    let direct_target = target.clone();
+    let relayed_target = target.clone();
+    let backup_target = target.clone();
+    filter_row = filter_row
+        .child(
+            Button::new("Direct")
+                .variant(if map.transport_filter == TransportFilter::Direct {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    mutate_target(w, &direct_target, tx, |m, snap, _| {
+                        m.toggle_transport_filter(TransportFilter::Direct, snap);
+                    });
+                })
+                .build(kit)
+                .key(MAP_FILTER_DIRECT_KEY),
+        )
+        .child(
+            Button::new("Relayed")
+                .variant(if map.transport_filter == TransportFilter::Relayed {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    mutate_target(w, &relayed_target, tx, |m, snap, _| {
+                        m.toggle_transport_filter(TransportFilter::Relayed, snap);
+                    });
+                })
+                .build(kit)
+                .key(MAP_FILTER_RELAYED_KEY),
+        )
+        .child(
+            Button::new("Backup ready")
+                .variant(if map.backup_ready_only {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    mutate_target(w, &backup_target, tx, |m, snap, _| {
+                        m.toggle_backup_ready_only(snap);
+                    });
+                })
+                .build(kit)
+                .key(MAP_FILTER_BACKUP_READY_KEY),
+        );
+
     let has_remote_sources = !snapshot.coverage.is_empty()
         || !snapshot.discovered_machines.is_empty()
         || !snapshot.reported_relationships.is_empty();
-    if has_remote_sources || map.this_machine_only {
+    if has_remote_sources || map.source_filter != SourceFilter::All {
         let local_only_target = target.clone();
         filter_row = filter_row.child(
             Button::new("This machine only")
-                .variant(if map.this_machine_only {
+                .variant(if map.source_filter == SourceFilter::ThisMachineOnly {
                     ButtonVariant::Outline
                 } else {
                     ButtonVariant::Ghost
@@ -571,32 +708,31 @@ fn toolbar(
                 .build(kit)
                 .key(MAP_THIS_MACHINE_ONLY_KEY),
         );
-    }
-
-    if let Some(summary) = map.active_filter_summary(snapshot) {
-        filter_row = filter_row.child(
-            text(summary)
-                .key(MAP_ACTIVE_FILTERS_KEY)
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .nowrap(),
-        );
-    }
-
-    if map.has_active_filters() {
-        let clear_target = target.clone();
-        filter_row = filter_row.child(
-            Button::new("Clear filters")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |w: &mut Window, tx: &mut Tx| {
-                    mutate_target(w, &clear_target, tx, |m, snap, _| {
-                        m.clear_filters(snap);
-                    });
-                })
-                .build(kit)
-                .key(MAP_CLEAR_FILTERS_KEY),
-        );
+        for entry in &snapshot.coverage {
+            let active = matches!(
+                &map.source_filter,
+                SourceFilter::Reporter(fp) if fp == &entry.reporter_fingerprint
+            );
+            let fp = entry.reporter_fingerprint.clone();
+            let rep_target = target.clone();
+            filter_row = filter_row.child(
+                Button::new(format!("Via {}", entry.reporter_name))
+                    .variant(if active {
+                        ButtonVariant::Outline
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |w: &mut Window, tx: &mut Tx| {
+                        let fp = fp.clone();
+                        mutate_target(w, &rep_target, tx, |m, snap, _| {
+                            m.toggle_reporter_filter(fp, snap);
+                        });
+                    })
+                    .build(kit)
+                    .key(reporter_filter_key(&entry.reporter_fingerprint)),
+            );
+        }
     }
 
     let mut bar = col()
@@ -608,6 +744,35 @@ fn toolbar(
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .child(top_row)
         .child(filter_row);
+
+    if map.has_active_filters() {
+        let clear_target = target.clone();
+        let mut active_row = row().w_full().min_w(0.0).gap(8.0).center_y();
+        if let Some(summary) = map.active_filter_summary(snapshot) {
+            active_row = active_row.child(
+                text(summary)
+                    .key(MAP_ACTIVE_FILTERS_KEY)
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+        active_row = active_row.child(
+            Button::new("Clear filters")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    mutate_target(w, &clear_target, tx, |m, snap, _| {
+                        m.clear_filters(snap);
+                    });
+                })
+                .build(kit)
+                .key(MAP_CLEAR_FILTERS_KEY),
+        );
+        bar = bar.child(active_row);
+    }
 
     if map.presentation == MapPresentation::Graph {
         let zoom_out_target = target.clone();
@@ -790,7 +955,7 @@ fn graph_surface(
     map: &NetworkMapWindow,
     target: &MapTarget,
     kit: &Kit,
-    reduced_motion: bool,
+    _reduced_motion: bool,
 ) -> El {
     let graph_kit = theme::network_map_kit(kit);
     let selected_fp = map.selection.fingerprint().map(str::to_owned);
@@ -993,11 +1158,7 @@ fn graph_surface(
     container = container.child(graph_el);
 
     // Non-colour line-style legend so every path state is legible without colour (#1284).
-    let legend_text = if reduced_motion {
-        "Line styles: straight = active · curved = validated backup · stepped = idle · reduced motion"
-    } else {
-        "Line styles: straight = active · curved = validated backup · stepped = idle"
-    };
+    let legend_text = "Line styles: straight = active · curved = validated backup · stepped = idle";
     container = container.child(
         row()
             .key(MAP_LEGEND_KEY)
@@ -1343,7 +1504,7 @@ fn list_surface(
     let visible: Vec<&MachineNode> = snapshot
         .machines
         .iter()
-        .filter(|m| map.machine_visible(m))
+        .filter(|m| map.machine_visible(m, snapshot))
         .collect();
 
     let visible_discovered: Vec<&DiscoveredMachineNode> = snapshot

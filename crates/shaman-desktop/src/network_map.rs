@@ -1196,6 +1196,80 @@ impl Window {
         self.handle_network_map_key_for(&MapTarget::InPlace, ev, tx)
     }
 
+    /// Executes a network-map semantic command on `target`.
+    pub(crate) fn run_network_map_command(
+        &mut self,
+        target: &MapTarget,
+        command: SemanticCommandId,
+        tx: &mut Tx,
+    ) -> bool {
+        match command {
+            SemanticCommandId::NetworkMapBack => {
+                self.network_map_step_back(target, tx);
+                true
+            }
+            SemanticCommandId::NetworkMapForward => {
+                self.network_map_step_forward(target, tx);
+                true
+            }
+            SemanticCommandId::NetworkMapSearch => {
+                tx.focus(view::MAP_SEARCH_KEY, false);
+                true
+            }
+            SemanticCommandId::NetworkMapZoomIn => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.zoom_in(snap, tx);
+                });
+                true
+            }
+            SemanticCommandId::NetworkMapZoomOut => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.zoom_out(snap, tx);
+                });
+                true
+            }
+            SemanticCommandId::NetworkMapFitAll => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.fit_all(snap, tx);
+                });
+                true
+            }
+            SemanticCommandId::NetworkMapResetLayout => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.reset_layout(snap, tx);
+                });
+                true
+            }
+            SemanticCommandId::NetworkMapCentre => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.centre_on_this_machine(snap, tx);
+                });
+                true
+            }
+            SemanticCommandId::NetworkMapFocusSelection => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.focus_selection(snap, tx);
+                });
+                true
+            }
+            SemanticCommandId::NetworkMapShowGraph => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.set_presentation(model::MapPresentation::Graph, snap);
+                    tx.focus(view::MAP_GRAPH_KEY, false);
+                });
+                true
+            }
+            SemanticCommandId::NetworkMapShowList => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.set_presentation(model::MapPresentation::List, snap);
+                    tx.focus(view::MAP_LIST_KEY, false);
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_network_map_key_for(
         &mut self,
         target: &MapTarget,
@@ -1205,123 +1279,71 @@ impl Window {
         if self.network_map_text_input_focused(target) {
             return false;
         }
-        match crate::chords::pressed(self.platform, ev) {
-            Some(SemanticCommandId::NetworkMapBack) => {
-                self.network_map_step_back(target, tx);
-                return true;
-            }
-            Some(SemanticCommandId::NetworkMapForward) => {
-                self.network_map_step_forward(target, tx);
-                return true;
-            }
-            _ => {}
+        if let Some(command) = crate::chords::network_map_command(self.platform, ev) {
+            return self.run_network_map_command(target, command, tx);
         }
 
-        // Ctrl+F / Cmd+F focuses search directly.
-        if matches!(ev.key, Key::Command('f' | 'F'))
-            || ((ev.mods.ctrl || ev.mods.cmd)
-                && !ev.mods.alt
-                && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("f")))
-        {
-            tx.focus(view::MAP_SEARCH_KEY, false);
+        // Spatial arrow-key navigation and Enter to inspect use bare keys via chords::matches.
+        if crate::chords::matches(
+            self.platform,
+            ev,
+            crate::chords::bare_chord(shaman_client_model::chord::Key::Left),
+        ) {
+            mutate_target(self, target, tx, |m, snap, tx| {
+                if let Some(spoken) = m.navigate_direction(-1.0, 0.0, snap) {
+                    tx.announce(spoken, LiveRegion::Polite);
+                }
+            });
             return true;
         }
-
-        // Plain single-key navigation & viewport shortcuts when no modifier is held.
-        if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.logo {
-            return false;
+        if crate::chords::matches(
+            self.platform,
+            ev,
+            crate::chords::bare_chord(shaman_client_model::chord::Key::Right),
+        ) {
+            mutate_target(self, target, tx, |m, snap, tx| {
+                if let Some(spoken) = m.navigate_direction(1.0, 0.0, snap) {
+                    tx.announce(spoken, LiveRegion::Polite);
+                }
+            });
+            return true;
         }
-
-        match &ev.key {
-            Key::Left => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    if let Some(spoken) = m.navigate_direction(-1.0, 0.0, snap) {
-                        tx.announce(spoken, LiveRegion::Polite);
-                    }
-                });
-                true
-            }
-            Key::Right => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    if let Some(spoken) = m.navigate_direction(1.0, 0.0, snap) {
-                        tx.announce(spoken, LiveRegion::Polite);
-                    }
-                });
-                true
-            }
-            Key::Up => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    if let Some(spoken) = m.navigate_direction(0.0, -1.0, snap) {
-                        tx.announce(spoken, LiveRegion::Polite);
-                    }
-                });
-                true
-            }
-            Key::Down => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    if let Some(spoken) = m.navigate_direction(0.0, 1.0, snap) {
-                        tx.announce(spoken, LiveRegion::Polite);
-                    }
-                });
-                true
-            }
-            Key::Enter => {
-                mutate_target(self, target, tx, |m, _, tx| {
-                    m.set_inspector_open(true);
-                    tx.focus(view::MAP_INSPECTOR_KEY, false);
-                });
-                true
-            }
-            Key::Text(t) if t == "+" || t == "=" => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    m.zoom_in(snap, tx);
-                });
-                true
-            }
-            Key::Text(t) if t == "-" => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    m.zoom_out(snap, tx);
-                });
-                true
-            }
-            Key::Text(t) if t == "0" => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    m.fit_all(snap, tx);
-                });
-                true
-            }
-            Key::Text(t) if t == "/" => {
-                tx.focus(view::MAP_SEARCH_KEY, false);
-                true
-            }
-            Key::Text(t) if t.eq_ignore_ascii_case("c") => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    m.centre_on_this_machine(snap, tx);
-                });
-                true
-            }
-            Key::Text(t) if t.eq_ignore_ascii_case("f") => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    m.focus_selection(snap, tx);
-                });
-                true
-            }
-            Key::Text(t) if t.eq_ignore_ascii_case("g") => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    m.set_presentation(model::MapPresentation::Graph, snap);
-                    tx.focus(view::MAP_GRAPH_KEY, false);
-                });
-                true
-            }
-            Key::Text(t) if t.eq_ignore_ascii_case("l") => {
-                mutate_target(self, target, tx, |m, snap, tx| {
-                    m.set_presentation(model::MapPresentation::List, snap);
-                    tx.focus(view::MAP_LIST_KEY, false);
-                });
-                true
-            }
-            _ => false,
+        if crate::chords::matches(
+            self.platform,
+            ev,
+            crate::chords::bare_chord(shaman_client_model::chord::Key::Up),
+        ) {
+            mutate_target(self, target, tx, |m, snap, tx| {
+                if let Some(spoken) = m.navigate_direction(0.0, -1.0, snap) {
+                    tx.announce(spoken, LiveRegion::Polite);
+                }
+            });
+            return true;
         }
+        if crate::chords::matches(
+            self.platform,
+            ev,
+            crate::chords::bare_chord(shaman_client_model::chord::Key::Down),
+        ) {
+            mutate_target(self, target, tx, |m, snap, tx| {
+                if let Some(spoken) = m.navigate_direction(0.0, 1.0, snap) {
+                    tx.announce(spoken, LiveRegion::Polite);
+                }
+            });
+            return true;
+        }
+        if crate::chords::matches(
+            self.platform,
+            ev,
+            crate::chords::bare_chord(shaman_client_model::chord::Key::Enter),
+        ) {
+            mutate_target(self, target, tx, |m, _, tx| {
+                m.set_inspector_open(true);
+                tx.focus(view::MAP_INSPECTOR_KEY, false);
+            });
+            return true;
+        }
+        false
     }
 
     /// Poses an open in-place network map for debug scenes and headless tests.

@@ -159,6 +159,24 @@ pub enum SemanticCommandId {
     NetworkMapBack,
     /// Steps forward in the active network map window's navigation history.
     NetworkMapForward,
+    /// Focuses the machine search input inside the active network map window.
+    NetworkMapSearch,
+    /// Zooms in inside the active network map window.
+    NetworkMapZoomIn,
+    /// Zooms out inside the active network map window.
+    NetworkMapZoomOut,
+    /// Fits all visible machines inside the active network map window.
+    NetworkMapFitAll,
+    /// Discards manual positions and arranges the active network map window again.
+    NetworkMapResetLayout,
+    /// Centres the active network map window on this machine.
+    NetworkMapCentre,
+    /// Frames the active selection inside the active network map window.
+    NetworkMapFocusSelection,
+    /// Switches the active network map window to the graph presentation.
+    NetworkMapShowGraph,
+    /// Switches the active network map window to the list presentation.
+    NetworkMapShowList,
     /// Takes the issue the next Session would begin from off the Landing.
     LandingIssueDetach,
     /// Takes the pull request the next Session would begin to work on off the
@@ -1005,6 +1023,15 @@ impl SemanticCommandId {
             Self::NetworkMapToggle => "network_map.toggle",
             Self::NetworkMapBack => "network_map.back",
             Self::NetworkMapForward => "network_map.forward",
+            Self::NetworkMapSearch => "network_map.search",
+            Self::NetworkMapZoomIn => "network_map.zoom_in",
+            Self::NetworkMapZoomOut => "network_map.zoom_out",
+            Self::NetworkMapFitAll => "network_map.fit_all",
+            Self::NetworkMapResetLayout => "network_map.reset_layout",
+            Self::NetworkMapCentre => "network_map.centre",
+            Self::NetworkMapFocusSelection => "network_map.focus_selection",
+            Self::NetworkMapShowGraph => "network_map.show_graph",
+            Self::NetworkMapShowList => "network_map.show_list",
             Self::LandingIssueDetach => "landing.issue.detach",
             Self::LandingPullRequestDetach => "landing.pull_request.detach",
             Self::LinksToggle => "links.toggle",

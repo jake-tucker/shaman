@@ -760,9 +760,14 @@ impl MachineNode {
             MapFilter::Active => self.has_active(),
             MapFilter::Idle => self.has_idle(),
             MapFilter::Paused => self.has_paused(),
-            MapFilter::Direct => self.has_direct(),
-            MapFilter::Relayed => self.has_relayed(),
-            MapFilter::BackupReady => self.has_backup_ready(),
+        }
+    }
+
+    pub(crate) fn matches_transport(&self, transport: TransportFilter) -> bool {
+        match transport {
+            TransportFilter::Any => true,
+            TransportFilter::Direct => self.has_direct(),
+            TransportFilter::Relayed => self.has_relayed(),
         }
     }
 
@@ -945,9 +950,14 @@ impl AttributedRelationship {
             MapFilter::Active => self.connectivity == DisclosedConnectivity::Connected,
             MapFilter::Idle => self.connectivity == DisclosedConnectivity::Idle,
             MapFilter::Paused => false,
-            MapFilter::Direct => self.has_direct(),
-            MapFilter::Relayed => self.has_relayed(),
-            MapFilter::BackupReady => self.has_backup_ready(),
+        }
+    }
+
+    pub(crate) fn matches_transport(&self, transport: TransportFilter) -> bool {
+        match transport {
+            TransportFilter::Any => true,
+            TransportFilter::Direct => self.has_direct(),
+            TransportFilter::Relayed => self.has_relayed(),
         }
     }
 }
@@ -1007,10 +1017,19 @@ impl DiscoveredMachineNode {
             MapFilter::Active => self.has_active(),
             MapFilter::Idle => self.has_idle(),
             MapFilter::Paused => false,
-            MapFilter::Direct => self.relationships.iter().any(|r| r.has_direct()),
-            MapFilter::Relayed => self.relationships.iter().any(|r| r.has_relayed()),
-            MapFilter::BackupReady => self.relationships.iter().any(|r| r.has_backup_ready()),
         }
+    }
+
+    pub(crate) fn matches_transport(&self, transport: TransportFilter) -> bool {
+        match transport {
+            TransportFilter::Any => true,
+            TransportFilter::Direct => self.relationships.iter().any(|r| r.has_direct()),
+            TransportFilter::Relayed => self.relationships.iter().any(|r| r.has_relayed()),
+        }
+    }
+
+    pub(crate) fn has_backup_ready(&self) -> bool {
+        self.relationships.iter().any(|r| r.has_backup_ready())
     }
 
     pub(crate) fn subtitle(&self) -> String {
@@ -2750,7 +2769,8 @@ pub(crate) enum MapPresentation {
     List,
 }
 
-/// Quick filter over pairings in a network map window.
+/// Quick filter over pairing state in a network map window (composes with
+/// [`TransportFilter`], `backup_ready_only`, [`SourceFilter`], and `group_filter`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum MapFilter {
     #[default]
@@ -2758,21 +2778,10 @@ pub(crate) enum MapFilter {
     Active,
     Idle,
     Paused,
-    Direct,
-    Relayed,
-    BackupReady,
 }
 
 impl MapFilter {
-    pub(crate) const ALL: [Self; 7] = [
-        Self::All,
-        Self::Active,
-        Self::Idle,
-        Self::Paused,
-        Self::Direct,
-        Self::Relayed,
-        Self::BackupReady,
-    ];
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Active, Self::Idle, Self::Paused];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -2780,9 +2789,6 @@ impl MapFilter {
             Self::Active => "Connected",
             Self::Idle => "Idle",
             Self::Paused => "Paused",
-            Self::Direct => "Direct",
-            Self::Relayed => "Relayed",
-            Self::BackupReady => "Backup ready",
         }
     }
 
@@ -2792,11 +2798,50 @@ impl MapFilter {
             Self::Active => "active",
             Self::Idle => "idle",
             Self::Paused => "paused",
-            Self::Direct => "direct",
-            Self::Relayed => "relayed",
-            Self::BackupReady => "backup-ready",
         }
     }
+}
+
+/// Composable transport-path filter axis (`#1253`, `#1284`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TransportFilter {
+    #[default]
+    Any,
+    Direct,
+    Relayed,
+}
+
+impl TransportFilter {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any path",
+            Self::Direct => "Direct",
+            Self::Relayed => "Relayed",
+        }
+    }
+}
+
+/// Composable reporting-source display filter (`#1253`, `#1284`).
+/// Filters the display only; never alters subscriptions or sharing choices.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SourceFilter {
+    #[default]
+    All,
+    /// Hide reported-only machines and reported relationships.
+    ThisMachineOnly,
+    /// Focus on observations reported by one specific reporting server fingerprint.
+    Reporter(String),
+}
+
+/// Brief handoff emphasis state triggered when the selected connection promotes
+/// or changes its active path (`#1253`, `#1284`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HandoffEmphasis {
+    pub(crate) connection_id: String,
+    pub(crate) path_label: String,
+    /// Remaining emphasis duration in seconds under normal motion; immediately
+    /// `0.0` (static, non-animated) under Reduce Motion.
+    pub(crate) remaining_secs: f32,
 }
 
 /// What is selected in a network map window, preserved across graph and list views.
@@ -3147,9 +3192,13 @@ pub(crate) struct NetworkMapWindow {
     pub(crate) selection: MapSelection,
     pub(crate) search: TextEdit,
     pub(crate) filter: MapFilter,
-    /// Display-only filter hiding reported-only machines and relationships while
-    /// leaving subscriptions and sharing choices unchanged (`#1253`, `#1284`).
-    pub(crate) this_machine_only: bool,
+    /// Composable transport-path filter (`Any`, `Direct`, `Relayed`).
+    pub(crate) transport_filter: TransportFilter,
+    /// Composable backup-readiness filter (`true` = only machines/relationships with a ready backup).
+    pub(crate) backup_ready_only: bool,
+    /// Composable display-only reporting-source filter (`All`, `ThisMachineOnly`, or one specific
+    /// reporter fingerprint). Leaves subscriptions and sharing choices unchanged (`#1253`, `#1284`).
+    pub(crate) source_filter: SourceFilter,
     /// Optional local discovery group ID filter (`#1253`, `#1284`).
     pub(crate) group_filter: Option<String>,
     pub(crate) inspector_open: bool,
@@ -3163,6 +3212,9 @@ pub(crate) struct NetworkMapWindow {
     /// (handoff, closure, validated backup, keyboard navigation); routine
     /// latency/age updates never overwrite this (`#1253`, `#1284`).
     pub(crate) announcement: Option<String>,
+    /// Brief handoff emphasis on a newly promoted path (`#1253`, `#1284`).
+    /// Animated under normal motion; static (no motion/travel) under Reduce Motion.
+    pub(crate) handoff_emphasis: Option<HandoffEmphasis>,
     selected_meaningful_state: Option<SelectedMeaningfulState>,
     pub(crate) group_rename: Option<GroupRenameDraft>,
     /// Receiving interface indices of the currently selected discovery group,
@@ -3220,7 +3272,9 @@ impl Default for NetworkMapWindow {
             selection: MapSelection::ThisMachine,
             search: TextEdit::new(""),
             filter: MapFilter::All,
-            this_machine_only: false,
+            transport_filter: TransportFilter::Any,
+            backup_ready_only: false,
+            source_filter: SourceFilter::All,
             group_filter: None,
             inspector_open: true,
             history: vec![initial],
@@ -3230,6 +3284,7 @@ impl Default for NetworkMapWindow {
             viewport: [880.0, 560.0],
             notice: None,
             announcement: None,
+            handoff_emphasis: None,
             selected_meaningful_state: None,
             group_rename: None,
             selected_group_interfaces: Vec::new(),
@@ -3286,7 +3341,9 @@ impl NetworkMapWindow {
 
     pub(crate) fn has_active_filters(&self) -> bool {
         self.filter != MapFilter::All
-            || self.this_machine_only
+            || self.transport_filter != TransportFilter::Any
+            || self.backup_ready_only
+            || self.source_filter != SourceFilter::All
             || self.group_filter.is_some()
             || !self.search.text.trim().is_empty()
     }
@@ -3297,8 +3354,24 @@ impl NetworkMapWindow {
         if self.filter != MapFilter::All {
             parts.push(self.filter.label().to_owned());
         }
-        if self.this_machine_only {
-            parts.push("This machine only".to_owned());
+        if self.transport_filter != TransportFilter::Any {
+            parts.push(self.transport_filter.label().to_owned());
+        }
+        if self.backup_ready_only {
+            parts.push("Backup ready".to_owned());
+        }
+        match &self.source_filter {
+            SourceFilter::All => {}
+            SourceFilter::ThisMachineOnly => parts.push("This machine only".to_owned()),
+            SourceFilter::Reporter(fp) => {
+                let name = snapshot
+                    .coverage
+                    .iter()
+                    .find(|c| &c.reporter_fingerprint == fp)
+                    .map(|c| c.reporter_name.as_str())
+                    .unwrap_or("Reporter");
+                parts.push(format!("Source: {name}"));
+            }
         }
         if let Some(gid) = &self.group_filter {
             let label = snapshot
@@ -3318,9 +3391,26 @@ impl NetworkMapWindow {
         }
     }
 
-    pub(crate) fn machine_visible(&self, machine: &MachineNode) -> bool {
-        machine.matches_query(&self.search.text)
+    pub(crate) fn machine_visible(
+        &self,
+        machine: &MachineNode,
+        snapshot: &NetworkMapSnapshot,
+    ) -> bool {
+        let source_ok = match &self.source_filter {
+            SourceFilter::All | SourceFilter::ThisMachineOnly => true,
+            SourceFilter::Reporter(reporter_fp) => {
+                &machine.fingerprint == reporter_fp
+                    || snapshot.reported_relationships.iter().any(|r| {
+                        &r.reporter_fingerprint == reporter_fp
+                            && r.peer_fingerprint == machine.fingerprint
+                    })
+            }
+        };
+        source_ok
+            && machine.matches_query(&self.search.text)
             && machine.matches_filter(self.filter)
+            && machine.matches_transport(self.transport_filter)
+            && (!self.backup_ready_only || machine.has_backup_ready())
             && self
                 .group_filter
                 .as_deref()
@@ -3328,17 +3418,34 @@ impl NetworkMapWindow {
     }
 
     pub(crate) fn discovered_machine_visible(&self, machine: &DiscoveredMachineNode) -> bool {
-        !self.this_machine_only
+        let source_ok = match &self.source_filter {
+            SourceFilter::All => true,
+            SourceFilter::ThisMachineOnly => false,
+            SourceFilter::Reporter(reporter_fp) => machine
+                .relationships
+                .iter()
+                .any(|r| &r.reporter_fingerprint == reporter_fp),
+        };
+        source_ok
             && self.group_filter.is_none()
             && machine.matches_query(&self.search.text)
             && machine.matches_filter(self.filter)
+            && machine.matches_transport(self.transport_filter)
+            && (!self.backup_ready_only || machine.has_backup_ready())
     }
 
     pub(crate) fn reported_relationship_visible(&self, rel: &AttributedRelationship) -> bool {
-        !self.this_machine_only
+        let source_ok = match &self.source_filter {
+            SourceFilter::All => true,
+            SourceFilter::ThisMachineOnly => false,
+            SourceFilter::Reporter(reporter_fp) => &rel.reporter_fingerprint == reporter_fp,
+        };
+        source_ok
             && self.group_filter.is_none()
             && rel.matches_query(&self.search.text)
             && rel.matches_filter(self.filter)
+            && rel.matches_transport(self.transport_filter)
+            && (!self.backup_ready_only || rel.has_backup_ready())
     }
 
     /// Whether the current graph is in crowded/zoomed-out aggregation mode (`#1284`).
@@ -3574,8 +3681,42 @@ impl NetworkMapWindow {
         }
     }
 
+    pub(crate) fn toggle_transport_filter(
+        &mut self,
+        transport: TransportFilter,
+        snapshot: &NetworkMapSnapshot,
+    ) {
+        self.transport_filter = if self.transport_filter == transport {
+            TransportFilter::Any
+        } else {
+            transport
+        };
+        self.rebuild_graph(snapshot);
+    }
+
+    pub(crate) fn toggle_backup_ready_only(&mut self, snapshot: &NetworkMapSnapshot) {
+        self.backup_ready_only = !self.backup_ready_only;
+        self.rebuild_graph(snapshot);
+    }
+
     pub(crate) fn toggle_this_machine_only(&mut self, snapshot: &NetworkMapSnapshot) {
-        self.this_machine_only = !self.this_machine_only;
+        self.source_filter = if self.source_filter == SourceFilter::ThisMachineOnly {
+            SourceFilter::All
+        } else {
+            SourceFilter::ThisMachineOnly
+        };
+        self.rebuild_graph(snapshot);
+    }
+
+    pub(crate) fn toggle_reporter_filter(
+        &mut self,
+        reporter_fingerprint: String,
+        snapshot: &NetworkMapSnapshot,
+    ) {
+        self.source_filter = match &self.source_filter {
+            SourceFilter::Reporter(fp) if fp == &reporter_fingerprint => SourceFilter::All,
+            _ => SourceFilter::Reporter(reporter_fingerprint),
+        };
         self.rebuild_graph(snapshot);
     }
 
@@ -3592,10 +3733,45 @@ impl NetworkMapWindow {
 
     pub(crate) fn clear_filters(&mut self, snapshot: &NetworkMapSnapshot) {
         self.filter = MapFilter::All;
-        self.this_machine_only = false;
+        self.transport_filter = TransportFilter::Any;
+        self.backup_ready_only = false;
+        self.source_filter = SourceFilter::All;
         self.group_filter = None;
         self.search = TextEdit::new("");
         self.rebuild_graph(snapshot);
+    }
+
+    /// Whether the currently selected machine/connection is hidden by active
+    /// display filters or search (`#1284` failure/focus recovery).
+    pub(crate) fn selection_hidden_by_filters(&self, snapshot: &NetworkMapSnapshot) -> bool {
+        if !self.has_active_filters() {
+            return false;
+        }
+        match &self.selection {
+            MapSelection::ThisMachine | MapSelection::DiscoveryGroup { .. } => false,
+            MapSelection::Machine { fingerprint, .. }
+            | MapSelection::Outgoing { fingerprint, .. }
+            | MapSelection::Incoming { fingerprint, .. }
+            | MapSelection::Connection { fingerprint, .. } => snapshot
+                .machine(fingerprint)
+                .is_some_and(|m| !self.machine_visible(m, snapshot)),
+            MapSelection::DiscoveredMachine { fingerprint } => snapshot
+                .discovered_machine(fingerprint)
+                .is_some_and(|m| !self.discovered_machine_visible(m)),
+            MapSelection::ReportedRelationship {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+            }
+            | MapSelection::ReportedConnection {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+                ..
+            } => snapshot
+                .reported_relationship(reporter_fingerprint, *direction, peer_fingerprint)
+                .is_some_and(|r| !self.reported_relationship_visible(r)),
+        }
     }
 
     pub(crate) fn record_node_position(&mut self, node_id: &str, pos: [f32; 2]) {
@@ -3656,7 +3832,7 @@ impl NetworkMapWindow {
         snapshot
             .machines
             .iter()
-            .filter(|m| self.machine_visible(m))
+            .filter(|m| self.machine_visible(m, snapshot))
             .count()
     }
 
@@ -3864,6 +4040,15 @@ impl NetworkMapWindow {
         {
             self.group_filter = None;
         }
+        // Drop reporter source filter if that reporter is no longer in coverage.
+        if let SourceFilter::Reporter(fp) = &self.source_filter
+            && !snapshot
+                .coverage
+                .iter()
+                .any(|c| &c.reporter_fingerprint == fp)
+        {
+            self.source_filter = SourceFilter::All;
+        }
 
         // Immediately purge withdrawn/unavailable remote observations from
         // Back/Forward navigation history so removed remote identities or
@@ -4018,6 +4203,11 @@ impl NetworkMapWindow {
                                 "Connection {} moved to {}.",
                                 live.connection_id, next_label
                             ));
+                            self.handoff_emphasis = Some(HandoffEmphasis {
+                                connection_id: live.connection_id.clone(),
+                                path_label: next_label.to_owned(),
+                                remaining_secs: 1.2,
+                            });
                         } else if prev.ready_backup_kinds != next_meaningful.ready_backup_kinds {
                             let count = next_meaningful.ready_backup_kinds.len();
                             self.announcement = Some(if count == 0 {
@@ -4406,7 +4596,7 @@ impl NetworkMapWindow {
         let visible: Vec<&MachineNode> = snapshot
             .machines
             .iter()
-            .filter(|m| self.machine_visible(m))
+            .filter(|m| self.machine_visible(m, snapshot))
             .collect();
 
         let crowded = self.is_crowded_graph(visible.len());
@@ -4493,6 +4683,10 @@ impl NetworkMapWindow {
                     } else {
                         base_tone
                     };
+                    // Rune Kit's `GraphEdge` currently supports `Straight`, `Bezier`, and `Step`
+                    // solid strokes without a dash/dot pattern API. Until Rune Kit adds dash/dot
+                    // stroke patterns, we pair distinct non-colour line shapes (`Straight` active,
+                    // `Bezier` validated backup, `Step` idle) with explicit state text and legend.
                     let style = if out.connectivity.is_idle() {
                         EdgeStyle::Step
                     } else {
@@ -4531,6 +4725,10 @@ impl NetworkMapWindow {
                                 .any(|c| c.ready_backups().next().is_some()));
 
                     if should_aggregate_all {
+                        let backup_evidence_complete = out
+                            .connections
+                            .iter()
+                            .all(|c| c.backup_evidence == BackupEvidence::Complete);
                         let ready_backups: usize = out
                             .connections
                             .iter()
@@ -4541,6 +4739,7 @@ impl NetworkMapWindow {
                             false,
                             out.connections.len(),
                             ready_backups,
+                            backup_evidence_complete,
                             out.aggregate_backup,
                             out.access.is_paused(),
                         );
@@ -4581,6 +4780,9 @@ impl NetworkMapWindow {
                         if deferred_others.len() >= 2 {
                             // Strictly exclude the selected connection and its backups from the
                             // remaining per-direction aggregate count (#1253, #1284).
+                            let backup_evidence_complete = deferred_others
+                                .iter()
+                                .all(|c| c.backup_evidence == BackupEvidence::Complete);
                             let other_backups: usize = deferred_others
                                 .iter()
                                 .map(|c| c.ready_backups().count())
@@ -4590,6 +4792,7 @@ impl NetworkMapWindow {
                                 true,
                                 deferred_others.len(),
                                 other_backups,
+                                backup_evidence_complete,
                                 out.aggregate_backup,
                                 out.access.is_paused(),
                             );
@@ -4664,6 +4867,10 @@ impl NetworkMapWindow {
                                 .any(|c| c.ready_backups().next().is_some()));
 
                     if should_aggregate_all {
+                        let backup_evidence_complete = inc
+                            .connections
+                            .iter()
+                            .all(|c| c.backup_evidence == BackupEvidence::Complete);
                         let ready_backups: usize = inc
                             .connections
                             .iter()
@@ -4674,6 +4881,7 @@ impl NetworkMapWindow {
                             false,
                             inc.connections.len(),
                             ready_backups,
+                            backup_evidence_complete,
                             None,
                             inc.access.is_paused(),
                         );
@@ -4712,6 +4920,9 @@ impl NetworkMapWindow {
                             );
                         }
                         if deferred_others.len() >= 2 {
+                            let backup_evidence_complete = deferred_others
+                                .iter()
+                                .all(|c| c.backup_evidence == BackupEvidence::Complete);
                             let other_backups: usize = deferred_others
                                 .iter()
                                 .map(|c| c.ready_backups().count())
@@ -4721,6 +4932,7 @@ impl NetworkMapWindow {
                                 true,
                                 deferred_others.len(),
                                 other_backups,
+                                backup_evidence_complete,
                                 None,
                                 inc.access.is_paused(),
                             );
@@ -5250,6 +5462,7 @@ fn format_direction_aggregate_label(
     other: bool,
     conn_count: usize,
     ready_backup_count: usize,
+    backup_evidence_complete: bool,
     aggregate_backup: Option<ServingPathKind>,
     paused: bool,
 ) -> String {
@@ -5260,7 +5473,16 @@ fn format_direction_aggregate_label(
         (false, _) => "connections",
     };
     let mut parts = vec![format!("{arrow} {conn_count} {conn_word}")];
-    if ready_backup_count > 0 {
+    if !backup_evidence_complete {
+        if let Some(backup_kind) = aggregate_backup {
+            parts.push(format!(
+                "Backup: {} (ownership unknown)",
+                backup_kind.label()
+            ));
+        } else {
+            parts.push("backups unknown".to_owned());
+        }
+    } else if ready_backup_count > 0 {
         parts.push(if ready_backup_count == 1 {
             "1 backup".to_owned()
         } else {

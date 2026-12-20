@@ -11762,7 +11762,16 @@ impl Application {
             | SemanticCommandId::UpdateCopyReleaseUrl
             | SemanticCommandId::NetworkMapToggle
             | SemanticCommandId::NetworkMapBack
-            | SemanticCommandId::NetworkMapForward => Ok(ApplicationTransition::Continue),
+            | SemanticCommandId::NetworkMapForward
+            | SemanticCommandId::NetworkMapSearch
+            | SemanticCommandId::NetworkMapZoomIn
+            | SemanticCommandId::NetworkMapZoomOut
+            | SemanticCommandId::NetworkMapFitAll
+            | SemanticCommandId::NetworkMapResetLayout
+            | SemanticCommandId::NetworkMapCentre
+            | SemanticCommandId::NetworkMapFocusSelection
+            | SemanticCommandId::NetworkMapShowGraph
+            | SemanticCommandId::NetworkMapShowList => Ok(ApplicationTransition::Continue),
             SemanticCommandId::WslOpen => Ok(self.invoke_wsl_open()),
             SemanticCommandId::HyperlinkOpen => {
                 let SemanticSubject::Hyperlink(target) = invocation.subject else {

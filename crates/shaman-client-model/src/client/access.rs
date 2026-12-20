@@ -675,6 +675,15 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::NetworkMapToggle
         | Id::NetworkMapBack
         | Id::NetworkMapForward
+        | Id::NetworkMapSearch
+        | Id::NetworkMapZoomIn
+        | Id::NetworkMapZoomOut
+        | Id::NetworkMapFitAll
+        | Id::NetworkMapResetLayout
+        | Id::NetworkMapCentre
+        | Id::NetworkMapFocusSelection
+        | Id::NetworkMapShowGraph
+        | Id::NetworkMapShowList
         | Id::LandingIssueDetach
         | Id::RegistryBrowserPrevious
         | Id::RegistryBrowserNext

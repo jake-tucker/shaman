@@ -362,6 +362,15 @@ impl ClientModel {
             | SemanticCommandId::NetworkMapToggle
             | SemanticCommandId::NetworkMapBack
             | SemanticCommandId::NetworkMapForward
+            | SemanticCommandId::NetworkMapSearch
+            | SemanticCommandId::NetworkMapZoomIn
+            | SemanticCommandId::NetworkMapZoomOut
+            | SemanticCommandId::NetworkMapFitAll
+            | SemanticCommandId::NetworkMapResetLayout
+            | SemanticCommandId::NetworkMapCentre
+            | SemanticCommandId::NetworkMapFocusSelection
+            | SemanticCommandId::NetworkMapShowGraph
+            | SemanticCommandId::NetworkMapShowList
             | SemanticCommandId::TranscriptFocus
             | SemanticCommandId::SettingsOpen
             | SemanticCommandId::SettingsIntegrationsOpen
