@@ -2279,7 +2279,12 @@ fn two_clients_follow_renames_and_forget_absent_access_on_reattachment() {
         hear(client, ManagedEvent::Recovering(recovering(1)));
         hear(client, ManagedEvent::Connected(health(second)));
         assert_eq!(client.access_reading().invite.serial, 0);
-        assert!(client.access_reading().outstanding().is_empty());
+        assert!(
+            client
+                .access_reading()
+                .outstanding(crate::access::OfferRoute::Terminal)
+                .is_empty()
+        );
         assert!(!client.access_reading().ready);
         hear(client, ManagedEvent::Remotes(vec![]));
         hear(client, ManagedEvent::Peers(vec![]));

@@ -10,6 +10,7 @@
 
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
+use shaman_client_model::access::{MachineAccess, OfferRoute, PendingOffer};
 use shaman_client_model::paired_peers::{
     ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, PAUSED_NETWORK_READ_NOTE,
     POSTURE_LIMIT, PRESET, PeerEdit, PeerEditAnswered, PeerNetworkReadRight, PeerReading,
@@ -85,7 +86,7 @@ pub(crate) struct PeersView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) preview_machines: bool,
     /// Expanded machine rows follow the pin across local renames.
-    pub(crate) managing: std::collections::HashSet<String>,
+    managing: std::collections::HashSet<String>,
     /// The Peer whose access is being edited, under its own row.
     edit: Option<PeerEdit>,
     /// The removal asked about, while its confirmation stands.
@@ -110,6 +111,24 @@ impl PeersView {
             next_request_id: self.next_request_id,
             ..Self::default()
         };
+    }
+
+    /// An interruption discards drafts, but preserves expanded machine rows.
+    pub(super) fn clear_transient(&mut self) {
+        let managing = std::mem::take(&mut self.managing);
+        self.clear();
+        self.managing = managing;
+    }
+
+    pub(crate) fn manage(&mut self, pin: String) {
+        self.managing.insert(pin);
+    }
+
+    pub(crate) fn retain_paired(&mut self, peers: &[Peer], remotes: &[shaman_protocol::Remote]) {
+        self.managing.retain(|pin| {
+            peers.iter().any(|p| p.fingerprint == *pin)
+                || remotes.iter().any(|r| r.fingerprint == *pin)
+        });
     }
 
     pub(super) fn take_request_id(&mut self) -> u64 {
@@ -167,7 +186,7 @@ impl Window {
     fn toggle_machine(&mut self, pin: &str) {
         let view = &mut self.settings.peers;
         if !view.managing.remove(pin) {
-            view.managing.insert(pin.to_owned());
+            view.manage(pin.to_owned());
             return;
         }
 
@@ -498,12 +517,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     list
 }
 
-fn machine_row(
-    window: &Window,
-    machine: shaman_client_model::access::MachineAccess<'_>,
-    stacked: bool,
-    kit: &Kit,
-) -> El {
+fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: &Kit) -> El {
     let pin = machine.fingerprint;
     let key = |part: &str| part_key(pin, part);
     let open = window.settings.peers.managing.contains(pin);
@@ -585,22 +599,40 @@ fn machine_row(
         );
     if open {
         let here = &window.local_machine;
-        if !machine.remotes.is_empty() {
+        let pending = |part: &str, offer: PendingOffer| {
+            let summary = offer.summary();
+            let guidance = offer.guidance(OfferRoute::Desktop);
+            text(format!("{summary}. {guidance}"))
+                .key(key(part))
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap()
+        };
+        let outbound = machine.pending_outbound();
+        if !machine.remotes.is_empty() || outbound.is_some() {
             body = body.child(title(
                 "from-here",
                 format!("Outbound · {here} → {}", machine.name()),
             ));
-            for remote in machine.remotes {
+            if let Some(offer) = outbound {
+                body = body.child(pending("pending-outbound", offer));
+            }
+            for remote in &machine.remotes {
                 body = body.child(super::serving::remote_card(window, remote, kit));
             }
         }
-        if let Some(peer) = machine.peer {
-            body = body
-                .child(title(
-                    "to-here",
-                    format!("Inbound · {} → {here}", peer.name),
-                ))
-                .child(card(window, peer, stacked, kit));
+        let inbound = machine.pending_inbound();
+        if machine.peer.is_some() || inbound.is_some() {
+            let name = machine
+                .peer
+                .map_or_else(|| machine.name(), |peer| peer.name.as_str());
+            body = body.child(title("to-here", format!("Inbound · {name} → {here}")));
+            if let Some(offer) = inbound {
+                body = body.child(pending("pending-inbound", offer));
+            }
+            if let Some(peer) = machine.peer {
+                body = body.child(card(window, peer, stacked, kit));
+            }
         }
     }
     body

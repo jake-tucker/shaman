@@ -751,7 +751,11 @@ fn machine_access_joins_only_full_pins_and_keeps_each_direction_independent() {
         flow.machines(&[], &remotes)[0].inbound(),
         "Offer sent · no access"
     );
-    assert!(flow.outstanding()[0].1.contains("Withdraw in /connect"));
+    assert!(
+        flow.outstanding(crate::access::OfferRoute::Terminal)[0]
+            .1
+            .ends_with("Withdraw in /connect.")
+    );
     assert_eq!(flow.machines(&peers, &[])[0].outbound(), "Not paired");
 }
 
@@ -776,6 +780,15 @@ fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
         flow.machines(&[peer], &[])[0].outbound(),
         "Offer pending · no access"
     );
-    assert!(flow.outstanding()[0].1.contains("/connect"));
+    assert!(
+        flow.outstanding(crate::access::OfferRoute::Terminal)[0]
+            .1
+            .ends_with("Answer in /connect.")
+    );
+    assert!(
+        flow.outstanding(crate::access::OfferRoute::Desktop)[0]
+            .1
+            .ends_with("Answer in /connect in the TUI.")
+    );
     assert!(flow.offers.held[0].notice);
 }

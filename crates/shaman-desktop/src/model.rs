@@ -922,15 +922,9 @@ impl Window {
             self.sync_wsl_after_update(tx);
         }
         if pairings_told {
-            self.settings.peers.managing.retain(|pin| {
-                self.model.peers().iter().any(|p| p.fingerprint == *pin)
-                    || self
-                        .model
-                        .remotes()
-                        .listed()
-                        .iter()
-                        .any(|r| r.fingerprint == *pin)
-            });
+            self.settings
+                .peers
+                .retain_paired(self.model.peers(), self.model.remotes().listed());
         }
         if peers_told {
             self.peers_told(tx);

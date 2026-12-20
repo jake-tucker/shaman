@@ -912,7 +912,11 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .wrap(),
         );
 
-    for (key, detail) in window.model.access_reading().outstanding() {
+    for (key, detail) in window
+        .model
+        .access_reading()
+        .outstanding(shaman_client_model::access::OfferRoute::Desktop)
+    {
         card = card.child(
             text(detail)
                 .key(format!("{SUMMARY_SECTION_KEY}-{key}"))

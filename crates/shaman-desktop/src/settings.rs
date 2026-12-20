@@ -975,9 +975,7 @@ impl SettingsView {
         self.numeric_drafts.clear();
         self.agent_picker_target = None;
         self.providers.clear_transient();
-        let managing = std::mem::take(&mut self.peers.managing);
-        self.peers.clear();
-        self.peers.managing = managing;
+        self.peers.clear_transient();
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();

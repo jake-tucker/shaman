@@ -370,7 +370,7 @@ impl Window {
             #[cfg(any(debug_assertions, test))]
             narrow_picker_preview: false,
             platform: opening.platform,
-            local_machine: shaman_pairing::machine_hostname(),
+            local_machine: services.hostname.read(),
             panes: opening.panes,
             opened_pinned: opening.pinned,
             channel,
