@@ -309,6 +309,10 @@ fn an_edit_shuts_as_its_peer_goes() {
     tell(&mut rt, &[phone()]);
     assert!(rt.state.settings.peers.edit().is_none());
     assert!(find(&rt, SAVE_KEY).is_none());
+    let next = part_key(&phone().fingerprint, "manage");
+    assert_eq!(focused(&rt).as_deref(), Some(next.as_str()));
+    tell(&mut rt, &[]);
+    assert_eq!(focused(&rt).as_deref(), Some(SECTION_KEY));
 }
 
 #[test]
@@ -1176,4 +1180,43 @@ fn manage_shows_a_made_offer_without_peer_controls() {
     assert!(find(&rt, &key("edit")).is_none());
     assert!(find(&rt, &key("remove")).is_none());
     assert!(asked(&mut replies).is_empty());
+}
+
+#[test]
+fn another_peer_cannot_replace_an_unsaved_grant() {
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop(), phone()]);
+    press(&mut rt, &part_key(&laptop().id, "edit"));
+    settled(&mut rt);
+    press(&mut rt, &capability_key(PeerCapability::UsageRead));
+    let draft = rt.state.settings.peers.edit().unwrap().draft().grant();
+    rt.update(|w, tx| w.edit_peer(&phone().id, tx));
+    let edit = rt.state.settings.peers.edit().unwrap();
+    assert_eq!(edit.peer_id(), laptop().id);
+    assert_eq!(edit.draft().grant(), draft);
+    assert!(requests(&mut replies).is_empty());
+    rt.update(|w, tx| w.close_settings(tx));
+    assert!(rt.state.settings.peers.edit().is_none());
+}
+
+#[test]
+fn escape_returns_from_details_to_the_machine_then_to_the_list() {
+    let (Opened { mut rt, .. }, _) = on_paired_peers(&[]);
+    tell(&mut rt, &[laptop()]);
+    open_machine(&mut rt, &laptop().fingerprint);
+    let details = part_key(&laptop().id, "details");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, details.clone()));
+    settled(&mut rt);
+    press(&mut rt, &details);
+    settled(&mut rt);
+    assert!(find(&rt, &part_key(&laptop().id, "details-panel")).is_some());
+    esc(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some(details.as_str()));
+    esc(&mut rt);
+    assert!(rt.state.settings.is_open());
+    assert_eq!(
+        focused(&rt),
+        Some(part_key(&laptop().fingerprint, "manage"))
+    );
+    esc(&mut rt);
+    assert!(!rt.state.settings.is_open());
 }

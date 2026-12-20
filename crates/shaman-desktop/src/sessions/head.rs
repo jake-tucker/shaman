@@ -256,6 +256,8 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         )
         .role("button")
         .label(format!("Sessions in {label}"))
+        .focusable(true)
+        .press_on_return()
         .expanded(window.sidebar.choosing_scope)
         .on_press(|window: &mut Window| {
             window.sidebar.choosing_scope = !window.sidebar.choosing_scope;
@@ -324,6 +326,11 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         }
         menu = menu.item(item);
     }
+    menu = menu.item(
+        MenuItem::new("Manage remote access…")
+            .key("outlook-manage")
+            .on_select_tx(Window::manage_from_sidebar),
+    );
     if window.platform == crate::platform::Platform::Windows {
         let wsl_label = if window.model.wsl().paired_wsl_remote_count() == 0 {
             WSL_SETUP_ITEM

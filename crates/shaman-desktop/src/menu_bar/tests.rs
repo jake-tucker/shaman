@@ -142,7 +142,17 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
             MenuEntry::Item(spec) => spec.location == MenuLocation::App,
         })
         .collect();
-    assert_eq!(app_entries.len(), 9);
+    assert_eq!(app_entries.len(), 12);
+    for (item, title) in app_entries[9..].iter().zip([
+        "Look into…",
+        "Manage remote access…",
+        "Manage paired peers…",
+    ]) {
+        assert!(
+            matches!(item, MenuEntry::Item(spec) if spec.title == title),
+            "{item:?}"
+        );
+    }
     assert_eq!(app_entries[0], &MenuEntry::Separator(MenuLocation::App));
     let settings = match app_entries[1] {
         MenuEntry::Item(spec) => spec,
@@ -255,6 +265,9 @@ fn picker_items_end_in_ellipsis_and_no_item_carries_a_check_mark() {
 
     let expected_ellipsis = [
         SemanticCommandId::RelayOpen,
+        SemanticCommandId::ConnectOpen,
+        SemanticCommandId::RemoteAccessOpen,
+        SemanticCommandId::PeersOpen,
         SemanticCommandId::SettingsOpen,
         SemanticCommandId::UpdateOpen,
         SemanticCommandId::SessionRename,

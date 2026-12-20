@@ -150,6 +150,15 @@ pub(crate) struct ServingView {
 }
 
 impl ServingView {
+    pub(super) fn back_in_remote(&mut self) -> Option<String> {
+        if let Some((name, _)) = self.sharing_review.take() {
+            return Some(remote_part_key(&name, "sharing-toggle"));
+        }
+        self.expanded_remote
+            .take()
+            .map(|name| remote_part_key(&name, "details-toggle"))
+    }
+
     pub(super) fn close_remote_details(&mut self, name: &str) {
         if self.expanded_remote.as_deref() == Some(name) {
             self.expanded_remote = None;

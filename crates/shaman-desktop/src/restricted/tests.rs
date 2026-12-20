@@ -750,3 +750,22 @@ fn a_limit_this_build_does_not_know_says_to_update_here() {
     }
     assert_eq!(text_of(&rt, "model-picker-posture-follow-why"), says);
 }
+
+#[test]
+fn local_management_over_read_only_work_keeps_the_draft_and_returns_to_the_access_bar() {
+    let (Opened { mut rt, .. }, _) = asking("access-read-only");
+    let route = rt.state.model.open().route().cloned();
+    rt.update(|w, tx| {
+        w.run_menu_command(
+            shaman_client_model::commands::SemanticCommandId::RemoteAccessOpen,
+            tx,
+        )
+    });
+    settled(&mut rt);
+    assert!(rt.state.settings.is_open());
+    rt.update(|w, tx| w.close_settings(tx));
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some(BAR_KEY));
+    assert_eq!(rt.state.model.open().route(), route.as_ref());
+    assert_eq!(rt.state.composer.text, "Then run it on the build box");
+}

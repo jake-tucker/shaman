@@ -693,6 +693,17 @@ impl Window {
                 self.retry_unreachable_outlook();
                 true
             }
+            SemanticCommandId::ConnectOpen => {
+                self.choose_sidebar_scope(tx);
+                tx.focus_when_shown(
+                    crate::sessions::head::outlook_key(self.model.outlook()),
+                    true,
+                );
+                true
+            }
+            SemanticCommandId::RemoteAccessOpen | SemanticCommandId::PeersOpen => {
+                self.open_remote_access(id, None, tx)
+            }
             SemanticCommandId::SettingsOpen => {
                 if !tx.key_repeat() {
                     self.open_settings(tx);

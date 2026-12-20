@@ -1441,6 +1441,12 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
     );
     let _ = asked(&mut replies);
 
+    press(&mut rt, "band-remote");
+    settle(&mut rt);
+    assert!(rt.state.settings.is_open());
+    let manage = crate::settings::peers::part_key("aa", "manage");
+    assert!(find(&rt, &manage).is_some());
+
     // The Remote is renamed from a TUI: "studio" -> "desk" (same key fingerprint "aa").
     crate::testing::land(
         &mut rt,
@@ -1452,6 +1458,10 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
     );
     let desk = Outlook::Remote("desk".to_owned());
     assert_eq!(rt.state.model.outlook(), &desk);
+    settle(&mut rt);
+    assert!(find(&rt, &manage).is_some());
+    rt.update(|w, tx| w.close_settings(tx));
+    settle(&mut rt);
     assert_eq!(text_of(&rt, "band-remote"), "desk");
     assert_eq!(text_of(&rt, "sidebar-scope-label"), "desk › All workspaces");
 
@@ -2057,4 +2067,37 @@ fn keyboard_highlight_alone_does_not_swap_the_right_slot_to_settle() {
         "keyboard highlight must not swap the right slot to Settle"
     );
     assert_eq!(text_of(&rt, &format!("{row_id}-slot")), "2m");
+}
+
+#[test]
+fn managing_from_the_sidebar_leaves_the_listing_alone() {
+    let mut rt = posed("sidebar-outlook-menu");
+    let scope = rt.state.model.sidebar().scope().clone();
+    press(&mut rt, "outlook-manage");
+    settle(&mut rt);
+    assert!(rt.state.settings.is_open());
+    assert!(!rt.state.sidebar.choosing_scope);
+    rt.update(|w, tx| w.close_settings(tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.model.sidebar().scope(), &scope);
+    assert!(element(&rt, "sidebar-scope").focused);
+}
+
+#[test]
+fn remote_child_opens_its_own_machine_over_a_local_parent_even_during_an_outage() {
+    for scene in ["subagent-remote-open", "subagent-remote-unreachable"] {
+        let mut rt = posed(scene);
+        let route = rt.state.model.open().route().cloned();
+        assert_eq!(rt.state.model.outlook(), &shaman_protocol::Outlook::Local);
+        assert_eq!(text_of(&rt, "band-remote"), "studio");
+        press(&mut rt, "band-remote");
+        settle(&mut rt);
+        let manage =
+            crate::settings::peers::part_key(crate::fixtures::remote_tree::STUDIO_FP, "manage");
+        assert!(element(&rt, &manage).focused);
+        rt.update(|w, tx| w.close_settings(tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.model.open().route(), route.as_ref());
+        assert!(element(&rt, "band-remote").focused);
+    }
 }

@@ -709,7 +709,11 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     let bar_session = (attached && !overlay_open && !picker_open && resolved_bar(window).is_some())
         .then(|| window.model.open().route().cloned())
         .flatten();
-    if bar_session != window.subagent_focus.bar_session {
+    // A settings sheet covers the same child. Treating it as a newly opened
+    // child on return would take focus away from the session header.
+    let covered = window.settings.is_open()
+        && window.model.open().route() == window.subagent_focus.bar_session.as_ref();
+    if !covered && bar_session != window.subagent_focus.bar_session {
         let was_subagent = window.subagent_focus.bar_session.is_some();
         window.subagent_focus.bar_session = bar_session.clone();
         if bar_session.is_some()

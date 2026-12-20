@@ -87,6 +87,8 @@ pub(crate) struct PeersView {
     pub(crate) preview_machines: bool,
     /// Expanded machine rows follow the pin across local renames.
     managing: std::collections::HashSet<String>,
+    /// Rows opened from inside the sheet. Direct routes start at their own root.
+    opened_here: Vec<String>,
     /// The Peer whose access is being edited, under its own row.
     edit: Option<PeerEdit>,
     /// The removal asked about, while its confirmation stands.
@@ -129,6 +131,7 @@ impl PeersView {
             peers.iter().any(|p| p.fingerprint == *pin)
                 || remotes.iter().any(|r| r.fingerprint == *pin)
         });
+        self.opened_here.retain(|pin| self.managing.contains(pin));
     }
 
     pub(super) fn take_request_id(&mut self) -> u64 {
@@ -183,12 +186,90 @@ pub(super) fn peers_ask(request: PeersRequest) -> Ask {
 }
 
 impl Window {
+    /// Keep the row position only as a fallback when the pin disappears.
+    pub(crate) fn focused_machine(&self, tx: &Tx) -> Option<(usize, String)> {
+        if !self.settings.is_open()
+            || self.settings.group != shaman_protocol::settings::SettingGroup::RemoteAccess
+        {
+            return None;
+        }
+        self.model
+            .machines()
+            .iter()
+            .enumerate()
+            .find_map(|(index, machine)| {
+                let focused = tx.focused().is_some_and(|key| {
+                    key == part_key(machine.fingerprint, "manage")
+                        || machine.peer.is_some_and(|peer| {
+                            key.starts_with(&format!("{}-", peer_key(&peer.id)))
+                        })
+                });
+                let editing = machine
+                    .peer
+                    .is_some_and(|peer| self.settings.peers.edits(peer).is_some());
+                (focused || editing).then(|| (index, machine.fingerprint.to_owned()))
+            })
+    }
+
+    pub(crate) fn restore_machine(&mut self, (index, pin): (usize, String), tx: &mut Tx) {
+        let machines = self.model.machines();
+        if machines.iter().any(|machine| machine.fingerprint == pin) {
+            return;
+        }
+        let next = machines
+            .get(index)
+            .or_else(|| machines.last())
+            .map(|machine| machine.fingerprint.to_owned());
+        self.focus_machine(next, false, tx);
+    }
+
+    pub(super) fn focus_machine(&mut self, pin: Option<String>, expand: bool, tx: &mut Tx) {
+        let key = if let Some(pin) = pin {
+            let key = part_key(&pin, "manage");
+            if expand {
+                self.settings.peers.manage(pin);
+            }
+            key
+        } else {
+            SECTION_KEY.to_owned()
+        };
+        tx.focus_when_shown(key.clone(), true);
+        tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, key);
+    }
+
+    pub(super) fn back_in_access(&mut self, tx: &mut Tx) -> bool {
+        if self.settings.group != shaman_protocol::settings::SettingGroup::RemoteAccess {
+            return false;
+        }
+        if self.cancel_peer_edit(tx) {
+            return true;
+        }
+        let peers = &mut self.settings.peers;
+        let key = if let Some((id, _)) = peers.sharing_review.take() {
+            part_key(&id, "sharing-toggle")
+        } else if let Some(id) = peers.expanded_details.take() {
+            part_key(&id, "details")
+        } else if let Some(key) = self.settings.serving.back_in_remote() {
+            key
+        } else if let Some(pin) = peers.opened_here.pop() {
+            self.toggle_machine(&pin);
+            part_key(&pin, "manage")
+        } else {
+            return false;
+        };
+        tx.focus_when_shown(key.clone(), true);
+        tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, key);
+        true
+    }
+
     fn toggle_machine(&mut self, pin: &str) {
         let view = &mut self.settings.peers;
         if !view.managing.remove(pin) {
             view.manage(pin.to_owned());
+            view.opened_here.push(pin.to_owned());
             return;
         }
+        view.opened_here.retain(|opened| opened != pin);
 
         // Closing one machine abandons only its private drafts. An accepted
         // save still needs to receive its own answer.
@@ -218,15 +299,22 @@ impl Window {
         }
     }
 
-    /// Opens the editor of what the Peer `id` may do, letting go of any other's.
+    /// A second editor must not silently discard unsaved changes.
+    fn peer_edit_blocked(&self, id: &str) -> bool {
+        self.settings.peers.edit.as_ref().is_some_and(|edit| {
+            edit.is_saving() || (edit.peer_id() != id && edit.draft().request().is_some())
+        })
+    }
+
+    /// Opens the editor of what the Peer `id` may do.
     pub(crate) fn edit_peer(&mut self, id: &str, tx: &mut Tx) {
         if !self.model.access_reading().ready {
             return;
         }
-        let view = &mut self.settings.peers;
-        if view.edit.as_ref().is_some_and(PeerEdit::is_saving) {
+        if self.peer_edit_blocked(id) {
             return;
         }
+        let view = &mut self.settings.peers;
         let peer = self.model.peers().iter().find(|peer| peer.id == id);
         view.edit = peer.and_then(PeerEdit::of);
         if view.edit.is_some() {
@@ -458,6 +546,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     );
     let mut list = col()
         .key(SECTION_KEY)
+        .focusable(true)
         .role("group")
         .label(HEADING)
         .w_full()
@@ -718,7 +807,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                     .disabled(
                         !window.model.access_reading().ready
                             || said.access.is_none()
-                            || view.edit.as_ref().is_some_and(PeerEdit::is_saving),
+                            || window.peer_edit_blocked(&peer.id),
                     )
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
                         if !window

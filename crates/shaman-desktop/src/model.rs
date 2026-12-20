@@ -851,6 +851,7 @@ impl Window {
         let identity_told = matches!(event, ManagedEvent::IdentityStanding(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
         let pairings_told = peers_told || matches!(event, ManagedEvent::Remotes(_));
+        let machine = pairings_told.then(|| self.focused_machine(tx)).flatten();
         let map_evidence_changed = matches!(
             event,
             ManagedEvent::Remotes(_)
@@ -961,6 +962,9 @@ impl Window {
         }
         if peers_told {
             self.peers_told(tx);
+        }
+        if let Some(machine) = machine {
+            self.restore_machine(machine, tx);
         }
         if map_evidence_changed {
             self.reconcile_network_map();
@@ -1388,19 +1392,19 @@ impl Window {
     /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory),
     /// shows `outlook`'s listing under "All workspaces", reconciles Remote catalog streams, and lists its Sessions.
     pub(crate) fn turn_outlook(&mut self, outlook: Outlook) {
+        self.sidebar.choosing_scope = false;
+        if *self.model.outlook() == outlook {
+            return;
+        }
         self.withdrawn_on_focus = None;
         self.leave_aside();
         self.model.close_subagent_picker();
         if let Some(ask) = self.dialogs.close_all() {
             self.reply(vec![ask]);
         }
-        self.sidebar.choosing_scope = false;
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
-        if *self.model.outlook() == outlook {
-            return;
-        }
         self.abandon_uploads_for_draft(&DraftKey::Landing);
         let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook.clone())));
         let directory = self

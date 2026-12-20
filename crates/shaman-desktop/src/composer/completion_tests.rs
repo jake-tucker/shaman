@@ -656,13 +656,8 @@ fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit
 }
 
 #[test]
-fn all_four_tui_commands_are_omitted_from_completions_and_answered_with_draft_kept() {
+fn terminal_only_commands_are_omitted_from_completions_and_answered_with_draft_kept() {
     let cases = [
-        (
-            "/connect",
-            SemanticCommandId::ConnectOpen,
-            "/connect isn't in the desktop app yet. Run `shaman` in a terminal and use /connect there.",
-        ),
         (
             "/pair",
             SemanticCommandId::PairOpen,
@@ -683,7 +678,7 @@ fn all_four_tui_commands_are_omitted_from_completions_and_answered_with_draft_ke
     let idle = session("TuiCommands", 1, false);
     let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
 
-    // None of the four appears in `/` completions.
+    // None of these appears in `/` completions.
     typed(&mut rt, "/");
     let initial = completion_option_keys(&rt);
     for (_, id, _) in &cases {
@@ -1567,4 +1562,89 @@ fn model_mention_dismissal_leaves_shorthand_literal_and_click_inserts_only_one_r
     assert_eq!(draft(&rt), "Use &claude or model:claude/claude-sonnet-4-6 ");
     assert!(element(&rt, "composer").focused);
     assert!(admitted(&mut replies).is_empty());
+}
+
+#[test]
+fn remote_commands_open_local_controls_without_sending_a_prompt() {
+    for (slash, command) in [
+        ("/connect", SemanticCommandId::ConnectOpen),
+        ("/peers", SemanticCommandId::PeersOpen),
+    ] {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), Platform::Mac);
+        typed(&mut rt, slash);
+        assert!(completion_option_keys(&rt).contains(&command_row_key(command)));
+        tap(&mut rt, Key::Enter);
+        assert!(draft(&rt).is_empty());
+        if command == SemanticCommandId::ConnectOpen {
+            assert!(rt.state.sidebar.choosing_scope);
+        } else {
+            assert!(rt.state.settings.is_open());
+            assert_eq!(
+                rt.state.settings.group,
+                shaman_protocol::settings::SettingGroup::RemoteAccess
+            );
+        }
+        let asks = asked(&mut replies);
+        if command == SemanticCommandId::ConnectOpen {
+            assert!(asks.is_empty(), "{asks:?}");
+        } else {
+            assert!(
+                matches!(
+                    asks.as_slice(),
+                    [Ask::Own(
+                        crate::run::OwnRequest::ReadPassiveServingDiagnostics { .. }
+                    )]
+                ),
+                "{asks:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_invites_are_discarded_before_dispatch_and_recall() {
+    let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), Platform::Mac);
+    typed(&mut rt, "/pair malformed-private-value");
+    tap(&mut rt, Key::Enter);
+    assert!(draft(&rt).is_empty());
+    assert!(text_of(&rt, "composer-line").contains("Open /pair"));
+    tap(&mut rt, Key::Up);
+    assert!(!draft(&rt).contains("malformed-private-value"));
+    assert!(asked(&mut replies).is_empty());
+}
+
+#[test]
+fn managing_access_keeps_the_selected_draft_and_its_private_bindings() {
+    for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+        let (mut rt, _replies, _) = open_session(&session("Writing", 2, false), platform);
+        typed(&mut rt, "unsent ");
+        let key = rt.state.model.draft_in_view();
+        rt.update(|w, _| {
+            let current = w.model.draft_in_view();
+            let draft = w.model.drafts_mut().draft_mut(current);
+            let at = draft
+                .insert_skill(7..7, &skill("review", "Review changes", Some("repo")))
+                .unwrap();
+            let at = draft.insert_paste(at..at, &"line\n".repeat(200)).unwrap();
+            draft
+                .insert_attachment(at..at, shaman_protocol::AttachmentId::of_bytes(b"image"))
+                .unwrap();
+            w.show_draft();
+            w.composer.set_selection(0, 6);
+        });
+        let before = rt.state.model.drafts().get(&key).unwrap();
+        let bindings = before.bindings().clone();
+        let expanded = before.expanded_text();
+        rt.update(|w, tx| {
+            assert!(w.run_command(SemanticCommandId::RemoteAccessOpen, tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.state.settings.is_open());
+        tap(&mut rt, Key::Escape);
+        assert!(!rt.state.settings.is_open());
+        let after = rt.state.model.drafts().get(&key).unwrap();
+        assert_eq!(after.bindings(), &bindings);
+        assert_eq!(after.expanded_text(), expanded);
+        assert_eq!(rt.state.composer.selected(), "unsent");
+    }
 }
