@@ -1,6 +1,8 @@
 //! Shared access readings and typed local requests. Each UI owns its drafts.
+use crate::connectivity::RemoteConnectionState;
 use crate::events::ManagedEvent;
-use shaman_protocol::UpdatePeerRequest;
+use shaman_protocol::{Peer, Remote, UpdatePeerRequest};
+use shaman_text::shown_text::short_fingerprint;
 
 /// What a client asks of this machine's Server about its Peers, each under the request number its answer names.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,7 +105,11 @@ impl AccessFlow {
                 if offer.answer.is_some() {
                     format!("Pairing back with {}", offer.peer)
                 } else {
-                    format!("{} offered to pair back", offer.peer)
+                    format!(
+                        "{} · {} offered to pair back. Answer in /connect in the TUI.",
+                        offer.peer,
+                        short_fingerprint(&offer.fingerprint)
+                    )
                 },
             ));
         }
@@ -113,7 +119,10 @@ impl AccessFlow {
                 if offer.withdrawn {
                     format!("Withdrawing offer to {}", offer.remote)
                 } else {
-                    format!("Offered to pair back with {}", offer.remote)
+                    format!(
+                        "Offered to pair back with {}. Withdraw in /connect in the TUI.",
+                        offer.remote
+                    )
                 },
             ));
         }
@@ -132,5 +141,165 @@ impl AccessFlow {
             }
         }
         lines
+    }
+}
+
+/// One local perspective on an established identity. Until the server enforces
+/// uniqueness, keep every outbound alias available for inspection.
+pub struct MachineAccess<'a> {
+    pub fingerprint: &'a str,
+    display_pin: String,
+    pub peer: Option<&'a Peer>,
+    pub remotes: Vec<&'a Remote>,
+    offers: &'a shaman_protocol::PairBackOffers,
+}
+
+impl AccessFlow {
+    /// Only established records supply keys. Offers decorate a direction,
+    /// never create a row or supply evidence for joining two records.
+    pub fn machines<'a>(
+        &'a self,
+        peers: &'a [Peer],
+        remotes: &'a [Remote],
+    ) -> Vec<MachineAccess<'a>> {
+        let mut rows = Vec::new();
+        let mut indices = std::collections::HashMap::new();
+        for fingerprint in peers
+            .iter()
+            .map(|p| p.fingerprint.as_str())
+            .chain(remotes.iter().map(|r| r.fingerprint.as_str()))
+        {
+            indices.entry(fingerprint).or_insert_with(|| {
+                rows.push(MachineAccess {
+                    fingerprint,
+                    display_pin: short_fingerprint(fingerprint).to_owned(),
+                    peer: None,
+                    remotes: vec![],
+                    offers: &self.offers,
+                });
+                rows.len() - 1
+            });
+        }
+        // Keep a visible distinction even when two short fingerprints collide.
+        let mut prefixes = std::collections::HashMap::new();
+        for row in &rows {
+            *prefixes
+                .entry(short_fingerprint(row.fingerprint))
+                .or_insert(0usize) += 1;
+        }
+        for row in &mut rows {
+            if prefixes[short_fingerprint(row.fingerprint)] > 1 {
+                row.display_pin = row.fingerprint.to_owned();
+            }
+        }
+        for peer in peers {
+            rows[indices[peer.fingerprint.as_str()]].peer = Some(peer);
+        }
+        for remote in remotes {
+            rows[indices[remote.fingerprint.as_str()]]
+                .remotes
+                .push(remote);
+        }
+        rows
+    }
+}
+
+impl MachineAccess<'_> {
+    pub fn name(&self) -> &str {
+        self.remotes
+            .first()
+            .map(|r| r.name.as_str())
+            .or_else(|| self.peer.map(|p| p.name.as_str()))
+            .expect("a machine has a pairing")
+    }
+
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.name(), self.display_pin)
+    }
+
+    pub fn removal_effects(&self, here: &str) -> String {
+        let Some(peer) = self.peer else {
+            return String::new();
+        };
+        let mut effects = format!(
+            "{} · {} loses access to {here}.",
+            peer.name, self.display_pin
+        );
+        for remote in &self.remotes {
+            effects.push_str(&format!(" {here} stays paired with {}.", remote.name));
+        }
+        if self
+            .offers
+            .held
+            .iter()
+            .any(|offer| offer.fingerprint == self.fingerprint)
+        {
+            effects.push_str(" The offer to pair back ends.");
+        }
+        effects
+    }
+
+    pub fn outbound(&self) -> String {
+        if self.remotes.is_empty() {
+            return match self
+                .offers
+                .held
+                .iter()
+                .find(|o| o.fingerprint == self.fingerprint)
+            {
+                Some(o) if o.answer.is_some() => "Pairing back pending · no access",
+                Some(_) => "Offer pending · no access",
+                None => "Not paired",
+            }
+            .into();
+        }
+        self.remotes
+            .iter()
+            .map(|remote| {
+                let grant = remote.grant().map_or_else(
+                    || "Grant unknown".into(),
+                    |g| format!("Last known: {}", g.summary()),
+                );
+                let status = RemoteConnectionState::from_status(remote.status).label();
+                if self.remotes.len() > 1 {
+                    format!("{} · {grant} · {status}", remote.name)
+                } else {
+                    format!("{grant} · {status}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn inbound(&self) -> String {
+        if let Some(peer) = self.peer {
+            let grant = peer
+                .grant
+                .grant()
+                .map_or_else(|| "Grant unknown".into(), |g| g.summary());
+            let connection = if peer.connected {
+                "Connected"
+            } else {
+                "Disconnected"
+            };
+            let update = if peer.behind {
+                " · Update Shaman there"
+            } else {
+                ""
+            };
+            return format!("{grant} · {connection}{update}");
+        }
+        // Made offers identify the existing local remote by its local name.
+        match self
+            .offers
+            .made
+            .iter()
+            .find(|o| self.remotes.iter().any(|r| r.name == o.remote))
+        {
+            Some(o) if o.withdrawn => "Withdrawing offer · no access",
+            Some(_) => "Offer sent · no access",
+            None => "Not paired",
+        }
+        .into()
     }
 }
