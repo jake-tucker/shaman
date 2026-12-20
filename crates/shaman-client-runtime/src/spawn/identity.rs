@@ -12,7 +12,25 @@ pub(crate) fn spawn(commands: Administration, ask: IdentityAsk, arrivals: Arriva
                 result,
             })));
         };
-        let result = if let Some(target) = ask.target {
+        if ask.operation == IdentityOperation::TurnOffServing {
+            let result = commands
+                .mutate_setting(shaman_protocol::SettingMutation::ServingEnabled {
+                    value: Some(false),
+                })
+                .await;
+            send(match result {
+                Ok(snapshot) if !snapshot.settings.serving.enabled => IdentityResult::ServingOff,
+                other => IdentityResult::Failed {
+                    cause: other.err().map_or_else(
+                        || "Serving is still enabled.".to_owned(),
+                        |error| error.to_string(),
+                    ),
+                    remediation: "Check the serving preference and retry.".into(),
+                },
+            });
+            return;
+        }
+        let result = if let IdentityOperation::Prepare(target) = ask.operation {
             let request = match target {
                 FirstUseTarget::DevelopmentDefault => IdentityEnsureRequest {
                     expected_serving: Some(ask.serving),
@@ -50,7 +68,7 @@ pub(crate) fn spawn(commands: Administration, ask: IdentityAsk, arrivals: Arriva
         send(match result {
             Ok(status) => match status.record.as_ref().and_then(saved_notice) {
                 Some(notice) => IdentityResult::Ready(notice),
-                None if ask.target.is_none()
+                None if ask.operation == IdentityOperation::Probe
                     && matches!(status.record, Some(LocalIdentityRecordState::Absent)) =>
                 {
                     IdentityResult::Probed(probe_result_from_status(&status))

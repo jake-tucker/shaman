@@ -1586,7 +1586,7 @@ impl<C: Client> Runtime<C> {
                 });
             }
             RuntimeRequest::Identity(ask) => crate::spawn::identity::spawn(
-                self.managed.administration(),
+                self.managed.attached_administration(self.server_run),
                 ask,
                 self.arrivals.clone(),
             ),

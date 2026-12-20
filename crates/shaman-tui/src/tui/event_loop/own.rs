@@ -639,9 +639,10 @@ impl TuiClient {
                 let answers = Answers::access(context, TuiAnswer::Identity);
                 tokio::spawn(async move {
                     let result = match act {
-                        crate::tui::IdentityAct::AllowSoftware(tier) => {
-                            commands.allow_identity_software(tier).await.map(drop)
-                        }
+                        crate::tui::IdentityAct::AllowSoftware(tier) => commands
+                            .allow_identity_software(false, tier)
+                            .await
+                            .map(drop),
                         crate::tui::IdentityAct::Reset => commands.reset_identity().await.map(drop),
                         crate::tui::IdentityAct::MoveToHardware => {
                             commands.rotate_identity().await.map(drop)
@@ -651,7 +652,8 @@ impl TuiClient {
                     let _ = answers.send(ApplicationEvent::IdentityActed { request, result });
                 });
             }
-            ApplicationTransition::BeginFirstUseIdentity
+            ApplicationTransition::TurnOffServingForIdentity
+            | ApplicationTransition::BeginFirstUseIdentity
             | ApplicationTransition::PrepareFirstUseIdentity(_)
             | ApplicationTransition::RetryFirstUseIdentityProbe => {
                 unreachable!("shared identity request")

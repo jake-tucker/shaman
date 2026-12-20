@@ -506,8 +506,9 @@ pub enum SemanticCommandId {
     /// Has the Server keep the Notice that hardware could keep the
     /// software-backed identity key dismissed for good, for that key.
     ServeDismissIdentityNotice,
-    /// Reveals or hides this machine's full 64-hex fingerprint in `/serve`.
+    /// Creates this machine's identity without issuing an invite.
     ServeCreateIdentity,
+    /// Reveals or hides this machine's full 64-hex fingerprint in `/serve`.
     ServeToggleFingerprint,
     /// Copies the revealed full fingerprint (local or peer) in `/serve`.
     ServeCopyFingerprint,
@@ -529,6 +530,8 @@ pub enum SemanticCommandId {
     IdentityStepNext,
     /// Confirms the highlighted choice in the inline first-use identity step.
     IdentityStepConfirm,
+    /// Turns serving off before creating an identity.
+    IdentityStepTurnOffServing,
     /// Retries hardware capability probing in the inline first-use identity step.
     IdentityStepRetry,
     /// Cancels or steps back from the inline first-use identity step.
@@ -1214,6 +1217,7 @@ impl SemanticCommandId {
             Self::IdentityStepPrevious => "identity.step.previous",
             Self::IdentityStepNext => "identity.step.next",
             Self::IdentityStepConfirm => "identity.step.confirm",
+            Self::IdentityStepTurnOffServing => "identity.step.turn-off-serving",
             Self::IdentityStepRetry => "identity.step.retry",
             Self::IdentityStepCancel => "identity.step.cancel",
             Self::ServeClose => "serve.close",

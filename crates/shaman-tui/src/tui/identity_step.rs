@@ -38,11 +38,14 @@ impl RenderStep for IdentityStep {
         let bold = |style: Style| style.add_modifier(Modifier::BOLD);
         let mut lines = Vec::new();
         match phase {
+            StepPhase::TurningOffServing => {
+                lines.push(Line::styled("Turning serving off…", theme.text.subdued))
+            }
             StepPhase::ReviewServing => {
                 lines.push(Line::styled(HEADING, bold(theme.text.primary)));
                 lines.extend(wrapped_lines(RESUME_WARNING, width, theme.feedback.warning));
                 lines.push(Line::styled(
-                    "Enter continue · Esc cancel",
+                    "o turn serving off first · Enter continue · Esc cancel",
                     theme.text.subdued,
                 ));
             }
@@ -488,10 +491,7 @@ mod tests {
         assert!(text.contains("r check again · Esc cancel"));
         assert!(!text.contains(SOFTWARE_QUESTION));
 
-        assert_eq!(
-            step.retry_probe(sample_checklist()),
-            IdentityStepAction::RetryProbe
-        );
+        assert_eq!(step.retry_probe(false), IdentityStepAction::RetryProbe);
         assert!(rendered_text(&step).contains("Checking what this machine can use"));
     }
 }

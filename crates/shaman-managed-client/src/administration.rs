@@ -558,11 +558,15 @@ impl Administration {
     /// local Server's machine alone, where no hardware can keep it.
     pub async fn allow_identity_software(
         &self,
+        resume_serving: bool,
         tier: crate::protocol::SoftwareFallbackTier,
     ) -> Result<crate::protocol::IdentityStatus> {
         self.post(
             &["server", "identity", "fallback"],
-            &crate::protocol::IdentityFallbackRequest { tier },
+            &crate::protocol::IdentityFallbackRequest {
+                tier,
+                resume_serving,
+            },
             "Identity software fallback command",
         )
         .await
@@ -576,7 +580,10 @@ impl Administration {
     ) -> Result<crate::protocol::IdentityStatus> {
         self.post(
             &["server", "identity", "revoke-software"],
-            &crate::protocol::IdentityFallbackRequest { tier },
+            &crate::protocol::IdentityFallbackRequest {
+                tier,
+                resume_serving: false,
+            },
             "Identity software consent revocation command",
         )
         .await

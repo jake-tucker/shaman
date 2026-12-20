@@ -183,6 +183,7 @@ pub enum IdentityStepAction {
     Nothing,
     /// Re-run the capability probe (`r`).
     RetryProbe,
+    TurnOffServing,
     /// Prepare and install `target` (after any required confirmation).
     Prepare(FirstUseTarget),
     /// User cancelled with Esc: nothing changed, show `explanation` in place in `overlay`.
@@ -205,6 +206,7 @@ pub struct IdentityStepCompleted {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepPhase {
     ReviewServing,
+    TurningOffServing,
     Probing {
         checklist: Vec<ProbeRow>,
         elapsed: Duration,
@@ -264,8 +266,39 @@ struct ActiveStep {
     overlay: RequestingOverlay,
     resume: IdentityUse,
     serving: bool,
+    turned_off: bool,
     release: bool,
     phase: StepPhase,
+}
+
+impl ActiveStep {
+    fn cancelled(&self) -> IdentityStepAction {
+        IdentityStepAction::Cancelled {
+            overlay: self.overlay,
+            explanation: if self.turned_off {
+                "Serving was turned off. Identity setup was cancelled and your input was kept."
+            } else {
+                CANCELLED_IN_PLACE
+            },
+        }
+    }
+    fn check_storage(&mut self) -> IdentityStepAction {
+        self.id = uuid::Uuid::new_v4();
+        if !self.release {
+            let target = FirstUseTarget::DevelopmentDefault;
+            self.phase = StepPhase::PreparingChosen {
+                target,
+                notice_on_complete: "Identity created".into(),
+                folded_summary: "Development defaults".into(),
+            };
+            return IdentityStepAction::Prepare(target);
+        }
+        self.phase = StepPhase::Probing {
+            checklist: default_probe_checklist(),
+            elapsed: Duration::ZERO,
+        };
+        IdentityStepAction::RetryProbe
+    }
 }
 
 impl IdentityStep {
@@ -281,6 +314,7 @@ impl IdentityStep {
             overlay,
             resume,
             serving: false,
+            turned_off: false,
             release: true,
             phase: StepPhase::Probing {
                 checklist,
@@ -406,7 +440,8 @@ impl IdentityStep {
             StepPhase::ConfirmSoftware { on_accept, .. } => {
                 *on_accept = !*on_accept;
             }
-            StepPhase::ReviewServing
+            StepPhase::TurningOffServing
+            | StepPhase::ReviewServing
             | StepPhase::Probing { .. }
             | StepPhase::PreparingHardware { .. }
             | StepPhase::Blocked { .. }
@@ -421,7 +456,7 @@ impl IdentityStep {
         };
         if matches!(active.phase, StepPhase::ReviewServing) {
             active.serving = true;
-            return self.retry_probe(default_probe_checklist());
+            return active.check_storage();
         }
         match active.phase.clone() {
             StepPhase::ChooseHybrid {
@@ -478,12 +513,9 @@ impl IdentityStep {
                         };
                         return IdentityStepAction::Nothing;
                     }
-                    let overlay = active.overlay;
+                    let cancelled = active.cancelled();
                     self.active = None;
-                    return IdentityStepAction::Cancelled {
-                        overlay,
-                        explanation: CANCELLED_IN_PLACE,
-                    };
+                    return cancelled;
                 }
                 let target = FirstUseTarget::Software(software.tier);
                 let notice = format!(
@@ -498,7 +530,8 @@ impl IdentityStep {
                 };
                 IdentityStepAction::Prepare(target)
             }
-            StepPhase::ReviewServing
+            StepPhase::TurningOffServing
+            | StepPhase::ReviewServing
             | StepPhase::Probing { .. }
             | StepPhase::PreparingHardware { .. }
             | StepPhase::Blocked { .. }
@@ -506,40 +539,76 @@ impl IdentityStep {
         }
     }
 
-    /// Handles `r` (check again) when the step is not currently preparing a key.
-    pub fn retry_probe(&mut self, checklist: Vec<ProbeRow>) -> IdentityStepAction {
+    /// Re-read the preference on each retry. Approval is for one attempt.
+    pub fn retry_probe(&mut self, serving: bool) -> IdentityStepAction {
         let Some(active) = self.active.as_mut() else {
             return IdentityStepAction::Nothing;
         };
-        if matches!(active.phase, StepPhase::ReviewServing) && !active.serving {
+        if matches!(
+            active.phase,
+            StepPhase::ReviewServing
+                | StepPhase::TurningOffServing
+                | StepPhase::PreparingHardware { .. }
+                | StepPhase::PreparingChosen { .. }
+        ) {
             return IdentityStepAction::Nothing;
         }
-        match active.phase {
-            StepPhase::PreparingHardware { .. } | StepPhase::PreparingChosen { .. } => {
-                IdentityStepAction::Nothing
-            }
-            StepPhase::ReviewServing
-            | StepPhase::Probing { .. }
-            | StepPhase::ChooseHybrid { .. }
-            | StepPhase::ConfirmSoftware { .. }
-            | StepPhase::Blocked { .. } => {
-                active.id = uuid::Uuid::new_v4();
-                if !active.release {
-                    let target = FirstUseTarget::DevelopmentDefault;
-                    active.phase = StepPhase::PreparingChosen {
-                        target,
-                        notice_on_complete: "Identity created".into(),
-                        folded_summary: "Development defaults".into(),
-                    };
-                    return IdentityStepAction::Prepare(target);
-                }
-                active.phase = StepPhase::Probing {
-                    checklist,
-                    elapsed: Duration::ZERO,
-                };
-                IdentityStepAction::RetryProbe
-            }
+        active.serving = false;
+        if serving {
+            active.id = uuid::Uuid::new_v4();
+            active.phase = StepPhase::ReviewServing;
+            return IdentityStepAction::Nothing;
         }
+        active.check_storage()
+    }
+
+    pub fn turn_off_serving(&mut self) -> IdentityStepAction {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|a| matches!(a.phase, StepPhase::ReviewServing))
+        else {
+            return IdentityStepAction::Nothing;
+        };
+        active.id = uuid::Uuid::new_v4();
+        active.phase = StepPhase::TurningOffServing;
+        // Never turn serving straight back on as a side effect of a continuation.
+        if matches!(
+            active.resume,
+            IdentityUse::Serve | IdentityUse::EnableServing
+        ) {
+            active.resume = IdentityUse::Create;
+        }
+        IdentityStepAction::TurnOffServing
+    }
+
+    pub fn choose_software(&mut self) -> IdentityStepAction {
+        if let Some(ActiveStep {
+            phase:
+                StepPhase::ChooseHybrid {
+                    software: Some(_),
+                    selected,
+                    ..
+                },
+            ..
+        }) = &mut self.active
+        {
+            *selected = 1;
+            return self.confirm();
+        }
+        IdentityStepAction::Nothing
+    }
+
+    pub fn accept_software(&mut self) -> IdentityStepAction {
+        if let Some(ActiveStep {
+            phase: StepPhase::ConfirmSoftware { on_accept, .. },
+            ..
+        }) = &mut self.active
+        {
+            *on_accept = true;
+            return self.confirm();
+        }
+        IdentityStepAction::Nothing
     }
 
     /// Handles `Esc`: backs out of guarded software confirmation to the hybrid
@@ -575,6 +644,7 @@ impl IdentityStep {
                 };
                 IdentityStepAction::Nothing
             }
+            StepPhase::TurningOffServing => IdentityStepAction::Nothing,
             StepPhase::ReviewServing
             | StepPhase::Probing { .. }
             | StepPhase::ChooseHybrid { .. }
@@ -583,12 +653,9 @@ impl IdentityStep {
                 ..
             }
             | StepPhase::Blocked { .. } => {
-                let overlay = active.overlay;
+                let cancelled = active.cancelled();
                 self.active = None;
-                IdentityStepAction::Cancelled {
-                    overlay,
-                    explanation: CANCELLED_IN_PLACE,
-                }
+                cancelled
             }
         }
     }
@@ -641,7 +708,7 @@ impl IdentityStep {
             | StepPhase::ChooseHybrid { folded_summary, .. }
             | StepPhase::ConfirmSoftware { folded_summary, .. }
             | StepPhase::Blocked { folded_summary, .. } => folded_summary.clone(),
-            StepPhase::ReviewServing | StepPhase::Probing { .. } => {
+            StepPhase::TurningOffServing | StepPhase::ReviewServing | StepPhase::Probing { .. } => {
                 "Checked this machine's key stores".to_owned()
             }
         };
@@ -661,26 +728,41 @@ impl IdentityStep {
     ) -> IdentityStepAction {
         self.begin_probing(overlay, resume, default_probe_checklist());
         self.active.as_mut().unwrap().release = release;
-        if serving {
-            self.active.as_mut().unwrap().phase = StepPhase::ReviewServing;
-            IdentityStepAction::Nothing
-        } else {
-            self.retry_probe(default_probe_checklist())
-        }
+        self.retry_probe(serving)
     }
-    pub fn ask(&self, target: Option<FirstUseTarget>) -> Option<IdentityAsk> {
+
+    pub fn ask(&self) -> Option<IdentityAsk> {
         let active = self.active.as_ref()?;
+        let operation = match active.phase {
+            StepPhase::TurningOffServing => IdentityOperation::TurnOffServing,
+            StepPhase::Probing { .. } => IdentityOperation::Probe,
+            StepPhase::PreparingHardware { target, .. }
+            | StepPhase::PreparingChosen { target, .. } => IdentityOperation::Prepare(target),
+            _ => return None,
+        };
         Some(IdentityAsk {
             id: active.id,
-            target,
+            operation,
             serving: active.serving,
         })
     }
+
     pub fn receive(&mut self, answer: IdentityAnswer) -> IdentityStepAction {
         if self.id() != Some(answer.id) {
             return IdentityStepAction::Nothing;
         }
         match answer.result {
+            IdentityResult::ServingOff => {
+                if let Some(active) = self
+                    .active
+                    .as_mut()
+                    .filter(|a| matches!(a.phase, StepPhase::TurningOffServing))
+                {
+                    active.serving = false;
+                    active.turned_off = true;
+                    return active.check_storage();
+                }
+            }
             IdentityResult::Progress(elapsed) => {
                 self.update_probe_progress(default_probe_checklist(), elapsed)
             }
@@ -693,6 +775,10 @@ impl IdentityStep {
         IdentityStepAction::Nothing
     }
     pub fn ready(&mut self, notice: String) -> IdentityStepAction {
+        // A concurrent winner cannot stand in for the settings acknowledgement.
+        if matches!(self.phase(), Some(StepPhase::TurningOffServing)) {
+            return IdentityStepAction::Nothing;
+        }
         let Some(active) = self.active.take() else {
             return IdentityStepAction::Nothing;
         };
@@ -869,11 +955,18 @@ fn software_option_with_label(
 }
 
 pub const PURPOSE: &str = "Pairing, serving and relay logins use the same identity.";
-pub const RESUME_WARNING: &str = "Serving is enabled. Creating an identity can resume serving immediately. Cancel and turn off serving in Remote access first to keep it off.";
+pub const RESUME_WARNING: &str = "Serving is enabled. Creating an identity or allowing software can resume serving immediately. Turn it off first to keep it off.";
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IdentityOperation {
+    Probe,
+    TurnOffServing,
+    Prepare(FirstUseTarget),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IdentityAsk {
     pub id: uuid::Uuid,
-    pub target: Option<FirstUseTarget>,
+    pub operation: IdentityOperation,
     pub serving: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -883,6 +976,7 @@ pub struct IdentityAnswer {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IdentityResult {
+    ServingOff,
     Progress(Duration),
     Probed(FirstUseProbeResult),
     Failed { cause: String, remediation: String },
@@ -916,7 +1010,7 @@ mod tests {
             IdentityStepAction::Nothing
         );
         assert!(matches!(step.phase(), Some(StepPhase::ReviewServing)));
-        assert_eq!(step.retry_probe(vec![]), IdentityStepAction::Nothing);
+        assert_eq!(step.retry_probe(true), IdentityStepAction::Nothing);
         assert_eq!(step.confirm(), IdentityStepAction::RetryProbe);
         let id = step.id().unwrap();
         let winner = step.ready("In the secure store".into());
@@ -932,6 +1026,25 @@ mod tests {
         );
         assert!(!step.is_open());
     }
+    #[test]
+    fn retry_reads_serving_again_in_both_directions() {
+        let mut step = IdentityStep::default();
+        step.start(
+            RequestingOverlay::Settings,
+            IdentityUse::Create,
+            false,
+            true,
+        );
+        step.preparation_failed("Preference changed".into(), "Review serving".into());
+        assert_eq!(step.retry_probe(true), IdentityStepAction::Nothing);
+        assert!(matches!(step.phase(), Some(StepPhase::ReviewServing)));
+        assert_eq!(step.confirm(), IdentityStepAction::RetryProbe);
+        assert!(step.ask().unwrap().serving);
+        step.preparation_failed("Preference changed".into(), "Review serving".into());
+        assert_eq!(step.retry_probe(false), IdentityStepAction::RetryProbe);
+        assert!(!step.ask().unwrap().serving);
+    }
+
     #[test]
     fn retry_and_close_ignore_previous_answers() {
         let mut step = IdentityStep::default();
@@ -950,10 +1063,7 @@ mod tests {
             },
         });
         assert!(matches!(step.phase(), Some(StepPhase::Blocked { .. })));
-        assert_eq!(
-            step.retry_probe(default_probe_checklist()),
-            IdentityStepAction::RetryProbe
-        );
+        assert_eq!(step.retry_probe(false), IdentityStepAction::RetryProbe);
         assert_eq!(
             step.receive(IdentityAnswer {
                 id,

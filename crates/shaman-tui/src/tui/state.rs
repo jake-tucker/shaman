@@ -85,10 +85,7 @@ use super::{
         IdentityAct, IdentityActed, IdentityChoice, IdentityModal, IdentityPress, IdentityRequest,
         IdentityUse,
     },
-    identity_step::{
-        FirstUseTarget, IdentityStep, IdentityStepAction, RequestingOverlay,
-        default_probe_checklist,
-    },
+    identity_step::{FirstUseTarget, IdentityStep, IdentityStepAction, RequestingOverlay},
     keymap::{
         MetricsKeys, command_for_approval_posture_picker_event, command_for_aside_event,
         command_for_completion_event, command_for_composer_menu_event,
@@ -2423,6 +2420,26 @@ impl TuiState {
         let Some(problem) = problem else {
             return;
         };
+        // A refusal can arrive after the original standing was read. Route
+        // consent through serving review if it could now restart the listener.
+        if matches!(
+            problem.disposition,
+            crate::protocol::IdentityProblemDisposition::FallbackEligible { .. }
+        ) && self.settings().serving.enabled
+            && !self.identity_step.is_open()
+            && let Some(standing) = self.model.identity_standing()
+            && standing.startup_serving_blocked.is_some()
+        {
+            let overlay = match &interrupted {
+                IdentityUse::Redeem => RequestingOverlay::Connect,
+                IdentityUse::RelayLogin(_) => RequestingOverlay::Relay,
+                _ => RequestingOverlay::Serve,
+            };
+            self.identity_step_notice = None;
+            self.identity_step
+                .start(overlay, interrupted, true, standing.release_build);
+            return;
+        }
         let blast_radius = self
             .model
             .identity_standing()
@@ -5406,6 +5423,7 @@ pub enum ApplicationTransition {
     DismissIdentityUpgradeNotice(crate::protocol::IdentityNoticeDismissal),
     /// Probe only for an explicit action.
     BeginFirstUseIdentity,
+    TurnOffServingForIdentity,
     /// Asks the Server/custody layer to prepare and install the chosen first-use
     /// identity target (`hardware`, `hybrid`, or confirmed `software`).
     PrepareFirstUseIdentity(FirstUseTarget),
@@ -8049,6 +8067,7 @@ impl Application {
                 self.use_identity_again(done.resume)
             }
             IdentityStepAction::Nothing => ApplicationTransition::Continue,
+            IdentityStepAction::TurnOffServing => ApplicationTransition::TurnOffServingForIdentity,
             IdentityStepAction::RetryProbe => ApplicationTransition::RetryFirstUseIdentityProbe,
             IdentityStepAction::Prepare(target) => {
                 ApplicationTransition::PrepareFirstUseIdentity(target)
@@ -8116,6 +8135,12 @@ impl Application {
             ApplicationTransition::Continue
         } else if self.state.needs_first_use_identity() {
             self.setup_identity(RequestingOverlay::Serve, action)
+        } else if action == IdentityUse::IssueInvite {
+            self.state
+                .with_serve_ways(ServeOverlay::issue_request)
+                .map_or(ApplicationTransition::Continue, |(request, issuance)| {
+                    ApplicationTransition::IssueInvite { request, issuance }
+                })
         } else {
             self.use_identity_again(action)
         }
@@ -8184,12 +8209,9 @@ impl Application {
             IdentityUse::Serve => ApplicationTransition::BeginServing {
                 request: self.state.begin_invite(),
             },
-            IdentityUse::IssueInvite => self
-                .state
-                .with_serve_ways(ServeOverlay::issue_request)
-                .map_or(ApplicationTransition::Continue, |(request, issuance)| {
-                    ApplicationTransition::IssueInvite { request, issuance }
-                }),
+            // The previous confirmation predates setup or recovery. Keep the
+            // selected ways for review and require a fresh press of Enter.
+            IdentityUse::IssueInvite => ApplicationTransition::Continue,
             IdentityUse::Redeem => self
                 .state
                 .connect_overlay
@@ -12588,11 +12610,15 @@ impl Application {
                 let action = self.state.identity_step.confirm();
                 Ok(self.take_identity_step_action(action))
             }
+            SemanticCommandId::IdentityStepTurnOffServing => {
+                let action = self.state.identity_step.turn_off_serving();
+                Ok(self.take_identity_step_action(action))
+            }
             SemanticCommandId::IdentityStepRetry => {
                 let action = self
                     .state
                     .identity_step
-                    .retry_probe(default_probe_checklist());
+                    .retry_probe(self.state.settings().serving.enabled);
                 Ok(self.take_identity_step_action(action))
             }
             SemanticCommandId::IdentityStepCancel => {
