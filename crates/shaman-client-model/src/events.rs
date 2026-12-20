@@ -296,6 +296,7 @@ impl ManagedEvent {
                 | Self::Remotes(_)
                 | Self::Recovering(_)
                 | Self::RemoteRecovered
+                | Self::SessionCatalogReconciled(_)
                 | Self::RemoteForbidden(_)
                 | Self::RemoteRemoved
                 | Self::RemoteFailed { .. }

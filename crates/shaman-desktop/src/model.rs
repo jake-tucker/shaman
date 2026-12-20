@@ -700,7 +700,7 @@ impl Window {
         let Ok(event) = taking::model_event(event, Instant::now()) else {
             return Vec::new();
         };
-        let mut applied = self.apply(event);
+        let mut applied = self.apply_runtime_event(tx, event);
         if let Some(session_id) = reattached_snapshot_session
             && let Some(open) = self.model.open().reference().cloned()
             && open.session_id == session_id
@@ -819,6 +819,16 @@ impl Window {
         }
     }
 
+    fn apply_runtime_event(&mut self, tx: &mut Tx, event: ClientEvent) -> Applied {
+        let refresh = self.composer_completion.completing_model() && event.changes_model_mentions();
+        let applied = self.apply(event);
+        if refresh {
+            self.sync_composer_completion_only();
+            crate::composer::completion::reveal_active(self, tx);
+        }
+        applied
+    }
+
     /// Lands one event of the Server's lifecycle in the model, answering what it owes: the native frame forced into the
     /// form the Settings now pin, where that moved, the Session catalog it carries taken into the Sidebar's listing,
     /// and any change to paired Remotes carried across the Sidebar, Everywhere, and open Session.
@@ -879,7 +889,7 @@ impl Window {
         let settings_landed = matches!(event, ManagedEvent::SettingsSnapshot(_));
         let mut applied = match taking::model_event(RuntimeEvent::Lifecycle(event), Instant::now())
         {
-            Ok(event) => self.apply(event),
+            Ok(event) => self.apply_runtime_event(tx, event),
             Err(_) => unreachable!("the model takes every lifecycle event"),
         };
         let remotes_changed = applied.remotes.take();
@@ -1256,18 +1266,7 @@ impl Window {
     /// as one that runs on past a Session left may send, it passes over, asking nothing. A claim it lets go of, however
     /// it ended, sends the Landing back where it stood before the claim moved it, as `worktree.afterCreation` says.
     pub(crate) fn apply(&mut self, event: ClientEvent) -> Applied {
-        let refresh_models = self.composer_completion.completing_model()
-            && match &event {
-                ClientEvent::Catalog { event, .. } | ClientEvent::Lifecycle { event, .. } => {
-                    event.changes_model_mentions()
-                }
-                ClientEvent::GraceElapsed(_) | ClientEvent::OriginGone(_) => true,
-                _ => false,
-            };
         let applied = self.model.apply(event).unwrap_or_default();
-        if refresh_models {
-            self.sync_composer_completion_only();
-        }
         if applied.released.is_some() {
             self.model.return_landing();
         }

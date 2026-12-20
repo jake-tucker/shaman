@@ -3927,8 +3927,9 @@ fn the_frame_itself_does_not_change_as_the_caret_blinks() {
 
 #[test]
 fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
+    use crate::tui_rendering::support::{deliver_remotes, remote_granting};
     use shaman::protocol::{
-        ModelAvailability, ModelCatalog, ProviderCatalogStatus, ProviderModelCatalog,
+        ModelAvailability, ModelCatalog, Outlook, ProviderCatalogStatus, ProviderModelCatalog,
     };
     let workspace = workspace_dir();
     let mut app = Application::new(workspace.path(), Default::default());
@@ -3940,6 +3941,8 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
         })),
     )))
     .unwrap();
+    deliver_remotes(&mut app, vec![remote_granting("desk", None)]);
+    let desk = Outlook::Remote("desk".into());
     let catalog = ModelCatalog {
         providers: vec![ProviderModelCatalog {
             provider: ProviderId::new("copilot"),
@@ -3961,8 +3964,12 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
         "Ask &copilot/op".into(),
     )))
     .unwrap();
+    assert!(app.take_provider_asks().iter().any(|ask| matches!(
+        ask, ApplicationTransition::ReconcileCatalogOrigins { catalog_origins, .. }
+            if catalog_origins.contains(&desk)
+    )));
     app.handle_event(ApplicationEvent::Managed(ManagedEvent::ModelCatalog(
-        catalog,
+        catalog.clone(),
     )))
     .unwrap();
     let list = rendered_application_rows(&app).join("\n");
@@ -3970,6 +3977,13 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
         list.contains(" Models ") && list.contains("Opus 4") && list.contains("local"),
         "{list}"
     );
+    app.handle_event(ApplicationEvent::OriginCatalog {
+        outlook: desk,
+        event: ManagedEvent::ModelCatalog(catalog),
+    })
+    .unwrap();
+    let merged = rendered_application_rows(&app).join("\n");
+    assert!(merged.contains("local, desk"), "{merged}");
     for command in [
         CommandId::ConfirmSelectedCompletion,
         CommandId::DeleteBackward,

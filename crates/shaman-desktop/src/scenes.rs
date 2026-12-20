@@ -1174,6 +1174,22 @@ pub(crate) const SCENES: &[Scene] = &[
         w.composer.focused = true;
         w.composed();
     }),
+    ("composer-model-mentions", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::conversation(&mut snapshot, 1);
+        snapshot.messages.last_mut().unwrap().content =
+            "I used model:codex/gpt-5.4 for the first pass. The parser leaves examples in code alone.\n\n`model:other/inline`\n\n~~~\nmodel:other/fenced\n~~~".into();
+        fixtures::open(w, snapshot);
+        w.model.model_picker_mut().adopt_catalog(
+            shaman_protocol::Outlook::Local,
+            fixtures::sample_model_catalog(),
+        );
+        w.composer = rune::TextEdit::new("Compare model:codex/gpt-5.4 with &claude");
+        w.composer.focused = true;
+        w.composed();
+    }),
     // A sent Prompt whose Skill Invocations stand in its bubble as the pills the composer drew them as.
     ("transcript-skill-invocations", |w| {
         attached(w, Platform::current());

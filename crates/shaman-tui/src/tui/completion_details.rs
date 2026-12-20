@@ -60,9 +60,9 @@ impl<'a> CompletionDetails<'a> {
                 command_description
             }
             CompletionRow::Model(item) => {
-                pane.line(&item.label, width, heading);
+                pane.line(&item.title(), width, heading);
                 pane.line(&item.reference(), width, theme.text.subdued);
-                pane.line(&item.machines.join(", "), width, theme.text.primary);
+                pane.line(&item.machine_names(), width, theme.text.primary);
                 return Some(Self {
                     pane,
                     description_row: 2,

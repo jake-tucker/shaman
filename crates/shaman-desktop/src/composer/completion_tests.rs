@@ -1505,14 +1505,42 @@ fn model_mention_from_a_late_catalog_is_atomic_and_stays_plain_in_the_prompt() {
 
 #[test]
 fn model_mentions_in_replies_mark_prose_but_leave_code_alone() {
-    let mut snapshot = session("References", 1, false);
-    snapshot.messages.last_mut().unwrap().content =
-        "Use model:acp/org/opus. Example `model:other/code`\n\n~~~\nmodel:other/fenced\n~~~".into();
-    let (rt, _, _) = open_session(&snapshot, Platform::Mac);
+    let mut rt = opened().rt;
+    crate::testing::pose(&mut rt, "composer-model-mentions");
+    settle(&mut rt);
+    assert!(!completion_option_keys(&rt).is_empty());
+    assert_eq!(rt.state.composer.pills().count(), 1);
     let marks = rt
         .elements()
         .into_iter()
         .filter(|el| !el.exiting && el.role == "mark")
         .count();
     assert_eq!(marks, 1);
+}
+
+#[test]
+fn model_mention_dismissal_leaves_shorthand_literal_and_click_inserts_only_one_reference() {
+    let (mut rt, mut replies, _) = open_session(&session("Mentions", 1, false), Platform::Mac);
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: Outlook::Local,
+            event: shaman_client_model::events::ManagedEvent::ModelCatalog(
+                fixtures::sample_model_catalog(),
+            ),
+        },
+    );
+    typed(&mut rt, "Use &cla");
+    assert!(!completion_option_keys(&rt).is_empty());
+    tap(&mut rt, Key::Escape);
+    typed(&mut rt, "ude");
+    assert!(completion_option_keys(&rt).is_empty());
+    typed(&mut rt, " or &sonnet");
+    settle(&mut rt);
+    let keys = completion_option_keys(&rt);
+    assert_eq!(keys.len(), 1);
+    press(&mut rt, &keys[0]);
+    assert_eq!(draft(&rt), "Use &claude or model:claude/claude-sonnet-4-6 ");
+    assert!(element(&rt, "composer").focused);
+    assert!(admitted(&mut replies).is_empty());
 }

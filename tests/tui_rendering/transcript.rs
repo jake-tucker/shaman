@@ -12871,17 +12871,24 @@ fn a_passed_over_message_on_the_model_its_selection_is_named_for_names_no_model(
 fn model_mention_in_a_reply_is_highlighted_and_copies_as_written() {
     let workspace = workspace_dir();
     let mut app = connected_application(workspace.path());
-    let reference = "model:acp/org/opus";
+    let reference = "model:my_provider/org/opus[1m]";
     app.handle_event(ApplicationEvent::SessionAttached(command_run_snapshot(
         SessionId::new(),
         workspace.path(),
-        &[RunEntry::AgentMessage("Use model:acp/org/opus here")],
+        &[RunEntry::AgentMessage(
+            "Use model:my_provider/org/opus[1m] here. `x`model:a/b",
+        )],
     )))
     .unwrap();
     let buffer = rendered_application_buffer(&app, 80, 24);
     let start = text_position(&buffer, reference);
     assert_ne!(buffer[start].fg, buffer[text_position(&buffer, "Use ")].fg);
     let end = (start.0 + reference.len() as u16 - 1, start.1);
+    assert_eq!(buffer[start].fg, buffer[end].fg);
+    assert_eq!(
+        buffer[text_position(&buffer, "model:a/b")].fg,
+        buffer[text_position(&buffer, "Use ")].fg
+    );
     assert_eq!(
         select_transcript_payload(&mut app, start, end).text,
         reference

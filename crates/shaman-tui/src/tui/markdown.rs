@@ -236,7 +236,14 @@ fn paint(
     mermaid_offset: usize,
 ) -> (RenderedMarkdown, Option<copy::Document>) {
     let (list_plans, code_block_closed) = block_plans(content);
-    let events = html::normalize(Parser::new_ext(content, options()));
+    let parser = Parser::new_ext(content, options());
+    // Markdown can split a single identifier at underscores and brackets.
+    // Merge before painting so both the text and its copy ranges stay whole.
+    let events = if content.contains(shaman_client_model::model_mention::PREFIX) {
+        html::normalize(pulldown_cmark::TextMergeStream::new(parser))
+    } else {
+        html::normalize(parser)
+    };
     let footnotes = footnote_numbers(&events);
     #[cfg(test)]
     if copy {
@@ -447,6 +454,7 @@ struct Renderer<'a> {
     hyperlinks: bool,
     /// Whether an image reads as a link to it, marked as one.
     image_links: bool,
+    after_inline_code: bool,
     /// How many spans stood before the image being read, so one with no words
     /// of its own is named by its file.
     image_from: usize,
@@ -520,6 +528,7 @@ impl<'a> Renderer<'a> {
             width,
             hyperlinks,
             image_links: false,
+            after_inline_code: false,
             image_from: 0,
             lines: Vec::new(),
             current: Vec::new(),
@@ -544,10 +553,12 @@ impl<'a> Renderer<'a> {
     }
 
     fn event(&mut self, event: Event<'_>) {
+        let after_code = self.after_inline_code;
+        self.after_inline_code = matches!(event, Event::Code(_));
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
-            Event::Text(text) => self.text(text.as_ref()),
+            Event::Text(text) => self.text(text.as_ref(), after_code),
             Event::Code(code) => self.push(
                 code.as_ref(),
                 self.current_style().patch(self.theme.markdown.inline_code),
@@ -555,7 +566,9 @@ impl<'a> Renderer<'a> {
             Event::InlineMath(math) | Event::DisplayMath(math) => {
                 self.push(math.as_ref(), self.current_style())
             }
-            Event::Html(html) | Event::InlineHtml(html) => self.text(html.as_ref()),
+            Event::Html(html) | Event::InlineHtml(html) => {
+                self.push(html.as_ref(), self.current_style())
+            }
             Event::FootnoteReference(label) => {
                 let number = footnote_number(&self.footnote_numbers, label.as_ref());
                 self.push(format!("[{number}]"), self.theme.text.subdued);
@@ -868,7 +881,7 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn text(&mut self, text: &str) {
+    fn text(&mut self, text: &str, after_code: bool) {
         if let Some(block) = &mut self.code_block {
             if let Some(source) = &self.source {
                 match &mut block.source {
@@ -877,13 +890,15 @@ impl<'a> Renderer<'a> {
                 }
             }
             block.content.push_str(text);
-        } else if !self.image_links && text.contains("model:") {
+        } else if !self.image_links && text.contains(shaman_client_model::model_mention::PREFIX) {
             // A Markdown text event has one copy range. Slice it alongside
             // the painted spans so selecting just the reference stays exact.
             let source = self.source.take();
             let style = self.current_style();
             let mut offset = 0;
-            for span in shaman_client_model::model_mention::spans(text) {
+            for span in shaman_client_model::model_mention::spans(text)
+                .filter(|span| !after_code || span.start != 0)
+            {
                 self.source = source.as_ref().map(|s| s.slice(offset..span.start));
                 self.push(&text[offset..span.start], style);
                 self.source = source.as_ref().map(|s| s.slice(span.clone()));

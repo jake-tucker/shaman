@@ -6830,12 +6830,7 @@ fn completion_row_line(
             };
             format!("/{}  {}{description}", slash.name, command.title)
         }
-        CompletionRow::Model(item) => format!(
-            "{}{}  {}",
-            if item.warning { "⚠ " } else { "" },
-            item.label,
-            item.machines.join(", ")
-        ),
+        CompletionRow::Model(item) => format!("{}  {}", item.title(), item.machine_names()),
         CompletionRow::Insertion(canonical) => canonical.to_owned(),
         CompletionRow::Reference(target) => super::text_binding::reference_description(target),
         CompletionRow::Skill(skill) => format!(

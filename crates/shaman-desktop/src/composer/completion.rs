@@ -61,6 +61,10 @@ const LIST_PAD: f32 = 4.0;
 /// Prefix for Skill Invocation pill IDs carried by Rune's `Mark::Pill`.
 const SKILL_PILL_PREFIX: &str = "skill:";
 const MODEL_PILL_PREFIX: &str = "model:";
+/// Prefix for Attachment pill IDs carried by Rune's `Mark::Pill`.
+const ATTACHMENT_PILL_PREFIX: &str = "attach:";
+/// Prefix for Collapsed Paste pill IDs carried by Rune's `Mark::Pill`.
+const PASTE_PILL_PREFIX: &str = "paste:";
 
 fn model_pill_id(start: usize) -> String {
     format!("{MODEL_PILL_PREFIX}{start}")
@@ -87,22 +91,18 @@ pub(crate) fn sync_model_marks(
             .filter(|b| b.kind == BindingKind::ModelMention)
             .map(|b| &b.span)
     };
-    let present = edit
-        .pills()
-        .filter(|(_, id)| id.starts_with(MODEL_PILL_PREFIX));
-    if present.map(|(span, _)| span).eq(mentions().cloned()) {
+    let is_model =
+        |m: &MarkRange| matches!(&m.mark, Mark::Pill(id) if id.starts_with(MODEL_PILL_PREFIX));
+    let present = edit.marks().iter().filter(|m| is_model(m));
+    if present.cloned().eq(mentions().map(model_mark)) {
         return;
     }
     let mut marks = edit.marks().to_vec();
-    marks.retain(|m| !matches!(&m.mark, Mark::Pill(id) if id.starts_with(MODEL_PILL_PREFIX)));
+    marks.retain(|m| !is_model(m));
     marks.extend(mentions().map(model_mark));
     marks.sort_by_key(|m| m.start);
     edit.set_marks(marks);
 }
-/// Prefix for Attachment pill IDs carried by Rune's `Mark::Pill`.
-const ATTACHMENT_PILL_PREFIX: &str = "attach:";
-/// Prefix for Collapsed Paste pill IDs carried by Rune's `Mark::Pill`.
-const PASTE_PILL_PREFIX: &str = "paste:";
 
 /// Element key for a Slash Command completion row.
 pub(crate) fn command_row_key(id: SemanticCommandId) -> String {
@@ -1188,11 +1188,7 @@ fn model_row(
     layout: RowLayout,
     kit: &Kit,
 ) -> El {
-    let title = if item.warning {
-        format!("⚠ {}", item.label)
-    } else {
-        item.label.clone()
-    };
+    let title = item.title();
     let detail = item.detail();
     let mut el = row()
         .key(model_row_key(item))

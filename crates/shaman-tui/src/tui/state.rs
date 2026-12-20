@@ -1672,10 +1672,15 @@ impl TuiState {
     /// follows from here, and a Session the model stepped back to from a
     /// remote Subagent whose Pairing ended is attached after the event.
     fn apply_event(&mut self, event: ClientEvent) -> Applied {
+        let refresh_models =
+            self.composer_completion.completing_model() && event.changes_model_mentions();
         let applied = self
             .model
             .apply(event)
             .expect("only a Session's stream event can be refused, and none is handed here");
+        if refresh_models {
+            self.sync_composer_completion();
+        }
         self.access_moved
             .remotes
             .extend(applied.access_moved.remotes.iter().cloned());
@@ -5912,17 +5917,7 @@ impl Application {
         let theme_name = self.state.model.settings().appearance.theme.clone();
         self.state.remember_agent_selection_presentation();
         let mentioning = self.state.composer_completion.completing_model();
-        let catalog_event = match &event {
-            ApplicationEvent::Managed(event) | ApplicationEvent::OriginCatalog { event, .. } => {
-                event.changes_model_mentions()
-            }
-            ApplicationEvent::ReconnectGraceElapsed(_) => true,
-            _ => false,
-        };
         let transition = self.handle_event_inner(event)?;
-        if mentioning && catalog_event {
-            self.state.sync_composer_completion();
-        }
         if mentioning != self.state.composer_completion.completing_model()
             && !self.state.model.remotes().listed().is_empty()
         {
@@ -11240,6 +11235,7 @@ impl Application {
                 }
                 return Ok(transition);
             }
+            self.state.model.model_picker_mut().forget_origin(&outlook);
             self.state.drop_origin_rows(&outlook);
             if !is_current {
                 return Ok(ApplicationTransition::ReconcileCatalogOrigins {
@@ -11268,7 +11264,8 @@ impl Application {
     /// The current Outlook takes every event; a background Origin participates
     /// only while Everywhere includes it, for catalog movement and the Remote
     /// reachability transitions represented beside its cached rows — or, for
-    /// its Model Catalog alone, while the Aside names a Session there. The
+    /// its Model Catalog alone, while the Aside names a Session there.
+    /// A model search also follows catalogs and reachability. The
     /// Workspace listing of every Origin followed is kept, so the Workspace
     /// Picker turned toward it opens on it at once.
     pub(super) fn accepts_catalog_event(&self, outlook: &Outlook, event: &ManagedEvent) -> bool {
@@ -11345,6 +11342,9 @@ impl Application {
                 .model
                 .model_picker_mut()
                 .adopt_catalog(request.outlook().clone(), catalog.clone());
+            if self.state.composer_completion.completing_model() {
+                self.state.sync_composer_completion();
+            }
         }
         self.state.settings_panel.adopt_catalog(request, &catalog);
         self.state

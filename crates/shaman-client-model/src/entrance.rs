@@ -282,6 +282,23 @@ pub enum ClientEvent {
     },
 }
 
+impl ClientEvent {
+    /// Whether taking this event can change the suggestions for an open model search.
+    pub fn changes_model_mentions(&self) -> bool {
+        match self {
+            Self::Catalog { event, .. } | Self::Lifecycle { event, .. } => {
+                event.changes_model_mentions()
+            }
+            Self::GraceElapsed(_)
+            | Self::SessionRefreshing { .. }
+            | Self::OriginGone(_)
+            | Self::PairingEnded(_)
+            | Self::RemoteLeft { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 /// What a reader does to the composer, the open Session or where the main
 /// view stands.
 #[derive(Clone, Debug)]
