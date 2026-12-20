@@ -683,6 +683,30 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
 }
 
 impl Window {
+    pub(super) fn open_remote_edit(&mut self, name: &str, tx: &mut Tx) {
+        if !self.model.access_reading().ready || self.model.access_reading().editor.busy() {
+            return;
+        }
+        let Some(target) = self.model.remotes().named(name).cloned() else {
+            return;
+        };
+        if self.guard_access_switch(
+            super::switch::Destination::Remote {
+                name: target.name.clone(),
+                fingerprint: target.fingerprint.clone(),
+                revision: target.edit_revision,
+            },
+            tx,
+        ) {
+            return;
+        }
+        self.model.remote_editor().open(&target);
+        self.settings.remote_icon_query = rune::TextEdit::new("");
+        self.settings.remote_name = rune::TextEdit::new(&target.name);
+        self.settings.remote_name.focused = true;
+        tx.focus_when_shown("remote-edit-name", true);
+    }
+
     pub(super) fn save_remote_edit(&mut self, tx: &mut Tx) {
         if !self.model.access_reading().ready || self.model.access_reading().editor.busy() {
             return;
@@ -749,16 +773,12 @@ fn remote_controls(window: &Window, remote: &shaman_protocol::Remote, kit: &Kit)
         .gap(6.);
     let disabled = editor.busy() || !window.model.access_reading().ready;
     let Some(edit) = editor.for_row(remote, window.model.remotes().listed()) else {
-        let target = remote.clone();
+        let name = remote.name.clone();
         return controls.child(reached(
             Button::new("Edit name and icon")
                 .disabled(disabled)
                 .on_press(move |w: &mut Window, tx: &mut Tx| {
-                    w.model.remote_editor().open(&target);
-                    w.settings.remote_icon_query = rune::TextEdit::new("");
-                    w.settings.remote_name = rune::TextEdit::new(&target.name);
-                    w.settings.remote_name.focused = true;
-                    tx.focus_when_shown("remote-edit-name", true);
+                    w.open_remote_edit(&name, tx);
                 })
                 .build(kit)
                 .key(format!("{key}-open"))

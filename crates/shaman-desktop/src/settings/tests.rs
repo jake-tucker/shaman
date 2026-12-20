@@ -6547,6 +6547,43 @@ fn remote_editor_tracks_a_relabelled_pin_and_explains_removal() {
 }
 
 #[test]
+fn remote_edit_switch_keeps_the_draft_until_discard_is_confirmed() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-remote-edit");
+    settled(&mut rt);
+    press(&mut rt, "remote-edit-next");
+    let icon = rt
+        .state
+        .model
+        .access_reading()
+        .editor
+        .draft()
+        .unwrap()
+        .icon
+        .clone();
+    assert!(icon.is_some());
+    for confirm in [false, true] {
+        rt.update(|w, tx| w.show_settings_group(SettingGroup::General, true, tx));
+        settled(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some("access-discard-cancel"));
+        if confirm {
+            press(&mut rt, "access-discard-confirm");
+        } else {
+            press(&mut rt, "access-discard-cancel");
+            settled(&mut rt);
+            assert_eq!(
+                rt.state.model.access_reading().editor.draft().unwrap().icon,
+                icon
+            );
+        }
+    }
+    settled(&mut rt);
+    assert_eq!(rt.state.settings.group, SettingGroup::General);
+    assert!(rt.state.model.access_reading().editor.draft().is_none());
+    assert!(rt.state.settings.remote_name.text.is_empty());
+}
+
+#[test]
 fn remote_editor_escape_returns_to_the_opener_and_enter_reopens_it() {
     let mut rt = Opening::new().open().rt;
     crate::testing::pose(&mut rt, "settings-remote-edit");
