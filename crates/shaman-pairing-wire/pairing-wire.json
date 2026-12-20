@@ -1,5 +1,5 @@
 {
-  "protocol_version": 157,
+  "protocol_version": 158,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -304,8 +304,14 @@
           "changed": {
             "$ref": "#/$defs/NetworkTopologyEvent"
           },
+          "heartbeat": {
+            "$ref": "#/$defs/NetworkTopologyHeartbeat"
+          },
           "snapshot": {
             "$ref": "#/$defs/NetworkTopologyEvent"
+          },
+          "withdrawn": {
+            "$ref": "#/$defs/NetworkTopologyWithdrawn"
           }
         }
       }
@@ -5159,6 +5165,127 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "DisclosedBackupEvidence": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "incomplete"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedBackupPath": {
+      "type": "object",
+      "properties": {
+        "path_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/DisclosedPathKind",
+          "default": "unknown"
+        },
+        "reporter_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peer_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/DisclosedBackupState",
+          "default": "unknown"
+        }
+      },
+      "required": [
+        "path_id"
+      ],
+      "x-always-written": [
+        "path_id",
+        "kind",
+        "state"
+      ]
+    },
+    "DisclosedBackupState": {
+      "type": "string",
+      "enum": [
+        "ready",
+        "awaiting_validation",
+        "unavailable",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedConnection": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/DisclosedConnectionState",
+          "default": "unknown"
+        },
+        "primary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedBackupPath"
+          }
+        },
+        "backup_evidence": {
+          "$ref": "#/$defs/DisclosedBackupEvidence",
+          "default": "incomplete"
+        }
+      },
+      "required": [
+        "connection_id"
+      ],
+      "x-always-written": [
+        "connection_id",
+        "state",
+        "backup_evidence"
+      ]
+    },
+    "DisclosedConnectionState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unknown"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "active"
+        },
+        {
+          "type": "string",
+          "const": "draining"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "DisclosedConnectivity": {
       "oneOf": [
         {
@@ -5201,6 +5328,57 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "DisclosedPath": {
+      "type": "object",
+      "properties": {
+        "path_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/DisclosedPathKind",
+          "default": "unknown"
+        },
+        "reporter_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peer_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "path_id"
+      ],
+      "x-always-written": [
+        "path_id",
+        "kind"
+      ]
+    },
+    "DisclosedPathKind": {
+      "type": "string",
+      "enum": [
+        "direct_quic",
+        "direct_tcp",
+        "direct_wsl",
+        "relay_quic",
+        "relay_http2_web_socket",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "DisclosedRelationship": {
       "type": "object",
       "properties": {
@@ -5216,6 +5394,12 @@
         "connectivity": {
           "$ref": "#/$defs/DisclosedConnectivity",
           "default": "unknown"
+        },
+        "connections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedConnection"
+          }
         }
       },
       "required": [
@@ -5229,6 +5413,15 @@
         "peer_name",
         "connectivity"
       ]
+    },
+    "DisclosedRelayLegCarrier": {
+      "type": "string",
+      "enum": [
+        "udp",
+        "web_socket",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "EnrollmentPhase": {
       "type": "string",
@@ -10175,11 +10368,30 @@
         },
         "snapshot": {
           "$ref": "#/$defs/NetworkTopologySnapshot"
+        },
+        "delayed": {
+          "type": "boolean"
         }
       },
       "required": [
         "seq",
         "snapshot"
+      ]
+    },
+    "NetworkTopologyHeartbeat": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "delayed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "seq"
       ]
     },
     "NetworkTopologySnapshot": {
@@ -10203,6 +10415,26 @@
       },
       "required": [
         "reporter_fingerprint"
+      ]
+    },
+    "NetworkTopologyWithdrawalReason": {
+      "type": "string",
+      "enum": [
+        "access_revoked",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "NetworkTopologyWithdrawn": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/NetworkTopologyWithdrawalReason",
+          "default": "unknown"
+        }
+      },
+      "x-always-written": [
+        "reason"
       ]
     },
     "OfferAnswer": {

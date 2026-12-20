@@ -24,15 +24,16 @@ use rune_kit::{
 use shaman_client_model::{
     client::ClientModel,
     connectivity::{PresentedHistoryEvent, connection_timeline},
-    network_topology::disclosed_edge_label,
+    network_topology::{disclosed_edge_label, disclosed_stale_edge_label},
 };
 use shaman_protocol::{
-    BackupEvidence, ConnectionDirection, ConnectionWorkState, DisclosedConnectivity,
-    DisclosedDirection, LiveConnectionRecord, LocalDiscoveryCorroborationKind,
-    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant, RedactedHistoryEntry, Remote,
-    RemoteConnectivitySnapshot, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
-    ServingPathKind, SessionTimestamp, TrafficRateReading, TrafficRateSampler, Way,
+    BackupEvidence, ConnectionDirection, ConnectionWorkState, DisclosedConnection,
+    DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, LiveConnectionRecord,
+    LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
+    RedactedHistoryEntry, Remote, RemoteConnectivitySnapshot, RemoteNetworkTopologySnapshot,
+    RemoteStatus, ReporterCoverage, ServingPathKind, SessionTimestamp, TrafficRateReading,
+    TrafficRateSampler, Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -640,6 +641,10 @@ pub(crate) struct AttributedRelationship {
     pub(crate) peer_fingerprint: String,
     pub(crate) peer_name: String,
     pub(crate) connectivity: DisclosedConnectivity,
+    pub(crate) connections: Vec<DisclosedConnection>,
+    pub(crate) stale: bool,
+    pub(crate) delayed: bool,
+    pub(crate) last_progress_age_ms: Option<u64>,
     pub(crate) peer_is_discovered: bool,
 }
 
@@ -670,7 +675,26 @@ impl AttributedRelationship {
         )
     }
 
+    pub(crate) fn connection_edge_id(&self, connection_id: &str) -> String {
+        format!(
+            "remote-conn:{}:{}:{}:{}",
+            self.reporter_fingerprint,
+            Self::direction_tag(self.direction),
+            self.peer_fingerprint,
+            connection_id
+        )
+    }
+
+    pub(crate) fn connection(&self, connection_id: &str) -> Option<&DisclosedConnection> {
+        self.connections
+            .iter()
+            .find(|c| c.connection_id == connection_id)
+    }
+
     pub(crate) fn tone(&self) -> PortTone {
+        if self.stale {
+            return PortTone::Warning;
+        }
         match self.connectivity {
             DisclosedConnectivity::Connected => PortTone::Success,
             DisclosedConnectivity::Idle | DisclosedConnectivity::Unknown => PortTone::Neutral,
@@ -1058,6 +1082,18 @@ impl NetworkMapSnapshot {
             .unwrap_or(TrafficRateReading::Unavailable)
     }
 
+    pub(crate) fn reported_connection(
+        &self,
+        reporter_fingerprint: &str,
+        direction: DisclosedDirection,
+        peer_fingerprint: &str,
+        connection_id: &str,
+    ) -> Option<(&AttributedRelationship, &DisclosedConnection)> {
+        let rel = self.reported_relationship(reporter_fingerprint, direction, peer_fingerprint)?;
+        let conn = rel.connection(connection_id)?;
+        Some((rel, conn))
+    }
+
     pub(crate) fn discovery_group(&self, group_id: &str) -> Option<&DiscoveryGroupNode> {
         self.discovery_groups.iter().find(|g| g.id == group_id)
     }
@@ -1190,6 +1226,14 @@ fn build_remote_topology(
                 peer_fingerprint: rel.peer_fingerprint.clone(),
                 peer_name: rel.peer_name.clone(),
                 connectivity: rel.connectivity,
+                connections: if report.stale {
+                    Vec::new()
+                } else {
+                    rel.connections.clone()
+                },
+                stale: report.stale,
+                delayed: report.delayed,
+                last_progress_age_ms: report.last_progress_age_ms,
                 peer_is_discovered,
             };
 
@@ -1849,6 +1893,12 @@ pub(crate) enum MapSelection {
         direction: DisclosedDirection,
         peer_fingerprint: String,
     },
+    ReportedConnection {
+        reporter_fingerprint: String,
+        direction: DisclosedDirection,
+        peer_fingerprint: String,
+        connection_id: String,
+    },
 }
 
 impl MapSelection {
@@ -1861,6 +1911,9 @@ impl MapSelection {
             | Self::Connection { fingerprint, .. }
             | Self::DiscoveredMachine { fingerprint } => Some(fingerprint.as_str()),
             Self::ReportedRelationship {
+                peer_fingerprint, ..
+            }
+            | Self::ReportedConnection {
                 peer_fingerprint, ..
             } => Some(peer_fingerprint.as_str()),
         }
@@ -2218,6 +2271,11 @@ impl NetworkMapWindow {
                 reporter_fingerprint,
                 peer_fingerprint,
                 ..
+            }
+            | MapSelection::ReportedConnection {
+                reporter_fingerprint,
+                peer_fingerprint,
+                ..
             } => {
                 let peer_node = if snapshot.this_machine.fingerprint.as_deref()
                     == Some(peer_fingerprint.as_str())
@@ -2522,6 +2580,44 @@ impl NetworkMapWindow {
                         Some("Selected remote relationship is no longer available.".to_owned());
                 }
             }
+            MapSelection::ReportedConnection {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+                connection_id,
+            } => {
+                if snapshot
+                    .reported_connection(
+                        &reporter_fingerprint,
+                        direction,
+                        &peer_fingerprint,
+                        &connection_id,
+                    )
+                    .is_none()
+                {
+                    if let Some(rel) = snapshot.reported_relationship(
+                        &reporter_fingerprint,
+                        direction,
+                        &peer_fingerprint,
+                    ) {
+                        self.selection = MapSelection::ReportedRelationship {
+                            reporter_fingerprint,
+                            direction,
+                            peer_fingerprint,
+                        };
+                        self.notice = Some(if rel.stale {
+                            "Live connection claim withdrawn while report is stale.".to_owned()
+                        } else {
+                            "Selected remote connection ended; showing the reported relationship."
+                                .to_owned()
+                        });
+                    } else {
+                        self.selection = MapSelection::ThisMachine;
+                        self.notice =
+                            Some("Selected remote connection is no longer available.".to_owned());
+                    }
+                }
+            }
         }
 
         if let Some(selected_seq) = self.selected_history_sequence {
@@ -2565,6 +2661,19 @@ impl NetworkMapWindow {
                     peer_fingerprint,
                 } => snapshot
                     .reported_relationship(reporter_fingerprint, *direction, peer_fingerprint)
+                    .is_some(),
+                MapSelection::ReportedConnection {
+                    reporter_fingerprint,
+                    direction,
+                    peer_fingerprint,
+                    connection_id,
+                } => snapshot
+                    .reported_connection(
+                        reporter_fingerprint,
+                        *direction,
+                        peer_fingerprint,
+                        connection_id,
+                    )
                     .is_some(),
                 _ => true,
             };
@@ -3131,33 +3240,81 @@ impl NetworkMapWindow {
             let to_pos = node_positions.get(&to_id).copied().unwrap_or([0.0, 0.0]);
             let (from_side, to_side) =
                 sides_for_vector(to_pos[0] - from_pos[0], to_pos[1] - from_pos[1]);
-            let edge_id = rel.edge_id();
-            let tone = rel.tone();
-            if let Some(from_node) = nodes_by_id.get_mut(&from_id) {
-                from_node.ports.push(
-                    PortSpec::output(edge_id.clone(), "")
-                        .side(from_side)
-                        .offset(0.5)
-                        .tone(tone),
-                );
+            if !rel.stale && !rel.connections.is_empty() {
+                let conn_count = rel.connections.len();
+                for (idx, conn) in rel.connections.iter().enumerate() {
+                    let offset = (idx as f32 + 1.0) / (conn_count as f32 + 1.0);
+                    let edge_id = rel.connection_edge_id(&conn.connection_id);
+                    let tone = if conn.state == DisclosedConnectionState::Draining {
+                        PortTone::Warning
+                    } else {
+                        PortTone::Success
+                    };
+                    if let Some(from_node) = nodes_by_id.get_mut(&from_id) {
+                        from_node.ports.push(
+                            PortSpec::output(edge_id.clone(), "")
+                                .side(from_side)
+                                .offset(offset)
+                                .tone(tone),
+                        );
+                    }
+                    if let Some(to_node) = nodes_by_id.get_mut(&to_id) {
+                        to_node.ports.push(
+                            PortSpec::input(edge_id.clone(), "")
+                                .side(to_side)
+                                .offset(offset)
+                                .tone(tone),
+                        );
+                    }
+                    let mut label =
+                        format!("→ {} · via {}", conn.primary_label(), rel.reporter_name);
+                    if conn.state == DisclosedConnectionState::Draining {
+                        label.push_str(" · Draining");
+                    }
+                    let edge = GraphEdge::new(
+                        edge_id.clone(),
+                        PortEndpoint::new(from_id.clone(), edge_id.clone()),
+                        PortEndpoint::new(to_id.clone(), edge_id),
+                    )
+                    .tone(tone)
+                    .style(EdgeStyle::Straight)
+                    .label(label);
+                    graph.add_edge(edge);
+                }
+            } else {
+                let edge_id = rel.edge_id();
+                let tone = rel.tone();
+                if let Some(from_node) = nodes_by_id.get_mut(&from_id) {
+                    from_node.ports.push(
+                        PortSpec::output(edge_id.clone(), "")
+                            .side(from_side)
+                            .offset(0.5)
+                            .tone(tone),
+                    );
+                }
+                if let Some(to_node) = nodes_by_id.get_mut(&to_id) {
+                    to_node.ports.push(
+                        PortSpec::input(edge_id.clone(), "")
+                            .side(to_side)
+                            .offset(0.5)
+                            .tone(tone),
+                    );
+                }
+                let label = if rel.stale {
+                    disclosed_stale_edge_label(&rel.reporter_name)
+                } else {
+                    disclosed_edge_label(rel.connectivity, &rel.reporter_name)
+                };
+                let edge = GraphEdge::new(
+                    edge_id.clone(),
+                    PortEndpoint::new(from_id, edge_id.clone()),
+                    PortEndpoint::new(to_id, edge_id),
+                )
+                .tone(tone)
+                .style(EdgeStyle::Straight)
+                .label(label);
+                graph.add_edge(edge);
             }
-            if let Some(to_node) = nodes_by_id.get_mut(&to_id) {
-                to_node.ports.push(
-                    PortSpec::input(edge_id.clone(), "")
-                        .side(to_side)
-                        .offset(0.5)
-                        .tone(tone),
-                );
-            }
-            let edge = GraphEdge::new(
-                edge_id.clone(),
-                PortEndpoint::new(from_id, edge_id.clone()),
-                PortEndpoint::new(to_id, edge_id),
-            )
-            .tone(tone)
-            .style(EdgeStyle::Straight)
-            .label(disclosed_edge_label(rel.connectivity, &rel.reporter_name));
-            graph.add_edge(edge);
         }
 
         if let Some(centre) = nodes_by_id.remove(THIS_MACHINE_NODE_ID) {
@@ -3254,6 +3411,24 @@ impl NetworkMapWindow {
                 return Some(MapSelection::Incoming {
                     fingerprint: fp.to_owned(),
                     peer_id: peer_id.to_owned(),
+                });
+            }
+        } else if let Some(rest) = edge_id.strip_prefix("remote-conn:") {
+            let mut parts = rest.splitn(4, ':');
+            let reporter_fp = parts.next()?;
+            let dir_tag = parts.next()?;
+            let peer_fp = parts.next()?;
+            let conn_id = parts.next()?;
+            let direction = AttributedRelationship::parse_direction_tag(dir_tag)?;
+            if snapshot
+                .reported_connection(reporter_fp, direction, peer_fp, conn_id)
+                .is_some()
+            {
+                return Some(MapSelection::ReportedConnection {
+                    reporter_fingerprint: reporter_fp.to_owned(),
+                    direction,
+                    peer_fingerprint: peer_fp.to_owned(),
+                    connection_id: conn_id.to_owned(),
                 });
             }
         } else if let Some(rest) = edge_id.strip_prefix("remote:") {

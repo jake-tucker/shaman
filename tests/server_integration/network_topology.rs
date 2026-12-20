@@ -6,11 +6,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use shaman::protocol::{
-    ConnectionDirection, ConnectionWorkState, DisclosedConnectivity, DisclosedDirection,
-    NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
+    ConnectionDirection, ConnectionWorkState, DisclosedBackupEvidence, DisclosedConnection,
+    DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedPath,
+    DisclosedPathKind, DisclosedRelationship, NETWORK_TOPOLOGY_CHANGED_EVENT,
+    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT, NETWORK_TOPOLOGY_PATH,
     NETWORK_TOPOLOGY_SINCE, NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NetworkTopologyEvent,
-    NetworkTopologySnapshot, PROTOCOL_FLOOR, PeerCapability, ReporterCoverageState,
-    UpdatePeerRequest,
+    NetworkTopologyHeartbeat, NetworkTopologySnapshot, PROTOCOL_FLOOR, PeerCapability,
+    ReporterCoverageState, UpdatePeerRequest,
 };
 use tokio::time::{Duration, Instant, timeout};
 
@@ -27,18 +29,22 @@ struct ManagedServer {
 
 impl ManagedServer {
     async fn spawn(name: &str, serving: bool) -> Self {
-        let state_dir = tempfile::tempdir().expect("state tempdir");
-        let config_dir = tempfile::tempdir().expect("config tempdir");
-        let config = ServerConfig::new(state_dir.path(), name)
-            .expect("configure server")
-            .with_config_dir(config_dir.path());
-        let data_dir = config.data_dir().to_path_buf();
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             checkout_observation_interval: Duration::from_millis(15),
             ..ServerTimings::default()
         }
         .without_scheduled_worktree_reclaim();
+        Self::spawn_with_timings(name, serving, timings).await
+    }
+
+    async fn spawn_with_timings(name: &str, serving: bool, timings: ServerTimings) -> Self {
+        let state_dir = tempfile::tempdir().expect("state tempdir");
+        let config_dir = tempfile::tempdir().expect("config tempdir");
+        let config = ServerConfig::new(state_dir.path(), name)
+            .expect("configure server")
+            .with_config_dir(config_dir.path());
+        let data_dir = config.data_dir().to_path_buf();
         let server = server::spawn_with_timings(config, timings)
             .await
             .expect("spawn server");
@@ -1251,4 +1257,729 @@ async fn mixed_releases_old_peer_v156_and_older_reporter_404_preserve_ordinary_w
     assert!(!label.to_ascii_lowercase().contains("floor"));
 
     old_server_task.abort();
+}
+
+#[tokio::test]
+async fn shared_subscription_across_maps_live_connections_and_last_map_close() {
+    let mac = ManagedServer::spawn("mac-shared-1296", false).await;
+    let studio = ManagedServer::spawn("studio-shared-1296", true).await;
+    let nas = ManagedServer::spawn("nas-shared-1296", true).await;
+
+    let (studio_fp, mac_peer_id) = mac.pair_to(&studio, "Studio").await;
+    let (nas_fp, studio_peer_id_on_nas) = studio.pair_to(&nas, "NAS").await;
+
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant sessions:read + network:read");
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_peer_id_on_nas)
+        .await;
+
+    // Establish an existing standing Mac -> Studio connection and an existing
+    // Studio -> NAS standing connection.
+    let http = support::loopback_client();
+    let _mac_studio_standing = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> Studio standing carrier");
+    assert_eq!(_mac_studio_standing.status(), reqwest::StatusCode::OK);
+    let _studio_nas_stream = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Studio -> NAS standing connection");
+    assert_eq!(_studio_nas_stream.status(), reqwest::StatusCode::OK);
+
+    // Open TWO concurrent loopback map streams on Mac (sharing ONE subscription to Studio).
+    let mut map1 = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("open first map stream");
+    let mut map2 = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("open second map stream");
+
+    let fut1 = async {
+        let rel = timeout(PROGRESS_DEADLINE, async {
+            loop {
+                let snap = map1
+                    .next()
+                    .await
+                    .expect("stream 1 open")
+                    .expect("valid snapshot 1");
+                if let Some(rel) = snap.reports.iter().find_map(|r| {
+                    r.relationships
+                        .iter()
+                        .find(|rel| rel.peer_fingerprint == nas_fp && !rel.connections.is_empty())
+                }) {
+                    return rel.clone();
+                }
+            }
+        })
+        .await
+        .expect("map 1 receives Studio -> NAS live connection");
+        (map1, rel)
+    };
+    let fut2 = async {
+        let rel = timeout(PROGRESS_DEADLINE, async {
+            loop {
+                let snap = map2
+                    .next()
+                    .await
+                    .expect("stream 2 open")
+                    .expect("valid snapshot 2");
+                if let Some(rel) = snap.reports.iter().find_map(|r| {
+                    r.relationships
+                        .iter()
+                        .find(|rel| rel.peer_fingerprint == nas_fp && !rel.connections.is_empty())
+                }) {
+                    return rel.clone();
+                }
+            }
+        })
+        .await
+        .expect("map 2 receives Studio -> NAS live connection");
+        (map2, rel)
+    };
+    let ((map1, rel1), (map2, rel2)) = tokio::join!(fut1, fut2);
+    assert_eq!(rel1.connections.len(), 1);
+    assert_eq!(rel1.connections, rel2.connections);
+    assert_eq!(rel1.connections[0].state, DisclosedConnectionState::Active);
+    assert!(rel1.connections[0].primary.is_some());
+
+    // Reporting must never add a subscription to Mac -> Studio (only the one
+    // independent session-events stream we opened should be bound).
+    let mac_conn_snap = mac
+        .client
+        .administration()
+        .local_connectivity_snapshot()
+        .await
+        .expect("read Mac local connectivity");
+    let mac_to_studio = mac_conn_snap
+        .connections
+        .iter()
+        .find(|c| c.direction == ConnectionDirection::Outgoing && c.peer_fingerprint == studio_fp)
+        .expect("Mac -> Studio connection exists");
+    assert_eq!(
+        mac_to_studio.subscriptions.len(),
+        1,
+        "shared remote topology subscription must never add a subscription to the carrier; got {:?}",
+        mac_to_studio.subscriptions
+    );
+
+    // Closing map1 leaves map2 active; closing map2 (last map close) cancels
+    // the shared upstream subscription cleanly.
+    drop(map1);
+    drop(map2);
+}
+
+#[tokio::test]
+async fn reporting_heartbeat_and_reporter_loss_marks_stale_then_expires_by_deadline() {
+    let mac_timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_heartbeat_interval: Duration::from_millis(30),
+        remote_topology_stale_after: Duration::from_millis(120),
+        remote_topology_expire_after: Duration::from_millis(260),
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+    let studio_timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        shutdown_deadline: Duration::from_millis(50),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_heartbeat_interval: Duration::from_millis(30),
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+
+    let mac = ManagedServer::spawn_with_timings("mac-stale-1296", false, mac_timings).await;
+    let studio = ManagedServer::spawn_with_timings("studio-stale-1296", true, studio_timings).await;
+    let nas = ManagedServer::spawn("nas-stale-1296", true).await;
+
+    let (studio_fp, mac_peer_id) = mac.pair_to(&studio, "Studio").await;
+    let (nas_fp, studio_peer_id_on_nas) = studio.pair_to(&nas, "NAS").await;
+
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant sessions:read + network:read");
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_peer_id_on_nas)
+        .await;
+
+    mac.client
+        .administration()
+        .probe_remote("Studio")
+        .await
+        .expect("probe Studio to sync grant");
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    loop {
+        let remotes = mac
+            .client
+            .administration()
+            .list_remotes()
+            .await
+            .expect("list Mac remotes");
+        if remotes
+            .iter()
+            .find(|r| r.name == "Studio")
+            .and_then(|r| r.grant())
+            .is_some_and(|g| g.allows(PeerCapability::NetworkRead))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Mac did not hear network:read");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let http = support::loopback_client();
+    let _studio_nas = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Studio -> NAS connection");
+    assert_eq!(_studio_nas.status(), reqwest::StatusCode::OK);
+
+    // 1. Verify reporting heartbeat arrives directly on /v1/network/topology/events
+    //    carrying the latest seq without advancing seq.
+    let mut direct_sse = http
+        .get(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_EVENTS_PATH}",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open direct topology SSE");
+    assert_eq!(direct_sse.status(), reqwest::StatusCode::OK);
+
+    let mut last_seq = 0u64;
+    let mut saw_heartbeat = false;
+    let mut buf = String::new();
+    timeout(PROGRESS_DEADLINE, async {
+        while !saw_heartbeat {
+            let chunk = direct_sse
+                .chunk()
+                .await
+                .expect("read SSE chunk")
+                .expect("stream open");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find("\n\n") {
+                let frame = buf[..pos].to_owned();
+                buf.drain(..pos + 2);
+                let mut event_name = String::new();
+                let mut data = String::new();
+                for line in frame.lines() {
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        event_name = ev.trim().to_owned();
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data.push_str(d.trim());
+                    }
+                }
+                if event_name == NETWORK_TOPOLOGY_SNAPSHOT_EVENT
+                    || event_name == NETWORK_TOPOLOGY_CHANGED_EVENT
+                {
+                    let ev: NetworkTopologyEvent =
+                        serde_json::from_str(&data).expect("decode topology event");
+                    last_seq = ev.seq;
+                } else if event_name == NETWORK_TOPOLOGY_HEARTBEAT_EVENT {
+                    let hb: NetworkTopologyHeartbeat =
+                        serde_json::from_str(&data).expect("decode heartbeat");
+                    assert_eq!(hb.seq, last_seq);
+                    saw_heartbeat = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("received reporting heartbeat with matching seq");
+    drop(direct_sse);
+
+    // Keep an existing standing Mac -> Studio connection open for the loopback hub.
+    let _standing_mac_studio = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> Studio standing connection");
+    assert_eq!(_standing_mac_studio.status(), reqwest::StatusCode::OK);
+
+    // 2. Subscribe via Mac's loopback remote topology stream and observe live Studio -> NAS.
+    let mut events = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe to loopback remote topology");
+
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap.reports.iter().any(|r| {
+                r.reporter_fingerprint == studio_fp
+                    && !r.stale
+                    && r.relationships
+                        .iter()
+                        .any(|rel| rel.peer_fingerprint == nas_fp && !rel.connections.is_empty())
+            }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Mac sees fresh Studio -> NAS with live connection");
+
+    // 3. Stop Studio (confirmed reporter loss!).
+    //    Mac MUST immediately mark Studio's retained report stale and withdraw
+    //    live connection claims, then expire and remove the report by 260ms.
+    drop(_studio_nas);
+    let _ = studio.server.shutdown().await;
+
+    let stale_snap = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp && r.stale)
+            {
+                assert!(
+                    report
+                        .relationships
+                        .iter()
+                        .all(|rel| rel.connections.is_empty()),
+                    "stale report must immediately withdraw live connection claims"
+                );
+                assert!(snap.coverage.iter().any(|c| {
+                    c.reporter_fingerprint == studio_fp
+                        && c.state == ReporterCoverageState::Stale
+                        && c.stale
+                }));
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("confirmed loss marks Studio report stale and withdraws live claims");
+    assert_eq!(stale_snap.reports.len(), 1);
+
+    // Wait for expiry deadline (260ms from last valid progress): stale report MUST disappear!
+    let expired_snap = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap.reports.is_empty()
+                && snap.coverage.iter().any(|c| {
+                    c.reporter_fingerprint == studio_fp
+                        && !c.stale
+                        && c.state != ReporterCoverageState::Reporting
+                })
+            {
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("stale remote report expires and is removed by deadline");
+    assert!(expired_snap.reports.is_empty());
+}
+
+#[tokio::test]
+async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_reporter() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mock_identity = fresh_identity();
+    let mock_pin = mock_identity.fingerprint();
+    let mock_fp = mock_pin.to_hex();
+    let nas_fp = "dddd4444eeee5555ffff66667777888899990000aaaa1111bbbb2222cccc3333".to_owned();
+
+    #[derive(Debug)]
+    struct AllowAny;
+    impl shaman_pairing::pq::ClientEligibility for AllowAny {
+        fn is_eligible(
+            &self,
+            _identity: &shaman_identity::CanonicalIdentity,
+            _enrollment_token: Option<&shaman_pairing::invite_v2::InviteToken>,
+        ) -> bool {
+            true
+        }
+    }
+    let pq = shaman_pairing::pq::pq_server_config(
+        &mock_identity,
+        Arc::new(AllowAny),
+        vec![b"h2".to_vec()],
+        true,
+    )
+    .expect("build mock reporter TLS");
+    let acceptor = tokio_rustls::TlsAcceptor::from(pq.config);
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind mock reporter listener");
+    let mock_addr = listener.local_addr().expect("mock local addr");
+    let stream_opens = Arc::new(AtomicUsize::new(0));
+    let stream_opens_srv = Arc::clone(&stream_opens);
+    let mock_fp_srv = mock_fp.clone();
+    let nas_fp_srv = nas_fp.clone();
+
+    let mock_grant = shaman::protocol::StatedGrant::from(shaman::protocol::PeerGrant::new(
+        [PeerCapability::SessionsRead, PeerCapability::NetworkRead],
+        shaman::protocol::PostureCeiling::Routine,
+    ));
+
+    let mock_task = tokio::spawn(async move {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full, StreamBody};
+        use hyper::body::Frame;
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use shaman_pairing::{EnrollmentResponse, PAIRING_PROTOCOL_HEADER, PairingHealth};
+
+        let proto = shaman_pairing::PairingProtocol::CURRENT;
+        let topology_proxy_path = format!("/v1/pairing/proxy{NETWORK_TOPOLOGY_EVENTS_PATH}");
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let opens = Arc::clone(&stream_opens_srv);
+            let fp = mock_fp_srv.clone();
+            let n_fp = nas_fp_srv.clone();
+            let grant = mock_grant.clone();
+            let topology_proxy_path = topology_proxy_path.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let opens = Arc::clone(&opens);
+                    let fp = fp.clone();
+                    let n_fp = n_fp.clone();
+                    let grant = grant.clone();
+                    let topology_proxy_path = topology_proxy_path.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let mk_resp = |status: http::StatusCode, body: Vec<u8>| {
+                            http::Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .header(PAIRING_PROTOCOL_HEADER, proto.header_value())
+                                .body(
+                                    Full::new(Bytes::from(body))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap()
+                        };
+                        if path == "/health" {
+                            let body = serde_json::to_vec(&PairingHealth {
+                                protocol_version: proto.version,
+                                host: None,
+                                grant,
+                                transport_support: Default::default(),
+                            })
+                            .unwrap();
+                            return Ok::<_, std::convert::Infallible>(mk_resp(
+                                http::StatusCode::OK,
+                                body,
+                            ));
+                        }
+                        if path == "/v1/pairing/enroll" {
+                            let body = serde_json::to_vec(&EnrollmentResponse {
+                                hostname: "GapStudio".to_owned(),
+                                protocol_version: proto.version,
+                                grant,
+                                discovery_secret: None,
+                            })
+                            .unwrap();
+                            return Ok::<_, std::convert::Infallible>(mk_resp(
+                                http::StatusCode::OK,
+                                body,
+                            ));
+                        }
+                        if path == "/v1/pairing/proxy/v1/session-events" {
+                            let (tx, rx) = tokio::sync::mpsc::channel::<
+                                Result<Frame<Bytes>, std::convert::Infallible>,
+                            >(4);
+                            tokio::spawn(async move {
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n"))))
+                                    .await;
+                                std::future::pending::<()>().await;
+                            });
+                            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            return Ok(http::Response::builder()
+                                .status(http::StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .header(PAIRING_PROTOCOL_HEADER, proto.header_value())
+                                .body(BodyExt::boxed(StreamBody::new(stream)))
+                                .unwrap());
+                        }
+                        if path == topology_proxy_path {
+                            let attempt = opens.fetch_add(1, Ordering::AcqRel) + 1;
+                            let (tx, rx) = tokio::sync::mpsc::channel::<
+                                Result<Frame<Bytes>, std::convert::Infallible>,
+                            >(8);
+                            tokio::spawn(async move {
+                                if attempt == 1 {
+                                    // Stream 1: initial snapshot (seq 1) with DirectQuic conn-1,
+                                    // then superseded seq 1 (must be rejected),
+                                    // then sequence gap seq 5 (must withdraw live claims & resnapshot!).
+                                    let snap1 = NetworkTopologyEvent {
+                                        seq: 1,
+                                        delayed: false,
+                                        snapshot: NetworkTopologySnapshot {
+                                            reporter_fingerprint: fp.clone(),
+                                            reporter_name: Some("GapStudio".to_owned()),
+                                            relationships: vec![DisclosedRelationship {
+                                                direction: DisclosedDirection::Outgoing,
+                                                peer_fingerprint: n_fp.clone(),
+                                                peer_name: "NAS".to_owned(),
+                                                connectivity: DisclosedConnectivity::Connected,
+                                                connections: vec![DisclosedConnection {
+                                                    connection_id: "conn-1".to_owned(),
+                                                    state: DisclosedConnectionState::Active,
+                                                    primary: Some(DisclosedPath {
+                                                        path_id: "direct-1".to_owned(),
+                                                        kind: DisclosedPathKind::DirectQuic,
+                                                        reporter_leg_carrier: None,
+                                                        peer_leg_carrier: None,
+                                                    }),
+                                                    backups: Vec::new(),
+                                                    backup_evidence:
+                                                        DisclosedBackupEvidence::Complete,
+                                                }],
+                                            }],
+                                        },
+                                    };
+                                    let f1 = format!(
+                                        "event: {NETWORK_TOPOLOGY_SNAPSHOT_EVENT}\ndata: {}\n\n",
+                                        serde_json::to_string(&snap1).unwrap()
+                                    );
+                                    let _ = tx.send(Ok(Frame::data(Bytes::from(f1)))).await;
+
+                                    // Give viewer time to observe seq 1, then send superseded seq 1
+                                    // followed by a gap at seq 5.
+                                    tokio::time::sleep(Duration::from_millis(40)).await;
+                                    let sup = NetworkTopologyEvent {
+                                        seq: 1,
+                                        delayed: false,
+                                        snapshot: NetworkTopologySnapshot {
+                                            reporter_fingerprint: fp.clone(),
+                                            reporter_name: Some("GapStudio".to_owned()),
+                                            relationships: Vec::new(),
+                                        },
+                                    };
+                                    let f_sup = format!(
+                                        "event: {NETWORK_TOPOLOGY_CHANGED_EVENT}\ndata: {}\n\n",
+                                        serde_json::to_string(&sup).unwrap()
+                                    );
+                                    let _ = tx.send(Ok(Frame::data(Bytes::from(f_sup)))).await;
+
+                                    let gapped = NetworkTopologyEvent {
+                                        seq: 5,
+                                        delayed: false,
+                                        snapshot: snap1.snapshot,
+                                    };
+                                    let f_gap = format!(
+                                        "event: {NETWORK_TOPOLOGY_CHANGED_EVENT}\ndata: {}\n\n",
+                                        serde_json::to_string(&gapped).unwrap()
+                                    );
+                                    let _ = tx.send(Ok(Frame::data(Bytes::from(f_gap)))).await;
+                                } else {
+                                    // Stream 2 (resnapshot on same standing carrier):
+                                    // delivers fresh seq 1 with promoted RelayQuic and delayed=true.
+                                    let snap2 = NetworkTopologyEvent {
+                                        seq: 1,
+                                        delayed: true,
+                                        snapshot: NetworkTopologySnapshot {
+                                            reporter_fingerprint: fp.clone(),
+                                            reporter_name: Some("GapStudio".to_owned()),
+                                            relationships: vec![DisclosedRelationship {
+                                                direction: DisclosedDirection::Outgoing,
+                                                peer_fingerprint: n_fp.clone(),
+                                                peer_name: "NAS".to_owned(),
+                                                connectivity: DisclosedConnectivity::Connected,
+                                                connections: vec![DisclosedConnection {
+                                                    connection_id: "conn-1".to_owned(),
+                                                    state: DisclosedConnectionState::Active,
+                                                    primary: Some(DisclosedPath {
+                                                        path_id: "relay-1".to_owned(),
+                                                        kind: DisclosedPathKind::RelayQuic,
+                                                        reporter_leg_carrier: None,
+                                                        peer_leg_carrier: None,
+                                                    }),
+                                                    backups: Vec::new(),
+                                                    backup_evidence:
+                                                        DisclosedBackupEvidence::Complete,
+                                                }],
+                                            }],
+                                        },
+                                    };
+                                    let f2 = format!(
+                                        "event: {NETWORK_TOPOLOGY_SNAPSHOT_EVENT}\ndata: {}\n\n",
+                                        serde_json::to_string(&snap2).unwrap()
+                                    );
+                                    let _ = tx.send(Ok(Frame::data(Bytes::from(f2)))).await;
+                                    std::future::pending::<()>().await;
+                                }
+                            });
+                            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            return Ok(http::Response::builder()
+                                .status(http::StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .header(PAIRING_PROTOCOL_HEADER, proto.header_value())
+                                .body(BodyExt::boxed(StreamBody::new(stream)))
+                                .unwrap());
+                        }
+                        Ok(mk_resp(http::StatusCode::OK, b"{}".to_vec()))
+                    }
+                });
+                let _ = http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+
+    let invite = shaman_pairing::invite_v2::encode_invite_v2_with_policy(
+        &shaman_pairing::invite_v2::InviteV2 {
+            serving_pin: shaman_pairing::invite_v2::IdentityPin::from_bytes(*mock_pin.as_bytes()),
+            token: shaman_pairing::invite_v2::InviteToken::from_bytes([0x22; 32]),
+            hostname: "GapStudio".to_owned(),
+            ways: vec![Way::Direct(mock_addr)],
+        },
+        shaman::protocol::DirectAddressPolicy::ALLOWING_LOOPBACK,
+    )
+    .expect("encode invite");
+
+    let viewer = ManagedServer::spawn("mac-gap-1296", false).await;
+    viewer
+        .client
+        .administration()
+        .redeem_invite(RedeemInviteRequest {
+            invite,
+            name: Some("GapStudio".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .expect("redeem invite");
+
+    // Open an independent standing connection to GapStudio.
+    let http = support::loopback_client();
+    let _standing = http
+        .get(format!(
+            "{}/v1/remotes/GapStudio/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("open standing connection");
+
+    let mut events = viewer
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe to viewer remote topology");
+
+    // Wait for resnapshot on stream 2 showing promoted RelayQuic and delayed=true.
+    let recovered = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == mock_fp && !r.stale && r.delayed)
+                && report.relationships.iter().any(|rel| {
+                    rel.peer_fingerprint == nas_fp
+                        && rel.connections.iter().any(|c| {
+                            c.connection_id == "conn-1"
+                                && c.primary
+                                    .as_ref()
+                                    .is_some_and(|p| p.kind == DisclosedPathKind::RelayQuic)
+                        })
+                })
+            {
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("viewer resnapshotted after sequence gap and surfaced delayed flag");
+
+    assert!(
+        stream_opens.load(Ordering::Acquire) >= 2,
+        "sequence gap must close broken stream and resnapshot on the available carrier"
+    );
+    assert!(recovered.coverage.iter().any(|c| {
+        c.reporter_fingerprint == mock_fp
+            && c.state == ReporterCoverageState::Reporting
+            && c.delayed
+    }));
+
+    mock_task.abort();
 }

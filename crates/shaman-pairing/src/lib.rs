@@ -133,9 +133,9 @@ pub use redeemer::{
     AWAITED_AT_ONCE, Carried, ConnectionCheckOrReplaceOutcome, ConnectionRecoveryOutcome,
     ConnectionsChecked, ExistingTopologyFetch, ExistingTopologyStreamOpen, Followed, LanProbeMode,
     LanRecoveryDispatch, LanSuspendedProbeOutcome, NetworkTopologyEventStream,
-    PairingUpdateApplyOutcome, PairingUpdateFence, PhonePacketDemand, REMOTES_FILE, Redeemer,
-    RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote,
-    WayStanding,
+    NetworkTopologyStreamItem, PairingUpdateApplyOutcome, PairingUpdateFence, PhonePacketDemand,
+    REMOTES_FILE, Redeemer, RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe,
+    StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{

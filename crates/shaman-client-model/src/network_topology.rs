@@ -60,6 +60,19 @@ pub fn coverage_state_label(state: ReporterCoverageState, reporter_name: &str) -
             "Shaman on this machine needs updating".to_owned()
         }
         ReporterCoverageState::Unavailable => "Unavailable".to_owned(),
+        ReporterCoverageState::Stale => "Stale · waiting for fresh report".to_owned(),
+        ReporterCoverageState::Delayed => "Delayed · waiting for report".to_owned(),
+    }
+}
+
+/// Plain-English status label for one paired server's reporting coverage entry,
+/// surfacing capacity delays when an active reporter is being paced (`#1296`).
+pub fn coverage_entry_label(entry: &ReporterCoverage) -> String {
+    let base = coverage_state_label(entry.state, &entry.reporter_name);
+    if entry.state == ReporterCoverageState::Reporting && entry.delayed {
+        format!("{base} · updates delayed")
+    } else {
+        base
     }
 }
 
@@ -67,12 +80,24 @@ pub fn coverage_state_label(state: ReporterCoverageState, reporter_name: &str) -
 pub const fn coverage_status_role(state: ReporterCoverageState) -> StatusRole {
     match state {
         ReporterCoverageState::Reporting => StatusRole::Success,
-        ReporterCoverageState::NoExistingConnection => StatusRole::Info,
+        ReporterCoverageState::NoExistingConnection | ReporterCoverageState::Delayed => {
+            StatusRole::Info
+        }
         ReporterCoverageState::AccessRestricted
         | ReporterCoverageState::ReporterNeedsUpdate
         | ReporterCoverageState::LocalNeedsUpdate
-        | ReporterCoverageState::Unavailable => StatusRole::Warning,
+        | ReporterCoverageState::Unavailable
+        | ReporterCoverageState::Stale => StatusRole::Warning,
     }
+}
+
+/// Explanation shown when a reporter's retained observation is stale after
+/// confirmed loss, broken continuity, or 30 s silence (`#1250`, `#1296`).
+pub const REMOTE_STALE_NOTE: &str = "Report is stale and live connection claims have been withdrawn. Losing a reporter does not prove remote machines disconnected.";
+
+/// Concise edge label for a stale disclosed remote relationship in the graph.
+pub fn disclosed_stale_edge_label(reporter_name: &str) -> String {
+    format!("→ Stale · via {reporter_name}")
 }
 
 /// Coarse connectivity label for a disclosed remote relationship.
@@ -134,6 +159,10 @@ mod tests {
             reporter_name: "Studio".to_owned(),
             state: ReporterCoverageState::Reporting,
             disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(0),
+            expires_in_ms: None,
         }];
         assert_eq!(coverage_summary_label(&one), "1 of 1 server reporting");
 
@@ -143,21 +172,37 @@ mod tests {
                 reporter_name: "Studio".to_owned(),
                 state: ReporterCoverageState::Reporting,
                 disclosed_relationship_count: 2,
+                stale: false,
+                delayed: true,
+                last_progress_age_ms: Some(150),
+                expires_in_ms: None,
             },
             ReporterCoverage {
                 reporter_fingerprint: "bb".repeat(32),
                 reporter_name: "Mini".to_owned(),
                 state: ReporterCoverageState::NoExistingConnection,
                 disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
             },
             ReporterCoverage {
                 reporter_fingerprint: "cc".repeat(32),
                 reporter_name: "Lab".to_owned(),
                 state: ReporterCoverageState::AccessRestricted,
                 disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
             },
         ];
         assert_eq!(coverage_summary_label(&three), "1 of 3 servers reporting");
+        assert_eq!(
+            coverage_entry_label(&three[0]),
+            "Reporting · updates delayed"
+        );
     }
 
     #[test]
@@ -169,6 +214,8 @@ mod tests {
             ReporterCoverageState::ReporterNeedsUpdate,
             ReporterCoverageState::LocalNeedsUpdate,
             ReporterCoverageState::Unavailable,
+            ReporterCoverageState::Stale,
+            ReporterCoverageState::Delayed,
         ] {
             let label = coverage_state_label(state, "Studio");
             let lower = label.to_ascii_lowercase();

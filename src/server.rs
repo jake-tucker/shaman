@@ -224,6 +224,31 @@ pub struct ServerTimings {
     /// (`GET /v1/pairing/connectivity/events`, `#1280`). Confirms stream
     /// continuity only; says nothing about any peer.
     pub local_connectivity_heartbeat_interval: Duration,
+    /// Interval between remote topology reporting heartbeats on
+    /// `GET /v1/network/topology/events` (`#1250`, `#1296`). Confirms delivery
+    /// continuity only; never refreshes path validation or peer response ages.
+    pub remote_topology_heartbeat_interval: Duration,
+    /// Silence window before a reporter's retained observation is marked stale
+    /// and its live connection claims are withdrawn (`#1250`, `#1296`).
+    pub remote_topology_stale_after: Duration,
+    /// Expiry deadline from last valid progress (including time before
+    /// staleness) after which stale remote evidence is removed (`#1250`,
+    /// `#1296`).
+    pub remote_topology_expire_after: Duration,
+    /// Stagger delay step between initial remote topology subscriptions across
+    /// multiple connected reporters (`#1250`, `#1296`).
+    pub remote_topology_stagger_step: Duration,
+    /// Sustained per-reporter observation traffic budget in bytes/sec excluding
+    /// initial snapshots (default `4 KiB/s`; `#1250`, `#1296`).
+    pub remote_topology_reporter_bytes_per_sec: u64,
+    /// Bounded per-reporter burst allowance in bytes (default `8 KiB`; `#1296`).
+    pub remote_topology_reporter_burst_bytes: u64,
+    /// Sustained per-viewer observation traffic budget across all reporters in
+    /// bytes/sec excluding initial snapshots (default `32 KiB/s`; `#1250`,
+    /// `#1296`).
+    pub remote_topology_viewer_bytes_per_sec: u64,
+    /// Bounded per-viewer burst allowance in bytes (default `64 KiB`; `#1296`).
+    pub remote_topology_viewer_burst_bytes: u64,
     pub checkout_observation_interval: Duration,
     /// How long after a discovery of the Repositories within the Workspace
     /// Roots finished the Workspace listings that follow reuse it before one
@@ -611,6 +636,17 @@ impl Default for ServerTimings {
             sse_keepalive_interval: Duration::from_secs(10),
             local_connectivity_heartbeat_interval:
                 crate::protocol::DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL,
+            remote_topology_heartbeat_interval:
+                crate::protocol::DEFAULT_REMOTE_TOPOLOGY_HEARTBEAT_INTERVAL,
+            remote_topology_stale_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STALE_AFTER,
+            remote_topology_expire_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER,
+            remote_topology_stagger_step: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP,
+            remote_topology_reporter_bytes_per_sec:
+                crate::protocol::DEFAULT_REPORTER_BUDGET_BYTES_PER_SEC,
+            remote_topology_reporter_burst_bytes: crate::protocol::DEFAULT_REPORTER_BURST_BYTES,
+            remote_topology_viewer_bytes_per_sec:
+                crate::protocol::DEFAULT_VIEWER_BUDGET_BYTES_PER_SEC,
+            remote_topology_viewer_burst_bytes: crate::protocol::DEFAULT_VIEWER_BURST_BYTES,
             checkout_observation_interval: Duration::from_secs(1),
             root_discovery_memo: Duration::from_secs(3),
             root_discovery_wait: Duration::from_secs(1),
@@ -2096,6 +2132,10 @@ struct ServerParts {
     /// rebuilds fresh live connection ages and backup readiness from current
     /// transport timestamps (`#1280`).
     local_connectivity_cache: std::sync::Mutex<Option<CachedConnectivityRevision>>,
+    /// Shared viewer-side remote topology hub so all open maps on this Server
+    /// share one subscription per available authorised reporter and clear all
+    /// remote state when the last map closes (`#1296`).
+    remote_topology_hub: network_topology::SharedRemoteTopologyHub,
     /// Experimental post-quantum interactive pairing bridge bound to
     /// `serving.subscribe_interactive_pairing()` (ADR-0118, #1144).
     interactive_pairing: crate::serving::pq_interactive::InteractivePairingBridge,
@@ -3196,6 +3236,7 @@ async fn started(
         local_connectivity_started_at: std::time::Instant::now(),
         local_connectivity_latest_revision: std::sync::atomic::AtomicU64::new(0),
         local_connectivity_cache: std::sync::Mutex::new(None),
+        remote_topology_hub: network_topology::SharedRemoteTopologyHub::new(),
         interactive_pairing,
         wsl: wsl.clone(),
         wsl_service: wsl_service.clone(),

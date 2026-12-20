@@ -2776,6 +2776,11 @@ pub(crate) const SCENES: &[Scene] = &[
             map.performance_details_open = true;
         }
     }),
+    // Desktop network map inspecting a reporter's live connection (iPhone -> Studio) after
+    // promoting its validated relay backup to primary, with delayed reporter coverage (#1296).
+    ("network-map-remote-handoff", |w| {
+        pose_network_map_remote_handoff(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -7190,35 +7195,52 @@ fn pose_network_map_remote_topology(
                 reporter_name: "Studio".to_owned(),
                 state: ReporterCoverageState::Reporting,
                 disclosed_relationship_count: 2,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(120),
+                expires_in_ms: None,
             },
             ReporterCoverage {
                 reporter_fingerprint: MINI_FP.to_owned(),
                 reporter_name: "Mini".to_owned(),
                 state: ReporterCoverageState::NoExistingConnection,
                 disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
             },
             ReporterCoverage {
                 reporter_fingerprint: LAB_FP.to_owned(),
                 reporter_name: "Lab".to_owned(),
                 state: ReporterCoverageState::AccessRestricted,
                 disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
             },
         ],
         reports: vec![RemoteTopologyReport {
             reporter_fingerprint: STUDIO_FP.to_owned(),
             reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(120),
             relationships: vec![
                 DisclosedRelationship {
                     direction: DisclosedDirection::Outgoing,
                     peer_fingerprint: NAS_FP.to_owned(),
                     peer_name: "NAS".to_owned(),
                     connectivity: DisclosedConnectivity::Idle,
+                    connections: Vec::new(),
                 },
                 DisclosedRelationship {
                     direction: DisclosedDirection::Incoming,
                     peer_fingerprint: IPHONE_FP.to_owned(),
                     peer_name: "iPhone".to_owned(),
                     connectivity: DisclosedConnectivity::Connected,
+                    connections: Vec::new(),
                 },
             ],
         }],
@@ -7374,4 +7396,92 @@ fn pose_network_map_recent_changes(w: &mut Window) {
         incoming_history: Vec::new(),
     });
     w.network_map.pose_recent_changes(true, Some(5));
+}
+
+fn pose_network_map_remote_handoff(w: &mut Window) {
+    use shaman_protocol::{
+        DisclosedBackupEvidence, DisclosedBackupPath, DisclosedBackupState, DisclosedConnection,
+        DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedPath,
+        DisclosedPathKind, DisclosedRelationship, DisclosedRelayLegCarrier,
+        RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage,
+        ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MINI_FP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const IPHONE_FP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    pose_network_map_remote_topology(w, crate::network_map::model::MapPresentation::Graph, false);
+    w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 2,
+        coverage: vec![
+            ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+                stale: false,
+                delayed: true,
+                last_progress_age_ms: Some(200),
+                expires_in_ms: None,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: MINI_FP.to_owned(),
+                reporter_name: "Mini".to_owned(),
+                state: ReporterCoverageState::Stale,
+                disclosed_relationship_count: 0,
+                stale: true,
+                delayed: false,
+                last_progress_age_ms: Some(32_000),
+                expires_in_ms: Some(28_000),
+            },
+        ],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: true,
+            last_progress_age_ms: Some(200),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                peer_name: "iPhone".to_owned(),
+                connectivity: DisclosedConnectivity::Connected,
+                connections: vec![DisclosedConnection {
+                    connection_id: "remote-conn-1".to_owned(),
+                    state: DisclosedConnectionState::Active,
+                    primary: Some(DisclosedPath {
+                        path_id: "relay-1".to_owned(),
+                        kind: DisclosedPathKind::RelayQuic,
+                        reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                        peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                    }),
+                    backups: vec![DisclosedBackupPath {
+                        path_id: "direct-1".to_owned(),
+                        kind: DisclosedPathKind::DirectQuic,
+                        reporter_leg_carrier: None,
+                        peer_leg_carrier: None,
+                        state: DisclosedBackupState::AwaitingValidation,
+                    }],
+                    backup_evidence: DisclosedBackupEvidence::Complete,
+                }],
+            }],
+        }],
+    });
+    let snap = w.network_map.snapshot().clone();
+    if let Some(map) = w
+        .network_map
+        .window_mut(&crate::network_map::MapTarget::InPlace)
+    {
+        map.select(
+            crate::network_map::model::MapSelection::ReportedConnection {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                connection_id: "remote-conn-1".to_owned(),
+            },
+            &snap,
+        );
+    }
 }

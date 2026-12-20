@@ -7389,8 +7389,34 @@ fn classify_topology_status(
     TopologyStatus::Unavailable
 }
 
+/// One typed SSE item received from a reporter's
+/// `GET /v1/network/topology/events` stream (`#1295`, `#1296`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NetworkTopologyStreamItem {
+    /// Initial coherent filtered topology snapshot (`event: snapshot`).
+    /// Excluded from sustained traffic budgets.
+    Snapshot {
+        event: NetworkTopologyEvent,
+        wire_bytes: usize,
+    },
+    /// Numbered filtered topology update (`event: changed`).
+    Changed {
+        event: NetworkTopologyEvent,
+        wire_bytes: usize,
+    },
+    /// Delivery continuity heartbeat (`event: heartbeat`). Never refreshes
+    /// path validation or peer response ages.
+    Heartbeat {
+        heartbeat: shaman_protocol::NetworkTopologyHeartbeat,
+        wire_bytes: usize,
+    },
+    /// Explicit mid-stream access withdrawal (`event: withdrawn`).
+    Withdrawn(shaman_protocol::NetworkTopologyWithdrawn),
+}
+
 /// Bounded SSE reader for `GET /v1/network/topology/events` over an existing
-/// standing carrier (`#1295`). Drops cleanly when the consumer stops listening.
+/// standing carrier (`#1295`, `#1296`). Drops cleanly when the consumer stops
+/// listening.
 pub struct NetworkTopologyEventStream {
     connection_id: String,
     body: AnswerBody,
@@ -7415,13 +7441,13 @@ impl NetworkTopologyEventStream {
         &self.connection_id
     }
 
-    /// Reads the next valid [`NetworkTopologyEvent`] from the SSE stream, or
-    /// returns `None` when the stream closes or errors.
-    pub async fn next_event(&mut self) -> Option<NetworkTopologyEvent> {
+    /// Reads the next typed [`NetworkTopologyStreamItem`] from the SSE stream,
+    /// or returns `None` when the stream closes or errors.
+    pub async fn next_item(&mut self) -> Option<NetworkTopologyStreamItem> {
         loop {
             if let Some(frame) = take_sse_frame(&mut self.buffer) {
-                if let Some(event) = parse_topology_sse_frame(&frame) {
-                    return Some(event);
+                if let Some(item) = parse_topology_sse_frame(&frame) {
+                    return Some(item);
                 }
                 continue;
             }
@@ -7442,6 +7468,19 @@ impl NetworkTopologyEventStream {
                     self.ended = true;
                     return None;
                 }
+            }
+        }
+    }
+
+    /// Reads the next [`NetworkTopologyEvent`] (`snapshot` or `changed`),
+    /// skipping heartbeats.
+    pub async fn next_event(&mut self) -> Option<NetworkTopologyEvent> {
+        loop {
+            match self.next_item().await? {
+                NetworkTopologyStreamItem::Snapshot { event, .. }
+                | NetworkTopologyStreamItem::Changed { event, .. } => return Some(event),
+                NetworkTopologyStreamItem::Heartbeat { .. } => continue,
+                NetworkTopologyStreamItem::Withdrawn(_) => return None,
             }
         }
     }
@@ -7471,15 +7510,18 @@ fn take_sse_frame(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
     None
 }
 
-fn parse_topology_sse_frame(frame: &[u8]) -> Option<NetworkTopologyEvent> {
+fn parse_topology_sse_frame(frame: &[u8]) -> Option<NetworkTopologyStreamItem> {
     let text = std::str::from_utf8(frame).ok()?;
+    let mut event_name: Option<&str> = None;
     let mut data_lines = Vec::new();
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
         if line.starts_with(':') {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("data:") {
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_name = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("data:") {
             data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
         }
     }
@@ -7487,7 +7529,31 @@ fn parse_topology_sse_frame(frame: &[u8]) -> Option<NetworkTopologyEvent> {
         return None;
     }
     let payload = data_lines.join("\n");
-    serde_json::from_str::<NetworkTopologyEvent>(&payload).ok()
+    let wire_bytes = frame.len();
+    match event_name {
+        Some(shaman_protocol::NETWORK_TOPOLOGY_HEARTBEAT_EVENT) => {
+            let heartbeat =
+                serde_json::from_str::<shaman_protocol::NetworkTopologyHeartbeat>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Heartbeat {
+                heartbeat,
+                wire_bytes,
+            })
+        }
+        Some(shaman_protocol::NETWORK_TOPOLOGY_WITHDRAWN_EVENT) => {
+            let withdrawn =
+                serde_json::from_str::<shaman_protocol::NetworkTopologyWithdrawn>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Withdrawn(withdrawn))
+        }
+        Some(shaman_protocol::NETWORK_TOPOLOGY_SNAPSHOT_EVENT) => {
+            let event = serde_json::from_str::<NetworkTopologyEvent>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Snapshot { event, wire_bytes })
+        }
+        Some(shaman_protocol::NETWORK_TOPOLOGY_CHANGED_EVENT) | None => {
+            let event = serde_json::from_str::<NetworkTopologyEvent>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Changed { event, wire_bytes })
+        }
+        Some(_) => None,
+    }
 }
 
 #[cfg(test)]

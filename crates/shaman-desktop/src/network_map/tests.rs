@@ -3495,33 +3495,49 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
                 reporter_name: "Studio".to_owned(),
                 state: ReporterCoverageState::Reporting,
                 disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(0),
+                expires_in_ms: None,
             },
             ReporterCoverage {
                 reporter_fingerprint: LAPTOP_FP.to_owned(),
                 reporter_name: "Laptop".to_owned(),
                 state: ReporterCoverageState::Reporting,
                 disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(0),
+                expires_in_ms: None,
             },
         ],
         reports: vec![
             RemoteTopologyReport {
                 reporter_fingerprint: STUDIO_FP.to_owned(),
                 reporter_name: "Studio".to_owned(),
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(0),
                 relationships: vec![DisclosedRelationship {
                     direction: DisclosedDirection::Outgoing,
                     peer_fingerprint: NAS_FP.to_owned(),
                     peer_name: "NAS".to_owned(),
                     connectivity: DisclosedConnectivity::Idle,
+                    connections: Vec::new(),
                 }],
             },
             RemoteTopologyReport {
                 reporter_fingerprint: LAPTOP_FP.to_owned(),
                 reporter_name: "Laptop".to_owned(),
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(0),
                 relationships: vec![DisclosedRelationship {
                     direction: DisclosedDirection::Outgoing,
                     peer_fingerprint: NAS_FP.to_owned(),
                     peer_name: "NAS".to_owned(),
                     connectivity: DisclosedConnectivity::Connected,
+                    connections: Vec::new(),
                 }],
             },
         ],
@@ -3557,22 +3573,34 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
                 reporter_name: "Studio".to_owned(),
                 state: ReporterCoverageState::AccessRestricted,
                 disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
             },
             ReporterCoverage {
                 reporter_fingerprint: LAPTOP_FP.to_owned(),
                 reporter_name: "Laptop".to_owned(),
                 state: ReporterCoverageState::Reporting,
                 disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(0),
+                expires_in_ms: None,
             },
         ],
         reports: vec![RemoteTopologyReport {
             reporter_fingerprint: LAPTOP_FP.to_owned(),
             reporter_name: "Laptop".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(0),
             relationships: vec![DisclosedRelationship {
                 direction: DisclosedDirection::Outgoing,
                 peer_fingerprint: NAS_FP.to_owned(),
                 peer_name: "NAS".to_owned(),
                 connectivity: DisclosedConnectivity::Connected,
+                connections: Vec::new(),
             }],
         }],
     };
@@ -3612,12 +3640,20 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
                 reporter_name: "Studio".to_owned(),
                 state: ReporterCoverageState::AccessRestricted,
                 disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
             },
             ReporterCoverage {
                 reporter_fingerprint: LAPTOP_FP.to_owned(),
                 reporter_name: "Laptop".to_owned(),
                 state: ReporterCoverageState::NoExistingConnection,
                 disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
             },
         ],
         reports: Vec::new(),
@@ -3675,15 +3711,23 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
             reporter_name: "Studio".to_owned(),
             state: ReporterCoverageState::Reporting,
             disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(0),
+            expires_in_ms: None,
         }],
         reports: vec![RemoteTopologyReport {
             reporter_fingerprint: STUDIO_FP.to_owned(),
             reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(0),
             relationships: vec![DisclosedRelationship {
                 direction: DisclosedDirection::Outgoing,
                 peer_fingerprint: NAS_FP.to_owned(),
                 peer_name: "NAS".to_owned(),
                 connectivity: DisclosedConnectivity::Idle,
+                connections: Vec::new(),
             }],
         }],
     };
@@ -3716,6 +3760,10 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
             reporter_name: "Studio".to_owned(),
             state: ReporterCoverageState::Reporting,
             disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(0),
+            expires_in_ms: None,
         }],
         reports: Vec::new(),
     };
@@ -3749,15 +3797,23 @@ fn remote_topology_accepts_restarted_server_new_epoch_while_rejecting_stale_same
             reporter_name: "Studio".to_owned(),
             state: ReporterCoverageState::Reporting,
             disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(0),
+            expires_in_ms: None,
         }],
         reports: vec![RemoteTopologyReport {
             reporter_fingerprint: STUDIO_FP.to_owned(),
             reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(0),
             relationships: vec![DisclosedRelationship {
                 direction: DisclosedDirection::Outgoing,
                 peer_fingerprint: NAS_FP.to_owned(),
                 peer_name: "NAS".to_owned(),
                 connectivity: DisclosedConnectivity::Idle,
+                connections: Vec::new(),
             }],
         }],
     };
@@ -3787,6 +3843,10 @@ fn remote_topology_accepts_restarted_server_new_epoch_while_rejecting_stale_same
             reporter_name: "Studio".to_owned(),
             state: ReporterCoverageState::NoExistingConnection,
             disclosed_relationship_count: 0,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: None,
+            expires_in_ms: None,
         }],
         reports: Vec::new(),
     };
@@ -4635,5 +4695,264 @@ fn shared_performance_sampler_runs_once_across_two_windows_and_stops_when_hidden
     assert_eq!(
         resumed_refreshes, 1,
         "routine 1s sampling must resume cleanly when a map window becomes visible again"
+    );
+}
+
+#[test]
+fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_stale_and_delayed() {
+    use crate::testing::pose;
+    use shaman_protocol::{
+        DisclosedBackupEvidence, DisclosedBackupPath, DisclosedBackupState, DisclosedConnection,
+        DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedPath,
+        DisclosedPathKind, DisclosedRelationship, DisclosedRelayLegCarrier,
+        RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage,
+        ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IPHONE_FP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "network-map-remote-handoff");
+    rt.frame(1.0 / 60.0);
+
+    // Scene poses a promoted remote connection with delayed Studio coverage and stale Mini coverage.
+    let coverage_text = collect_all_text(&rt, super::view::MAP_COVERAGE_BANNER_KEY);
+    assert!(
+        coverage_text.contains("Reporting · updates delayed"),
+        "delayed reporter must be surfaced in coverage: {coverage_text}"
+    );
+    assert!(
+        coverage_text.contains("Stale · waiting for fresh report"),
+        "stale reporter must be surfaced in coverage: {coverage_text}"
+    );
+    let inspector_text = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(inspector_text.contains("remote-conn-1"));
+    assert!(inspector_text.contains("Relay · QUIC"));
+
+    // 1. Start with Direct QUIC primary + ready Relay QUIC backup on conn-A, and select conn-A.
+    let rev10 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 10,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Reporting,
+            disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(10),
+            expires_in_ms: None,
+        }],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(10),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                peer_name: "iPhone".to_owned(),
+                connectivity: DisclosedConnectivity::Connected,
+                connections: vec![DisclosedConnection {
+                    connection_id: "conn-A".to_owned(),
+                    state: DisclosedConnectionState::Active,
+                    primary: Some(DisclosedPath {
+                        path_id: "direct-1".to_owned(),
+                        kind: DisclosedPathKind::DirectQuic,
+                        reporter_leg_carrier: None,
+                        peer_leg_carrier: None,
+                    }),
+                    backups: vec![DisclosedBackupPath {
+                        path_id: "relay-1".to_owned(),
+                        kind: DisclosedPathKind::RelayQuic,
+                        reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                        peer_leg_carrier: None,
+                        state: DisclosedBackupState::Ready,
+                    }],
+                    backup_evidence: DisclosedBackupEvidence::Complete,
+                }],
+            }],
+        }],
+    };
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(rev10);
+        let snap = w.network_map.snapshot().clone();
+        let map = w.network_map.window_mut(&MapTarget::InPlace).unwrap();
+        map.select(
+            MapSelection::ReportedConnection {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                connection_id: "conn-A".to_owned(),
+            },
+            &snap,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 2. Atomic promotion: relay-1 moves from backup to primary on the SAME conn-A.
+    //    Selection MUST remain on conn-A with Relay · QUIC primary and No backup.
+    let rev11 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 11,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Reporting,
+            disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(15),
+            expires_in_ms: None,
+        }],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(15),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                peer_name: "iPhone".to_owned(),
+                connectivity: DisclosedConnectivity::Connected,
+                connections: vec![DisclosedConnection {
+                    connection_id: "conn-A".to_owned(),
+                    state: DisclosedConnectionState::Active,
+                    primary: Some(DisclosedPath {
+                        path_id: "relay-1".to_owned(),
+                        kind: DisclosedPathKind::RelayQuic,
+                        reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                        peer_leg_carrier: None,
+                    }),
+                    backups: Vec::new(),
+                    backup_evidence: DisclosedBackupEvidence::Complete,
+                }],
+            }],
+        }],
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(rev11));
+    rt.frame(1.0 / 60.0);
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        assert_eq!(
+            map.selection,
+            MapSelection::ReportedConnection {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                connection_id: "conn-A".to_owned(),
+            },
+            "promotion on same connection_id must preserve selection"
+        );
+    }
+    let after_promotion = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(after_promotion.contains("Relay · QUIC"));
+    assert!(after_promotion.contains("No backup"));
+
+    // 3. Replacement: conn-A closes and a fresh HTTP/2 connection conn-B opens.
+    //    Selection MUST NOT silently jump onto conn-B; it falls back to the
+    //    parent reported relationship with an ended notice.
+    let rev12 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 12,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Reporting,
+            disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(20),
+            expires_in_ms: None,
+        }],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(20),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                peer_name: "iPhone".to_owned(),
+                connectivity: DisclosedConnectivity::Connected,
+                connections: vec![DisclosedConnection {
+                    connection_id: "conn-B".to_owned(),
+                    state: DisclosedConnectionState::Active,
+                    primary: Some(DisclosedPath {
+                        path_id: "h2-1".to_owned(),
+                        kind: DisclosedPathKind::RelayHttp2WebSocket,
+                        reporter_leg_carrier: None,
+                        peer_leg_carrier: None,
+                    }),
+                    backups: Vec::new(),
+                    backup_evidence: DisclosedBackupEvidence::Incomplete,
+                }],
+            }],
+        }],
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(rev12));
+    rt.frame(1.0 / 60.0);
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        assert_eq!(
+            map.selection,
+            MapSelection::ReportedRelationship {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+            },
+            "replacement connection must not hijack old connection selection"
+        );
+        assert!(
+            map.notice.as_deref().is_some_and(|n| n.contains("ended")),
+            "notice should state that the selected remote connection ended"
+        );
+    }
+
+    // 4. Reporter becomes stale -> live connection claims are withdrawn while
+    //    the relationship remains visible as Stale (never declaring iPhone disconnected).
+    let rev13 = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 13,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Stale,
+            disclosed_relationship_count: 1,
+            stale: true,
+            delayed: false,
+            last_progress_age_ms: Some(31_000),
+            expires_in_ms: Some(29_000),
+        }],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            stale: true,
+            delayed: false,
+            last_progress_age_ms: Some(31_000),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                peer_name: "iPhone".to_owned(),
+                connectivity: DisclosedConnectivity::Connected,
+                connections: Vec::new(),
+            }],
+        }],
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(rev13));
+    rt.frame(1.0 / 60.0);
+    let stale_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(stale_inspector.contains("Stale"));
+    assert!(
+        stale_inspector.contains("does not prove remote machines disconnected"),
+        "stale inspector must explain that losing a reporter does not prove disconnection: {stale_inspector}"
+    );
+    assert!(
+        !stale_inspector.contains("conn-B"),
+        "stale report must withdraw live connection claims"
     );
 }

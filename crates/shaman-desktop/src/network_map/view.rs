@@ -6,8 +6,8 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, NodeGraph, NodeGraphChange, PortTone, SegmentedControl,
 };
 use shaman_client_model::network_topology::{
-    DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, PARTIAL_COVERAGE_NOTE,
-    coverage_state_label, coverage_status_role, coverage_summary_label,
+    DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, PARTIAL_COVERAGE_NOTE, REMOTE_STALE_NOTE,
+    coverage_entry_label, coverage_status_role, coverage_summary_label,
     disclosed_connectivity_label, disclosed_direction_label, reported_by_label,
 };
 use shaman_client_model::status::StatusRole;
@@ -606,7 +606,7 @@ fn coverage_banner(coverage: &[ReporterCoverage], kit: &Kit) -> El {
             .nowrap(),
     );
     for entry in coverage {
-        let state_words = coverage_state_label(entry.state, &entry.reporter_name);
+        let state_words = coverage_entry_label(entry);
         let role = coverage_status_role(entry.state);
         details = details.child(
             text(format!("{} · {state_words}", entry.reporter_name))
@@ -1165,7 +1165,7 @@ fn list_surface(
                 .color(c.text_base),
             );
         for entry in &snapshot.coverage {
-            let state_words = coverage_state_label(entry.state, &entry.reporter_name);
+            let state_words = coverage_entry_label(entry);
             let role = coverage_status_role(entry.state);
             coverage_section = coverage_section.child(
                 text(format!("{} · {state_words}", entry.reporter_name))
@@ -3002,13 +3002,129 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     ))
                     .child(inspector_row(
                         "Connectivity",
-                        disclosed_connectivity_label(rel.connectivity),
+                        if rel.stale {
+                            "Stale"
+                        } else {
+                            disclosed_connectivity_label(rel.connectivity)
+                        },
                         kit,
                     ))
                     .child(inspector_row("Peer name", &rel.peer_name, kit))
-                    .child(inspector_row("Peer identity", &rel.peer_fingerprint, kit))
-                    .child(muted_note(PARTIAL_COVERAGE_NOTE, kit));
+                    .child(inspector_row("Peer identity", &rel.peer_fingerprint, kit));
 
+                if rel.delayed {
+                    panel = panel.child(inspector_row("Updates", "Delayed", kit));
+                }
+                if rel.stale {
+                    panel = panel.child(muted_note(REMOTE_STALE_NOTE, kit));
+                }
+                if !rel.stale && !rel.connections.is_empty() {
+                    panel = panel.child(section_label("Live connections", kit));
+                    for conn in &rel.connections {
+                        let r_fp = rel.reporter_fingerprint.clone();
+                        let r_dir = rel.direction;
+                        let p_fp = rel.peer_fingerprint.clone();
+                        let c_id = conn.connection_id.clone();
+                        let t = target.clone();
+                        let label = format!(
+                            "{} · {} · {} · {}",
+                            conn.connection_id,
+                            conn.state.label(),
+                            conn.primary_label(),
+                            conn.backup_summary_label(),
+                        );
+                        panel = panel.child(
+                            Button::new(label)
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                    let sel = MapSelection::ReportedConnection {
+                                        reporter_fingerprint: r_fp.clone(),
+                                        direction: r_dir,
+                                        peer_fingerprint: p_fp.clone(),
+                                        connection_id: c_id.clone(),
+                                    };
+                                    mutate_target(w, &t, tx, |m, snap, _| {
+                                        m.select(sel, snap);
+                                    });
+                                })
+                                .build(kit)
+                                .key(format!(
+                                    "network-map-inspector-remote-conn-{}-{}",
+                                    rel.edge_id(),
+                                    conn.connection_id
+                                )),
+                        );
+                    }
+                }
+
+                panel = panel.child(muted_note(PARTIAL_COVERAGE_NOTE, kit));
+
+                if rel.peer_is_discovered {
+                    panel = panel.child(muted_note(DISCOVERED_NO_ACCESS_NOTE, kit));
+                }
+            }
+        }
+        MapSelection::ReportedConnection {
+            reporter_fingerprint,
+            direction,
+            peer_fingerprint,
+            connection_id,
+        } => {
+            if let Some((rel, conn)) = snapshot.reported_connection(
+                reporter_fingerprint,
+                *direction,
+                peer_fingerprint,
+                connection_id,
+            ) {
+                let heading = format!(
+                    "{} · {}",
+                    disclosed_direction_label(rel.direction, &rel.reporter_name, &rel.peer_name),
+                    conn.connection_id
+                );
+                panel = panel
+                    .child(inspector_heading(&heading, kit))
+                    .child(inspector_row(
+                        "Source",
+                        &reported_by_label(&rel.reporter_name),
+                        kit,
+                    ))
+                    .child(inspector_row("Connection", &conn.connection_id, kit))
+                    .child(inspector_row("State", conn.state.label(), kit))
+                    .child(inspector_row("Primary path", &conn.primary_label(), kit))
+                    .child(inspector_row("Backups", &conn.backup_summary_label(), kit));
+
+                if !conn.backups.is_empty() {
+                    panel = panel.child(section_label("Backup paths", kit));
+                    for backup in &conn.backups {
+                        panel =
+                            panel.child(inspector_row(backup.state.label(), &backup.label(), kit));
+                    }
+                }
+
+                let r_fp = rel.reporter_fingerprint.clone();
+                let r_dir = rel.direction;
+                let p_fp = rel.peer_fingerprint.clone();
+                let t = target.clone();
+                panel = panel.child(
+                    Button::new("Inspect reported relationship")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                            let sel = MapSelection::ReportedRelationship {
+                                reporter_fingerprint: r_fp.clone(),
+                                direction: r_dir,
+                                peer_fingerprint: p_fp.clone(),
+                            };
+                            mutate_target(w, &t, tx, |m, snap, _| {
+                                m.select(sel, snap);
+                            });
+                        })
+                        .build(kit)
+                        .key("network-map-inspect-parent-reported-relationship"),
+                );
+
+                panel = panel.child(muted_note(PARTIAL_COVERAGE_NOTE, kit));
                 if rel.peer_is_discovered {
                     panel = panel.child(muted_note(DISCOVERED_NO_ACCESS_NOTE, kit));
                 }

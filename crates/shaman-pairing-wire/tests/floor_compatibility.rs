@@ -1067,4 +1067,93 @@ fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
     .expect("minimal NetworkTopologySnapshot decodes");
     assert!(minimal.reporter_name.is_none());
     assert!(minimal.relationships.is_empty());
+
+    // v158 additive live connections, heartbeats, and withdrawals remain
+    // mutually compatible with v157 across the unchanged floor.
+    let v157 = shaman_pairing::PairingProtocol {
+        version: shaman_protocol::NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(v157.version));
+    assert!(v157.speaks_with(current.version));
+    assert!(current.judge_peer(&v157.stated()).is_ok());
+    assert!(v157.judge_peer(&current.stated()).is_ok());
+
+    let live_event: NetworkTopologyEvent = serde_json::from_value(json!({
+        "seq": 8,
+        "delayed": true,
+        "snapshot": {
+            "reporter_fingerprint": "aa".repeat(32),
+            "relationships": [
+                {
+                    "direction": "incoming",
+                    "peer_fingerprint": "dd".repeat(32),
+                    "peer_name": "iPhone",
+                    "connectivity": "connected",
+                    "connections": [
+                        {
+                            "connection_id": "conn-1",
+                            "state": "future_state",
+                            "primary": {
+                                "path_id": "p-1",
+                                "kind": "future_path_kind",
+                                "reporter_leg_carrier": "future_carrier",
+                                "peer_leg_carrier": "udp"
+                            },
+                            "backups": [
+                                {
+                                    "path_id": "b-1",
+                                    "kind": "relay_quic",
+                                    "state": "future_backup_state"
+                                }
+                            ],
+                            "backup_evidence": "future_evidence"
+                        }
+                    ]
+                }
+            ]
+        }
+    }))
+    .expect("v158 live connection payload tolerates unknown kinds");
+    assert!(live_event.delayed);
+    let conn = &live_event.snapshot.relationships[0].connections[0];
+    assert_eq!(
+        conn.state,
+        shaman_protocol::DisclosedConnectionState::Unknown
+    );
+    assert_eq!(
+        conn.primary.as_ref().unwrap().kind,
+        shaman_protocol::DisclosedPathKind::Unknown
+    );
+    assert_eq!(
+        conn.primary.as_ref().unwrap().reporter_leg_carrier,
+        Some(shaman_protocol::DisclosedRelayLegCarrier::Unknown)
+    );
+    assert_eq!(
+        conn.backups[0].state,
+        shaman_protocol::DisclosedBackupState::Unknown
+    );
+    assert_eq!(
+        conn.backup_evidence,
+        shaman_protocol::DisclosedBackupEvidence::Incomplete
+    );
+
+    let hb: shaman_protocol::NetworkTopologyHeartbeat = serde_json::from_value(json!({
+        "seq": 8,
+        "delayed": true,
+        "extra": 1
+    }))
+    .expect("heartbeat decodes tolerantly");
+    assert_eq!(hb.seq, 8);
+    assert!(hb.delayed);
+
+    let wd: shaman_protocol::NetworkTopologyWithdrawn = serde_json::from_value(json!({
+        "reason": "future_reason",
+        "extra": true
+    }))
+    .expect("withdrawn decodes tolerantly");
+    assert_eq!(
+        wd.reason,
+        shaman_protocol::NetworkTopologyWithdrawalReason::Unknown
+    );
 }

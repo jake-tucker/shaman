@@ -26,11 +26,13 @@ use shaman_protocol::{
     FORGE_STATUS_PATH, FileChangeDiffs, ForgeMediaQuery, ForgeStatus, Health, InsightsQuery,
     InsightsReport, InterruptOutcome, ListDirectoryRequest, ListSessionsQuery, MODEL_CATALOG_EVENT,
     ModelCatalog, MoveOutcome, MoveSessionRequest, NETWORK_TOPOLOGY_CHANGED_EVENT,
-    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SNAPSHOT_EVENT,
-    NetworkTopologyEvent, NetworkTopologySnapshot, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR,
-    PROTOCOL_VERSION, PrepareCheckoutRequest, PrepareCheckoutResult, Prompt, PromptAdmission,
-    PublishedVisualSummary, QuestionnaireSubmission, REMOTE_PARENT_POSTURE_PATH,
-    RemoveCheckoutRequest, RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
+    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT, NETWORK_TOPOLOGY_PATH,
+    NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NETWORK_TOPOLOGY_WITHDRAWN_EVENT, NetworkTopologyEvent,
+    NetworkTopologyHeartbeat, NetworkTopologySnapshot, NetworkTopologyWithdrawn,
+    PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR, PROTOCOL_VERSION, PrepareCheckoutRequest,
+    PrepareCheckoutResult, Prompt, PromptAdmission, PublishedVisualSummary,
+    QuestionnaireSubmission, REMOTE_PARENT_POSTURE_PATH, RemoveCheckoutRequest,
+    RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
     SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
     SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SESSION_VISUAL_ASSET_PATH,
     SESSION_VISUAL_DOCUMENT_PATH, SESSION_VISUAL_EXPORT_PATH, SESSION_VISUAL_PATH,
@@ -233,13 +235,15 @@ fn workspaces(wire: &mut WireSchema) {
 }
 
 /// Authorised filtered network topology reported by this Server to Peers
-/// holding live `network:read` (ADR-0106, #1295).
+/// holding live `network:read` (ADR-0106, #1295, #1296).
 fn network(wire: &mut WireSchema) {
     wire.api(&format!("GET {NETWORK_TOPOLOGY_PATH}"))
         .answer::<NetworkTopologySnapshot>();
     wire.api(&format!("GET {NETWORK_TOPOLOGY_EVENTS_PATH}"))
         .event::<NetworkTopologyEvent>(NETWORK_TOPOLOGY_SNAPSHOT_EVENT)
-        .event::<NetworkTopologyEvent>(NETWORK_TOPOLOGY_CHANGED_EVENT);
+        .event::<NetworkTopologyEvent>(NETWORK_TOPOLOGY_CHANGED_EVENT)
+        .event::<NetworkTopologyHeartbeat>(NETWORK_TOPOLOGY_HEARTBEAT_EVENT)
+        .event::<NetworkTopologyWithdrawn>(NETWORK_TOPOLOGY_WITHDRAWN_EVENT);
 }
 
 /// Copy written for a Worktree's changes, and a commit, push and pull request
