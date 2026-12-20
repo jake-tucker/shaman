@@ -1072,7 +1072,7 @@ impl Window {
         if let Some(ask) = self.dialogs.close_all() {
             asks.push(ask);
         }
-        self.sidebar.choosing_scope = false;
+        self.leave_look_into();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
@@ -1392,7 +1392,7 @@ impl Window {
     /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory),
     /// shows `outlook`'s listing under "All workspaces", reconciles Remote catalog streams, and lists its Sessions.
     pub(crate) fn turn_outlook(&mut self, outlook: Outlook) {
-        self.sidebar.choosing_scope = false;
+        self.leave_look_into();
         if *self.model.outlook() == outlook {
             return;
         }
@@ -1851,7 +1851,7 @@ impl Window {
         if self.model.subagent_picker().is_open() {
             self.close_subagent_picker();
         }
-        self.sidebar.choosing_scope = false;
+        self.leave_look_into();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;

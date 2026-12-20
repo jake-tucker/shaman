@@ -4,6 +4,17 @@ use crate::events::ManagedEvent;
 use shaman_protocol::{Peer, Remote, UpdatePeerRequest};
 use shaman_text::shown_text::short_fingerprint;
 
+/// Which part of the local pairing list the reader asked to see.
+#[derive(Clone, Copy, Debug)]
+pub enum AccessTarget<'a> {
+    Machines,
+    Inbound,
+    Session(&'a shaman_protocol::Outlook),
+}
+
+pub const DISCARD_QUESTION: &str = "Discard unsaved remote access changes?";
+pub const DISCARD_EFFECTS: &str = "Discard your changes to continue, or cancel to keep editing.";
+
 /// What a client asks of this machine's Server about its Peers, each under the request number its answer names.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerAsk<R> {

@@ -179,7 +179,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         failure: dialog.failure.clone(),
         confirm: words.confirm,
         running: dialog.removing.map(|_| "Removing…"),
-        on_confirm: Window::confirm_peer_removal,
+        on_confirm: |w, _| w.confirm_peer_removal(),
         on_cancel: Window::cancel_peer_removal,
     }
     .draw(window, kit, layer);

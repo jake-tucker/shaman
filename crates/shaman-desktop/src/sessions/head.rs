@@ -15,6 +15,50 @@ use crate::composer::bare;
 use crate::icons;
 use crate::window::Window;
 
+#[derive(Clone, Debug)]
+pub(crate) struct LookIntoReturn {
+    surface: KeySurface,
+    peeked: bool,
+}
+
+impl Window {
+    pub(crate) fn look_into(&mut self, tx: &mut Tx) {
+        let peeked = !self.panes.sidebar.is_open() && !self.panes.sidebar.is_peeking();
+        self.sidebar.look_into.get_or_insert(LookIntoReturn {
+            surface: self.model.key_surface(),
+            peeked,
+        });
+        if peeked {
+            self.panes.sidebar.peek();
+        }
+        self.sidebar.choosing_scope = true;
+        tx.focus_when_shown(outlook_key(self.model.outlook()), true);
+    }
+
+    pub(crate) fn leave_look_into(&mut self) -> Option<KeySurface> {
+        self.sidebar.choosing_scope = false;
+        let previous = self.sidebar.look_into.take()?;
+        if previous.peeked {
+            self.panes.sidebar.end_peek();
+        }
+        Some(previous.surface)
+    }
+
+    fn dismiss_look_into(&mut self, tx: &mut Tx) {
+        if let Some(surface) = self.leave_look_into() {
+            self.restore_focus_to(surface, tx);
+        }
+    }
+
+    fn choose_machine(&mut self, outlook: Outlook, tx: &mut Tx) {
+        if self.model.outlook() == &outlook {
+            self.dismiss_look_into(tx);
+        } else {
+            self.turn_outlook(outlook);
+        }
+    }
+}
+
 /// How many readable rows `PageUp` / `PageDown` steps in the Sidebar's list.
 const SIDEBAR_PAGE_STEP: isize = 10;
 
@@ -259,8 +303,12 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .focusable(true)
         .press_on_return()
         .expanded(window.sidebar.choosing_scope)
-        .on_press(|window: &mut Window| {
-            window.sidebar.choosing_scope = !window.sidebar.choosing_scope;
+        .on_press(|window: &mut Window, tx: &mut Tx| {
+            if window.sidebar.choosing_scope {
+                window.dismiss_look_into(tx);
+            } else {
+                window.sidebar.choosing_scope = true;
+            }
         });
     let mut menu = Menu::new("scope-menu")
         .label("Sidebar scope")
@@ -268,7 +316,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .open(window.sidebar.choosing_scope)
         .min_width(220.0)
         // The menu dismissed, by Escape or a press outside it; the window's own close is nothing of this.
-        .on_close_tx(|window: &mut Window, _| window.sidebar.choosing_scope = false);
+        .on_close_tx(Window::dismiss_look_into);
     for scope in listed.scopes() {
         let is_chosen = scope == *chosen;
         let label = scope_label(window, &scope);
@@ -277,14 +325,19 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new(label)
                 .key(key)
                 .checked(is_chosen)
-                .on_select(move |window: &mut Window| window.choose_scope(scope.clone())),
+                .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
+                    window.dismiss_look_into(tx);
+                    window.choose_scope(scope.clone());
+                }),
         );
     }
     menu = menu.separator().group_label(LOOK_INTO).item(
         MenuItem::new(THIS_MACHINE)
             .key(outlook_key(&Outlook::Local))
             .checked(*outlook == Outlook::Local)
-            .on_select(|window: &mut Window| window.turn_outlook(Outlook::Local)),
+            .on_select_tx(|window: &mut Window, tx: &mut Tx| {
+                window.choose_machine(Outlook::Local, tx)
+            }),
     );
     for remote in window
         .model
@@ -309,7 +362,9 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 icon_color,
             ))
             .checked(*outlook == origin)
-            .on_select(move |window: &mut Window| window.turn_outlook(origin.clone()));
+            .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.choose_machine(origin.clone(), tx)
+            });
         // What it lets this side do stands beneath its name whether it answers or not; one too old to say says nothing.
         let summary = window.model.access_on(&looks_into).summary();
         if let Some(summary) = &summary {
@@ -339,7 +394,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         };
         menu = menu.item(MenuItem::new(wsl_label).key(OUTLOOK_WSL_KEY).on_select_tx(
             |window: &mut Window, tx: &mut Tx| {
-                window.sidebar.choosing_scope = false;
+                window.leave_look_into();
                 let _ = window.open_wsl_dialog(tx);
             },
         ));

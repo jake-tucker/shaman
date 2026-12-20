@@ -62,6 +62,7 @@ pub(crate) struct Sidebar {
     pub(crate) search: TextEdit,
     /// Whether the selector's menu stands open.
     pub(crate) choosing_scope: bool,
+    pub(crate) look_into: Option<head::LookIntoReturn>,
     /// Whether the shelf is expanded and how far the reader has browsed.
     pub(crate) shelf: SettledShelf,
     /// The Session row the pointer currently rests on, used for the hover Settle/Unsettle control and, at Compact
@@ -110,6 +111,7 @@ impl Default for Sidebar {
         Sidebar {
             search: TextEdit::new(""),
             choosing_scope: false,
+            look_into: None,
             shelf: SettledShelf::default(),
             resting_on: None,
             highlighted: None,
@@ -558,7 +560,7 @@ impl Window {
     /// every Origin it ranges over afresh and opens their catalog streams; leaving Everywhere reconciles catalog
     /// origins so unused Remote streams close.
     pub(crate) fn choose_scope(&mut self, scope: SidebarListingScope) {
-        self.sidebar.choosing_scope = false;
+        self.leave_look_into();
         let sidebar = self.model.sidebar_mut();
         let was_everywhere = *sidebar.scope() == SidebarListingScope::Everywhere;
         let entering_everywhere = scope == SidebarListingScope::Everywhere && !was_everywhere;

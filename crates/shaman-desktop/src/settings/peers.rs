@@ -170,6 +170,18 @@ impl PeersView {
         self.sharing_refusal = Some((id, message));
     }
 
+    pub(super) fn has_input(&self) -> bool {
+        self.edit
+            .as_ref()
+            .is_some_and(|edit| !edit.is_saving() && edit.draft().request().is_some())
+            || matches!(self.sharing_review, Some((_, true)))
+    }
+
+    pub(super) fn discard_input(&mut self) {
+        self.edit.take_if(|edit| !edit.is_saving());
+        self.sharing_review = None;
+    }
+
     /// The edit open, where one is.
     pub(crate) fn edit(&self) -> Option<&PeerEdit> {
         self.edit.as_ref()
@@ -185,35 +197,70 @@ pub(super) fn peers_ask(request: PeersRequest) -> Ask {
     Ask::Own(OwnRequest::Peers(request))
 }
 
+pub(crate) struct FocusedMachine {
+    outbound: Option<String>,
+    index: usize,
+    fingerprint: String,
+}
+
 impl Window {
     /// Keep the row position only as a fallback when the pin disappears.
-    pub(crate) fn focused_machine(&self, tx: &Tx) -> Option<(usize, String)> {
+    pub(crate) fn focused_machine(&self, tx: &Tx) -> Option<FocusedMachine> {
         if !self.settings.is_open()
             || self.settings.group != shaman_protocol::settings::SettingGroup::RemoteAccess
         {
             return None;
         }
-        self.model
-            .machines()
+        // A remote name can itself start with another name and a hyphen.
+        let outbound = tx.focused().and_then(|key| {
+            self.model
+                .remotes()
+                .listed()
+                .iter()
+                .filter(|remote| {
+                    key.starts_with(&super::serving::remote_part_key(&remote.name, ""))
+                })
+                .max_by_key(|remote| remote.name.len())
+        });
+        let machines = self.model.machines();
+        let index = machines
             .iter()
-            .enumerate()
-            .find_map(|(index, machine)| {
-                let focused = tx.focused().is_some_and(|key| {
-                    key == part_key(machine.fingerprint, "manage")
-                        || machine.peer.is_some_and(|peer| {
-                            key.starts_with(&format!("{}-", peer_key(&peer.id)))
-                        })
-                });
-                let editing = machine
-                    .peer
-                    .is_some_and(|peer| self.settings.peers.edits(peer).is_some());
-                (focused || editing).then(|| (index, machine.fingerprint.to_owned()))
+            .position(|machine| {
+                outbound.is_some_and(|remote| remote.fingerprint == machine.fingerprint)
+                    || tx.focused().is_some_and(|key| {
+                        key == part_key(machine.fingerprint, "manage")
+                            || machine.peer.is_some_and(|peer| {
+                                key.starts_with(&format!("{}-", peer_key(&peer.id)))
+                            })
+                    })
             })
+            .or_else(|| {
+                machines.iter().position(|machine| {
+                    machine
+                        .peer
+                        .is_some_and(|peer| self.settings.peers.edits(peer).is_some())
+                })
+            })?;
+        Some(FocusedMachine {
+            index,
+            fingerprint: machines[index].fingerprint.to_owned(),
+            outbound: outbound.map(|remote| remote.name.clone()),
+        })
     }
 
-    pub(crate) fn restore_machine(&mut self, (index, pin): (usize, String), tx: &mut Tx) {
+    pub(crate) fn restore_machine(&mut self, focus: FocusedMachine, tx: &mut Tx) {
+        let FocusedMachine {
+            index,
+            fingerprint: pin,
+            outbound,
+        } = focus;
         let machines = self.model.machines();
-        if machines.iter().any(|machine| machine.fingerprint == pin) {
+        if let Some(machine) = machines.iter().find(|machine| machine.fingerprint == pin) {
+            if let Some(name) = outbound
+                && !machine.remotes.iter().any(|remote| remote.name == name)
+            {
+                self.focus_machine(Some(pin), false, tx);
+            }
             return;
         }
         let next = machines
@@ -299,19 +346,28 @@ impl Window {
         }
     }
 
-    /// A second editor must not silently discard unsaved changes.
-    fn peer_edit_blocked(&self, id: &str) -> bool {
-        self.settings.peers.edit.as_ref().is_some_and(|edit| {
-            edit.is_saving() || (edit.peer_id() != id && edit.draft().request().is_some())
-        })
-    }
-
     /// Opens the editor of what the Peer `id` may do.
     pub(crate) fn edit_peer(&mut self, id: &str, tx: &mut Tx) {
         if !self.model.access_reading().ready {
             return;
         }
-        if self.peer_edit_blocked(id) {
+        let Some(peer) = self.model.peers().iter().find(|p| p.id == id) else {
+            return;
+        };
+        if self
+            .settings
+            .peers
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.is_saving() || edit.peer_id() == id)
+            || self.guard_access_switch(
+                super::switch::Destination::Peer {
+                    id: id.to_owned(),
+                    fingerprint: peer.fingerprint.clone(),
+                },
+                tx,
+            )
+        {
             return;
         }
         let view = &mut self.settings.peers;
@@ -807,7 +863,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                     .disabled(
                         !window.model.access_reading().ready
                             || said.access.is_none()
-                            || window.peer_edit_blocked(&peer.id),
+                            || view.edit.as_ref().is_some_and(PeerEdit::is_saving),
                     )
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
                         if !window

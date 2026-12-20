@@ -2063,6 +2063,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-peer-edit", |w| {
         access::pose_peer_edited(w);
     }),
+    ("settings-access-discard", |w| {
+        access::pose_peer_edited(w);
+        w.settings.switch = Some(crate::settings::switch::Destination::Group(
+            shaman_protocol::settings::SettingGroup::General,
+        ));
+    }),
     // The confirmations before one Peer is removed, and before all of them are.
     ("settings-peer-removal", |w| {
         access::pose_peer_removal(w, false);

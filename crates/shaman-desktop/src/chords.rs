@@ -694,15 +694,21 @@ impl Window {
                 true
             }
             SemanticCommandId::ConnectOpen => {
-                self.choose_sidebar_scope(tx);
-                tx.focus_when_shown(
-                    crate::sessions::head::outlook_key(self.model.outlook()),
-                    true,
-                );
+                self.look_into(tx);
                 true
             }
             SemanticCommandId::RemoteAccessOpen | SemanticCommandId::PeersOpen => {
-                self.open_remote_access(id, None, tx)
+                use shaman_client_model::access::AccessTarget;
+                let target = if id == SemanticCommandId::PeersOpen {
+                    AccessTarget::Inbound
+                } else {
+                    AccessTarget::Machines
+                };
+                self.open_remote_access(
+                    target,
+                    crate::settings::AccessOpener::Surface(self.model.key_surface()),
+                    tx,
+                )
             }
             SemanticCommandId::SettingsOpen => {
                 if !tx.key_repeat() {

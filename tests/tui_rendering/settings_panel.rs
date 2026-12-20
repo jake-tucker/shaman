@@ -6952,3 +6952,15 @@ fn writing_instructions_too_long_are_not_saved_and_reset_unpins_them() {
         );
     }
 }
+
+#[test]
+fn manage_remote_access_command_opens_local_settings_directly() {
+    let workspace = workspace_dir();
+    let mut app = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    invoke(
+        &mut app,
+        CommandId::InvokeSemantic(SemanticCommandId::RemoteAccessOpen),
+    );
+    assert_eq!(focused_key(&app), "serving.enabled");
+    assert!(screen(&app).contains("This machine"));
+}

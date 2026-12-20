@@ -122,6 +122,7 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-source-control",
         "settings-orchestration",
         "settings-remote-access",
+        "settings-access-discard",
         "settings-relays",
         "settings-relay-pinned",
         "settings-relay-removal",

@@ -1213,7 +1213,10 @@ impl Window {
         {
             return false;
         }
-        self.sidebar.choosing_scope = false;
+        if self.guard_access_switch(crate::settings::switch::Destination::Wsl, tx) {
+            return true;
+        }
+        self.leave_look_into();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         if self.model.command_palette().is_open() {

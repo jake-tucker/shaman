@@ -784,8 +784,8 @@ fn place(window: &Window, header: &OwnedSessionHeader, fit: Fit, kit: &Kit) -> O
                 .press_on_return()
                 .on_press(move |w: &mut Window, tx: &mut Tx| {
                     w.open_remote_access(
-                        shaman_client_model::commands::SemanticCommandId::RemoteAccessOpen,
-                        Some(&origin),
+                        shaman_client_model::access::AccessTarget::Session(&origin),
+                        crate::settings::AccessOpener::Session,
                         tx,
                     );
                 }),

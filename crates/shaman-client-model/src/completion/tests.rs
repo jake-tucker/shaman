@@ -66,13 +66,13 @@ fn the_slash_list_ranks_as_it_always_has() {
             "pair",
             "compact",
             "workspace",
+            "peers",
             "serve",
             "browse",
             "connect",
             "questions",
             "issues",
-            "onboarding",
-            "update"
+            "onboarding"
         ]
     );
     assert_eq!(

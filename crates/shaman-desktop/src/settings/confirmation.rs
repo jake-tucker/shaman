@@ -30,7 +30,7 @@ pub(super) struct Confirmation {
     pub(super) confirm: &'static str,
     /// What that says while the Server works on it, where it does.
     pub(super) running: Option<&'static str>,
-    pub(super) on_confirm: fn(&mut Window),
+    pub(super) on_confirm: fn(&mut Window, &mut Tx),
     pub(super) on_cancel: fn(&mut Window, &mut Tx),
 }
 
