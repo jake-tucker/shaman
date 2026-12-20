@@ -43,11 +43,11 @@ use tokio::{
 };
 
 use crate::{
-    DEFAULT_LATE_UPGRADE_TIMEOUT, DEFAULT_QUIC_TCP_HEAD_START, DirectAddressPolicy, DirectHostname,
-    DirectHostnameEndpoint, DirectIpEndpoint, DirectProxies, DirectQuicDialRequest,
-    DirectQuicDialSuccess, DiscoveryCandidateKey, IpProvenance, LanDiscoveryCandidate,
-    QuicDialError, StagedDirectWay, StagedWay, StoredRemote, UdpSuppressionDecision,
-    UdpSuppressionKey, Wanted, canonical_relay,
+    DEFAULT_LATE_UPGRADE_TIMEOUT, DEFAULT_QUIC_TCP_HEAD_START, DEFAULT_QUIC_UPGRADE_BACKOFF,
+    DirectAddressPolicy, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectProxies,
+    DirectQuicDialRequest, DirectQuicDialSuccess, DiscoveryCandidateKey, IpProvenance,
+    LanDiscoveryCandidate, QuicDialError, StagedDirectWay, StagedWay, StoredRemote,
+    UdpSuppressionDecision, UdpSuppressionKey, Wanted, canonical_relay,
     client::{
         AttemptFailures, Carrier, ConnectFailure, PinnedTls, WayDialer, open_connection,
         open_direct_socket, open_direct_socket_on_interface, race, upgrade_stream_to_carrier,
@@ -113,6 +113,10 @@ pub struct DirectDialLimits {
     /// interval is permitted on this dial (`true` by default; `false` under
     /// Low Data Mode).
     pub allow_suppressed_active_retry: bool,
+    /// Exponential backoff schedule for background direct QUIC upgrade retries
+    /// while a standing direct TCP connection carries work (default
+    /// `10 s -> 30 s -> 60 s -> 300 s`, injectable).
+    pub quic_upgrade_backoff: [Duration; 4],
 }
 
 impl Default for DirectDialLimits {
@@ -127,6 +131,7 @@ impl Default for DirectDialLimits {
             late_upgrade_timeout: DEFAULT_LATE_UPGRADE_TIMEOUT,
             allow_late_upgrade: true,
             allow_suppressed_active_retry: true,
+            quic_upgrade_backoff: DEFAULT_QUIC_UPGRADE_BACKOFF,
         }
     }
 }
@@ -693,13 +698,76 @@ pub async fn dial_staged_input_with_upgrade(
     wanted: Wanted,
     shared_permits: Option<Arc<Semaphore>>,
 ) -> Result<StagedDialResult, StagedDialFailed> {
+    let (result, _) = dial_staged_input_inner(
+        input,
+        tls,
+        dialer,
+        resolver,
+        limits,
+        wanted,
+        shared_permits,
+        false,
+    )
+    .await;
+    result
+}
+
+/// Dials only direct QUIC/HTTP/3 candidates (saved IPs, hostnames, and LAN)
+/// without launching TCP, WSL, or Relay attempts. Used for background upgrades
+/// from a standing direct TCP connection.
+pub(crate) async fn dial_direct_quic_only_with_permits(
+    mut input: StagedDialInput,
+    tls: PinnedTls,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    mut limits: DirectDialLimits,
+    wanted: Wanted,
+    shared_permits: Option<Arc<Semaphore>>,
+) -> (
+    Result<StagedDialWinner, StagedDialFailed>,
+    Vec<UdpSuppressionKey>,
+) {
+    input.wsl_ports.clear();
+    input.relays.clear();
+    limits.allow_late_upgrade = false;
+    let (result, failed_udp_keys) = dial_staged_input_inner(
+        input,
+        tls,
+        dialer,
+        resolver,
+        limits,
+        wanted,
+        shared_permits,
+        true,
+    )
+    .await;
+    (result.map(|r| r.winner), failed_udp_keys)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_staged_input_inner(
+    input: StagedDialInput,
+    tls: PinnedTls,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    wanted: Wanted,
+    shared_permits: Option<Arc<Semaphore>>,
+    quic_only: bool,
+) -> (
+    Result<StagedDialResult, StagedDialFailed>,
+    Vec<UdpSuppressionKey>,
+) {
     Box::pin(async move {
         if !wanted.still() {
-            return Err(StagedDialFailed {
-                failures: AttemptFailures::default(),
-                cancelled: true,
-                timed_out: false,
-            });
+            return (
+                Err(StagedDialFailed {
+                    failures: AttemptFailures::default(),
+                    cancelled: true,
+                    timed_out: false,
+                }),
+                Vec::new(),
+            );
         }
 
         let wsl_ports: Vec<u32> = if dialer.wsl.can_dial() {
@@ -790,13 +858,16 @@ pub async fn dial_staged_input_with_upgrade(
         }
 
         let failures = Arc::new(StdMutex::new(AttemptFailures::default()));
+        let failed_udp_keys = Arc::new(StdMutex::new(HashSet::new()));
         let (local_interest_tx, _) = watch::channel(());
         let local_interest = Arc::new(local_interest_tx);
         let ctx = DialContext {
             tls,
             dialer: dialer.clone(),
             failures: Arc::clone(&failures),
+            failed_udp_keys: Arc::clone(&failed_udp_keys),
             dial_interest: Arc::clone(&local_interest),
+            quic_only,
         };
 
         let direct_future = dial_direct_side(
@@ -842,7 +913,13 @@ pub async fn dial_staged_input_with_upgrade(
         // Dropping `local_interest` signals cancellation to any lingering spawned
         // lookup or socket attempt.
         drop(local_interest);
-        result
+        let collected_udp_failures = failed_udp_keys
+            .lock()
+            .expect("failed udp keys lock not poisoned")
+            .iter()
+            .copied()
+            .collect();
+        (result, collected_udp_failures)
     })
     .await
 }
@@ -851,7 +928,9 @@ struct DialContext {
     tls: PinnedTls,
     dialer: WayDialer,
     failures: Arc<StdMutex<AttemptFailures>>,
+    failed_udp_keys: Arc<StdMutex<HashSet<UdpSuppressionKey>>>,
     dial_interest: Arc<watch::Sender<()>>,
+    quic_only: bool,
 }
 
 #[derive(Clone)]
@@ -1439,48 +1518,76 @@ async fn dial_direct_side(
                                 limits.direct_attempt_timeout,
                                 &quic_done_tx,
                             );
-                            let tcp_at = tokio::time::Instant::now() + limits.quic_tcp_head_start;
-                            scheduled_tcp_fallbacks.push((tcp_at, target_id, target));
+                            if !ctx.quic_only {
+                                let tcp_at =
+                                    tokio::time::Instant::now() + limits.quic_tcp_head_start;
+                                scheduled_tcp_fallbacks.push((tcp_at, target_id, target));
+                            }
                         }
                         UdpSuppressionDecision::PreferTcpWithOneActiveRetry => {
-                            // Prefer TCP immediately at t=0; run 1 active QUIC
-                            // retry in parallel without delaying TCP.
-                            let retry_target = target.clone();
-                            spawn_tcp(
-                                &mut tcp_attempts,
-                                target,
-                                permit,
-                                ctx,
-                                &direct_cancel_tx,
-                                limits.direct_attempt_timeout,
-                            );
-                            pending_active_quic_retries.push_back((
-                                retry_target,
-                                udp_address,
-                                suppression_key,
-                            ));
+                            if ctx.quic_only {
+                                let target_id = next_target_id;
+                                next_target_id = next_target_id.wrapping_add(1);
+                                spawn_quic(
+                                    &mut in_flight_quics,
+                                    target_id,
+                                    &target,
+                                    udp_address,
+                                    suppression_key,
+                                    permit,
+                                    quic_dialer,
+                                    ctx,
+                                    limits.direct_attempt_timeout,
+                                    &quic_done_tx,
+                                );
+                            } else {
+                                // Prefer TCP immediately at t=0; run 1 active QUIC
+                                // retry in parallel without delaying TCP.
+                                let retry_target = target.clone();
+                                spawn_tcp(
+                                    &mut tcp_attempts,
+                                    target,
+                                    permit,
+                                    ctx,
+                                    &direct_cancel_tx,
+                                    limits.direct_attempt_timeout,
+                                );
+                                pending_active_quic_retries.push_back((
+                                    retry_target,
+                                    udp_address,
+                                    suppression_key,
+                                ));
+                            }
                         }
                         UdpSuppressionDecision::PreferTcpOnly => {
-                            spawn_tcp(
-                                &mut tcp_attempts,
-                                target,
-                                permit,
-                                ctx,
-                                &direct_cancel_tx,
-                                limits.direct_attempt_timeout,
-                            );
+                            if ctx.quic_only {
+                                drop(permit);
+                            } else {
+                                spawn_tcp(
+                                    &mut tcp_attempts,
+                                    target,
+                                    permit,
+                                    ctx,
+                                    &direct_cancel_tx,
+                                    limits.direct_attempt_timeout,
+                                );
+                            }
                         }
                     }
                 }
                 None => {
-                    spawn_tcp(
-                        &mut tcp_attempts,
-                        target,
-                        permit,
-                        ctx,
-                        &direct_cancel_tx,
-                        limits.direct_attempt_timeout,
-                    );
+                    if ctx.quic_only {
+                        drop(permit);
+                    } else {
+                        spawn_tcp(
+                            &mut tcp_attempts,
+                            target,
+                            permit,
+                            ctx,
+                            &direct_cancel_tx,
+                            limits.direct_attempt_timeout,
+                        );
+                    }
                 }
             }
 
@@ -1583,6 +1690,12 @@ async fn dial_direct_side(
                     Ok(Err(quic_err)) => {
                         if quic_err.kind.counts_as_udp_reachability_failure() {
                             udp_reachability_failed_keys.insert(quic.suppression_key);
+                            if ctx.quic_only {
+                                ctx.failed_udp_keys
+                                    .lock()
+                                    .expect("failed udp keys lock not poisoned")
+                                    .insert(quic.suppression_key);
+                            }
                         }
                         ctx.failures
                             .lock()

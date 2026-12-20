@@ -46,6 +46,16 @@ pub const DEFAULT_UDP_SUPPRESSION_THRESHOLD: u32 = 2;
 /// TCP answers first (Spec #1168, injectable).
 pub const DEFAULT_LATE_UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Default exponential backoff schedule for background direct QUIC upgrade
+/// attempts while a standing direct TCP connection carries work (matches
+/// traversal `punch_retry`: `10 s -> 30 s -> 60 s -> 300 s`, injectable).
+pub const DEFAULT_QUIC_UPGRADE_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
+
 /// Hard in-memory entry cap for [`UdpSuppressionTable`] so transient
 /// suppression state stays strictly bounded.
 pub const MAX_UDP_SUPPRESSION_ENTRIES: usize = 256;

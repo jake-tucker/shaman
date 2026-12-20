@@ -2467,3 +2467,480 @@ async fn cross_ip_late_quic_upgrade_does_not_suppress_unproven_ip_on_failure_and
         assert_eq!(&body2[..], b"quic-ip-b");
     }
 }
+
+#[tokio::test]
+async fn standing_direct_tcp_upgrades_to_quic_in_background_after_backoff() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let tcp_server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::FailAfter {
+            delay: Duration::from_millis(1),
+            error: QuicDialError::udp_reachability("initial udp blocked"),
+        },
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(tcp_server.addr, tcp_server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(50),
+        direct_attempt_timeout: Duration::from_secs(2),
+        quic_upgrade_backoff: [
+            Duration::from_millis(25),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+        ],
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    // 1. Initial dial: QUIC fails fast, TCP wins and becomes standing.
+    let mut asked = Default::default();
+    let (way1, _, carrier1, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+        .await
+        .unwrap()
+        .expect("TCP must win initial dial");
+    assert_eq!(way1, Way::Direct(tcp_server.addr));
+    assert_eq!(carrier1.kind(), CarrierKind::Http2Tcp);
+    assert_eq!(quic.calls(), 1);
+
+    // 2. UDP recovers (e.g., firewall opened). Before backoff elapses, a
+    //    request reuses standing TCP without triggering a QUIC dial yet.
+    *quic.inner.default_behavior.lock().unwrap() = QuicBehavior::SucceedAfter {
+        delay: Duration::from_millis(5),
+        tag: "quic-upgraded",
+    };
+    let mut asked2 = Default::default();
+    let (_, _, carrier2, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
+        .await
+        .unwrap()
+        .expect("standing TCP must answer immediately");
+    assert_eq!(carrier2.kind(), CarrierKind::Http2Tcp);
+    assert_eq!(
+        quic.calls(),
+        1,
+        "background QUIC upgrade must wait for initial backoff"
+    );
+
+    // 3. After backoff elapses, a request returns standing TCP immediately
+    //    while spawning a background QUIC upgrade that promotes the carrier.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut asked3 = Default::default();
+    let (_, _, carrier3, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked3, true, None)
+        .await
+        .unwrap()
+        .expect("standing TCP must answer while QUIC upgrades in background");
+    assert_eq!(carrier3.kind(), CarrierKind::Http2Tcp);
+
+    let mut promoted = None;
+    for _ in 0..40 {
+        let mut asked_check = Default::default();
+        if let Ok(Some((_, _, c, _))) = client
+            .carrier_staged(&input, &resolver, limits, &mut asked_check, true, None)
+            .await
+            && c.kind() == CarrierKind::Http3DirectQuic
+        {
+            promoted = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let upgraded = promoted.expect("standing Direct TCP must upgrade to Direct QUIC");
+    let resp = upgraded
+        .send(
+            Request::get("/v1/after-bg-quic-upgrade")
+                .body(RequestBody::default())
+                .unwrap(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("upgraded HTTP/3 carrier must answer"));
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"quic-upgraded");
+}
+
+#[tokio::test]
+async fn standing_direct_tcp_background_quic_upgrade_backs_off_and_resets_on_network_change() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let tcp_server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    // Use Overload (non-UDP-reachability) so UDP suppression doesn't mask
+    // exponential backoff timing on repeated failures.
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::FailAfter {
+            delay: Duration::from_millis(1),
+            error: QuicDialError::overload("temporarily busy"),
+        },
+    );
+    let network_gen = Arc::new(AtomicU64::new(1));
+    let quic_cfg = DirectQuicConfig::shared(
+        Arc::new(StdMutex::new(Some(quic.clone()))),
+        Arc::new(UdpSuppressionTable::default()),
+        Arc::clone(&network_gen),
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        quic_cfg,
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(tcp_server.addr, tcp_server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(50),
+        direct_attempt_timeout: Duration::from_secs(2),
+        quic_upgrade_backoff: [
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+        ],
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    // 1. Initial dial lands on Direct TCP (QUIC call #1).
+    let mut asked = Default::default();
+    let (_, _, c1, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+        .await
+        .unwrap()
+        .expect("TCP wins initial dial");
+    assert_eq!(c1.kind(), CarrierKind::Http2Tcp);
+    assert_eq!(quic.calls(), 1);
+
+    // 2. Wait backoff[0] (20ms) -> triggers background retry #1 (QUIC call #2),
+    //    which fails and arms backoff[1] (80ms).
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let mut asked2 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        if quic.calls() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        quic.calls(),
+        2,
+        "first background retry must fire after backoff[0]"
+    );
+
+    // 3. Before backoff[1] (80ms) elapses, another request must NOT fire retry #2.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let mut asked3 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked3, true, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        quic.calls(),
+        2,
+        "second background retry must wait for backoff[1] (exponential backoff)"
+    );
+
+    // 4. After backoff[1] elapses, retry #2 fires (QUIC call #3) and arms backoff[2] (400ms).
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    let mut asked4 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked4, true, None)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        if quic.calls() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        quic.calls(),
+        3,
+        "second background retry must fire after backoff[1]"
+    );
+
+    // 5. Network changes while in backoff[2] (400ms): QUIC now succeeds and
+    //    network generation bump resets backoff immediately!
+    *quic.inner.default_behavior.lock().unwrap() = QuicBehavior::SucceedAfter {
+        delay: Duration::from_millis(5),
+        tag: "quic-after-net-change",
+    };
+    network_gen.store(2, Ordering::Release);
+    let mut asked5 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked5, true, None)
+        .await
+        .unwrap();
+
+    let mut promoted = None;
+    for _ in 0..30 {
+        let mut asked_check = Default::default();
+        if let Ok(Some((_, _, c, _))) = client
+            .carrier_staged(&input, &resolver, limits, &mut asked_check, true, None)
+            .await
+            && c.kind() == CarrierKind::Http3DirectQuic
+        {
+            promoted = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        promoted.is_some(),
+        "network change must reset backoff and upgrade standing Direct TCP to QUIC immediately"
+    );
+}
+
+#[tokio::test]
+async fn standing_direct_tcp_background_quic_upgrade_respects_speculative_upgrades_and_udp_suppression()
+ {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let tcp_server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::FailAfter {
+            delay: Duration::from_millis(1),
+            error: QuicDialError::udp_reachability("udp blocked"),
+        },
+    );
+    let suppression = Arc::new(UdpSuppressionTable::new(Duration::from_secs(60), 2));
+    let quic_cfg = DirectQuicConfig::shared(
+        Arc::new(StdMutex::new(Some(quic.clone()))),
+        Arc::clone(&suppression),
+        Arc::new(AtomicU64::new(1)),
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        quic_cfg,
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(tcp_server.addr, tcp_server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(50),
+        direct_attempt_timeout: Duration::from_secs(2),
+        allow_suppressed_active_retry: false,
+        quic_upgrade_backoff: [
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+        ],
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    // 1. Initial dial: 1st UDP failure recorded with working TCP.
+    let mut asked = Default::default();
+    let (_, _, c1, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+        .await
+        .unwrap()
+        .expect("TCP wins initial dial");
+    assert_eq!(c1.kind(), CarrierKind::Http2Tcp);
+    assert_eq!(quic.calls(), 1);
+
+    // 2. When speculative upgrades are disabled (e.g., Low Data Mode), no
+    //    background QUIC upgrade fires even after backoff elapses.
+    client.low_data_mode.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let mut asked2 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        quic.calls(),
+        1,
+        "low-data-mode client must not launch speculative QUIC upgrade"
+    );
+
+    // 3. Re-enable speculative upgrades: 1st background retry fails with
+    //    UdpReachability (2nd consecutive failure -> triggers UDP suppression).
+    client.low_data_mode.store(false, Ordering::Release);
+    let mut asked3 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked3, true, None)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        if quic.calls() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(quic.calls(), 2);
+
+    // 4. Wait for backoff to elapse again: because UDP is now suppressed
+    //    (PreferTcpOnly with allow_suppressed_active_retry = false), the
+    //    background retry must NOT dial QUIC again.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut asked4 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked4, true, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        quic.calls(),
+        2,
+        "suppressed UDP destination must not be dialed by background QUIC retry"
+    );
+}
+
+#[tokio::test]
+async fn standing_direct_tcp_background_quic_upgrade_cancels_cleanly_and_waits_for_late_upgrade() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let tcp_server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let gate = Arc::new(Notify::new());
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::WaitForGate {
+            gate: Arc::clone(&gate),
+            tag: "quic-gated",
+        },
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(tcp_server.addr, tcp_server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(20),
+        direct_attempt_timeout: Duration::from_secs(2),
+        late_upgrade_timeout: Duration::from_secs(2),
+        allow_late_upgrade: true,
+        quic_upgrade_backoff: [
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+        ],
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    // 1. Initial dial: TCP wins while QUIC is gated in PendingLateUpgrade.
+    let mut asked = Default::default();
+    let (_, _, c1, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+        .await
+        .unwrap()
+        .expect("TCP wins while QUIC is gated");
+    assert_eq!(c1.kind(), CarrierKind::Http2Tcp);
+    assert_eq!(quic.calls(), 1);
+
+    // 2. Even after backoff[0] (10ms) elapses, while PendingLateUpgrade is
+    //    still in flight, carrier_staged must NOT launch a second QUIC attempt.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut asked2 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        quic.calls(),
+        1,
+        "must not overlap a background QUIC upgrade while PendingLateUpgrade is in flight"
+    );
+
+    // 3. Cancel the late upgrade via cancel_direct_retry, then trigger a
+    //    background QUIC upgrade and cancel it mid-flight -> stale carrier must
+    //    never be installed.
+    client.cancel_direct_retry(false);
+    // Give the cancelled late-upgrade task a moment to clear its in-flight flag.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let mut asked3 = Default::default();
+    let _ = client
+        .carrier_staged(&input, &resolver, limits, &mut asked3, true, None)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        if quic.calls() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        quic.calls(),
+        2,
+        "background QUIC upgrade must start after cancel_direct_retry"
+    );
+
+    client.cancel_direct_retry(false);
+    gate.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Standing carrier must still be Direct TCP (cancelled QUIC upgrade must not install).
+    assert_eq!(
+        client
+            .over(&Way::Direct(tcp_server.addr))
+            .standing()
+            .expect("standing TCP must remain")
+            .kind(),
+        CarrierKind::Http2Tcp,
+        "cancelled background QUIC upgrade must not replace standing TCP"
+    );
+}
