@@ -1484,6 +1484,17 @@ fn model_mention_from_a_late_catalog_is_atomic_and_stays_plain_in_the_prompt() {
     tap(&mut rt, Key::Tab);
     assert_eq!(draft(&rt), "Ask model:claude/claude-sonnet-4-6 ");
     assert!(admitted(&mut replies).is_empty());
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.update(|w, _| w.composer.set_selection(4, w.composer.text.len() - 1));
+    rt.frame(0.0);
+    send_key(&mut rt, Key::Command('c'), CMD);
+    assert_eq!(
+        clipboard.content().unwrap().text(),
+        "model:claude/claude-sonnet-4-6"
+    );
+    rt.update(|w, _| w.composer.set_caret(w.composer.text.len()));
+    rt.frame(0.0);
     tap(&mut rt, Key::Backspace);
     tap(&mut rt, Key::Left);
     assert_eq!(rt.state.composer.focus, 4);
@@ -1510,12 +1521,27 @@ fn model_mentions_in_replies_mark_prose_but_leave_code_alone() {
     settle(&mut rt);
     assert!(!completion_option_keys(&rt).is_empty());
     assert_eq!(rt.state.composer.pills().count(), 1);
+    let glyph = shaman_icons::provider_glyph("codex").unwrap();
+    let label = format!("{glyph} Codex · GPT-5.4");
+    assert_eq!(
+        text_of(&rt, "composer"),
+        format!("Compare {label} with &claude")
+    );
     let marks = rt
         .elements()
         .into_iter()
         .filter(|el| !el.exiting && el.role == "mark")
-        .count();
-    assert_eq!(marks, 1);
+        .collect::<Vec<_>>();
+    assert_eq!(marks.len(), 1);
+    // Rune isolates the direction of the model name in Markdown.
+    assert_eq!(
+        marks[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .replace(['\u{2066}', '\u{2069}'], ""),
+        label
+    );
 }
 
 #[test]

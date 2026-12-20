@@ -864,3 +864,34 @@ fn prompt_references_open_the_issue_in_shaman_and_preserve_a_deep_link_for_open_
     assert_eq!(selected.issue.key, "123");
     assert_eq!(recorded.opened.borrow().as_slice(), [review]);
 }
+
+#[test]
+fn a_model_mention_after_an_issue_keeps_both_pills_and_copies_both_destinations() {
+    use shaman_protocol::{ComposerReference, Outlook, ReferenceBinding};
+    let (mut snapshot, _, _) = worked();
+    let prompt = &mut snapshot.messages[0];
+    let key = text_key(&message_key(prompt.id));
+    let issue = "https://github.com/other/tools/issues/123";
+    prompt.content = "Check #123 with model:codex/gpt-5.4 please".into();
+    prompt.references = vec![ReferenceBinding {
+        span: (6..10).into(),
+        target: ComposerReference::of_page(issue).unwrap(),
+    }];
+    let (mut rt, _, _) = read(&snapshot);
+    rt.update(|w, _| {
+        w.model
+            .model_picker_mut()
+            .adopt_catalog(Outlook::Local, fixtures::sample_model_catalog());
+    });
+    rt.frame(0.0);
+    // Rune exposes the source of each pill between direction isolates.
+    assert_eq!(
+        crate::testing::text_of(&rt, &key),
+        format!("Check \u{2068}{issue}\u{2069} with \u{2068}model:codex/gpt-5.4\u{2069} please")
+    );
+    drag_across(&mut rt, &key, &key);
+    assert_eq!(
+        rt.selected_text().unwrap(),
+        format!("Check {issue} with model:codex/gpt-5.4 please")
+    );
+}

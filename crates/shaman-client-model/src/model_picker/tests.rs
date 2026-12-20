@@ -2321,3 +2321,37 @@ fn model_mentions_keep_provider_identity_and_highlight_as_machines_answer() {
     fixtures::own_lifecycle(&mut client, ManagedEvent::Remotes(vec![]));
     assert_eq!(client.model_mentions("gpt54", None).offered.len(), 1);
 }
+
+#[test]
+fn model_mention_labels_follow_catalog_names_without_options_or_a_machine() {
+    use crate::events::ManagedEvent;
+    let mut client = fixtures::model();
+    let reference = "model:claude/claude-sonnet-4-6";
+    let glyph = shaman_icons::provider_glyph("claude").unwrap();
+    assert_eq!(
+        client
+            .model_mention_label("model:other/org/opus[1m]")
+            .as_deref(),
+        Some("other · org/opus[1m]")
+    );
+    fixtures::own_lifecycle(
+        &mut client,
+        ManagedEvent::Remotes(vec![fixtures::paired("desk", "a")]),
+    );
+    let mut catalog = fresh_all_providers_catalog(None, None, None);
+    fixtures::catalog(
+        &mut client,
+        &Outlook::Remote("desk".into()),
+        ManagedEvent::ModelCatalog(catalog.clone()),
+    );
+    assert_eq!(
+        client.model_mention_label(reference).unwrap(),
+        format!("{glyph} Claude · Sonnet 4.6")
+    );
+    catalog.providers[0].models[0].display_name = "Sonnet".into();
+    fixtures::own_lifecycle(&mut client, ManagedEvent::ModelCatalog(catalog));
+    assert_eq!(
+        client.model_mention_label(reference).unwrap(),
+        format!("{glyph} Claude · Sonnet")
+    );
+}

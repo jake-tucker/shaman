@@ -4,7 +4,9 @@ use crate::{
     client::ClientModel, completion::AUTOCOMPLETE_LIMIT, matching::fuzzy_score,
     model_picker::ModelKey,
 };
-use shaman_protocol::{ModelAvailability, Outlook, ProviderCatalogStatus, RemoteStatus};
+use shaman_protocol::{
+    ModelAvailability, ModelId, Outlook, ProviderCatalogStatus, ProviderId, RemoteStatus,
+};
 use std::collections::HashMap;
 
 /// One row across the catalogs, independent of the session's fixed provider.
@@ -75,6 +77,31 @@ fn score(query: &str, name: &str, id: &str) -> Option<usize> {
 }
 
 impl ClientModel {
+    /// A display label only. The reference in the prompt remains the exact
+    /// provider/model pair, independent of the catalogs available to this reader.
+    pub fn model_mention_label(&self, reference: &str) -> Option<String> {
+        let (provider, model) = reference.strip_prefix(PREFIX)?.split_once('/')?;
+        let provider = ProviderId::new(provider);
+        let model = ModelId::new(model);
+        let picker = self.model_picker();
+        let here = self.open_origin();
+        let origin = std::iter::once(here.clone())
+            .chain(
+                std::iter::once(Outlook::Local)
+                    .chain(self.mention_remotes())
+                    .filter(|origin| origin != here),
+            )
+            .find(|origin| picker.cached_model_on(origin, &provider, &model).is_some())
+            .unwrap_or_else(|| here.clone());
+        let name = picker.display_name_on(&origin, &provider);
+        let model = picker.model_display_name_on(&origin, &provider, &model);
+        let icon = picker
+            .glyph_on(&origin, &provider)
+            .map(|glyph| format!("{glyph} "))
+            .unwrap_or_default();
+        Some(format!("{icon}{name} · {model}"))
+    }
+
     /// Keep a readable machine's catalog stream open during recovery so
     /// its suggestions can return as soon as it answers.
     pub fn mention_remotes(&self) -> impl Iterator<Item = Outlook> + '_ {

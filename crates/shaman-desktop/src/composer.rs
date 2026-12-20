@@ -240,7 +240,39 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         .text_area
         .unwrap_or_else(|| TextAreaMetrics::kit(kit));
 
-    let mut field = text_input(&window.composer, area_metrics.style)
+    let labels = window
+        .composer
+        .pills()
+        .filter_map(|(span, id)| {
+            if pill_kinds.get(id) != Some(&PillKind::Model) {
+                return None;
+            }
+            let label = window
+                .model
+                .model_mention_label(&window.composer.text[span.clone()])?;
+            Some((span, label))
+        })
+        .collect::<Vec<_>>();
+    let style = if labels.is_empty() {
+        area_metrics.style
+    } else {
+        area_metrics.style.family(icons::WITH_SYMBOLS)
+    };
+    // Rune only paints an input pill when its display and source lengths
+    // match. Decorations follow the replacement even when its size changes.
+    let highlights = labels
+        .iter()
+        .filter(|(span, label)| span.len() != label.len())
+        .map(|(span, _)| {
+            rune::Span::new(span.start, span.end)
+                .color(kit.c.info.fg)
+                .bg(kit.c.info.bg, 2.0)
+        })
+        .collect::<Vec<_>>();
+    let mut field = text_input(&window.composer, style)
+        .replace_ranges(labels)
+        .decorations(highlights)
+        .span_radius(5.0)
         .key("composer")
         .label("Prompt")
         .placeholder(

@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -269,7 +269,12 @@ fn build_agent_markdown_chunk(
     let kit = copy_frames.kit;
     let streaming = message.status == shaman_protocol::MessageStatus::Streaming;
     let rewritten = rewrite_unmatched_images(chunk_markdown, &message.pictures);
+    let mut labels = BTreeMap::new();
     let mentions = shaman_client_model::model_mention::spans(&rewritten).map(|range| {
+        let reference = &rewritten[range.clone()];
+        if let Some(label) = window.model.model_mention_label(reference) {
+            labels.insert(reference.to_owned(), markdown_literal(&label));
+        }
         let highlight = rune_kit::markdown::Highlight::new()
             .bg(kit.c.info.bg)
             .fg(kit.c.info.fg)
@@ -289,6 +294,29 @@ fn build_agent_markdown_chunk(
         .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
             window.offer_copy(press, Some(url.to_owned()), tx);
         });
+
+    if !labels.is_empty() {
+        // Rune can parse just a streaming tail. Match again within that slice
+        // so the highlights and Markdown copy still use original byte offsets.
+        let labels = Rc::new(labels);
+        let lookup = labels.clone();
+        let transform = rune_kit::InputTransform::new(move |slice| {
+            shaman_client_model::model_mention::spans(slice)
+                .filter_map(|span| {
+                    let label = lookup.get(&slice[span.clone()])?;
+                    Some(rune_kit::InputEdit::new(span, label.clone()))
+                })
+                .collect()
+        })
+        .key(labels);
+        let body = rune::TextStyle {
+            line_height: kit.text_size(22.4),
+            ..kit.ty.body.family(crate::icons::WITH_SYMBOLS)
+        };
+        md = md
+            .input_transform(transform)
+            .style(markdown_style.clone().body_font(body));
+    }
 
     md = crate::mermaid::apply(
         md,
@@ -829,4 +857,16 @@ fn tile_message_frame(
                 .wrap()
                 .min_w(0.0),
         )
+}
+
+/// Catalog display names are plain text, even inside a Markdown reply.
+fn markdown_literal(label: &str) -> String {
+    let mut result = String::with_capacity(label.len());
+    for c in label.chars() {
+        if c.is_ascii_punctuation() {
+            result.push('\\');
+        }
+        result.push(if c.is_control() { ' ' } else { c });
+    }
+    result
 }

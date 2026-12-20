@@ -1167,7 +1167,7 @@ pub(crate) fn prompt_with_attachments(
             .collect();
         crate::pictures::markdown::tiles_row(&specs, origin.clone(), k, window)
     });
-    let words = prompt_words(key, said, bindings, origin, k, pending);
+    let words = prompt_words(key, said, bindings, origin, k, pending, window);
     prompt_bubble(words, attachments.len(), strip, k, pending)
 }
 
@@ -1189,7 +1189,9 @@ fn prompt_words(
     origin: &Outlook,
     k: &Kit,
     pending: bool,
+    window: &Window,
 ) -> El {
+    let mut labels = Vec::new();
     let mut source = String::with_capacity(said.len());
     let mut pills = Vec::new();
     let mut references = Vec::new();
@@ -1209,14 +1211,25 @@ fn prompt_words(
             style = style.icon(crate::composer::reference_icon(target));
         } else {
             source.push_str(written);
+            if binding.kind == BindingKind::ModelMention
+                && let Some(label) = window.model.model_mention_label(written)
+            {
+                labels.push((start..source.len(), label));
+            }
         }
         pills.push((start..source.len(), style));
         offset = span.end;
     }
     source.push_str(&said[offset..]);
+    let font = if labels.is_empty() {
+        k.ty.body
+    } else {
+        k.ty.body.family(crate::icons::WITH_SYMBOLS)
+    };
     let mut words = text(source)
         .key(text_key(key))
-        .font(k.ty.body)
+        .font(font)
+        .replace_ranges(labels)
         .color(if pending {
             k.c.text_muted
         } else {

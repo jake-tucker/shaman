@@ -12,6 +12,9 @@ const FONT: &[u8] = include_bytes!(
 /// The family the font's glyphs are drawn in.
 const FAMILY: &str = "Symbols Nerd Font";
 
+/// Let the provider glyph and ordinary prose share one line in a model mention.
+pub(crate) const WITH_SYMBOLS: Family = Family::Named("Inter, Symbols Nerd Font");
+
 /// Hands Rune the font, for every window of the process to draw Icons in. Rune keeps one copy however often it is
 /// handed the same bytes.
 pub(crate) fn register() {

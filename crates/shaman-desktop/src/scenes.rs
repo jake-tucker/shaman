@@ -1178,9 +1178,16 @@ pub(crate) const SCENES: &[Scene] = &[
         attached(w, Platform::current());
         let open = listed(w);
         let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
-        fixtures::conversation(&mut snapshot, 1);
-        snapshot.messages.last_mut().unwrap().content =
-            "I used model:codex/gpt-5.4 for the first pass. The parser leaves examples in code alone.\n\n`model:other/inline`\n\n~~~\nmodel:other/fenced\n~~~".into();
+        snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {
+            provider: shaman_protocol::ProviderId::new("codex"),
+            model: shaman_protocol::ModelId::new("gpt-5.4"),
+            options: Default::default(),
+        });
+        fixtures::conversation(&mut snapshot, 0);
+        snapshot.messages[0].content =
+            "Ask model:claude/claude-sonnet-4-6 to review the new parser.".into();
+        snapshot.messages[1].content =
+            "I used model:codex/gpt-5.4 for the first pass. Examples in code stay as written.\n\n`model:other/inline`\n\n~~~\nmodel:other/fenced\n~~~".into();
         fixtures::open(w, snapshot);
         w.model.model_picker_mut().adopt_catalog(
             shaman_protocol::Outlook::Local,
