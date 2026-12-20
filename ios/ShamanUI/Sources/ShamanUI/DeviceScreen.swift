@@ -26,6 +26,7 @@ public struct DeviceScreen: View {
   @State private var model: DeviceModel
   @State private var path: [DeviceRoute] = []
   @State private var scanning: ScanningModel
+  @State private var networkMap: NetworkMapPresentation?
   /// The Remote whose name is being written, while one is.
   @FocusState private var naming: String?
   @Environment(\.dismiss) private var dismiss
@@ -46,6 +47,14 @@ public struct DeviceScreen: View {
         if let device = model.device {
           if let pairAgain = device.pairAgain {
             self.pairAgain(pairAgain, warning: device.lingeringAuthorityWarning)
+          }
+          Section {
+            Button {
+              networkMap = NetworkMapPresentation(focusRemote: nil)
+            } label: {
+              Label(networkMapWords().openFromDeviceLabel, systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            .accessibilityIdentifier("servers.networkMap")
           }
           servers(model.servers?.remotes ?? [])
           if let servers = model.servers {
@@ -76,9 +85,15 @@ public struct DeviceScreen: View {
             dismiss()
           }
         case .serverDetails(let remote):
-          ServerDetailsScreen(remote: remote, device: core.device) {
-            path.append(.networkSharing(focus: remote.remote))
-          }
+          ServerDetailsScreen(
+            remote: remote,
+            device: core.device,
+            manageNetworkSharing: {
+              path.append(.networkSharing(focus: remote.remote))
+            },
+            showOnNetworkMap: {
+              networkMap = NetworkMapPresentation(focusRemote: remote.remote)
+            })
         case .networkSharing(let focus):
           NetworkSharingScreen(device: core.device, focusedRemote: focus)
         }
@@ -109,6 +124,9 @@ public struct DeviceScreen: View {
       Text(verbatim: row.removal)
     }
     .relayLogin($model.loggingIn, core: core) { _ in }
+    .fullScreenCover(item: $networkMap) { presentation in
+      NetworkMapScreen(device: core.device, focusRemote: presentation.focusRemote)
+    }
     .confirmationDialog(
       "Remove relay", isPresented: model.removingShown, titleVisibility: .visible, presenting: model.removing
     ) { row in
@@ -410,12 +428,19 @@ struct ServerDetailsScreen: View {
   let initialRemote: ServerRow
   let device: any DeviceCore
   let manageNetworkSharing: () -> Void
+  let showOnNetworkMap: () -> Void
   @State private var liveRemote: ServerRow?
 
-  init(remote: ServerRow, device: any DeviceCore, manageNetworkSharing: @escaping () -> Void = {}) {
+  init(
+    remote: ServerRow,
+    device: any DeviceCore,
+    manageNetworkSharing: @escaping () -> Void = {},
+    showOnNetworkMap: @escaping () -> Void = {}
+  ) {
     self.initialRemote = remote
     self.device = device
     self.manageNetworkSharing = manageNetworkSharing
+    self.showOnNetworkMap = showOnNetworkMap
   }
 
   private var remote: ServerRow {
@@ -457,6 +482,12 @@ struct ServerDetailsScreen: View {
             .foregroundStyle(.orange)
             .accessibilityIdentifier("server.details.diagnostic")
         }
+        Button {
+          showOnNetworkMap()
+        } label: {
+          Label(networkMapWords().openFromServerLabel, systemImage: "point.3.connected.trianglepath.dotted")
+        }
+        .accessibilityIdentifier("server.details.networkMap")
       }
       Section("Network sharing") {
         Text(verbatim: remote.networkSharing.networkReadLabel)
@@ -838,6 +869,11 @@ public struct CoreFailedScreen: View {
       description: Text(message)
     )
   }
+}
+
+private struct NetworkMapPresentation: Identifiable {
+  let id = UUID()
+  let focusRemote: String?
 }
 
 #if DEBUG

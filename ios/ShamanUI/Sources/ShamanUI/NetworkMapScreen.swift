@@ -1,0 +1,1094 @@
+import ShamanCore
+import SwiftUI
+
+/// Per-window navigation, pan/zoom, selection, history, and sheet state for the phone-centred network map
+/// (Spec #1276 Phase 4, #1251, #1275, #1301).
+///
+/// Kept strictly in memory per window (never in `UserDefaults` or `KeptScene`), while observations are shared
+/// passively from `DeviceCore.networkMap()`.
+@Observable
+@MainActor
+public final class NetworkMapModel {
+  public enum PresentationMode: Equatable, Sendable {
+    case graph
+    case list
+  }
+
+  public enum SheetLevel: Equatable, Sendable {
+    case collapsed
+    case half
+    case expanded
+  }
+
+  public nonisolated static let phoneNodeId = "this-iphone"
+
+  public struct Selection: Equatable, Sendable {
+    public var machineId: String
+    public var connectionId: String?
+    public var pan: CGSize
+    public var zoom: CGFloat
+
+    public init(
+      machineId: String = NetworkMapModel.phoneNodeId,
+      connectionId: String? = nil,
+      pan: CGSize = .zero,
+      zoom: CGFloat = 1.0
+    ) {
+      self.machineId = machineId
+      self.connectionId = connectionId
+      self.pan = pan
+      self.zoom = zoom
+    }
+  }
+
+  public static let minZoom: CGFloat = 0.46
+  public static let maxZoom: CGFloat = 2.0
+
+  private let device: any DeviceCore
+  private let initialFocusRemote: String?
+  private var appliedInitialFocus = false
+
+  public private(set) var snapshot: NetworkMapSnapshot?
+  public var selection: Selection
+  public private(set) var history: [Selection] = []
+  public var presentationMode: PresentationMode = .graph
+  public var sheetLevel: SheetLevel
+  public private(set) var pendingAnnouncement: String?
+  public private(set) var focusHeadingTick: Int = 0
+
+  public init(device: any DeviceCore, focusRemote: String? = nil) {
+    self.device = device
+    self.initialFocusRemote = focusRemote
+    self.selection = Selection(machineId: Self.phoneNodeId)
+    self.sheetLevel = focusRemote == nil ? .collapsed : .half
+  }
+
+  /// Passively follows the device's shared network map observations.
+  public func follow() async {
+    for await next in device.networkMap() {
+      apply(next)
+    }
+  }
+
+  /// Applies a revisioned snapshot, rejecting stale revisions and preserving selection across handoffs and
+  /// replacements.
+  public func apply(_ next: NetworkMapSnapshot) {
+    if let current = snapshot, next.revision < current.revision {
+      return
+    }
+    let previous = snapshot
+    snapshot = next
+
+    // Apply initial paired-server focus once the first snapshot arrives.
+    if !appliedInitialFocus, let targetRemote = initialFocusRemote {
+      appliedInitialFocus = true
+      if let server = next.servers.first(where: {
+        $0.remote == targetRemote || $0.id == targetRemote || $0.name == targetRemote
+      }) {
+        let defaultConn = server.connections.first(where: { $0.state != .ended })?.id ?? server.connections.first?.id
+        selection = Selection(machineId: server.id, connectionId: defaultConn, pan: .zero, zoom: 1.0)
+        sheetLevel = .half
+      }
+    }
+
+    // Prune removed machines from Back history.
+    let validIds = Set([next.phone.id] + next.servers.map(\.id))
+    history.removeAll { !validIds.contains($0.machineId) }
+
+    // Preserve selection if the machine is still present; otherwise return to this iPhone.
+    if !validIds.contains(selection.machineId) {
+      selection = Selection(machineId: next.phone.id)
+      sheetLevel = .half
+      focusHeadingTick &+= 1
+      return
+    }
+
+    if let server = next.servers.first(where: { $0.id == selection.machineId }) {
+      if let selectedConnId = selection.connectionId {
+        if let updatedConn = server.connections.first(where: { $0.id == selectedConnId }) {
+          // Keep A selected through handoff promotion and even when A ends!
+          if previous != nil, let announcement = updatedConn.accessibilityAnnouncement {
+            pendingAnnouncement = announcement
+          }
+        } else {
+          selection.connectionId =
+            server.connections.first(where: { $0.state != .ended })?.id ?? server.connections.first?.id
+        }
+      } else if let firstLive = server.connections.first(where: { $0.state != .ended }) {
+        selection.connectionId = firstLive.id
+      }
+    } else {
+      selection.connectionId = nil
+    }
+  }
+
+  public func consumeAnnouncement() -> String? {
+    defer { pendingAnnouncement = nil }
+    return pendingAnnouncement
+  }
+
+  public var selectedServer: NetworkMapServer? {
+    snapshot?.servers.first(where: { $0.id == selection.machineId })
+  }
+
+  public var selectedConnection: NetworkMapConnection? {
+    guard let server = selectedServer else { return nil }
+    if let connId = selection.connectionId, let match = server.connections.first(where: { $0.id == connId }) {
+      return match
+    }
+    return server.connections.first(where: { $0.state != .ended }) ?? server.connections.first
+  }
+
+  public var canGoBack: Bool {
+    !history.isEmpty
+  }
+
+  public var inspectorTitle: String {
+    guard let snapshot else { return networkMapWords().title }
+    if let server = selectedServer {
+      if let conn = selectedConnection {
+        return "\(server.name) · \(conn.badge)"
+      }
+      return server.name
+    }
+    return snapshot.phone.name
+  }
+
+  public func selectMachine(_ machineId: String, connectionId: String? = nil) {
+    let sameMachine = machineId == selection.machineId
+    let resolvedConnection: String?
+    if let connectionId {
+      resolvedConnection = connectionId
+    } else if let server = snapshot?.servers.first(where: { $0.id == machineId }) {
+      if sameMachine, let existing = selection.connectionId, server.connections.contains(where: { $0.id == existing }) {
+        resolvedConnection = existing
+      } else {
+        resolvedConnection = server.connections.first(where: { $0.state != .ended })?.id ?? server.connections.first?.id
+      }
+    } else {
+      resolvedConnection = nil
+    }
+
+    if !sameMachine || resolvedConnection != selection.connectionId {
+      history.append(selection)
+    }
+    if !sameMachine {
+      selection = Selection(machineId: machineId, connectionId: resolvedConnection, pan: .zero, zoom: selection.zoom)
+      focusHeadingTick &+= 1
+    } else if resolvedConnection != selection.connectionId {
+      selection.connectionId = resolvedConnection
+    } else {
+      selection.pan = .zero
+    }
+    if sheetLevel == .collapsed || !sameMachine {
+      sheetLevel = .half
+    }
+  }
+
+  public func goBack() {
+    guard let previous = history.popLast() else { return }
+    selection = previous
+    focusHeadingTick &+= 1
+  }
+
+  public func centreOnThisIPhone() {
+    let phoneId = snapshot?.phone.id ?? Self.phoneNodeId
+    if selection.machineId != phoneId || selection.pan != .zero || selection.zoom != 1.0 {
+      if selection.machineId != phoneId {
+        history.append(selection)
+      }
+      selection = Selection(machineId: phoneId, connectionId: nil, pan: .zero, zoom: 1.0)
+      focusHeadingTick &+= 1
+    }
+    sheetLevel = .collapsed
+  }
+
+  public func togglePresentationMode() {
+    presentationMode = presentationMode == .graph ? .list : .graph
+  }
+
+  public func zoomIn() {
+    selection.zoom = min(Self.maxZoom, selection.zoom * 1.2)
+  }
+
+  public func zoomOut() {
+    selection.zoom = max(Self.minZoom, selection.zoom / 1.2)
+  }
+
+  public func applyPan(_ delta: CGSize) {
+    selection.pan.width += delta.width
+    selection.pan.height += delta.height
+  }
+
+  public func applyZoom(_ magnification: CGFloat) {
+    selection.zoom = min(Self.maxZoom, max(Self.minZoom, selection.zoom * magnification))
+  }
+
+  public func lowerSheet() {
+    switch sheetLevel {
+    case .expanded: sheetLevel = .half
+    case .half, .collapsed: sheetLevel = .collapsed
+    }
+  }
+
+  public func raiseSheet() {
+    switch sheetLevel {
+    case .collapsed: sheetLevel = .half
+    case .half, .expanded: sheetLevel = .expanded
+    }
+  }
+}
+
+/// Native phone-centred network map with interactive graph, equivalent accessible list, and 3-detent bottom sheet
+/// with connection cards (Spec #1276 Phase 4, #1251, #1275, #1301).
+public struct NetworkMapScreen: View {
+  private static let collapsedDetent = PresentationDetent.height(165)
+
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var model: NetworkMapModel
+  @State private var sheetPresented = true
+  @State private var sheetHeight: CGFloat = 180
+  @GestureState private var dragTranslation: CGSize = .zero
+  @GestureState private var pinchScale: CGFloat = 1.0
+  @AccessibilityFocusState private var headingFocused: Bool
+
+  public init(device: any DeviceCore, focusRemote: String? = nil) {
+    _model = State(initialValue: NetworkMapModel(device: device, focusRemote: focusRemote))
+  }
+
+  private var motion: Animation? {
+    reduceMotion ? nil : .easeInOut(duration: 0.25)
+  }
+
+  private var detentBinding: Binding<PresentationDetent> {
+    Binding(
+      get: {
+        switch model.sheetLevel {
+        case .collapsed: Self.collapsedDetent
+        case .half: .medium
+        case .expanded: .large
+        }
+      },
+      set: { newValue in
+        if newValue == .large {
+          model.sheetLevel = .expanded
+        } else if newValue == .medium {
+          model.sheetLevel = .half
+        } else {
+          model.sheetLevel = .collapsed
+        }
+      })
+  }
+
+  public var body: some View {
+    GeometryReader { bounds in
+      VStack(spacing: 0) {
+        header
+        if let snapshot = model.snapshot {
+          if model.presentationMode == .list {
+            machineList(snapshot)
+          } else {
+            graph(snapshot)
+          }
+        } else {
+          ProgressView()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+      }
+      .padding(.bottom, max(0, min(bounds.size.height - 115, sheetHeight - bounds.safeAreaInsets.bottom)))
+    }
+    .background(Color(uiColor: .systemGroupedBackground))
+    .task { await model.follow() }
+    .onChange(of: model.focusHeadingTick) {
+      headingFocused = true
+    }
+    .onChange(of: model.pendingAnnouncement) {
+      if let message = model.consumeAnnouncement() {
+        AccessibilityNotification.Announcement(message).post()
+      }
+    }
+    .sheet(isPresented: $sheetPresented) {
+      inspector
+        .onGeometryChange(for: CGFloat.self) { proxy in
+          proxy.size.height + proxy.safeAreaInsets.bottom
+        } action: { height in
+          if model.sheetLevel != .expanded {
+            sheetHeight = height
+          }
+        }
+        .presentationDetents([Self.collapsedDetent, .medium, .large], selection: detentBinding)
+        .presentationDragIndicator(.visible)
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .interactiveDismissDisabled()
+    }
+  }
+
+  // MARK: Header
+
+  private var header: some View {
+    let words = model.snapshot?.words ?? networkMapWords()
+    return VStack(spacing: 0) {
+      HStack {
+        Button("Close", systemImage: "xmark") { dismiss() }
+          .labelStyle(.iconOnly)
+          .frame(width: 44, height: 44)
+          .accessibilityIdentifier("map.close")
+        Spacer()
+        Text(verbatim: words.title)
+          .font(.headline)
+          .accessibilityAddTraits(.isHeader)
+          .accessibilityIdentifier("map.header")
+        Spacer()
+        Button(
+          model.presentationMode == .list ? words.graphModeLabel : words.listModeLabel,
+          systemImage: model.presentationMode == .list ? "map" : "list.bullet"
+        ) {
+          withAnimation(motion) {
+            model.togglePresentationMode()
+          }
+        }
+        .labelStyle(.iconOnly)
+        .frame(width: 44, height: 44)
+        .accessibilityIdentifier("map.list")
+      }
+      HStack {
+        Button(words.backLabel, systemImage: "chevron.backward") {
+          withAnimation(motion) {
+            model.goBack()
+          }
+        }
+        .disabled(!model.canGoBack)
+        .accessibilityIdentifier("map.back")
+        Spacer()
+        if let banner = model.snapshot?.freshnessBanner {
+          Label(banner, systemImage: "clock")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .accessibilityIdentifier("map.freshness")
+        }
+        Spacer()
+        Button(words.centreOnIphoneLabel, systemImage: "location.viewfinder") {
+          withAnimation(motion) {
+            model.centreOnThisIPhone()
+          }
+        }
+        .accessibilityIdentifier("map.centre")
+      }
+      .font(.subheadline)
+      .labelStyle(.iconOnly)
+      .frame(minHeight: 44)
+      .padding(.horizontal, 12)
+    }
+    .padding(.horizontal, 8)
+    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+  }
+
+  // MARK: Accessible list
+
+  private func machineList(_ snapshot: NetworkMapSnapshot) -> some View {
+    ScrollViewReader { proxy in
+      List {
+        Button {
+          model.selectMachine(snapshot.phone.id)
+        } label: {
+          HStack {
+            VStack(alignment: .leading, spacing: 3) {
+              Text(verbatim: snapshot.phone.name).font(.headline)
+              Text(verbatim: snapshot.phone.summary).font(.subheadline).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if model.selection.machineId == snapshot.phone.id {
+              Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+            }
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(snapshot.phone.id)
+        .accessibilityLabel(snapshot.phone.accessibilityLabel)
+        .accessibilityAddTraits(model.selection.machineId == snapshot.phone.id ? .isSelected : [])
+        .accessibilityIdentifier("map.list.phone")
+
+        Section(snapshot.words.pairedServersHeading) {
+          if snapshot.servers.isEmpty {
+            Text(verbatim: snapshot.words.emptyServersMessage)
+              .foregroundStyle(.secondary)
+              .accessibilityIdentifier("map.list.empty")
+          } else {
+            ForEach(snapshot.servers, id: \.id) { server in
+              let serverSelected = model.selection.machineId == server.id
+              Button {
+                model.selectMachine(server.id)
+              } label: {
+                HStack {
+                  VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: server.name).font(.headline)
+                    Text(verbatim: server.collapsedSummary).font(.subheadline).foregroundStyle(.secondary)
+                    if server.accessPaused {
+                      Text(verbatim: server.accessLabel).font(.caption).foregroundStyle(.orange)
+                    }
+                  }
+                  Spacer()
+                  if serverSelected {
+                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                  }
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .id(server.id)
+              .accessibilityLabel(server.accessibilityLabel)
+              .accessibilityAddTraits(serverSelected ? .isSelected : [])
+              .accessibilityIdentifier("map.list.server.\(server.name)")
+
+              ForEach(server.connections, id: \.id) { conn in
+                let connSelected = serverSelected && model.selection.connectionId == conn.id
+                Button {
+                  model.selectMachine(server.id, connectionId: conn.id)
+                } label: {
+                  HStack(spacing: 8) {
+                    Text(verbatim: conn.badge)
+                      .font(.caption.bold())
+                      .frame(width: 24, height: 22)
+                      .foregroundStyle(connSelected ? Color.white : Color.primary)
+                      .background(
+                        connSelected ? Color.indigo : Color.secondary.opacity(0.14),
+                        in: .rect(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 2) {
+                      Text(verbatim: conn.routeLabel).font(.subheadline.weight(.medium))
+                      Text(verbatim: conn.backupLabel).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if connSelected {
+                      Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                    }
+                  }
+                  .padding(.leading, 16)
+                  .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(server.name), \(conn.accessibilityLabel)")
+                .accessibilityAddTraits(connSelected ? .isSelected : [])
+                .accessibilityIdentifier("map.list.conn.\(server.name).\(conn.badge)")
+              }
+            }
+          }
+        }
+      }
+      .listStyle(.plain)
+      .onAppear { proxy.scrollTo(model.selection.machineId, anchor: .center) }
+      .onChange(of: model.selection.machineId) { proxy.scrollTo(model.selection.machineId, anchor: .center) }
+    }
+  }
+
+  // MARK: Phone-centred graph
+
+  private var activeScale: CGFloat {
+    min(NetworkMapModel.maxZoom, max(NetworkMapModel.minZoom, model.selection.zoom * pinchScale))
+  }
+
+  private func serverPosition(index: Int, total: Int) -> CGPoint {
+    switch (total, index) {
+    case (1, 0): return CGPoint(x: 0, y: 155)
+    case (2, 0): return CGPoint(x: -90, y: 150)
+    case (2, 1): return CGPoint(x: 90, y: 150)
+    case (3, 0): return CGPoint(x: -90, y: 155)
+    case (3, 1): return CGPoint(x: 90, y: 155)
+    case (3, 2): return CGPoint(x: 0, y: -145)
+    case (4, 0): return CGPoint(x: -88, y: 155)
+    case (4, 1): return CGPoint(x: 88, y: 155)
+    case (4, 2): return CGPoint(x: -88, y: -145)
+    case (4, 3): return CGPoint(x: 88, y: -145)
+    default:
+      let angle = (Double(index) / Double(max(total, 1))) * (2.0 * .pi) + (.pi / 2.0)
+      let radius: CGFloat = total > 6 ? 210 : 175
+      return CGPoint(x: cos(angle) * radius, y: sin(angle) * radius)
+    }
+  }
+
+  private func point(for machineId: String, in snapshot: NetworkMapSnapshot) -> CGPoint {
+    if machineId == snapshot.phone.id { return .zero }
+    if let index = snapshot.servers.firstIndex(where: { $0.id == machineId }) {
+      return serverPosition(index: index, total: snapshot.servers.count)
+    }
+    return .zero
+  }
+
+  private func graph(_ snapshot: NetworkMapSnapshot) -> some View {
+    GeometryReader { proxy in
+      let center: CGFloat = 500
+      let focus = point(for: model.selection.machineId, in: snapshot)
+      let origin = CGPoint(
+        x: proxy.size.width / 2 + model.selection.pan.width + dragTranslation.width - focus.x * activeScale,
+        y: proxy.size.height / 2 + model.selection.pan.height + dragTranslation.height - focus.y * activeScale)
+
+      ZStack(alignment: .topLeading) {
+        // Subtle dot grid background.
+        Canvas { context, size in
+          for x in stride(from: 8.0, to: size.width, by: 18) {
+            for y in stride(from: 8.0, to: size.height, by: 18) {
+              context.fill(
+                Path(ellipseIn: CGRect(x: x, y: y, width: 1.7, height: 1.7)),
+                with: .color(.secondary.opacity(0.24)))
+            }
+          }
+        }
+        .accessibilityHidden(true)
+
+        ZStack(alignment: .topLeading) {
+          wires(snapshot, center: center)
+
+          // Tappable connection wire pills for live connections.
+          ForEach(Array(snapshot.servers.enumerated()), id: \.element.id) { serverIndex, server in
+            let target = serverPosition(index: serverIndex, total: snapshot.servers.count)
+            let liveConns = server.connections.filter { $0.state != .ended }
+            ForEach(Array(liveConns.enumerated()), id: \.element.id) { connIndex, conn in
+              let pillPoint = wireMidpoint(
+                from: .zero, to: target, laneIndex: connIndex, laneCount: liveConns.count)
+              let isSelected = model.selection.machineId == server.id && model.selection.connectionId == conn.id
+              Button {
+                withAnimation(motion) {
+                  model.selectMachine(server.id, connectionId: conn.id)
+                }
+              } label: {
+                VStack(spacing: 2) {
+                  Text(verbatim: conn.wireTitle).font(.caption.bold())
+                  Text(verbatim: conn.wireSubtitle).font(.caption2).foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(.background, in: .rect(cornerRadius: 12))
+                .overlay {
+                  RoundedRectangle(cornerRadius: 12)
+                    .stroke(isSelected ? Color.accentColor : .secondary.opacity(0.55), lineWidth: isSelected ? 2 : 1.5)
+                }
+              }
+              .buttonStyle(.plain)
+              .fixedSize()
+              .accessibilityLabel("\(server.name), \(conn.accessibilityLabel)")
+              .accessibilityAddTraits(isSelected ? .isSelected : [])
+              .accessibilityIdentifier("map.wire.\(server.name).\(conn.badge)")
+              .position(x: center + pillPoint.x, y: center + pillPoint.y)
+            }
+          }
+
+          // Central "This iPhone" node.
+          machineNode(
+            id: snapshot.phone.id,
+            title: snapshot.phone.name,
+            detail: snapshot.phone.nodeDetail,
+            symbol: "iphone",
+            accessibilityLabel: snapshot.phone.accessibilityLabel,
+            identifier: "map.node.phone"
+          )
+          .position(x: center, y: center)
+
+          // Paired outgoing server nodes.
+          ForEach(Array(snapshot.servers.enumerated()), id: \.element.id) { index, server in
+            let pos = serverPosition(index: index, total: snapshot.servers.count)
+            let symbol = server.name.lowercased().contains("laptop") ? "laptopcomputer" : "desktopcomputer"
+            machineNode(
+              id: server.id,
+              title: server.name,
+              detail: server.nodeDetail,
+              symbol: symbol,
+              accessibilityLabel: server.accessibilityLabel,
+              identifier: "map.node.\(server.name)"
+            )
+            .position(x: center + pos.x, y: center + pos.y)
+          }
+        }
+        .frame(width: 1000, height: 1000)
+        .dynamicTypeSize(.large)
+        .scaleEffect(activeScale)
+        .position(x: origin.x, y: origin.y)
+      }
+      .contentShape(Rectangle())
+      .clipped()
+      .simultaneousGesture(
+        DragGesture()
+          .updating($dragTranslation) { value, state, _ in
+            state = value.translation
+          }
+          .onEnded { value in
+            model.applyPan(value.translation)
+          }
+      )
+      .simultaneousGesture(
+        MagnifyGesture()
+          .updating($pinchScale) { value, state, _ in
+            state = value.magnification
+          }
+          .onEnded { value in
+            model.applyZoom(value.magnification)
+          }
+      )
+      .overlay(alignment: .bottomTrailing) {
+        HStack(spacing: 20) {
+          Button(snapshot.words.zoomOutLabel, systemImage: "minus") {
+            withAnimation(motion) { model.zoomOut() }
+          }
+          .accessibilityIdentifier("map.zoomOut")
+          Button(snapshot.words.zoomInLabel, systemImage: "plus") {
+            withAnimation(motion) { model.zoomIn() }
+          }
+          .accessibilityIdentifier("map.zoomIn")
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+        .background(.regularMaterial, in: Capsule())
+        .padding(8)
+      }
+    }
+  }
+
+  private func wireMidpoint(from start: CGPoint, to end: CGPoint, laneIndex: Int, laneCount: Int) -> CGPoint {
+    let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
+    guard laneCount > 1 else { return mid }
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let length = max(1, hypot(dx, dy))
+    let perpX = -dy / length
+    let perpY = dx / length
+    let offset = (CGFloat(laneIndex) - CGFloat(laneCount - 1) / 2.0) * 68.0
+    return CGPoint(x: mid.x + perpX * offset, y: mid.y + perpY * offset)
+  }
+
+  private func wires(_ snapshot: NetworkMapSnapshot, center: CGFloat) -> some View {
+    Canvas { context, _ in
+      context.translateBy(x: center, y: center)
+
+      func drawWire(from start: CGPoint, via control: CGPoint, to end: CGPoint, dashed: Bool, highlight: Bool) {
+        var path = Path()
+        path.move(to: start)
+        path.addQuadCurve(to: end, control: control)
+        let color: Color = dashed ? .secondary : highlight ? .blue : .teal
+        let shading: GraphicsContext.Shading = .color(color)
+        context.stroke(
+          path,
+          with: shading,
+          style: StrokeStyle(lineWidth: highlight ? 3 : 2, lineJoin: .round, dash: dashed ? [5, 5] : []))
+
+        // Directional arrowhead pointing toward the paired server.
+        let angle = atan2(end.y - control.y, end.x - control.x)
+        var arrow = Path()
+        arrow.move(to: end)
+        for sign in [-1.0, 1.0] {
+          arrow.addLine(
+            to: CGPoint(x: end.x - 10 * cos(angle + sign * 0.45), y: end.y - 10 * sin(angle + sign * 0.45)))
+        }
+        arrow.closeSubpath()
+        context.fill(arrow, with: shading)
+      }
+
+      for (serverIndex, server) in snapshot.servers.enumerated() {
+        let target = serverPosition(index: serverIndex, total: snapshot.servers.count)
+        let angle = atan2(target.y, target.x)
+        let start = CGPoint(x: cos(angle) * 34, y: sin(angle) * 28)
+        let end = CGPoint(x: target.x - cos(angle) * 38, y: target.y - sin(angle) * 30)
+        let liveConns = server.connections.filter { $0.state != .ended }
+
+        if liveConns.isEmpty {
+          let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
+          drawWire(
+            from: start, via: mid, to: end, dashed: true,
+            highlight: model.selection.machineId == server.id)
+        } else {
+          for (connIndex, conn) in liveConns.enumerated() {
+            let control = wireMidpoint(from: start, to: end, laneIndex: connIndex, laneCount: liveConns.count)
+            let isSelected = model.selection.machineId == server.id && model.selection.connectionId == conn.id
+            let dashed = conn.state == .stale || conn.state == .draining
+            drawWire(from: start, via: control, to: end, dashed: dashed, highlight: isSelected)
+          }
+        }
+      }
+    }
+    .frame(width: 1000, height: 1000)
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+
+  private func machineNode(
+    id: String,
+    title: String,
+    detail: String,
+    symbol: String,
+    accessibilityLabel: String,
+    identifier: String
+  ) -> some View {
+    let selected = model.selection.machineId == id
+    return Button {
+      withAnimation(motion) {
+        model.selectMachine(id)
+      }
+    } label: {
+      VStack(spacing: 3) {
+        Label(title, systemImage: symbol)
+          .font(.subheadline.bold())
+        Text(verbatim: detail)
+          .font(.caption)
+          .opacity(0.85)
+      }
+      .fixedSize()
+      .padding(.horizontal, 13)
+      .padding(.vertical, 9)
+      .foregroundStyle(selected ? Color.white : Color.primary)
+      .background(
+        selected ? Color.indigo : Color(uiColor: .secondarySystemGroupedBackground),
+        in: .rect(cornerRadius: 16)
+      )
+      .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(accessibilityLabel)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityIdentifier(identifier)
+  }
+
+  // MARK: Interactive bottom sheet
+
+  private var inspector: some View {
+    let words = model.snapshot?.words ?? networkMapWords()
+    return VStack(spacing: 0) {
+      HStack(spacing: 6) {
+        Text(verbatim: model.inspectorTitle)
+          .font(.title3.bold())
+          .accessibilityAddTraits(.isHeader)
+          .accessibilityFocused($headingFocused)
+          .accessibilityIdentifier("map.title")
+        Spacer()
+        Button(words.lowerSheetLabel, systemImage: "chevron.down") {
+          withAnimation(motion) { model.lowerSheet() }
+        }
+        .disabled(model.sheetLevel == .collapsed)
+        .accessibilityIdentifier("map.lower")
+        Button(words.raiseSheetLabel, systemImage: "chevron.up") {
+          withAnimation(motion) { model.raiseSheet() }
+        }
+        .disabled(model.sheetLevel == .expanded)
+        .accessibilityIdentifier("map.raise")
+      }
+      .labelStyle(.iconOnly)
+      .buttonStyle(.bordered)
+      .buttonBorderShape(.circle)
+      .padding(.top, 18)
+      .padding(.horizontal, 18)
+      .padding(.bottom, 6)
+
+      ScrollView {
+        if let snapshot = model.snapshot {
+          VStack(alignment: .leading, spacing: 10) {
+            if let banner = snapshot.freshnessBanner {
+              callout(banner, symbol: "clock")
+                .accessibilityIdentifier("map.sheet.freshness")
+            }
+
+            if let server = model.selectedServer {
+              serverSheetContent(server, snapshot: snapshot)
+            } else {
+              phoneSheetContent(snapshot)
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 20)
+          .padding(.bottom, 16)
+        }
+      }
+      .id(model.selection.machineId)
+    }
+  }
+
+  @ViewBuilder
+  private func phoneSheetContent(_ snapshot: NetworkMapSnapshot) -> some View {
+    Text(verbatim: snapshot.phone.summary)
+      .font(.headline)
+      .accessibilityIdentifier("map.sheet.summary")
+
+    if model.sheetLevel == .expanded {
+      Divider()
+      Text(verbatim: snapshot.words.localObservationsHeading).font(.headline)
+      Text(verbatim: snapshot.phone.expandedNote)
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("map.sheet.evidence")
+    }
+
+    if model.sheetLevel != .collapsed {
+      Text(verbatim: snapshot.words.pairedServersHeading)
+        .font(.headline)
+        .padding(.top, 4)
+      if snapshot.servers.isEmpty {
+        Text(verbatim: snapshot.words.emptyServersMessage)
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+      } else {
+        ForEach(snapshot.servers, id: \.id) { server in
+          Button {
+            withAnimation(motion) { model.selectMachine(server.id) }
+          } label: {
+            HStack {
+              VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: server.name).foregroundStyle(.primary)
+                Text(verbatim: server.collapsedSummary).font(.caption).foregroundStyle(.secondary)
+              }
+              Spacer()
+              Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 38)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(server.accessibilityLabel)
+          .accessibilityIdentifier("map.related.\(server.name)")
+        }
+      }
+      if model.sheetLevel == .half {
+        Button(snapshot.words.showEvidenceLabel) {
+          withAnimation(motion) { model.sheetLevel = .expanded }
+        }
+        .accessibilityIdentifier("map.showEvidence")
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func serverSheetContent(_ server: NetworkMapServer, snapshot: NetworkMapSnapshot) -> some View {
+    Text(verbatim: server.directionLabel)
+      .font(.subheadline)
+      .foregroundStyle(.secondary)
+      .accessibilityIdentifier("map.sheet.direction")
+
+    if model.sheetLevel == .collapsed {
+      Text(verbatim: server.collapsedSummary)
+        .font(.headline)
+        .accessibilityIdentifier("map.sheet.summary")
+      if let note = server.collapsedNote {
+        Text(verbatim: note)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("map.sheet.note")
+      }
+    } else {
+      // Half-height and expanded: native connection cards (Design A from #1275).
+      if server.connections.isEmpty {
+        Text(verbatim: server.collapsedSummary)
+          .font(.headline)
+          .accessibilityIdentifier("map.sheet.summary")
+      } else {
+        ForEach(server.connections, id: \.id) { conn in
+          connectionCard(conn, server: server)
+        }
+        if let selected = model.selectedConnection, let event = selected.recentEvent {
+          callout(event, symbol: "clock")
+            .accessibilityIdentifier("map.sheet.recentEvent")
+        }
+      }
+
+      if model.sheetLevel == .expanded {
+        expandedEvidence(server: server, connection: model.selectedConnection, words: snapshot.words)
+      }
+
+      Text(verbatim: snapshot.words.relatedMachinesHeading)
+        .font(.headline)
+        .padding(.top, 4)
+      Button {
+        withAnimation(motion) { model.selectMachine(snapshot.phone.id) }
+      } label: {
+        HStack {
+          Text(verbatim: snapshot.phone.name).foregroundStyle(.primary)
+          Spacer()
+          Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary)
+        }
+        .frame(minHeight: 36)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityIdentifier("map.related.phone")
+
+      if model.sheetLevel == .half {
+        Button(snapshot.words.showEvidenceLabel) {
+          withAnimation(motion) { model.sheetLevel = .expanded }
+        }
+        .accessibilityIdentifier("map.showEvidence")
+      }
+    }
+  }
+
+  private func connectionCard(_ conn: NetworkMapConnection, server: NetworkMapServer) -> some View {
+    let chosen = model.selectedConnection?.id == conn.id
+    return VStack(alignment: .leading, spacing: 6) {
+      Button {
+        withAnimation(motion) {
+          model.selectMachine(server.id, connectionId: conn.id)
+        }
+      } label: {
+        VStack(alignment: .leading, spacing: 4) {
+          HStack {
+            Text(verbatim: conn.badge)
+              .font(.headline)
+              .frame(width: 30, height: 28)
+              .foregroundStyle(chosen ? Color.white : Color.primary)
+              .background(chosen ? Color.indigo : Color.secondary.opacity(0.14), in: .rect(cornerRadius: 8))
+            Text(verbatim: conn.routeLabel)
+              .font(.headline)
+              .foregroundStyle(.primary)
+            Spacer()
+            Text(verbatim: conn.workStateLabel)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+          Text(verbatim: conn.backupLabel)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+          chosen ? Color.indigo.opacity(0.08) : Color.secondary.opacity(0.08),
+          in: .rect(cornerRadius: 15)
+        )
+        .overlay {
+          if chosen {
+            RoundedRectangle(cornerRadius: 15).stroke(.indigo, lineWidth: 2)
+          }
+        }
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(conn.accessibilityLabel)
+      .accessibilityAddTraits(chosen ? .isSelected : [])
+      .accessibilityIdentifier("map.card.\(conn.badge)")
+
+      if let repId = conn.replacementConnectionId, let repLabel = conn.replacementActionLabel {
+        Button(repLabel) {
+          withAnimation(motion) {
+            model.selectMachine(server.id, connectionId: repId)
+          }
+        }
+        .font(.subheadline)
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .accessibilityIdentifier("map.card.\(conn.badge).replacement")
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func expandedEvidence(
+    server: NetworkMapServer,
+    connection: NetworkMapConnection?,
+    words: NetworkMapWords
+  ) -> some View {
+    Divider()
+    VStack(alignment: .leading, spacing: 8) {
+      Text(verbatim: words.localObservationsHeading)
+        .font(.headline)
+        .accessibilityIdentifier("map.evidence.heading")
+
+      if let conn = connection {
+        Text(verbatim: conn.primaryPathDetail)
+          .font(.subheadline)
+          .accessibilityIdentifier("map.evidence.primary")
+
+        if !conn.relayLegs.isEmpty {
+          ForEach(Array(conn.relayLegs.enumerated()), id: \.offset) { _, leg in
+            Text(verbatim: leg)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+        }
+
+        if !conn.backupDetails.isEmpty {
+          ForEach(Array(conn.backupDetails.enumerated()), id: \.offset) { _, detail in
+            Text(verbatim: detail)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+        }
+
+        if !conn.missingEvidence.isEmpty {
+          ForEach(Array(conn.missingEvidence.enumerated()), id: \.offset) { _, missing in
+            Text(verbatim: missing)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+          }
+        }
+
+        Text(verbatim: words.recentChangesHeading)
+          .font(.subheadline.bold())
+          .padding(.top, 2)
+        if conn.recentChanges.isEmpty {
+          Text(verbatim: words.noRecentChangesMessage)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        } else {
+          ForEach(Array(conn.recentChanges.enumerated()), id: \.offset) { _, line in
+            Text(verbatim: line)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+        }
+      } else {
+        Text(verbatim: server.collapsedSummary)
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+      }
+
+      LabeledContent(words.accessLabel, value: server.accessLabel)
+        .font(.subheadline)
+        .accessibilityIdentifier("map.evidence.access")
+      if let remedy = server.accessRemedy {
+        Text(verbatim: remedy)
+          .font(.footnote)
+          .foregroundStyle(.orange)
+      }
+
+      if !server.offeredWays.isEmpty {
+        Text(verbatim: words.offeredWaysHeading)
+          .font(.subheadline.bold())
+          .padding(.top, 2)
+        ForEach(Array(server.offeredWays.enumerated()), id: \.offset) { _, way in
+          Text(verbatim: way)
+            .font(.footnote.monospaced())
+            .foregroundStyle(.secondary)
+        }
+      }
+
+      Text(verbatim: words.attemptsHeading)
+        .font(.subheadline.bold())
+        .padding(.top, 2)
+      if server.attempts.isEmpty {
+        Text(verbatim: words.noAttemptsMessage)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      } else {
+        ForEach(Array(server.attempts.enumerated()), id: \.offset) { _, attempt in
+          Text(verbatim: attempt)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      Text(verbatim: server.lastCheckSummary)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+      if let diagnostic = server.diagnosticNote {
+        Text(verbatim: diagnostic)
+          .font(.footnote)
+          .foregroundStyle(.orange)
+      }
+    }
+    Divider()
+  }
+
+  private func callout(_ text: String, symbol: String) -> some View {
+    Label(text, systemImage: symbol)
+      .font(.subheadline)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(10)
+      .background(.blue.opacity(0.09), in: .rect(cornerRadius: 12))
+  }
+}

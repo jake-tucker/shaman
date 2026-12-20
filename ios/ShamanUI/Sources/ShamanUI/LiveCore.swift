@@ -61,6 +61,10 @@ public final class LiveCore: DeviceCore {
     listened { send in client.watchServers(listener: Forwarder(send)) }
   }
 
+  public func networkMap() -> AsyncStream<NetworkMapSnapshot> {
+    listened { send in client.watchNetworkMap(listener: Forwarder(send)) }
+  }
+
   public func traversalDiagnosticsCopy() -> String {
     traversalDiagnostics()
   }

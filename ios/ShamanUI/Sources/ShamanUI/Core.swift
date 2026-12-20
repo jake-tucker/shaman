@@ -42,6 +42,10 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// The Servers section of the sheet of Servers, Relays and This device, now and on every change.
   func servers() -> AsyncStream<Servers>
 
+  /// This iPhone's passive network map observations across all paired servers, now and on every change.
+  /// Opening or watching the map never initiates probes, dials, discovery, permission prompts, or viewing demand.
+  func networkMap() -> AsyncStream<NetworkMapSnapshot>
+
   /// Local network diagnostics for all recent connections on this device.
   func traversalDiagnosticsCopy() -> String
 

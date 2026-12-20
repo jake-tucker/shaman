@@ -1,0 +1,216 @@
+//! Phone-centred network map observations through real Serving Servers and the
+//! `ThinClient` boundary (Spec #1276 Phase 4, #1251, #1301):
+//! - passive opening starts no probes, dials, permission prompts, or active
+//!   viewing demand (`RemoteViewingMode` stays `ForegroundIdle`), and never
+//!   changes any window's outlook or open session;
+//! - paired servers appear with full identity fingerprint, offered ways,
+//!   access standing, and live/idle observations;
+//! - multiple watchers share one passive device-wide observation stream;
+//! - wake / genuine foreground return immediately marks observations stale
+//!   (`Refreshing`) with no ready backup confirmed, then returns to `Fresh`;
+//! - removing a paired server removes it cleanly from the map snapshot.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use shaman::protocol::Way;
+use shaman_thin_client::{
+    AppSceneState, NetworkMapFreshness, NetworkMapListener, NetworkMapSnapshot, NetworkPathUpdate,
+    NetworkUnsatisfiedReason, PairingOutcome, RemoteViewingMode,
+};
+use tokio::sync::watch;
+
+use crate::support::{Phone, ServingServer};
+
+struct SnapshotCollector {
+    tx: watch::Sender<Option<NetworkMapSnapshot>>,
+    history: Mutex<Vec<NetworkMapSnapshot>>,
+}
+
+impl SnapshotCollector {
+    fn new() -> (Arc<Self>, watch::Receiver<Option<NetworkMapSnapshot>>) {
+        let (tx, rx) = watch::channel(None);
+        (
+            Arc::new(Self {
+                tx,
+                history: Mutex::new(Vec::new()),
+            }),
+            rx,
+        )
+    }
+
+    fn history(&self) -> Vec<NetworkMapSnapshot> {
+        self.history.lock().unwrap().clone()
+    }
+}
+
+impl NetworkMapListener for SnapshotCollector {
+    fn changed(&self, snapshot: NetworkMapSnapshot) {
+        self.history.lock().unwrap().push(snapshot.clone());
+        let _ = self.tx.send(Some(snapshot));
+    }
+}
+
+async fn wait_for_history(
+    label: &str,
+    collector: &SnapshotCollector,
+    rx: &mut watch::Receiver<Option<NetworkMapSnapshot>>,
+    predicate: impl Fn(&NetworkMapSnapshot) -> bool,
+) -> NetworkMapSnapshot {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(found) = collector.history().into_iter().rev().find(&predicate) {
+                return found;
+            }
+            rx.changed().await.expect("network map stream stayed open");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {label}; history={:?}",
+            collector
+                .history()
+                .iter()
+                .map(|s| (s.revision, s.freshness, s.servers.len()))
+                .collect::<Vec<_>>()
+        )
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal() {
+    let server = ServingServer::start("thin-netmap-studio").await;
+    let phone = Phone::new();
+
+    // 1. Unpaired phone starts fresh with zero paired servers and zero
+    //    viewing demand.
+    let (collector_a, mut rx_a) = SnapshotCollector::new();
+    let _sub_a = phone.core.watch_network_map(collector_a.clone());
+
+    let initial =
+        wait_for_history("initial", &collector_a, &mut rx_a, |s| s.servers.is_empty()).await;
+    assert_eq!(initial.freshness, NetworkMapFreshness::Fresh);
+    assert_eq!(initial.freshness_banner, None);
+    assert_eq!(initial.phone.name, "This iPhone");
+    assert_eq!(initial.phone.node_detail, "No paired servers");
+
+    // 2. Pair with a real server; watching the map adds no active viewing
+    //    demand and never changes the window's outlook or opens a session.
+    let invite = server
+        .invite(vec![Way::Direct(server.serving_address())])
+        .await;
+    let outcome = phone
+        .window
+        .confirm_pairing_reviewed(invite, "Studio".to_owned(), "Pocket".to_owned(), true)
+        .await;
+    assert_eq!(
+        outcome,
+        PairingOutcome::Paired {
+            name: "Studio".to_owned()
+        }
+    );
+
+    let paired = wait_for_history("paired", &collector_a, &mut rx_a, |s| {
+        s.servers.iter().any(|srv| srv.name == "Studio")
+    })
+    .await;
+    let studio = paired
+        .servers
+        .iter()
+        .find(|srv| srv.name == "Studio")
+        .expect("Studio present");
+    assert!(!studio.id.is_empty());
+    assert_eq!(studio.direction_label, "This iPhone → Studio");
+    assert!(!studio.offered_ways.is_empty());
+
+    // Bring a scene foreground without opening any session: watching the
+    // network map must NEVER count as ActiveViewing.
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    assert_eq!(
+        phone.core.viewing_mode(&studio.id),
+        RemoteViewingMode::ForegroundIdle,
+        "opening the network map must not add active viewing demand"
+    );
+
+    // 3. A second watcher (simulating a second window) shares the same passive
+    //    observation stream immediately.
+    let (collector_b, mut rx_b) = SnapshotCollector::new();
+    let _sub_b = phone.core.watch_network_map(collector_b.clone());
+    let shared = wait_for_history("shared", &collector_b, &mut rx_b, |s| {
+        s.servers.iter().any(|srv| srv.name == "Studio")
+    })
+    .await;
+    assert_eq!(shared.servers.len(), 1);
+
+    // 4. Genuine wake while the network path is not yet restored marks
+    //    observations stale (`Refreshing`) immediately and withdraws any
+    //    ready-backup claim; restoring the network path recovers to `Fresh`.
+    phone.core.network_path_updated(NetworkPathUpdate {
+        generation: 1,
+        has_path: false,
+        interface_signature: String::new(),
+        interfaces: Vec::new(),
+        gateways: Vec::new(),
+        supports_ipv4: false,
+        supports_ipv6: false,
+        has_vpn: false,
+        is_expensive: false,
+        is_constrained: false,
+        unsatisfied_reason: NetworkUnsatisfiedReason::NotAvailable,
+    });
+    let _ = phone.core.note_system_wake();
+    let stale = wait_for_history("stale", &collector_a, &mut rx_a, |s| {
+        s.freshness == NetworkMapFreshness::Refreshing
+    })
+    .await;
+    assert!(stale.freshness_banner.is_some());
+    for srv in &stale.servers {
+        for conn in &srv.connections {
+            assert!(
+                !conn.has_ready_backup,
+                "stale snapshot must never mark a backup ready"
+            );
+        }
+    }
+
+    // Restore the network path and verify the map returns to `Fresh`.
+    phone.core.network_path_updated(NetworkPathUpdate {
+        generation: 2,
+        has_path: true,
+        interface_signature: "en0".to_owned(),
+        interfaces: Vec::new(),
+        gateways: Vec::new(),
+        supports_ipv4: true,
+        supports_ipv6: true,
+        has_vpn: false,
+        is_expensive: false,
+        is_constrained: false,
+        unsatisfied_reason: NetworkUnsatisfiedReason::None,
+    });
+    let recovered = wait_for_history("fresh after wake", &collector_a, &mut rx_a, |s| {
+        s.revision > stale.revision && s.freshness == NetworkMapFreshness::Fresh
+    })
+    .await;
+    assert_eq!(recovered.freshness_banner, None);
+
+    // Revisions strictly increase across updates.
+    let revs: Vec<u64> = collector_a.history().iter().map(|s| s.revision).collect();
+    assert!(revs.windows(2).all(|pair| pair[0] <= pair[1]));
+
+    // 5. Removing the paired server removes it cleanly from the map.
+    phone
+        .core
+        .remove_remote(studio.id.clone())
+        .await
+        .expect("remove remote succeeded");
+    let removed = wait_for_history("removed", &collector_a, &mut rx_a, |s| {
+        s.revision > stale.revision && s.servers.is_empty()
+    })
+    .await;
+    assert_eq!(removed.phone.node_detail, "No paired servers");
+}

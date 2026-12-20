@@ -146,7 +146,12 @@ Sessions, `homelab-key/2` opens saying why it cannot be read, and in Network sha
 paused" and "Connection sharing: Paused" and is excluded from bulk enablement. In `pausedThere` the `paired` phone's workstation
 pauses it as `com.jaketucker.shaman.fake.pause` is posted on the simulator, by a UI test at the moment it chooses or by
 `xcrun simctl spawn "$UDID" notifyutil -p` and that name, and lets it go on again as `com.jaketucker.shaman.fake.resume`
-is, so a Session open stays readable and then heals by itself. In `sidekick` the `several` phone also lists a Sidekick's
+is, so a Session open stays readable and then heals by itself. In `networkMap` the phone is paired with Studio (two
+concurrent connections, A on direct QUIC with a validated relay QUIC backup and B direct on TCP), laptop and homelab
+(direct), and scratch (an idle outgoing pairing); posting `com.jaketucker.shaman.fake.mapHandoff` promotes A to its
+validated relay backup while B stays direct, `com.jaketucker.shaman.fake.mapReplace` ends A and opens replacement C on
+the relay while keeping ended A separate, `com.jaketucker.shaman.fake.mapWake` marks observations stale and withdraws
+backup readiness, and `com.jaketucker.shaman.fake.mapFresh` restores fresh observations. In `sidekick` the `several` phone also lists a Sidekick's
 Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone,
 `/20.2` working and `/20.1` settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed
 as a row of its own. In `longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items

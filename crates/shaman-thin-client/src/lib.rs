@@ -46,6 +46,7 @@ mod lan_discovery;
 mod listing;
 mod mermaid;
 mod models;
+mod network_map;
 mod network_sharing;
 mod notices;
 mod pairing;
@@ -101,6 +102,13 @@ pub use mermaid::{
 pub use models::{
     ModelOptionChoiceRow, ModelOptionControl, ModelOptionRow, ModelRow, ModelSection,
     ModelSelector, ModelSheet, ModelTile,
+};
+pub use network_map::{
+    NetworkMapBackupObservation, NetworkMapConnection, NetworkMapConnectionObservation,
+    NetworkMapConnectionState, NetworkMapFreshness, NetworkMapListener, NetworkMapPathKind,
+    NetworkMapPhone, NetworkMapProjectorHandle, NetworkMapRelayCarrier, NetworkMapServer,
+    NetworkMapServerObservation, NetworkMapServerStanding, NetworkMapSnapshot, NetworkMapWords,
+    THIS_IPHONE_NODE_ID, network_map_words,
 };
 pub use network_sharing::{
     EffectiveSharingKind, NetworkSharingExpansionReview, NetworkSharingInfo, NetworkSharingWords,
@@ -270,6 +278,9 @@ pub(crate) struct Inner {
     /// Device-wide scene state, foreground/background, Low Data Mode, and
     /// visible session origin tracker across windows (ADR-0123).
     visibility: Arc<recovery::DeviceVisibility>,
+    /// Shared device-wide passive network map observations across all windows
+    /// (Spec #1276 Phase 4, #1301).
+    network_map: network_map::NetworkMapTracker,
     timings: CoreTimings,
 }
 
@@ -382,6 +393,17 @@ impl ThinClient {
         })
     }
 
+    /// Tells `listener` what this iPhone's network map shows now, and again on
+    /// every change, until the subscription is cancelled. Opening or watching
+    /// the map is strictly passive: it starts no discovery, permission prompt,
+    /// probe, dial, recovery, upgrade, standby, or viewing demand, and leaves
+    /// every window's outlook and sessions unchanged (Spec #1276 Phase 4, #1301).
+    pub fn watch_network_map(&self, listener: Arc<dyn NetworkMapListener>) -> Arc<Subscription> {
+        self.watch(self.inner.network_map.subscribe(), move |snapshot| {
+            listener.changed(snapshot);
+        })
+    }
+
     /// Runs an explicit, bounded, coalesced connectivity check for `remote`
     /// (identified by the fingerprint from [`ServerRow::remote`], or by name),
     /// updating [`Servers`] once its ways answer or time out without
@@ -464,6 +486,7 @@ impl ThinClient {
                     directive.permission == LanDiscoveryPermission::Denied,
                 );
                 if transition == recovery::SceneTransition::EnteredForeground {
+                    self.inner.mark_network_map_refreshing();
                     self.wake_check();
                 }
             }
@@ -498,6 +521,7 @@ impl ThinClient {
         self.inner
             .listing
             .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
+        self.inner.mark_network_map_refreshing();
         self.wake_check();
     }
 
@@ -526,6 +550,7 @@ impl ThinClient {
         self.inner
             .listing
             .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
+        self.inner.mark_network_map_refreshing();
         if !self.inner.visibility.is_backgrounded() && self.inner.lan_discovery.has_network_path() {
             self.wake_check();
         }
@@ -1103,8 +1128,10 @@ impl ThinClient {
             ended_unclaimed: Mutex::default(),
             lan_discovery,
             visibility,
+            network_map: network_map::NetworkMapTracker::new(),
             timings,
         });
+        inner.refresh_network_map();
         {
             let weak = Arc::downgrade(&inner);
             let handle = runtime.handle().clone();
@@ -1202,6 +1229,7 @@ impl ThinClient {
                     return;
                 };
                 inner.remotes.refresh();
+                inner.refresh_network_map_preserving_freshness();
             }
         });
         // Refresh passive connection details and redacted history in `Servers`
@@ -1214,6 +1242,37 @@ impl ThinClient {
                     return;
                 };
                 inner.remotes.refresh();
+                inner.refresh_network_map();
+            }
+        });
+        // Refresh the passive network map whenever the paired Servers list
+        // changes (pair, rename, remove, access change, or way update).
+        let mut servers_changed = inner.remotes.servers();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while servers_changed.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                inner.refresh_network_map_preserving_freshness();
+            }
+        });
+        // Refresh the passive network map whenever reachability or server
+        // listings change (e.g. a server becomes unreachable, answers after
+        // wake, or needs an update). Never clear `Refreshing` back to `Fresh`
+        // while the device has no network path.
+        let mut listing_moved = inner.listing.moved();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while listing_moved.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                if inner.lan_discovery.has_network_path() {
+                    inner.refresh_network_map();
+                } else {
+                    inner.refresh_network_map_preserving_freshness();
+                }
             }
         });
         // Keep passive LAN discovery status and permission remedy in `Servers`
@@ -1448,6 +1507,65 @@ fn told_ways(
 }
 
 impl Inner {
+    /// Collects current passive server projection inputs from stored pairings,
+    /// passive reachability state, and recorded connectivity snapshots without
+    /// initiating any network work.
+    fn network_map_inputs(&self) -> Vec<network_map::ServerProjectionInput> {
+        self.remotes
+            .held()
+            .into_iter()
+            .map(|stored| {
+                let (access_label, access_paused, access_remedy) =
+                    network_map::remote_access_fields(&stored.remote);
+                let (unreachable, needs_update_note) =
+                    self.listing.remote_reach_state(&stored.remote.fingerprint);
+                let offered_ways = stored
+                    .remote
+                    .ways
+                    .iter()
+                    .map(network_map::format_offered_way)
+                    .collect();
+                let snapshot = self.redeemer.connectivity_snapshot(&stored.remote.name);
+                network_map::ServerProjectionInput {
+                    fingerprint: stored.remote.fingerprint,
+                    remote_name: stored.remote.name,
+                    access_label,
+                    access_paused,
+                    access_remedy,
+                    unreachable,
+                    needs_update_note,
+                    offered_ways,
+                    snapshot,
+                }
+            })
+            .collect()
+    }
+
+    /// Publishes a fresh passive network map snapshot.
+    fn refresh_network_map(&self) {
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        self.network_map.refresh_fresh(&inputs, &live);
+    }
+
+    /// Re-projects the network map while preserving current freshness (e.g.
+    /// when a pairing changes while still refreshing after wake).
+    fn refresh_network_map_preserving_freshness(&self) {
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        self.network_map
+            .refresh_preserving_freshness(&inputs, &live);
+    }
+
+    /// Marks local network map observations stale immediately on wake or
+    /// genuine foreground return, withdrawing backup readiness until fresh
+    /// observations arrive.
+    fn mark_network_map_refreshing(&self) {
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        self.network_map.mark_refreshing(&inputs, &live);
+    }
+
     /// Whether a login may be asked for at the Relay at `address`: one a
     /// Remote held offers, or the Invite last read.
     fn offers_relay(&self, address: &str) -> bool {

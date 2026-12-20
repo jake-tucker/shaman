@@ -113,12 +113,21 @@
       /// placed inline, unplaced outside folded Turn work (failing once transiently before succeeding on retry), and
       /// inside Turn work for preview, expansion, zoom/pan, retry, and rotation testing.
       case visuals
+      /// A phone paired with Studio (two concurrent connections A and B, A with a validated relay backup and B direct),
+      /// laptop and homelab (direct), and scratch (idle outgoing pairing), for network map inspection, handoff,
+      /// replacement, and stale/fresh verification.
+      case networkMap
     }
 
     /// What has the workstation of `pausedThere` pause the phone, and let it go on again, each time it is posted as a
     /// Darwin notification on the simulator: by a UI test, at the moment it chooses, or by `notifyutil -p`.
     static let pause = "com.jaketucker.shaman.fake.pause"
     static let resume = "com.jaketucker.shaman.fake.resume"
+    /// Darwin notifications driving live network map transitions in the `networkMap` scenario.
+    public static let mapHandoff = "com.jaketucker.shaman.fake.mapHandoff"
+    public static let mapReplace = "com.jaketucker.shaman.fake.mapReplace"
+    public static let mapWake = "com.jaketucker.shaman.fake.mapWake"
+    public static let mapFresh = "com.jaketucker.shaman.fake.mapFresh"
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
     public static let relay = "https://relay.example.com"
@@ -134,6 +143,19 @@
     private let held: Mutex<[ServerRow]>
     private let deviceListeners = Listeners<ThisDevice>()
     private let serversListeners = Listeners<Servers>()
+    private let networkMapListeners = Listeners<NetworkMapSnapshot>()
+    private let mapProjector = NetworkMapProjectorHandle()
+    private enum FakeMapStep: Sendable {
+      case start
+      case handoff
+      case replace
+    }
+    private struct FakeMapState: Sendable {
+      var step: FakeMapStep = .start
+      var freshness: NetworkMapFreshness = .fresh
+      var latest: NetworkMapSnapshot?
+    }
+    private let mapState = Mutex(FakeMapState())
     /// Every window handed out, while it lives.
     private let windows = Mutex<[Held]>([])
     /// Every Session the fake's Remotes hold, the most recently begun first.
@@ -272,6 +294,7 @@
           .limited:
           [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
         case .emptyServer: [Self.scratch]
+        case .networkMap: [Self.workstation(named: "Studio"), Self.laptop, Self.homelab, Self.scratch]
         }
       sidekick = scenario == .sidekick
       onAnAcpProvider = scenario == .acpProvider || scenario == .acpLimited
@@ -325,6 +348,21 @@
           var token: Int32 = 0
           notify_register_dispatch(said, &token, .main) { [weak self] _ in
             self?.limit("workstation", to: access)
+          }
+        }
+      }
+      if scenario == .networkMap {
+        let mapNotifications: [(String, @Sendable (FakeCore) -> Void)] = [
+          (Self.mapHandoff, { $0.triggerNetworkMapHandoff() }),
+          (Self.mapReplace, { $0.triggerNetworkMapReplacement() }),
+          (Self.mapWake, { $0.triggerNetworkMapWake() }),
+          (Self.mapFresh, { $0.triggerNetworkMapFresh() }),
+        ]
+        for (name, action) in mapNotifications {
+          var token: Int32 = 0
+          notify_register_dispatch(name, &token, .main) { [weak self] _ in
+            guard let self else { return }
+            action(self)
           }
         }
       }
@@ -1000,6 +1038,185 @@
       serversListeners.stream(now: currentServers())
     }
 
+    public func networkMap() -> AsyncStream<NetworkMapSnapshot> {
+      let current = mapState.withLock { state -> NetworkMapSnapshot in
+        if let latest = state.latest { return latest }
+        let projected = projectNetworkMapLocked(step: state.step, freshness: state.freshness)
+        state.latest = projected
+        return projected
+      }
+      return networkMapListeners.stream(now: current)
+    }
+
+    public func triggerNetworkMapHandoff() {
+      updateNetworkMap { state in
+        state.step = .handoff
+        state.freshness = .fresh
+      }
+    }
+
+    public func triggerNetworkMapReplacement() {
+      updateNetworkMap { state in
+        state.step = .replace
+        state.freshness = .fresh
+      }
+    }
+
+    public func triggerNetworkMapWake() {
+      updateNetworkMap { state in
+        state.freshness = .refreshing
+      }
+    }
+
+    public func triggerNetworkMapFresh() {
+      updateNetworkMap { state in
+        state.freshness = .fresh
+      }
+    }
+
+    private func updateNetworkMap(_ mutate: (inout FakeMapState) -> Void) {
+      let snapshot = mapState.withLock { state -> NetworkMapSnapshot in
+        mutate(&state)
+        let projected = projectNetworkMapLocked(step: state.step, freshness: state.freshness)
+        state.latest = projected
+        return projected
+      }
+      networkMapListeners.tell(snapshot)
+    }
+
+    private func projectNetworkMapLocked(step: FakeMapStep, freshness: NetworkMapFreshness) -> NetworkMapSnapshot {
+      let rows = currentServers().remotes
+      let unreachableMap = unreachable.withLock { $0 }
+      let serverObs: [NetworkMapServerObservation] = rows.map { row in
+        let isUnreachable = unreachableMap[row.name] != nil
+        let isPaused = row.access?.lowercased().contains("paused") == true
+        let needsUpdateNote: String? =
+          switch behind[row.name] {
+          case .updateApp: "Update this app"
+          case .updateServer: "Update Shaman on \(row.name)"
+          default: nil
+          }
+        return NetworkMapServerObservation(
+          fingerprint: row.fingerprint,
+          name: row.name,
+          accessLabel: isPaused ? "Access paused" : (row.access ?? "Access unknown"),
+          accessPaused: isPaused,
+          unreachable: isUnreachable,
+          needsUpdateNote: needsUpdateNote,
+          offeredWays: row.ways.map(\.address),
+          attempts: row.connection.attempts,
+          lastCheckAgeMs: nil,
+          diagnosticNote: row.connection.diagnosticNote)
+      }
+
+      var connections: [NetworkMapConnectionObservation] = []
+      if scenario == .networkMap {
+        for row in rows {
+          if row.name == "Studio" {
+            switch step {
+            case .start:
+              connections.append(
+                NetworkMapConnectionObservation(
+                  connectionId: "conn-studio-a",
+                  peerFingerprint: row.fingerprint,
+                  primaryPathId: "path-wifi-a",
+                  primaryKind: .directQuic,
+                  primaryLocalCarrier: nil,
+                  primaryRemoteCarrier: nil,
+                  primaryResponseAgeMs: 1_000,
+                  backups: [
+                    NetworkMapBackupObservation(
+                      pathId: "path-relay-a",
+                      kind: .relayQuic,
+                      thisDeviceCarrier: .udp,
+                      remoteCarrier: nil,
+                      ready: true,
+                      awaitingValidation: false,
+                      lastValidationAgeMs: 3_000)
+                  ],
+                  backupEvidenceComplete: true,
+                  carryingWork: true,
+                  draining: false))
+            case .handoff:
+              connections.append(
+                NetworkMapConnectionObservation(
+                  connectionId: "conn-studio-a",
+                  peerFingerprint: row.fingerprint,
+                  primaryPathId: "path-relay-a",
+                  primaryKind: .relayQuic,
+                  primaryLocalCarrier: .udp,
+                  primaryRemoteCarrier: nil,
+                  primaryResponseAgeMs: 1_000,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  carryingWork: true,
+                  draining: false))
+            case .replace:
+              connections.append(
+                NetworkMapConnectionObservation(
+                  connectionId: "conn-studio-c",
+                  peerFingerprint: row.fingerprint,
+                  primaryPathId: "path-relay-c",
+                  primaryKind: .relayHttp2WebSocket,
+                  primaryLocalCarrier: .webSocket,
+                  primaryRemoteCarrier: nil,
+                  primaryResponseAgeMs: 1_000,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  carryingWork: true,
+                  draining: false))
+            }
+            connections.append(
+              NetworkMapConnectionObservation(
+                connectionId: "conn-studio-b",
+                peerFingerprint: row.fingerprint,
+                primaryPathId: "path-tcp-b",
+                primaryKind: .directTcp,
+                primaryLocalCarrier: nil,
+                primaryRemoteCarrier: nil,
+                primaryResponseAgeMs: 2_000,
+                backups: [],
+                backupEvidenceComplete: true,
+                carryingWork: true,
+                draining: false))
+          } else if row.name == "laptop" || row.name == "homelab" {
+            connections.append(
+              NetworkMapConnectionObservation(
+                connectionId: "conn-\(row.name)",
+                peerFingerprint: row.fingerprint,
+                primaryPathId: "path-\(row.name)",
+                primaryKind: .directQuic,
+                primaryLocalCarrier: nil,
+                primaryRemoteCarrier: nil,
+                primaryResponseAgeMs: 2_000,
+                backups: [],
+                backupEvidenceComplete: true,
+                carryingWork: false,
+                draining: false))
+          }
+          // scratch has no open connection: stays an idle outgoing pairing.
+        }
+      } else {
+        for row in rows where unreachableMap[row.name] == nil && behind[row.name] == nil && row.name != "scratch" {
+          connections.append(
+            NetworkMapConnectionObservation(
+              connectionId: "conn-\(row.name)",
+              peerFingerprint: row.fingerprint,
+              primaryPathId: "path-\(row.name)",
+              primaryKind: .directQuic,
+              primaryLocalCarrier: nil,
+              primaryRemoteCarrier: nil,
+              primaryResponseAgeMs: 2_000,
+              backups: [],
+              backupEvidenceComplete: true,
+              carryingWork: row.connection.selectedWorkPath != nil,
+              draining: false))
+        }
+      }
+
+      return mapProjector.project(servers: serverObs, connections: connections, freshness: freshness)
+    }
+
     public func traversalDiagnosticsCopy() -> String {
       "Shaman traversal diagnostics (fixture)"
     }
@@ -1081,6 +1298,7 @@
 
     private func tellServers() {
       serversListeners.tell(currentServers())
+      updateNetworkMap { _ in }
     }
 
     private static func relayWay(_ standing: FakeRelayStanding?) -> WayRow {
