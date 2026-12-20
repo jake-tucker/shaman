@@ -79,7 +79,8 @@ final class PairingTests: XCTestCase {
     XCTAssertTrue(answering.label.hasSuffix("answering"), answering.label)
     let notAnswering = app.descendants(matching: .any)["server.desk.way.1"]
     XCTAssertTrue(notAnswering.label.hasSuffix("not answering"), notAnswering.label)
-    XCTAssertEqual(app.textFields["device.name"].value as? String, "Pocket", "the name chosen is kept")
+    XCTAssertEqual(
+      app.scrolled(to: app.textFields["device.name"]).value as? String, "Pocket", "the name chosen is kept")
     attach("The Remote with its ways")
   }
 

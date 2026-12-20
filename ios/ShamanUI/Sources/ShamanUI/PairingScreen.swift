@@ -332,6 +332,15 @@ struct ConfirmationScreen: View {
       name("Server", text: $model.remoteName, refusal: model.remoteRefusal, identifier: "confirm.remoteName")
       name("This device", text: $model.deviceName, refusal: model.deviceRefusal, identifier: "confirm.deviceName")
     }
+    Section("Network sharing") {
+      Toggle("Share connection details", isOn: $model.shareConnectionDetails)
+        .disabled(model.pairing)
+        .accessibilityIdentifier("confirm.shareConnectionDetails")
+      Text(verbatim: invite.sharingNote)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("confirm.sharingNote")
+    }
     Section {
       if let failure = model.failure {
         Text(failure.message)
@@ -402,6 +411,7 @@ final class ConfirmationModel {
   private(set) var reading: InviteReading
   var remoteName: String
   var deviceName: String
+  var shareConnectionDetails: Bool
   private(set) var pairing = false
   /// Why the last pairing failed, and what it offers next.
   private(set) var failure: (message: String, again: Again)?
@@ -426,9 +436,11 @@ final class ConfirmationModel {
     if case .readable(let read) = reading {
       remoteName = read.remoteName
       deviceName = read.deviceName
+      shareConnectionDetails = read.initialShareConnectionDetails
     } else {
       remoteName = ""
       deviceName = ""
+      shareConnectionDetails = false
     }
   }
 
@@ -439,7 +451,10 @@ final class ConfirmationModel {
     failure = nil
     remoteRefusal = nil
     deviceRefusal = nil
-    switch await core.confirmPairing(invite: invite, remoteName: remoteName, deviceName: deviceName) {
+    switch await core.confirmPairingReviewed(
+      invite: invite, remoteName: remoteName, deviceName: deviceName,
+      shareConnectionDetails: shareConnectionDetails)
+    {
     case .paired:
       return true
     case .failed(let message, let again):

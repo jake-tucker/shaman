@@ -144,6 +144,18 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// Outlook stood there turns to the Remote the phone was most recently turned toward that is still held, which a
   /// notice says in that window, or to none.
   func removeRemote(_ remote: String) async throws(ActError)
+
+  /// Builds the local expansion review for enabling connection sharing on one or more paired servers (`remotes`).
+  /// Purely local: never dials or fetches another machine's reader list.
+  func reviewNetworkSharingExpansion(_ remotes: [String]) -> NetworkSharingExpansionReview
+
+  /// Sets this phone's local network sharing choice for `remote`. Persists immediately offline without dialling,
+  /// adding viewing demand, or resuming a paused server.
+  func setNetworkSharing(_ remote: String, share: Bool) async throws(ActError)
+
+  /// Applies this phone's local network sharing choice in bulk across `remotes`, excluding paused and unsupported
+  /// servers from bulk enablement and withdrawing immediately without confirmation.
+  func setNetworkSharingBulk(_ remotes: [String], share: Bool) async throws(ActError)
 }
 
 extension DeviceCore {
@@ -278,6 +290,12 @@ public protocol WindowCore: AnyObject, Sendable {
   /// answers, and keeps nothing where it fails. Where no way answered but a Relay way at a Relay this phone needs to
   /// log in at, it says so and offers the login, after which the same Invite pairs.
   func confirmPairing(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome
+
+  /// Pairs with the Server `invite` is from after the user reviewed the phone's network sharing choice
+  /// `shareConnectionDetails` on the confirmation screen. Stays private when the server lacks support.
+  func confirmPairingReviewed(
+    invite: String, remoteName: String, deviceName: String, shareConnectionDetails: Bool
+  ) async -> PairingOutcome
 }
 
 /// One Session open on a pushed screen, read live until it is closed.

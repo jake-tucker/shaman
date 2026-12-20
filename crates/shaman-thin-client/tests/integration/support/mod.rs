@@ -506,6 +506,21 @@ impl ServingServer {
             .expect("edit what the Peer may do");
     }
 
+    /// Sets this Serving Server's own network sharing consent for the Peer
+    /// named by `fingerprint`.
+    pub async fn set_peer_network_sharing(&self, fingerprint: &str, share: bool) {
+        let peer = self
+            .peers()
+            .await
+            .into_iter()
+            .find(|peer| peer.fingerprint == fingerprint)
+            .expect("the Peer is paired");
+        self.client
+            .set_peer_network_sharing(&peer.id, share)
+            .await
+            .expect("set peer network sharing");
+    }
+
     /// Has every Session of its ACP Provider run unrestricted until told
     /// otherwise, as a Server whose user pins so does.
     pub async fn allow_all_by_default(&self) {

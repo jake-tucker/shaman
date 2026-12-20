@@ -51,6 +51,14 @@ pub struct ReadInvite {
     pub held: Option<String>,
     /// The name this phone goes by, as it will give itself to the Server.
     pub device_name: String,
+    /// Initial local sharing choice offered on the reviewed pairing
+    /// confirmation screen (`true` for a fresh ordinary pairing; preserved
+    /// existing local choice when re-pairing a server this phone already
+    /// holds).
+    pub initial_share_connection_details: bool,
+    /// Core-owned explanation shown beside the pairing confirmation screen's
+    /// network sharing control.
+    pub sharing_note: String,
 }
 
 /// A way an Invite offers.
@@ -158,7 +166,7 @@ fn build_read_invite(
     fingerprint: String,
     hostname: String,
     ways: &[Way],
-    held: Option<String>,
+    held: Option<(String, bool)>,
 ) -> ReadInvite {
     let policy = inner.timings.redeemer.direct_address_policy;
     let ways = policy.sanitize_ways(ways);
@@ -174,6 +182,12 @@ fn build_read_invite(
             _ => None,
         })
         .collect();
+    let (held_name, initial_share_connection_details) = match held {
+        Some((name, local_share)) => (Some(name), local_share),
+        None => (None, true),
+    };
+    let display_name = held_name.as_deref().unwrap_or(&hostname);
+    let sharing_note = crate::network_sharing::pairing_sharing_note(display_name);
     ReadInvite {
         fingerprint,
         ways: ways
@@ -195,8 +209,8 @@ fn build_read_invite(
                 }
             })
             .collect(),
-        remote_name: held.clone().unwrap_or_else(|| hostname.clone()),
-        held: held.map(|name| {
+        remote_name: held_name.clone().unwrap_or_else(|| hostname.clone()),
+        held: held_name.map(|name| {
             format!(
                 "This phone is already paired with this server as {name}. Pairing again replaces \
                  that pairing."
@@ -204,6 +218,8 @@ fn build_read_invite(
         }),
         hostname,
         device_name: inner.device.borrow().name.clone(),
+        initial_share_connection_details,
+        sharing_note,
     }
 }
 
@@ -217,6 +233,7 @@ pub(crate) async fn confirm(
     text: &str,
     remote_name: &str,
     device_name: &str,
+    reviewed_network_sharing: Option<bool>,
 ) -> PairingOutcome {
     let mut invite = match shaman_pairing::invite_v2::parse_staged_user_invite_v2(text) {
         Ok(invite) => ParsedInvite::from(invite),
@@ -273,7 +290,15 @@ pub(crate) async fn confirm(
     let _pairing = inner.pairing.lock().await;
     let replaced = held_as(inner, &invite);
     let ways = invite.ways.clone();
-    let remote = match keep_dialling(inner, invite, &remote_name, &device_name).await {
+    let remote = match keep_dialling(
+        inner,
+        invite,
+        &remote_name,
+        &device_name,
+        reviewed_network_sharing,
+    )
+    .await
+    {
         Ok(remote) => remote,
         Err(failure) => {
             // Whatever was shown of it while it was under way goes.
@@ -342,6 +367,7 @@ async fn keep_dialling(
     invite: ParsedInvite,
     remote_name: &str,
     device_name: &str,
+    reviewed_network_sharing: Option<bool>,
 ) -> Result<shaman_protocol::Remote, PairingFailure> {
     let until = tokio::time::Instant::now() + inner.timings.pairing_keeps_dialling;
     loop {
@@ -358,6 +384,7 @@ async fn keep_dialling(
                 Redemption {
                     peer_name: Some(device_name.to_owned()),
                     replacing: true,
+                    reviewed_network_sharing,
                 },
             )
             .await;
@@ -458,8 +485,13 @@ fn read_categorised(inner: &Inner, text: &str) -> CategorisedInviteReading {
         .redeemer
         .records()
         .into_iter()
-        .find(|stored| stored.server_pin == invite.serving_pin)
-        .map(|stored| stored.remote.name);
+        .find(|stored| stored.server_pin == invite.serving_pin && !stored.uncommitted)
+        .map(|stored| {
+            (
+                stored.remote.name,
+                stored.remote.network_sharing.local_share,
+            )
+        });
     let hostname =
         shaman_pairing::invite_v2::shown_invite_hostname(&invite.hostname, &invite.serving_pin);
     CategorisedInviteReading::Readable {

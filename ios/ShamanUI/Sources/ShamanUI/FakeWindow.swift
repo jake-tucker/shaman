@@ -488,7 +488,21 @@
     // MARK: Pairing
 
     public func confirmPairing(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome {
-      let outcome = await fake.pair(invite: invite, remoteName: remoteName, deviceName: deviceName)
+      let outcome = await fake.pair(
+        invite: invite, remoteName: remoteName, deviceName: deviceName, reviewedSharing: nil)
+      if case .paired(let name) = outcome {
+        turn(name)
+        fake.pairedTurned()
+      }
+      return outcome
+    }
+
+    public func confirmPairingReviewed(
+      invite: String, remoteName: String, deviceName: String, shareConnectionDetails: Bool
+    ) async -> PairingOutcome {
+      let outcome = await fake.pair(
+        invite: invite, remoteName: remoteName, deviceName: deviceName,
+        reviewedSharing: shareConnectionDetails)
       if case .paired(let name) = outcome {
         turn(name)
         fake.pairedTurned()

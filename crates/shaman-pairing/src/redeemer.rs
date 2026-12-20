@@ -229,6 +229,40 @@ pub struct Redemption {
     /// taking its name where it asks for it, rather than standing beside
     /// them: a thin Client holds one Remote for each Server.
     pub replacing: bool,
+    /// Explicitly reviewed local network sharing choice for this pairing
+    /// (`Some(true)` = owner reviewed and agreed to share, `Some(false)` =
+    /// owner reviewed and declined sharing, `None` = unreviewed flow that
+    /// stays private for fresh pairings and preserves existing local choice
+    /// on retained re-pairing). Clamped to private whenever the serving server
+    /// does not support network sharing (#1274, #1294).
+    pub reviewed_network_sharing: Option<bool>,
+}
+
+/// Computes the persisted [`NetworkSharingState`] for a newly committed or
+/// re-enrolled pairing, applying an explicitly reviewed choice only when the
+/// serving server supports per-pairing network sharing (#1274, #1294).
+fn apply_redemption_sharing(
+    base: NetworkSharingState,
+    reviewed: Option<bool>,
+    server_protocol_version: u32,
+) -> NetworkSharingState {
+    let mut state = base.retain_local_for_reenrollment();
+    if server_protocol_version < NETWORK_SHARING_SINCE {
+        state.local_share = false;
+        state.local_seq = 0;
+        state.acked_local_seq = 0;
+        state.mark_remote_supported(false);
+        return state;
+    }
+    if let Some(desired) = reviewed {
+        if desired {
+            state.local_share = true;
+            state.local_seq = state.local_seq.max(1);
+        } else if state.local_share {
+            state.set_local_share(false);
+        }
+    }
+    state
 }
 
 /// Shared default Phase 1 Check connectivity concurrency limit for direct
@@ -3783,13 +3817,13 @@ impl Redeemer {
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
-        let mut network_sharing = self
-            .network_sharing_for_pin(invite.server_pin)
-            .map(|state| state.retain_local_for_reenrollment())
-            .unwrap_or_default();
-        if enrolled.protocol_version < NETWORK_SHARING_SINCE {
-            network_sharing.mark_remote_supported(false);
-        }
+        let reviewed_sharing = redemption.reviewed_network_sharing;
+        let network_sharing = apply_redemption_sharing(
+            self.network_sharing_for_pin(invite.server_pin)
+                .unwrap_or_default(),
+            reviewed_sharing,
+            enrolled.protocol_version,
+        );
         let mut remote = Remote {
             name: name.clone(),
             fingerprint: invite.server_pin.to_hex(),
@@ -3858,13 +3892,11 @@ impl Redeemer {
                     && stored.server_pin == invite.server_pin
                     && stored.remote.status != RemoteStatus::Revoked
             }) {
-                stored.remote.network_sharing = stored
-                    .remote
-                    .network_sharing
-                    .retain_local_for_reenrollment();
-                if enrolled.protocol_version < NETWORK_SHARING_SINCE {
-                    stored.remote.network_sharing.mark_remote_supported(false);
-                }
+                stored.remote.network_sharing = apply_redemption_sharing(
+                    stored.remote.network_sharing.clone(),
+                    reviewed_sharing,
+                    enrolled.protocol_version,
+                );
             }
             Ok(())
         });
@@ -4488,7 +4520,8 @@ impl Redeemer {
         name: &str,
         share: bool,
     ) -> std::result::Result<Remote, PairingFailure> {
-        self.change_remotes(|remotes| {
+        let mut any_changed = false;
+        let updated = self.change_remotes(|remotes| {
             let Some(server_pin) = remotes
                 .iter()
                 .find(|stored| !stored.uncommitted && stored.remote.name == name)
@@ -4504,7 +4537,7 @@ impl Redeemer {
                 .iter_mut()
                 .filter(|stored| !stored.uncommitted && stored.server_pin == server_pin)
             {
-                stored.remote.network_sharing.set_local_share(share);
+                any_changed |= stored.remote.network_sharing.set_local_share(share);
                 if stored.remote.name == name {
                     updated = Some(stored.remote.clone());
                 }
@@ -4512,7 +4545,11 @@ impl Redeemer {
             updated.ok_or_else(|| {
                 PairingFailure::new(SessionErrorCode::RemoteNotFound, "Remote not found")
             })
-        })
+        })?;
+        if any_changed {
+            self.note_pairing_change();
+        }
+        Ok(updated)
     }
 
     /// Returns the persisted per-directed-pairing network sharing state for
@@ -7302,6 +7339,7 @@ mod tests {
             Redemption {
                 peer_name: Some("Pocket".to_owned()),
                 replacing: true,
+                ..Default::default()
             },
         )
     }
@@ -10061,6 +10099,7 @@ mod tests {
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -10121,6 +10160,7 @@ mod tests {
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -10156,6 +10196,7 @@ mod tests {
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -10209,6 +10250,7 @@ mod tests {
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -10288,6 +10330,7 @@ mod tests {
                 Redemption {
                     peer_name: Some("peer-a".to_owned()),
                     replacing: false,
+                    ..Default::default()
                 },
             ),
             redeemer_b.redeem_as(
@@ -10301,6 +10344,7 @@ mod tests {
                 Redemption {
                     peer_name: Some("peer-b".to_owned()),
                     replacing: false,
+                    ..Default::default()
                 },
             ),
         );
@@ -10390,6 +10434,7 @@ mod tests {
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await

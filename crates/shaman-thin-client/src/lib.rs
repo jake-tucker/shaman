@@ -46,6 +46,7 @@ mod lan_discovery;
 mod listing;
 mod mermaid;
 mod models;
+mod network_sharing;
 mod notices;
 mod pairing;
 mod picker;
@@ -100,6 +101,9 @@ pub use mermaid::{
 pub use models::{
     ModelOptionChoiceRow, ModelOptionControl, ModelOptionRow, ModelRow, ModelSection,
     ModelSelector, ModelSheet, ModelTile,
+};
+pub use network_sharing::{
+    EffectiveSharingKind, NetworkSharingExpansionReview, NetworkSharingInfo,
 };
 pub use notices::Notice;
 pub use pairing::{InviteReading, OfferedWay, PairingOutcome, ReadInvite, ScanWords, TryInstead};
@@ -696,6 +700,87 @@ impl ThinClient {
             .await?
     }
 
+    /// Builds the expansion review for enabling connection sharing on one or
+    /// more paired servers identified by `remotes` (fingerprints or names).
+    /// Purely local: never dials or fetches another machine's reader list
+    /// (#1274, #1294).
+    pub fn review_network_sharing_expansion(
+        &self,
+        remotes: Vec<String>,
+    ) -> NetworkSharingExpansionReview {
+        let held = self.inner.remotes.held();
+        network_sharing::review_expansion(&held, &remotes)
+    }
+
+    /// Sets this phone's local network sharing choice for `remote` (by
+    /// fingerprint or name). Persists immediately offline without dialling,
+    /// without adding viewing demand, and without resuming a paused server;
+    /// if an authenticated connection is already open, synchronises over the
+    /// existing standing carrier (#1274, #1291, #1294).
+    pub async fn set_network_sharing(&self, remote: String, share: bool) -> Result<(), ActError> {
+        let inner = self.inner.clone();
+        self.run(async move {
+            let stored = inner.held_remote(&remote).ok_or_else(remotes::gone)?;
+            inner
+                .redeemer
+                .set_remote_network_sharing(&stored.remote.name, share)
+                .map_err(|failure| ActError::Refused {
+                    message: failure.message,
+                })?;
+            inner.remotes.refresh();
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Applies this phone's local network sharing choice in bulk across
+    /// `remotes` (fingerprints or names). When `share` is `true`, skips
+    /// paused servers, servers that need an update, and servers already
+    /// sharing locally. When `share` is `false`, withdraws immediately without
+    /// confirmation for every selected server currently sharing locally. Never
+    /// dials, never resumes paused servers, and never adds viewing demand
+    /// (#1274, #1294).
+    pub async fn set_network_sharing_bulk(
+        &self,
+        remotes: Vec<String>,
+        share: bool,
+    ) -> Result<(), ActError> {
+        let inner = self.inner.clone();
+        self.run(async move {
+            let held = inner.remotes.held();
+            let mut seen = std::collections::HashSet::new();
+            for key in remotes {
+                let Some(stored) = held
+                    .iter()
+                    .find(|s| s.remote.fingerprint == key || s.remote.name == key)
+                else {
+                    continue;
+                };
+                if !seen.insert(stored.remote.fingerprint.clone()) {
+                    continue;
+                }
+                let info = NetworkSharingInfo::of(&stored.remote);
+                let apply = if share {
+                    info.eligible_for_bulk_enable
+                } else {
+                    info.local_share
+                };
+                if !apply {
+                    continue;
+                }
+                inner
+                    .redeemer
+                    .set_remote_network_sharing(&stored.remote.name, share)
+                    .map_err(|failure| ActError::Refused {
+                        message: failure.message,
+                    })?;
+            }
+            inner.remotes.refresh();
+            Ok(())
+        })
+        .await?
+    }
+
     /// Removes the Remote a row of the Servers section hands back, ending
     /// its Pairing: the Remote is asked to withdraw this phone's Peer, and
     /// one that does not answer within a moment is forgotten here all the
@@ -1102,6 +1187,19 @@ impl ThinClient {
                 }
                 inner.remotes.refresh();
                 seen = now;
+            }
+        });
+        // Refresh `Servers` whenever `Redeemer` persists a Remote record change
+        // (such as a network sharing acknowledgement or remote sharing choice
+        // synced over a standing carrier).
+        let mut listing_changed = inner.redeemer.listing_changes();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while listing_changed.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                inner.remotes.refresh();
             }
         });
         // Refresh passive connection details and redacted history in `Servers`

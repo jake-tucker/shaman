@@ -180,6 +180,18 @@ public final class LiveCore: DeviceCore {
   public func removeRemote(_ remote: String) async throws(ActError) {
     try await acted { try await client.removeRemote(remote: remote) }
   }
+
+  public func reviewNetworkSharingExpansion(_ remotes: [String]) -> NetworkSharingExpansionReview {
+    client.reviewNetworkSharingExpansion(remotes: remotes)
+  }
+
+  public func setNetworkSharing(_ remote: String, share: Bool) async throws(ActError) {
+    try await acted { try await client.setNetworkSharing(remote: remote, share: share) }
+  }
+
+  public func setNetworkSharingBulk(_ remotes: [String], share: Bool) async throws(ActError) {
+    try await acted { try await client.setNetworkSharingBulk(remotes: remotes, share: share) }
+  }
 }
 
 /// A window's half of the core itself, a Client of its own over the device's.
@@ -323,6 +335,14 @@ final class LiveWindow: WindowCore {
 
   public func confirmPairing(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome {
     await window.confirmPairing(invite: invite, remoteName: remoteName, deviceName: deviceName)
+  }
+
+  public func confirmPairingReviewed(
+    invite: String, remoteName: String, deviceName: String, shareConnectionDetails: Bool
+  ) async -> PairingOutcome {
+    await window.confirmPairingReviewed(
+      invite: invite, remoteName: remoteName, deviceName: deviceName,
+      shareConnectionDetails: shareConnectionDetails)
   }
 }
 

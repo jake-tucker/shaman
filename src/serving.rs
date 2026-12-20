@@ -10308,6 +10308,7 @@ mod tests {
                 crate::pairing::Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -10364,6 +10365,7 @@ mod tests {
                 crate::pairing::Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             ),
             peer_b.redeemer().redeem_invite(RedeemInviteRequest {

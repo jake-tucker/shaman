@@ -76,7 +76,11 @@ public struct DeviceScreen: View {
             dismiss()
           }
         case .serverDetails(let remote):
-          ServerDetailsScreen(remote: remote, device: core.device)
+          ServerDetailsScreen(remote: remote, device: core.device) {
+            path.append(.networkSharing)
+          }
+        case .networkSharing:
+          NetworkSharingScreen(device: core.device)
         }
       }
       .navigationTitle("Servers & device")
@@ -164,6 +168,16 @@ public struct DeviceScreen: View {
               .foregroundStyle(.orange)
               .accessibilityIdentifier("server.\(remote.name).accessRemedy")
           }
+          Text(verbatim: remote.networkSharing.statusLine)
+            .font(.footnote)
+            .foregroundStyle(sharingStatusColor(remote.networkSharing.effective))
+            .accessibilityIdentifier("server.\(remote.name).sharing")
+          if let warning = remote.networkSharing.pendingWithdrawalWarning {
+            Text(verbatim: warning)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+              .accessibilityIdentifier("server.\(remote.name).sharingWarning")
+          }
           if let diagnostic = remote.connection.diagnosticNote {
             Text(diagnostic)
               .font(.footnote)
@@ -220,6 +234,12 @@ public struct DeviceScreen: View {
           Button("Remove", role: .destructive) { model.removingRemote = remote }
             .accessibilityIdentifier("server.\(remote.name).remove")
         }
+      }
+      if !remotes.isEmpty {
+        NavigationLink(value: DeviceRoute.networkSharing) {
+          Label("Network sharing", systemImage: "network")
+        }
+        .accessibilityIdentifier("servers.networkSharing")
       }
       NavigationLink(value: DeviceRoute.pairAnother) {
         Label("Pair another server", systemImage: "plus")
@@ -384,10 +404,25 @@ public struct DeviceScreen: View {
   }
 }
 
-/// Passive connection details, bounded redacted history, and saved identity details for a paired server.
+/// Passive connection details, bounded redacted history, network sharing controls, and saved identity details for a
+/// paired server.
 struct ServerDetailsScreen: View {
-  let remote: ServerRow
+  let initialRemote: ServerRow
   let device: any DeviceCore
+  let manageNetworkSharing: () -> Void
+  @State private var liveRemote: ServerRow?
+  @State private var pendingReview: PendingExpansionReview?
+  @State private var failure: String?
+
+  init(remote: ServerRow, device: any DeviceCore, manageNetworkSharing: @escaping () -> Void = {}) {
+    self.initialRemote = remote
+    self.device = device
+    self.manageNetworkSharing = manageNetworkSharing
+  }
+
+  private var remote: ServerRow {
+    liveRemote ?? initialRemote
+  }
 
   var body: some View {
     Form {
@@ -424,6 +459,45 @@ struct ServerDetailsScreen: View {
             .foregroundStyle(.orange)
             .accessibilityIdentifier("server.details.diagnostic")
         }
+      }
+      Section("Network sharing") {
+        Text(verbatim: remote.networkSharing.networkReadLabel)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("server.details.networkRead")
+        Text(verbatim: remote.networkSharing.localLabel)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("server.details.localSharing")
+        Text(verbatim: remote.networkSharing.statusLine)
+          .font(.footnote)
+          .foregroundStyle(sharingStatusColor(remote.networkSharing.effective))
+          .accessibilityIdentifier("server.details.effectiveSharing")
+        if let warning = remote.networkSharing.pendingWithdrawalWarning {
+          Text(verbatim: warning)
+            .font(.footnote)
+            .foregroundStyle(.orange)
+            .accessibilityIdentifier("server.details.sharingWarning")
+        }
+        if remote.networkSharing.localShare {
+          Button(remote.networkSharing.toggleLabel, role: .destructive) {
+            Task { await withdrawSharing() }
+          }
+          .accessibilityLabel(remote.networkSharing.toggleA11yLabel)
+          .accessibilityIdentifier("server.details.sharingToggle")
+        } else {
+          Button(remote.networkSharing.toggleLabel) {
+            let review = device.reviewNetworkSharingExpansion([remote.remote])
+            if !review.eligibleRemotes.isEmpty {
+              pendingReview = PendingExpansionReview(review: review)
+            }
+          }
+          .disabled(remote.networkSharing.effective == .otherNeedsUpdate)
+          .accessibilityLabel(remote.networkSharing.toggleA11yLabel)
+          .accessibilityIdentifier("server.details.sharingToggle")
+        }
+        Button("Manage network sharing", action: manageNetworkSharing)
+          .accessibilityIdentifier("server.details.manageNetworkSharing")
       }
       Section("Recent history") {
         if remote.connection.historyLines.isEmpty {
@@ -483,6 +557,43 @@ struct ServerDetailsScreen: View {
     }
     .navigationTitle(remote.name)
     .navigationBarTitleDisplayMode(.inline)
+    .safeAreaInset(edge: .top) {
+      if let failure {
+        Banner(text: failure)
+      }
+    }
+    .task {
+      for await servers in device.servers() {
+        if let updated = servers.remotes.first(where: { $0.remote == initialRemote.remote }) {
+          liveRemote = updated
+        }
+      }
+    }
+    .sheet(item: $pendingReview) { pending in
+      NetworkSharingReviewSheet(review: pending.review) {
+        await enableSharing()
+      }
+    }
+  }
+
+  private func enableSharing() async -> Bool {
+    do {
+      try await device.setNetworkSharing(remote.remote, share: true)
+      failure = nil
+      return true
+    } catch {
+      failure = error.message
+      return false
+    }
+  }
+
+  private func withdrawSharing() async {
+    do {
+      try await device.setNetworkSharing(remote.remote, share: false)
+      failure = nil
+    } catch {
+      failure = error.message
+    }
   }
 }
 
@@ -496,6 +607,8 @@ private enum DeviceRoute: Hashable {
   case confirm(String)
   /// Viewing saved identity details of a paired server.
   case serverDetails(ServerRow)
+  /// Managing per-directed-pairing network sharing across paired servers.
+  case networkSharing
 }
 
 /// What the sheet of Servers, Relays and This device holds while it is up.

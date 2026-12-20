@@ -129,6 +129,7 @@
     /// relay alone, and pairs only once the phone is logged in there.
     public static let invite = "shaman-v2-fake-workstation"
 
+    private let scenario: Scenario
     private let device: Mutex<ThisDevice>
     private let held: Mutex<[ServerRow]>
     private let deviceListeners = Listeners<ThisDevice>()
@@ -210,6 +211,7 @@
     /// The fake beginning as `scenario` says, its relay confirming a login after `loginConfirmsAfter` where given, and
     /// keeping its drafts in the file `keepingDraftsIn` names from one run to the next, where one is named.
     public init(_ scenario: Scenario, loginConfirmsAfter: Duration? = nil, keepingDraftsIn drafts: URL? = nil) {
+      self.scenario = scenario
       acts = FakeActs(keepingDraftsIn: drafts)
       device = Mutex(Self.device(in: scenario))
       // The laptop is too old to say, as it is to say which Agent a new Session would get, but where it limits the phone.
@@ -1060,6 +1062,7 @@
         if checked.contains(held.remote) {
           row.connection.lastCheckAge = "just now"
         }
+        row.networkSharing = self.networkSharingInfo(for: row, accessSummary: accessSummary)
         if relayed.contains(held.name) {
           row.ways.append(Self.relayWay(standings[Self.relay]))
         }
@@ -1243,7 +1246,10 @@
     }
 
     private func fakeReadInvite(_ invite: String) -> InviteReading {
-      let heldAs = held.withLock { $0.first { $0.fingerprint == Self.fingerprint }?.name }
+      let heldRow = held.withLock { $0.first { $0.fingerprint == Self.fingerprint } }
+      let heldAs = heldRow?.name
+      let existingShare = heldRow.map { fakeSharingState(for: $0.remote).localShare } ?? true
+      let displayName = heldAs ?? "workstation"
       let loggedIn = relayStandings.withLock { $0[Self.relay] }.map { if case .loggedIn = $0 { true } else { false } }
       let relayWay = OfferedWay(
         address: "Relay \(Self.relay)", note: loggedIn == true ? nil : "login needed",
@@ -1253,20 +1259,29 @@
         OfferedWay(address: "100.64.0.7:7791", note: nil, login: nil),
         OfferedWay(address: "[fe80::1c2b:3a4d:5e6f:7a8b%7]:7791", note: "not dialled from a phone", login: nil),
       ]
+      let sharingNote =
+        "Lets \(displayName) disclose this directed pairing — including machine names, full identity fingerprints, "
+        + "pairing direction, connection state, and path changes — to its current and future authorised viewers if "
+        + "both sides agree. This phone does not serve and never fetches \(displayName)’s reader list. If "
+        + "\(displayName) needs an update to support network sharing, this pairing stays private."
       return .readable(
         invite: ReadInvite(
           hostname: "workstation", fingerprint: Self.fingerprint,
           ways: invite.contains("relayonly")
             ? [relayWay] : invite.contains("relay") ? direct + [relayWay] : direct,
-          remoteName: heldAs ?? "workstation",
+          remoteName: displayName,
           held: heldAs.map {
             "This phone is already paired with this server as \($0). Pairing again replaces that pairing."
           },
-          deviceName: device.withLock { $0.name }))
+          deviceName: device.withLock { $0.name },
+          initialShareConnectionDetails: existingShare,
+          sharingNote: sharingNote))
     }
 
     /// Pairs with the Server `invite` is from, as a window's `confirmPairing` asks, which turns that window toward it.
-    func pair(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome {
+    func pair(
+      invite: String, remoteName: String, deviceName: String, reviewedSharing: Bool?
+    ) async -> PairingOutcome {
       try? await Task.sleep(for: .milliseconds(300))
       if invite.contains("dead") {
         return .failed(message: "Invite has expired", again: .scanAgain)
@@ -1297,6 +1312,14 @@
       held.withLock { held in
         held.removeAll { $0.fingerprint == Self.fingerprint }
         held.append(Self.workstation(named: remoteName))
+      }
+      if let reviewedSharing {
+        fakeSharing.withLock { state in
+          var entry = state[Self.fingerprint] ?? FakeSharingState()
+          entry.localShare = reviewedSharing
+          entry.pendingWithdrawal = false
+          state[Self.fingerprint] = entry
+        }
       }
       relayed.withLock { $0 = invite.contains("relay") ? [remoteName] : [] }
       turn(remoteName)
@@ -1377,6 +1400,160 @@
         throw .Gone(message: "This phone is no longer paired with that server")
       }
       forget(row, removedThere: false)
+    }
+
+    private struct FakeSharingState: Sendable {
+      var localShare = false
+      var remoteShare = true
+      var pendingWithdrawal = false
+    }
+
+    private let fakeSharing = Mutex<[String: FakeSharingState]>([:])
+
+    private func fakeSharingState(for remote: String) -> FakeSharingState {
+      fakeSharing.withLock { $0[remote] ?? FakeSharingState() }
+    }
+
+    private func networkSharingInfo(for row: ServerRow, accessSummary: String?) -> NetworkSharingInfo {
+      let paused = accessSummary == "Paused"
+      let needsUpdate = scenario == .releases && row.name == "homelab"
+      let state = fakeSharingState(for: row.remote)
+      let networkReadAllowed = !paused && accessSummary != "Observe" && !needsUpdate
+      let networkReadLabel =
+        paused ? "Network read: paused" : networkReadAllowed ? "Network read: allowed" : "Network read: off"
+      let effective: EffectiveSharingKind =
+        if paused {
+          .paused
+        } else if needsUpdate {
+          .otherNeedsUpdate
+        } else if !state.localShare {
+          .privateLocal
+        } else if state.remoteShare {
+          .shared
+        } else {
+          .privateRemote
+        }
+      let effectiveLabel: String =
+        switch effective {
+        case .shared: "Shared"
+        case .paused: "Paused"
+        case .otherNeedsUpdate: "Update \(row.name)"
+        case .privateLocal: "Private on this machine"
+        case .privateRemote: "Private on \(row.name)"
+        case .waitingForOther: "Waiting for \(row.name)"
+        }
+      let warning: String? =
+        (!state.localShare && state.pendingWithdrawal)
+        ? "\(row.name) may still share this pairing until it receives your change."
+        : nil
+      let eligibleForBulkEnable = !paused && !needsUpdate && !state.localShare
+      return NetworkSharingInfo(
+        networkReadLabel: networkReadLabel,
+        networkReadAllowed: networkReadAllowed,
+        localShare: state.localShare,
+        localLabel: state.localShare ? "Local sharing: on" : "Local sharing: off",
+        effective: effective,
+        effectiveLabel: effectiveLabel,
+        statusLine: "Connection sharing: \(effectiveLabel)",
+        pendingWithdrawalWarning: warning,
+        eligibleForBulkEnable: eligibleForBulkEnable,
+        toggleLabel: state.localShare ? "Stop sharing" : "Share connection details",
+        toggleA11yLabel: state.localShare
+          ? "Stop sharing connection details for \(row.name)"
+          : "Share connection details for \(row.name)")
+    }
+
+    public func reviewNetworkSharingExpansion(_ remotes: [String]) -> NetworkSharingExpansionReview {
+      let current = currentServers().remotes
+      let isBulk = remotes.count > 1
+      var eligibleNames: [String] = []
+      var eligibleRemotes: [String] = []
+      var excluded: [String] = []
+      for key in remotes {
+        guard let row = current.first(where: { $0.remote == key || $0.name == key }) else { continue }
+        guard !eligibleRemotes.contains(row.remote) else { continue }
+        if row.networkSharing.localShare {
+          if isBulk { excluded.append("\(row.name) (already sharing)") }
+          continue
+        }
+        if row.networkSharing.effective == .otherNeedsUpdate {
+          excluded.append("\(row.name) (update required)")
+          continue
+        }
+        if isBulk && row.networkSharing.effective == .paused {
+          excluded.append("\(row.name) (paused)")
+          continue
+        }
+        eligibleNames.append(row.name)
+        eligibleRemotes.append(row.remote)
+      }
+      let excludedNote: String? =
+        excluded.isEmpty
+        ? nil
+        : "Skipped: \(excluded.joined(separator: ", ")). Paused pairings and servers that need an update are not "
+          + "enabled in bulk."
+      let localReadersSummary = "This phone does not serve, so it has no local authorised readers."
+      let explanation: String =
+        if eligibleNames.count == 1 {
+          "Sharing lets either endpoint disclose this directed pairing — including machine names, full identity "
+            + "fingerprints, pairing direction, connection state, and path changes — to its authorised viewers, "
+            + "including \(eligibleNames[0])’s viewers and future authorised viewers on either machine. This machine "
+            + "does not fetch \(eligibleNames[0])’s reader list. Credentials, session content and activity, grants, "
+            + "and administration are never included."
+        } else {
+          "Sharing lets each selected server disclose its directed pairing with this phone — including machine names, "
+            + "full identity fingerprints, pairing direction, connection state, and path changes — to its current and "
+            + "future authorised viewers. This phone does not fetch another machine’s reader list. Credentials, "
+            + "session content and activity, grants, and administration are never included."
+        }
+      let confirmLabel =
+        eligibleNames.count == 1
+        ? "I understand this pairing may be shared with current and future authorised viewers"
+        : "I understand these pairings may be shared with current and future authorised viewers"
+      return NetworkSharingExpansionReview(
+        heading: "Review connection sharing",
+        eligibleNames: eligibleNames,
+        eligibleRemotes: eligibleRemotes,
+        excludedNote: excludedNote,
+        localReadersSummary: localReadersSummary,
+        explanation: explanation,
+        confirmLabel: confirmLabel,
+        enableLabel: "Share connection details")
+    }
+
+    public func setNetworkSharing(_ remote: String, share: Bool) async throws(ActError) {
+      let current = currentServers().remotes
+      guard let row = current.first(where: { $0.remote == remote || $0.name == remote }) else {
+        throw .Gone(message: "This phone is no longer paired with that server")
+      }
+      let isOffline = scenario == .offline || (scenario == .unreachable && row.name == "homelab")
+      fakeSharing.withLock { state in
+        var entry = state[row.remote] ?? FakeSharingState()
+        let changed = entry.localShare != share
+        entry.localShare = share
+        entry.pendingWithdrawal = !share && changed && isOffline
+        state[row.remote] = entry
+      }
+      tellServers()
+    }
+
+    public func setNetworkSharingBulk(_ remotes: [String], share: Bool) async throws(ActError) {
+      let current = currentServers().remotes
+      var seen: Set<String> = []
+      for key in remotes {
+        guard let row = current.first(where: { $0.remote == key || $0.name == key }) else { continue }
+        guard seen.insert(row.remote).inserted else { continue }
+        let apply = share ? row.networkSharing.eligibleForBulkEnable : row.networkSharing.localShare
+        guard apply else { continue }
+        let isOffline = scenario == .offline || (scenario == .unreachable && row.name == "homelab")
+        fakeSharing.withLock { state in
+          var entry = state[row.remote] ?? FakeSharingState()
+          entry.localShare = share
+          entry.pendingWithdrawal = !share && isOffline
+          state[row.remote] = entry
+        }
+      }
+      tellServers()
     }
 
     /// Forgets the Remote `row`, as its Pairing ended, by this phone's user removing it or, where `removedThere`, by
@@ -1463,6 +1640,21 @@
         redactedHistoryCopy: "Shaman connectivity history (redacted)\n\(copyBody)")
     }
 
+    private static func defaultNetworkSharing(named name: String) -> NetworkSharingInfo {
+      NetworkSharingInfo(
+        networkReadLabel: "Network read: allowed",
+        networkReadAllowed: true,
+        localShare: false,
+        localLabel: "Local sharing: off",
+        effective: .privateLocal,
+        effectiveLabel: "Private on this machine",
+        statusLine: "Connection sharing: Private on this machine",
+        pendingWithdrawalWarning: nil,
+        eligibleForBulkEnable: true,
+        toggleLabel: "Share connection details",
+        toggleA11yLabel: "Share connection details for \(name)")
+    }
+
     private static func workstation(named name: String) -> ServerRow {
       ServerRow(
         remote: fingerprint, name: name, fingerprint: fingerprint, access: "Full", accessRemedy: nil,
@@ -1473,7 +1665,8 @@
         ], removal: removal(of: name),
         identityAlgorithm: "ML-DSA-87",
         identityStorageClaim: "This machine reports keeping its key in hardware.",
-        identityUnknown: false)
+        identityUnknown: false,
+        networkSharing: defaultNetworkSharing(named: name))
     }
 
     /// What removing the Remote `name` asks, as the core says it.
@@ -1491,7 +1684,8 @@
       removal: removal(of: "scratch"),
       identityAlgorithm: "P-256 with ML-DSA-65",
       identityStorageClaim: "This machine reports splitting its key between hardware and software.",
-      identityUnknown: false)
+      identityUnknown: false,
+      networkSharing: defaultNetworkSharing(named: "scratch"))
 
     private static let laptop = ServerRow(
       remote: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", name: "laptop",
@@ -1501,7 +1695,8 @@
       removal: removal(of: "laptop"),
       identityAlgorithm: "ML-DSA-87",
       identityStorageClaim: "This machine reports keeping its key in hardware.",
-      identityUnknown: false)
+      identityUnknown: false,
+      networkSharing: defaultNetworkSharing(named: "laptop"))
 
     private static let homelab = ServerRow(
       remote: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", name: "homelab",
@@ -1511,7 +1706,8 @@
       removal: removal(of: "homelab"),
       identityAlgorithm: "ML-DSA-87",
       identityStorageClaim: "This machine reports keeping its key in software.",
-      identityUnknown: false)
+      identityUnknown: false,
+      networkSharing: defaultNetworkSharing(named: "homelab"))
 
     private static func device(in scenario: Scenario) -> ThisDevice {
       let note =

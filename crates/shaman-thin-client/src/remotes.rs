@@ -37,6 +37,7 @@ use tokio::sync::watch;
 
 use crate::{
     device::RememberedWorkspace,
+    network_sharing::NetworkSharingInfo,
     relays::{self, LoginOffer, RelayRow, Relays, Standing},
 };
 
@@ -189,6 +190,9 @@ pub struct ServerRow {
     /// True when the saved identity uses an unrecognised format, strategy, or
     /// algorithm.
     pub identity_unknown: bool,
+    /// Granted `network:read` access, local sharing choice, confirmed
+    /// effective status, and any pending offline withdrawal warning (#1294).
+    pub network_sharing: NetworkSharingInfo,
 }
 
 /// One way of a Remote, and how it stood when it was last asked.
@@ -1217,6 +1221,7 @@ fn row(
             }
         }),
         identity_unknown: saved_identity.is_some_and(|details| details.unknown),
+        network_sharing: NetworkSharingInfo::of(remote),
     }
 }
 
