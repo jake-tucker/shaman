@@ -523,6 +523,9 @@ pub(super) struct SentPacket {
     pub(super) size: u16,
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
+    /// Whether this packet is eligible for the rolling 30 s sending-path loss
+    /// window (ack-eliciting, non-MTUD probe, non-probe-only; `#1252`, `#1282`).
+    pub(super) loss_eligible: bool,
     /// The largest packet number acknowledged by this packet
     pub(super) largest_acked: FxHashMap<PathId, u64>,
     /// Data which needs to be retransmitted in case the packet is lost.
@@ -542,6 +545,9 @@ pub(super) struct SentPacket {
 pub(super) struct LostPacket {
     /// The time the packet was sent.
     pub(super) time_sent: Instant,
+    /// Whether this packet was counted in the rolling 30 s sending-path loss
+    /// window (`#1252`, `#1282`).
+    pub(super) loss_eligible: bool,
 }
 
 /// Retransmittable data queue.

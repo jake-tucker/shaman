@@ -60,3 +60,105 @@ pub use tls::{
     ShamanQuicTlsSession, validate_client_rustls_config, validate_server_rustls_config,
 };
 pub mod packet;
+
+#[cfg(all(test, feature = "test-support"))]
+mod performance_tests {
+    use std::time::Duration;
+
+    use shaman_identity::{IdentityKind, IdentitySigner, testing::deterministic_signer};
+
+    use crate::{H3Limits, MultipathConfig, testing::MultipathTestEndpoints};
+
+    #[tokio::test]
+    async fn quic_path_stats_exposes_real_smoothed_rtt_and_excludes_probe_only_traffic() {
+        let server_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x71; 32]);
+        let client_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x72; 32]);
+        let endpoints = MultipathTestEndpoints::bind(
+            &server_signer,
+            &client_signer,
+            &MultipathConfig::default(),
+            H3Limits::default(),
+        )
+        .expect("bind loopback endpoints");
+        let server_addr = endpoints.server_addr().expect("server addr");
+        let pair = endpoints
+            .establish(server_addr, Duration::from_secs(5))
+            .await
+            .expect("establish loopback QUIC pair");
+
+        // Send one small application stream to ensure 1-RTT traffic + ACK exchange.
+        let mut send = pair.client_conn.open_uni().await.expect("open uni stream");
+        send.write_all(b"hello-performance-check")
+            .await
+            .expect("write stream");
+        send.finish().expect("finish stream");
+        let mut recv = pair
+            .server_conn
+            .accept_uni()
+            .await
+            .expect("accept uni stream");
+        let _ = recv.read_to_end(1024).await.expect("read stream");
+
+        let stats = pair
+            .client_conn
+            .path_stats(noq::PathId::ZERO)
+            .expect("primary path stats present");
+        assert!(
+            stats.smoothed_rtt.is_some(),
+            "established QUIC path after ACK must expose real smoothed_rtt"
+        );
+        assert!(
+            stats.rtt_sample_at.is_some(),
+            "established QUIC path after ACK must expose rtt_sample_at"
+        );
+        assert!(
+            stats.udp_tx.bytes > 0 && stats.udp_rx.bytes > 0,
+            "QUIC path must expose real transport byte counters: tx={} rx={}",
+            stats.udp_tx.bytes,
+            stats.udp_rx.bytes
+        );
+        assert!(
+            stats.eligible_sent_packets_30s > 0
+                && stats.eligible_sent_packets_30s < shaman_protocol::MIN_ELIGIBLE_LOSS_PACKETS,
+            "small exchange must stay below 100 eligible packets (Insufficient traffic): sent={}",
+            stats.eligible_sent_packets_30s
+        );
+        assert_eq!(
+            shaman_protocol::PathLossReading::from_quic_window(
+                stats.eligible_sent_packets_30s,
+                stats.eligible_lost_packets_30s
+            ),
+            shaman_protocol::PathLossReading::InsufficientTraffic {
+                eligible_sent_packets: stats.eligible_sent_packets_30s
+            }
+        );
+
+        // Sending an on-path PATH_CHALLENGE probe must NOT inflate eligible_sent_packets_30s.
+        let before_eligible = stats.eligible_sent_packets_30s;
+        let before_tx_bytes = stats.udp_tx.bytes;
+        let path0 = pair
+            .client_conn
+            .path(noq::PathId::ZERO)
+            .expect("primary path handle");
+        let _ = path0.probe();
+        let _ = path0.ping();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let after_probe = pair
+            .client_conn
+            .path_stats(noq::PathId::ZERO)
+            .expect("primary path stats after probe");
+        assert!(
+            after_probe.udp_tx.bytes > before_tx_bytes,
+            "PATH_CHALLENGE probe should transmit UDP bytes"
+        );
+        assert_eq!(
+            after_probe.eligible_sent_packets_30s, before_eligible,
+            "PATH_CHALLENGE probe must be excluded from eligible loss window count"
+        );
+
+        pair.client_conn.close(0u32.into(), b"done");
+        pair.server_conn.close(0u32.into(), b"done");
+    }
+}

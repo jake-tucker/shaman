@@ -32,7 +32,7 @@ use shaman_protocol::{
     LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
     LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant, RedactedHistoryEntry, Remote,
     RemoteConnectivitySnapshot, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
-    ServingPathKind, SessionTimestamp, Way,
+    ServingPathKind, SessionTimestamp, TrafficRateReading, TrafficRateSampler, Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -787,6 +787,7 @@ pub(crate) struct LocalNetworkEvidence<'a> {
     pub(crate) discovery_elapsed_ms: u64,
     pub(crate) local_group_labels: &'a HashMap<String, String>,
     pub(crate) remote_topology: &'a RemoteNetworkTopologySnapshot,
+    pub(crate) traffic_sampler: &'a TrafficRateSampler,
 }
 
 /// Coherent local snapshot of this machine's pairings, read passively from existing state.
@@ -796,6 +797,7 @@ pub(crate) struct NetworkMapSnapshot {
     pub(crate) machines: Vec<MachineNode>,
     pub(crate) evidence: EvidenceStanding,
     pub(crate) connectivity_stream_stale: bool,
+    pub(crate) connection_traffic: HashMap<String, TrafficRateReading>,
     pub(crate) discovery_standing: LocalDiscoveryStanding,
     pub(crate) discovery_browse_generation: u64,
     pub(crate) discovery_correlation_support: LocalDiscoveryPlatformSupport,
@@ -1001,6 +1003,15 @@ impl NetworkMapSnapshot {
             &machines,
             evidence.remote_topology,
         );
+        let mut connection_traffic = HashMap::new();
+        if !connectivity_stream_stale {
+            for conn in live_connections {
+                connection_traffic.insert(
+                    conn.connection_id.clone(),
+                    evidence.traffic_sampler.reading_for(&conn.connection_id),
+                );
+            }
+        }
 
         Self {
             this_machine: LocalMachineNode {
@@ -1010,6 +1021,7 @@ impl NetworkMapSnapshot {
             machines,
             evidence: evidence.standing,
             connectivity_stream_stale,
+            connection_traffic,
             discovery_standing: evidence.local_discovery.standing,
             discovery_browse_generation: evidence.local_discovery.browse_generation,
             discovery_correlation_support: evidence.local_discovery.correlation_support,
@@ -1037,6 +1049,13 @@ impl NetworkMapSnapshot {
                 && r.direction == direction
                 && r.peer_fingerprint == peer_fingerprint
         })
+    }
+
+    pub(crate) fn traffic_rate(&self, connection_id: &str) -> TrafficRateReading {
+        self.connection_traffic
+            .get(connection_id)
+            .copied()
+            .unwrap_or(TrafficRateReading::Unavailable)
     }
 
     pub(crate) fn discovery_group(&self, group_id: &str) -> Option<&DiscoveryGroupNode> {
@@ -1912,6 +1931,10 @@ pub(crate) struct NetworkMapWindow {
     /// Selected event sequence inside "Recent changes" to explain in detail
     /// while the graph stays live (`#1253`, `#1281`).
     pub(crate) selected_history_sequence: Option<u64>,
+    /// Whether expanded local performance details (traffic rates and estimated
+    /// QUIC packet loss) are expanded in this window's connection inspector
+    /// (`#1252`, `#1282`).
+    pub(crate) performance_details_open: bool,
 }
 
 impl Default for NetworkMapWindow {
@@ -1940,6 +1963,7 @@ impl Default for NetworkMapWindow {
             ended_connection: None,
             recent_changes_expanded: false,
             selected_history_sequence: None,
+            performance_details_open: false,
         }
     }
 }
@@ -3364,15 +3388,17 @@ fn advance_connection_ages(
     if elapsed_ms == 0 {
         return conn;
     }
-    if let Some(primary) = &mut conn.primary
-        && let Some(age) = &mut primary.last_response_age_ms
-    {
-        *age = age.saturating_add(elapsed_ms);
+    if let Some(primary) = &mut conn.primary {
+        if let Some(age) = &mut primary.last_response_age_ms {
+            *age = age.saturating_add(elapsed_ms);
+        }
+        primary.latency.advance_age_ms(elapsed_ms);
     }
     for backup in &mut conn.backups {
         if let Some(age) = &mut backup.last_validation_age_ms {
             *age = age.saturating_add(elapsed_ms);
         }
+        backup.latency.advance_age_ms(elapsed_ms);
     }
     conn
 }

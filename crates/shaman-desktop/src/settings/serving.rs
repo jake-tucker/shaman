@@ -429,6 +429,8 @@ impl Window {
                 .insert(peer.peer_id, peer.history);
         }
         self.settings.serving.passive_diagnostics_loaded = true;
+        self.network_map
+            .sample_traffic_rates(clock, &self.settings.serving.live_connections);
         self.reconcile_network_map();
     }
 
@@ -466,6 +468,8 @@ impl Window {
                 .insert(remote.remote.clone(), remote);
         }
         self.settings.serving.passive_diagnostics_loaded = true;
+        self.network_map
+            .sample_traffic_rates(clock, &self.settings.serving.live_connections);
         self.reconcile_network_map();
     }
 
@@ -505,6 +509,7 @@ impl Window {
     /// replies from before the drop are rejected (`#1278`, `#1280`).
     pub(crate) fn land_local_connectivity_stream_lost(&mut self) {
         self.network_map.clear_selected_connection_continuity();
+        self.network_map.invalidate_traffic_rates();
         self.settings
             .serving
             .withdraw_live_connectivity_preserving_floor();

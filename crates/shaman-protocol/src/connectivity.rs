@@ -51,6 +51,23 @@ pub const DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_sec
 /// `#1280`).
 pub const DEFAULT_LOCAL_STREAM_STALE_AFTER: Duration = Duration::from_secs(30);
 
+/// Elapsed time without a fresh RTT sample before a measured latency reading
+/// is presented as historical (e.g. `"24 ms · last measured 42s ago"`,
+/// `#1252`, `#1282`).
+pub const DEFAULT_LATENCY_HISTORICAL_AFTER: Duration = Duration::from_secs(30);
+
+/// Rolling sending-path packet loss window on QUIC paths (`#1252`, `#1282`).
+pub const DEFAULT_LOSS_WINDOW: Duration = Duration::from_secs(30);
+
+/// Minimum eligible non-probe packets sent on a QUIC path within
+/// [`DEFAULT_LOSS_WINDOW`] before displaying an estimated loss percentage
+/// (`#1252`, `#1282`).
+pub const MIN_ELIGIBLE_LOSS_PACKETS: u64 = 100;
+
+/// Shared local performance sampler cadence across visible desktop map windows
+/// (`#1252`, `#1282`).
+pub const DEFAULT_LOCAL_PERFORMANCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Maximum in-memory retention window for connectivity history entries
 /// (ADR-0124, #1163: 15 minutes).
 pub const CONNECTIVITY_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
@@ -622,6 +639,338 @@ pub fn format_elapsed_age(elapsed_ms: u64) -> String {
 /// Formats an explicit `Check connectivity` age label (e.g. `"Checked 15s ago"`).
 pub fn format_check_age(age_ms: u64) -> String {
     format!("Checked {}", format_elapsed_age(age_ms))
+}
+
+/// Formats a transport byte rate in ordinary units (`B/s`, `KiB/s`, `MiB/s`,
+/// `GiB/s`).
+pub fn format_bytes_per_sec(bytes_per_sec: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes_per_sec < KIB {
+        format!("{bytes_per_sec} B/s")
+    } else if bytes_per_sec < MIB {
+        let tenths = (u128::from(bytes_per_sec) * 10 + u128::from(KIB / 2)) / u128::from(KIB);
+        format!("{}.{} KiB/s", tenths / 10, tenths % 10)
+    } else if bytes_per_sec < GIB {
+        let tenths = (u128::from(bytes_per_sec) * 10 + u128::from(MIB / 2)) / u128::from(MIB);
+        format!("{}.{} MiB/s", tenths / 10, tenths % 10)
+    } else {
+        let tenths = (u128::from(bytes_per_sec) * 10 + u128::from(GIB / 2)) / u128::from(GIB);
+        format!("{}.{} GiB/s", tenths / 10, tenths % 10)
+    }
+}
+
+/// Measured end-to-end round-trip latency for one path instance (`#1252`,
+/// `#1282`).
+///
+/// Only actual smoothed transport samples are represented as
+/// [`Self::Measured`]. Initial QUIC RTT estimates remain
+/// [`Self::AwaitingMeasurement`], non-QUIC paths that cannot supply peer RTT
+/// report [`Self::Unavailable`], and readings older than 30 s are labelled
+/// historical (`"24 ms · last measured 42s ago"`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PathLatencyReading {
+    /// Actual smoothed end-to-end RTT sample with its elapsed age in
+    /// milliseconds.
+    Measured {
+        smoothed_ms: u64,
+        sample_age_ms: u64,
+    },
+    /// Path supports end-to-end RTT measurement (e.g. QUIC) but has not yet
+    /// recorded an actual sample, or its prior sample was withdrawn on
+    /// invalidation (wake, roam, or path change).
+    AwaitingMeasurement,
+    /// Transport does not supply an end-to-end peer RTT measurement (e.g.
+    /// HTTP/2 over TCP, WSL, or WebSocket).
+    #[default]
+    #[serde(other)]
+    Unavailable,
+}
+
+impl PathLatencyReading {
+    /// Whether this reading is a measured sample whose age has crossed the
+    /// 30-second historical threshold.
+    pub const fn is_historical(&self) -> bool {
+        match self {
+            Self::Measured { sample_age_ms, .. } => {
+                *sample_age_ms >= DEFAULT_LATENCY_HISTORICAL_AFTER.as_millis() as u64
+            }
+            Self::AwaitingMeasurement | Self::Unavailable => false,
+        }
+    }
+
+    /// Advances the elapsed age of a measured sample by `delta_ms`.
+    pub fn advance_age_ms(&mut self, delta_ms: u64) {
+        if let Self::Measured { sample_age_ms, .. } = self {
+            *sample_age_ms = sample_age_ms.saturating_add(delta_ms);
+        }
+    }
+
+    /// Formats this reading in ordinary sentence case (`#1252`).
+    pub fn label(&self) -> String {
+        match self {
+            Self::Measured {
+                smoothed_ms,
+                sample_age_ms,
+            } => {
+                let age = format_elapsed_age(*sample_age_ms);
+                if self.is_historical() {
+                    format!("{smoothed_ms} ms · last measured {age}")
+                } else {
+                    format!("{smoothed_ms} ms · {age}")
+                }
+            }
+            Self::AwaitingMeasurement => "Awaiting measurement".to_owned(),
+            Self::Unavailable => "Unavailable".to_owned(),
+        }
+    }
+}
+
+/// Estimated sending-path packet loss over a rolling 30-second QUIC window
+/// (`#1252`, `#1282`). Local expanded details only.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PathLossReading {
+    /// Reliable loss percentage over the rolling 30 s window with at least
+    /// [`MIN_ELIGIBLE_LOSS_PACKETS`] (100) eligible non-probe sent packets.
+    Measured {
+        lost_packets: u64,
+        eligible_sent_packets: u64,
+    },
+    /// Sending QUIC path has fewer than 100 eligible non-probe packets in the
+    /// rolling 30 s window (withholds unreliable percentages).
+    InsufficientTraffic {
+        #[serde(default)]
+        eligible_sent_packets: u64,
+    },
+    /// Transport does not support reliable per-path loss attribution (e.g.
+    /// HTTP/2 over TCP, WSL, or WebSocket, or withdrawn on invalidation).
+    #[default]
+    #[serde(other)]
+    Unavailable,
+}
+
+impl PathLossReading {
+    /// Builds a loss reading from rolling 30-second QUIC window counts,
+    /// withholding percentages whenever `eligible_sent_packets < 100`.
+    pub const fn from_quic_window(eligible_sent_packets: u64, lost_packets: u64) -> Self {
+        if eligible_sent_packets < MIN_ELIGIBLE_LOSS_PACKETS {
+            Self::InsufficientTraffic {
+                eligible_sent_packets,
+            }
+        } else {
+            let clamped = if lost_packets > eligible_sent_packets {
+                eligible_sent_packets
+            } else {
+                lost_packets
+            };
+            Self::Measured {
+                lost_packets: clamped,
+                eligible_sent_packets,
+            }
+        }
+    }
+
+    /// Formats this reading in ordinary sentence case, keeping measured zero
+    /// (`"0.0% ..."`) distinct from `"Insufficient traffic"` and
+    /// `"Unavailable"`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Measured {
+                lost_packets,
+                eligible_sent_packets,
+            } if *eligible_sent_packets >= MIN_ELIGIBLE_LOSS_PACKETS => {
+                let sent = u128::from(*eligible_sent_packets);
+                let lost = u128::from((*lost_packets).min(*eligible_sent_packets));
+                let tenths = (lost * 1000 + sent / 2) / sent;
+                format!(
+                    "{}.{}% ({lost_packets}/{eligible_sent_packets} packets · 30s)",
+                    tenths / 10,
+                    tenths % 10
+                )
+            }
+            Self::Measured {
+                eligible_sent_packets,
+                ..
+            }
+            | Self::InsufficientTraffic {
+                eligible_sent_packets,
+            } => {
+                let _ = eligible_sent_packets;
+                "Insufficient traffic".to_owned()
+            }
+            Self::Unavailable => "Unavailable".to_owned(),
+        }
+    }
+}
+
+/// Raw cumulative local transport byte counters observed on a live path
+/// (`#1252`, `#1282`). Control packets may contribute; never used to infer
+/// session activity.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TransportByteCounters {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+/// Local send and receive transport byte rates computed from counter
+/// differences over actual elapsed time (`#1252`, `#1282`). Local expanded
+/// details only.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TrafficRateReading {
+    /// Measured transport send and receive rates in bytes per second over a
+    /// valid elapsed interval.
+    Measured {
+        send_bytes_per_sec: u64,
+        recv_bytes_per_sec: u64,
+    },
+    /// Transport exposes byte counters; waiting for a valid elapsed interval
+    /// (first sample, or restarted after path/carrier change, counter reset,
+    /// gap, or reopening from hidden).
+    AwaitingMeasurement,
+    /// Transport does not expose local byte counters.
+    #[default]
+    #[serde(other)]
+    Unavailable,
+}
+
+impl TrafficRateReading {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Measured {
+                send_bytes_per_sec,
+                recv_bytes_per_sec,
+            } => format!(
+                "↑ {} · ↓ {}",
+                format_bytes_per_sec(*send_bytes_per_sec),
+                format_bytes_per_sec(*recv_bytes_per_sec)
+            ),
+            Self::AwaitingMeasurement => "Awaiting measurement".to_owned(),
+            Self::Unavailable => "Unavailable".to_owned(),
+        }
+    }
+}
+
+/// Shared local sampler that derives per-connection transport byte rates from
+/// cumulative [`TransportByteCounters`] over actual elapsed time (`#1252`,
+/// `#1282`).
+///
+/// Waits for a valid elapsed interval before reporting a rate, restarts cleanly
+/// on path changes, carrier changes, counter resets, gaps, or invalidation, and
+/// keeps independent connections strictly separate.
+#[derive(Clone, Debug, Default)]
+pub struct TrafficRateSampler {
+    entries: HashMap<String, TrafficRateState>,
+}
+
+#[derive(Clone, Debug)]
+struct TrafficRateState {
+    continuity_key: (String, ServingPathKind, Option<RelayLegCarrier>),
+    last_sample_at_ms: u64,
+    last_counters: TransportByteCounters,
+    latest: TrafficRateReading,
+}
+
+impl TrafficRateSampler {
+    /// Minimum elapsed interval (50 ms) required to compute a rate so
+    /// back-to-back structural updates never divide by near-zero time.
+    pub const MIN_VALID_INTERVAL_MS: u64 = 50;
+    /// Maximum elapsed interval (5 s) before treating a pause as a continuity
+    /// gap and waiting for a fresh valid interval.
+    pub const MAX_VALID_GAP_MS: u64 = 5_000;
+
+    /// Updates all connection rate baselines from `connections` at monotonic
+    /// millisecond timestamp `now_ms`.
+    pub fn sample_all(&mut self, now_ms: u64, connections: &[LiveConnectionRecord]) {
+        self.entries.retain(|conn_id, _| {
+            connections
+                .iter()
+                .any(|conn| conn.connection_id == *conn_id)
+        });
+        for conn in connections {
+            let Some(primary) = &conn.primary else {
+                self.entries.remove(&conn.connection_id);
+                continue;
+            };
+            let Some(counters) = primary.traffic_counters else {
+                self.entries.remove(&conn.connection_id);
+                continue;
+            };
+            let continuity_key = (
+                primary.path_id.clone(),
+                primary.kind,
+                primary.this_device_carrier,
+            );
+            match self.entries.get_mut(&conn.connection_id) {
+                Some(state)
+                    if state.continuity_key == continuity_key
+                        && now_ms >= state.last_sample_at_ms
+                        && counters.bytes_sent >= state.last_counters.bytes_sent
+                        && counters.bytes_received >= state.last_counters.bytes_received =>
+                {
+                    let dt_ms = now_ms - state.last_sample_at_ms;
+                    if dt_ms < Self::MIN_VALID_INTERVAL_MS {
+                        // Too close to prior sample; preserve current reading and baseline.
+                        continue;
+                    }
+                    if dt_ms > Self::MAX_VALID_GAP_MS {
+                        // Continuity gap: restart baseline and wait for a valid interval.
+                        state.last_sample_at_ms = now_ms;
+                        state.last_counters = counters;
+                        state.latest = TrafficRateReading::AwaitingMeasurement;
+                        continue;
+                    }
+                    let d_sent = counters.bytes_sent - state.last_counters.bytes_sent;
+                    let d_recv = counters.bytes_received - state.last_counters.bytes_received;
+                    let dt = u128::from(dt_ms);
+                    let send_bps = ((u128::from(d_sent) * 1000 + dt / 2) / dt)
+                        .min(u128::from(u64::MAX)) as u64;
+                    let recv_bps = ((u128::from(d_recv) * 1000 + dt / 2) / dt)
+                        .min(u128::from(u64::MAX)) as u64;
+                    state.last_sample_at_ms = now_ms;
+                    state.last_counters = counters;
+                    state.latest = TrafficRateReading::Measured {
+                        send_bytes_per_sec: send_bps,
+                        recv_bytes_per_sec: recv_bps,
+                    };
+                }
+                _ => {
+                    // First sample, path/carrier change, clock reset, or counter reset:
+                    // restart the rate window cleanly and await a valid interval.
+                    self.entries.insert(
+                        conn.connection_id.clone(),
+                        TrafficRateState {
+                            continuity_key,
+                            last_sample_at_ms: now_ms,
+                            last_counters: counters,
+                            latest: TrafficRateReading::AwaitingMeasurement,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns the current traffic rate reading for `connection_id`, or
+    /// `Unavailable` if the connection has no measurable counters.
+    pub fn reading_for(&self, connection_id: &str) -> TrafficRateReading {
+        self.entries
+            .get(connection_id)
+            .map_or(TrafficRateReading::Unavailable, |s| s.latest)
+    }
+
+    /// Clears all baselines (e.g. when all map windows hide/close or on stream
+    /// staleness/invalidation) so resuming waits for a fresh valid interval.
+    pub fn invalidate_all(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// Passive local connectivity observation snapshot for one paired remote,
@@ -1622,6 +1971,18 @@ pub struct PathInstance {
     /// local delivery heartbeat (`#1248`, `#1280`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_response_age_ms: Option<u64>,
+    /// Measured smoothed end-to-end latency on this primary path, or
+    /// awaiting/unavailable (`#1252`, `#1282`).
+    #[serde(default)]
+    pub latency: PathLatencyReading,
+    /// Rolling 30-second sending-path packet loss estimate (local expanded
+    /// details only; `#1252`, `#1282`).
+    #[serde(default)]
+    pub loss: PathLossReading,
+    /// Raw cumulative local transport byte counters on this path, when
+    /// measurable (local expanded details only; `#1252`, `#1282`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_counters: Option<TransportByteCounters>,
 }
 
 impl PathInstance {
@@ -1632,6 +1993,9 @@ impl PathInstance {
             this_device_carrier: None,
             remote_carrier: None,
             last_response_age_ms: None,
+            latency: PathLatencyReading::Unavailable,
+            loss: PathLossReading::Unavailable,
+            traffic_counters: None,
         }
     }
 
@@ -1719,6 +2083,10 @@ pub struct BackupPathObservation {
     /// sending a probe or by a local delivery heartbeat (`#1248`, `#1280`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_validation_age_ms: Option<u64>,
+    /// Measured smoothed end-to-end latency on this backup path, independent
+    /// of the primary path (`#1252`, `#1282`). Withdrawn on invalidation.
+    #[serde(default)]
+    pub latency: PathLatencyReading,
 }
 
 impl BackupPathObservation {
@@ -1730,6 +2098,7 @@ impl BackupPathObservation {
             remote_carrier: None,
             state: BackupPathState::Ready,
             last_validation_age_ms: None,
+            latency: PathLatencyReading::Unavailable,
         }
     }
 
@@ -2174,6 +2543,10 @@ mod tests {
             remote_carrier: None,
             state: BackupPathState::Ready,
             last_validation_age_ms: Some(14_500),
+            latency: PathLatencyReading::Measured {
+                smoothed_ms: 42,
+                sample_age_ms: 5_000,
+            },
         };
         assert_eq!(backup.label(), "Relay · QUIC · UDP on this device");
         assert_eq!(backup.state.label(), "Ready");
@@ -2354,5 +2727,192 @@ mod tests {
         history.clear_incoming_peer("peer-fp-1");
         assert!(history.incoming_peer_snapshots(5_000).is_empty());
         assert_eq!(history.entries_for_remote("studio", 5_000).len(), 1);
+    }
+
+    #[test]
+    fn latency_loss_and_traffic_rate_sampler_distinguish_missing_zero_resets_and_paths() {
+        // Latency: fresh vs historical (>30s), measured 0 ms vs awaiting vs unavailable.
+        let mut rtt = PathLatencyReading::Measured {
+            smoothed_ms: 24,
+            sample_age_ms: 5_000,
+        };
+        assert!(!rtt.is_historical());
+        assert_eq!(rtt.label(), "24 ms · 5s ago");
+        rtt.advance_age_ms(37_000);
+        assert!(rtt.is_historical());
+        assert_eq!(rtt.label(), "24 ms · last measured 42s ago");
+        assert_eq!(
+            PathLatencyReading::Measured {
+                smoothed_ms: 0,
+                sample_age_ms: 0
+            }
+            .label(),
+            "0 ms · just now"
+        );
+        assert_eq!(
+            PathLatencyReading::AwaitingMeasurement.label(),
+            "Awaiting measurement"
+        );
+        assert_eq!(PathLatencyReading::Unavailable.label(), "Unavailable");
+
+        // Loss: 99 vs 100 eligible packets, measured 0% vs insufficient vs unavailable.
+        assert_eq!(
+            PathLossReading::from_quic_window(99, 0),
+            PathLossReading::InsufficientTraffic {
+                eligible_sent_packets: 99
+            }
+        );
+        assert_eq!(
+            PathLossReading::from_quic_window(99, 5).label(),
+            "Insufficient traffic"
+        );
+        assert_eq!(
+            PathLossReading::from_quic_window(100, 0).label(),
+            "0.0% (0/100 packets · 30s)"
+        );
+        assert_eq!(
+            PathLossReading::from_quic_window(100, 3).label(),
+            "3.0% (3/100 packets · 30s)"
+        );
+        assert_eq!(PathLossReading::Unavailable.label(), "Unavailable");
+
+        // Traffic rate sampler: valid elapsed interval, actual dt, counter reset,
+        // path/carrier change, and independent connections.
+        let make_conn = |id: &str,
+                         path_id: &str,
+                         kind: ServingPathKind,
+                         carrier: Option<RelayLegCarrier>,
+                         counters: Option<TransportByteCounters>| {
+            let mut primary = PathInstance::new(path_id, kind);
+            primary.this_device_carrier = carrier;
+            primary.traffic_counters = counters;
+            LiveConnectionRecord {
+                connection_id: id.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: "a".repeat(64),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(primary),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }
+        };
+
+        let mut sampler = TrafficRateSampler::default();
+        // First sample waits for a valid interval; HTTP/2 without counters stays Unavailable.
+        let snap1 = vec![
+            make_conn(
+                "conn-a",
+                "path-a-r1",
+                ServingPathKind::DirectQuic,
+                None,
+                Some(TransportByteCounters {
+                    bytes_sent: 1_000,
+                    bytes_received: 2_000,
+                }),
+            ),
+            make_conn(
+                "conn-b",
+                "path-b-r1",
+                ServingPathKind::DirectTcp,
+                None,
+                None,
+            ),
+        ];
+        sampler.sample_all(1_000, &snap1);
+        assert_eq!(
+            sampler.reading_for("conn-a"),
+            TrafficRateReading::AwaitingMeasurement
+        );
+        assert_eq!(
+            sampler.reading_for("conn-b"),
+            TrafficRateReading::Unavailable
+        );
+
+        // Actual elapsed time = 2.0 s -> 4000 B / 2 s = 2000 B/s tx, 1000 B / 2 s = 500 B/s rx.
+        let snap2 = vec![
+            make_conn(
+                "conn-a",
+                "path-a-r1",
+                ServingPathKind::DirectQuic,
+                None,
+                Some(TransportByteCounters {
+                    bytes_sent: 5_000,
+                    bytes_received: 3_000,
+                }),
+            ),
+            make_conn(
+                "conn-b",
+                "path-b-r1",
+                ServingPathKind::DirectTcp,
+                None,
+                None,
+            ),
+        ];
+        sampler.sample_all(3_000, &snap2);
+        assert_eq!(
+            sampler.reading_for("conn-a"),
+            TrafficRateReading::Measured {
+                send_bytes_per_sec: 2_000,
+                recv_bytes_per_sec: 500,
+            }
+        );
+
+        // Counter reset (sent dropped below 5000) restarts cleanly to AwaitingMeasurement.
+        let snap3 = vec![make_conn(
+            "conn-a",
+            "path-a-r1",
+            ServingPathKind::DirectQuic,
+            None,
+            Some(TransportByteCounters {
+                bytes_sent: 100,
+                bytes_received: 3_500,
+            }),
+        )];
+        sampler.sample_all(4_000, &snap3);
+        assert_eq!(
+            sampler.reading_for("conn-a"),
+            TrafficRateReading::AwaitingMeasurement
+        );
+
+        // Next valid interval computes rate from the post-reset baseline.
+        let snap4 = vec![make_conn(
+            "conn-a",
+            "path-a-r1",
+            ServingPathKind::DirectQuic,
+            None,
+            Some(TransportByteCounters {
+                bytes_sent: 1_100,
+                bytes_received: 4_500,
+            }),
+        )];
+        sampler.sample_all(5_000, &snap4);
+        assert_eq!(
+            sampler.reading_for("conn-a"),
+            TrafficRateReading::Measured {
+                send_bytes_per_sec: 1_000,
+                recv_bytes_per_sec: 1_000,
+            }
+        );
+
+        // Path change restarts the rate window cleanly.
+        let snap5 = vec![make_conn(
+            "conn-a",
+            "path-a-r2",
+            ServingPathKind::RelayQuic,
+            Some(RelayLegCarrier::Udp),
+            Some(TransportByteCounters {
+                bytes_sent: 2_000,
+                bytes_received: 5_000,
+            }),
+        )];
+        sampler.sample_all(6_000, &snap5);
+        assert_eq!(
+            sampler.reading_for("conn-a"),
+            TrafficRateReading::AwaitingMeasurement
+        );
     }
 }

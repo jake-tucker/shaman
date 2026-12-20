@@ -136,11 +136,37 @@ pub struct ServerMultipathHandle {
     primary: tokio::sync::watch::Receiver<RouteOwner>,
     primary_route: tokio::sync::watch::Receiver<(RouteId, RouteOwner)>,
     observed_paths: tokio::sync::watch::Receiver<ObservedMultipathPaths>,
+    route_paths: tokio::sync::watch::Receiver<HashMap<u64, PathId>>,
+    conn: Connection,
     cmd_tx: mpsc::Sender<ServerCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
 }
 
 impl ServerMultipathHandle {
+    /// Passive performance metrics for one route (or `PathId::ZERO` when
+    /// `route_id` is `None`), without initiating probes or wakeups (`#1252`,
+    /// `#1282`).
+    pub fn path_performance(
+        &self,
+        route_id: Option<u64>,
+    ) -> Option<shaman_pairing::CustomPathPerformance> {
+        let path_id = match route_id {
+            Some(rid) => *self.route_paths.borrow().get(&rid)?,
+            None => PathId::ZERO,
+        };
+        let stats = self.conn.path_stats(path_id)?;
+        Some(shaman_pairing::CustomPathPerformance {
+            smoothed_rtt: stats.smoothed_rtt.zip(stats.rtt_sample_at),
+            loss_window: Some((
+                stats.eligible_sent_packets_30s,
+                stats.eligible_lost_packets_30s,
+            )),
+            traffic_counters: Some(shaman_protocol::TransportByteCounters {
+                bytes_sent: stats.udp_tx.bytes,
+                bytes_received: stats.udp_rx.bytes,
+            }),
+        })
+    }
     /// Last scheduler choice, independent of route offers and handshakes.
     pub fn primary(&self) -> tokio::sync::watch::Receiver<RouteOwner> {
         self.primary.clone()
@@ -263,6 +289,7 @@ pub struct ServerMultipathDriver {
     primary: tokio::sync::watch::Sender<RouteOwner>,
     primary_route: tokio::sync::watch::Sender<(RouteId, RouteOwner)>,
     observed_paths: tokio::sync::watch::Sender<ObservedMultipathPaths>,
+    route_paths: tokio::sync::watch::Sender<HashMap<u64, PathId>>,
     conn: Connection,
     pub(crate) initiate_idle_ping: bool,
     path_events: noq::PathEvents,
@@ -360,11 +387,16 @@ impl ServerMultipathCoordinator {
                 primary: Some((RouteId(1), initial_owner)),
                 validated_backups: Vec::new(),
             });
+        let mut initial_route_paths = HashMap::new();
+        initial_route_paths.insert(1, PathId::ZERO);
+        let (route_paths, route_paths_rx) = tokio::sync::watch::channel(initial_route_paths);
         let handle = ServerMultipathHandle {
             probes: None,
             primary: observed,
             primary_route: observed_route,
             observed_paths: observed_paths_rx,
+            route_paths: route_paths_rx,
+            conn: connection.clone(),
             cmd_tx,
             event_tx: event_tx.clone(),
         };
@@ -372,6 +404,7 @@ impl ServerMultipathCoordinator {
             primary,
             primary_route,
             observed_paths,
+            route_paths,
             initiate_idle_ping: true,
             conn: connection,
             path_events,
@@ -517,6 +550,17 @@ impl ServerMultipathDriver {
                 .collect()
         };
         validated_backups.sort_by_key(|(route_id, _)| route_id.0);
+        let mut current_route_paths = HashMap::with_capacity(self.routes.len());
+        for entry in self.routes.values() {
+            current_route_paths.insert(entry.route_id.0, entry.path_id);
+        }
+        self.route_paths.send_if_modified(|old| {
+            if *old == current_route_paths {
+                return false;
+            }
+            *old = current_route_paths;
+            true
+        });
         self.observed_paths.send_if_modified(|old| {
             if old.primary == primary && old.validated_backups == validated_backups {
                 return false;

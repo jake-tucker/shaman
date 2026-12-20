@@ -91,6 +91,7 @@ enum ClientCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObservedBackupPath {
     pub route_id: u64,
+    pub path_id: PathId,
     pub owner: RouteOwner,
     pub state: shaman_protocol::BackupPathState,
     pub last_validation_at: Option<Instant>,
@@ -100,6 +101,7 @@ pub(crate) struct ObservedBackupPath {
 pub(crate) struct PacketStatus {
     pub relay_primary: bool,
     pub primary_route_id: Option<u64>,
+    pub primary_path_id: Option<PathId>,
     pub primary_last_progress_at: Option<Instant>,
     pub punch_from: Option<RouteOwner>,
     pub backup: Option<RouteOwner>,
@@ -500,6 +502,7 @@ impl ClientMultipathCoordinator {
         let (observed, rx) = watch::channel(PacketStatus {
             relay_primary: initial_route.owner.is_relay(),
             primary_route_id: Some(initial_route_id.0),
+            primary_path_id: Some(PathId::ZERO),
             primary_last_progress_at: Some(now),
             ..Default::default()
         });
@@ -719,16 +722,17 @@ impl ClientMultipathDriver {
 
     fn publish_status(&self) {
         let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
-        let (primary_route_id, primary_last_progress_at) = self
+        let (primary_route_id, primary_path_id, primary_last_progress_at) = self
             .active_primary
             .and_then(|id| self.routes.get(&id))
             .map(|r| {
                 (
                     Some(r.meta.route_id.0),
+                    Some(r.meta.path_id),
                     Some(r.meta.liveness.last_progress_at),
                 )
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
         let mut backups: Vec<ObservedBackupPath> = self
             .routes
             .values()
@@ -752,6 +756,7 @@ impl ClientMultipathDriver {
                 });
                 ObservedBackupPath {
                     route_id: e.meta.route_id.0,
+                    path_id: e.meta.path_id,
                     owner: e.meta.owner,
                     state,
                     last_validation_at,
@@ -791,6 +796,7 @@ impl ClientMultipathDriver {
             *old = PacketStatus {
                 relay_primary,
                 primary_route_id,
+                primary_path_id,
                 primary_last_progress_at,
                 punch_from,
                 backup,

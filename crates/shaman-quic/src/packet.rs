@@ -632,7 +632,10 @@ impl ClientPaths {
         response.is_some_and(|(owner, at)| at >= start && self.has_live_leg(owner))
     }
 
-    pub(crate) fn backup_observations(&self) -> Vec<shaman_pairing::CustomBackupObservation> {
+    pub(crate) fn backup_observations(
+        &self,
+        quic: &noq::Connection,
+    ) -> Vec<shaman_pairing::CustomBackupObservation> {
         let observed = self.handle.observed.borrow().clone();
         observed
             .backups
@@ -651,12 +654,16 @@ impl ClientPaths {
                 if backup.owner.is_relay() && !live_leg {
                     return None;
                 }
+                let smoothed_rtt = quic
+                    .path_stats(backup.path_id)
+                    .and_then(|s| s.smoothed_rtt.zip(s.rtt_sample_at));
                 Some(shaman_pairing::CustomBackupObservation {
                     route_id: backup.route_id,
                     kind,
                     local_relay_udp,
                     state: backup.state,
                     last_validation_at: backup.last_validation_at,
+                    smoothed_rtt,
                 })
             })
             .collect()

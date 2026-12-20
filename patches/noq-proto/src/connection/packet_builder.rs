@@ -299,11 +299,15 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
         let is_mtud_probe =
             conn.path_data(path_id).mtud.in_flight_mtu_probe() == Some(packet_number);
+        let loss_eligible = ack_eliciting && !is_mtud_probe && sent.has_non_probe_frame;
         {
             let path_stats = conn.path_stats.get_mut(path_id);
             path_stats.sent_packets += 1;
             path_stats.sent_bytes += size as u64;
             path_stats.sent_plpmtud_probes += is_mtud_probe as u64;
+        }
+        if loss_eligible {
+            conn.path_data_mut(path_id).loss_window.record_send(now);
         }
 
         let packet = SentPacket {
@@ -312,6 +316,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             time_sent: now,
             size,
             ack_eliciting,
+            loss_eligible,
             retransmits: sent.retransmits,
             path_retransmits: sent.path_retransmits,
             stream_frames: sent.stream_frames,

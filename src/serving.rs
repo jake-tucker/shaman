@@ -955,6 +955,14 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             .seam
             .bind_connection_with_cut(verified, None, path_kind(owner))
             .into_parts();
+        {
+            let perf_paths = paths.clone();
+            activity
+                ._activity
+                .attach_perf_reader(Arc::new(move |route_id| {
+                    perf_paths.path_performance(route_id)
+                }));
+        }
         let direct = self.listener_cut.lock().unwrap().clone();
         let router = router.layer(axum::Extension(paths.clone()));
         let mut observed_paths = paths.observed_paths();

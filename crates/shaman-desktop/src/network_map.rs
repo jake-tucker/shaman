@@ -93,6 +93,9 @@ pub(crate) struct NetworkMapHost {
     /// Per-Server-process epoch of the last accepted remote topology snapshot;
     /// a new non-zero epoch from a restarted Server resets the revision fence.
     remote_topology_epoch: u64,
+    /// Shared per-connection local traffic rate sampler across visible map
+    /// windows (`#1252`, `#1282`).
+    traffic_sampler: shaman_protocol::TrafficRateSampler,
 }
 
 impl Default for NetworkMapHost {
@@ -102,6 +105,7 @@ impl Default for NetworkMapHost {
         let empty_connectivity = HashMap::new();
         let empty_remote = shaman_protocol::RemoteNetworkTopologySnapshot::default();
         let empty_incoming_history = HashMap::new();
+        let empty_sampler = shaman_protocol::TrafficRateSampler::default();
         Self {
             in_place: None,
             detached: BTreeMap::new(),
@@ -124,6 +128,7 @@ impl Default for NetworkMapHost {
                     discovery_elapsed_ms: 0,
                     local_group_labels: &empty_labels,
                     remote_topology: &empty_remote,
+                    traffic_sampler: &empty_sampler,
                 },
             ),
             local_group_labels: HashMap::new(),
@@ -134,6 +139,7 @@ impl Default for NetworkMapHost {
             remote_topology: empty_remote,
             remote_topology_revision: 0,
             remote_topology_epoch: 0,
+            traffic_sampler: shaman_protocol::TrafficRateSampler::default(),
         }
     }
 }
@@ -182,6 +188,11 @@ impl NetworkMapHost {
         self.detached.keys().cloned().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn close_detached_for_test(&mut self, key: &str) {
+        self.close_detached(key);
+    }
+
     pub(crate) fn clear_selected_connection_continuity(&mut self) {
         if let Some(in_place) = &mut self.in_place {
             in_place.last_selected_connection = None;
@@ -191,6 +202,21 @@ impl NetworkMapHost {
             detached.last_selected_connection = None;
             detached.ended_connection = None;
         }
+    }
+
+    pub(crate) fn sample_traffic_rates(
+        &mut self,
+        clock: Option<f64>,
+        connections: &[shaman_protocol::LiveConnectionRecord],
+    ) {
+        let now_ms = clock
+            .map(|c| (c.max(0.0) * 1000.0).round() as u64)
+            .unwrap_or(0);
+        self.traffic_sampler.sample_all(now_ms, connections);
+    }
+
+    pub(crate) fn invalidate_traffic_rates(&mut self) {
+        self.traffic_sampler.invalidate_all();
     }
 
     fn close_detached(&mut self, key: &str) {
@@ -357,10 +383,13 @@ fn detached_closed(window: &mut Window, tx: &mut Tx) {
 /// (`#1286`). Performs zero work when all map windows are closed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     window.network_map.last_clock = Some(clock);
-    if !window.network_map.any_open() {
+    let any_visible = (window.network_map.is_open_in_place() && tx.window_visible())
+        || !window.network_map.detached.is_empty();
+    if !any_visible {
         window.network_map.last_passive_refresh_at = None;
         window.network_map.last_discovery_tick_sec = None;
         window.network_map.last_connectivity_tick_sec = None;
+        window.network_map.invalidate_traffic_rates();
         return false;
     }
 
@@ -551,6 +580,7 @@ impl Window {
                 discovery_elapsed_ms: elapsed_ms,
                 local_group_labels: &self.network_map.local_group_labels,
                 remote_topology: &self.network_map.remote_topology,
+                traffic_sampler: &self.network_map.traffic_sampler,
             },
         );
         self.network_map.refresh_snapshot(snapshot);

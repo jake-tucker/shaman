@@ -139,6 +139,19 @@ pub struct CustomCarrierPaths {
     pub backup_evidence_complete: bool,
 }
 
+/// Passive per-path performance readings from a [`CustomCarrier`] (`#1252`,
+/// `#1282`). Never initiates probes, wakeups, or connection demand.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CustomPathPerformance {
+    /// Actual measured smoothed RTT and its monotonic timestamp, if any.
+    pub smoothed_rtt: Option<(Duration, std::time::Instant)>,
+    /// Rolling 30-second sending-path `(eligible_sent, attributed_lost)`
+    /// counts excluding identifiable probes.
+    pub loss_window: Option<(u64, u64)>,
+    /// Raw cumulative local transport byte counters.
+    pub traffic_counters: Option<shaman_protocol::TransportByteCounters>,
+}
+
 /// One known non-primary backup/standby path observed on a [`CustomCarrier`]
 /// (`#1248`, `#1280`).
 #[derive(Clone, Debug)]
@@ -155,6 +168,9 @@ pub struct CustomBackupObservation {
     /// on-path response, independent of the primary path and never refreshed
     /// by sending a probe.
     pub last_validation_at: Option<std::time::Instant>,
+    /// Actual measured smoothed RTT and its monotonic timestamp on this backup
+    /// path, independent of the primary path (`#1252`, `#1282`).
+    pub smoothed_rtt: Option<(Duration, std::time::Instant)>,
 }
 
 /// Transport-agnostic multiplexed HTTP carrier (e.g. HTTP/3 over `noq` + `h3`
@@ -207,6 +223,12 @@ pub trait CustomCarrier: Send + Sync + 'static {
     /// or closure state changes, even when no map or SSE viewer is open
     /// (`#1281`). Must never prolong the connection or trigger probes.
     fn set_observation_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Passive performance metrics for the current primary path (`#1252`,
+    /// `#1282`). Never initiates probes or wakeups.
+    fn primary_performance(&self) -> Option<CustomPathPerformance> {
+        None
+    }
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {
         false

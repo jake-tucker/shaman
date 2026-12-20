@@ -17,8 +17,12 @@ use crate::protocol::{
     BackupEvidence, BackupPathObservation, BackupPathState, BoundSubscription, ConnectionDirection,
     ConnectionWorkState, ConnectivityHistory, ConnectivityHistoryEvent, ConnectivityTransitionKind,
     IncomingPeerHistorySnapshot, LiveConnectionRecord, MissingConnectionEvidence, PathInstance,
-    Peer, PeerActivePath, RelayLegCarrier, ServingPathKind, SessionTimestamp, SubscriptionKind,
+    PathLatencyReading, PathLossReading, Peer, PeerActivePath, RelayLegCarrier, ServingPathKind,
+    SessionTimestamp, SubscriptionKind,
 };
+
+pub(super) type IncomingPathPerfReader =
+    Arc<dyn Fn(Option<u64>) -> Option<shaman_pairing::CustomPathPerformance> + Send + Sync>;
 
 static NEXT_INCOMING_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INCOMING_PATH_ID: AtomicU64 = AtomicU64::new(1);
@@ -33,7 +37,7 @@ pub(super) struct IncomingBackupPath {
     pub(super) this_device_carrier: Option<RelayLegCarrier>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct LiveIncomingConnection {
     connection_id: u64,
     path_id: u64,
@@ -46,6 +50,7 @@ struct LiveIncomingConnection {
     last_response_at: std::time::Instant,
     draining: bool,
     subscriptions: Vec<BoundSubscription>,
+    perf_reader: Option<IncomingPathPerfReader>,
 }
 
 impl LiveIncomingConnection {
@@ -70,6 +75,43 @@ impl LiveIncomingConnection {
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64,
         );
+        let resolve_latency = |path_kind: ServingPathKind,
+                               smoothed_rtt: Option<(std::time::Duration, std::time::Instant)>|
+         -> PathLatencyReading {
+            if !matches!(
+                path_kind,
+                ServingPathKind::DirectQuic | ServingPathKind::RelayQuic
+            ) {
+                return PathLatencyReading::Unavailable;
+            }
+            match smoothed_rtt {
+                Some((rtt, sample_at)) => PathLatencyReading::Measured {
+                    smoothed_ms: rtt.as_millis().min(u128::from(u64::MAX)) as u64,
+                    sample_age_ms: now
+                        .saturating_duration_since(sample_at)
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                },
+                None => PathLatencyReading::AwaitingMeasurement,
+            }
+        };
+        let primary_perf = self
+            .perf_reader
+            .as_ref()
+            .and_then(|reader| reader(self.route_instance));
+        let primary_latency = resolve_latency(self.kind, primary_perf.and_then(|p| p.smoothed_rtt));
+        let primary_loss = if matches!(
+            self.kind,
+            ServingPathKind::DirectQuic | ServingPathKind::RelayQuic
+        ) {
+            primary_perf
+                .and_then(|p| p.loss_window)
+                .map(|(sent, lost)| PathLossReading::from_quic_window(sent, lost))
+                .unwrap_or(PathLossReading::Unavailable)
+        } else {
+            PathLossReading::Unavailable
+        };
+        let primary_traffic_counters = primary_perf.and_then(|p| p.traffic_counters);
         let primary = if self.kind == ServingPathKind::Unknown {
             missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
             None
@@ -84,19 +126,29 @@ impl LiveIncomingConnection {
                 this_device_carrier: self.this_device_carrier,
                 remote_carrier: None,
                 last_response_age_ms,
+                latency: primary_latency,
+                loss: primary_loss,
+                traffic_counters: primary_traffic_counters,
             })
         };
         let backups = self
             .backups
             .iter()
             .filter(|b| Some(b.route_instance) != self.route_instance)
-            .map(|b| BackupPathObservation {
-                path_id: format!("path-in-{}-r{}", self.path_id, b.route_instance),
-                kind: b.kind,
-                this_device_carrier: b.this_device_carrier,
-                remote_carrier: None,
-                state: BackupPathState::Ready,
-                last_validation_age_ms: None,
+            .map(|b| {
+                let b_perf = self
+                    .perf_reader
+                    .as_ref()
+                    .and_then(|reader| reader(Some(b.route_instance)));
+                BackupPathObservation {
+                    path_id: format!("path-in-{}-r{}", self.path_id, b.route_instance),
+                    kind: b.kind,
+                    this_device_carrier: b.this_device_carrier,
+                    remote_carrier: None,
+                    state: BackupPathState::Ready,
+                    last_validation_age_ms: None,
+                    latency: resolve_latency(b.kind, b_perf.and_then(|p| p.smoothed_rtt)),
+                }
             })
             .collect();
         let work_state = if self.draining {
@@ -296,6 +348,17 @@ impl PeerConnection {
     /// while no longer accepting new work) until actual closure.
     pub(super) fn mark_draining(&self) {
         self.handle().mark_draining();
+    }
+
+    /// Attaches a passive per-path performance reader for an incoming QUIC
+    /// connection (`#1252`, `#1282`).
+    pub(super) fn attach_perf_reader(&self, reader: IncomingPathPerfReader) {
+        let mut connections = self.peers.connections();
+        if let Some(peer_conns) = connections.get_mut(&self.id)
+            && let Some(conn) = peer_conns.get_mut(&self.connection_id)
+        {
+            conn.perf_reader = Some(reader);
+        }
     }
 
     /// Atomically updates this incoming connection's primary path and validated
@@ -562,6 +625,7 @@ impl PeerRecords {
                     last_response_at: std::time::Instant::now(),
                     draining: false,
                     subscriptions: Vec::new(),
+                    perf_reader: None,
                 },
             );
         }

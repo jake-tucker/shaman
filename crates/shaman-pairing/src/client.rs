@@ -4831,7 +4831,31 @@ impl CarrierObservation {
         use shaman_protocol::{
             BackupEvidence, BackupPathObservation, BackupPathState, ConnectionDirection,
             ConnectionWorkState, LiveConnectionRecord, MissingConnectionEvidence, PathInstance,
-            RelayLegCarrier, ServingPathKind,
+            PathLatencyReading, PathLossReading, RelayLegCarrier, ServingPathKind,
+        };
+        let resolve_latency = |path_kind: ServingPathKind,
+                               smoothed_rtt: Option<(std::time::Duration, std::time::Instant)>,
+                               invalidated_at: Option<std::time::Instant>|
+         -> PathLatencyReading {
+            if !matches!(
+                path_kind,
+                ServingPathKind::DirectQuic | ServingPathKind::RelayQuic
+            ) {
+                return PathLatencyReading::Unavailable;
+            }
+            match smoothed_rtt {
+                Some((rtt, sample_at)) if invalidated_at.is_none_or(|inv| sample_at >= inv) => {
+                    PathLatencyReading::Measured {
+                        smoothed_ms: rtt.as_millis().min(u128::from(u64::MAX)) as u64,
+                        sample_age_ms: now
+                            .saturating_duration_since(sample_at)
+                            .as_millis()
+                            .min(u128::from(u64::MAX))
+                            as u64,
+                    }
+                }
+                _ => PathLatencyReading::AwaitingMeasurement,
+            }
         };
         self.sync_observed_paths();
         if self.is_closed() {
@@ -4887,6 +4911,7 @@ impl CarrierObservation {
                         };
                         let detail = obs_by_route.remove(&backup.route_id);
                         let last_val = detail.as_ref().and_then(|d| d.last_validation_at);
+                        let smoothed_rtt = detail.as_ref().and_then(|d| d.smoothed_rtt);
                         let invalidated =
                             invalidated_at.is_some_and(|inv| last_val.is_none_or(|at| at < inv));
                         let (state, last_validation_age_ms) = if invalidated {
@@ -4900,6 +4925,11 @@ impl CarrierObservation {
                             });
                             (BackupPathState::Ready, age_ms)
                         };
+                        let latency = if invalidated {
+                            resolve_latency(b_kind, None, invalidated_at)
+                        } else {
+                            resolve_latency(b_kind, smoothed_rtt, invalidated_at)
+                        };
                         backups.push(BackupPathObservation {
                             path_id: format!("path-out-{}-r{}", self.base_path_id, backup.route_id),
                             kind: b_kind,
@@ -4907,6 +4937,7 @@ impl CarrierObservation {
                             remote_carrier: None,
                             state,
                             last_validation_age_ms,
+                            latency,
                         });
                     }
                     // Include any remaining non-primary observed backups (e.g. AwaitingValidation).
@@ -4952,6 +4983,11 @@ impl CarrierObservation {
                             });
                             (extra.state, age_ms)
                         };
+                        let latency = if invalidated {
+                            resolve_latency(b_kind, None, invalidated_at)
+                        } else {
+                            resolve_latency(b_kind, extra.smoothed_rtt, invalidated_at)
+                        };
                         backups.push(BackupPathObservation {
                             path_id: format!("path-out-{}-r{}", self.base_path_id, extra.route_id),
                             kind: b_kind,
@@ -4959,6 +4995,7 @@ impl CarrierObservation {
                             remote_carrier: None,
                             state,
                             last_validation_age_ms,
+                            latency,
                         });
                     }
                     let evidence = if effective.backup_evidence_complete {
@@ -5016,6 +5053,11 @@ impl CarrierObservation {
                                 });
                                 (b.state, age_ms)
                             };
+                            let latency = if invalidated {
+                                resolve_latency(b_kind, None, invalidated_at)
+                            } else {
+                                resolve_latency(b_kind, b.smoothed_rtt, invalidated_at)
+                            };
                             BackupPathObservation {
                                 path_id: format!("path-out-{}-r{}", self.base_path_id, b.route_id),
                                 kind: b_kind,
@@ -5023,6 +5065,7 @@ impl CarrierObservation {
                                 remote_carrier: None,
                                 state,
                                 last_validation_age_ms,
+                                latency,
                             }
                         })
                         .collect();
@@ -5085,6 +5128,34 @@ impl CarrierObservation {
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64
         });
+        let primary_perf = custom.as_ref().and_then(|c| c.primary_performance());
+        let primary_invalidated =
+            invalidated_at.is_some_and(|inv| primary_last_response.is_none_or(|at| at < inv));
+        let primary_latency = if primary_invalidated {
+            resolve_latency(kind, None, invalidated_at)
+        } else {
+            resolve_latency(
+                kind,
+                primary_perf.and_then(|p| p.smoothed_rtt),
+                invalidated_at,
+            )
+        };
+        let primary_loss = if !matches!(
+            kind,
+            ServingPathKind::DirectQuic | ServingPathKind::RelayQuic
+        ) || primary_invalidated
+        {
+            PathLossReading::Unavailable
+        } else if let Some((sent, lost)) = primary_perf.and_then(|p| p.loss_window) {
+            PathLossReading::from_quic_window(sent, lost)
+        } else {
+            PathLossReading::Unavailable
+        };
+        let primary_traffic_counters = if primary_invalidated {
+            None
+        } else {
+            primary_perf.and_then(|p| p.traffic_counters)
+        };
         let primary = if kind == ServingPathKind::Unknown {
             missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
             None
@@ -5095,6 +5166,9 @@ impl CarrierObservation {
                 this_device_carrier,
                 remote_carrier: None,
                 last_response_age_ms,
+                latency: primary_latency,
+                loss: primary_loss,
+                traffic_counters: primary_traffic_counters,
             })
         };
         let subscriptions = self
@@ -10631,6 +10705,7 @@ mod tests {
                     local_relay_udp: Some(true),
                     state: BackupPathState::Ready,
                     last_validation_at: Some(t_backup1_val),
+                    smoothed_rtt: Some((Duration::from_millis(38), t_backup1_val)),
                 },
                 crate::CustomBackupObservation {
                     route_id: 3,
@@ -10638,6 +10713,7 @@ mod tests {
                     local_relay_udp: None,
                     state: BackupPathState::AwaitingValidation,
                     last_validation_at: None,
+                    smoothed_rtt: None,
                 },
             ]),
         });
@@ -11270,5 +11346,162 @@ mod tests {
             }),
             "upgrade must not emit unscoped PathChanged or duplicate Connected: {entries:?}"
         );
+    #[test]
+    fn carrier_observation_reports_performance_and_withdraws_on_invalidation() {
+        use shaman_protocol::{
+            BackupPathState, PathLatencyReading, PathLossReading, TransportByteCounters,
+        };
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        struct StubPerfCarrier {
+            primary_last_response: Mutex<Option<Instant>>,
+            primary_perf: Mutex<Option<crate::CustomPathPerformance>>,
+            backups: Mutex<Vec<crate::CustomBackupObservation>>,
+        }
+
+        impl crate::CustomCarrier for StubPerfCarrier {
+            fn send(
+                &self,
+                _request: http::Request<crate::RequestBody>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<http::Response<crate::BoxAnswerBody>, crate::CustomUnanswered>,
+            > {
+                Box::pin(async {
+                    Err(crate::CustomUnanswered {
+                        delivered: false,
+                        stale: false,
+                    })
+                })
+            }
+
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn give_up(&self) {}
+
+            fn kind(&self) -> CarrierKind {
+                CarrierKind::Http3DirectQuic
+            }
+
+            fn primary_last_response_at(&self) -> Option<Instant> {
+                *self.primary_last_response.lock().unwrap()
+            }
+
+            fn primary_performance(&self) -> Option<crate::CustomPathPerformance> {
+                *self.primary_perf.lock().unwrap()
+            }
+
+            fn backup_observations(&self) -> Vec<crate::CustomBackupObservation> {
+                self.backups.lock().unwrap().clone()
+            }
+        }
+
+        let t0 = Instant::now();
+        let t_sample = t0 + Duration::from_secs(2);
+        let carrier = Arc::new(StubPerfCarrier {
+            primary_last_response: Mutex::new(Some(t_sample)),
+            primary_perf: Mutex::new(Some(crate::CustomPathPerformance {
+                smoothed_rtt: Some((Duration::from_millis(24), t_sample)),
+                loss_window: Some((99, 1)),
+                traffic_counters: Some(TransportByteCounters {
+                    bytes_sent: 10_000,
+                    bytes_received: 20_000,
+                }),
+            })),
+            backups: Mutex::new(vec![crate::CustomBackupObservation {
+                route_id: 2,
+                kind: CarrierKind::Http3Relay,
+                local_relay_udp: Some(true),
+                state: BackupPathState::Ready,
+                last_validation_at: Some(t_sample),
+                smoothed_rtt: Some((Duration::from_millis(48), t_sample)),
+            }]),
+        });
+        let custom_dyn: Arc<dyn crate::CustomCarrier> = carrier.clone();
+        let obs = CarrierObservation::new_custom(&custom_dyn);
+        let h2_obs = CarrierObservation::new_http2(CarrierKind::Http2Tcp);
+        let fp = "b".repeat(64);
+
+        // 1. Before invalidation: QUIC reports measured primary & backup RTT, InsufficientTraffic at 99,
+        //    and byte counters; HTTP/2 reports Unavailable / None.
+        let t_check = t0 + Duration::from_secs(7);
+        let rec = obs.snapshot_at(&fp, "Studio", t_check).unwrap();
+        let primary = rec.primary.as_ref().unwrap();
+        assert_eq!(
+            primary.latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 24,
+                sample_age_ms: 5_000,
+            }
+        );
+        assert_eq!(
+            primary.loss,
+            PathLossReading::InsufficientTraffic {
+                eligible_sent_packets: 99
+            }
+        );
+        assert!(primary.traffic_counters.is_some());
+        assert_eq!(
+            rec.backups[0].latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 48,
+                sample_age_ms: 5_000,
+            }
+        );
+
+        let h2_rec = h2_obs.snapshot_at(&fp, "Studio", t_check).unwrap();
+        let h2_primary = h2_rec.primary.as_ref().unwrap();
+        assert_eq!(h2_primary.latency, PathLatencyReading::Unavailable);
+        assert_eq!(h2_primary.loss, PathLossReading::Unavailable);
+        assert_eq!(h2_primary.traffic_counters, None);
+
+        // 2. Wake/roam invalidation withdraws primary & backup latency, loss, and traffic counters.
+        let t_wake = t0 + Duration::from_secs(10);
+        obs.invalidate_evidence_at(t_wake);
+        let rec_inv = obs
+            .snapshot_at(&fp, "Studio", t_wake + Duration::from_secs(1))
+            .unwrap();
+        let inv_primary = rec_inv.primary.as_ref().unwrap();
+        assert_eq!(inv_primary.latency, PathLatencyReading::AwaitingMeasurement);
+        assert_eq!(inv_primary.loss, PathLossReading::Unavailable);
+        assert_eq!(inv_primary.traffic_counters, None);
+        assert_eq!(
+            rec_inv.backups[0].latency,
+            PathLatencyReading::AwaitingMeasurement
+        );
+
+        // 3. Fresh post-invalidation sample restores readings (100 sends -> Measured 0.0%).
+        let t_post = t_wake + Duration::from_secs(2);
+        *carrier.primary_last_response.lock().unwrap() = Some(t_post);
+        *carrier.primary_perf.lock().unwrap() = Some(crate::CustomPathPerformance {
+            smoothed_rtt: Some((Duration::from_millis(19), t_post)),
+            loss_window: Some((100, 0)),
+            traffic_counters: Some(TransportByteCounters {
+                bytes_sent: 12_000,
+                bytes_received: 24_000,
+            }),
+        });
+        let rec_post = obs
+            .snapshot_at(&fp, "Studio", t_post + Duration::from_secs(3))
+            .unwrap();
+        let post_primary = rec_post.primary.as_ref().unwrap();
+        assert_eq!(
+            post_primary.latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 19,
+                sample_age_ms: 3_000,
+            }
+        );
+        assert_eq!(
+            post_primary.loss,
+            PathLossReading::Measured {
+                lost_packets: 0,
+                eligible_sent_packets: 100,
+            }
+        );
+        assert!(post_primary.traffic_counters.is_some());
     }
 }

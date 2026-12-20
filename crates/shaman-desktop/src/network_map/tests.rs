@@ -2528,6 +2528,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         remote_carrier: None,
                         state: BackupPathState::Ready,
                         last_validation_age_ms: None,
+                        latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                     }],
                     backup_evidence: BackupEvidence::Complete,
                     work_state: ConnectionWorkState::CarryingWork,
@@ -2620,6 +2621,9 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         this_device_carrier: Some(RelayLegCarrier::Udp),
                         remote_carrier: None,
                         last_response_age_ms: None,
+                        latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                        loss: shaman_protocol::PathLossReading::Unavailable,
+                        traffic_counters: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2727,6 +2731,9 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         this_device_carrier: Some(RelayLegCarrier::WebSocket),
                         remote_carrier: None,
                         last_response_age_ms: None,
+                        latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                        loss: shaman_protocol::PathLossReading::Unavailable,
+                        traffic_counters: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2776,6 +2783,9 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                     this_device_carrier: Some(RelayLegCarrier::Udp),
                     remote_carrier: None,
                     last_response_age_ms: None,
+                    latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                    loss: shaman_protocol::PathLossReading::Unavailable,
+                    traffic_counters: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -2845,6 +2855,9 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         this_device_carrier: Some(RelayLegCarrier::WebSocket),
                         remote_carrier: None,
                         last_response_age_ms: None,
+                        latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                        loss: shaman_protocol::PathLossReading::Unavailable,
+                        traffic_counters: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -4242,5 +4255,330 @@ fn recent_changes_scene_renders_expanded_timeline_and_selected_detail() {
     assert!(
         detail_text.contains("Graph continues showing live connectivity."),
         "{detail_text}"
+fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_isolation() {
+    use shaman_protocol::{
+        BackupEvidence, BackupPathObservation, BackupPathState, ConnectionDirection,
+        ConnectionWorkState, LiveConnectionRecord, LocalConnectivitySnapshot, PathInstance,
+        PathLatencyReading, PathLossReading, RelayLegCarrier, ServingPathKind,
+        TransportByteCounters,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    let mut opened = Opening::new().open();
+    let rt = &mut opened.rt;
+    crate::testing::pose(rt, "network-map-connection-inspector");
+    rt.frame(1.0 / 60.0);
+
+    // 1. Primary QUIC connection A with measured latency, backup with measured latency,
+    //    second backup awaiting measurement, 99 eligible sends (Insufficient traffic),
+    //    and independent HTTP/2 connection B (Unavailable for latency, traffic, and loss).
+    let conn_a = |path_id: &str,
+                  kind: ServingPathKind,
+                  latency: PathLatencyReading,
+                  loss: PathLossReading,
+                  counters: Option<TransportByteCounters>| LiveConnectionRecord {
+        connection_id: "conn-out-A".to_owned(),
+        direction: ConnectionDirection::Outgoing,
+        peer_fingerprint: STUDIO_FP.to_owned(),
+        remote_alias: Some("Studio".to_owned()),
+        peer_id: None,
+        primary: Some(PathInstance {
+            path_id: path_id.to_owned(),
+            kind,
+            this_device_carrier: (kind == ServingPathKind::RelayQuic)
+                .then_some(RelayLegCarrier::Udp),
+            remote_carrier: None,
+            last_response_age_ms: Some(5_000),
+            latency,
+            loss,
+            traffic_counters: counters,
+        }),
+        backups: vec![
+            BackupPathObservation {
+                path_id: "path-out-A-b1".to_owned(),
+                kind: ServingPathKind::RelayQuic,
+                this_device_carrier: Some(RelayLegCarrier::Udp),
+                remote_carrier: None,
+                state: BackupPathState::Ready,
+                last_validation_age_ms: Some(14_000),
+                latency: PathLatencyReading::Measured {
+                    smoothed_ms: 42,
+                    sample_age_ms: 14_000,
+                },
+            },
+            BackupPathObservation {
+                path_id: "path-out-A-b2".to_owned(),
+                kind: ServingPathKind::DirectQuic,
+                this_device_carrier: None,
+                remote_carrier: None,
+                state: BackupPathState::AwaitingValidation,
+                last_validation_age_ms: None,
+                latency: PathLatencyReading::AwaitingMeasurement,
+            },
+        ],
+        backup_evidence: BackupEvidence::Complete,
+        work_state: ConnectionWorkState::CarryingWork,
+        subscriptions: Vec::new(),
+        missing_evidence: Vec::new(),
+    };
+    let conn_b = LiveConnectionRecord {
+        connection_id: "conn-out-B".to_owned(),
+        direction: ConnectionDirection::Outgoing,
+        peer_fingerprint: STUDIO_FP.to_owned(),
+        remote_alias: Some("Studio".to_owned()),
+        peer_id: None,
+        primary: Some(PathInstance::new(
+            "path-out-B-h2",
+            ServingPathKind::DirectTcp,
+        )),
+        backups: Vec::new(),
+        backup_evidence: BackupEvidence::Complete,
+        work_state: ConnectionWorkState::Idle,
+        subscriptions: Vec::new(),
+        missing_evidence: Vec::new(),
+    };
+
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 30,
+            connections: vec![
+                conn_a(
+                    "path-out-A-r1",
+                    ServingPathKind::DirectQuic,
+                    PathLatencyReading::Measured {
+                        smoothed_ms: 24,
+                        sample_age_ms: 5_000,
+                    },
+                    PathLossReading::from_quic_window(99, 0),
+                    Some(TransportByteCounters {
+                        bytes_sent: 10_000,
+                        bytes_received: 20_000,
+                    }),
+                ),
+                conn_b.clone(),
+            ],
+            remotes: Vec::new(),
+        });
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::Connection {
+                    fingerprint: STUDIO_FP.to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    pairing_key: "Studio".to_owned(),
+                    connection_id: "conn-out-A".to_owned(),
+                },
+                &snap,
+            );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Primary and backup latencies are shown; expanded traffic/loss are hidden until expanded.
+    let primary_lat = collect_all_text(rt, view::MAP_CONNECTION_PRIMARY_LATENCY_KEY);
+    assert!(primary_lat.contains("24 ms · 5s ago"), "{primary_lat:?}");
+    let b1_lat = collect_all_text(rt, &view::connection_backup_latency_key("path-out-A-b1"));
+    assert!(b1_lat.contains("42 ms · 14s ago"), "{b1_lat:?}");
+    let b2_lat = collect_all_text(rt, &view::connection_backup_latency_key("path-out-A-b2"));
+    assert!(b2_lat.contains("Awaiting measurement"), "{b2_lat:?}");
+    assert!(
+        rt.find(view::MAP_CONNECTION_TRAFFIC_KEY).is_none(),
+        "local traffic must stay inside expanded performance details"
+    );
+    assert!(
+        rt.find(view::MAP_CONNECTION_LOSS_KEY).is_none(),
+        "estimated loss must stay inside expanded performance details"
+    );
+
+    // 2. Expand performance details: first sample awaits valid interval; 99 sends -> Insufficient traffic.
+    press(rt, view::MAP_CONNECTION_PERF_TOGGLE_KEY);
+    rt.frame(1.0 / 60.0);
+    let traffic1 = collect_all_text(rt, view::MAP_CONNECTION_TRAFFIC_KEY);
+    assert!(traffic1.contains("Awaiting measurement"), "{traffic1:?}");
+    let loss99 = collect_all_text(rt, view::MAP_CONNECTION_LOSS_KEY);
+    assert!(loss99.contains("Insufficient traffic"), "{loss99:?}");
+    assert!(
+        !loss99.contains("0.0%"),
+        "99 sends must not display 0%: {loss99:?}"
+    );
+
+    // 3. Advance actual elapsed time by ~2.033 s (two 1/60 s frames + 2.0 s) and land sample
+    //    with 100 eligible sends (0 lost) and +4000 B tx / +2000 B rx.
+    //    Rate uses actual elapsed time (~1967 B/s = 1.9 KiB/s tx, ~984 B/s rx), never assuming 1 s.
+    rt.frame(2.0);
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 31,
+            connections: vec![
+                conn_a(
+                    "path-out-A-r1",
+                    ServingPathKind::DirectQuic,
+                    PathLatencyReading::Measured {
+                        smoothed_ms: 24,
+                        sample_age_ms: 5_000,
+                    },
+                    PathLossReading::from_quic_window(100, 0),
+                    Some(TransportByteCounters {
+                        bytes_sent: 14_000,
+                        bytes_received: 22_000,
+                    }),
+                ),
+                conn_b.clone(),
+            ],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let traffic2 = collect_all_text(rt, view::MAP_CONNECTION_TRAFFIC_KEY);
+    assert!(
+        traffic2.contains("1.9 KiB/s") && traffic2.contains("984 B/s"),
+        "expected rates computed from actual ~2.033 s elapsed time, got {traffic2:?}"
+    );
+    let loss100 = collect_all_text(rt, view::MAP_CONNECTION_LOSS_KEY);
+    assert!(
+        loss100.contains("0.0% (0/100 packets · 30s)"),
+        "100 eligible sends with 0 losses must show measured 0.0%: {loss100:?}"
+    );
+
+    // 4. Counter reset (bytes decrease) cleanly returns traffic to Awaiting measurement.
+    rt.frame(1.0);
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 32,
+            connections: vec![
+                conn_a(
+                    "path-out-A-r1",
+                    ServingPathKind::DirectQuic,
+                    PathLatencyReading::Measured {
+                        smoothed_ms: 24,
+                        sample_age_ms: 5_000,
+                    },
+                    PathLossReading::from_quic_window(100, 3),
+                    Some(TransportByteCounters {
+                        bytes_sent: 500,
+                        bytes_received: 22_500,
+                    }),
+                ),
+                conn_b.clone(),
+            ],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        collect_all_text(rt, view::MAP_CONNECTION_TRAFFIC_KEY).contains("Awaiting measurement"),
+        "counter reset must return traffic rate to Awaiting measurement"
+    );
+    assert!(
+        collect_all_text(rt, view::MAP_CONNECTION_LOSS_KEY).contains("3.0% (3/100 packets · 30s)")
+    );
+
+    // 5. Advance 26 s without a fresh sample (total sample age 31 s >= 30 s) ->
+    //    primary and backup readings become historical ("last measured ...").
+    rt.update(|w, _| {
+        w.timings.network_map_stream_stale = std::time::Duration::from_secs(120);
+        w.timings.network_map_refresh = std::time::Duration::from_secs(120);
+    });
+    rt.frame(26.0);
+    let hist_primary = collect_all_text(rt, view::MAP_CONNECTION_PRIMARY_LATENCY_KEY);
+    assert!(
+        hist_primary.contains("24 ms · last measured 31s ago"),
+        "latency >30s must be marked historical: {hist_primary:?}"
+    );
+    let hist_backup = collect_all_text(rt, &view::connection_backup_latency_key("path-out-A-b1"));
+    assert!(
+        hist_backup.contains("42 ms · last measured 40s ago"),
+        "backup latency >30s must be marked historical: {hist_backup:?}"
+    );
+
+    // 6. Independent HTTP/2 connection B stays Unavailable for latency, traffic, and loss.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::Connection {
+                    fingerprint: STUDIO_FP.to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    pairing_key: "Studio".to_owned(),
+                    connection_id: "conn-out-B".to_owned(),
+                },
+                &snap,
+            );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(collect_all_text(rt, view::MAP_CONNECTION_PRIMARY_LATENCY_KEY).contains("Unavailable"));
+    assert!(collect_all_text(rt, view::MAP_CONNECTION_TRAFFIC_KEY).contains("Unavailable"));
+    assert!(collect_all_text(rt, view::MAP_CONNECTION_LOSS_KEY).contains("Unavailable"));
+}
+
+#[test]
+fn shared_performance_sampler_runs_once_across_two_windows_and_stops_when_hidden() {
+    let mut opened = Opening::new().open();
+    let rt = &mut opened.rt;
+    let mut asks = running(rt);
+    crate::testing::pose(rt, "network-map-connection-inspector");
+    rt.update(|w, _| {
+        w.timings.network_map_refresh = std::time::Duration::from_secs(1);
+        w.timings.network_map_stream_stale = std::time::Duration::from_secs(60);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Open a second detached network map window alongside the in-place map.
+    rt.update(|w, tx| {
+        w.open_network_map_window(&MapTarget::InPlace, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.network_map.detached_keys().len(), 1);
+    let _ = asked(&mut asks); // drain initial open asks
+
+    // Advance 1.0 s with TWO map windows open: must issue exactly ONE shared passive refresh.
+    rt.frame(1.0);
+    let refresh_count = asked(&mut asks)
+        .into_iter()
+        .filter(|ask| {
+            matches!(
+                ask,
+                crate::run::Ask::Own(
+                    crate::run::own::OwnRequest::ReadPassiveServingDiagnostics { .. }
+                )
+            )
+        })
+        .count();
+    assert_eq!(
+        refresh_count, 1,
+        "two open map windows must share one 1s passive sampler"
+    );
+
+    // Close both map windows (hidden/closed): routine sampling must stop completely.
+    let detached_key = rt.state.network_map.detached_keys().pop().unwrap();
+    rt.update(|w, tx| {
+        w.close_network_map(tx);
+        w.network_map.close_detached_for_test(&detached_key);
+    });
+    let _ = asked(&mut asks);
+    rt.frame(1.0);
+    rt.frame(1.0);
+    rt.frame(1.0);
+    let hidden_refreshes = asked(&mut asks)
+        .into_iter()
+        .filter(|ask| {
+            matches!(
+                ask,
+                crate::run::Ask::Own(
+                    crate::run::own::OwnRequest::ReadPassiveServingDiagnostics { .. }
+                )
+            )
+        })
+        .count();
+    assert_eq!(
+        hidden_refreshes, 0,
+        "routine 1s sampling must stop when all map windows are hidden/closed"
     );
 }

@@ -1,6 +1,6 @@
 //! Connection statistics
 
-use crate::Duration;
+use crate::{Duration, Instant};
 use crate::FrameType;
 use crate::FxHashMap;
 
@@ -217,6 +217,19 @@ impl core::fmt::Debug for FrameStats {
 pub struct PathStats {
     /// Current best estimate of this connection's latency (round-trip-time).
     pub rtt: Duration,
+    /// Actual measured smoothed RTT on this path, or `None` while only an
+    /// initial estimate (or pre-migration value) exists (`#1252`, `#1282`).
+    pub smoothed_rtt: Option<Duration>,
+    /// Monotonic timestamp of the latest actual RTT sample recorded on this
+    /// path, or `None` before any sample has been measured (`#1252`, `#1282`).
+    pub rtt_sample_at: Option<Instant>,
+    /// Eligible non-probe ack-eliciting packets sent on this path within the
+    /// rolling 30-second loss window (`#1252`, `#1282`).
+    pub eligible_sent_packets_30s: u64,
+    /// Eligible non-probe packets sent within the rolling 30-second loss window
+    /// that have been declared lost (attributed to original send time,
+    /// `#1252`, `#1282`).
+    pub eligible_lost_packets_30s: u64,
     /// Statistics about datagrams and bytes sent on this path.
     pub udp_tx: UdpStats,
     /// Statistics about datagrams and bytes received on this path.
@@ -327,6 +340,10 @@ impl core::ops::Add<PathStats> for ConnectionStats {
         // rtt, cwnd and current_mtu fields.
         let PathStats {
             rtt: _,
+            smoothed_rtt: _,
+            rtt_sample_at: _,
+            eligible_sent_packets_30s: _,
+            eligible_lost_packets_30s: _,
             udp_tx,
             udp_rx,
             frame_tx,
@@ -365,6 +382,10 @@ impl core::ops::AddAssign<PathStats> for ConnectionStats {
         // rtt, cwnd and current_mtu fields.
         let PathStats {
             rtt: _,
+            smoothed_rtt: _,
+            rtt_sample_at: _,
+            eligible_sent_packets_30s: _,
+            eligible_lost_packets_30s: _,
             udp_tx: path_udp_tx,
             udp_rx: path_udp_rx,
             frame_tx: path_frame_tx,

@@ -406,8 +406,28 @@ impl CustomCarrier for DirectH3Carrier {
     fn backup_observations(&self) -> Vec<shaman_pairing::CustomBackupObservation> {
         self.conn
             .paths()
-            .map(|p| p.backup_observations())
+            .map(|p| p.backup_observations(self.conn.quic_connection()))
             .unwrap_or_default()
+    }
+
+    fn primary_performance(&self) -> Option<shaman_pairing::CustomPathPerformance> {
+        let path_id = if let Some(paths) = self.conn.paths() {
+            paths.handle.observed.borrow().primary_path_id?
+        } else {
+            noq::PathId::ZERO
+        };
+        let stats = self.conn.quic_connection().path_stats(path_id)?;
+        Some(shaman_pairing::CustomPathPerformance {
+            smoothed_rtt: stats.smoothed_rtt.zip(stats.rtt_sample_at),
+            loss_window: Some((
+                stats.eligible_sent_packets_30s,
+                stats.eligible_lost_packets_30s,
+            )),
+            traffic_counters: Some(shaman_protocol::TransportByteCounters {
+                bytes_sent: stats.udp_tx.bytes,
+                bytes_received: stats.udp_rx.bytes,
+            }),
+        })
     }
 
     fn has_validated_backup(&self) -> bool {

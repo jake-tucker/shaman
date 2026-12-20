@@ -2749,6 +2749,30 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("network-map-recent-changes", |w| {
         pose_network_map_recent_changes(w);
+    ("network-map-connection-performance", |w| {
+        pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
+        // Feed a second sample 1s later so the shared traffic rate sampler shows live rates.
+        let live = w.settings.serving.live_connections().to_vec();
+        let bumped: Vec<_> = live
+            .into_iter()
+            .map(|mut c| {
+                if let Some(primary) = &mut c.primary
+                    && let Some(counters) = &mut primary.traffic_counters
+                {
+                    counters.bytes_sent = counters.bytes_sent.saturating_add(12_800);
+                    counters.bytes_received = counters.bytes_received.saturating_add(49_152);
+                }
+                c
+            })
+            .collect();
+        w.network_map.sample_traffic_rates(Some(1.0), &bumped);
+        w.reconcile_network_map();
+        if let Some(map) = w
+            .network_map
+            .window_mut(&crate::network_map::MapTarget::InPlace)
+        {
+            map.performance_details_open = true;
+        }
     }),
 ];
 
@@ -6655,6 +6679,15 @@ fn pose_network_map_connections(
                     this_device_carrier: None,
                     remote_carrier: None,
                     last_response_age_ms: Some(8_000),
+                    latency: shaman_protocol::PathLatencyReading::Measured {
+                        smoothed_ms: 18,
+                        sample_age_ms: 4_000,
+                    },
+                    loss: shaman_protocol::PathLossReading::from_quic_window(125, 1),
+                    traffic_counters: Some(shaman_protocol::TransportByteCounters {
+                        bytes_sent: 100_000,
+                        bytes_received: 250_000,
+                    }),
                 }),
                 backups: vec![
                     BackupPathObservation {
@@ -6664,6 +6697,10 @@ fn pose_network_map_connections(
                         remote_carrier: None,
                         state: BackupPathState::Ready,
                         last_validation_age_ms: Some(14_000),
+                        latency: shaman_protocol::PathLatencyReading::Measured {
+                            smoothed_ms: 46,
+                            sample_age_ms: 42_000,
+                        },
                     },
                     BackupPathObservation {
                         path_id: "path-out-1-b2".to_owned(),
@@ -6672,6 +6709,7 @@ fn pose_network_map_connections(
                         remote_carrier: None,
                         state: BackupPathState::AwaitingValidation,
                         last_validation_age_ms: None,
+                        latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                     },
                 ],
                 backup_evidence: BackupEvidence::Complete,
@@ -6749,6 +6787,17 @@ fn pose_network_map_connections(
                     this_device_carrier: Some(RelayLegCarrier::Udp),
                     remote_carrier: None,
                     last_response_age_ms: Some(3_000),
+                    latency: shaman_protocol::PathLatencyReading::Measured {
+                        smoothed_ms: 31,
+                        sample_age_ms: 3_000,
+                    },
+                    loss: shaman_protocol::PathLossReading::InsufficientTraffic {
+                        eligible_sent_packets: 42,
+                    },
+                    traffic_counters: Some(shaman_protocol::TransportByteCounters {
+                        bytes_sent: 10_000,
+                        bytes_received: 12_000,
+                    }),
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -6842,6 +6891,11 @@ fn pose_network_map_handoff(w: &mut Window) {
                     this_device_carrier: Some(RelayLegCarrier::Udp),
                     remote_carrier: None,
                     last_response_age_ms: None,
+                    latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                    loss: shaman_protocol::PathLossReading::InsufficientTraffic {
+                        eligible_sent_packets: 0,
+                    },
+                    traffic_counters: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,

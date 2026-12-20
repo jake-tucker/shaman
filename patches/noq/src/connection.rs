@@ -2020,8 +2020,9 @@ impl State {
     /// This gets the stats from [`proto::Connection`]. If that returns `None`
     /// it gets them from `Self::final_path_stats` instead.
     pub(crate) fn path_stats(&mut self, path_id: PathId) -> Option<PathStats> {
+        let now = self.runtime.now();
         self.inner
-            .path_stats(path_id)
+            .path_stats_at(path_id, now)
             .or_else(|| self.final_path_stats.get(&path_id).copied())
     }
 

@@ -139,9 +139,18 @@ fn inspector_machine_discovery_associations(
 
 pub(crate) const MAP_STALE_NOTICE_KEY: &str = "network-map-stale-notice";
 pub(crate) const MAP_CONNECTION_PRIMARY_AGE_KEY: &str = "network-map-connection-primary-age";
+pub(crate) const MAP_CONNECTION_PRIMARY_LATENCY_KEY: &str =
+    "network-map-connection-primary-latency";
+pub(crate) const MAP_CONNECTION_PERF_TOGGLE_KEY: &str = "network-map-connection-perf-toggle";
+pub(crate) const MAP_CONNECTION_TRAFFIC_KEY: &str = "network-map-connection-traffic";
+pub(crate) const MAP_CONNECTION_LOSS_KEY: &str = "network-map-connection-loss";
 
 pub(crate) fn connection_backup_key(path_id: &str) -> String {
     format!("network-map-connection-backup-{path_id}")
+}
+
+pub(crate) fn connection_backup_latency_key(path_id: &str) -> String {
+    format!("network-map-connection-backup-latency-{path_id}")
 }
 
 pub(crate) fn graph_group_key(group_id: &str) -> String {
@@ -2545,6 +2554,18 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         )
                         .key(MAP_CONNECTION_PRIMARY_AGE_KEY),
                     )
+                    .child(
+                        inspector_row(
+                            "Latency",
+                            &conn
+                                .primary
+                                .as_ref()
+                                .map(|p| p.latency.label())
+                                .unwrap_or_else(|| "Unavailable".to_owned()),
+                            kit,
+                        )
+                        .key(MAP_CONNECTION_PRIMARY_LATENCY_KEY),
+                    )
                     .child(inspector_row("Work", conn.work_state.detail_label(), kit));
 
                 if let Some(primary) = &conn.primary
@@ -2578,10 +2599,15 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         };
                         let summary =
                             format!("{} · {} · {}", backup.label(), backup.state.label(), age);
-                        panel = panel.child(
-                            inspector_row(&row_label, &summary, kit)
-                                .key(connection_backup_key(&backup.path_id)),
-                        );
+                        panel = panel
+                            .child(
+                                inspector_row(&row_label, &summary, kit)
+                                    .key(connection_backup_key(&backup.path_id)),
+                            )
+                            .child(
+                                inspector_row("Backup latency", &backup.latency.label(), kit)
+                                    .key(connection_backup_latency_key(&backup.path_id)),
+                            );
                         if let Some((local_leg, far_leg)) =
                             backup.relay_leg_labels(&conn.connection_id)
                         {
@@ -2606,6 +2632,48 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         "Backup unknown · Backup evidence unavailable on this connection",
                         kit,
                     ));
+                }
+
+                let perf_open = map.performance_details_open;
+                let perf_t = target.clone();
+                panel = panel
+                    .child(section_label("Performance details", kit))
+                    .child(
+                        Button::new(if perf_open {
+                            "Hide performance details"
+                        } else {
+                            "Show performance details"
+                        })
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                            mutate_target(w, &perf_t, tx, |m, _, _| {
+                                m.performance_details_open = !m.performance_details_open;
+                            });
+                        })
+                        .build(kit)
+                        .key(MAP_CONNECTION_PERF_TOGGLE_KEY),
+                    );
+                if perf_open {
+                    let traffic_label = snapshot.traffic_rate(&conn.connection_id).label();
+                    let loss_label = conn
+                        .primary
+                        .as_ref()
+                        .map(|p| p.loss.label())
+                        .unwrap_or_else(|| "Unavailable".to_owned());
+                    panel = panel
+                        .child(
+                            inspector_row("Local traffic", &traffic_label, kit)
+                                .key(MAP_CONNECTION_TRAFFIC_KEY),
+                        )
+                        .child(
+                            inspector_row("Estimated packet loss", &loss_label, kit)
+                                .key(MAP_CONNECTION_LOSS_KEY),
+                        )
+                        .child(muted_note(
+                            "Local transport byte rates over actual elapsed time; control packets may contribute. Estimated loss uses a rolling 30 s sending QUIC window with at least 100 eligible non-probe packets.",
+                            kit,
+                        ));
                 }
 
                 panel = panel.child(section_label("Active subscriptions", kit));

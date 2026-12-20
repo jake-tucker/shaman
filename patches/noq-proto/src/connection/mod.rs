@@ -3231,11 +3231,31 @@ impl Connection {
         stats
     }
 
-    /// Returns path statistics
+    /// Returns path statistics using the path's latest recorded loss-window
+    /// timestamp when available.
     pub fn path_stats(&mut self, path_id: PathId) -> Option<PathStats> {
+        let now = self
+            .paths
+            .get(&path_id)?
+            .data
+            .loss_window
+            .latest_time()
+            .unwrap_or_else(Instant::now);
+        self.path_stats_at(path_id, now)
+    }
+
+    /// Returns path statistics evaluated at monotonic timestamp `now`, including
+    /// actual measured smoothed RTT (distinct from initial estimates) and the
+    /// rolling 30-second sending-path eligible loss window (`#1252`, `#1282`).
+    pub fn path_stats_at(&mut self, path_id: PathId, now: Instant) -> Option<PathStats> {
         let path = self.paths.get(&path_id)?;
         let mut stats = self.path_stats.get(path_id).unwrap_or_default();
         stats.rtt = path.data.rtt.get();
+        stats.smoothed_rtt = path.data.rtt.measured_smoothed();
+        stats.rtt_sample_at = path.data.rtt.last_sample_at();
+        let (eligible_sent, eligible_lost) = path.data.loss_window.snapshot(now);
+        stats.eligible_sent_packets_30s = eligible_sent;
+        stats.eligible_lost_packets_30s = eligible_lost;
         stats.cwnd = path.data.congestion.window();
         stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
         stats.current_mtu = path.data.mtud.current_mtu();
@@ -3521,7 +3541,7 @@ impl Connection {
             }
         };
 
-        if self.detect_spurious_loss(&ack, space, path) {
+        if self.detect_spurious_loss(now, &ack, space, path) {
             self.path_stats.get_mut(path).spurious_congestion_events += 1;
             self.path_data_mut(path)
                 .congestion
@@ -3604,7 +3624,7 @@ impl Connection {
             let next_pn = self.spaces[space].for_path(path).next_packet_number;
             let path_data = self.path_data_mut(path);
             // TODO(@divma): should be a method of path, should be contained in a single place
-            path_data.rtt.update(ack_delay, rtt);
+            path_data.rtt.update(now, ack_delay, rtt);
             if path_data.first_packet_after_rtt_sample.is_none() {
                 path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
             }
@@ -3657,29 +3677,49 @@ impl Connection {
         Ok(())
     }
 
-    fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, path: PathId) -> bool {
-        let lost_packets = &mut self.spaces[space].for_path(path).lost_packets;
+    fn detect_spurious_loss(
+        &mut self,
+        now: Instant,
+        ack: &frame::Ack,
+        space: SpaceId,
+        path: PathId,
+    ) -> bool {
+        let mut spurious_eligible_times = Vec::new();
+        let all_spurious = {
+            let lost_packets = &mut self.spaces[space].for_path(path).lost_packets;
 
-        if lost_packets.is_empty() {
-            return false;
-        }
+            if lost_packets.is_empty() {
+                return false;
+            }
 
-        for range in ack.iter() {
-            let spurious_losses: Vec<u64> = lost_packets
-                .range(range.clone())
-                .map(|(&pn, _info)| pn)
-                .collect();
+            for range in ack.iter() {
+                let spurious_losses: Vec<u64> = lost_packets
+                    .range(range.clone())
+                    .map(|(&pn, _info)| pn)
+                    .collect();
 
-            for pn in spurious_losses {
-                lost_packets.remove(&pn);
+                for pn in spurious_losses {
+                    if let Some(info) = lost_packets.remove(&pn)
+                        && info.loss_eligible
+                    {
+                        spurious_eligible_times.push(info.time_sent);
+                    }
+                }
+            }
+
+            // If this ACK frame acknowledged all deemed lost packets,
+            // then we have raised a spurious congestion event in the past.
+            // We cannot conclude when there are remaining packets,
+            // but future ACK frames might indicate a spurious loss detection.
+            lost_packets.is_empty()
+        };
+        if !spurious_eligible_times.is_empty() {
+            let loss_window = &mut self.path_data_mut(path).loss_window;
+            for time_sent in spurious_eligible_times {
+                loss_window.undo_spurious_loss(time_sent, now);
             }
         }
-
-        // If this ACK frame acknowledged all deemed lost packets,
-        // then we have raised a spurious congestion event in the past.
-        // We cannot conclude when there are remaining packets,
-        // but future ACK frames might indicate a spurious loss detection.
-        lost_packets.is_empty()
+        all_spurious
     }
 
     /// Drain lost packets that we reasonably think will never arrive
@@ -4118,11 +4158,15 @@ impl Connection {
                 path.pending |= info.path_retransmits;
                 path.mtud.on_non_probe_lost(packet, info.size);
                 path.congestion.on_packet_lost(info.size, packet, now);
+                if info.loss_eligible {
+                    path.loss_window.record_loss(info.time_sent, now);
+                }
 
                 self.spaces[pn_space].for_path(path_id).lost_packets.insert(
                     packet,
                     LostPacket {
                         time_sent: info.time_sent,
+                        loss_eligible: info.loss_eligible,
                     },
                 );
             }
@@ -8436,6 +8480,9 @@ struct SentFrames {
     non_retransmits: bool,
     /// If the datagram containing these frames should be padded to the min MTU
     requires_padding: bool,
+    /// Whether this packet contains at least one non-probe frame (excluding
+    /// ACK, PATH_ACK, PING, IMMEDIATE_ACK, PATH_CHALLENGE, PATH_RESPONSE, CLOSE).
+    has_non_probe_frame: bool,
 }
 
 impl SentFrames {
@@ -8453,6 +8500,18 @@ impl SentFrames {
 
     fn record_sent_frame(&mut self, frame: frame::EncodableFrame<'_>) {
         use frame::EncodableFrame::*;
+        if !matches!(
+            frame,
+            Ack(_)
+                | PathAck(_)
+                | Ping(_)
+                | ImmediateAck(_)
+                | PathChallenge(_)
+                | PathResponse(_)
+                | Close(_)
+        ) {
+            self.has_non_probe_frame = true;
+        }
         match frame {
             PathAck(path_ack_encoder) => {
                 if let Some(max) = path_ack_encoder.ranges.max() {
