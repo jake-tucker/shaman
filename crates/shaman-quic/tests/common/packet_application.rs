@@ -297,6 +297,13 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         protocol_version: PROTOCOL_VERSION,
         offer: None,
         phase: EnrollmentPhase::Prepare,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     let (a, leg) = join().await;
     let b = calling.install(leg).unwrap();

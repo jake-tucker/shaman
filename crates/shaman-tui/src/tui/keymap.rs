@@ -794,27 +794,38 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeGrantCancel),
             _ => None,
         }),
-        ServeInputMode::Ways(action) => moved.or_else(of_the_key).or(match pressed {
-            (KeyCode::Char(' '), KeyModifiers::NONE) => action.map(WayAction::command),
-            (KeyCode::Char('x') | KeyCode::Backspace, KeyModifiers::NONE)
-                if action == Some(WayAction::RemoveExtra) =>
-            {
-                Some(SemanticCommandId::ServeToggleAddress)
+        ServeInputMode::Ways(action) => {
+            if pressed == (KeyCode::Char('s'), KeyModifiers::NONE) {
+                return Some(CommandId::ServeToggleNetworkSharing);
             }
-            (KeyCode::Char('a'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRelayAdd),
-            (KeyCode::Char('n'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeAddHostname),
-            (KeyCode::Char('m'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeAddManualIp),
-            (KeyCode::Char('g'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeInviteGrant),
-            (KeyCode::Char('f'), KeyModifiers::NONE) => {
-                Some(SemanticCommandId::ServeToggleFingerprint)
-            }
-            (KeyCode::Char('y'), KeyModifiers::NONE) => {
-                Some(SemanticCommandId::ServeCopyFingerprint)
-            }
-            (KeyCode::Enter, KeyModifiers::NONE) => Some(SemanticCommandId::ServeConfirm),
-            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
-            _ => None,
-        }),
+            moved.or_else(of_the_key).or(match pressed {
+                (KeyCode::Char(' '), KeyModifiers::NONE) => action.map(WayAction::command),
+                (KeyCode::Char('x') | KeyCode::Backspace, KeyModifiers::NONE)
+                    if action == Some(WayAction::RemoveExtra) =>
+                {
+                    Some(SemanticCommandId::ServeToggleAddress)
+                }
+                (KeyCode::Char('a'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRelayAdd),
+                (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                    Some(SemanticCommandId::ServeAddHostname)
+                }
+                (KeyCode::Char('m'), KeyModifiers::NONE) => {
+                    Some(SemanticCommandId::ServeAddManualIp)
+                }
+                (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                    Some(SemanticCommandId::ServeInviteGrant)
+                }
+                (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                    Some(SemanticCommandId::ServeToggleFingerprint)
+                }
+                (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                    Some(SemanticCommandId::ServeCopyFingerprint)
+                }
+                (KeyCode::Enter, KeyModifiers::NONE) => Some(SemanticCommandId::ServeConfirm),
+                (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
+                _ => None,
+            })
+        }
         ServeInputMode::DirectExtraEntry(_) => match (key.code, key.modifiers) {
             (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeDirectExtraCancel),
             (KeyCode::Enter, KeyModifiers::NONE) => {
@@ -1130,6 +1141,17 @@ pub(super) fn command_for_connect_overlay_event(
             Some(CommandId::InvokeSemantic(
                 SemanticCommandId::ConnectMoveAddressDown,
             ))
+        }
+        (
+            ConnectInputMode::Ways | ConnectInputMode::PairBack,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+        ) => Some(CommandId::ConnectToggleNetworkSharing),
+        (ConnectInputMode::PairBack, KeyCode::Char('r'), KeyModifiers::NONE) => {
+            Some(CommandId::ConnectTogglePairBackNetworkRead)
+        }
+        (ConnectInputMode::PairBack, KeyCode::Char('p'), KeyModifiers::NONE) => {
+            Some(CommandId::ConnectTogglePairBackNetworkSharing)
         }
         (
             ConnectInputMode::Invite

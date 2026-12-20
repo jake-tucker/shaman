@@ -402,6 +402,7 @@ pub fn begin_invite(application: &mut Application) -> shaman::tui::ServeRequest 
 pub fn offering(ways: Vec<shaman::protocol::Way>) -> shaman::protocol::IssueInviteRequest {
     shaman::protocol::IssueInviteRequest::offering(ways)
         .granting(shaman::protocol::PeerGrantPreset::Operate.grant())
+        .with_reviewed_sharing(true, false, false)
 }
 
 /// Sizes a surface is read at: roomy, ordinary, and narrow.
@@ -474,6 +475,7 @@ pub fn remote_granting(
         capabilities,
         posture_ceiling,
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 
@@ -1207,6 +1209,7 @@ pub fn application_looking_at_studio() -> Application {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list the paired remotes");

@@ -854,3 +854,575 @@ fn direct_probes_require_both_a_new_enough_pairing_and_explicit_support() {
     let answer: ProbeAnswer = serde_json::from_value(json!({"future":true})).unwrap();
     assert!(!request.ready && !answer.offer.ready);
 }
+
+#[test]
+fn network_read_capability_is_additive_across_both_upgrade_orders() {
+    // 1. Newer server (155) -> newer client: `network:read` round-trips cleanly
+    //    over EnrollmentResponse, PairingHealth, PairingUpdate, and SessionError.
+    let health: PairingHealth = serde_json::from_value(json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "capabilities": ["sessions:read", "network:read"],
+        "posture_ceiling": "routine"
+    }))
+    .expect("PairingHealth with network:read parses");
+    let grant = health
+        .grant
+        .grant_spoken_at(health.protocol_version)
+        .unwrap();
+    assert!(grant.allows(PeerCapability::NetworkRead));
+    assert!(grant.reads_network());
+
+    let refusal: SessionError = serde_json::from_value(json!({
+        "code": "peer_capability_required",
+        "message": PeerCapability::NetworkRead.refusal(),
+        "required_capability": "network:read"
+    }))
+    .expect("SessionError with network:read parses");
+    assert_eq!(
+        refusal.required_capability,
+        Some(PeerCapability::NetworkRead)
+    );
+
+    // 2. Older server (floor..154) -> newer client: omitting `network:read`
+    //    never synthesizes it; missing support stays private.
+    let old_health: PairingHealth = serde_json::from_value(json!({
+        "protocol_version": PROTOCOL_FLOOR,
+        "capabilities": [
+            "sessions:read",
+            "sessions:operate",
+            "filesystem:read",
+            "usage:read",
+            "forge:read",
+            "forge:write",
+            "agents:remote"
+        ],
+        "posture_ceiling": "unrestricted"
+    }))
+    .expect("pre-network:read PairingHealth parses");
+    let old_grant = old_health
+        .grant
+        .grant_spoken_at(old_health.protocol_version)
+        .unwrap();
+    assert!(!old_grant.allows(PeerCapability::NetworkRead));
+    assert!(!old_grant.reads_network());
+
+    // 3. Future unknown capability alongside `network:read` is dropped cleanly
+    //    by `StatedGrant::grant()` without breaking ordinary access.
+    let future_enroll: EnrollmentResponse = serde_json::from_value(json!({
+        "hostname": "studio",
+        "protocol_version": PROTOCOL_VERSION,
+        "capabilities": ["sessions:read", "network:read", "future:cap"],
+        "posture_ceiling": "ask"
+    }))
+    .expect("EnrollmentResponse with unknown capability parses");
+    let future_grant = future_enroll.grant.grant().unwrap();
+    assert_eq!(
+        future_grant.capabilities(),
+        &[PeerCapability::SessionsRead, PeerCapability::NetworkRead]
+    );
+}
+
+#[test]
+fn network_sharing_wire_is_additive_across_floor_and_tolerates_future_fields() {
+    use shaman_pairing::{
+        NetworkSharingSyncRequest, NetworkSharingSyncResponse, PairingNetworkSharing,
+    };
+    use shaman_protocol::{NETWORK_SHARING_SINCE, NetworkSharingState};
+
+    const {
+        assert!(PROTOCOL_VERSION >= NETWORK_SHARING_SINCE);
+        assert!(PROTOCOL_FLOOR < NETWORK_SHARING_SINCE);
+    }
+
+    // 1. Pre-156 PairingUpdate omits `network_sharing` and deserializes to None (private).
+    let legacy_update: PairingUpdate = serde_json::from_value(json!({
+        "direct": { "state": "closed" },
+        "relays": []
+    }))
+    .expect("pre-sharing PairingUpdate deserializes cleanly");
+    assert!(legacy_update.network_sharing.is_none());
+
+    // 2. Current PairingUpdate with `network_sharing` + extra future fields deserializes cleanly.
+    let current_update: PairingUpdate = serde_json::from_value(json!({
+        "direct": { "state": "closed" },
+        "relays": [],
+        "network_sharing": {
+            "serving_share": true,
+            "serving_seq": 3,
+            "ack_peer_seq": 2,
+            "peer_choice_known": true,
+            "future_field": "ignored"
+        }
+    }))
+    .expect("PairingUpdate with network_sharing and future field deserializes");
+    assert_eq!(
+        current_update.network_sharing,
+        Some(PairingNetworkSharing {
+            serving_share: true,
+            serving_seq: 3,
+            ack_peer_seq: 2,
+            peer_choice_known: true,
+        })
+    );
+
+    // 3. NetworkSharingSyncRequest and NetworkSharingSyncResponse tolerate omitted optional
+    //    fields and unknown future fields.
+    let req: NetworkSharingSyncRequest = serde_json::from_value(json!({
+        "peer_share": false,
+        "peer_seq": 4,
+        "future_flag": true
+    }))
+    .expect("NetworkSharingSyncRequest tolerates omitted ack_serving_seq and future fields");
+    assert_eq!(
+        req,
+        NetworkSharingSyncRequest {
+            peer_share: false,
+            peer_seq: 4,
+            ack_serving_seq: 0,
+        }
+    );
+
+    let resp: NetworkSharingSyncResponse = serde_json::from_value(json!({
+        "serving_share": true,
+        "serving_seq": 5,
+        "ack_peer_seq": 4,
+        "future_note": "ok"
+    }))
+    .expect("NetworkSharingSyncResponse tolerates future fields");
+    assert_eq!(
+        resp,
+        NetworkSharingSyncResponse {
+            serving_share: true,
+            serving_seq: 5,
+            ack_peer_seq: 4,
+        }
+    );
+
+    // 4. Default persisted NetworkSharingState omits itself on serialization and stays private.
+    let default_state = NetworkSharingState::default();
+    assert!(default_state.is_default());
+    assert!(!default_state.is_confirmed_shared(false));
+}
+
+#[test]
+fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
+    use shaman_protocol::{
+        DisclosedConnectivity, DisclosedDirection, NETWORK_TOPOLOGY_SINCE, NetworkTopologyEvent,
+        NetworkTopologySnapshot, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+    };
+
+    // Protocol version advanced additively while PROTOCOL_FLOOR stayed unchanged at 151.
+    const {
+        assert!(PROTOCOL_VERSION >= NETWORK_TOPOLOGY_SINCE);
+        assert!(PROTOCOL_FLOOR == 151);
+    }
+
+    // Mixed releases in both directions remain mutually compatible across the
+    // unchanged floor: a v157 server accepts a v156 peer, and a v156 peer
+    // accepts a v157 server.
+    let current = shaman_pairing::PairingProtocol::CURRENT;
+    let previous = shaman_pairing::PairingProtocol {
+        version: NETWORK_TOPOLOGY_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(previous.version));
+    assert!(previous.speaks_with(current.version));
+    assert!(current.judge_peer(&previous.stated()).is_ok());
+    assert!(previous.judge_peer(&current.stated()).is_ok());
+
+    // Unknown direction and connectivity kinds fall back tolerantly.
+    let event: NetworkTopologyEvent = serde_json::from_value(json!({
+        "seq": 7,
+        "future_event_field": "ignored",
+        "snapshot": {
+            "reporter_fingerprint": "aa".repeat(32),
+            "future_snapshot_field": 42,
+            "relationships": [
+                {
+                    "direction": "future_direction_kind",
+                    "peer_fingerprint": "bb".repeat(32),
+                    "peer_name": "NAS",
+                    "connectivity": "future_connectivity_kind",
+                    "extra_rel_field": true
+                }
+            ]
+        }
+    }))
+    .expect("NetworkTopologyEvent tolerates unknown kinds and future fields");
+    assert_eq!(event.seq, 7);
+    assert_eq!(event.snapshot.relationships.len(), 1);
+    assert_eq!(
+        event.snapshot.relationships[0].direction,
+        DisclosedDirection::Unknown
+    );
+    assert_eq!(
+        event.snapshot.relationships[0].connectivity,
+        DisclosedConnectivity::Unknown
+    );
+
+    // Minimal snapshot with optional fields omitted decodes cleanly.
+    let minimal: NetworkTopologySnapshot = serde_json::from_value(json!({
+        "reporter_fingerprint": "cc".repeat(32)
+    }))
+    .expect("minimal NetworkTopologySnapshot decodes");
+    assert!(minimal.reporter_name.is_none());
+    assert!(minimal.relationships.is_empty());
+
+    // v158 additive live connections, heartbeats, and withdrawals remain
+    // mutually compatible with v157 across the unchanged floor.
+    let v157 = shaman_pairing::PairingProtocol {
+        version: shaman_protocol::NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(v157.version));
+    assert!(v157.speaks_with(current.version));
+    assert!(current.judge_peer(&v157.stated()).is_ok());
+    assert!(v157.judge_peer(&current.stated()).is_ok());
+
+    let live_event: NetworkTopologyEvent = serde_json::from_value(json!({
+        "seq": 8,
+        "delayed": true,
+        "snapshot": {
+            "reporter_fingerprint": "aa".repeat(32),
+            "relationships": [
+                {
+                    "direction": "incoming",
+                    "peer_fingerprint": "dd".repeat(32),
+                    "peer_name": "iPhone",
+                    "connectivity": "connected",
+                    "connections": [
+                        {
+                            "connection_id": "conn-1",
+                            "state": "future_state",
+                            "primary": {
+                                "path_id": "p-1",
+                                "kind": "future_path_kind",
+                                "reporter_leg_carrier": "future_carrier",
+                                "peer_leg_carrier": "udp"
+                            },
+                            "backups": [
+                                {
+                                    "path_id": "b-1",
+                                    "kind": "relay_quic",
+                                    "state": "future_backup_state"
+                                }
+                            ],
+                            "backup_evidence": "future_evidence"
+                        }
+                    ]
+                }
+            ]
+        }
+    }))
+    .expect("v158 live connection payload tolerates unknown kinds");
+    assert!(live_event.delayed);
+    let conn = &live_event.snapshot.relationships[0].connections[0];
+    assert_eq!(
+        conn.state,
+        shaman_protocol::DisclosedConnectionState::Unknown
+    );
+    assert_eq!(
+        conn.primary.as_ref().unwrap().kind,
+        shaman_protocol::DisclosedPathKind::Unknown
+    );
+    assert_eq!(
+        conn.primary.as_ref().unwrap().reporter_leg_carrier,
+        Some(shaman_protocol::DisclosedRelayLegCarrier::Unknown)
+    );
+    assert_eq!(
+        conn.backups[0].state,
+        shaman_protocol::DisclosedBackupState::Unknown
+    );
+    assert_eq!(
+        conn.backup_evidence,
+        shaman_protocol::DisclosedBackupEvidence::Incomplete
+    );
+
+    let hb: shaman_protocol::NetworkTopologyHeartbeat = serde_json::from_value(json!({
+        "seq": 8,
+        "delayed": true,
+        "extra": 1
+    }))
+    .expect("heartbeat decodes tolerantly");
+    assert_eq!(hb.seq, 8);
+    assert!(hb.delayed);
+
+    let wd: shaman_protocol::NetworkTopologyWithdrawn = serde_json::from_value(json!({
+        "reason": "future_reason",
+        "extra": true
+    }))
+    .expect("withdrawn decodes tolerantly");
+    assert_eq!(
+        wd.reason,
+        shaman_protocol::NetworkTopologyWithdrawalReason::Unknown
+    );
+
+    // v159 additive latency and permitted recent changes remain mutually
+    // compatible with v158 across the unchanged floor (151).
+    let v158 = shaman_pairing::PairingProtocol {
+        version: shaman_protocol::NETWORK_TOPOLOGY_LATENCY_AND_HISTORY_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(v158.version));
+    assert!(v158.speaks_with(current.version));
+    assert!(current.judge_peer(&v158.stated()).is_ok());
+    assert!(v158.judge_peer(&current.stated()).is_ok());
+
+    // v158 payload without `latency`, `recent_changes`, or `history_truncated`
+    // decodes cleanly on v159 with None / empty / false defaults.
+    assert!(conn.primary.as_ref().unwrap().latency.is_none());
+    assert!(conn.backups[0].latency.is_none());
+    assert!(
+        live_event.snapshot.relationships[0]
+            .recent_changes
+            .is_empty()
+    );
+    assert!(!live_event.snapshot.relationships[0].history_truncated);
+
+    // v159 payload with unknown future latency state, transition, and reason
+    // falls back tolerantly.
+    let v159_event: NetworkTopologyEvent = serde_json::from_value(json!({
+        "seq": 9,
+        "snapshot": {
+            "reporter_fingerprint": "aa".repeat(32),
+            "relationships": [
+                {
+                    "direction": "outgoing",
+                    "peer_fingerprint": "ee".repeat(32),
+                    "peer_name": "NAS",
+                    "connectivity": "connected",
+                    "connections": [
+                        {
+                            "connection_id": "c1",
+                            "state": "active",
+                            "primary": {
+                                "path_id": "p1",
+                                "kind": "direct_quic",
+                                "latency": {
+                                    "state": "future_latency_state",
+                                    "smoothed_ms": 15,
+                                    "sample_age_ms": 2000,
+                                    "future_extra": true
+                                }
+                            },
+                            "backups": [
+                                {
+                                    "path_id": "p2",
+                                    "kind": "relay_quic",
+                                    "state": "ready",
+                                    "latency": {
+                                        "state": "measured",
+                                        "smoothed_ms": 42,
+                                        "sample_age_ms": 5000
+                                    }
+                                }
+                            ]
+                        }
+                    ],
+                    "recent_changes": [
+                        {
+                            "event_id": "abc123",
+                            "connection_id": "c1",
+                            "transition": "future_transition",
+                            "reason": "future_reason",
+                            "elapsed_ms": 120000,
+                            "future_field": "ignored"
+                        }
+                    ],
+                    "history_truncated": true
+                }
+            ]
+        }
+    }))
+    .expect("v159 latency and history payload tolerates unknown kinds");
+    let rel159 = &v159_event.snapshot.relationships[0];
+    assert!(rel159.history_truncated);
+    assert_eq!(
+        rel159.connections[0]
+            .primary
+            .as_ref()
+            .unwrap()
+            .latency
+            .unwrap()
+            .state,
+        shaman_protocol::DisclosedLatencyState::Unknown
+    );
+    assert_eq!(
+        rel159.connections[0].backups[0].latency.unwrap().state,
+        shaman_protocol::DisclosedLatencyState::Measured
+    );
+    assert_eq!(
+        rel159.recent_changes[0].transition,
+        shaman_protocol::DisclosedTransitionKind::Unknown
+    );
+    assert_eq!(
+        rel159.recent_changes[0].reason,
+        shaman_protocol::DisclosedDiagnosticReason::Unknown
+    );
+    assert_eq!(rel159.recent_changes[0].repeat_count, 1);
+
+    // v160 additive optional `correlation_id` on DisclosedConnection remains
+    // mutually compatible with v159 across the unchanged floor (151; #1297).
+    let v159 = shaman_pairing::PairingProtocol {
+        version: shaman_protocol::NETWORK_TOPOLOGY_CORRELATION_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(v159.version));
+    assert!(v159.speaks_with(current.version));
+    assert!(current.judge_peer(&v159.stated()).is_ok());
+    assert!(v159.judge_peer(&current.stated()).is_ok());
+
+    // v159 payload omitting `correlation_id` decodes cleanly as `None` (no
+    // invented correlation ID).
+    assert_eq!(rel159.connections[0].correlation_id, None);
+    assert_eq!(conn.correlation_id, None);
+
+    // v160 payload carrying `correlation_id` round-trips cleanly.
+    let v160_conn: shaman_protocol::DisclosedConnection = serde_json::from_value(json!({
+        "connection_id": "c1",
+        "correlation_id": "0123456789abcdef0123456789abcdef",
+        "state": "active",
+        "future_field": "ignored"
+    }))
+    .expect("v160 DisclosedConnection with correlation_id decodes");
+    assert_eq!(
+        v160_conn.correlation_id.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+}
+
+#[test]
+fn network_topology_v161_connection_details_are_additive_and_tolerant() {
+    assert_eq!(PROTOCOL_FLOOR, 151);
+    const { assert!(PROTOCOL_VERSION >= shaman_protocol::NETWORK_TOPOLOGY_DETAILS_SINCE) };
+    assert_eq!(shaman_protocol::NETWORK_TOPOLOGY_DETAILS_SINCE, 162);
+
+    let wire = shaman_pairing_wire::pairing_wire();
+    let api_routes = wire["api"].as_object().expect("api routes");
+    assert!(
+        api_routes.contains_key("POST /v1/network/topology/connection-details"),
+        "v161 connection details route must be registered in pairing wire schema"
+    );
+
+    // An older v160 DisclosedConnection without `detail_ref` and v160 heartbeat
+    // without `detail_refs` still decode cleanly.
+    let v160_conn: shaman_protocol::DisclosedConnection = serde_json::from_value(json!({
+        "connection_id": "c1",
+        "correlation_id": "0123456789abcdef0123456789abcdef",
+        "state": "active"
+    }))
+    .expect("v160 DisclosedConnection without detail_ref decodes");
+    assert_eq!(v160_conn.detail_ref, None);
+
+    let v160_hb: shaman_protocol::NetworkTopologyHeartbeat = serde_json::from_value(json!({
+        "seq": 3,
+        "delayed": false
+    }))
+    .expect("v160 NetworkTopologyHeartbeat without detail_refs decodes");
+    assert!(v160_hb.detail_refs.is_empty());
+
+    // A future DisclosedConnectionDetail with unknown enum kinds and extra fields
+    // decodes tolerantly without losing known data.
+    let detail: shaman_protocol::DisclosedConnectionDetail = serde_json::from_value(json!({
+        "reporter_fingerprint": "aa".repeat(32),
+        "direction": "outgoing",
+        "peer_fingerprint": "bb".repeat(32),
+        "peer_name": "NAS",
+        "connection_id": "c1",
+        "state": "active",
+        "primary": {
+            "path_id": "primary",
+            "kind": "relay_quic",
+            "reporter_leg_carrier": "udp",
+            "peer_leg_carrier": "future_leg",
+            "latency_state": "future_latency",
+            "extra_path": 1
+        },
+        "addresses": [
+            {
+                "kind": "future_addr_kind",
+                "value": "192.0.2.10:4433",
+                "source": "future_source"
+            }
+        ],
+        "interfaces": [
+            {
+                "interface_name": "en0",
+                "kind": "future_iface"
+            }
+        ],
+        "observations": [
+            {
+                "kind": "future_obs",
+                "attribution": "Reported by Studio",
+                "value": "Observed"
+            }
+        ],
+        "future_top_level": true
+    }))
+    .expect("v160 DisclosedConnectionDetail tolerates unknown kinds");
+    assert_eq!(
+        detail.primary.as_ref().unwrap().latency_state,
+        shaman_protocol::DisclosedLatencyState::Unknown
+    );
+    assert_eq!(
+        detail.addresses[0].kind,
+        shaman_protocol::DisclosedAddressKind::Unknown
+    );
+    assert_eq!(
+        detail.addresses[0].source,
+        shaman_protocol::DisclosedAddressSource::Unknown
+    );
+    assert_eq!(
+        detail.interfaces[0].kind,
+        shaman_protocol::DisclosedInterfaceKind::Unknown
+    );
+    assert_eq!(
+        detail.observations[0].kind,
+        shaman_protocol::DisclosedObservationKind::Unknown
+    );
+}
+
+#[test]
+fn v162_enrollment_sharing_review_fields_are_additive_with_floor() {
+    use shaman_pairing::{EnrollmentPhase, EnrollmentRequest, EnrollmentResponse};
+
+    // A floor-era (v151) EnrollmentRequest without any v162 fields deserializes cleanly.
+    let floor_req: EnrollmentRequest = serde_json::from_value(serde_json::json!({
+        "protocol_version": 151,
+        "phase": "prepare"
+    }))
+    .expect("floor EnrollmentRequest deserializes on v162");
+    assert_eq!(floor_req.phase, EnrollmentPhase::Prepare);
+    assert!(!floor_req.network_sharing_reviewed);
+    assert!(!floor_req.retained_identity);
+    assert_eq!(floor_req.network_sharing, None);
+    assert_eq!(floor_req.network_sharing_seq, None);
+    assert_eq!(floor_req.acked_serving_share, None);
+    assert_eq!(floor_req.offer_network_read, None);
+    assert_eq!(floor_req.offer_network_sharing, None);
+
+    // A floor-era (v151) EnrollmentResponse without serving_share or network_sharing
+    // deserializes cleanly on v162 with both omitted (stays private).
+    let floor_resp: EnrollmentResponse = serde_json::from_value(serde_json::json!({
+        "hostname": "legacy-studio",
+        "protocol_version": 151
+    }))
+    .expect("floor EnrollmentResponse deserializes on v162");
+    assert_eq!(floor_resp.serving_share, None);
+    assert!(!floor_resp.server_retained_identity);
+    assert_eq!(floor_resp.network_sharing, None);
+
+    // A v162 Prepare response carries serving_share and omits discovery_secret and network_sharing.
+    let v162_prepare = EnrollmentResponse::prepare_with_sharing(
+        "studio".to_owned(),
+        shaman_protocol::PROTOCOL_VERSION,
+        shaman_protocol::PeerGrantPreset::Operate.grant().into(),
+        Some(true),
+        false,
+    );
+    let encoded = serde_json::to_value(&v162_prepare).expect("serialize v162 Prepare");
+    assert_eq!(encoded["serving_share"], serde_json::json!(true));
+    assert!(encoded.get("discovery_secret").is_none());
+    assert!(encoded.get("network_sharing").is_none());
+}

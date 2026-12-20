@@ -468,6 +468,22 @@ fn every_window_chord_matches_the_specs_table_on_every_platform() {
                 SemanticCommandId::CommandPaletteOpen,
                 Chord::new(Key::Char('p'), primary | Modifiers::SHIFT),
             ),
+            (
+                SemanticCommandId::NetworkMapBack,
+                Chord::new(Key::Left, Modifiers::ALT),
+            ),
+            (
+                SemanticCommandId::NetworkMapForward,
+                Chord::new(Key::Right, Modifiers::ALT),
+            ),
+            (
+                SemanticCommandId::NetworkMapSearch,
+                Chord::new(Key::Char('f'), primary),
+            ),
+            (
+                SemanticCommandId::NetworkMapResetLayout,
+                Chord::new(Key::Char('0'), primary),
+            ),
         ];
         if platform == Platform::MacOs {
             expected.push((
@@ -558,6 +574,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::SidebarScopeChoose, CommandGroup::View),
         (SemanticCommandId::MetricsShow, CommandGroup::View),
         (SemanticCommandId::IssuesToggle, CommandGroup::View),
+        (SemanticCommandId::NetworkMapToggle, CommandGroup::View),
         (SemanticCommandId::TranscriptFocus, CommandGroup::View),
         (SemanticCommandId::TranscriptFoldsToggle, CommandGroup::View),
         (
@@ -670,6 +687,17 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
             SemanticCommandId::WorkspaceList,
             SemanticCommandId::MetricsRefresh,
             SemanticCommandId::MetricsClose,
+            SemanticCommandId::NetworkMapBack,
+            SemanticCommandId::NetworkMapForward,
+            SemanticCommandId::NetworkMapSearch,
+            SemanticCommandId::NetworkMapZoomIn,
+            SemanticCommandId::NetworkMapZoomOut,
+            SemanticCommandId::NetworkMapFitAll,
+            SemanticCommandId::NetworkMapResetLayout,
+            SemanticCommandId::NetworkMapCentre,
+            SemanticCommandId::NetworkMapFocusSelection,
+            SemanticCommandId::NetworkMapShowGraph,
+            SemanticCommandId::NetworkMapShowList,
             SemanticCommandId::DiagramExpand,
             SemanticCommandId::DiagramSourceToggle,
             SemanticCommandId::DiagramCopySource,
@@ -772,6 +800,18 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::VisualCopySource,
         SemanticCommandId::VisualCopyImage,
         SemanticCommandId::VisualSavePng,
+        SemanticCommandId::NetworkMapToggle,
+        SemanticCommandId::NetworkMapBack,
+        SemanticCommandId::NetworkMapForward,
+        SemanticCommandId::NetworkMapSearch,
+        SemanticCommandId::NetworkMapZoomIn,
+        SemanticCommandId::NetworkMapZoomOut,
+        SemanticCommandId::NetworkMapFitAll,
+        SemanticCommandId::NetworkMapResetLayout,
+        SemanticCommandId::NetworkMapCentre,
+        SemanticCommandId::NetworkMapFocusSelection,
+        SemanticCommandId::NetworkMapShowGraph,
+        SemanticCommandId::NetworkMapShowList,
     ]
     .into_iter()
     .collect();

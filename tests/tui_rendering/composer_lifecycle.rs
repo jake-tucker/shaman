@@ -649,6 +649,7 @@ fn turn_toward_studio(application: &mut Application) {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list the paired remotes");

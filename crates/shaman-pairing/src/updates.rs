@@ -26,6 +26,12 @@ use crate::{
 /// ADR-0120, #1177).
 pub const PAIRING_UPDATES_PATH: &str = "/v1/pairing/updates";
 
+/// Authenticated pairing control route where an enrolled Peer (including a
+/// paused Peer or thin client) communicates its per-directed-pairing network
+/// sharing choice and acknowledges the Serving Server's latest sharing choice
+/// (Spec #1276 Phase 3, #1291).
+pub const PAIRING_NETWORK_SHARING_PATH: &str = "/v1/pairing/network-sharing";
+
 /// Hard upper bound on a single serialized `PairingUpdate` NDJSON line,
 /// including its terminating `\n` (Spec #1168, ADR-0119: 64 KiB).
 pub const MAX_PAIRING_UPDATE_LINE_BYTES: usize = 64 * 1024;
@@ -361,6 +367,80 @@ impl DirectListenerOffer {
     }
 }
 
+/// Per-directed-pairing network sharing state advertised by the Serving Server
+/// on `GET /v1/pairing/updates` (Spec #1276 Phase 3, #1291).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PairingNetworkSharing {
+    /// Serving Server's current local choice for disclosing this directed
+    /// pairing.
+    pub serving_share: bool,
+    /// Serving Server's monotonic sequence number for [`Self::serving_share`].
+    pub serving_seq: u64,
+    /// Highest `peer_seq` from the calling Peer that the Serving Server has
+    /// durably persisted.
+    pub ack_peer_seq: u64,
+    /// Whether the Serving Server has received at least one explicit sharing
+    /// choice report from this Peer for the current pairing lifetime.
+    #[serde(default)]
+    pub peer_choice_known: bool,
+}
+
+impl PairingNetworkSharing {
+    /// Projects a Serving Server's persisted [`shaman_protocol::NetworkSharingState`]
+    /// into the wire snapshot carried on `GET /v1/pairing/updates`.
+    pub fn from_serving_state(state: &shaman_protocol::NetworkSharingState) -> Self {
+        Self {
+            serving_share: state.local_share,
+            serving_seq: state.local_seq,
+            ack_peer_seq: state.remote_seq,
+            peer_choice_known: state.remote_share.is_some(),
+        }
+    }
+}
+
+/// Request body for `POST /v1/pairing/network-sharing` (Spec #1276 Phase 3,
+/// #1291).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NetworkSharingSyncRequest {
+    /// Peer's current local choice for disclosing this directed pairing.
+    pub peer_share: bool,
+    /// Peer's monotonic sequence number for [`Self::peer_share`].
+    pub peer_seq: u64,
+    /// Highest `serving_seq` from the Serving Server that this Peer has
+    /// durably persisted (`0` if none yet).
+    #[serde(default)]
+    pub ack_serving_seq: u64,
+}
+
+/// Answer body for `POST /v1/pairing/network-sharing` (Spec #1276 Phase 3,
+/// #1291).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NetworkSharingSyncResponse {
+    /// Serving Server's current local choice for disclosing this directed
+    /// pairing.
+    pub serving_share: bool,
+    /// Serving Server's monotonic sequence number for [`Self::serving_share`].
+    pub serving_seq: u64,
+    /// Highest `peer_seq` from the calling Peer that the Serving Server has
+    /// durably persisted.
+    pub ack_peer_seq: u64,
+}
+
+impl NetworkSharingSyncResponse {
+    /// Projects a Serving Server's persisted [`shaman_protocol::NetworkSharingState`]
+    /// into the answer body of `POST /v1/pairing/network-sharing`.
+    pub fn from_serving_state(state: &shaman_protocol::NetworkSharingState) -> Self {
+        Self {
+            serving_share: state.local_share,
+            serving_seq: state.local_seq,
+            ack_peer_seq: state.remote_seq,
+        }
+    }
+}
+
 /// Authenticated `PairingUpdate` snapshot streamed as NDJSON on
 /// `GET /v1/pairing/updates` (Spec #1168, ADR-0119, ADR-0120, #1177).
 ///
@@ -398,6 +478,11 @@ pub struct PairingUpdate {
     /// from grants (unknown entries skipped on deserialization).
     #[serde(default)]
     pub transport_support: TransportSupport,
+    /// Serving Server's per-directed-pairing network sharing consent state and
+    /// acknowledgement of this Peer's sharing choice (Spec #1276 Phase 3,
+    /// #1291). Omitted by Serving Servers older than `NETWORK_SHARING_SINCE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<PairingNetworkSharing>,
 }
 
 impl fmt::Debug for PairingUpdate {
@@ -412,6 +497,7 @@ impl fmt::Debug for PairingUpdate {
                 &self.discovery_secret.as_ref().map(|_| "[redacted]"),
             )
             .field("transport_support", &self.transport_support)
+            .field("network_sharing", &self.network_sharing)
             .finish()
     }
 }
@@ -1333,6 +1419,7 @@ mod tests {
                 TransportFeature::SyntheticTestTransport,
                 TransportFeature::DirectProbes,
             ]),
+            network_sharing: None,
         };
         let encoded = encode_pairing_update_line(&update).unwrap();
         let decoded = parse_pairing_update_line(&encoded.bytes).unwrap();
@@ -1398,6 +1485,7 @@ mod tests {
             grant: sample_grant(),
             discovery_secret: Some(secret.clone()),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
 
         // Full 64-IP + 4-hostname update fits comfortably under 64 KiB.
@@ -1475,6 +1563,7 @@ mod tests {
             grant: sample_grant(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
         let mut exact_64k = minimal.clone();
@@ -1521,6 +1610,7 @@ mod tests {
             grant: sample_grant(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(validate_pairing_update(&base).is_ok());
 

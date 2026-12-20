@@ -78,13 +78,14 @@ use crate::{
         Behind, ByteStream, CONNECTION_WINDOW, Carried, EnrollmentPhase, EnrollmentRequest,
         FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, ForwardedPeer, GivenRelays,
         IdentityMaterial, Keepalive, Liveness, MAX_PEER_NAME_CHARS, MULTIPLEXED,
-        PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH,
-        PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol,
-        ParsedInvite, Preface, Redeemer, RelayWays, STREAM_WINDOW, STREAMS_IN_ALL, VmId,
-        WslListener, WslTransport, author_header, compression, internal_pairing_failure,
-        machine_hostname, new_token, parse_invite, passed_on, platform_wsl_transport, read_records,
-        remove_hop_by_hop_headers, shown_peer_name, undelivered_or_lost,
-        ways_are_unique_and_nonempty, write_private_json,
+        NetworkSharingSyncRequest, NetworkSharingSyncResponse, PAIRING_ANSWER_BUDGET,
+        PAIRING_NETWORK_SHARING_PATH, PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH,
+        PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth,
+        PairingNetworkSharing, PairingProtocol, ParsedInvite, Preface, Redeemer, RelayWays,
+        STREAM_WINDOW, STREAMS_IN_ALL, VmId, WslListener, WslTransport, author_header, compression,
+        internal_pairing_failure, machine_hostname, new_token, parse_invite, passed_on,
+        platform_wsl_transport, read_records, remove_hop_by_hop_headers, shown_peer_name,
+        undelivered_or_lost, ways_are_unique_and_nonempty, write_private_json,
     },
     protocol::{
         ACT_HEADER, AUTHOR_HEADER, ActId, Author, FOR_AGENT_HEADER, IdentityAlgorithmTag,
@@ -199,6 +200,8 @@ pub(crate) struct ServingStretch {
     pub(crate) number: u64,
 }
 
+type WakeInvalidationHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct ServingController {
     data_dir: PathBuf,
@@ -228,6 +231,9 @@ pub(crate) struct ServingController {
     /// to the bound UDP socket opened by [`ServingController`].
     packet_endpoint: Arc<StdMutex<Option<PacketEndpoint>>>,
     direct_quic_hook: Arc<StdMutex<Option<Arc<dyn DirectQuicServerHook>>>>,
+    /// Optional callback invoked alongside incoming measurement invalidation on
+    /// wake or network roam (used to invalidate passive Tailscale status; `#1288`).
+    wake_invalidation_hook: Arc<StdMutex<Option<WakeInvalidationHook>>>,
     /// Single injectable live source of the Serving TCP listener's direct
     /// addresses, shared by `/serve`, CLI issuance, pair-back, and staged
     /// Phase 1 consumers.
@@ -907,24 +913,18 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
-        let verified = VerifiedPeerFacts::new(
-            facts.peer_identity().clone(),
-            facts.enrollment_token().cloned(),
-            facts.arrived_via_wsl(),
-        );
-        let (router, cut, activity) = self
-            .seam
-            .bind_direct_connection_on(
-                verified,
-                self.listener_cut.lock().unwrap().clone(),
-                crate::protocol::ServingPathKind::DirectQuic,
-            )
-            .into_parts();
-        shaman_quic::H3BoundPeerService::new(
-            shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
-            Box::pin(async move { cut.revoked().await }),
-            Box::new(activity),
-        )
+        self.bind_peer_inner(facts, None, None)
+    }
+
+    fn bind_peer_with_addrs(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        remote_addr: std::net::SocketAddr,
+        local_ip: Option<std::net::IpAddr>,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let addr = (!remote_addr.ip().is_unspecified()).then_some(remote_addr);
+        let local = local_ip.filter(|ip| !ip.is_unspecified());
+        self.bind_peer_inner(facts, addr, local)
     }
 
     fn bind_multipath_peer(
@@ -933,11 +933,78 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         owner: shaman_quic::RouteOwner,
         paths: shaman_quic::ServerMultipathHandle,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        self.bind_multipath_peer_inner(facts, owner, paths, None, None)
+    }
+
+    fn bind_multipath_peer_with_addrs(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        owner: shaman_quic::RouteOwner,
+        paths: shaman_quic::ServerMultipathHandle,
+        remote_addr: std::net::SocketAddr,
+        local_ip: Option<std::net::IpAddr>,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let addr = (!remote_addr.ip().is_unspecified()
+            && (!owner.is_relay() || !remote_addr.ip().is_loopback()))
+        .then_some(remote_addr);
+        let local =
+            local_ip.filter(|ip| !ip.is_unspecified() && (!owner.is_relay() || !ip.is_loopback()));
+        self.bind_multipath_peer_inner(facts, owner, paths, addr, local)
+    }
+}
+
+type DirectH3BoundService = shaman_quic::H3BoundPeerService<
+    shaman_quic::MapRequestBody<Router, fn(shaman_quic::H3RequestBody) -> axum::body::Body>,
+>;
+
+impl DirectH3Binder {
+    fn bind_peer_inner(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        remote_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
+    ) -> DirectH3BoundService {
+        let verified = VerifiedPeerFacts::new(
+            facts.peer_identity().clone(),
+            facts.enrollment_token().cloned(),
+            facts.arrived_via_wsl(),
+        )
+        .with_correlation_id(facts.correlation_id().map(str::to_owned));
+        let (router, cut, activity) = self
+            .seam
+            .bind_direct_connection_on_sockets(
+                verified,
+                self.listener_cut.lock().unwrap().clone(),
+                crate::protocol::ServingPathKind::DirectQuic,
+                remote_addr,
+                local_ip,
+            )
+            .into_parts();
+        let handle = activity._activity.handle();
+        shaman_quic::H3BoundPeerService::new(
+            shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
+            Box::pin(async move {
+                cut.revoked().await;
+                handle.mark_draining();
+            }),
+            Box::new(activity),
+        )
+    }
+
+    fn bind_multipath_peer_inner(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        owner: shaman_quic::RouteOwner,
+        paths: shaman_quic::ServerMultipathHandle,
+        initial_remote_addr: Option<std::net::SocketAddr>,
+        initial_local_ip: Option<std::net::IpAddr>,
+    ) -> DirectH3BoundService {
         let verified = VerifiedPeerFacts::new(
             facts.peer_identity().clone(),
             facts.enrollment_token().cloned(),
             false,
-        );
+        )
+        .with_correlation_id(facts.correlation_id().map(str::to_owned));
         let client = facts.peer_identity().fingerprint().short_hex();
         let path_kind = |owner: shaman_quic::RouteOwner| {
             if owner.is_relay() {
@@ -948,13 +1015,31 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         };
         let (router, cut, activity) = self
             .seam
-            .bind_connection_with_cut(verified, None, path_kind(owner))
+            .bind_connection_with_cut_and_sockets(
+                verified,
+                None,
+                path_kind(owner),
+                initial_remote_addr,
+                initial_local_ip,
+            )
             .into_parts();
+        {
+            let perf_paths = paths.clone();
+            let reset_paths = paths.clone();
+            activity._activity.attach_perf_reader(
+                Arc::new(move |route_id| perf_paths.path_performance(route_id)),
+                Arc::new(move |route_id| match route_id {
+                    Some(rid) => reset_paths.reset_path_measurements(Some(rid)),
+                    None => reset_paths.reset_all_path_measurements(),
+                }),
+            );
+        }
         let direct = self.listener_cut.lock().unwrap().clone();
         let router = router.layer(axum::Extension(paths.clone()));
-        let mut primary = paths.primary();
+        let mut observed_paths = paths.observed_paths();
         let guard = Arc::new(StdMutex::new(activity));
         let observing = guard.clone();
+        let draining_guard = guard.clone();
         shaman_quic::H3BoundPeerService::new(
             shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
             Box::pin(async move {
@@ -970,20 +1055,71 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                 };
                 let follow_path = async {
                     loop {
-                        let owner = *primary.borrow_and_update();
+                        let snap = observed_paths.borrow_and_update().clone();
+                        let Some((route_id, owner)) = snap.primary else {
+                            if observed_paths.changed().await.is_err() {
+                                return;
+                            }
+                            continue;
+                        };
                         let mut udp = paths.relay_udp(owner);
                         loop {
                             let local = udp.as_mut().map(|rx| *rx.borrow_and_update());
+                            let mut backups = Vec::with_capacity(snap.validated_backups.len());
+                            let mut backup_evidence = crate::protocol::BackupEvidence::Complete;
+                            for &(b_route, b_owner) in &snap.validated_backups {
+                                let b_kind = path_kind(b_owner);
+                                if b_owner.is_relay() {
+                                    // Require a live proven relay leg on this server before
+                                    // reporting a relay backup as ready; if unobserved, withhold
+                                    // it and mark backup evidence incomplete rather than Complete.
+                                    if let Some(rx) = paths.relay_udp(b_owner) {
+                                        let b_carrier = if *rx.borrow() {
+                                            crate::protocol::RelayLegCarrier::Udp
+                                        } else {
+                                            crate::protocol::RelayLegCarrier::WebSocket
+                                        };
+                                        backups.push(peer_activity::IncomingBackupPath {
+                                            route_instance: b_route.0,
+                                            kind: b_kind,
+                                            this_device_carrier: Some(b_carrier),
+                                        });
+                                    } else {
+                                        backup_evidence =
+                                            crate::protocol::BackupEvidence::Incomplete;
+                                    }
+                                } else {
+                                    backups.push(peer_activity::IncomingBackupPath {
+                                        route_instance: b_route.0,
+                                        kind: b_kind,
+                                        this_device_carrier: None,
+                                    });
+                                }
+                            }
                             shaman_pairing::traversal_event!(
-                                "server active client={client} primary={owner:?} relay_udp={local:?}"
+                                "server active client={client} primary={owner:?} route={} relay_udp={local:?}",
+                                route_id.0
                             );
+                            let active_remote_addr =
+                                paths.path_remote_address(Some(route_id.0), owner.is_relay());
+                            let active_local_ip =
+                                paths.path_local_ip(Some(route_id.0), owner.is_relay());
                             observing
                                 .lock()
                                 .unwrap()
                                 ._activity
-                                .moved_to(path_kind(owner), local);
+                                .update_paths_with_sockets(
+                                    snap.seq,
+                                    path_kind(owner),
+                                    local,
+                                    Some(route_id.0),
+                                    backups,
+                                    backup_evidence,
+                                    active_remote_addr,
+                                    active_local_ip,
+                                );
                             tokio::select! {
-                                changed = primary.changed() => if changed.is_err() {return;} else {break;},
+                                changed = observed_paths.changed() => if changed.is_err() {return;} else {break;},
                                 changed = async {udp.as_mut().unwrap().changed().await}, if udp.is_some() => {
                                     if changed.is_err() {udp=None;}
                                 }
@@ -993,8 +1129,12 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                 };
                 tokio::select! {
                     biased;
-                    () = cut.revoked() => {},
-                    () = direct_cut => {},
+                    () = cut.revoked() => {
+                        draining_guard.lock().unwrap()._activity.mark_draining();
+                    }
+                    () = direct_cut => {
+                        draining_guard.lock().unwrap()._activity.mark_draining();
+                    }
                     () = follow_path => {},
                 }
             }),
@@ -1265,6 +1405,28 @@ impl InviteLedger {
     }
 }
 
+/// Network sharing policy recorded when an Invite is issued (#1274, #1292).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct InviteSharingPolicy {
+    /// Whether this invite was created through a reviewed UI flow.
+    pub(super) reviewed: bool,
+    /// Serving-side reviewed sharing preference (`None` when unreviewed).
+    pub(super) local_share: Option<bool>,
+    /// Whether the serving user explicitly toggled sharing during review.
+    pub(super) network_sharing_explicit: bool,
+    /// Whether the serving user explicitly changed `network:read` during review.
+    pub(super) network_read_explicit: bool,
+}
+
+/// Resolved enrollment result for `Prepare` or `Commit` (#1274, #1292).
+#[derive(Clone, Debug)]
+pub(crate) struct EnrollmentOutcome {
+    pub(crate) grant: PeerGrant,
+    pub(crate) serving_share: bool,
+    pub(crate) server_retained_identity: bool,
+    pub(crate) committed_sharing: Option<shaman_pairing::PairingNetworkSharing>,
+}
+
 struct IssuedToken {
     token: InviteToken,
     expires_at: tokio::time::Instant,
@@ -1275,6 +1437,8 @@ struct IssuedToken {
     bound_to: Option<Fingerprint>,
     /// What whoever redeems it may do here.
     grant: PeerGrant,
+    /// Network sharing review policy recorded when this invite was issued.
+    sharing: InviteSharingPolicy,
 }
 
 impl IssuedToken {
@@ -1341,6 +1505,13 @@ struct StoredPeer {
     /// pairing for offline details (ADR-0115, #1123).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<crate::protocol::SavedIdentityDetails>,
+    /// Per-directed-pairing network sharing consent state for this incoming
+    /// pairing (Spec #1276 Phase 3, #1291).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::protocol::NetworkSharingState::is_default"
+    )]
+    network_sharing: crate::protocol::NetworkSharingState,
     /// How many times its Grant was edited since this Server started, so it is
     /// told each time, however soon after another that leaves it as it was.
     #[serde(skip)]
@@ -1408,6 +1579,7 @@ impl StoredPeer {
             last_seen_at: self.last_seen_at,
             grant: self.grant().into(),
             identity: self.identity,
+            network_sharing: self.network_sharing.clone(),
         }
     }
 
@@ -1684,7 +1856,10 @@ impl ServingController {
             records: Arc::new(RwLock::new(peers)),
             changing: Arc::default(),
             behind: Arc::default(),
-            activity: PeerActivity::default(),
+            activity: PeerActivity::with_history(
+                redeemer.shared_connectivity_history(),
+                redeemer.shared_history_clock(),
+            ),
             changes: Arc::new(watch::channel(0).0),
             ceilings,
         };
@@ -1730,6 +1905,7 @@ impl ServingController {
             direct_quic_hook: Arc::new(StdMutex::new(Some(
                 Arc::new(DirectH3ServerHook) as Arc<dyn DirectQuicServerHook>
             ))),
+            wake_invalidation_hook: Arc::default(),
             direct_addresses,
             direct_address_scanner,
             direct_address_refresh_interval,
@@ -2109,6 +2285,49 @@ impl ServingController {
         &self.redeemer
     }
 
+    pub(crate) fn live_incoming_connections(&self) -> Vec<crate::protocol::LiveConnectionRecord> {
+        self.peers.live_connections()
+    }
+
+    pub(crate) fn live_incoming_connections_with_sockets(
+        &self,
+    ) -> Vec<crate::protocol::LiveConnectionWithSocket> {
+        self.peers.live_connections_with_sockets()
+    }
+
+    /// Withdraws current measurements across live incoming connections on
+    /// system wake or network roam (`#1252`, `#1282`), and notifies any
+    /// registered wake invalidation hook (such as passive Tailscale status,
+    /// `#1288`).
+    pub(crate) fn invalidate_incoming_measurements(&self) {
+        self.peers.invalidate_measurements();
+        let hook = self
+            .wake_invalidation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn set_wake_invalidation_hook(&self, hook: Option<WakeInvalidationHook>) {
+        *self
+            .wake_invalidation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    pub(crate) fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {
+        self.peers.connectivity_changes()
+    }
+
+    pub(crate) fn incoming_peer_history_snapshots(
+        &self,
+    ) -> Vec<crate::protocol::IncomingPeerHistorySnapshot> {
+        self.peers.incoming_peer_history_snapshots()
+    }
+
     /// This Server's shared Relays handle.
     pub(crate) fn relays(&self) -> GivenRelays {
         self.relays.clone()
@@ -2341,7 +2560,20 @@ impl ServingController {
         &self,
         request: IssueInviteRequest,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
-        let grant = granted(PeerGrantPreset::Operate.grant(), &request.grant)?;
+        let default_grant = if request.network_sharing_reviewed {
+            PeerGrantPreset::Operate.grant()
+        } else {
+            PeerGrantPreset::Operate.unreviewed_grant()
+        };
+        let grant = granted(default_grant, &request.grant)?;
+        let sharing = InviteSharingPolicy {
+            reviewed: request.network_sharing_reviewed,
+            local_share: request
+                .network_sharing_reviewed
+                .then(|| request.network_sharing.unwrap_or(true)),
+            network_sharing_explicit: request.network_sharing_explicit,
+            network_read_explicit: request.network_read_explicit,
+        };
         {
             let mut active = self.active.lock().await;
             if active.is_none() {
@@ -2461,7 +2693,7 @@ impl ServingController {
                 PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
             })?;
             let offer = filter_offer_udp_coverage(offer, advertised_udp);
-            return self.issue_invite_offer(&offer, grant).await;
+            return self.issue_invite_offer(&offer, grant, sharing).await;
         }
 
         let mut ways = Vec::with_capacity(request.ways.len());
@@ -2598,6 +2830,7 @@ impl ServingController {
                 state: TokenState::Outstanding,
                 bound_to: None,
                 grant: grant.clone(),
+                sharing,
             });
             invites.issuing(expires_at)
         };
@@ -2612,10 +2845,11 @@ impl ServingController {
     /// Issues an Invite encoding a validated Phase 1 [`shaman_pairing::StagedOffer`]
     /// (up to 64 IPs, 16 hostnames, 16 Relays, 1 WSL way, TCP-only types `1..=9`,
     /// 32 KiB bound) with `grant`.
-    pub(crate) async fn issue_invite_offer(
+    async fn issue_invite_offer(
         &self,
         offer: &shaman_pairing::StagedOffer,
         grant: PeerGrant,
+        sharing: InviteSharingPolicy,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
         {
             let mut active = self.active.lock().await;
@@ -2664,6 +2898,7 @@ impl ServingController {
                 state: TokenState::Outstanding,
                 bound_to: None,
                 grant: grant.clone(),
+                sharing,
             });
             invites.issuing(expires_at)
         };
@@ -2889,6 +3124,7 @@ impl ServingController {
             revocation.revoke();
         }
         for id in ids {
+            self.peers.clear_peer_history(id);
             let _ = self.gone_peers.send(id.clone());
         }
         if let Err(error) = self.persist_revoked_peer_ids() {
@@ -2920,7 +3156,87 @@ impl ServingController {
             Ok((before, after, self.peers.listed(peer)))
         })?;
         self.grant_replaced(id, &before, &after);
+        if before != after {
+            let reason = if after.is_paused() {
+                crate::protocol::RemoteDiagnosticReason::AccessPaused
+            } else {
+                crate::protocol::RemoteDiagnosticReason::None
+            };
+            self.peers.record_incoming_event(
+                id,
+                crate::protocol::ConnectivityHistoryEvent::incoming(
+                    crate::protocol::ConnectivityTransitionKind::AccessChanged,
+                )
+                .with_reason(reason),
+            );
+            self.peers.tell_connectivity();
+        }
         Ok(peer)
+    }
+
+    /// Sets this machine's local network sharing choice for the incoming
+    /// directed pairing `id` without touching its Grant or resuming a paused
+    /// Peer (Spec #1276 Phase 3, #1291). Persists immediately so offline
+    /// withdrawals survive restart, and wakes any connected Peer's
+    /// `GET /v1/pairing/updates` stream.
+    pub(crate) fn set_peer_network_sharing(
+        &self,
+        id: &str,
+        share: bool,
+    ) -> std::result::Result<Peer, PairingFailure> {
+        self.change_peers(|peers| {
+            let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) else {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PeerNotFound,
+                    "Peer not found",
+                ));
+            };
+            peer.network_sharing.set_local_share(share);
+            Ok(self.peers.listed(peer))
+        })
+    }
+
+    /// Processes an authenticated `POST /v1/pairing/network-sharing` sync from
+    /// enrolled Peer `pin` (including paused Peers), ignoring stale sequence
+    /// numbers and persisting any state change immediately.
+    fn sync_peer_network_sharing(
+        &self,
+        pin: Fingerprint,
+        request: NetworkSharingSyncRequest,
+    ) -> std::result::Result<NetworkSharingSyncResponse, PairingFailure> {
+        let id = pin.to_hex();
+        self.change_peers(|peers| {
+            let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) else {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PeerNotFound,
+                    "Peer not found",
+                ));
+            };
+            peer.network_sharing
+                .apply_remote_choice(request.peer_share, request.peer_seq);
+            peer.network_sharing.apply_ack(request.ack_serving_seq);
+            Ok(NetworkSharingSyncResponse::from_serving_state(
+                &peer.network_sharing,
+            ))
+        })
+    }
+
+    fn note_peer_sharing_support(&self, id: &str, supported: bool) {
+        let already = self
+            .peers
+            .read()
+            .iter()
+            .find(|peer| peer.id == id)
+            .map(|peer| peer.network_sharing.remote_supported);
+        if already.is_none() || already == Some(Some(supported)) {
+            return;
+        }
+        let _ = self.change_peers(|peers| {
+            if let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) {
+                peer.network_sharing.mark_remote_supported(supported);
+            }
+            Ok(())
+        });
     }
 
     /// Takes that the Peer `id`, holding `before`, holds `after` now: where it
@@ -3079,21 +3395,26 @@ impl ServingController {
         PeerGrant,
         u64,
         Option<shaman_pairing::discovery::DiscoverySecret>,
+        PairingNetworkSharing,
     )> {
         let _changing = self
             .peers
             .changing
             .lock()
             .expect("Peer change lock is not poisoned");
-        let (grant, grant_edits) = self
-            .peers
-            .find(peer_pin, |peer| (peer.grant(), peer.grant_edits))?;
+        let (grant, grant_edits, network_sharing) = self.peers.find(peer_pin, |peer| {
+            (
+                peer.grant(),
+                peer.grant_edits,
+                PairingNetworkSharing::from_serving_state(&peer.network_sharing),
+            )
+        })?;
         let secret = self.current_serving_pin().and_then(|serving_pin| {
             self.discovery_secret
                 .secret_for_enrolled_peer(peer_pin, serving_pin)
                 .map(|(_, secret)| secret)
         });
-        Some((grant, grant_edits, secret))
+        Some((grant, grant_edits, secret, network_sharing))
     }
 
     /// Synchronizes peer membership lookup with serving discovery secret
@@ -3106,7 +3427,7 @@ impl ServingController {
         PeerGrant,
         Option<shaman_pairing::discovery::DiscoverySecret>,
     )> {
-        let (grant, _, secret) = self.enrolled_peer_update_state(peer_pin)?;
+        let (grant, _, secret, _) = self.enrolled_peer_update_state(peer_pin)?;
         Some((grant, secret))
     }
 
@@ -3165,23 +3486,33 @@ impl ServingController {
         phase: EnrollmentPhase,
         peer_pin: Fingerprint,
         hostname: String,
-        grant: PeerGrant,
+        outcome: EnrollmentOutcome,
     ) -> shaman_pairing::EnrollmentResponse {
+        let supports_sharing = self.protocol.version >= shaman_protocol::NETWORK_SHARING_SINCE;
+        let supports_review =
+            self.protocol.version >= shaman_protocol::PAIRING_SHARING_REVIEW_SINCE;
         match phase {
-            EnrollmentPhase::Prepare => shaman_pairing::EnrollmentResponse::prepare(
+            EnrollmentPhase::Prepare => shaman_pairing::EnrollmentResponse::prepare_with_sharing(
                 hostname,
                 self.protocol.version,
-                grant.into(),
+                outcome.grant.into(),
+                supports_review.then_some(outcome.serving_share),
+                outcome.server_retained_identity,
             ),
             EnrollmentPhase::Commit => {
                 let secret = self
                     .enrolled_peer_grant_and_discovery_secret(peer_pin)
                     .and_then(|(_, secret)| secret);
-                shaman_pairing::EnrollmentResponse::commit(
+                shaman_pairing::EnrollmentResponse::commit_with_sharing(
                     hostname,
                     self.protocol.version,
-                    grant.into(),
+                    outcome.grant.into(),
                     secret,
+                    supports_review.then_some(outcome.serving_share),
+                    outcome.server_retained_identity,
+                    supports_sharing
+                        .then_some(outcome.committed_sharing)
+                        .flatten(),
                 )
             }
         }
@@ -3948,6 +4279,11 @@ impl ServingController {
         self.peers.note_seen(id);
         let judged = self.protocol.judge_peer(headers);
         self.peers.note_behind(id, judged == Err(Behind::Peer));
+        if judged.is_ok()
+            && let Some(stated) = shaman_pairing::stated_version(headers)
+        {
+            self.note_peer_sharing_support(id, stated >= crate::protocol::NETWORK_SHARING_SINCE);
+        }
         judged.map_err(Behind::refusal)
     }
 
@@ -4035,6 +4371,13 @@ impl ServingController {
                 hostname: Some(name.to_owned()),
                 phase: EnrollmentPhase::Commit,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             },
             pin,
             None,
@@ -4051,7 +4394,7 @@ impl ServingController {
         peer_identity: Option<CanonicalIdentity>,
         enrollment_token: Option<InviteToken>,
         arrived_via_wsl: bool,
-    ) -> std::result::Result<PeerGrant, PairingFailure> {
+    ) -> std::result::Result<EnrollmentOutcome, PairingFailure> {
         if !self.protocol.speaks_with(request.protocol_version) {
             return Err(Behind::Peer.pairing_refused());
         }
@@ -4061,11 +4404,22 @@ impl ServingController {
                 "Invite token is missing from client authentication",
             ));
         };
+        let supports_review =
+            request.protocol_version >= crate::protocol::PAIRING_SHARING_REVIEW_SINCE;
         // A Remote of this very pin already reaches back, so no offer is held.
         let offer = request
             .offer
             .filter(|_| !self.redeemer.holds_remote_of(pin))
-            .map(StoredHeldOffer::taken);
+            .map(|id| {
+                if supports_review
+                    && let (Some(proposed_read), Some(peer_share)) =
+                        (request.offer_network_read, request.offer_network_sharing)
+                {
+                    StoredHeldOffer::taken_reviewed(id, proposed_read, peer_share)
+                } else {
+                    StoredHeldOffer::taken(id)
+                }
+            });
         let mut invites = self
             .invites
             .lock()
@@ -4104,16 +4458,33 @@ impl ServingController {
             TokenState::Outstanding => {}
         }
 
+        let id = pin.to_hex();
         if matches!(request.phase, EnrollmentPhase::Prepare) {
-            return Ok(issued.grant.clone());
+            let held_before = self.peers.read().iter().find(|peer| peer.id == id).cloned();
+            let server_retained_identity = held_before.is_some();
+            let (effective_grant, effective_sharing) = resolve_enrollment_policy(
+                issued,
+                held_before.as_ref(),
+                request.protocol_version,
+                request.network_sharing_reviewed,
+                request.retained_identity,
+            );
+            return Ok(EnrollmentOutcome {
+                grant: effective_grant,
+                serving_share: effective_sharing.local_share,
+                server_retained_identity,
+                committed_sharing: None,
+            });
         }
 
-        let grant = issued.grant.clone();
-        let id = pin.to_hex();
+        let issued_snapshot = (issued.grant.clone(), issued.sharing);
         let identity_details = peer_identity.as_ref().map(saved_identity_details);
         let now = SessionTimestamp::now();
         let serving_pin = self.current_serving_pin();
-        let ((paired, held_before), changed) = self.peers.change_coordinated(
+        let (
+            (paired, held_before, server_retained_identity, committed_grant, committed_sharing),
+            changed,
+        ) = self.peers.change_coordinated(
             None,
             || Ok(()),
             || {
@@ -4134,11 +4505,34 @@ impl ServingController {
                     &id,
                     others.iter().map(String::as_str),
                 );
-                // Enrolling again is another ceremony, and another Pairing: whatever
-                // offer the last made gives way to what this one makes, if anything.
-                // What it held before goes with the rest of what the last made:
-                // it holds what this Invite grants, and is told so.
                 let held_before = peers.iter().find(|peer| peer.id == id).cloned();
+                let server_retained_identity = held_before.is_some();
+                let (grant, mut network_sharing) = resolve_enrollment_policy_parts(
+                    &issued_snapshot.0,
+                    issued_snapshot.1,
+                    held_before.as_ref(),
+                    request.protocol_version,
+                    request.network_sharing_reviewed,
+                    request.retained_identity,
+                );
+                if let Some(peer_share) = request.network_sharing
+                    && ((supports_review && request.network_sharing_reviewed)
+                        || (!peer_share
+                            && request.protocol_version >= shaman_protocol::NETWORK_SHARING_SINCE))
+                {
+                    let peer_seq =
+                        request
+                            .network_sharing_seq
+                            .unwrap_or(if peer_share { 1 } else { 0 });
+                    network_sharing.apply_remote_choice(peer_share, peer_seq);
+                    if supports_review
+                        && request.network_sharing_reviewed
+                        && request.acked_serving_share == Some(network_sharing.local_share)
+                    {
+                        network_sharing.apply_ack(network_sharing.local_seq);
+                    }
+                }
+                let committed_sharing = network_sharing.clone();
                 let enrolled = StoredPeer {
                     id: id.clone(),
                     pin,
@@ -4150,6 +4544,7 @@ impl ServingController {
                     paired_at: Some(now),
                     last_seen_at: Some(now),
                     identity: identity_details,
+                    network_sharing,
                     grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
                 };
                 let paired = enrolled.listed(false, self.peers.is_connected(&id));
@@ -4157,7 +4552,13 @@ impl ServingController {
                     Some(existing) => *existing = enrolled,
                     None => peers.push(enrolled),
                 }
-                Ok((paired, held_before.map(|peer| peer.grant())))
+                Ok((
+                    paired,
+                    held_before.map(|peer| peer.grant()),
+                    server_retained_identity,
+                    grant,
+                    committed_sharing,
+                ))
             },
         )?;
         if changed {
@@ -4170,7 +4571,7 @@ impl ServingController {
                 .insert(pin);
         }
         if let Some(held_before) = held_before {
-            self.grant_replaced(&id, &held_before, &grant);
+            self.grant_replaced(&id, &held_before, &committed_grant);
         }
         // It enrolled speaking with this Server, so it is behind no longer.
         self.peers.note_behind(&id, false);
@@ -4207,8 +4608,119 @@ impl ServingController {
         } else {
             invites.notify_changed();
         }
-        Ok(grant)
+        Ok(EnrollmentOutcome {
+            grant: committed_grant,
+            serving_share: committed_sharing.local_share,
+            server_retained_identity,
+            committed_sharing: Some(shaman_pairing::PairingNetworkSharing::from_serving_state(
+                &committed_sharing,
+            )),
+        })
     }
+}
+
+/// Resolves the actual effective [`PeerGrant`] and serving-side
+/// [`NetworkSharingState`] for an enrollment (`Prepare` or `Commit`),
+/// enforcing mixed-release privacy, explicit redeemer review (unreviewed
+/// creation stays private even on v162), and the narrow retained-identity
+/// exception in both one-sided and two-sided retained cases (including keeping
+/// paused peers from gaining network access from invite defaults; #1274, #1292).
+fn resolve_enrollment_policy(
+    issued: &IssuedToken,
+    held_before: Option<&StoredPeer>,
+    peer_protocol_version: u32,
+    redeemer_reviewed: bool,
+    redeemer_retained_identity: bool,
+) -> (PeerGrant, crate::protocol::NetworkSharingState) {
+    resolve_enrollment_policy_parts(
+        &issued.grant,
+        issued.sharing,
+        held_before,
+        peer_protocol_version,
+        redeemer_reviewed,
+        redeemer_retained_identity,
+    )
+}
+
+fn resolve_enrollment_policy_parts(
+    issued_grant: &PeerGrant,
+    policy: InviteSharingPolicy,
+    held_before: Option<&StoredPeer>,
+    peer_protocol_version: u32,
+    redeemer_reviewed: bool,
+    redeemer_retained_identity: bool,
+) -> (PeerGrant, crate::protocol::NetworkSharingState) {
+    let supports_review = peer_protocol_version >= crate::protocol::PAIRING_SHARING_REVIEW_SINCE;
+    let supports_sharing = peer_protocol_version >= crate::protocol::NETWORK_SHARING_SINCE;
+    let both_reviewed = supports_review && policy.reviewed && redeemer_reviewed;
+
+    let effective_grant = if issued_grant.is_paused() {
+        issued_grant.clone()
+    } else {
+        let mut caps: Vec<PeerCapability> = issued_grant
+            .capabilities()
+            .iter()
+            .copied()
+            .filter(|cap| *cap != PeerCapability::NetworkRead)
+            .collect();
+        let allow_network_read = if let Some(existing) = held_before {
+            let existing_reads = existing.grant().reads_network();
+            if policy.network_read_explicit {
+                let desired = issued_grant.reads_network();
+                if desired && !existing_reads && !both_reviewed {
+                    false
+                } else {
+                    desired
+                }
+            } else {
+                existing_reads
+            }
+        } else if redeemer_retained_identity {
+            // One-sided retained identity on the redeeming side: missing server
+            // choice stays private unless explicitly changed in review.
+            policy.network_read_explicit && both_reviewed && issued_grant.reads_network()
+        } else {
+            // Fresh pairing: require explicit review on BOTH sides so
+            // unreviewed redemptions stay private even on v162 (#1292).
+            both_reviewed && issued_grant.reads_network()
+        };
+        if allow_network_read {
+            caps.push(PeerCapability::NetworkRead);
+        }
+        PeerGrant::new(caps, issued_grant.posture_ceiling())
+    };
+
+    let mut sharing = if let Some(existing) = held_before {
+        if policy.network_sharing_explicit {
+            let desired = policy.local_share.unwrap_or(false);
+            if desired && !existing.network_sharing.local_share && !both_reviewed {
+                existing.network_sharing.retain_local_for_reenrollment()
+            } else {
+                existing.network_sharing.for_reenrollment(Some(desired))
+            }
+        } else {
+            existing.network_sharing.retain_local_for_reenrollment()
+        }
+    } else if redeemer_retained_identity {
+        // One-sided retained identity on the redeeming side: missing server
+        // sharing choice stays private unless explicitly changed in review.
+        if policy.network_sharing_explicit && both_reviewed {
+            let desired = policy.local_share.unwrap_or(false);
+            crate::protocol::NetworkSharingState::default().for_reenrollment(Some(desired))
+        } else {
+            crate::protocol::NetworkSharingState::default()
+        }
+    } else if both_reviewed {
+        let desired = policy.local_share.unwrap_or(false);
+        crate::protocol::NetworkSharingState::default().for_reenrollment(Some(desired))
+    } else {
+        crate::protocol::NetworkSharingState::default()
+    };
+    if !supports_sharing {
+        sharing.mark_remote_supported(false);
+    }
+
+    (effective_grant, sharing)
 }
 
 /// The Grant `held` becomes where `asked` says otherwise of it, refused where
@@ -4251,30 +4763,37 @@ fn edited(
         return refused("The request names no capability and no posture ceiling");
     }
     let (added, removed) = (&request.add_capabilities, &request.remove_capabilities);
-    if added.is_empty() && removed.is_empty() {
-        return granted(held, &request.grant);
-    }
-    if request.grant.capabilities.is_some() {
-        return refused("Capabilities are either given whole, or added and removed");
-    }
-    if added.iter().any(|capability| removed.contains(capability)) {
-        return refused("The request both adds and removes one capability");
-    }
-    if removed.contains(&PeerCapability::Unknown) {
-        return refused("This server knows no such capability");
-    }
-    let capabilities = held
-        .capabilities()
-        .iter()
-        .chain(added)
-        .filter(|capability| !removed.contains(capability))
-        .copied()
-        .collect();
-    let asked = StatedGrant {
-        capabilities: Some(capabilities),
-        posture_ceiling: request.grant.posture_ceiling,
+    let after = if added.is_empty() && removed.is_empty() {
+        granted(held.clone(), &request.grant)?
+    } else {
+        if request.grant.capabilities.is_some() {
+            return refused("Capabilities are either given whole, or added and removed");
+        }
+        if added.iter().any(|capability| removed.contains(capability)) {
+            return refused("The request both adds and removes one capability");
+        }
+        if removed.contains(&PeerCapability::Unknown) {
+            return refused("This server knows no such capability");
+        }
+        let capabilities = held
+            .capabilities()
+            .iter()
+            .chain(added)
+            .filter(|capability| !removed.contains(capability))
+            .copied()
+            .collect();
+        let asked = StatedGrant {
+            capabilities: Some(capabilities),
+            posture_ceiling: request.grant.posture_ceiling,
+        };
+        granted(held.clone(), &asked)?
     };
-    granted(held, &asked)
+    if held.is_paused() && after.capabilities() == [PeerCapability::NetworkRead] {
+        return refused(
+            "This peer is paused; resume its access before granting network read access",
+        );
+    }
+    Ok(after)
 }
 
 fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails {
@@ -4751,6 +5270,62 @@ async fn serve(
     }
 }
 
+/// Wraps an HTTP response body with an [`IncomingSubscriptionGuard`] so the
+/// subscription stays bound to its exact incoming connection for its full
+/// stream lifetime (including quiet streams) and unbinds immediately on drop.
+struct GuardedSubscriptionBody {
+    inner: axum::body::Body,
+    _guard: peer_activity::IncomingSubscriptionGuard,
+}
+
+impl hyper::body::Body for GuardedSubscriptionBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+    {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn track_incoming_subscriptions(
+    axum::extract::State(handle): axum::extract::State<peer_activity::IncomingConnectionHandle>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // Count ONLY inbound evidence received from the peer (never outgoing
+    // response readiness or server-emitted SSE keepalive frames; #1280).
+    handle.note_activity();
+    let sub_spec = crate::protocol::classify_subscription_path(
+        request.method() == axum::http::Method::GET,
+        request.uri().path(),
+    );
+    let response = next.run(request).await;
+    if response.status().is_success()
+        && let Some((kind, session_id)) = sub_spec
+    {
+        let guard = handle.bind_subscription(kind, session_id);
+        return response.map(|body| {
+            axum::body::Body::new(GuardedSubscriptionBody {
+                inner: body,
+                _guard: guard,
+            })
+        });
+    }
+    response
+}
+
 /// Serves `app` over `stream`, the connection the Server `connection` names
 /// made: as HTTP/2 where its TLS handshake agreed it — as a redeeming Server
 /// asks by every way, carrying everything asked by that way together, and
@@ -4769,15 +5344,57 @@ async fn serve_connection(
     let Some(multiplexed) = stream.multiplexed() else {
         return;
     };
-    let path_kind = match &stream.from {
-        ArrivedFrom::Direct(_) => crate::protocol::ServingPathKind::DirectTcp,
-        ArrivedFrom::Wsl { .. } => crate::protocol::ServingPathKind::DirectWsl,
-        ArrivedFrom::Relay(_) => crate::protocol::ServingPathKind::RelayHttp2WebSocket,
+    let (path_kind, remote_addr, local_ip) = match &stream.from {
+        ArrivedFrom::Direct { remote, local_ip } => (
+            crate::protocol::ServingPathKind::DirectTcp,
+            Some(*remote),
+            *local_ip,
+        ),
+        ArrivedFrom::Wsl { .. } => (crate::protocol::ServingPathKind::DirectWsl, None, None),
+        ArrivedFrom::Relay(_) => (
+            crate::protocol::ServingPathKind::RelayHttp2WebSocket,
+            None,
+            None,
+        ),
     };
-    let _connected = connection
-        .peer_pin
-        .map(|pin| peers.connected_on(pin, path_kind));
-    let app = app.layer(axum::Extension(ConnectInfo(connection)));
+    let correlation_id = stream
+        .stream
+        .get_ref()
+        .1
+        .export_keying_material(
+            [0u8; 16],
+            crate::protocol::CONNECTION_CORRELATION_EXPORTER_LABEL,
+            Some(b""),
+        )
+        .ok()
+        .map(|bytes| crate::protocol::format_correlation_id(&bytes));
+    let revocation = Arc::clone(&stream.connection_revocation);
+    let connected = connection.peer_pin.map(|pin| {
+        peers.connected_on_sockets_with_correlation(
+            pin,
+            path_kind,
+            remote_addr,
+            local_ip,
+            correlation_id,
+        )
+    });
+    let mut app = app.layer(axum::Extension(ConnectInfo(connection)));
+    let draining_handle = connected
+        .as_ref()
+        .map(peer_activity::PeerConnection::handle);
+    if let Some(handle) = &draining_handle {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            handle.clone(),
+            track_incoming_subscriptions,
+        ));
+    }
+    let _connected = connected;
+    let drain_watcher = draining_handle.map(|handle| {
+        tokio::spawn(async move {
+            revocation.revoked().await;
+            handle.mark_draining();
+        })
+    });
     // However the connection ends — closed, revoked, failing, or given up —
     // there is nothing more to do with it.
     if multiplexed {
@@ -4787,6 +5404,9 @@ async fn serve_connection(
             .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
             .with_upgrades()
             .await;
+    }
+    if let Some(watcher) = drain_watcher {
+        watcher.abort();
     }
 }
 
@@ -4945,8 +5565,16 @@ async fn forward_peer_api(
             }),
         );
     }
+    // `GET /v1/network/topology/events` watches the same peer-grant updates
+    // itself so it can flush an explicit `event: withdrawn` (`AccessRevoked`)
+    // frame before closing the SSE stream; cutting its proxied body via
+    // `disallowed` races ahead of that frame and turns a clean withdrawal into
+    // an abrupt EOF.
+    let self_withdrawing_topology_stream = *request.method() == Method::GET
+        && canonical_path == crate::protocol::NETWORK_TOPOLOGY_EVENTS_PATH;
     let disallowed = match access {
         PeerAccess::Enrolled => None,
+        _ if self_withdrawing_topology_stream => None,
         access => Some(
             state
                 .controller
@@ -5000,6 +5628,12 @@ fn listener_routes() -> Routes<ServingState> {
         .post("/v1/pairing/enroll", enroll_peer)
         .post(PAIRING_WITHDRAWAL_PATH, withdraw_peer)
         .post(shaman_pairing::probes::PATH, probes::coordinate)
+        .on_layered(
+            Method::POST,
+            PAIRING_NETWORK_SHARING_PATH,
+            sync_network_sharing,
+            |route| route.layer(axum::extract::DefaultBodyLimit::max(PAIRING_ANSWER_BUDGET)),
+        )
         .get(PAIRING_UPDATES_PATH, pairing_updates::tell_pairing_updates)
         .on_layered(Method::POST, OFFER_PATH, take_offer_word, |route| {
             route.layer(axum::extract::DefaultBodyLimit::max(PAIRING_ANSWER_BUDGET))
@@ -5306,11 +5940,11 @@ async fn enroll_peer(
         connection.enrollment_token,
         connection.arrived_via_wsl,
     ) {
-        Ok(grant) => Json(state.controller.staged_enrollment_response(
+        Ok(outcome) => Json(state.controller.staged_enrollment_response(
             phase,
             peer_pin,
             state.hostname,
-            grant,
+            outcome,
         ))
         .into_response(),
         Err(error) => failure_response(error),
@@ -5336,6 +5970,42 @@ async fn withdraw_peer(
     }
 }
 
+async fn sync_network_sharing(
+    State(state): State<ServingState>,
+    ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
+    headers: HeaderMap,
+    Json(request): Json<NetworkSharingSyncRequest>,
+) -> Response {
+    let Some((peer_pin, id)) = connection.peer_pin.and_then(|pin| {
+        let id = state.controller.enrolled_peer(pin)?.fingerprint;
+        Some((pin, id))
+    }) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(refusal) = state.controller.peer_speaks(&id, &headers) {
+        return failure_response(refusal);
+    }
+    match state
+        .controller
+        .sync_peer_network_sharing(peer_pin, request)
+    {
+        Ok(answer) => {
+            let mut response = Json(answer).into_response();
+            response.headers_mut().insert(
+                PAIRING_PROTOCOL_HEADER,
+                state
+                    .protocol
+                    .version
+                    .to_string()
+                    .parse()
+                    .expect("protocol version is a valid header value"),
+            );
+            response
+        }
+        Err(error) => failure_response(error),
+    }
+}
+
 /// A connection come to the Serving side to be accepted, before its TLS
 /// handshake.
 struct Arrival {
@@ -5355,7 +6025,10 @@ struct Arrival {
 #[derive(Clone)]
 enum ArrivedFrom {
     /// Dialled to the Serving listener from this network address.
-    Direct(SocketAddr),
+    Direct {
+        remote: SocketAddr,
+        local_ip: Option<std::net::IpAddr>,
+    },
     /// Accepted on the host-only WSL (AF_HYPERV / AF_VSOCK) listener.
     Wsl { port: u32 },
     /// Carried by the Relay at this address, written the one way, which the log
@@ -5367,7 +6040,7 @@ enum ArrivedFrom {
 impl std::fmt::Display for ArrivedFrom {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Direct(address) => address.fmt(formatter),
+            Self::Direct { remote, .. } => remote.fmt(formatter),
             Self::Wsl { port } => write!(formatter, "WSL vsock {port}"),
             Self::Relay(_) => formatter.write_str("a Relay"),
         }
@@ -5384,9 +6057,13 @@ fn dialled_to(listener: TcpListener) -> Arrivals {
         loop {
             match listener.accept().await {
                 Ok((stream, network_address)) => {
+                    let local_ip = stream.local_addr().ok().map(|a| a.ip());
                     let arrival = Arrival {
                         stream: Box::new(stream),
-                        from: ArrivedFrom::Direct(network_address),
+                        from: ArrivedFrom::Direct {
+                            remote: network_address,
+                            local_ip,
+                        },
                         closes_with: None,
                         deadline: None,
                     };
@@ -5584,6 +6261,7 @@ pub struct VerifiedPeerFacts {
     peer_identity: CanonicalIdentity,
     enrollment_token: Option<InviteToken>,
     arrived_via_wsl: bool,
+    correlation_id: Option<String>,
 }
 
 impl VerifiedPeerFacts {
@@ -5599,7 +6277,15 @@ impl VerifiedPeerFacts {
             peer_identity,
             enrollment_token,
             arrived_via_wsl,
+            correlation_id: None,
         }
+    }
+
+    /// Attaches the TLS-derived opaque connection correlation identifier for
+    /// this authenticated connection lifetime (`#1297`).
+    pub fn with_correlation_id(mut self, correlation_id: Option<String>) -> Self {
+        self.correlation_id = correlation_id;
+        self
     }
 
     /// The proven canonical identity of the connected peer.
@@ -5780,6 +6466,26 @@ impl ServingTransportSeam {
         self.controller.redeemer.clone()
     }
 
+    /// Passively reads all live authenticated incoming connections on this
+    /// Server (`#1278`).
+    pub fn live_incoming_connections(&self) -> Vec<crate::protocol::LiveConnectionRecord> {
+        self.controller.peers.live_connections()
+    }
+
+    /// Watches for incoming connection lifecycle, path, or subscription
+    /// binding changes (`#1278`).
+    pub fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {
+        self.controller.peers.connectivity_changes()
+    }
+
+    /// Passively reads bounded redacted history snapshots for enrolled incoming
+    /// peers (`#1281`).
+    pub fn incoming_peer_history_snapshots(
+        &self,
+    ) -> Vec<crate::protocol::IncomingPeerHistorySnapshot> {
+        self.controller.peers.incoming_peer_history_snapshots()
+    }
+
     /// Explicit opt-in for a staged endpoint. Ordinary listeners leave
     /// transport support empty. This advertises no candidate or grant.
     pub fn set_staged_transport_support(&self, support: shaman_pairing::TransportSupport) {
@@ -5800,7 +6506,13 @@ impl ServingTransportSeam {
     /// Binds one authenticated peer connection's verified facts to the shared
     /// Pairing router, peer activity counter, and revocation lifecycle.
     pub fn bind_connection(&self, facts: VerifiedPeerFacts) -> BoundServingConnection {
-        self.bind_connection_with_cut(facts, None, crate::protocol::ServingPathKind::DirectQuic)
+        self.bind_connection_with_cut_and_sockets(
+            facts,
+            None,
+            crate::protocol::ServingPathKind::DirectQuic,
+            None,
+            None,
+        )
     }
 
     /// Binds one authenticated direct-listener peer connection so disabling or
@@ -5826,20 +6538,46 @@ impl ServingTransportSeam {
         listener_cut: ServingConnectionCut,
         path_kind: crate::protocol::ServingPathKind,
     ) -> BoundServingConnection {
-        self.bind_connection_with_cut(facts, Some(listener_cut.primary), path_kind)
+        self.bind_direct_connection_on_sockets(facts, listener_cut, path_kind, None, None)
     }
 
-    fn bind_connection_with_cut(
+    pub fn bind_direct_connection_on_sockets(
+        &self,
+        facts: VerifiedPeerFacts,
+        listener_cut: ServingConnectionCut,
+        path_kind: crate::protocol::ServingPathKind,
+        remote_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
+    ) -> BoundServingConnection {
+        self.bind_connection_with_cut_and_sockets(
+            facts,
+            Some(listener_cut.primary),
+            path_kind,
+            remote_addr,
+            local_ip,
+        )
+    }
+
+    fn bind_connection_with_cut_and_sockets(
         &self,
         facts: VerifiedPeerFacts,
         listener_revocation: Option<Arc<ConnectionRevocation>>,
         path_kind: crate::protocol::ServingPathKind,
+        remote_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> BoundServingConnection {
         let pin = facts.peer_fingerprint();
         let connection_revocation = self.controller.external_connections.register();
         self.controller
             .answer_to_peer(pin.to_hex(), &connection_revocation);
-        let activity = self.controller.peers.connected_on(pin, path_kind);
+        let activity = self.controller.peers.connected_on_sockets_with_correlation(
+            pin,
+            path_kind,
+            remote_addr,
+            local_ip,
+            facts.correlation_id.clone(),
+        );
+        let handle = activity.handle();
         let connection = ServingConnectionInfo {
             peer_pin: Some(pin),
             peer_identity: Some(facts.peer_identity),
@@ -5849,6 +6587,10 @@ impl ServingTransportSeam {
         let router = self
             .controller
             .pairing_router()
+            .layer(axum::middleware::from_fn_with_state(
+                handle,
+                track_incoming_subscriptions,
+            ))
             .layer(axum::Extension(ConnectInfo(connection)));
         let cut = match listener_revocation {
             Some(listener_revocation) => {
@@ -5894,7 +6636,7 @@ impl PairingAcceptor {
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         let arrival_kind = match &arrival.from {
-            ArrivedFrom::Direct(_) => ArrivalKind::Direct,
+            ArrivedFrom::Direct { .. } => ArrivalKind::Direct,
             ArrivedFrom::Wsl { .. } => ArrivalKind::Wsl,
             ArrivedFrom::Relay(_) => ArrivalKind::Relay,
         };
@@ -5926,7 +6668,7 @@ impl PairingAcceptor {
             }
             let sign_ctx = SignContext::inbound().with_budget(initial_remaining);
             let handshake = match &arrival.from {
-                ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => {
+                ArrivedFrom::Direct { .. } | ArrivedFrom::Wsl { .. } => {
                     let accept =
                         pq_tls_accept_with_context(&tls.listener, arrival.stream, sign_ctx);
                     match &arrival.closes_with {
@@ -6155,7 +6897,7 @@ impl RevocableTlsStream {
     fn multiplexed(&self) -> Option<bool> {
         let multiplexed = self.stream.get_ref().1.alpn_protocol() == Some(MULTIPLEXED);
         match self.from {
-            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => Some(multiplexed),
+            ArrivedFrom::Direct { .. } | ArrivedFrom::Wsl { .. } => Some(multiplexed),
             ArrivedFrom::Relay(_) => multiplexed.then_some(true),
         }
     }
@@ -6444,6 +7186,7 @@ mod tests {
             paired_at: None,
             last_seen_at: None,
             identity: None,
+            network_sharing: Default::default(),
             grant_edits: 0,
         }
     }
@@ -7879,6 +8622,7 @@ mod tests {
                 state: TokenState::Outstanding,
                 bound_to: None,
                 grant: PeerGrantPreset::Operate.grant(),
+                sharing: InviteSharingPolicy::default(),
             });
         controller
             .enroll(
@@ -7887,6 +8631,13 @@ mod tests {
                     phase: EnrollmentPhase::Commit,
                     hostname: Some("laptop".to_owned()),
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 },
                 pins[2],
                 None,
@@ -7939,6 +8690,7 @@ mod tests {
                     state: TokenState::Outstanding,
                     bound_to: None,
                     grant: PeerGrant::new(PeerCapability::ALL, ceiling),
+                    sharing: InviteSharingPolicy::default(),
                 });
             controller
                 .enroll(
@@ -7947,6 +8699,13 @@ mod tests {
                         phase: EnrollmentPhase::Commit,
                         hostname: Some("laptop".to_owned()),
                         offer: None,
+                        network_sharing: None,
+                        network_sharing_seq: None,
+                        acked_serving_share: None,
+                        offer_network_read: None,
+                        offer_network_sharing: None,
+                        network_sharing_reviewed: false,
+                        retained_identity: false,
                     },
                     pin,
                     None,
@@ -8780,6 +9539,12 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
         };
         let failure = redeem()
@@ -8890,6 +9655,12 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -8982,6 +9753,12 @@ mod tests {
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         };
 
         let Err(refused) = redeemer.redeem_invite(redeeming(true)).await else {
@@ -9267,6 +10044,12 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 })
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -9321,6 +10104,12 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 })
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -9660,6 +10449,7 @@ mod tests {
                     offer_id,
                     AnswerOfferRequest::Accept {
                         name: "laptop".to_owned(),
+                        network_sharing: None,
                     },
                 )
                 .unwrap_or_else(|failure| panic!("accept surviving offer: {}", failure.message));
@@ -9929,6 +10719,12 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: true,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect_err("lost Commit reply must surface PairingOutcomeUnknown");
@@ -9971,6 +10767,12 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect_err("spent invite must be rejected");
@@ -9989,6 +10791,12 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .unwrap_or_else(|e| panic!("fresh invite pairs cleanly: {}", e.message));
@@ -10014,10 +10822,17 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 crate::pairing::Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -10056,6 +10871,12 @@ mod tests {
                 name: Some("desk".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect_err("superseded invite rejected");
@@ -10070,10 +10891,17 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 crate::pairing::Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             ),
             peer_b.redeemer().redeem_invite(RedeemInviteRequest {
@@ -10081,6 +10909,12 @@ mod tests {
                 name: Some("desk".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             }),
         );
         match (r1, r2) {
@@ -10302,6 +11136,13 @@ mod tests {
                     phase: EnrollmentPhase::Prepare,
                     hostname: None,
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 },
                 peer_pin,
                 None,
@@ -10333,6 +11174,13 @@ mod tests {
                     phase: EnrollmentPhase::Commit,
                     hostname: Some(peer_name.to_owned()),
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 },
                 peer_pin,
                 None,
@@ -10726,7 +11574,12 @@ mod tests {
                 EnrollmentPhase::Commit,
                 peer_a,
                 "server".to_owned(),
-                grant_reader,
+                EnrollmentOutcome {
+                    grant: grant_reader,
+                    serving_share: false,
+                    server_retained_identity: false,
+                    committed_sharing: None,
+                },
             );
             (upd, resp)
         });
@@ -10831,6 +11684,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: pin,
             answered: Vec::new(),
@@ -11048,6 +11902,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: remote_pin,
             answered: Vec::new(),
@@ -11078,6 +11933,7 @@ mod tests {
                     grant: grant.clone().into(),
                     discovery_secret: Some(remote_secret.clone()),
                     transport_support: shaman_pairing::TransportSupport::empty(),
+                    network_sharing: None,
                 },
             ),
             DiscoveryApplyOutcome::Applied
@@ -11114,6 +11970,7 @@ mod tests {
                     grant: grant.into(),
                     discovery_secret: Some(remote_secret),
                     transport_support: shaman_pairing::TransportSupport::empty(),
+                    network_sharing: None,
                 },
             ),
             DiscoveryApplyOutcome::RejectedStaleIdentity
@@ -11208,6 +12065,10 @@ mod tests {
                 invite_only_hostnames: vec!["edge.example:8443".to_owned()],
                 manual_addresses: vec!["198.51.100.77:9443".to_owned()],
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
             .unwrap_or_else(|e| panic!("structured invite issuance succeeds: {}", e.message));
@@ -11271,6 +12132,10 @@ mod tests {
                 invite_only_hostnames: Vec::new(),
                 manual_addresses: Vec::new(),
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
             .unwrap_or_else(|e| panic!("vanished picker address still encodes: {}", e.message));
@@ -11303,6 +12168,10 @@ mod tests {
                 invite_only_hostnames: Vec::new(),
                 manual_addresses: Vec::new(),
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
         {
@@ -11315,6 +12184,149 @@ mod tests {
             "expected 64-address limit in error: {}",
             overflow_err.message
         );
+
+        serving.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn network_read_preserves_upgraded_grants_stays_off_for_unreviewed_invites_and_never_resumes_paused_peers()
+     {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        // 1. Upgrading existing peers.json (including pre-1290 Full and pre-grants)
+        //    never adds `network:read`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let peers_file = tmp.path().join("peers.json");
+        let old_full_pin = "11".repeat(32);
+        let pre_grants_pin = "22".repeat(32);
+        let existing_json = serde_json::json!([
+            {
+                "id": old_full_pin,
+                "pin": old_full_pin,
+                "name": "studio-full",
+                "capabilities": [
+                    "sessions:read",
+                    "sessions:operate",
+                    "filesystem:read",
+                    "usage:read",
+                    "forge:read",
+                    "forge:write",
+                    "agents:remote"
+                ],
+                "posture_ceiling": "unrestricted"
+            },
+            {
+                "id": pre_grants_pin,
+                "pin": pre_grants_pin,
+                "name": "legacy-peer"
+            }
+        ]);
+        std::fs::write(&peers_file, serde_json::to_vec(&existing_json).unwrap()).unwrap();
+        let loaded = read_peers(&peers_file).expect("read upgraded peers.json");
+        assert_eq!(loaded.len(), 2);
+        assert!(
+            !loaded[0].grant().allows(PeerCapability::NetworkRead),
+            "existing Full grant must stay unchanged on upgrade"
+        );
+        assert!(
+            !loaded[1].grant().allows(PeerCapability::NetworkRead),
+            "pre-grants peer must not gain network:read on upgrade"
+        );
+
+        // 2. Unreviewed default invite excludes `network:read`.
+        let serving_dir = tempfile::tempdir().expect("serving dir");
+        let serving = ServingController::for_tests(
+            serving_dir.path(),
+            IdentityKey::new(serving_dir.path()),
+            "http://127.0.0.1:9",
+        );
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::UNSPECIFIED.into(),
+                relays: Vec::new(),
+                ..ServingSettings::default()
+            })
+            .await
+            .unwrap();
+        let port = match *serving.listener().borrow() {
+            ListenerState::Open { address } => address.port(),
+            ref other => panic!("expected open listener, got {other:?}"),
+        };
+        let (_invite, default_grant) = serving
+            .issue_invite_granting(IssueInviteRequest {
+                ways: vec![Way::Direct(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                ))],
+                configured_hostnames: Vec::new(),
+                invite_only_hostnames: Vec::new(),
+                manual_addresses: Vec::new(),
+                grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("default invite issues: {}", e.message));
+        assert_eq!(default_grant, PeerGrantPreset::Operate.unreviewed_grant());
+        assert!(!default_grant.reads_network());
+
+        // 3. Paused peer cannot read network observations and editing network:read
+        //    alone is refused and never resumes it.
+        let peer_pin = Fingerprint::from_bytes([0x44; 32]);
+        let paused_grant = PeerGrant::new([], PostureCeiling::Routine);
+        let _ = enroll_test_peer(&serving, peer_pin, "paused-peer", paused_grant.clone()).await;
+        let peer_id = peer_pin.to_hex();
+
+        let err = serving
+            .update_peer(
+                &peer_id,
+                &UpdatePeerRequest {
+                    grant: StatedGrant::default(),
+                    add_capabilities: vec![PeerCapability::NetworkRead],
+                    remove_capabilities: Vec::new(),
+                },
+            )
+            .expect_err("adding network:read alone to a paused peer must be refused");
+        assert_eq!(err.code, SessionErrorCode::InvalidCommand);
+
+        let err_whole = serving
+            .update_peer(
+                &peer_id,
+                &UpdatePeerRequest::holding([PeerCapability::NetworkRead]),
+            )
+            .expect_err("replacing paused grant with network:read alone must be refused");
+        assert_eq!(err_whole.code, SessionErrorCode::InvalidCommand);
+
+        let listed = serving
+            .list_peers()
+            .into_iter()
+            .find(|p| p.id == peer_id)
+            .expect("paused peer still listed");
+        assert!(listed.grant.grant().unwrap().is_paused());
+        assert!(!listed.grant.grant().unwrap().reads_network());
+
+        // 4. Explicitly granting network:read on an active peer stores and reports it.
+        let resumed = serving
+            .update_peer(
+                &peer_id,
+                &UpdatePeerRequest {
+                    grant: PeerGrantPreset::Operate.grant().into(),
+                    add_capabilities: Vec::new(),
+                    remove_capabilities: Vec::new(),
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "explicitly applying Operate with network:read succeeds: {}",
+                    e.message
+                )
+            });
+        assert!(resumed.grant.grant().unwrap().reads_network());
 
         serving.shutdown().await;
     }

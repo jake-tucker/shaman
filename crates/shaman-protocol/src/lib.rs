@@ -86,6 +86,8 @@ pub mod direct_hostname;
 mod file_change_diffs;
 mod identity;
 pub mod interactive_pairing;
+mod network_sharing;
+pub mod network_topology;
 pub mod questionnaire;
 pub mod session_projection;
 pub mod settings;
@@ -94,13 +96,27 @@ pub mod wsl;
 
 mod workspace_paths;
 pub use connectivity::{
-    ActiveConnectionDetail, CONNECTIVITY_HISTORY_TTL, ConnectivityHistory,
-    ConnectivityTransitionKind, DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER,
-    DEFAULT_UNREACHABLE_AFTER, EMPTY_CONNECTIVITY_HISTORY_MESSAGE, InterruptionPhase,
-    LISTENER_CLOSED_REMEDY, MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL,
-    PeerActivePath, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
+    ActiveConnectionDetail, BackupEvidence, BackupPathObservation, BackupPathState,
+    BoundSubscription, CONNECTIVITY_HISTORY_TTL, ConnectionDirection, ConnectionWorkState,
+    ConnectivityHistory, ConnectivityHistoryEvent, ConnectivityTransitionKind,
+    DEFAULT_LATENCY_HISTORICAL_AFTER, DEFAULT_LOCAL_DISPLAY_TARGET,
+    DEFAULT_LOCAL_PERFORMANCE_SAMPLE_INTERVAL, DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL,
+    DEFAULT_LOCAL_STREAM_STALE_AFTER, DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER,
+    DEFAULT_TAILSCALE_REFRESH_INTERVAL, DEFAULT_TAILSCALE_SAMPLE_TTL, DEFAULT_UNREACHABLE_AFTER,
+    EMPTY_CONNECTIVITY_HISTORY_MESSAGE, IncomingPeerHistorySnapshot, InterruptionPhase,
+    LISTENER_CLOSED_REMEDY, LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_HEARTBEAT_EVENT,
+    LOCAL_CONNECTIVITY_SNAPSHOT_EVENT, LiveConnectionRecord, LiveConnectionWithSocket,
+    LocalConnectivityHeartbeat, LocalConnectivitySnapshot, LocalDiscoveryAssociation,
+    LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup,
+    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
+    LocalDiscoveryStanding, MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL,
+    MIN_ELIGIBLE_LOSS_PACKETS, MissingConnectionEvidence, PathInstance, PathLatencyReading,
+    PathLossReading, PeerActivePath, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
     RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind,
-    UDP_DID_NOT_ANSWER, UdpBindStatus, format_check_age, format_elapsed_age,
+    SubscriptionKind, TailscaleAddressMatch, TailscaleAttribution, TailscalePeerCarrier,
+    TailscaleRouteKind, TailscaleStatusStanding, TrafficRateReading, TrafficRateSampler,
+    TransportByteCounters, UDP_DID_NOT_ANSWER, UdpBindStatus, classify_subscription_path,
+    format_bytes_per_sec, format_check_age, format_elapsed_age,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
@@ -114,12 +130,45 @@ pub use direct_hostname::{
     StagedWayDisplay, deduplicate_for_dialling, holdable_serving_hostname,
     holdable_serving_hostnames, parse_serving_hostname,
 };
+pub use network_sharing::{
+    NETWORK_SHARING_SINCE, NetworkSharingState, PAIRING_SHARING_REVIEW_SINCE,
+    SetNetworkSharingRequest,
+};
+pub use network_topology::{
+    CONNECTION_CORRELATION_EXPORTER_LABEL, DEFAULT_REMOTE_DISPLAY_TARGET,
+    DEFAULT_REMOTE_LATENCY_REFRESH_INTERVAL, DEFAULT_REMOTE_TOPOLOGY_DETAIL_REF_TTL,
+    DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER, DEFAULT_REMOTE_TOPOLOGY_HEARTBEAT_INTERVAL,
+    DEFAULT_REMOTE_TOPOLOGY_MAX_STAGGER_DELAY, DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP,
+    DEFAULT_REMOTE_TOPOLOGY_STALE_AFTER, DEFAULT_REPORTER_BUDGET_BYTES_PER_SEC,
+    DEFAULT_REPORTER_BURST_BYTES, DEFAULT_VIEWER_BUDGET_BYTES_PER_SEC, DEFAULT_VIEWER_BURST_BYTES,
+    DisclosedAddress, DisclosedAddressKind, DisclosedAddressSource, DisclosedBackupEvidence,
+    DisclosedBackupPath, DisclosedBackupPathDetail, DisclosedBackupState, DisclosedConnection,
+    DisclosedConnectionDetail, DisclosedConnectionDetailRequest, DisclosedConnectionRef,
+    DisclosedConnectionState, DisclosedConnectivity, DisclosedDiagnosticReason, DisclosedDirection,
+    DisclosedHistoryEvent, DisclosedInterface, DisclosedInterfaceKind, DisclosedLatencyReading,
+    DisclosedLatencyState, DisclosedObservationKind, DisclosedOptionalObservation, DisclosedPath,
+    DisclosedPathDetail, DisclosedPathKind, DisclosedRelationship, DisclosedRelayLegCarrier,
+    DisclosedTransitionKind, NETWORK_TOPOLOGY_CHANGED_EVENT,
+    NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, NETWORK_TOPOLOGY_CORRELATION_SINCE,
+    NETWORK_TOPOLOGY_DETAILS_SINCE, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT,
+    NETWORK_TOPOLOGY_LATENCY_AND_HISTORY_SINCE, NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE,
+    NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SINCE, NETWORK_TOPOLOGY_SNAPSHOT_EVENT,
+    NETWORK_TOPOLOGY_WITHDRAWN_EVENT, NetworkTopologyEvent, NetworkTopologyHeartbeat,
+    NetworkTopologySnapshot, NetworkTopologyWithdrawalReason, NetworkTopologyWithdrawn,
+    REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT, REMOTE_NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH,
+    REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH, REMOTE_NETWORK_TOPOLOGY_PATH,
+    REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT, RemoteConnectionDetailRequest,
+    RemoteConnectionDetailResponse, RemoteConnectionDetailStatus, RemoteNetworkTopologySnapshot,
+    RemoteTopologyReport, ReporterCoverage, ReporterCoverageState, TopologyUpdatePriority,
+    classify_topology_change, format_correlation_id, has_latency_refresh_delta,
+    snapshots_structurally_equal,
+};
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};
 
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 155;
+pub const PROTOCOL_VERSION: u32 = 163;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3314,11 +3363,29 @@ pub struct IssueInviteRequest {
     /// it paused.
     #[serde(flatten)]
     pub grant: StatedGrant,
+    /// Whether this invite was created in a reviewed UI flow that showed the
+    /// inline disclosure and local eligible-relationships preview (#1274,
+    /// #1292). Unreviewed flows (`false`) stay private without `network:read`
+    /// or sharing.
+    #[serde(default)]
+    pub network_sharing_reviewed: bool,
+    /// The serving side's reviewed sharing choice (`Some(true)` / `Some(false)`
+    /// when `network_sharing_reviewed` is `true`, `None` when unreviewed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// Whether the user explicitly changed `network_sharing` during review
+    /// (used for retained-identity preservation).
+    #[serde(default)]
+    pub network_sharing_explicit: bool,
+    /// Whether the user explicitly changed `network:read` during review (used
+    /// for retained-identity preservation).
+    #[serde(default)]
+    pub network_read_explicit: bool,
 }
 
 impl IssueInviteRequest {
     /// An Invite offering `ways`, whoever redeems it holding what a Peer
-    /// does where nothing is said of it.
+    /// does where nothing is said of it. Unreviewed by default (private).
     pub fn offering(ways: Vec<Way>) -> Self {
         Self {
             ways,
@@ -3326,6 +3393,10 @@ impl IssueInviteRequest {
             invite_only_hostnames: Vec::new(),
             manual_addresses: Vec::new(),
             grant: StatedGrant::default(),
+            network_sharing_reviewed: false,
+            network_sharing: None,
+            network_sharing_explicit: false,
+            network_read_explicit: false,
         }
     }
 
@@ -3333,6 +3404,22 @@ impl IssueInviteRequest {
     #[must_use]
     pub fn granting(mut self, grant: PeerGrant) -> Self {
         self.grant = grant.into();
+        self
+    }
+
+    /// Marks this Invite as created through a reviewed UI flow with the given
+    /// serving-side sharing choice and explicit-change flags (#1274, #1292).
+    #[must_use]
+    pub fn with_reviewed_sharing(
+        mut self,
+        share: bool,
+        sharing_explicit: bool,
+        network_read_explicit: bool,
+    ) -> Self {
+        self.network_sharing_reviewed = true;
+        self.network_sharing = Some(share);
+        self.network_sharing_explicit = sharing_explicit;
+        self.network_read_explicit = network_read_explicit;
         self
     }
 }
@@ -3412,6 +3499,10 @@ pub struct ServingStanding {
     /// only; ADR-0124, #1190).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwarding_warnings: Vec<ServingForwardingWarning>,
+    /// Passive snapshot of accepted, current per-interface local discovery
+    /// groups on this observer (local administration only; `#1286`).
+    #[serde(default)]
+    pub local_discovery: LocalDiscoverySnapshot,
 }
 
 /// What came of making a Server ready to issue an Invite, as every surface that
@@ -3624,6 +3715,53 @@ pub struct PreviewInviteRequest {
     pub invite: InviteText,
 }
 
+/// A pasted Invite to prepare via authenticated `EnrollmentPhase::Prepare`
+/// before commit. Does not spend the invite or change pairing permissions
+/// (#1274, #1292).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PrepareInviteRequest {
+    pub invite: InviteText,
+    /// Optional priority-ordered ways (same rules as [`RedeemInviteRequest::ways`]).
+    #[serde(default)]
+    pub ways: Vec<Way>,
+}
+
+/// Actual proposed access and sharing choices returned after authenticated
+/// `EnrollmentPhase::Prepare`, before the user commits or cancels (#1274,
+/// #1292). Never carries the Serving Server's topology.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PreparedInvite {
+    pub hostname: String,
+    pub fingerprint: String,
+    /// Actual proposed grant this machine would hold on Commit (incorporating
+    /// retained-identity and mixed-release rules).
+    #[serde(flatten)]
+    pub grant: StatedGrant,
+    /// Serving Server's proposed sharing choice (`Some(true)` = on,
+    /// `Some(false)` = off, `None` = older server lacks support).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_share: Option<bool>,
+    /// Whether the Serving Server supports reviewed network sharing during
+    /// pairing (`protocol_version >= PAIRING_SHARING_REVIEW_SINCE`).
+    #[serde(default)]
+    pub supports_network_sharing_review: bool,
+    /// Whether this machine already retains a non-revoked Remote for this
+    /// Server's identity.
+    #[serde(default)]
+    pub retained_identity: bool,
+    /// This machine's existing local sharing choice when `retained_identity`
+    /// is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_local_share: Option<bool>,
+    /// Initial local sharing choice for the confirmation screen:
+    /// `existing_local_share` if retained, `true` if fresh and supported,
+    /// `false` otherwise.
+    #[serde(default)]
+    pub initial_local_share: bool,
+}
+
 /// The connecting user's choices when redeeming an Invite. `ways` must be the
 /// Invite's offered ways in the priority order to dial; an empty list keeps
 /// the offered order. `name` defaults to the Serving machine's hostname when
@@ -3637,6 +3775,55 @@ pub struct RedeemInviteRequest {
     /// Whether the ceremony also offers to let the Serving Server reach this
     /// one, as a Pairing of its own, should its user accept (ADR-0066).
     pub pair_back: bool,
+    /// Explicitly reviewed local network sharing choice for this pairing
+    /// (`Some(choice)` when reviewed after Prepare, `None` for unreviewed
+    /// flows which stay private for fresh pairings and preserve existing
+    /// choices for retained pairings; #1274, #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// Whether the redeemer explicitly completed authenticated `Prepare` and
+    /// reviewed the proposed access and sharing choices before commit (#1292).
+    #[serde(default)]
+    pub network_sharing_reviewed: bool,
+    /// The Serving Server's `serving_share` observed during `Prepare`, echoed
+    /// on `Commit` so mutual agreement confirms only if it has not changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_serving_share: Option<bool>,
+    /// Independently chosen reverse grant for a pair-back offer (`None` uses
+    /// `Operate.unreviewed_grant()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_back_grant: Option<StatedGrant>,
+    /// Independently chosen reverse local sharing preference for a pair-back
+    /// offer (`None` stays private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_back_network_sharing: Option<bool>,
+    /// Whether the reverse pair-back choices were explicitly reviewed.
+    #[serde(default)]
+    pub pair_back_reviewed: bool,
+}
+
+impl RedeemInviteRequest {
+    /// Builds an unreviewed redemption request (private network sharing,
+    /// unreviewed pair-back defaults).
+    pub fn unreviewed(
+        invite: InviteText,
+        name: Option<String>,
+        ways: Vec<Way>,
+        pair_back: bool,
+    ) -> Self {
+        Self {
+            invite,
+            name,
+            ways,
+            pair_back,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
+        }
+    }
 }
 
 /// A durable paired Serving Server as the connecting Server knows it.
@@ -3683,6 +3870,11 @@ pub struct Remote {
     /// authentication attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SavedIdentityDetails>,
+    /// Per-directed-pairing network sharing consent state for this outgoing
+    /// pairing, keyed by directed endpoint identities (Spec #1276 Phase 3,
+    /// #1291).
+    #[serde(default, skip_serializing_if = "NetworkSharingState::is_default")]
+    pub network_sharing: NetworkSharingState,
 }
 
 impl Remote {
@@ -3704,9 +3896,13 @@ impl Remote {
     }
 
     /// Whether the Remote, as it last said, lets this Server do what
-    /// `capability` allows.
+    /// `capability` allows. Missing support or missing consent for
+    /// [`PeerCapability::NetworkRead`] always stays private.
     pub fn allows(&self, capability: PeerCapability) -> bool {
-        self.grant().is_none_or(|grant| grant.allows(capability))
+        match self.grant() {
+            Some(grant) => grant.allows(capability),
+            None => capability != PeerCapability::NetworkRead,
+        }
     }
 }
 
@@ -3802,6 +3998,11 @@ pub struct Peer {
     /// authentication attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SavedIdentityDetails>,
+    /// Per-directed-pairing network sharing consent state for this incoming
+    /// pairing, keyed by directed endpoint identities (Spec #1276 Phase 3,
+    /// #1291).
+    #[serde(default, skip_serializing_if = "NetworkSharingState::is_default")]
+    pub network_sharing: NetworkSharingState,
 }
 
 /// What removing every Peer at once ended.
@@ -4050,6 +4251,28 @@ impl Default for ComposerSettings {
     }
 }
 
+const fn default_network_map_tailscale() -> bool {
+    true
+}
+
+/// Desktop network map settings (`#1288`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NetworkMapSettings {
+    /// Whether to read local Tailscale status under existing permissions to
+    /// identify when a live socket matches a Tailscale peer (`#1288`).
+    /// Enabled by default on desktop; turning it off stops reads and clears
+    /// derived labels immediately.
+    #[serde(default = "default_network_map_tailscale")]
+    pub tailscale: bool,
+}
+
+impl Default for NetworkMapSettings {
+    fn default() -> Self {
+        Self { tailscale: true }
+    }
+}
+
 /// The effective value of every defined Setting: what a Config Document
 /// pinned where it did, the built-in default everywhere else.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -4071,6 +4294,8 @@ pub struct EffectiveSettings {
     pub workspace: WorkspaceSettings,
     pub provider: ProviderSettings,
     pub serving: ServingSettings,
+    #[serde(default)]
+    pub network_map: NetworkMapSettings,
     #[serde(default)]
     pub server: ServerSettings,
     pub broker: BrokerSettings,
@@ -4467,6 +4692,12 @@ pub enum SettingMutation {
     /// Pins whether this Server advertises private LAN discovery while the
     /// Serving listener is open and Peers are enrolled (ADR-0120, #1176).
     ServingDiscovery {
+        value: Option<bool>,
+    },
+    /// Pins whether desktop reads local Tailscale status under existing
+    /// permissions to identify Tailscale address matches in the network map
+    /// (`#1288`).
+    NetworkMapTailscale {
         value: Option<bool>,
     },
     /// Pins every Forge Host's configuration at once, by the host's name

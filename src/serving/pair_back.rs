@@ -51,9 +51,10 @@ use uuid::Uuid;
 use super::invite_text;
 use super::{
     DirectAddressMonitor, DirectAddressSnapshot, DirectScanFailure, GivenRelays, IdentityKey,
-    InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS, PEERS_FILE, PairingFailure, PeerRecords,
-    ServingConnectionInfo, ServingController, ServingState, ServingStretch, StoredPeer, TokenState,
-    Way, WslListenerState, failure_response, machine_hostname, new_token,
+    InviteLedger, InviteSharingPolicy, IssuedToken, MAX_PEER_NAME_CHARS, PEERS_FILE,
+    PairingFailure, PeerRecords, ServingConnectionInfo, ServingController, ServingState,
+    ServingStretch, StoredPeer, TokenState, Way, WslListenerState, failure_response,
+    machine_hostname, new_token,
 };
 use crate::{
     pairing::{
@@ -130,9 +131,19 @@ pub(super) fn validate_staged_offered_invite(
     Ok(parsed)
 }
 
+/// Independently reviewed reverse network choices carried on a held pair-back
+/// offer (ADR-0066: one optional value rather than separate flags that can
+/// disagree; #1274, #1292).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedPairBackOffer {
+    proposed_network_read: bool,
+    peer_network_sharing: bool,
+}
+
 /// An offer as the Server it was made to holds it, on the Peer that made it.
-/// Nothing in it came from that Peer but its id: a reader knows it by the name
-/// the Peer is known by.
+/// Nothing in it came from that Peer but its id (and optional reviewed reverse
+/// choices): a reader knows it by the name the Peer is known by.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredHeldOffer {
@@ -141,6 +152,11 @@ pub(super) struct StoredHeldOffer {
     made_at: SessionTimestamp,
     standing: Standing,
     notice: Notice,
+    /// Independently reviewed reverse network choices when offered by a
+    /// supporting peer (`None` for legacy/unreviewed offers, which start
+    /// private; ADR-0066, #1274, #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewed: Option<ReviewedPairBackOffer>,
 }
 
 /// How an offer held stands with its reader.
@@ -150,11 +166,19 @@ enum Standing {
     /// Its reader has yet to answer.
     Waiting,
     /// Accepted under the name its reader gave the Remote, waiting on the Peer.
-    Accepted { name: String },
+    Accepted {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_sharing: Option<bool>,
+    },
     /// That, with a redemption under way as this was last stored: one found so
     /// as the Server starts was caught midway by its stopping. Only what makes
     /// this may redeem, so one is under way at once for each offer.
-    Redeeming { name: String },
+    Redeeming {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_sharing: Option<bool>,
+    },
 }
 
 /// How an offer's Notice stands, stored so a Client opened later, or after the
@@ -172,13 +196,34 @@ enum Notice {
 }
 
 impl StoredHeldOffer {
-    /// An offer as a commit makes it, under the id `A` gave it.
+    /// An offer as a commit makes it, under the id `A` gave it (legacy /
+    /// unreviewed -> starts private).
     pub(super) fn taken(id: Uuid) -> Self {
         Self {
             id,
             made_at: SessionTimestamp::now(),
             standing: Standing::Waiting,
             notice: Notice::Untold,
+            reviewed: None,
+        }
+    }
+
+    /// A reviewed offer carrying the offering peer's independently chosen
+    /// reverse `network:read` and sharing preferences (#1274, #1292).
+    pub(super) fn taken_reviewed(
+        id: Uuid,
+        proposed_network_read: bool,
+        peer_network_sharing: bool,
+    ) -> Self {
+        Self {
+            id,
+            made_at: SessionTimestamp::now(),
+            standing: Standing::Waiting,
+            notice: Notice::Untold,
+            reviewed: Some(ReviewedPairBackOffer {
+                proposed_network_read,
+                peer_network_sharing,
+            }),
         }
     }
 
@@ -521,12 +566,18 @@ impl PairBack {
                 let offer = peer.offer.as_ref()?;
                 let answer = match &offer.standing {
                     Standing::Waiting => None,
-                    Standing::Accepted { name } | Standing::Redeeming { name } => {
-                        Some(OfferAcceptance {
-                            name: name.clone(),
-                            held_up: self.held_up(offer.id),
-                        })
+                    Standing::Accepted {
+                        name,
+                        network_sharing,
                     }
+                    | Standing::Redeeming {
+                        name,
+                        network_sharing,
+                    } => Some(OfferAcceptance {
+                        name: name.clone(),
+                        held_up: self.held_up(offer.id),
+                        network_sharing: *network_sharing,
+                    }),
                 };
                 Some(HeldOffer {
                     id: offer.id,
@@ -536,6 +587,9 @@ impl PairBack {
                     offered_name: offered_remote_name(&peer.name(), &peer.id, &names),
                     notice: offer.notice == Notice::Untold,
                     answer,
+                    proposed_network_read: offer.reviewed.map(|r| r.proposed_network_read),
+                    peer_network_sharing: offer.reviewed.map(|r| r.peer_network_sharing),
+                    supports_network_sharing_review: offer.reviewed.is_some(),
                 })
             })
             .collect::<Vec<_>>();
@@ -550,6 +604,8 @@ impl PairBack {
                     made_at: offer.made_at,
                     withdrawn: offer.withdrawn,
                     held_up: self.held_up(offer.id),
+                    grant: offer.grant.clone(),
+                    network_sharing: offer.network_sharing,
                 })
             })
             .collect::<Vec<_>>();
@@ -610,6 +666,9 @@ impl PairBack {
             id: Uuid::new_v4(),
             made_at: SessionTimestamp::now(),
             withdrawn: false,
+            grant: None,
+            network_sharing: None,
+            reviewed: false,
         })
     }
 
@@ -1047,15 +1106,38 @@ impl PairBack {
         id: Uuid,
         token: &InviteToken,
     ) -> std::result::Result<(), PairingFailure> {
-        let standing = || {
+        let standing_offer = || {
             redeemer
                 .offers_made_to(pin)
-                .iter()
-                .any(|offer| offer.id == id && !offer.withdrawn)
+                .into_iter()
+                .find(|offer| offer.id == id && !offer.withdrawn)
         };
-        if !standing() {
+        let Some(made_offer) = standing_offer() else {
             return Err(offer_not_found());
-        }
+        };
+        let (grant, sharing) = if made_offer.reviewed {
+            let grant = made_offer
+                .grant
+                .as_ref()
+                .and_then(|g| g.grant())
+                .unwrap_or_else(|| crate::protocol::PeerGrantPreset::Operate.grant());
+            (
+                grant,
+                InviteSharingPolicy {
+                    reviewed: true,
+                    local_share: Some(made_offer.network_sharing.unwrap_or(true)),
+                    network_sharing_explicit: true,
+                    network_read_explicit: true,
+                },
+            )
+        } else {
+            // Unreviewed or legacy pair-back offer stays private even after
+            // both endpoints upgrade (#1274, #1290, #1292).
+            (
+                crate::protocol::PeerGrantPreset::Operate.unreviewed_grant(),
+                InviteSharingPolicy::default(),
+            )
+        };
         {
             let mut invites = self
                 .offering
@@ -1068,14 +1150,13 @@ impl PairBack {
                 expires_at: tokio::time::Instant::now() + self.invite_ttl,
                 state: TokenState::Outstanding,
                 bound_to: Some(pin),
-                // As much as an Invite grants where nothing is said of it: the
-                // reader accepted being reached, and was asked nothing more.
-                grant: crate::protocol::PeerGrantPreset::Operate.grant(),
+                grant,
+                sharing,
             });
         }
         // A withdrawal stores itself and then ends what is out, so one that
         // came as this was issuing is seen here, whichever passed first.
-        if !standing() {
+        if standing_offer().is_none() {
             self.retire_bound_tokens(pin);
             return Err(offer_not_found());
         }
@@ -1250,13 +1331,16 @@ impl PairBack {
         id: Uuid,
         answer: AnswerOfferRequest,
     ) -> std::result::Result<(), PairingFailure> {
-        let name = match answer {
+        let (name, accepted_network_sharing) = match answer {
             AnswerOfferRequest::Decline => {
                 return self
                     .change_held(redeemer, id, |offer| *offer = None)?
                     .ok_or_else(offer_not_found);
             }
-            AnswerOfferRequest::Accept { name } => name.trim().to_owned(),
+            AnswerOfferRequest::Accept {
+                name,
+                network_sharing,
+            } => (name.trim().to_owned(), network_sharing),
         };
         validate_remote_name(&name)?;
         redeemer.ensure_remote_name_available(&name)?;
@@ -1278,7 +1362,11 @@ impl PairBack {
                 if matches!(offer.standing, Standing::Redeeming { .. }) {
                     return None;
                 }
-                offer.standing = Standing::Accepted { name };
+                let network_sharing = offer.reviewed.and(accepted_network_sharing);
+                offer.standing = Standing::Accepted {
+                    name,
+                    network_sharing,
+                };
                 if offer.notice == Notice::Untold {
                     offer.notice = Notice::Passed;
                 }
@@ -1409,15 +1497,24 @@ impl PairBack {
         };
         let begun = self.change_held(redeemer, id, |offer| {
             let offer = offer.as_mut()?;
-            let Standing::Accepted { name } = &offer.standing else {
+            let Standing::Accepted {
+                name,
+                network_sharing,
+            } = &offer.standing
+            else {
                 return None;
             };
             let name = name.clone();
-            offer.standing = Standing::Redeeming { name: name.clone() };
-            Some(name)
+            let network_sharing = *network_sharing;
+            let peer_network_sharing = offer.reviewed.map(|r| r.peer_network_sharing);
+            offer.standing = Standing::Redeeming {
+                name: name.clone(),
+                network_sharing,
+            };
+            Some((name, network_sharing, peer_network_sharing))
         });
-        let name = match begun {
-            Ok(Some(Some(name))) => name,
+        let (name, accepted_network_sharing, peer_network_sharing) = match begun {
+            Ok(Some(Some(accepted))) => accepted,
             Ok(Some(None)) => return OfferAnswer::Busy,
             Ok(None) => return OfferAnswer::Gone,
             Err(_) => return OfferAnswer::Failed,
@@ -1425,13 +1522,25 @@ impl PairBack {
         self.start_afresh(id);
         let redeemed = tokio::time::timeout(
             self.invite_ttl,
-            redeemer.redeem(
+            redeemer.redeem_as(
                 parsed,
                 RedeemInviteRequest {
                     invite,
                     name: Some(name.clone()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: accepted_network_sharing,
+                    network_sharing_reviewed: accepted_network_sharing.is_some(),
+                    acked_serving_share: peer_network_sharing,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
+                },
+                crate::pairing::Redemption {
+                    reviewed_network_sharing: accepted_network_sharing,
+                    network_sharing_reviewed: accepted_network_sharing.is_some(),
+                    acked_serving_share: peer_network_sharing,
+                    ..Default::default()
                 },
             ),
         )
@@ -1450,7 +1559,14 @@ impl PairBack {
                 RedemptionFailure::TimedOut
             }
         };
-        self.settle_held(redeemer, id, Some(&Standing::Accepted { name }));
+        self.settle_held(
+            redeemer,
+            id,
+            Some(&Standing::Accepted {
+                name,
+                network_sharing: accepted_network_sharing,
+            }),
+        );
         self.not_redeemed(redeemer, id, failure)
     }
 
@@ -1634,12 +1750,20 @@ pub(super) fn take_back_redemptions_caught_midway(
         let Some(offer) = peer.offer.as_mut() else {
             continue;
         };
-        let Standing::Redeeming { name } = &offer.standing else {
+        let Standing::Redeeming {
+            name,
+            network_sharing,
+        } = &offer.standing
+        else {
             continue;
         };
         let name = name.clone();
+        let network_sharing = *network_sharing;
         redeemer.take_back(peer.pin, &name)?;
-        offer.standing = Standing::Accepted { name };
+        offer.standing = Standing::Accepted {
+            name,
+            network_sharing,
+        };
         changed_peers = true;
     }
     if changed_peers {
@@ -1692,6 +1816,9 @@ mod tests {
             id: Uuid::from_u128(id),
             made_at: SessionTimestamp(0),
             withdrawn,
+            grant: None,
+            network_sharing: None,
+            reviewed: false,
         }
     }
 
@@ -1760,6 +1887,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: pin,
             answered: Vec::new(),
@@ -1768,6 +1896,9 @@ mod tests {
                 id,
                 made_at: SessionTimestamp(0),
                 withdrawn: false,
+                grant: None,
+                network_sharing: None,
+                reviewed: false,
             }),
             uncommitted: false,
             direct_ways: Default::default(),
@@ -1788,6 +1919,12 @@ mod tests {
             name: Some("a".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         }
     }
 
@@ -2444,6 +2581,12 @@ mod tests {
                 name: Some("b".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .unwrap_or_else(|e| panic!("{}", e.message));
@@ -2474,6 +2617,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: pin_b,
             answered: Vec::new(),
@@ -2482,6 +2626,9 @@ mod tests {
                 id: new_offer_id,
                 made_at: SessionTimestamp::now(),
                 withdrawn: false,
+                grant: None,
+                network_sharing: None,
+                reviewed: false,
             }),
             uncommitted: true,
             direct_ways: Default::default(),
@@ -2552,6 +2699,7 @@ mod tests {
             new_offer_id,
             AnswerOfferRequest::Accept {
                 name: "a".to_owned(),
+                network_sharing: None,
             },
         )
         .unwrap_or_else(|e| panic!("{}", e.message));
@@ -2615,8 +2763,10 @@ mod tests {
                         made_at: SessionTimestamp::now(),
                         standing: Standing::Accepted {
                             name: "peer-a".to_owned(),
+                            network_sharing: None,
                         },
                         notice: Notice::Passed,
+                        reviewed: None,
                     }),
                     arrived_via_wsl: false,
                     capabilities: crate::protocol::PeerGrantPreset::Operate
@@ -2629,6 +2779,7 @@ mod tests {
                     paired_at: Some(SessionTimestamp::now()),
                     last_seen_at: Some(SessionTimestamp::now()),
                     identity: None,
+                    network_sharing: Default::default(),
                     grant_edits: 0,
                 });
                 Ok(())
@@ -2731,6 +2882,12 @@ mod tests {
                 name: Some("b".to_owned()),
                 ways: Vec::new(),
                 pair_back: true,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .unwrap_or_else(|e| panic!("{}", e.message));
@@ -2754,6 +2911,7 @@ mod tests {
             offer_id,
             AnswerOfferRequest::Accept {
                 name: "a".to_owned(),
+                network_sharing: None,
             },
         )
         .unwrap_or_else(|e| panic!("{}", e.message));
@@ -3299,6 +3457,12 @@ mod tests {
                     name: Some(name.to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 })
                 .await
                 .expect_err("pre-move token must be rejected on moved listener");
@@ -3358,6 +3522,7 @@ mod tests {
                     paired_at: Some(SessionTimestamp::now()),
                     last_seen_at: Some(SessionTimestamp::now()),
                     identity: None,
+                    network_sharing: Default::default(),
                     grant_edits: 0,
                 });
                 Ok(())
@@ -3384,6 +3549,7 @@ mod tests {
             offer_id,
             AnswerOfferRequest::Accept {
                 name: "peer-a".to_owned(),
+                network_sharing: None,
             },
         )
         .unwrap_or_else(|e| panic!("{}", e.message));
@@ -3661,6 +3827,10 @@ mod tests {
                 invite_only_hostnames: Vec::new(),
                 manual_addresses: Vec::new(),
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
             .unwrap_or_else(|e| panic!("issue B invite: {}", e.message));
@@ -3684,6 +3854,9 @@ mod tests {
                     id: offer_id,
                     made_at: SessionTimestamp(0),
                     withdrawn: false,
+                    grant: None,
+                    network_sharing: None,
+                    reviewed: false,
                 });
                 Ok(())
             })

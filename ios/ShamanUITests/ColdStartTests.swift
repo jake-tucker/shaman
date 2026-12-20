@@ -258,6 +258,8 @@ final class ColdStartTests: XCTestCase {
     app.launchEnvironment["SHAMAN_INVITE"] = "shaman-v2-fake-workstation"
     app.launch()
     XCTAssertTrue(app.descendants(matching: .any)["confirm.hostname"].waitForExistence(timeout: 10))
+    app.scrolled(to: app.buttons["confirm.continue"]).tap()
+    XCTAssertTrue(app.scrolled(to: app.buttons["confirm.pair"]).waitForExistence(timeout: 10))
     app.scrolled(to: app.buttons["confirm.pair"]).tap()
     listing(at: "All workspaces", in: app)
     XCTAssertFalse(app.staticTexts["session.title"].exists, "nothing of what was kept before is pushed")

@@ -144,6 +144,12 @@ impl TestServer {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect("form a Pairing");
@@ -1358,6 +1364,12 @@ async fn unstable_three_upgrade_keeps_logins_and_enrols_over_two_websocket_packe
             name: Some(super::pairing::REMOTE.into()),
             ways: vec![],
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem on the relay-only server");

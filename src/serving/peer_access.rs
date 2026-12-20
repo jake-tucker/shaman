@@ -58,9 +58,9 @@ impl PeerAccess {
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
-pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 105] = {
+pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 108] = {
     use PeerAccess::{Enrolled, Requires, RequiresBoth};
-    use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
+    use PeerCapability::{ForgeRead, NetworkRead, SessionsOperate, SessionsRead};
     const READ: PeerAccess = Requires(SessionsRead);
     const OPERATE: PeerAccess = Requires(SessionsOperate);
     const FORGE: PeerAccess = Requires(ForgeRead);
@@ -70,6 +70,7 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 105] = {
     const OPERATE_FORGE: PeerAccess = RequiresBoth(SessionsOperate, ForgeRead);
     const FILES: PeerAccess = Requires(PeerCapability::FilesystemRead);
     const USAGE: PeerAccess = Requires(PeerCapability::UsageRead);
+    const NETWORK: PeerAccess = Requires(NetworkRead);
     const AGENTS: PeerAccess = Requires(PeerCapability::AgentsRemote);
     [
         ("GET", "/health", Enrolled),
@@ -145,6 +146,11 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 105] = {
         ("POST", "/v1/workspaces/resolve", FILES),
         ("POST", "/v1/usage-metrics", USAGE),
         ("POST", "/v1/usage-metrics/insights", USAGE),
+        // Filtered network topology disclosed to Peers holding live
+        // `network:read` (ADR-0106, #1295, #1296, #1298).
+        ("GET", "/v1/network/topology", NETWORK),
+        ("GET", "/v1/network/topology/events", NETWORK),
+        ("POST", "/v1/network/topology/connection-details", NETWORK),
         ("POST", "/v1/sessions", OPERATE),
         ("DELETE", "/v1/sessions/{session_id}", OPERATE),
         ("POST", "/v1/sessions/{session_id}/agent-selection", OPERATE),

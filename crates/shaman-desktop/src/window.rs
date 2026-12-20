@@ -149,6 +149,8 @@ pub(crate) struct Window {
     /// What the window holds of the Issues browser beside the shared model's state: its fields' text, its menus, and
     /// the images in view.
     pub(crate) issues: Box<crate::issues::IssuesView>,
+    /// What the window holds of the desktop network map (in-place and detached windows).
+    pub(crate) network_map: Box<crate::network_map::NetworkMapHost>,
     /// What the window holds of the work on pull requests beside the shared model's state: its fields' text, the band's
     /// menu, and the plan of a git action on the screen.
     pub(crate) pr: Box<crate::pr::PrView>,
@@ -400,6 +402,7 @@ impl Window {
             settings: Box::default(),
             metrics: crate::metrics::MetricsView::default(),
             issues: Box::default(),
+            network_map: Box::default(),
             pr: Box::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
@@ -675,6 +678,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let notification_permission = window.poll_notification_permission();
     let issues = window.poll_issues(tx);
     let work = window.poll_work(tx);
+    let netmap = crate::network_map::poll(window, clock, tx);
     let mut focus = sync_focus(window, tx);
     focus |= crate::restricted::poll(window, tx);
     window.speak_announcements(tx);
@@ -697,13 +701,14 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || notification_permission
         || issues
         || work
+        || netmap
         || focus
 }
 
 /// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
 /// keyboard closes (e.g. via its toggle button or window resize).
 fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
-    if window.metrics.is_open() || window.issues_open() {
+    if window.dedicated_view_open() {
         window.synced_surface = None;
         return false;
     }
@@ -959,6 +964,14 @@ fn whole_window_band(kit: &rune_kit::Kit, controls: Controls) -> El {
         .window_drag()
 }
 
+impl Window {
+    /// Whether a full-work-area dedicated view (Usage Metrics, Issues, or Network map) is open in
+    /// place of the Session transcript.
+    pub(crate) fn dedicated_view_open(&self) -> bool {
+        self.metrics.is_open() || self.issues_open() || self.network_map_open()
+    }
+}
+
 /// The three panes, once there is a Server to draw from, on Rune's split view with its main pane flat: the Sidebar,
 /// listing this machine's Sessions, with its toggle in the band above it, after the traffic lights on a Mac; the main
 /// view, the Session open, under the band that holds its header and the Aside's toggle; and the Aside. A closed
@@ -974,8 +987,16 @@ fn panes(
 ) -> El {
     let kit = &styles.kit;
     let issues = window.issues_open();
+    let network_map = window.network_map_open();
     let main_body = if issues {
         crate::issues::reader::view(window, styles, version, layer)
+    } else if network_map {
+        crate::network_map::view::view_main(
+            window,
+            &crate::network_map::MapTarget::InPlace,
+            kit,
+            reduced_motion,
+        )
     } else if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles)
     } else {
@@ -983,6 +1004,12 @@ fn panes(
     };
     let aside_body = if issues {
         crate::issues::inspector::view(window, styles, layer)
+    } else if network_map {
+        crate::network_map::view::view_inspector(
+            window,
+            &crate::network_map::MapTarget::InPlace,
+            kit,
+        )
     } else if window.metrics.is_open() {
         crate::metrics::view::view_inspector(window, styles)
     } else {

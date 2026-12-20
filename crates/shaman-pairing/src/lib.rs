@@ -94,10 +94,11 @@ pub use direct_hostname::{
     StagedOfferInput, StagedWay, StagedWayDisplay, deduplicate_for_dialling,
 };
 pub use direct_quic::{
-    BoxAnswerBody, CarrierKind, CustomCarrier, CustomUnanswered, DEFAULT_LATE_UPGRADE_TIMEOUT,
+    BoxAnswerBody, CarrierKind, CustomBackupObservation, CustomCarrier, CustomCarrierPaths,
+    CustomPathPerformance, CustomUnanswered, DEFAULT_LATE_UPGRADE_TIMEOUT,
     DEFAULT_QUIC_TCP_HEAD_START, DEFAULT_QUIC_UPGRADE_BACKOFF, DEFAULT_UDP_SUPPRESSION_THRESHOLD,
     DEFAULT_UDP_SUPPRESSION_WINDOW, DirectQuicConfig, DirectQuicDialRequest, DirectQuicDialSuccess,
-    DirectQuicDialer, MAX_UDP_SUPPRESSION_ENTRIES, PacketDemand, QuicDialError,
+    DirectQuicDialer, MAX_UDP_SUPPRESSION_ENTRIES, ObservedBackupPath, PacketDemand, QuicDialError,
     QuicDialFailureKind, RelayStandby, UdpSuppressionDecision, UdpSuppressionKey,
     UdpSuppressionTable,
 };
@@ -115,9 +116,11 @@ pub use discovery_store::{
     default_discovery_file_writer,
 };
 pub use lan_discovery::{
-    DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL, DEFAULT_DISCOVERY_CANDIDATE_MIN_TTL,
-    DISCOVERY_QUIC_TXT_KEY, DiscoveryCandidateKey, DiscoveryInterface, IpPrefix,
-    LanCandidateRejection, LanDiscoveryCache, LanDiscoveryCandidate, LanDiscoveryIngestOutcome,
+    CrossInterfaceCorrelationPolicy, DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
+    DEFAULT_DISCOVERY_CANDIDATE_MIN_TTL, DISCOVERY_QUIC_TXT_KEY, DiscoveryCandidateKey,
+    DiscoveryInterface, DiscoveryInterfaceMetadata, GatewayLinkLayerEvidence,
+    IdentifiedNetworkEvidence, InterfaceCorrelationEvidence, IpPrefix, LanCandidateRejection,
+    LanDiscoveryCache, LanDiscoveryCandidate, LanDiscoveryIngestOutcome,
     MAX_CACHED_LAN_CANDIDATES_PER_REMOTE, MAX_CACHED_LAN_CANDIDATES_TOTAL, ObservedLanService,
     format_discovery_txt_records, parse_discovery_txt_quic_port,
 };
@@ -128,7 +131,9 @@ pub use reconnect::{
 };
 pub use redeemer::{
     AWAITED_AT_ONCE, Carried, ConnectionCheckOrReplaceOutcome, ConnectionRecoveryOutcome,
-    ConnectionsChecked, Followed, LanProbeMode, LanRecoveryDispatch, LanSuspendedProbeOutcome,
+    ConnectionsChecked, ExistingTopologyDetailFetch, ExistingTopologyFetch,
+    ExistingTopologyStreamOpen, Followed, LanProbeMode, LanRecoveryDispatch,
+    LanSuspendedProbeOutcome, NetworkTopologyEventStream, NetworkTopologyStreamItem,
     PairingUpdateApplyOutcome, PairingUpdateFence, PhonePacketDemand, REMOTES_FILE, Redeemer,
     RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote,
     WayStanding,
@@ -136,11 +141,12 @@ pub use redeemer::{
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{
     DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, EncodedPairingUpdateLine,
-    MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingUpdate, PairingUpdateEncodeError,
-    PairingUpdateStream, PairingUpdateStreamError, PairingUpdateValidationError, StoredDirectWays,
-    StoredListenerState, TransportFeature, TransportSupport, encode_pairing_update_line,
-    encode_pairing_update_line_with_limit, parse_pairing_update_line,
-    parse_pairing_update_line_with_limit, validate_pairing_update,
+    MAX_PAIRING_UPDATE_LINE_BYTES, NetworkSharingSyncRequest, NetworkSharingSyncResponse,
+    PAIRING_NETWORK_SHARING_PATH, PAIRING_UPDATES_PATH, PairingNetworkSharing, PairingUpdate,
+    PairingUpdateEncodeError, PairingUpdateStream, PairingUpdateStreamError,
+    PairingUpdateValidationError, StoredDirectWays, StoredListenerState, TransportFeature,
+    TransportSupport, encode_pairing_update_line, encode_pairing_update_line_with_limit,
+    parse_pairing_update_line, parse_pairing_update_line_with_limit, validate_pairing_update,
 };
 pub use wsl::{
     UnsupportedWslTransport, VmId, WslAccept, WslDial, WslListener, WslTransport, is_wsl_from,
@@ -306,9 +312,76 @@ pub const SERVING_IDENTITY_NAME: &str = "shaman-server";
 /// A byte stream a Pairing connection runs over, whatever carries it: the
 /// pinned-key TLS runs over it on both sides, and the Pairing's HTTP inside
 /// that.
-pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any + 'static {}
 
-impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> ByteStream for T {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any + 'static> ByteStream for T {}
+
+/// Wrapper carrying the actual connected remote `SocketAddr` and local `IpAddr`
+/// observed on an unproxied live TCP socket, so passive Tailscale correlation
+/// reads the live socket addresses rather than a saved way or hostname
+/// (`#1288`, `#1289`).
+pub struct ObservedSocketStream<S> {
+    inner: S,
+    remote_addr: std::net::SocketAddr,
+    local_ip: Option<std::net::IpAddr>,
+}
+
+impl<S> ObservedSocketStream<S> {
+    pub fn new(
+        inner: S,
+        remote_addr: std::net::SocketAddr,
+        local_ip: Option<std::net::IpAddr>,
+    ) -> Self {
+        let local_ip = local_ip.filter(|ip| !ip.is_unspecified());
+        Self {
+            inner,
+            remote_addr,
+            local_ip,
+        }
+    }
+
+    pub fn remote_addr(&self) -> std::net::SocketAddr {
+        self.remote_addr
+    }
+
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.local_ip
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ObservedSocketStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ObservedSocketStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// This Server's Relays, as they are given to Serving once the Server has
 /// them.
@@ -514,6 +587,39 @@ pub struct EnrollmentRequest {
     /// (ADR-0066).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<Uuid>,
+    /// Whether the redeeming side is presenting an interactive network sharing
+    /// review flow (`true` on reviewed `Prepare` and reviewed `Commit`; `false`
+    /// for unreviewed CLI, unattended, or legacy redemptions; ADR-0078, #1292).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_sharing_reviewed: bool,
+    /// Whether the redeeming side already retains a non-revoked Remote for
+    /// this Serving Server's identity, so one-sided retained identity keeps
+    /// missing choices private rather than applying fresh defaults (#1292).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_identity: bool,
+    /// Redeeming side's reviewed local network sharing choice, sent ONLY on
+    /// `Commit` when reviewed against a supporting server (`>= 162`; ADR-0078,
+    /// #1274, #1292). Always omitted on `Prepare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// Monotonic local sequence number for [`Self::network_sharing`], sent
+    /// ONLY on `Commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing_seq: Option<u64>,
+    /// Serving side's `serving_share` observed during `Prepare`, sent ONLY on
+    /// `Commit` so the Serving Server confirms receipt only if unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_serving_share: Option<bool>,
+    /// Whether the redeeming side's reverse pair-back offer proposes
+    /// `network:read`, sent ONLY on `Commit` alongside [`Self::offer`] when
+    /// reviewed (`>= 162`; #1274, #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_network_read: Option<bool>,
+    /// Redeeming side's reverse pair-back sharing preference, sent ONLY on
+    /// `Commit` alongside [`Self::offer`] when reviewed (`>= 162`; #1274,
+    /// #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_network_sharing: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -543,16 +649,46 @@ pub struct EnrollmentResponse {
     )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub discovery_secret: Option<discovery::DiscoverySecret>,
+    /// Serving Server's proposed (`Prepare`) or committed (`Commit`) local
+    /// network sharing choice for this directed pairing (`>= 162`; ADR-0078,
+    /// #1274, #1292). `None` from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_share: Option<bool>,
+    /// Whether the Serving Server already retains a Peer record for the
+    /// redeeming identity, so one-sided retained identity keeps missing client
+    /// choices private rather than applying fresh defaults (#1292).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_retained_identity: bool,
+    /// Serving Server's committed per-pairing network sharing snapshot, sent
+    /// ONLY on `Commit` (`>= 162`; #1274, #1292). Always omitted on `Prepare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<PairingNetworkSharing>,
 }
 
 impl EnrollmentResponse {
-    /// Builds a `Prepare` response, which NEVER carries a discovery secret.
+    /// Builds a `Prepare` response, which NEVER carries a discovery secret or
+    /// committed sharing snapshot.
     pub fn prepare(hostname: String, protocol_version: u32, grant: StatedGrant) -> Self {
+        Self::prepare_with_sharing(hostname, protocol_version, grant, None, false)
+    }
+
+    /// Builds a `Prepare` response carrying the Serving Server's proposed
+    /// `serving_share` choice and whether the server already retains this peer.
+    pub fn prepare_with_sharing(
+        hostname: String,
+        protocol_version: u32,
+        grant: StatedGrant,
+        serving_share: Option<bool>,
+        server_retained_identity: bool,
+    ) -> Self {
         Self {
             hostname,
             protocol_version,
             grant,
             discovery_secret: None,
+            serving_share,
+            server_retained_identity,
+            network_sharing: None,
         }
     }
 
@@ -563,11 +699,36 @@ impl EnrollmentResponse {
         grant: StatedGrant,
         discovery_secret: Option<discovery::DiscoverySecret>,
     ) -> Self {
+        Self::commit_with_sharing(
+            hostname,
+            protocol_version,
+            grant,
+            discovery_secret,
+            None,
+            false,
+            None,
+        )
+    }
+
+    /// Builds a `Commit` response carrying `discovery_secret`, `serving_share`,
+    /// `server_retained_identity`, and the committed `network_sharing` snapshot.
+    pub fn commit_with_sharing(
+        hostname: String,
+        protocol_version: u32,
+        grant: StatedGrant,
+        discovery_secret: Option<discovery::DiscoverySecret>,
+        serving_share: Option<bool>,
+        server_retained_identity: bool,
+        network_sharing: Option<PairingNetworkSharing>,
+    ) -> Self {
         Self {
             hostname,
             protocol_version,
             grant,
             discovery_secret,
+            serving_share,
+            server_retained_identity,
+            network_sharing,
         }
     }
 }
@@ -582,6 +743,9 @@ impl std::fmt::Debug for EnrollmentResponse {
                 "discovery_secret",
                 &self.discovery_secret.as_ref().map(|_| "[redacted]"),
             )
+            .field("serving_share", &self.serving_share)
+            .field("server_retained_identity", &self.server_retained_identity)
+            .field("network_sharing", &self.network_sharing)
             .finish()
     }
 }

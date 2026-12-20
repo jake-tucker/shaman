@@ -527,6 +527,21 @@ impl ClientPaths {
             .then_some(first)
     }
 
+    pub(crate) fn local_udp_for(&self, owner: RouteOwner) -> Option<bool> {
+        let table = self.routes.0.table.lock().unwrap();
+        table
+            .entries
+            .values()
+            .find(|e| {
+                e.owner == owner
+                    && e.claimed
+                        .get()
+                        .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.id))
+                    && e.leg.as_ref().is_some_and(|leg| !leg.is_closed())
+            })
+            .map(|e| *e.observation.udp.borrow())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn record_test_reflection(&self, reflection: Reflection) -> Option<()> {
         let owner = self.handle.observed.borrow().punch_from?;

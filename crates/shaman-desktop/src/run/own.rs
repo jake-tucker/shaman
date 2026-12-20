@@ -13,9 +13,11 @@ use shaman_client_model::{
 };
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
-    AcpChannel, ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory,
-    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate,
-    RemoteConnectivitySnapshot, RemoteHealth, ServingStanding, SessionError, UpdatePeerRequest,
+    AcpChannel, LocalConnectivityHeartbeat, LocalConnectivitySnapshot, ManualAcpProvider,
+    ManualAcpProviderSaved, ProviderId, ProviderInventory, RegistryCatalog, RegistryInstall,
+    RegistryInstallRequest, RegistryUpdate, RemoteConnectionDetailRequest,
+    RemoteConnectionDetailResponse, RemoteConnectionDetailStatus, RemoteConnectivitySnapshot,
+    RemoteHealth, RemoteNetworkTopologySnapshot, ServingStanding, SessionError, UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -42,11 +44,49 @@ pub enum OwnRequest {
         remote: String,
     },
     /// Passive local loopback read of `GET /v1/pairing/serving` and
-    /// `GET /v1/pairing/connectivity` (never dials peers or relays; ADR-0124,
-    /// #1190).
+    /// `GET /v1/pairing/connectivity/snapshot` (never dials peers or relays;
+    /// ADR-0124, #1190, #1278).
     ReadPassiveServingDiagnostics {
         request_id: u64,
     },
+    /// Subscribes to the passive authenticated loopback SSE stream
+    /// `GET /v1/pairing/connectivity/events` shared across open network map
+    /// windows (`#1278`).
+    SubscribeLocalConnectivity,
+    /// Re-establishes the shared loopback connectivity SSE stream to obtain a
+    /// fresh coherent snapshot after a revision gap or 30 s stall (`#1280`).
+    ResnapshotLocalConnectivity,
+    /// Cancels the shared loopback connectivity SSE stream when the last
+    /// network map window closes (`#1278`).
+    UnsubscribeLocalConnectivity,
+    /// `PUT /v1/pairing/remotes/{remote}/network-sharing`: sets this machine's
+    /// local sharing choice for an outgoing directed pairing without dialling
+    /// (#1291).
+    SetRemoteNetworkSharing {
+        request_id: u64,
+        remote: String,
+        share: bool,
+    },
+    /// `POST /v1/pairing/network/remote-topology/connection-details`: explicitly
+    /// fetches identifying network details for one currently disclosed remote
+    /// connection via its temporary scoped opaque reference (`#1298`).
+    FetchRemoteConnectionDetails {
+        request_id: u64,
+        request: RemoteConnectionDetailRequest,
+    },
+}
+
+/// Standing half of a passive loopback diagnostics answer, separating
+/// "standing was not requested" (e.g. post-connectivity-check refresh) from
+/// "standing refresh failed" (which withdraws stale discovery groups; `#1286`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PassiveStandingUpdate {
+    /// Standing was not requested by this update; preserve existing standing/discovery.
+    Unchanged,
+    /// Passive loopback standing read succeeded.
+    Loaded(ServingStanding),
+    /// Passive loopback standing refresh failed; withdraw stale local discovery associations.
+    Failed,
 }
 
 /// What one of the window's own requests answered.
@@ -68,9 +108,48 @@ pub enum OwnAnswer {
         result: Result<RemoteHealth, ProviderFailure>,
     },
     PassiveServingDiagnosticsRead {
-        request_id: u64,
-        standing: Option<ServingStanding>,
+        /// Request ID fencing passive standing/discovery updates (`None` when standing is `Unchanged`).
+        standing_request_id: Option<u64>,
+        /// Request ID fencing passive connectivity updates (`None` for fresh post-check follow-ups).
+        connectivity_request_id: Option<u64>,
+        standing: PassiveStandingUpdate,
         connectivity: Vec<RemoteConnectivitySnapshot>,
+        local_snapshot: Option<LocalConnectivitySnapshot>,
+    },
+    /// Coherent revisioned local connectivity snapshot delivered by the
+    /// passive loopback SSE stream (`#1278`).
+    LocalConnectivityUpdated {
+        snapshot: LocalConnectivitySnapshot,
+    },
+    /// Local delivery heartbeat confirming loopback stream continuity only;
+    /// never refreshes peer or backup evidence ages (`#1280`).
+    LocalConnectivityHeartbeat {
+        heartbeat: LocalConnectivityHeartbeat,
+    },
+    /// The passive loopback connectivity SSE stream dropped or errored; the
+    /// window must withdraw live connection claims until a fresh snapshot
+    /// arrives after reconnect (`#1278`).
+    LocalConnectivityStreamLost,
+    /// Coherent revisioned remote network topology & source coverage snapshot
+    /// delivered by the loopback SSE stream (`#1295`).
+    RemoteTopologyUpdated {
+        snapshot: RemoteNetworkTopologySnapshot,
+    },
+    /// The loopback remote topology SSE stream dropped or errored; the window
+    /// must immediately purge remote observations until a fresh snapshot
+    /// arrives (`#1295`).
+    RemoteTopologyStreamLost,
+    RemoteNetworkSharingSet {
+        request_id: u64,
+        remote: String,
+        result: Result<(), ProviderFailure>,
+    },
+    /// Answer to [`OwnRequest::FetchRemoteConnectionDetails`] (`#1298`),
+    /// fenced by `request_id` so late replies after leaving inspection,
+    /// Back navigation, replacement, withdrawal, or stream loss are dropped.
+    RemoteConnectionDetailsLoaded {
+        request_id: u64,
+        response: RemoteConnectionDetailResponse,
     },
 }
 
@@ -83,6 +162,14 @@ pub enum PeersRequest {
         peer_id: String,
         request: UpdatePeerRequest,
     },
+    /// `PUT /v1/pairing/peers/{id}/network-sharing`: sets this machine's local
+    /// sharing choice for an incoming directed pairing without touching its
+    /// Grant or resuming a paused Peer (#1291).
+    SetNetworkSharing {
+        request_id: u64,
+        peer_id: String,
+        share: bool,
+    },
     /// `DELETE /v1/pairing/peers/{id}`.
     Remove { request_id: u64, peer_id: String },
     /// `DELETE /v1/pairing/peers`, which discards whatever Invite stands too.
@@ -94,6 +181,11 @@ pub enum PeersRequest {
 pub enum PeersAnswer {
     Updated {
         request_id: u64,
+        result: Result<(), ProviderFailure>,
+    },
+    NetworkSharingSet {
+        request_id: u64,
+        peer_id: String,
         result: Result<(), ProviderFailure>,
     },
     Removed {
@@ -270,25 +362,80 @@ pub(crate) fn carry_out(
                     remote,
                     result,
                 });
-                if let Ok(connectivity) = administration.remote_connectivity().await {
+                if let Ok(local_snapshot) = administration.local_connectivity_snapshot().await {
+                    let connectivity = local_snapshot.remotes.clone();
                     let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
-                        request_id,
-                        standing: None,
+                        standing_request_id: None,
+                        connectivity_request_id: None,
+                        standing: PassiveStandingUpdate::Unchanged,
                         connectivity,
+                        local_snapshot: Some(local_snapshot),
+                    });
+                } else if let Ok(connectivity) = administration.remote_connectivity().await {
+                    let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
+                        standing_request_id: None,
+                        connectivity_request_id: None,
+                        standing: PassiveStandingUpdate::Unchanged,
+                        connectivity,
+                        local_snapshot: None,
                     });
                 }
             }
             OwnRequest::ReadPassiveServingDiagnostics { request_id } => {
-                let standing = administration.serving_standing().await.ok();
-                let connectivity = administration
-                    .remote_connectivity()
-                    .await
-                    .ok()
-                    .unwrap_or_default();
+                let standing = match administration.serving_standing().await {
+                    Ok(standing) => PassiveStandingUpdate::Loaded(standing),
+                    Err(_) => PassiveStandingUpdate::Failed,
+                };
+                let local_snapshot = administration.local_connectivity_snapshot().await.ok();
+                let connectivity = match &local_snapshot {
+                    Some(snap) => snap.remotes.clone(),
+                    None => administration
+                        .remote_connectivity()
+                        .await
+                        .ok()
+                        .unwrap_or_default(),
+                };
                 let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
-                    request_id,
+                    standing_request_id: Some(request_id),
+                    connectivity_request_id: Some(request_id),
                     standing,
                     connectivity,
+                    local_snapshot,
+                });
+            }
+            OwnRequest::SubscribeLocalConnectivity
+            | OwnRequest::ResnapshotLocalConnectivity
+            | OwnRequest::UnsubscribeLocalConnectivity => {}
+            OwnRequest::SetRemoteNetworkSharing {
+                request_id,
+                remote,
+                share,
+            } => {
+                let result = administration
+                    .set_remote_network_sharing(&remote, share)
+                    .await
+                    .map(drop)
+                    .map_err(failure);
+                let _ = answers.send(OwnAnswer::RemoteNetworkSharingSet {
+                    request_id,
+                    remote,
+                    result,
+                });
+            }
+            OwnRequest::FetchRemoteConnectionDetails {
+                request_id,
+                request,
+            } => {
+                let response = administration
+                    .local_remote_connection_details(request)
+                    .await
+                    .unwrap_or(RemoteConnectionDetailResponse {
+                        status: RemoteConnectionDetailStatus::Unavailable,
+                        detail: None,
+                    });
+                let _ = answers.send(OwnAnswer::RemoteConnectionDetailsLoaded {
+                    request_id,
+                    response,
                 });
             }
             OwnRequest::Peers(request) => {
@@ -304,6 +451,19 @@ pub(crate) fn carry_out(
                             .await
                             .map(drop)
                             .map_err(failure),
+                    },
+                    PeersRequest::SetNetworkSharing {
+                        request_id,
+                        peer_id,
+                        share,
+                    } => PeersAnswer::NetworkSharingSet {
+                        request_id,
+                        result: administration
+                            .set_peer_network_sharing(&peer_id, share)
+                            .await
+                            .map(drop)
+                            .map_err(failure),
+                        peer_id,
                     },
                     PeersRequest::Remove {
                         request_id,

@@ -11,8 +11,9 @@
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
 use shaman_client_model::paired_peers::{
-    ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, POSTURE_LIMIT, PRESET,
-    PeerEdit, PeerEditAnswered, PeerReading, RemovalWords, capability_words, ceiling_words,
+    ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, PAUSED_NETWORK_READ_NOTE,
+    POSTURE_LIMIT, PRESET, PeerEdit, PeerEditAnswered, PeerNetworkReadRight, PeerReading,
+    RemovalWords, capability_words, ceiling_words, eligible_relationships_summary,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{Peer, PeerCapability, PostureCeiling};
@@ -57,6 +58,9 @@ pub(crate) const REMOVE_ALL_KEY: &str = "settings-peers-remove-all";
 pub(crate) const PRESETS_KEY: &str = "settings-peer-presets";
 pub(crate) const CEILINGS_KEY: &str = "settings-peer-ceilings";
 pub(crate) const WARNING_KEY: &str = "settings-peer-warning";
+pub(crate) const NETWORK_REVIEW_KEY: &str = "settings-peer-network-review";
+pub(crate) const NETWORK_REVIEW_ELIGIBLE_KEY: &str = "settings-peer-network-review-eligible";
+pub(crate) const NETWORK_REVIEW_CONFIRM_KEY: &str = "settings-peer-network-review-confirm";
 pub(crate) const REFUSAL_KEY: &str = "settings-peer-refusal";
 pub(crate) const SAVE_KEY: &str = "settings-peer-save";
 pub(crate) const CANCEL_KEY: &str = "settings-peer-cancel";
@@ -87,6 +91,11 @@ pub(crate) struct PeersView {
     /// The Peer whose saved identity details (full 64-hex fingerprint, algorithm,
     /// and attributed storage claim) are currently expanded.
     expanded_details: Option<String>,
+    /// Incoming Peer whose connection-sharing expansion review panel is open,
+    /// together with whether the owner has ticked the review confirmation.
+    sharing_review: Option<(String, bool)>,
+    /// Last refusal returned by `PUT /v1/pairing/peers/{id}/network-sharing`.
+    sharing_refusal: Option<(String, String)>,
     next_request_id: u64,
 }
 
@@ -108,8 +117,8 @@ impl PeersView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_edit(&mut self, peer: &Peer, change: impl FnOnce(&mut GrantDraft)) {
         self.edit = PeerEdit::of(peer);
-        if let Some(draft) = self.edit.as_mut().and_then(PeerEdit::draft_mut) {
-            change(draft);
+        if let Some(edit) = self.edit.as_mut() {
+            edit.change_draft(change);
         }
     }
 
@@ -119,6 +128,20 @@ impl PeersView {
         self.removal = Some(removal::RemovalDialog::of(
             id.map_or(removal::Target::Every, removal::Target::One),
         ));
+    }
+
+    /// Opens the connection-sharing expansion review panel for Peer `id`, for a scene.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_sharing_review(&mut self, id: String, confirmed: bool) {
+        self.sharing_review = Some((id, confirmed));
+        self.sharing_refusal = None;
+    }
+
+    /// Shows a connection-sharing refusal banner on Peer `id`, for a scene.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_sharing_refusal(&mut self, id: String, message: String) {
+        self.sharing_review = None;
+        self.sharing_refusal = Some((id, message));
     }
 
     /// The edit open, where one is.
@@ -152,14 +175,16 @@ impl Window {
 
     /// Changes the Grant being edited by `change`, where one is and is not being saved.
     fn change_peer_grant(&mut self, change: impl FnOnce(&mut GrantDraft)) {
-        if let Some(draft) = self
-            .settings
-            .peers
-            .edit
-            .as_mut()
-            .and_then(PeerEdit::draft_mut)
-        {
-            change(draft);
+        if let Some(edit) = self.settings.peers.edit.as_mut() {
+            edit.change_draft(change);
+        }
+    }
+
+    /// Toggles the owner's deliberate review confirmation for granting
+    /// `network:read` in the open Peer editor.
+    fn toggle_peer_network_read_review(&mut self) {
+        if let Some(edit) = self.settings.peers.edit.as_mut() {
+            edit.set_network_read_reviewed(!edit.network_read_reviewed());
         }
     }
 
@@ -213,6 +238,55 @@ impl Window {
         }
     }
 
+    /// Opens or closes the connection-sharing expansion review panel for
+    /// incoming Peer `id`.
+    pub(crate) fn open_peer_sharing_review(&mut self, id: &str, tx: &mut Tx) {
+        let view = &mut self.settings.peers;
+        if view
+            .sharing_review
+            .as_ref()
+            .is_some_and(|(peer_id, _)| peer_id == id)
+        {
+            view.sharing_review = None;
+        } else {
+            view.sharing_review = Some((id.to_owned(), false));
+            tx.scroll_into_view_in(
+                super::SETTINGS_LIST_KEY,
+                part_key(id, "sharing-review-enable"),
+            );
+        }
+        view.sharing_refusal = None;
+    }
+
+    /// Toggles the confirmation checkbox inside the open connection-sharing
+    /// review panel for Peer `id`.
+    pub(crate) fn toggle_peer_sharing_review_confirm(&mut self, id: &str) {
+        if let Some((peer_id, confirmed)) = self.settings.peers.sharing_review.as_mut()
+            && peer_id == id
+        {
+            *confirmed = !*confirmed;
+        }
+    }
+
+    /// Cancels any open connection-sharing review panel for an incoming Peer.
+    pub(crate) fn cancel_peer_sharing_review(&mut self) {
+        self.settings.peers.sharing_review = None;
+    }
+
+    /// Sends `PUT /v1/pairing/peers/{id}/network-sharing`. Withdrawing
+    /// (`share == false`) takes effect locally immediately without review;
+    /// enabling (`share == true`) is only sent after explicit confirmation.
+    pub(crate) fn set_peer_network_sharing(&mut self, id: &str, share: bool) {
+        let request_id = self.settings.peers.take_request_id();
+        self.settings.peers.sharing_review = None;
+        self.settings.peers.sharing_refusal = None;
+        self.reply(vec![peers_ask(PeersRequest::SetNetworkSharing {
+            request_id,
+            peer_id: id.to_owned(),
+            share,
+        })]);
+    }
+
     /// Takes that the Server has told its Peers anew: an edit goes on over what its Peer holds now, and what was open
     /// over a Peer no longer paired goes.
     pub(crate) fn peers_told(&mut self, tx: &mut Tx) {
@@ -220,6 +294,13 @@ impl Window {
         let view = &mut self.settings.peers;
         if view.edit.as_mut().is_some_and(|edit| !edit.follow(peers)) {
             view.edit = None;
+        }
+        if let Some((peer_id, _)) = &view.sharing_review
+            && !peers
+                .iter()
+                .any(|peer| peer.id == *peer_id && !peer.network_sharing.local_share)
+        {
+            view.sharing_review = None;
         }
         if view
             .removal
@@ -231,12 +312,20 @@ impl Window {
                 tx.focus_when_shown(REMOVE_ALL_KEY, false);
             }
         }
+        self.reconcile_fleet_sharing();
     }
 
     /// What one of the section's requests came to. What it changed is told with the Peers.
     pub(crate) fn take_peers_answer(&mut self, answer: PeersAnswer, tx: &mut Tx) {
         match answer {
             PeersAnswer::Updated { request_id, result } => {
+                if self.settings.fleet_sharing.owns_request(request_id) {
+                    self.land_fleet_sharing_answer(
+                        request_id,
+                        result.map_err(|failure| failure.message),
+                    );
+                    return;
+                }
                 let view = &mut self.settings.peers;
                 let Some(edit) = view.edit.as_mut() else {
                     return;
@@ -252,6 +341,21 @@ impl Window {
                         tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, SAVE_KEY);
                     }
                 }
+            }
+            PeersAnswer::NetworkSharingSet {
+                request_id,
+                peer_id,
+                result,
+            } => {
+                if self.settings.fleet_sharing.owns_request(request_id) {
+                    self.land_fleet_sharing_answer(
+                        request_id,
+                        result.map_err(|failure| failure.message),
+                    );
+                    return;
+                }
+                self.settings.peers.sharing_refusal =
+                    result.err().map(|failure| (peer_id, failure.message));
             }
             PeersAnswer::Removed { request_id, result } => {
                 self.land_peer_removal(request_id, result, tx);
@@ -445,8 +549,25 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
             )
             .label(format!("Remove {}…", peer.name)),
         );
+    let peer_id_for_map = peer.id.clone();
+    let show_on_map_btn = reached(
+        Button::new("Show on network map")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.open_network_map_for_peer(&peer_id_for_map, tx);
+            })
+            .build(kit)
+            .key(key("show-on-map")),
+    )
+    .label(format!("Show {} on network map", peer.name));
+
     let head = if stacked {
-        col().w_full().gap(8.0).child(title).child(actions)
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(title)
+            .child(actions.child(show_on_map_btn))
     } else {
         row()
             .w_full()
@@ -454,7 +575,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
             .gap(12.0)
             .center_y()
             .child(title)
-            .child(actions)
+            .child(actions.child(show_on_map_btn))
     };
 
     let mut facts = row()
@@ -467,6 +588,17 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
             said.access
                 .map(|access| crate::restricted::pill(access, kit).key(key("access"))),
         )
+        .children(said.network_read.map(|right| {
+            text(right.label())
+                .key(key("network-read"))
+                .font(kit.ty.small)
+                .color(match right {
+                    PeerNetworkReadRight::Paused => theme::role(kit, StatusRole::Warning),
+                    PeerNetworkReadRight::Allowed | PeerNetworkReadRight::NotAllowed => {
+                        c.text_muted
+                    }
+                })
+        }))
         .children((!said.active_paths.is_empty()).then(|| {
             text(said.active_paths.join(" · "))
                 .key(key("paths"))
@@ -481,6 +613,15 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         }));
     facts = facts.child(fingerprint(window, peer, said.fingerprint, kit));
 
+    let sharing_row = super::sharing::sharing_row(
+        super::sharing::SharingTarget::Peer,
+        &peer.id,
+        &peer.name,
+        &said.sharing,
+        &key,
+        kit,
+    );
+
     let mut card = col()
         .key(peer_key(&peer.id))
         .role("group")
@@ -493,7 +634,35 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         .fill(c.bg_base)
         .border(1.0, c.border_base)
         .child(head)
-        .child(facts);
+        .child(facts)
+        .child(sharing_row);
+
+    let sharing_refusal = window
+        .settings
+        .peers
+        .sharing_refusal
+        .as_ref()
+        .filter(|(id, _)| id == &peer.id)
+        .map(|(_, msg)| msg.as_str());
+    let review_confirmed = window
+        .settings
+        .peers
+        .sharing_review
+        .as_ref()
+        .filter(|(id, _)| id == &peer.id)
+        .map(|(_, confirmed)| *confirmed);
+    card = super::sharing::append_sharing_panels(
+        card,
+        window,
+        super::sharing::SharingTarget::Peer,
+        &peer.id,
+        &peer.name,
+        &said.sharing,
+        sharing_refusal,
+        review_confirmed,
+        &key,
+        kit,
+    );
     if let Some(behind) = said.behind {
         card = card.child(
             text(behind)
@@ -587,7 +756,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         }
         card = card.child(panel);
     }
-    card.children(editing.map(|edit| editor(edit, stacked, kit)))
+    card.children(editing.map(|edit| editor(window, edit, stacked, kit)))
 }
 
 /// Enough of the fingerprint to tell the Peer by, which a press copies the whole of.
@@ -636,7 +805,7 @@ fn fingerprint(window: &Window, peer: &Peer, short: &str, kit: &Kit) -> El {
 
 /// The editor of what a Peer may do: a choice of the whole, each Capability on its own, how far its work may run by
 /// itself, what saving does at once, and "Save" beside "Cancel".
-fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
+fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let draft = edit.draft();
     let saving = edit.is_saving();
@@ -661,29 +830,30 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         .gap(6.0);
     for capability in PeerCapability::ALL {
         let words = capability_words(capability);
+        let can_toggle = draft.can_toggle(capability);
+        let about = if capability == PeerCapability::NetworkRead && !can_toggle {
+            PAUSED_NETWORK_READ_NOTE
+        } else {
+            words.about
+        };
         allowed = allowed.child(
             Checkbox::new(draft.allows(capability))
                 .label(words.label)
                 .hide_label()
-                .disabled(saving)
+                .disabled(saving || !can_toggle)
                 .on_toggle(move |window: &mut Window| {
                     window.change_peer_grant(|draft| draft.toggle(capability));
                 })
                 .build(kit)
                 .key(capability_key(capability))
-                .description(words.about)
+                .description(about)
                 .child(
                     col()
                         .shrink()
                         .min_w(0.0)
                         .a11y_hidden()
                         .child(text(words.label).font(kit.ty.ui).color(c.text_base))
-                        .child(
-                            text(words.about)
-                                .font(kit.ty.small)
-                                .color(c.text_faint)
-                                .wrap(),
-                        ),
+                        .child(text(about).font(kit.ty.small).color(c.text_faint).wrap()),
                 )
                 .gap(8.0)
                 .tab_index(MAIN_TAB_INDEX)
@@ -731,6 +901,73 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         .child(labelled(PRESET, presets))
         .child(labelled(ALLOWED, allowed))
         .child(labelled(POSTURE_LIMIT, ceilings));
+    if let Some(review) = draft.network_read_review() {
+        let disclosable = shaman_client_model::network_sharing::locally_disclosable_relationships(
+            window.model.peers(),
+            window.model.remotes().listed(),
+        );
+        let disclosable_summary =
+            shaman_client_model::network_sharing::format_disclosable_relationships_summary(
+                &disclosable,
+            );
+        let eligible_summary =
+            eligible_relationships_summary(window.model.peers(), window.model.remotes().listed());
+        panel = panel.child(
+            col()
+                .key(NETWORK_REVIEW_KEY)
+                .role("region")
+                .label(review.heading)
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(kit.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(
+                    text(review.heading)
+                        .font(kit.ty.small_medium)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(disclosable_summary)
+                        .key("settings-peer-network-review-relationships")
+                        .font(kit.ty.small)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(review.explanation)
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    text(eligible_summary)
+                        .key(NETWORK_REVIEW_ELIGIBLE_KEY)
+                        .font(kit.ty.small)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(review.disclosure_note)
+                        .font(kit.ty.small)
+                        .color(c.text_faint)
+                        .wrap(),
+                )
+                .child(
+                    Checkbox::new(edit.network_read_reviewed())
+                        .label(review.confirm_label)
+                        .disabled(saving)
+                        .on_toggle(Window::toggle_peer_network_read_review)
+                        .build(kit)
+                        .key(NETWORK_REVIEW_CONFIRM_KEY)
+                        .tab_index(MAIN_TAB_INDEX)
+                        .on_key(|_: &mut Window, _, _| false),
+                ),
+        );
+    }
     if let Some(warning) = draft.warning() {
         panel = panel.child(
             text(warning)
@@ -760,7 +997,7 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
             Button::new(SAVE)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
-                .disabled(draft.request().is_none())
+                .disabled(!edit.can_save())
                 .on_press(Window::save_peer_edit)
                 .build(kit)
                 .key(SAVE_KEY),

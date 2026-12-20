@@ -464,6 +464,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -592,6 +593,7 @@ mod tests {
             grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
             discovery_secret: secret,
             transport_support: crate::TransportSupport::empty(),
+            network_sharing: None,
         };
 
         // Newer update seq2 lands first (s2); delayed seq1 (s1) MUST be rejected.
@@ -671,6 +673,7 @@ mod tests {
             grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
             discovery_secret: secret,
             transport_support: crate::TransportSupport::empty(),
+            network_sharing: None,
         };
         assert_eq!(
             redeemer.apply_staged_update_discovery(&stored, epoch, seq1, &upd(Some(s1.clone()))),
@@ -808,6 +811,7 @@ mod tests {
                     grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
                     discovery_secret: Some(s1),
                     transport_support: crate::TransportSupport::empty(),
+                    network_sharing: None,
                 },
             ),
             DiscoveryApplyOutcome::Applied

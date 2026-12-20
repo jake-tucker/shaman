@@ -123,6 +123,11 @@ enum ConnectOverlayState {
         invite: InviteText,
         preview: InvitePreview,
     },
+    Preparing {
+        request: ConnectRequest,
+        invite: InviteText,
+        preview: InvitePreview,
+    },
     Details(ConnectDraft),
     Redeeming {
         draft: ConnectDraft,
@@ -242,6 +247,18 @@ struct ConnectDraft {
     error: Option<String>,
     /// Whether the Remote is offered this machine too.
     pair_back: PairBackChoice,
+    /// Authenticated `Prepare` result when the two-phase prepare-before-commit
+    /// flow succeeded (#1274, #1292).
+    prepared: Option<crate::protocol::PreparedInvite>,
+    /// This machine's reviewed local connection-sharing choice for the forward
+    /// pairing (initialized from `prepared.initial_local_share`).
+    network_sharing: bool,
+    /// Independently chosen reverse `network:read` preference when offering to
+    /// pair back.
+    pair_back_network_read: bool,
+    /// Independently chosen reverse connection-sharing preference when offering
+    /// to pair back.
+    pair_back_network_sharing: bool,
 }
 
 /// The name field, the rows of ways and the option to pair back are one column
@@ -291,6 +308,10 @@ pub(super) struct ConnectDetails<'a> {
     pub(super) ways_focused: bool,
     pub(super) pair_back_focused: bool,
     pub(super) pair_back: &'a PairBackChoice,
+    pub(super) prepared: Option<&'a crate::protocol::PreparedInvite>,
+    pub(super) network_sharing: bool,
+    pub(super) pair_back_network_read: bool,
+    pub(super) pair_back_network_sharing: bool,
     pub(super) error: Option<&'a str>,
     /// What has changed since the reader left a login the redemption waited
     /// on, where anything has.
@@ -521,6 +542,7 @@ impl ConnectOverlay {
         match &self.state {
             ConnectOverlayState::Loading => Some("Loading remotes…"),
             ConnectOverlayState::Inspecting { .. } => Some("Inspecting invite…"),
+            ConnectOverlayState::Preparing { .. } => Some("Preparing pairing…"),
             ConnectOverlayState::Redeeming { .. } => Some("Pairing remote…"),
             ConnectOverlayState::Removing { .. } => Some("Removing remote…"),
             ConnectOverlayState::Accepting(accepting) if accepting.asked() => {
@@ -719,6 +741,7 @@ impl ConnectOverlay {
             ConnectOverlayState::Closed
             | ConnectOverlayState::Loading
             | ConnectOverlayState::Inspecting { .. }
+            | ConnectOverlayState::Preparing { .. }
             | ConnectOverlayState::Redeeming { .. }
             | ConnectOverlayState::LoggingIn { .. }
             | ConnectOverlayState::Accepting(_)
@@ -902,21 +925,144 @@ impl ConnectOverlay {
         &self.refusal_window
     }
 
-    pub(super) fn confirm(&mut self) -> bool {
+    /// Begins authenticated `Prepare` from the offline preview confirmation
+    /// without spending the invite or modifying permissions (#1274, #1292).
+    pub(super) fn begin_prepare(
+        &mut self,
+    ) -> Option<(ConnectRequest, crate::protocol::PrepareInviteRequest)> {
         let ConnectOverlayState::Confirming { invite, preview } = &self.state else {
-            return false;
+            return None;
         };
+        let invite = invite.clone();
+        let preview = preview.clone();
+        let request = self.issue();
+        let prepare = crate::protocol::PrepareInviteRequest {
+            invite: invite.clone(),
+            ways: preview.ways.clone(),
+        };
+        self.state = ConnectOverlayState::Preparing {
+            request,
+            invite,
+            preview,
+        };
+        Some((request, prepare))
+    }
+
+    /// Lands the authenticated `Prepare` answer into the post-preparation
+    /// review and confirmation screen (#1274, #1292).
+    pub(super) fn show_prepared(
+        &mut self,
+        request: ConnectRequest,
+        prepared: crate::protocol::PreparedInvite,
+    ) {
+        let ConnectOverlayState::Preparing {
+            request: awaited,
+            invite,
+            preview,
+        } = &self.state
+        else {
+            return;
+        };
+        if *awaited != request {
+            return;
+        }
+        let initial_share = prepared.initial_local_share;
+        let name = if prepared.hostname.trim().is_empty() {
+            preview.hostname.clone()
+        } else {
+            prepared.hostname.clone()
+        };
+        self.state = ConnectOverlayState::Details(ConnectDraft {
+            invite: invite.clone(),
+            name,
+            ways: preview.ways.clone(),
+            selected: 0,
+            focus: ConnectFocus::Name,
+            error: None,
+            pair_back: PairBackChoice::off_for(preview.reaches_here),
+            prepared: Some(prepared),
+            network_sharing: initial_share,
+            pair_back_network_read: true,
+            pair_back_network_sharing: true,
+        });
+        self.ways_window.open();
+    }
+
+    /// Handles a failed authenticated `Prepare`, falling back to `Details`
+    /// with the error displayed (leaving the invite unspent and unreviewed).
+    pub(super) fn fail_prepare(&mut self, request: ConnectRequest, error: String) {
+        let ConnectOverlayState::Preparing {
+            request: awaited,
+            invite,
+            preview,
+        } = &self.state
+        else {
+            return;
+        };
+        if *awaited != request {
+            return;
+        }
         self.state = ConnectOverlayState::Details(ConnectDraft {
             invite: invite.clone(),
             name: preview.hostname.clone(),
             ways: preview.ways.clone(),
             selected: 0,
             focus: ConnectFocus::Name,
-            error: None,
+            error: Some(error),
             pair_back: PairBackChoice::off_for(preview.reaches_here),
+            prepared: None,
+            network_sharing: false,
+            pair_back_network_read: false,
+            pair_back_network_sharing: false,
         });
         self.ways_window.open();
-        true
+    }
+
+    /// Toggles this machine's reviewed local sharing choice on `Details`.
+    pub(super) fn toggle_network_sharing(&mut self) -> bool {
+        if let ConnectOverlayState::Details(draft) = &mut self.state
+            && draft
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.supports_network_sharing_review)
+        {
+            draft.network_sharing = !draft.network_sharing;
+            return true;
+        }
+        if let ConnectOverlayState::Accepting(accepting) = &mut self.state {
+            return accepting.toggle_network_sharing();
+        }
+        false
+    }
+
+    /// Toggles the reverse pair-back `network:read` choice on `Details`.
+    pub(super) fn toggle_pair_back_network_read(&mut self) -> bool {
+        if let ConnectOverlayState::Details(draft) = &mut self.state
+            && draft.pair_back.chosen()
+            && draft
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.supports_network_sharing_review)
+        {
+            draft.pair_back_network_read = !draft.pair_back_network_read;
+            return true;
+        }
+        false
+    }
+
+    /// Toggles the reverse pair-back connection-sharing choice on `Details`.
+    pub(super) fn toggle_pair_back_network_sharing(&mut self) -> bool {
+        if let ConnectOverlayState::Details(draft) = &mut self.state
+            && draft.pair_back.chosen()
+            && draft
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.supports_network_sharing_review)
+        {
+            draft.pair_back_network_sharing = !draft.pair_back_network_sharing;
+            return true;
+        }
+        false
     }
 
     pub(super) fn focus_next(&mut self) {
@@ -927,6 +1073,9 @@ impl ConnectOverlay {
                     ConnectFocus::Ways => ConnectFocus::PairBack,
                     ConnectFocus::PairBack => ConnectFocus::Name,
                 };
+            }
+            ConnectOverlayState::Accepting(accepting) => {
+                accepting.toggle_network_sharing();
             }
             ConnectOverlayState::InviteEntry { .. } => self.machines.focus_next(),
             _ => {}
@@ -1032,11 +1181,48 @@ impl ConnectOverlay {
         resumed: bool,
     ) -> (ConnectRequest, RedeemInviteRequest) {
         let request = self.issue();
+        let (
+            network_sharing,
+            network_sharing_reviewed,
+            acked_serving_share,
+            pair_back_grant,
+            pair_back_network_sharing,
+            pair_back_reviewed,
+        ) = match &draft.prepared {
+            Some(prepared) => {
+                let reviewed = prepared.supports_network_sharing_review;
+                let pb_reviewed = draft.pair_back.chosen() && reviewed;
+                let pb_grant = pb_reviewed.then(|| {
+                    if draft.pair_back_network_read {
+                        crate::protocol::PeerGrantPreset::Operate.grant().into()
+                    } else {
+                        crate::protocol::PeerGrantPreset::Operate
+                            .unreviewed_grant()
+                            .into()
+                    }
+                });
+                (
+                    reviewed.then_some(draft.network_sharing),
+                    reviewed,
+                    reviewed.then_some(prepared.serving_share).flatten(),
+                    pb_grant,
+                    pb_reviewed.then_some(draft.pair_back_network_sharing),
+                    pb_reviewed,
+                )
+            }
+            None => (None, false, None, None, None, false),
+        };
         let redemption = RedeemInviteRequest {
             invite: draft.invite.clone(),
             name: Some(draft.name.trim().to_owned()),
             ways: draft.ways.clone(),
             pair_back: draft.pair_back.chosen(),
+            network_sharing,
+            network_sharing_reviewed,
+            acked_serving_share,
+            pair_back_grant,
+            pair_back_network_sharing,
+            pair_back_reviewed,
         };
         self.logged_in_at = None;
         self.left_login = None;
@@ -1607,6 +1793,10 @@ impl ConnectOverlay {
                 ways_focused: draft.focus == ConnectFocus::Ways,
                 pair_back_focused: draft.focus == ConnectFocus::PairBack,
                 pair_back: &draft.pair_back,
+                prepared: draft.prepared.as_ref(),
+                network_sharing: draft.network_sharing,
+                pair_back_network_read: draft.pair_back_network_read,
+                pair_back_network_sharing: draft.pair_back_network_sharing,
                 error: draft.error.as_deref(),
                 note: self
                     .logged_in_at
@@ -1695,8 +1885,8 @@ impl ConnectOverlay {
     }
 
     /// Asks for the offer being accepted to be, under the name typed, where it
-    /// names anything.
-    pub(super) fn accept_offer(&mut self) -> Option<(uuid::Uuid, String)> {
+    /// names anything, carrying the reviewed reverse sharing choice.
+    pub(super) fn accept_offer(&mut self) -> Option<(uuid::Uuid, String, Option<bool>)> {
         let ConnectOverlayState::Accepting(accepting) = &mut self.state else {
             return None;
         };

@@ -300,8 +300,9 @@ async fn run_wsl_enable_serving_io(
             manual_addresses: Vec::new(),
             // The Windows machine runs this distro and could do anything in it
             // without Shaman, so it and its Agents are held to nothing here
-            // (ADR-0106).
-            grant: PeerGrantPreset::Full.grant().into(),
+            // (ADR-0106), while unattended setup never grants `network:read`
+            // implicitly (#1290).
+            grant: PeerGrantPreset::Full.unreviewed_grant().into(),
         })
         .await?;
     let offered = match answer {
@@ -402,6 +403,12 @@ async fn run_wsl_redeem_io(
             name: Some(target_name),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await?;
     write_json_line(stdout, &remote)
@@ -686,6 +693,7 @@ mod tests {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         };
         let same_fp = "fp-windows-host";
         let other_fp = "fp-other-host";

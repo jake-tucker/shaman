@@ -62,12 +62,14 @@ use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
 mod confirmation;
+pub(crate) mod fleet_sharing;
 pub(crate) mod identity;
 pub(crate) mod integrations;
 mod notification_permission;
 pub(crate) mod peers;
 pub(crate) mod providers;
 pub(crate) mod serving;
+mod sharing;
 pub(crate) mod split;
 #[cfg(test)]
 mod tests;
@@ -686,6 +688,8 @@ pub(crate) struct SettingsView {
     pub(crate) peers: peers::PeersView,
     /// What "Serving status" and "Paired remotes" hold beneath the Orchestration group's rows.
     pub(crate) serving: serving::ServingView,
+    /// What "Network sharing" holds beneath the Orchestration group's rows (#1293).
+    pub(crate) fleet_sharing: fleet_sharing::FleetSharingView,
     /// What the Integrations group holds beside the shared model's state.
     pub(crate) integrations: integrations::IntegrationsView,
     /// Per-group selected row index while the sheet stays open (reset to `0` on close/reopen).
@@ -736,6 +740,7 @@ impl Default for SettingsView {
             identity: identity::IdentityView::default(),
             peers: peers::PeersView::default(),
             serving: serving::ServingView::default(),
+            fleet_sharing: fleet_sharing::FleetSharingView::default(),
             integrations: integrations::IntegrationsView::default(),
             selected_by_group: [0; PANEL_GROUPS.len()],
             expanded_info: HashSet::new(),
@@ -959,6 +964,7 @@ impl SettingsView {
         self.peers.clear();
         self.identity.clear();
         self.serving.clear();
+        self.fleet_sharing.clear();
     }
 
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
@@ -972,6 +978,7 @@ impl SettingsView {
         self.peers.clear();
         self.identity.clear();
         self.serving.clear();
+        self.fleet_sharing.clear();
     }
 
     /// Closes the settings sheet and clears all transient state (used when the run ends, so it never shows without a
@@ -985,6 +992,7 @@ impl SettingsView {
         self.peers.clear();
         self.identity.clear();
         self.serving.clear();
+        self.fleet_sharing.clear();
     }
 
     /// Drops any optimistic pending edit whose target value and pin status now match the authoritative `settings`
@@ -1479,7 +1487,21 @@ impl Window {
         self.settings.peers.clear();
         self.settings.identity.clear();
         self.settings.serving.clear();
+        self.settings.fleet_sharing.clear();
         self.focus_main_foot(tx);
+    }
+
+    /// Opens Settings on the Orchestration group and scrolls directly to the
+    /// "Network sharing" fleet review section without editing any permissions
+    /// (#1274, #1293).
+    pub(crate) fn open_network_sharing_settings(&mut self, tx: &mut Tx) {
+        if !self.settings.is_open() {
+            self.open_settings(tx);
+        }
+        if self.settings.is_open() {
+            self.show_settings_group(SettingGroup::Orchestration, false, tx);
+            tx.scroll_into_view_in(SETTINGS_LIST_KEY, fleet_sharing::SECTION_KEY);
+        }
     }
 
     /// Whether a subview of Providers (`Registry` or `ManualForm`) or of Integrations (a token, a host to add, an
@@ -3251,7 +3273,8 @@ fn group_content(
             .child(serving::summary_section(window, stacked, kit))
             .child(identity::section(window, stacked, kit))
             .child(peers::section(window, stacked, kit))
-            .child(serving::remotes_section(window, stacked, kit));
+            .child(serving::remotes_section(window, stacked, kit))
+            .child(fleet_sharing::section(window, stacked, kit));
     }
 
     let mut pane = col()

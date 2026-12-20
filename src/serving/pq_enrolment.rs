@@ -307,6 +307,7 @@ impl PqStoredPeer {
             last_seen_at: Some(self.last_seen_at),
             grant: crate::protocol::StatedGrant::from(self.grant.clone()),
             identity: Some(self.saved_identity_details()),
+            network_sharing: Default::default(),
         }
     }
 }
@@ -1000,6 +1001,7 @@ impl PqServingCore {
             grant: peer.grant.clone().into(),
             discovery_secret: secret,
             transport_support: shaman_pairing::TransportSupport::empty(),
+            network_sharing: None,
         })
     }
 
@@ -1889,6 +1891,13 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -2252,6 +2261,13 @@ mod tests {
             phase: EnrollmentPhase::Prepare,
             hostname: None,
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         })
         .unwrap();
         assert!(
@@ -2308,6 +2324,13 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -3018,6 +3041,13 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -3050,6 +3080,13 @@ mod tests {
                 phase: EnrollmentPhase::Commit,
                 hostname: Some("peer-a".to_owned()),
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -3151,6 +3188,13 @@ mod tests {
                     phase: EnrollmentPhase::Commit,
                     hostname: Some("peer-b".to_owned()),
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 })
                 .unwrap(),
             ),

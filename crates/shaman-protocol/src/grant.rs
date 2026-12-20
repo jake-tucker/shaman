@@ -40,6 +40,10 @@ pub enum PeerCapability {
     /// there, and pushing and opening pull requests (ADR-0114).
     #[serde(rename = "forge:write")]
     ForgeWrite,
+    /// Reading this Server's permitted network observations, separate from
+    /// per-pairing connection disclosure (Spec #1276 Phase 3, #1290).
+    #[serde(rename = "network:read")]
+    NetworkRead,
     /// Having Agents on the Peer act on the Server: its Sidekicks' acts, and
     /// the remote brokered Subagents it spawns there.
     #[serde(rename = "agents:remote")]
@@ -52,13 +56,14 @@ pub enum PeerCapability {
 
 impl PeerCapability {
     /// Every Capability this build knows.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::SessionsRead,
         Self::SessionsOperate,
         Self::FilesystemRead,
         Self::UsageRead,
         Self::ForgeRead,
         Self::ForgeWrite,
+        Self::NetworkRead,
         Self::AgentsRemote,
     ];
 
@@ -71,6 +76,7 @@ impl PeerCapability {
             Self::UsageRead => "usage:read",
             Self::ForgeRead => "forge:read",
             Self::ForgeWrite => "forge:write",
+            Self::NetworkRead => "network:read",
             Self::AgentsRemote => "agents:remote",
             Self::Unknown => "unknown",
         }
@@ -97,6 +103,10 @@ impl PeerCapability {
             }
             Self::ForgeWrite => {
                 "Changing GitHub is not allowed on that server. Its owner can allow it there."
+            }
+            Self::NetworkRead => {
+                "Reading network observations is not allowed on that server. Its owner can allow \
+                 it there."
             }
             Self::AgentsRemote => {
                 "Agents here are not allowed to act on that server. Its owner can allow it there."
@@ -201,9 +211,20 @@ impl PeerGrant {
         self.capabilities.contains(&capability)
     }
 
+    /// Whether the Peer holding it is paused (holds no Capabilities).
+    pub fn is_paused(&self) -> bool {
+        self.capabilities.is_empty()
+    }
+
     /// Whether the Peer holding it may read Sessions.
     pub fn reads(&self) -> bool {
         self.allows(PeerCapability::SessionsRead)
+    }
+
+    /// Whether the Peer holding it may read this Server's permitted network
+    /// observations. A paused Peer holds no Capabilities and cannot read.
+    pub fn reads_network(&self) -> bool {
+        self.allows(PeerCapability::NetworkRead)
     }
 
     /// Whether the Peer holding it may work with Sessions: read them, and
@@ -212,11 +233,22 @@ impl PeerGrant {
         self.reads() && self.allows(PeerCapability::SessionsOperate)
     }
 
-    /// The Preset whose Capabilities these are, whatever the ceiling.
+    /// The ordinary-access Preset whose Capabilities these match, whatever the
+    /// ceiling. Upgraded Operate and Full Grants (and unreviewed defaults)
+    /// without `network:read` still read as Operate or Full rather than
+    /// degrading to Custom, while Observe continues to exclude `network:read`.
     pub fn preset(&self) -> Option<PeerGrantPreset> {
-        PeerGrantPreset::ALL
-            .into_iter()
-            .find(|preset| preset.capabilities() == self.capabilities)
+        fn ordinary(capabilities: &[PeerCapability]) -> impl Iterator<Item = PeerCapability> + '_ {
+            capabilities
+                .iter()
+                .copied()
+                .filter(|capability| *capability != PeerCapability::NetworkRead)
+        }
+        PeerGrantPreset::ALL.into_iter().find(|preset| {
+            ordinary(preset.capabilities()).eq(ordinary(&self.capabilities))
+                && (preset.capabilities().contains(&PeerCapability::NetworkRead)
+                    || !self.allows(PeerCapability::NetworkRead))
+        })
     }
 
     /// The Grant in a few words, as every surface showing one says it: the
@@ -254,7 +286,7 @@ pub enum PeerGrantPreset {
 impl PeerGrantPreset {
     pub const ALL: [Self; 3] = [Self::Observe, Self::Operate, Self::Full];
 
-    /// The Capabilities it gives.
+    /// The Capabilities it gives when explicitly reviewed and applied.
     pub const fn capabilities(self) -> &'static [PeerCapability] {
         match self {
             Self::Observe => &[PeerCapability::SessionsRead],
@@ -265,6 +297,7 @@ impl PeerGrantPreset {
                 PeerCapability::UsageRead,
                 PeerCapability::ForgeRead,
                 PeerCapability::ForgeWrite,
+                PeerCapability::NetworkRead,
             ],
             Self::Full => &PeerCapability::ALL,
         }
@@ -279,9 +312,23 @@ impl PeerGrantPreset {
         }
     }
 
-    /// The Grant it stands for.
+    /// The Grant it stands for when explicitly reviewed and applied.
     pub fn grant(self) -> PeerGrant {
         PeerGrant::new(self.capabilities().iter().copied(), self.posture_ceiling())
+    }
+
+    /// The Grant it stands for in an unreviewed, legacy, or unattended flow:
+    /// derived from [`Self::capabilities`] excluding
+    /// [`PeerCapability::NetworkRead`] so network visibility is never granted
+    /// implicitly (Spec #1276 Phase 3, #1274, #1290).
+    pub fn unreviewed_grant(self) -> PeerGrant {
+        PeerGrant::new(
+            self.capabilities()
+                .iter()
+                .copied()
+                .filter(|capability| *capability != PeerCapability::NetworkRead),
+            self.posture_ceiling(),
+        )
     }
 
     /// Its name, as a user reads it.
@@ -330,15 +377,18 @@ pub struct StatedGrant {
 
 impl StatedGrant {
     /// The Grant stated, or `None` where neither part is, by a Server older
-    /// than Grants. A part left out beside the other limits nothing either.
+    /// than Grants. A part left out beside the other limits nothing of
+    /// ordinary access, but never implicitly grants
+    /// [`PeerCapability::NetworkRead`].
     pub fn grant(&self) -> Option<PeerGrant> {
         if self.capabilities.is_none() && self.posture_ceiling.is_none() {
             return None;
         }
+        let unreviewed_full = PeerGrantPreset::Full.unreviewed_grant();
         Some(PeerGrant::new(
             self.capabilities
                 .as_deref()
-                .unwrap_or(&PeerCapability::ALL)
+                .unwrap_or(unreviewed_full.capabilities())
                 .iter()
                 .copied(),
             self.posture_ceiling.unwrap_or(PostureCeiling::Unrestricted),
@@ -558,7 +608,8 @@ mod tests {
                     "filesystem:read",
                     "usage:read",
                     "forge:read",
-                    "forge:write"
+                    "forge:write",
+                    "network:read"
                 ]),
                 "routine",
             ),
@@ -571,6 +622,7 @@ mod tests {
                     "usage:read",
                     "forge:read",
                     "forge:write",
+                    "network:read",
                     "agents:remote"
                 ]),
                 "unrestricted",
@@ -587,9 +639,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unreviewed_presets_exclude_network_read_and_paused_cannot_read() {
+        for preset in PeerGrantPreset::ALL {
+            let unreviewed = preset.unreviewed_grant();
+            assert!(!unreviewed.allows(PeerCapability::NetworkRead));
+            assert!(!unreviewed.reads_network());
+            assert_eq!(unreviewed.posture_ceiling(), preset.posture_ceiling());
+        }
+        assert!(!PeerGrantPreset::Observe.grant().reads_network());
+        assert!(PeerGrantPreset::Operate.grant().reads_network());
+        assert!(PeerGrantPreset::Full.grant().reads_network());
+
+        // Upgraded Operate and Full grants (without network:read) still read
+        // as Operate and Full rather than degrading to Custom, while Observe
+        // continues to exclude network:read.
+        assert_eq!(
+            PeerGrantPreset::Operate.unreviewed_grant().preset(),
+            Some(PeerGrantPreset::Operate)
+        );
+        assert_eq!(
+            PeerGrantPreset::Operate.unreviewed_grant().summary(),
+            "Operate · routine"
+        );
+        assert_eq!(
+            PeerGrantPreset::Full.unreviewed_grant().preset(),
+            Some(PeerGrantPreset::Full)
+        );
+        assert_eq!(PeerGrantPreset::Full.unreviewed_grant().summary(), "Full");
+        assert_eq!(
+            PeerGrant::new(
+                [SessionsRead, PeerCapability::NetworkRead],
+                PostureCeiling::Ask
+            )
+            .preset(),
+            None
+        );
+
+        let paused = PeerGrant::new([], PostureCeiling::Unrestricted);
+        assert!(paused.is_paused());
+        assert!(!paused.reads_network());
+
+        // A partial StatedGrant with omitted capabilities never implicitly grants network:read.
+        let partial = StatedGrant {
+            capabilities: None,
+            posture_ceiling: Some(PostureCeiling::Unrestricted),
+        };
+        assert!(!partial.grant().unwrap().reads_network());
+    }
+
     /// A Server older than the Capabilities of GitHub serves none of GitHub:
     /// what it grants is read as holding them as that work went before, and
-    /// one that knows them is read as it says.
+    /// one that knows them is read as it says. Neither older Server ever
+    /// synthesizes `network:read`.
     #[test]
     fn a_grant_from_a_server_before_forge_capabilities_reads_them_as_its_sessions_go() {
         let stated = |capabilities: &[PeerCapability]| StatedGrant {
@@ -599,8 +701,12 @@ mod tests {
         let before = crate::FORGE_CAPABILITIES_SINCE - 1;
         let operate = stated(&[SessionsRead, SessionsOperate, FilesystemRead, UsageRead]);
         assert_eq!(
-            operate.grant_spoken_at(before).unwrap().preset(),
-            Some(PeerGrantPreset::Operate)
+            operate.grant_spoken_at(before),
+            Some(PeerGrantPreset::Operate.unreviewed_grant())
+        );
+        assert!(
+            !operate.grant_spoken_at(before).unwrap().reads_network(),
+            "older servers never synthesize network:read"
         );
         assert_eq!(
             stated(&[SessionsRead]).grant_spoken_at(before),
@@ -767,7 +873,14 @@ mod tests {
         );
         assert_eq!(
             read(serde_json::json!({ "posture_ceiling": "ask" })),
-            Some(PeerGrant::new(PeerCapability::ALL, PostureCeiling::Ask))
+            Some(PeerGrant::new(
+                PeerGrantPreset::Full
+                    .unreviewed_grant()
+                    .capabilities()
+                    .iter()
+                    .copied(),
+                PostureCeiling::Ask
+            ))
         );
         assert_eq!(
             read(serde_json::json!({ "capabilities": [], "posture_ceiling": "ask" })),

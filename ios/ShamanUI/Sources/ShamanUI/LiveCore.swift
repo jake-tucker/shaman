@@ -61,6 +61,22 @@ public final class LiveCore: DeviceCore {
     listened { send in client.watchServers(listener: Forwarder(send)) }
   }
 
+  public func networkMap() -> AsyncStream<NetworkMapSnapshot> {
+    listened { send in client.watchNetworkMap(listener: Forwarder(send)) }
+  }
+
+  public func networkMapSensitiveDetails(_ targetId: String) -> NetworkMapSensitiveDetails? {
+    client.networkMapSensitiveDetails(targetId: targetId)
+  }
+
+  public func networkMapRemoteConnectionDetails(_ targetId: String) async -> NetworkMapRemoteConnectionDetails {
+    await client.networkMapRemoteConnectionDetails(targetId: targetId)
+  }
+
+  public func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String {
+    client.networkMapRedactedDiagnostics(machineId: machineId, connectionId: connectionId)
+  }
+
   public func traversalDiagnosticsCopy() -> String {
     traversalDiagnostics()
   }
@@ -179,6 +195,18 @@ public final class LiveCore: DeviceCore {
 
   public func removeRemote(_ remote: String) async throws(ActError) {
     try await acted { try await client.removeRemote(remote: remote) }
+  }
+
+  public func reviewNetworkSharingExpansion(_ remotes: [String]) -> NetworkSharingExpansionReview {
+    client.reviewNetworkSharingExpansion(remotes: remotes)
+  }
+
+  public func setNetworkSharing(_ remote: String, share: Bool) async throws(ActError) {
+    try await acted { try await client.setNetworkSharing(remote: remote, share: share) }
+  }
+
+  public func setNetworkSharingBulk(_ remotes: [String], share: Bool) async throws(ActError) {
+    try await acted { try await client.setNetworkSharingBulk(remotes: remotes, share: share) }
   }
 }
 
@@ -321,8 +349,20 @@ final class LiveWindow: WindowCore {
     window.noticeSeen(id: id)
   }
 
+  public func preparePairing(invite: String) async -> PreparePairingOutcome {
+    await window.preparePairing(invite: invite)
+  }
+
   public func confirmPairing(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome {
     await window.confirmPairing(invite: invite, remoteName: remoteName, deviceName: deviceName)
+  }
+
+  public func confirmPairingReviewed(
+    invite: String, remoteName: String, deviceName: String, shareConnectionDetails: Bool
+  ) async -> PairingOutcome {
+    await window.confirmPairingReviewed(
+      invite: invite, remoteName: remoteName, deviceName: deviceName,
+      shareConnectionDetails: shareConnectionDetails)
   }
 }
 

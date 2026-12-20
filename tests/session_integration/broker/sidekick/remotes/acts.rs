@@ -1083,6 +1083,12 @@ async fn an_act_whose_answer_is_lost_once_the_remote_took_it_is_neither_denied_n
             name: Some(REMOTE.to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .send()
         .await

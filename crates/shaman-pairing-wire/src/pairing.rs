@@ -10,7 +10,8 @@
 
 use serde_json::Value;
 use shaman_pairing::{
-    EnrollmentRequest, EnrollmentResponse, OfferAnswer, OfferWord, PAIRING_FLOOR_HEADER,
+    EnrollmentRequest, EnrollmentResponse, NetworkSharingSyncRequest, NetworkSharingSyncResponse,
+    OfferAnswer, OfferWord, PAIRING_FLOOR_HEADER, PAIRING_NETWORK_SHARING_PATH,
     PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH, PairingHealth,
     PairingUpdate,
 };
@@ -21,10 +22,15 @@ use shaman_protocol::{
     BROKERED_SUBAGENTS_PATH, BrokeredEventsQuery, BrokeredSubagentReading,
     BrokeredSubagentSnapshotEvent, CheckoutRemovalPreview, CheckoutRemovalTarget,
     CloneWorkspaceRequest, ClonedWorkspace, CompactSessionRequest, ContextBreakdown,
-    CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FORGE_MEDIA_PATH,
-    FORGE_STATUS_PATH, FileChangeDiffs, ForgeMediaQuery, ForgeStatus, Health, InsightsQuery,
-    InsightsReport, InterruptOutcome, ListDirectoryRequest, ListSessionsQuery, MODEL_CATALOG_EVENT,
-    ModelCatalog, MoveOutcome, MoveSessionRequest, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR,
+    CreateSessionRequest, Decision, DirectoryListing, DisclosedConnectionDetail,
+    DisclosedConnectionDetailRequest, FILE_CHANGE_DIFFS_PATH, FORGE_MEDIA_PATH, FORGE_STATUS_PATH,
+    FileChangeDiffs, ForgeMediaQuery, ForgeStatus, Health, InsightsQuery, InsightsReport,
+    InterruptOutcome, ListDirectoryRequest, ListSessionsQuery, MODEL_CATALOG_EVENT, ModelCatalog,
+    MoveOutcome, MoveSessionRequest, NETWORK_TOPOLOGY_CHANGED_EVENT,
+    NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, NETWORK_TOPOLOGY_EVENTS_PATH,
+    NETWORK_TOPOLOGY_HEARTBEAT_EVENT, NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SNAPSHOT_EVENT,
+    NETWORK_TOPOLOGY_WITHDRAWN_EVENT, NetworkTopologyEvent, NetworkTopologyHeartbeat,
+    NetworkTopologySnapshot, NetworkTopologyWithdrawn, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR,
     PROTOCOL_VERSION, PrepareCheckoutRequest, PrepareCheckoutResult, Prompt, PromptAdmission,
     PublishedVisualSummary, QuestionnaireSubmission, REMOTE_PARENT_POSTURE_PATH,
     RemoveCheckoutRequest, RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
@@ -78,6 +84,7 @@ pub fn pairing_wire() -> Value {
     wire.message::<SessionError>("refusal");
     listener(&mut wire);
     workspaces(&mut wire);
+    network(&mut wire);
     issues(&mut wire);
     sessions(&mut wire);
     session(&mut wire);
@@ -115,6 +122,9 @@ fn listener(wire: &mut WireSchema) {
     wire.listener(&format!("POST {}", shaman_pairing::probes::PATH))
         .body::<shaman_pairing::probes::ProbeOffer>()
         .answer::<shaman_pairing::probes::ProbeAnswer>();
+    wire.listener(&format!("POST {PAIRING_NETWORK_SHARING_PATH}"))
+        .body::<NetworkSharingSyncRequest>()
+        .answer::<NetworkSharingSyncResponse>();
     wire.listener("POST /v1/pairing/offer")
         .body::<OfferWord>()
         .answer::<OfferAnswer>();
@@ -223,6 +233,21 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api(&format!("POST {PULL_REQUEST_CI_LOGS_PATH}"))
         .body::<PullRequestCiLogsRequest>()
         .answer::<PullRequestCiLogs>();
+}
+
+/// Authorised filtered network topology reported by this Server to Peers
+/// holding live `network:read` (ADR-0106, #1295, #1296, #1298).
+fn network(wire: &mut WireSchema) {
+    wire.api(&format!("GET {NETWORK_TOPOLOGY_PATH}"))
+        .answer::<NetworkTopologySnapshot>();
+    wire.api(&format!("GET {NETWORK_TOPOLOGY_EVENTS_PATH}"))
+        .event::<NetworkTopologyEvent>(NETWORK_TOPOLOGY_SNAPSHOT_EVENT)
+        .event::<NetworkTopologyEvent>(NETWORK_TOPOLOGY_CHANGED_EVENT)
+        .event::<NetworkTopologyHeartbeat>(NETWORK_TOPOLOGY_HEARTBEAT_EVENT)
+        .event::<NetworkTopologyWithdrawn>(NETWORK_TOPOLOGY_WITHDRAWN_EVENT);
+    wire.api(&format!("POST {NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}"))
+        .body::<DisclosedConnectionDetailRequest>()
+        .answer::<DisclosedConnectionDetail>();
 }
 
 /// Copy written for a Worktree's changes, and a commit, push and pull request

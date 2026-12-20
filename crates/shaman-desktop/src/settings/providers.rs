@@ -772,11 +772,56 @@ impl Window {
                 return Vec::new();
             }
             OwnAnswer::PassiveServingDiagnosticsRead {
-                request_id: _,
+                standing_request_id,
+                connectivity_request_id,
                 standing,
                 connectivity,
+                local_snapshot,
             } => {
-                self.land_passive_serving_diagnostics(standing, connectivity);
+                self.land_passive_serving_diagnostics(
+                    standing_request_id,
+                    connectivity_request_id,
+                    standing,
+                    connectivity,
+                );
+                if let Some(snapshot) = local_snapshot {
+                    self.land_passive_local_snapshot_fallback(snapshot);
+                }
+                return Vec::new();
+            }
+            OwnAnswer::LocalConnectivityUpdated { snapshot } => {
+                self.land_local_connectivity_snapshot(snapshot);
+                return Vec::new();
+            }
+            OwnAnswer::LocalConnectivityHeartbeat { heartbeat } => {
+                self.land_local_connectivity_heartbeat(heartbeat);
+                return Vec::new();
+            }
+            OwnAnswer::LocalConnectivityStreamLost => {
+                self.land_local_connectivity_stream_lost();
+                return Vec::new();
+            }
+            OwnAnswer::RemoteTopologyUpdated { snapshot } => {
+                self.land_remote_topology_snapshot(snapshot);
+                return Vec::new();
+            }
+            OwnAnswer::RemoteTopologyStreamLost => {
+                self.land_remote_topology_stream_lost();
+                return Vec::new();
+            }
+            OwnAnswer::RemoteNetworkSharingSet {
+                request_id,
+                remote,
+                result,
+            } => {
+                self.land_remote_network_sharing_set(request_id, remote, result);
+                return Vec::new();
+            }
+            OwnAnswer::RemoteConnectionDetailsLoaded {
+                request_id,
+                response,
+            } => {
+                self.land_remote_connection_details(request_id, response);
                 return Vec::new();
             }
         };

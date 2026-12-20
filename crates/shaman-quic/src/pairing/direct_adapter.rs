@@ -59,10 +59,13 @@ impl http_body::Body for H3BoxedBody {
     }
 }
 
+type ObservationHookSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 /// Multiplexed direct HTTP/3 carrier adapting [`H3PairingConnection`] to
 /// `shaman_pairing`'s transport-agnostic [`CustomCarrier`] seam.
 pub struct DirectH3Carrier {
     conn: H3PairingConnection,
+    correlation_id: Option<String>,
     relay_dial: Option<String>,
     closed: AtomicBool,
     /// Keeps an ephemeral per-dial LAN-confined `noq::Endpoint` alive for as
@@ -74,6 +77,14 @@ pub struct DirectH3Carrier {
     // restart reflection just because the reader navigated.
     traversal_demand: tokio::sync::watch::Sender<Option<shaman_pairing::PacketDemand>>,
     demand: tokio::sync::watch::Sender<Option<shaman_pairing::PacketDemand>>,
+    /// Actual last response timestamp for direct QUIC carriers without a
+    /// multipath coordinator (updated only on handshake completion or HTTP/3
+    /// response receipt, never on probe send).
+    last_response_at: Arc<StdMutex<Option<std::time::Instant>>>,
+    /// Strictly passive callback notified when `observed_paths` changes or
+    /// closes so in-memory connection history records transitions even while
+    /// the network map is closed (`#1281`).
+    observation_hook: ObservationHookSlot,
 }
 
 impl DirectH3Carrier {
@@ -97,17 +108,60 @@ impl DirectH3Carrier {
     ) -> Arc<Self> {
         let (demand, rx) = tokio::sync::watch::channel(None);
         let (traversal_demand, upgrades) = tokio::sync::watch::channel(None);
+        let observation_hook: ObservationHookSlot = Arc::new(std::sync::Mutex::new(None));
         let mut viewing = tokio::task::JoinSet::new();
         if let Some(paths) = conn.paths() {
+            let passive_demand = rx.clone();
+            let passive_hook = Arc::clone(&observation_hook);
+            let mut observed_paths = paths.handle.observed_paths();
             viewing.spawn(crate::packet::follow_viewing(
                 paths.clone(),
                 rx,
                 upgrades,
                 packet,
             ));
+            // Strictly passive observer task: forwards atomic primary/backup
+            // observation changes to the loopback connectivity change counter
+            // and passive history hook without waking `follow_viewing`'s
+            // standby/upgrade loop (`#1279`, `#1281`).
+            viewing.spawn(async move {
+                let _ = observed_paths.borrow_and_update();
+                while observed_paths.changed().await.is_ok() {
+                    let _ = observed_paths.borrow_and_update();
+                    if let Some(hook) = passive_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        hook();
+                    }
+                    if let Some(demand) = passive_demand.borrow().as_ref() {
+                        demand.changes.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                }
+                if let Some(hook) = passive_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    hook();
+                }
+            });
         }
+        let correlation_id = {
+            let mut out = [0u8; 16];
+            conn.quic_connection()
+                .export_keying_material(
+                    &mut out,
+                    shaman_protocol::CONNECTION_CORRELATION_EXPORTER_LABEL,
+                    b"",
+                )
+                .ok()
+                .map(|()| shaman_protocol::format_correlation_id(&out))
+        };
         Arc::new(Self {
             conn,
+            correlation_id,
             relay_dial: shaman_pairing::traversal::current_relay_dial(),
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
@@ -115,6 +169,8 @@ impl DirectH3Carrier {
             traversal_demand,
             traversal: Default::default(),
             demand,
+            last_response_at: Arc::new(StdMutex::new(Some(std::time::Instant::now()))),
+            observation_hook,
         })
     }
 
@@ -180,6 +236,7 @@ impl CustomCarrier for DirectH3Carrier {
             });
         }
         let conn = self.conn.clone();
+        let last_response_at = Arc::clone(&self.last_response_at);
         let health = self
             .relay_dial
             .as_ref()
@@ -192,6 +249,8 @@ impl CustomCarrier for DirectH3Carrier {
             }
             match conn.send_pairing_request(request).await {
                 Ok(mut resp) => {
+                    *last_response_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::time::Instant::now());
                     if let Some(label) = &health {
                         shaman_pairing::traversal_event!(
                             "{label} health headers status={} elapsed={:?}",
@@ -235,6 +294,17 @@ impl CustomCarrier for DirectH3Carrier {
         self.conn.close(H3ErrorCode::H3_NO_ERROR, b"carrier closed");
     }
 
+    fn correlation_id(&self) -> Option<String> {
+        self.correlation_id.clone()
+    }
+
+    fn set_observation_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .observation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
     fn set_packet_demand(&self, demand: shaman_pairing::PacketDemand) {
         let Some(paths) = self.conn.paths() else {
             return;
@@ -259,6 +329,9 @@ impl CustomCarrier for DirectH3Carrier {
             let changed = current
                 .as_ref()
                 .is_some_and(|old| old.network != demand.network);
+            if changed {
+                self.conn.quic_connection().reset_all_path_measurements();
+            }
             if changed || current.as_ref().is_none_or(|old| old.foreground) != demand.foreground {
                 paths.refresh_ports(demand.foreground, changed);
             }
@@ -282,6 +355,173 @@ impl CustomCarrier for DirectH3Carrier {
 
     fn local_relay_udp(&self) -> Option<bool> {
         self.conn.paths()?.local_udp()
+    }
+
+    fn primary_path_instance_id(&self) -> Option<u64> {
+        self.conn.paths()?.handle.observed.borrow().primary_route_id
+    }
+
+    fn observed_paths(&self) -> Option<shaman_pairing::CustomCarrierPaths> {
+        let Some(paths) = self.conn.paths() else {
+            // Single-path direct QUIC without a multipath coordinator cannot
+            // hold a multipath standby, so empty backups is complete negative evidence.
+            return Some(shaman_pairing::CustomCarrierPaths {
+                observation_seq: 1,
+                primary_route_id: None,
+                primary_kind: CarrierKind::Http3DirectQuic,
+                primary_local_relay_udp: None,
+                validated_backups: Vec::new(),
+                backup_evidence_complete: true,
+            });
+        };
+        let snap = paths.handle.observed_paths.borrow().clone();
+        let (primary_route_id, primary_kind, primary_local_relay_udp) = match snap.primary {
+            Some((route_id, owner)) if owner.is_relay() => (
+                Some(route_id.0),
+                CarrierKind::Http3Relay,
+                paths.local_udp_for(owner).or_else(|| paths.local_udp()),
+            ),
+            Some((route_id, _)) => (Some(route_id.0), CarrierKind::Http3DirectQuic, None),
+            None => (None, self.kind(), None),
+        };
+        let mut validated_backups = Vec::with_capacity(snap.validated_backups.len());
+        for (route_id, owner) in snap.validated_backups {
+            if owner.is_relay() {
+                if !paths.has_live_leg(owner) {
+                    continue;
+                }
+                validated_backups.push(shaman_pairing::ObservedBackupPath {
+                    route_id: route_id.0,
+                    kind: CarrierKind::Http3Relay,
+                    local_relay_udp: paths.local_udp_for(owner),
+                });
+            } else {
+                validated_backups.push(shaman_pairing::ObservedBackupPath {
+                    route_id: route_id.0,
+                    kind: CarrierKind::Http3DirectQuic,
+                    local_relay_udp: None,
+                });
+            }
+        }
+        Some(shaman_pairing::CustomCarrierPaths {
+            observation_seq: snap.seq,
+            primary_route_id,
+            primary_kind,
+            primary_local_relay_udp,
+            validated_backups,
+            backup_evidence_complete: true,
+        })
+    }
+
+    fn primary_last_response_at(&self) -> Option<std::time::Instant> {
+        if let Some(paths) = self.conn.paths() {
+            return paths.handle.observed.borrow().primary_last_progress_at;
+        }
+        *self
+            .last_response_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn backup_observations(&self) -> Vec<shaman_pairing::CustomBackupObservation> {
+        self.conn
+            .paths()
+            .map(|p| p.backup_observations(self.conn.quic_connection()))
+            .unwrap_or_default()
+    }
+
+    fn primary_performance(&self) -> Option<shaman_pairing::CustomPathPerformance> {
+        let path_id = if let Some(paths) = self.conn.paths() {
+            paths.handle.observed.borrow().primary_path_id?
+        } else {
+            noq::PathId::ZERO
+        };
+        let stats = self.conn.quic_connection().path_stats(path_id)?;
+        Some(shaman_pairing::CustomPathPerformance {
+            smoothed_rtt: stats.smoothed_rtt.zip(stats.rtt_sample_at),
+            loss_window: Some((
+                stats.eligible_sent_packets_30s,
+                stats.eligible_lost_packets_30s,
+            )),
+            traffic_counters: Some(shaman_protocol::TransportByteCounters {
+                bytes_sent: stats.udp_tx.bytes,
+                bytes_received: stats.udp_rx.bytes,
+                sampled_at_ms: 0,
+            }),
+        })
+    }
+
+    fn primary_remote_addr(&self) -> Option<std::net::SocketAddr> {
+        if self.is_closed() {
+            return None;
+        }
+        let path_id = if let Some(paths) = self.conn.paths() {
+            paths.handle.observed.borrow().primary_path_id?
+        } else {
+            noq::PathId::ZERO
+        };
+        let remote = self.conn.quic_connection().path_remote_address(path_id)?;
+        let is_relay = self.conn.paths().is_some_and(|paths| {
+            paths
+                .handle
+                .observed_paths
+                .borrow()
+                .primary
+                .is_some_and(|(_, owner)| owner.is_relay())
+        });
+        crate::filter_observed_socket_ip(remote.ip(), is_relay)?;
+        Some(remote)
+    }
+
+    fn primary_local_ip(&self) -> Option<std::net::IpAddr> {
+        if self.is_closed() {
+            return None;
+        }
+        let path_id = if let Some(paths) = self.conn.paths() {
+            paths.handle.observed.borrow().primary_path_id?
+        } else {
+            noq::PathId::ZERO
+        };
+        let is_relay = self.conn.paths().is_some_and(|paths| {
+            paths
+                .handle
+                .observed_paths
+                .borrow()
+                .primary
+                .is_some_and(|(_, owner)| owner.is_relay())
+        });
+        // Prefer per-path local IP from stock `noq::Path::local_ip()`; when
+        // unavailable on a client connection, fall back ONLY to an owned
+        // endpoint bound to a specific non-unspecified local IP (never
+        // fabricating a local IP for wildcard-bound sockets).
+        let local_ip = self
+            .conn
+            .quic_connection()
+            .path(path_id)
+            .and_then(|p| p.local_ip().ok().flatten())
+            .or_else(|| {
+                self._owned_endpoint
+                    .as_ref()
+                    .and_then(|ep| ep.local_addr().ok())
+                    .map(|addr| addr.ip())
+            })?;
+        crate::filter_observed_socket_ip(local_ip, is_relay)
+    }
+
+    fn reset_measurements(&self) {
+        self.conn.quic_connection().reset_all_path_measurements();
+    }
+
+    fn reset_primary_measurements(&self) {
+        let path_id = if let Some(paths) = self.conn.paths() {
+            match paths.handle.observed.borrow().primary_path_id {
+                Some(pid) => pid,
+                None => return,
+            }
+        } else {
+            noq::PathId::ZERO
+        };
+        self.conn.quic_connection().reset_path_measurements(path_id);
     }
 
     fn has_validated_backup(&self) -> bool {

@@ -12,9 +12,9 @@ use shaman::{
         IdentityAlgorithmTag, IdentityBacking, IdentityBlastRadius, IdentityKeyProblem,
         IdentityKindId, IdentityNoticeDismissal, IdentityProblemDisposition, IdentityStanding,
         IdentityStatus, IdentityStrategyTag, IdentityUpgradeOffer, InvitePreview, IssuedInvite,
-        LocalIdentityRecordState, Peer, PeerGrantPreset, PqCapabilityProbeStatus, Relay,
-        RelayListing, RelayState, Remote, RemoteStatus, SavedIdentityDetails, SoftwareFallbackTier,
-        Way,
+        LocalIdentityRecordState, Peer, PeerGrantPreset, PqCapabilityProbeStatus, PreparedInvite,
+        Relay, RelayListing, RelayState, Remote, RemoteStatus, SavedIdentityDetails,
+        SoftwareFallbackTier, Way,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CANCELLED_IN_PLACE,
@@ -483,7 +483,26 @@ fn a_redemption_refused_for_want_of_the_key_is_redeemed_again_once_put_right() {
             },
         })
         .unwrap();
-    press(&mut application, KeyCode::Enter);
+    let ApplicationTransition::PrepareInvite { request, .. } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter prepares the invite");
+    };
+    application
+        .handle_event(ApplicationEvent::InvitePrepared {
+            request,
+            prepared: PreparedInvite {
+                hostname: "studio".to_owned(),
+                fingerprint: "fingerprint".to_owned(),
+                grant: PeerGrantPreset::Operate.grant().into(),
+                serving_share: Some(true),
+                supports_network_sharing_review: true,
+                retained_identity: false,
+                existing_local_share: None,
+                initial_local_share: true,
+            },
+        })
+        .unwrap();
     let ApplicationTransition::RedeemInvite { request, .. } =
         press(&mut application, KeyCode::Enter)
     else {
@@ -895,6 +914,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
             grant: PeerGrantPreset::Operate.grant().into(),
             identity: None,
             active_paths: Vec::new(),
+            network_sharing: Default::default(),
         }],
     );
     assert!(shown(&application).contains("laptop-f"));
@@ -1085,6 +1105,7 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
                 unknown_attempt: false,
             }),
             active_paths: Vec::new(),
+            network_sharing: Default::default(),
         }],
     );
 
@@ -1182,6 +1203,7 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
                     algorithm: IdentityAlgorithmTag::Unknown,
                     unknown_attempt: false,
                 }),
+                network_sharing: Default::default(),
             },
             Remote {
                 name: "saved-studio".to_owned(),
@@ -1196,6 +1218,7 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
                     algorithm: IdentityAlgorithmTag::MlDsa87,
                     unknown_attempt: true,
                 }),
+                network_sharing: Default::default(),
             },
         ]))
         .unwrap();

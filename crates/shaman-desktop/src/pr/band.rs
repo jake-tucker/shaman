@@ -275,7 +275,7 @@ pub(crate) fn entry_key(id: SemanticCommandId) -> String {
 /// What the band says of the open Session's work, in order, the menu open in `layer`. Where it says nothing its place
 /// is kept all the same, taking no room: what one Session leaves is measured for it, and never for the one before.
 pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let elsewhere = window.metrics.is_open() || window.issues_open();
+    let elsewhere = window.dedicated_view_open();
     let resolved = (!elsewhere)
         .then(|| crate::band::resolved(window))
         .flatten();

@@ -924,6 +924,7 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     model
         .apply(ClientEvent::Lifecycle {

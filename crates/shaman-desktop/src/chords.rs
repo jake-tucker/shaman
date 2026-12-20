@@ -195,6 +195,54 @@ pub(crate) fn pressed(platform: Platform, ev: &KeyEvent) -> Option<SemanticComma
         .map(|(id, _)| id)
 }
 
+/// Resolves a key press inside an open network map window to its semantic command
+/// using platform-aware chords (`Cmd` on macOS, `Ctrl` on Windows/Linux).
+///
+/// Chorded map bindings (`NetworkMapBack`, `NetworkMapForward`, `NetworkMapSearch`,
+/// `NetworkMapResetLayout`) are declared in the shared command catalog and matched
+/// via [`pressed`]. View-local single-character shortcuts (`/`, `+`, `=`, `-`, `0`,
+/// `c`, `f`, `g`, `l`) stay scoped here — following the same precedent as
+/// [`list_step`] — because declaring bare characters as global `window` chords in
+/// the catalog would cause [`pressed`] to hijack them app-wide.
+pub(crate) fn network_map_command(platform: Platform, ev: &KeyEvent) -> Option<SemanticCommandId> {
+    if let Some(
+        id @ (SemanticCommandId::NetworkMapBack
+        | SemanticCommandId::NetworkMapForward
+        | SemanticCommandId::NetworkMapSearch
+        | SemanticCommandId::NetworkMapResetLayout),
+    ) = pressed(platform, ev)
+    {
+        return Some(id);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('/'))) {
+        return Some(SemanticCommandId::NetworkMapSearch);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('+')))
+        || matches(platform, ev, bare_chord(Key::Char('=')))
+    {
+        return Some(SemanticCommandId::NetworkMapZoomIn);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('-'))) {
+        return Some(SemanticCommandId::NetworkMapZoomOut);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('0'))) {
+        return Some(SemanticCommandId::NetworkMapFitAll);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('c'))) {
+        return Some(SemanticCommandId::NetworkMapCentre);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('f'))) {
+        return Some(SemanticCommandId::NetworkMapFocusSelection);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('g'))) {
+        return Some(SemanticCommandId::NetworkMapShowGraph);
+    }
+    if matches(platform, ev, bare_chord(Key::Char('l'))) {
+        return Some(SemanticCommandId::NetworkMapShowList);
+    }
+    None
+}
+
 impl Window {
     /// Whether any desktop menu (Sidebar scope selector, Sidebar row menu, or Workspace Picker row menu) is open.
     pub(crate) fn has_open_menu(&self) -> bool {
@@ -227,7 +275,10 @@ impl Window {
             }
             return true;
         }
-        if self.handle_metrics_key(ev, tx) || self.handle_issues_key(ev, tx) {
+        if self.handle_metrics_key(ev, tx)
+            || self.handle_issues_key(ev, tx)
+            || self.handle_network_map_key(ev, tx)
+        {
             return true;
         }
         if matches!(self.server, ServerStanding::Attached)
@@ -415,6 +466,51 @@ impl Window {
             SemanticCommandId::IssuesToggle => {
                 self.toggle_issues(tx);
                 true
+            }
+            SemanticCommandId::NetworkMapToggle => {
+                if self.network_map_open() {
+                    self.close_network_map(tx);
+                } else {
+                    self.open_network_map(tx);
+                }
+                true
+            }
+            SemanticCommandId::NetworkMapBack => {
+                if self.network_map_open()
+                    && !self.network_map_text_input_focused(&crate::network_map::MapTarget::InPlace)
+                {
+                    self.network_map_step_back(&crate::network_map::MapTarget::InPlace, tx);
+                    true
+                } else {
+                    false
+                }
+            }
+            SemanticCommandId::NetworkMapForward => {
+                if self.network_map_open()
+                    && !self.network_map_text_input_focused(&crate::network_map::MapTarget::InPlace)
+                {
+                    self.network_map_step_forward(&crate::network_map::MapTarget::InPlace, tx);
+                    true
+                } else {
+                    false
+                }
+            }
+            id @ (SemanticCommandId::NetworkMapSearch
+            | SemanticCommandId::NetworkMapZoomIn
+            | SemanticCommandId::NetworkMapZoomOut
+            | SemanticCommandId::NetworkMapFitAll
+            | SemanticCommandId::NetworkMapResetLayout
+            | SemanticCommandId::NetworkMapCentre
+            | SemanticCommandId::NetworkMapFocusSelection
+            | SemanticCommandId::NetworkMapShowGraph
+            | SemanticCommandId::NetworkMapShowList) => {
+                if self.network_map_open()
+                    && !self.network_map_text_input_focused(&crate::network_map::MapTarget::InPlace)
+                {
+                    self.run_network_map_command(&crate::network_map::MapTarget::InPlace, id, tx)
+                } else {
+                    false
+                }
             }
             SemanticCommandId::LandingIssueDetach => {
                 self.model.landing_mut().detach_issues();

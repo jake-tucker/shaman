@@ -113,12 +113,40 @@
       /// placed inline, unplaced outside folded Turn work (failing once transiently before succeeding on retry), and
       /// inside Turn work for preview, expansion, zoom/pan, retry, and rotation testing.
       case visuals
+      /// A phone paired with Studio (two concurrent connections A and B, A with a validated relay backup and B direct),
+      /// laptop and homelab (direct), and scratch (idle outgoing pairing), for network map inspection, handoff,
+      /// replacement, and stale/fresh verification.
+      case networkMap
+      /// A phone paired with Studio (reporting), laptop (reporting), homelab (needs update), and scratch (access
+      /// restricted) showing 2 of 4 servers reporting, report-only machines (NAS reported by Studio and laptop, attic
+      /// reported solely by Studio), correlated connections with disagreement and source ages, attributed desktop
+      /// Tailscale observations on reveal, revocation mid-inspection, and stale reporting.
+      case authorisedNetwork
+      /// A crowded network with 8 paired servers, 6 report-only machines, and 2 Bonjour interface groups for verifying
+      /// crowded layouts, Dynamic Type, zoom/pan reachability, and accessible list navigation.
+      case crowdedNetworkMap
     }
 
     /// What has the workstation of `pausedThere` pause the phone, and let it go on again, each time it is posted as a
     /// Darwin notification on the simulator: by a UI test, at the moment it chooses, or by `notifyutil -p`.
     static let pause = "com.jaketucker.shaman.fake.pause"
     static let resume = "com.jaketucker.shaman.fake.resume"
+    /// Darwin notifications driving live network map transitions in the `networkMap` scenario.
+    public static let mapHandoff = "com.jaketucker.shaman.fake.mapHandoff"
+    public static let mapReplace = "com.jaketucker.shaman.fake.mapReplace"
+    public static let mapWake = "com.jaketucker.shaman.fake.mapWake"
+    public static let mapFresh = "com.jaketucker.shaman.fake.mapFresh"
+    public static let mapDenyLocalNetwork = "com.jaketucker.shaman.fake.mapDenyLocalNetwork"
+    public static let mapAllowLocalNetwork = "com.jaketucker.shaman.fake.mapAllowLocalNetwork"
+    /// Darwin notifications driving live remote network map transitions in the `authorisedNetwork` scenario.
+    public static let mapRevokeStudio = "com.jaketucker.shaman.fake.mapRevokeStudio"
+    public static let mapStaleStudio = "com.jaketucker.shaman.fake.mapStaleStudio"
+    public static let mapDisagree = "com.jaketucker.shaman.fake.mapDisagree"
+    public static let mapRestoreRemote = "com.jaketucker.shaman.fake.mapRestoreRemote"
+    /// Darwin notifications driving Low Data Mode and background-return lifecycle transitions.
+    public static let mapLowDataOn = "com.jaketucker.shaman.fake.mapLowDataOn"
+    public static let mapLowDataOff = "com.jaketucker.shaman.fake.mapLowDataOff"
+    public static let mapBackgroundReturn = "com.jaketucker.shaman.fake.mapBackgroundReturn"
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
     public static let relay = "https://relay.example.com"
@@ -129,10 +157,33 @@
     /// relay alone, and pairs only once the phone is logged in there.
     public static let invite = "shaman-v2-fake-workstation"
 
+    private let scenario: Scenario
     private let device: Mutex<ThisDevice>
     private let held: Mutex<[ServerRow]>
     private let deviceListeners = Listeners<ThisDevice>()
     private let serversListeners = Listeners<Servers>()
+    private let networkMapListeners = Listeners<NetworkMapSnapshot>()
+    private let mapProjector = NetworkMapProjectorHandle()
+    private enum FakeMapStep: Sendable {
+      case start
+      case handoff
+      case replace
+    }
+    private struct FakeMapState: Sendable {
+      var step: FakeMapStep = .start
+      var freshness: NetworkMapFreshness = .fresh
+      var discoveryStanding: NetworkMapDiscoveryStanding = .active
+      var browseGeneration: UInt64 = 1
+      var studioRevoked = false
+      var studioStale = false
+      var reportsDisagree = false
+      var lowDataMode = false
+      var remoteGeneration: UInt64 = 1
+      var latest: NetworkMapSnapshot?
+    }
+    private let mapState = Mutex(FakeMapState())
+    private let delayedDetailGate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    private let shouldDelayNextDetail = Mutex(false)
     /// Every window handed out, while it lives.
     private let windows = Mutex<[Held]>([])
     /// Every Session the fake's Remotes hold, the most recently begun first.
@@ -210,6 +261,7 @@
     /// The fake beginning as `scenario` says, its relay confirming a login after `loginConfirmsAfter` where given, and
     /// keeping its drafts in the file `keepingDraftsIn` names from one run to the next, where one is named.
     public init(_ scenario: Scenario, loginConfirmsAfter: Duration? = nil, keepingDraftsIn drafts: URL? = nil) {
+      self.scenario = scenario
       acts = FakeActs(keepingDraftsIn: drafts)
       device = Mutex(Self.device(in: scenario))
       // The laptop is too old to say, as it is to say which Agent a new Session would get, but where it limits the phone.
@@ -270,6 +322,27 @@
           .limited:
           [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
         case .emptyServer: [Self.scratch]
+        case .networkMap, .authorisedNetwork:
+          [Self.workstation(named: "Studio"), Self.laptop, Self.homelab, Self.scratch]
+        case .crowdedNetworkMap:
+          [
+            Self.workstation(named: "Studio"),
+            Self.laptop,
+            Self.homelab,
+            Self.scratch,
+            Self.workstation(
+              named: "buildbox",
+              fingerprint: "1111222233334444555566667777888899990000aaaabbbbccccddddeeee1111"),
+            Self.workstation(
+              named: "render",
+              fingerprint: "222233334444555566667777888899990000aaaabbbbccccddddeeeeffff2222"),
+            Self.workstation(
+              named: "storage",
+              fingerprint: "33334444555566667777888899990000aaaabbbbccccddddeeeeffff11113333"),
+            Self.workstation(
+              named: "bench",
+              fingerprint: "4444555566667777888899990000aaaabbbbccccddddeeeeffff111122224444"),
+          ]
         }
       sidekick = scenario == .sidekick
       onAnAcpProvider = scenario == .acpProvider || scenario == .acpLimited
@@ -323,6 +396,30 @@
           var token: Int32 = 0
           notify_register_dispatch(said, &token, .main) { [weak self] _ in
             self?.limit("workstation", to: access)
+          }
+        }
+      }
+      if scenario == .networkMap || scenario == .authorisedNetwork || scenario == .crowdedNetworkMap {
+        let mapNotifications: [(String, @Sendable (FakeCore) -> Void)] = [
+          (Self.mapHandoff, { $0.triggerNetworkMapHandoff() }),
+          (Self.mapReplace, { $0.triggerNetworkMapReplacement() }),
+          (Self.mapWake, { $0.triggerNetworkMapWake() }),
+          (Self.mapFresh, { $0.triggerNetworkMapFresh() }),
+          (Self.mapDenyLocalNetwork, { $0.triggerNetworkMapLocalNetworkDenied() }),
+          (Self.mapAllowLocalNetwork, { $0.triggerNetworkMapLocalNetworkAllowed() }),
+          (Self.mapRevokeStudio, { $0.triggerNetworkMapRevokeStudio() }),
+          (Self.mapStaleStudio, { $0.triggerNetworkMapStaleStudio() }),
+          (Self.mapDisagree, { $0.triggerNetworkMapDisagreement() }),
+          (Self.mapRestoreRemote, { $0.triggerNetworkMapRestoreRemote() }),
+          (Self.mapLowDataOn, { $0.triggerNetworkMapLowDataMode(true) }),
+          (Self.mapLowDataOff, { $0.triggerNetworkMapLowDataMode(false) }),
+          (Self.mapBackgroundReturn, { $0.triggerNetworkMapBackgroundReturn() }),
+        ]
+        for (name, action) in mapNotifications {
+          var token: Int32 = 0
+          notify_register_dispatch(name, &token, .main) { [weak self] _ in
+            guard let self else { return }
+            action(self)
           }
         }
       }
@@ -998,29 +1095,874 @@
       serversListeners.stream(now: currentServers())
     }
 
+    public func networkMap() -> AsyncStream<NetworkMapSnapshot> {
+      let current = mapState.withLock { state -> NetworkMapSnapshot in
+        if let latest = state.latest { return latest }
+        let projected = projectNetworkMapLocked(state: state)
+        state.latest = projected
+        return projected
+      }
+      return networkMapListeners.stream(now: current)
+    }
+
+    public func networkMapSensitiveDetails(_ targetId: String) -> NetworkMapSensitiveDetails? {
+      mapProjector.sensitiveDetails(targetId: targetId)
+    }
+
+    public func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String {
+      mapProjector.redactedDiagnostics(machineId: machineId, connectionId: connectionId)
+    }
+
+    /// Holds the next `networkMapRemoteConnectionDetails` call until `releaseDelayedRemoteDetailReply()` is called,
+    /// allowing unit tests to verify late-reply rejection across mid-flight revocation or leaving inspection.
+    public func holdNextRemoteDetailReply() {
+      shouldDelayNextDetail.withLock { $0 = true }
+    }
+
+    public func releaseDelayedRemoteDetailReply() {
+      let gate = delayedDetailGate.withLock { continuation -> CheckedContinuation<Void, Never>? in
+        let c = continuation
+        continuation = nil
+        return c
+      }
+      gate?.resume()
+    }
+
+    public func networkMapRemoteConnectionDetails(_ targetId: String) async -> NetworkMapRemoteConnectionDetails {
+      let startGen = mapState.withLock { $0.remoteGeneration }
+      let shouldHold = shouldDelayNextDetail.withLock { flag -> Bool in
+        let was = flag
+        flag = false
+        return was
+      }
+      if shouldHold {
+        await withCheckedContinuation { continuation in
+          delayedDetailGate.withLock { $0 = continuation }
+        }
+      }
+
+      let state = mapState.withLock { $0 }
+      let parts = targetId.split(separator: "|", maxSplits: 4).map(String.init)
+      guard parts.count == 5, parts[0] == "remote-detail" else {
+        return networkMapFormatRemoteDetails(
+          status: .referenceExpired,
+          reporterName: "server",
+          detail: nil)
+      }
+      let reporterFp = parts[1]
+      let peerFp = parts[3]
+      let rows = currentServers().remotes
+      let reporterName = rows.first(where: { $0.fingerprint == reporterFp })?.name ?? "Studio"
+
+      // Reject late replies if generation moved (revocation, staleness, wake) while in flight.
+      if state.remoteGeneration != startGen {
+        return networkMapFormatRemoteDetails(
+          status: .referenceExpired,
+          reporterName: reporterName,
+          detail: nil)
+      }
+      if reporterName == "Studio" && state.studioRevoked {
+        return networkMapFormatRemoteDetails(
+          status: .accessRestricted,
+          reporterName: reporterName,
+          detail: nil)
+      }
+      if reporterName == "Studio" && state.studioStale {
+        return networkMapFormatRemoteDetails(
+          status: .referenceExpired,
+          reporterName: reporterName,
+          detail: nil)
+      }
+
+      let peerLabel = peerFp == "nas-report-only-fp" ? "NAS" : (peerFp == "attic-report-only-fp" ? "attic" : "laptop")
+      var observations: [NetworkMapRemoteObservationInput] = []
+      if reporterName == "Studio" && (peerLabel == "NAS" || peerLabel == "attic") {
+        observations.append(
+          NetworkMapRemoteObservationInput(
+            kind: .tailscale,
+            value: "100.64.0.12:41641"))
+      }
+      let detail = NetworkMapRemoteDetailInput(
+        primaryKind: .directQuic,
+        primaryLatencyMs: 14,
+        primaryResponseAgeMs: 2_000,
+        backups: [
+          NetworkMapBackupObservation(
+            pathId: "backup-relay",
+            kind: .relayQuic,
+            thisDeviceCarrier: .udp,
+            remoteCarrier: .udp,
+            ready: true,
+            awaitingValidation: false,
+            lastValidationAgeMs: 15_000,
+            latencyMs: 42,
+            latencyAgeMs: 5_000)
+        ],
+        addresses: [
+          NetworkMapRemoteAddressInput(
+            kind: .direct,
+            value: "192.168.1.40:51820",
+            source: .observedEndpoint),
+          NetworkMapRemoteAddressInput(
+            kind: .relay,
+            value: "relay.example.com",
+            source: .offeredWay),
+        ],
+        interfaces: [
+          NetworkMapRemoteInterfaceInput(
+            interfaceName: "en0",
+            kind: .wifi,
+            detail: nil)
+        ],
+        observations: observations)
+      return networkMapFormatRemoteDetails(
+        status: .loaded,
+        reporterName: reporterName,
+        detail: detail)
+    }
+
+    public func triggerNetworkMapRevokeStudio() {
+      updateNetworkMap { state in
+        state.studioRevoked = true
+        state.studioStale = false
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapStaleStudio() {
+      updateNetworkMap { state in
+        state.studioStale = true
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapDisagreement() {
+      updateNetworkMap { state in
+        state.reportsDisagree = true
+        state.studioRevoked = false
+        state.studioStale = false
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapRestoreRemote() {
+      updateNetworkMap { state in
+        state.studioRevoked = false
+        state.studioStale = false
+        state.reportsDisagree = false
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapHandoff() {
+      updateNetworkMap { state in
+        state.step = .handoff
+        state.freshness = .fresh
+      }
+    }
+
+    public func triggerNetworkMapReplacement() {
+      updateNetworkMap { state in
+        state.step = .replace
+        state.freshness = .fresh
+      }
+    }
+
+    public func triggerNetworkMapWake() {
+      updateNetworkMap { state in
+        state.freshness = .refreshing
+        state.browseGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapFresh() {
+      updateNetworkMap { state in
+        state.freshness = .fresh
+      }
+    }
+
+    public func triggerNetworkMapLocalNetworkDenied() {
+      updateNetworkMap { state in
+        state.discoveryStanding = .denied
+        state.browseGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapLocalNetworkAllowed() {
+      updateNetworkMap { state in
+        state.discoveryStanding = .active
+      }
+    }
+
+    public func triggerNetworkMapLowDataMode(_ enabled: Bool) {
+      updateNetworkMap { state in
+        state.lowDataMode = enabled
+      }
+    }
+
+    /// Simulates backgrounding the last foreground map, withdrawing Studio's
+    /// remote access, switching networks to cellular + Low Data Mode, and
+    /// returning to foreground (`Refreshing network`, invalidated local paths,
+    /// purged Studio-only report machines, and rejected late replies).
+    public func triggerNetworkMapBackgroundReturn() {
+      updateNetworkMap { state in
+        state.studioRevoked = true
+        state.studioStale = false
+        state.lowDataMode = true
+        state.freshness = .refreshing
+        state.browseGeneration &+= 1
+        state.remoteGeneration &+= 1
+      }
+    }
+
+    private func updateNetworkMap(_ mutate: (inout FakeMapState) -> Void) {
+      let snapshot = mapState.withLock { state -> NetworkMapSnapshot in
+        mutate(&state)
+        let projected = projectNetworkMapLocked(state: state)
+        state.latest = projected
+        return projected
+      }
+      networkMapListeners.tell(snapshot)
+    }
+
+    private func projectNetworkMapLocked(state: FakeMapState) -> NetworkMapSnapshot {
+      let step = state.step
+      let freshness = state.freshness
+      let rows = currentServers().remotes
+      let unreachableMap = unreachable.withLock { $0 }
+      let checking = checkingRemotes.withLock { $0 }
+      let checked = checkedRemotes.withLock { $0 }
+      let serverObs: [NetworkMapServerObservation] = rows.map { row in
+        let isUnreachable = unreachableMap[row.name] != nil
+        let isPaused = row.access?.lowercased().contains("paused") == true
+        let needsUpdateNote: String? =
+          switch behind[row.name] {
+          case .updateApp: "Update this app"
+          case .updateServer: "Update Shaman on \(row.name)"
+          default: nil
+          }
+        let isChecking = checking.contains(row.remote)
+        let wasChecked = checked.contains(row.remote)
+        let checkOutcome: NetworkMapCheckOutcome? =
+          wasChecked ? (isUnreachable ? .unavailable : .reachable) : nil
+        return NetworkMapServerObservation(
+          fingerprint: row.fingerprint,
+          name: row.name,
+          accessLabel: isPaused ? "Access paused" : (row.access ?? "Access unknown"),
+          accessPaused: isPaused,
+          unreachable: isUnreachable,
+          needsUpdateNote: needsUpdateNote,
+          offeredWays: row.ways.map(\.address),
+          attempts: row.connection.attempts,
+          isChecking: isChecking,
+          lastCheckOutcome: checkOutcome,
+          lastCheckAgeMs: wasChecked ? 0 : nil,
+          diagnosticNote: row.connection.diagnosticNote)
+      }
+
+      var connections: [NetworkMapConnectionObservation] = []
+      var discoveryGroups: [NetworkMapDiscoveryGroupInput] = []
+      if scenario == .networkMap {
+        var wifiMembers: [NetworkMapDiscoveryMemberInput] = []
+        var ethernetMembers: [NetworkMapDiscoveryMemberInput] = []
+        for row in rows {
+          if row.name == "Studio" {
+            wifiMembers.append(NetworkMapDiscoveryMemberInput(fingerprint: row.fingerprint, ageMs: 4_000))
+            switch step {
+            case .start:
+              connections.append(
+                NetworkMapConnectionObservation(
+                  connectionId: "conn-studio-a",
+                  peerFingerprint: row.fingerprint,
+                  primaryPathId: "path-wifi-a",
+                  primaryKind: .directQuic,
+                  primaryLocalCarrier: nil,
+                  primaryRemoteCarrier: nil,
+                  primaryResponseAgeMs: 1_000,
+                  primaryLatencyMs: 14,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  primaryLossSentPackets: 120,
+                  primaryLossLostPackets: 0,
+                  trafficSendBytesPerSec: 2_400,
+                  trafficRecvBytesPerSec: 1_800,
+                  trafficAwaiting: false,
+                  backups: [
+                    NetworkMapBackupObservation(
+                      pathId: "path-relay-a",
+                      kind: .relayQuic,
+                      thisDeviceCarrier: .udp,
+                      remoteCarrier: nil,
+                      ready: true,
+                      awaitingValidation: false,
+                      lastValidationAgeMs: 3_000,
+                      latencyMs: 38,
+                      latencyAgeMs: 3_000)
+                  ],
+                  backupEvidenceComplete: true,
+                  carryingWork: true,
+                  draining: false,
+                  replacementOf: nil))
+            case .handoff:
+              connections.append(
+                NetworkMapConnectionObservation(
+                  connectionId: "conn-studio-a",
+                  peerFingerprint: row.fingerprint,
+                  primaryPathId: "path-relay-a",
+                  primaryKind: .relayQuic,
+                  primaryLocalCarrier: .udp,
+                  primaryRemoteCarrier: nil,
+                  primaryResponseAgeMs: 1_000,
+                  primaryLatencyMs: 38,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  primaryLossSentPackets: 140,
+                  primaryLossLostPackets: 1,
+                  trafficSendBytesPerSec: 1_900,
+                  trafficRecvBytesPerSec: 2_100,
+                  trafficAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  carryingWork: true,
+                  draining: false,
+                  replacementOf: nil))
+            case .replace:
+              connections.append(
+                NetworkMapConnectionObservation(
+                  connectionId: "conn-studio-c",
+                  peerFingerprint: row.fingerprint,
+                  primaryPathId: "path-relay-c",
+                  primaryKind: .relayHttp2WebSocket,
+                  primaryLocalCarrier: .webSocket,
+                  primaryRemoteCarrier: nil,
+                  primaryResponseAgeMs: 1_000,
+                  primaryLatencyMs: nil,
+                  primaryLatencyAgeMs: nil,
+                  primaryLatencyAwaiting: false,
+                  primaryLossSentPackets: nil,
+                  primaryLossLostPackets: nil,
+                  trafficSendBytesPerSec: 800,
+                  trafficRecvBytesPerSec: 1_100,
+                  trafficAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  carryingWork: true,
+                  draining: false,
+                  replacementOf: "conn-studio-a"))
+            }
+            connections.append(
+              NetworkMapConnectionObservation(
+                connectionId: "conn-studio-b",
+                peerFingerprint: row.fingerprint,
+                primaryPathId: "path-tcp-b",
+                primaryKind: .directTcp,
+                primaryLocalCarrier: nil,
+                primaryRemoteCarrier: nil,
+                primaryResponseAgeMs: 2_000,
+                primaryLatencyMs: nil,
+                primaryLatencyAgeMs: nil,
+                primaryLatencyAwaiting: false,
+                primaryLossSentPackets: nil,
+                primaryLossLostPackets: nil,
+                trafficSendBytesPerSec: 400,
+                trafficRecvBytesPerSec: 900,
+                trafficAwaiting: false,
+                backups: [],
+                backupEvidenceComplete: true,
+                carryingWork: true,
+                draining: false,
+                replacementOf: nil))
+          } else if row.name == "laptop" {
+            wifiMembers.append(NetworkMapDiscoveryMemberInput(fingerprint: row.fingerprint, ageMs: 9_000))
+            connections.append(
+              NetworkMapConnectionObservation(
+                connectionId: "conn-\(row.name)",
+                peerFingerprint: row.fingerprint,
+                primaryPathId: "path-\(row.name)",
+                primaryKind: .directQuic,
+                primaryLocalCarrier: nil,
+                primaryRemoteCarrier: nil,
+                primaryResponseAgeMs: 2_000,
+                primaryLatencyMs: 8,
+                primaryLatencyAgeMs: 42_000,
+                primaryLatencyAwaiting: false,
+                primaryLossSentPackets: 50,
+                primaryLossLostPackets: 0,
+                trafficSendBytesPerSec: 120,
+                trafficRecvBytesPerSec: 80,
+                trafficAwaiting: false,
+                backups: [],
+                backupEvidenceComplete: true,
+                carryingWork: false,
+                draining: false,
+                replacementOf: nil))
+          } else if row.name == "homelab" {
+            ethernetMembers.append(NetworkMapDiscoveryMemberInput(fingerprint: row.fingerprint, ageMs: 6_000))
+            connections.append(
+              NetworkMapConnectionObservation(
+                connectionId: "conn-\(row.name)",
+                peerFingerprint: row.fingerprint,
+                primaryPathId: "path-\(row.name)",
+                primaryKind: .directQuic,
+                primaryLocalCarrier: nil,
+                primaryRemoteCarrier: nil,
+                primaryResponseAgeMs: 2_000,
+                primaryLatencyMs: nil,
+                primaryLatencyAgeMs: nil,
+                primaryLatencyAwaiting: true,
+                primaryLossSentPackets: nil,
+                primaryLossLostPackets: nil,
+                trafficSendBytesPerSec: nil,
+                trafficRecvBytesPerSec: nil,
+                trafficAwaiting: true,
+                backups: [],
+                backupEvidenceComplete: true,
+                carryingWork: false,
+                draining: false,
+                replacementOf: nil))
+          }
+          // scratch has no open connection: stays an idle outgoing pairing.
+        }
+        if !wifiMembers.isEmpty {
+          discoveryGroups.append(
+            NetworkMapDiscoveryGroupInput(
+              interfaceIndex: 4,
+              interfaceName: "en0",
+              interfaceDescription: "Wi-Fi",
+              browseGeneration: state.browseGeneration,
+              freshestAgeMs: 4_000,
+              members: wifiMembers))
+        }
+        if !ethernetMembers.isEmpty {
+          discoveryGroups.append(
+            NetworkMapDiscoveryGroupInput(
+              interfaceIndex: 9,
+              interfaceName: "en5",
+              interfaceDescription: "Ethernet",
+              browseGeneration: state.browseGeneration,
+              freshestAgeMs: 6_000,
+              members: ethernetMembers))
+        }
+      } else {
+        for row in rows where unreachableMap[row.name] == nil && behind[row.name] == nil && row.name != "scratch" {
+          connections.append(
+            NetworkMapConnectionObservation(
+              connectionId: "conn-\(row.name)",
+              peerFingerprint: row.fingerprint,
+              primaryPathId: "path-\(row.name)",
+              primaryKind: .directQuic,
+              primaryLocalCarrier: nil,
+              primaryRemoteCarrier: nil,
+              primaryResponseAgeMs: 2_000,
+              primaryLatencyMs: 12,
+              primaryLatencyAgeMs: 1_000,
+              primaryLatencyAwaiting: false,
+              primaryLossSentPackets: 110,
+              primaryLossLostPackets: 0,
+              trafficSendBytesPerSec: 500,
+              trafficRecvBytesPerSec: 600,
+              trafficAwaiting: false,
+              backups: [],
+              backupEvidenceComplete: true,
+              carryingWork: row.connection.selectedWorkPath != nil,
+              draining: false,
+              replacementOf: nil))
+        }
+      }
+
+      mapProjector.setLowDataMode(enabled: state.lowDataMode)
+      let discovery = NetworkMapDiscoveryObservation(
+        standing: (scenario == .networkMap || scenario == .authorisedNetwork || scenario == .crowdedNetworkMap)
+          ? state.discoveryStanding : .idle,
+        browseGeneration: state.browseGeneration,
+        groups: discoveryGroups)
+
+      if scenario == .authorisedNetwork {
+        return projectAuthorisedNetworkLocked(
+          state: state,
+          rows: rows,
+          serverObs: serverObs,
+          localConnections: connections,
+          discovery: discovery,
+          freshness: freshness)
+      }
+
+      if scenario == .crowdedNetworkMap {
+        return projectCrowdedNetworkMapLocked(
+          state: state,
+          rows: rows,
+          serverObs: serverObs,
+          localConnections: connections,
+          freshness: freshness)
+      }
+
+      return mapProjector.project(
+        servers: serverObs, connections: connections, discovery: discovery, freshness: freshness)
+    }
+
+    private func projectCrowdedNetworkMapLocked(
+      state: FakeMapState,
+      rows: [ServerRow],
+      serverObs: [NetworkMapServerObservation],
+      localConnections: [NetworkMapConnectionObservation],
+      freshness: NetworkMapFreshness
+    ) -> NetworkMapSnapshot {
+      let studioFp = rows.first(where: { $0.name == "Studio" })?.fingerprint ?? "studio-fp"
+      let wifiMembers = rows.prefix(2).map {
+        NetworkMapDiscoveryMemberInput(fingerprint: $0.fingerprint, ageMs: 3_000)
+      }
+      let ethMembers = rows.dropFirst(4).prefix(2).map {
+        NetworkMapDiscoveryMemberInput(fingerprint: $0.fingerprint, ageMs: 5_000)
+      }
+      let discovery = NetworkMapDiscoveryObservation(
+        standing: state.discoveryStanding,
+        browseGeneration: state.browseGeneration,
+        groups: [
+          NetworkMapDiscoveryGroupInput(
+            interfaceIndex: 4,
+            interfaceName: "en0",
+            interfaceDescription: "Wi-Fi",
+            browseGeneration: state.browseGeneration,
+            freshestAgeMs: 3_000,
+            members: wifiMembers),
+          NetworkMapDiscoveryGroupInput(
+            interfaceIndex: 9,
+            interfaceName: "en5",
+            interfaceDescription: "Ethernet",
+            browseGeneration: state.browseGeneration,
+            freshestAgeMs: 5_000,
+            members: ethMembers),
+        ])
+      let remoteNames = ["NAS", "attic", "archive", "runner-1", "runner-2", "mirror"]
+      let remoteRels: [NetworkMapRemoteRelationshipInput] = remoteNames.enumerated().map { idx, name in
+        NetworkMapRemoteRelationshipInput(
+          direction: .outgoing,
+          peerFingerprint: "crowded-remote-\(idx)",
+          peerName: name,
+          connectivity: .connected,
+          connections: [
+            NetworkMapRemoteConnectionInput(
+              connectionId: "conn-crowded-\(idx)",
+              correlationId: nil,
+              draining: false,
+              primaryKind: idx.isMultiple(of: 2) ? .directQuic : .relayQuic,
+              primaryLatencyMs: 20,
+              primaryLatencyAgeMs: 2_000,
+              primaryLatencyAwaiting: false,
+              backups: [],
+              backupEvidenceComplete: true,
+              canRevealDetails: false)
+          ],
+          recentChanges: [],
+          historyTruncated: false)
+      }
+      let coverage: [NetworkMapReporterCoverageInput] = rows.map { row in
+        let reporting = row.name == "Studio" && !state.studioRevoked
+        return NetworkMapReporterCoverageInput(
+          reporterId: row.fingerprint,
+          reporterName: row.name,
+          state: reporting ? .reporting : .accessRestricted,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: reporting ? 2_000 : nil,
+          disclosedRelationshipCount: reporting ? UInt32(remoteRels.count) : 0)
+      }
+      let reports: [NetworkMapRemoteReportInput] =
+        state.studioRevoked
+        ? []
+        : [
+          NetworkMapRemoteReportInput(
+            reporterFingerprint: studioFp,
+            reporterName: "Studio",
+            stale: false,
+            delayed: false,
+            lastProgressAgeMs: 2_000,
+            historyGap: false,
+            relationships: remoteRels)
+        ]
+      return mapProjector.projectWithRemote(
+        localPhoneFingerprint: "this-iphone-fake-fp",
+        servers: serverObs,
+        connections: localConnections,
+        discovery: discovery,
+        freshness: freshness,
+        connectionCorrelations: [],
+        coverage: coverage,
+        remoteReports: reports)
+    }
+
+    private func projectAuthorisedNetworkLocked(
+      state: FakeMapState,
+      rows: [ServerRow],
+      serverObs: [NetworkMapServerObservation],
+      localConnections: [NetworkMapConnectionObservation],
+      discovery: NetworkMapDiscoveryObservation,
+      freshness: NetworkMapFreshness
+    ) -> NetworkMapSnapshot {
+      let phoneFp = "this-iphone-fake-fp"
+      let studioFp = rows.first(where: { $0.name == "Studio" })?.fingerprint ?? "studio-fp"
+      let laptopFp = rows.first(where: { $0.name == "laptop" })?.fingerprint ?? "laptop-fp"
+      let homelabFp = rows.first(where: { $0.name == "homelab" })?.fingerprint ?? "homelab-fp"
+      let scratchFp = rows.first(where: { $0.name == "scratch" })?.fingerprint ?? "scratch-fp"
+      let nasFp = "nas-report-only-fp"
+      let atticFp = "attic-report-only-fp"
+
+      let correlations = ["conn-Studio=corr-iphone-studio-a"]
+      var coverage: [NetworkMapReporterCoverageInput] = []
+      var reports: [NetworkMapRemoteReportInput] = []
+
+      let studioState: NetworkMapReporterCoverageState =
+        if state.studioRevoked {
+          .accessRestricted
+        } else if state.studioStale {
+          .stale
+        } else {
+          .reporting
+        }
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: studioFp,
+          reporterName: "Studio",
+          state: studioState,
+          stale: state.studioStale,
+          delayed: false,
+          lastProgressAgeMs: state.studioRevoked ? nil : 2_000,
+          disclosedRelationshipCount: state.studioRevoked ? 0 : 4))
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: laptopFp,
+          reporterName: "laptop",
+          state: .reporting,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: 4_000,
+          disclosedRelationshipCount: 2))
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: homelabFp,
+          reporterName: "homelab",
+          state: .reporterNeedsUpdate,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: nil,
+          disclosedRelationshipCount: 0))
+      coverage.append(
+        NetworkMapReporterCoverageInput(
+          reporterId: scratchFp,
+          reporterName: "scratch",
+          state: .accessRestricted,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: nil,
+          disclosedRelationshipCount: 0))
+
+      if !state.studioRevoked {
+        let studioRels: [NetworkMapRemoteRelationshipInput] = [
+          // Studio's incoming view of This iPhone -> Studio (correlates with local conn-Studio).
+          NetworkMapRemoteRelationshipInput(
+            direction: .incoming,
+            peerFingerprint: phoneFp,
+            peerName: "This iPhone",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-in-iphone",
+                  correlationId: "corr-iphone-studio-a",
+                  draining: false,
+                  primaryKind: state.reportsDisagree ? .relayQuic : .directQuic,
+                  primaryLatencyMs: 12,
+                  primaryLatencyAgeMs: 1_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [],
+            historyTruncated: false),
+          // Studio -> laptop (also reported by laptop so reconciliation matches by correlation_id).
+          NetworkMapRemoteRelationshipInput(
+            direction: .outgoing,
+            peerFingerprint: laptopFp,
+            peerName: "laptop",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-to-laptop-1",
+                  correlationId: "corr-studio-laptop-1",
+                  draining: false,
+                  primaryKind: .directQuic,
+                  primaryLatencyMs: 9,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [
+              NetworkMapHistoryEvent(
+                sequence: 1,
+                summary: "Path changed · Direct · QUIC",
+                explanation: "Studio moved to Direct · QUIC.")
+            ],
+            historyTruncated: false),
+          // Studio -> NAS (report-only machine shared with laptop).
+          NetworkMapRemoteRelationshipInput(
+            direction: .outgoing,
+            peerFingerprint: nasFp,
+            peerName: "NAS",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-to-nas-1",
+                  correlationId: "corr-studio-nas-1",
+                  draining: false,
+                  primaryKind: .directQuic,
+                  primaryLatencyMs: 14,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [
+                    NetworkMapBackupObservation(
+                      pathId: "backup-nas-relay",
+                      kind: .relayQuic,
+                      thisDeviceCarrier: .udp,
+                      remoteCarrier: .udp,
+                      ready: true,
+                      awaitingValidation: false,
+                      lastValidationAgeMs: 15_000,
+                      latencyMs: 42,
+                      latencyAgeMs: 5_000)
+                  ],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [
+              NetworkMapHistoryEvent(
+                sequence: 2,
+                summary: "Connected · Direct · QUIC",
+                explanation: "Studio connected to NAS.")
+            ],
+            historyTruncated: false),
+          // Studio -> attic (report-only machine reported SOLELY by Studio; purged on Studio revocation).
+          NetworkMapRemoteRelationshipInput(
+            direction: .outgoing,
+            peerFingerprint: atticFp,
+            peerName: "attic",
+            connectivity: .connected,
+            connections: state.studioStale
+              ? []
+              : [
+                NetworkMapRemoteConnectionInput(
+                  connectionId: "studio-to-attic-1",
+                  correlationId: "corr-studio-attic-1",
+                  draining: false,
+                  primaryKind: .relayQuic,
+                  primaryLatencyMs: 38,
+                  primaryLatencyAgeMs: 3_000,
+                  primaryLatencyAwaiting: false,
+                  backups: [],
+                  backupEvidenceComplete: true,
+                  canRevealDetails: true)
+              ],
+            recentChanges: [],
+            historyTruncated: false),
+        ]
+        reports.append(
+          NetworkMapRemoteReportInput(
+            reporterFingerprint: studioFp,
+            reporterName: "Studio",
+            stale: state.studioStale,
+            delayed: false,
+            lastProgressAgeMs: 2_000,
+            historyGap: false,
+            relationships: studioRels))
+      }
+
+      // laptop always reports Studio -> laptop (incoming) and laptop -> NAS (outgoing).
+      let laptopRels: [NetworkMapRemoteRelationshipInput] = [
+        NetworkMapRemoteRelationshipInput(
+          direction: .incoming,
+          peerFingerprint: studioFp,
+          peerName: "Studio",
+          connectivity: .connected,
+          connections: [
+            NetworkMapRemoteConnectionInput(
+              connectionId: "laptop-from-studio-1",
+              correlationId: "corr-studio-laptop-1",
+              draining: false,
+              primaryKind: state.reportsDisagree ? .relayQuic : .directQuic,
+              primaryLatencyMs: 11,
+              primaryLatencyAgeMs: 4_000,
+              primaryLatencyAwaiting: false,
+              backups: [],
+              backupEvidenceComplete: true,
+              canRevealDetails: true)
+          ],
+          recentChanges: [],
+          historyTruncated: false),
+        NetworkMapRemoteRelationshipInput(
+          direction: .outgoing,
+          peerFingerprint: nasFp,
+          peerName: "NAS",
+          connectivity: .idle,
+          connections: [],
+          recentChanges: [],
+          historyTruncated: false),
+      ]
+      reports.append(
+        NetworkMapRemoteReportInput(
+          reporterFingerprint: laptopFp,
+          reporterName: "laptop",
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: 4_000,
+          historyGap: false,
+          relationships: laptopRels))
+
+      return mapProjector.projectWithRemote(
+        localPhoneFingerprint: phoneFp,
+        servers: serverObs,
+        connections: localConnections,
+        discovery: discovery,
+        freshness: freshness,
+        connectionCorrelations: correlations,
+        coverage: coverage,
+        remoteReports: reports)
+    }
+
     public func traversalDiagnosticsCopy() -> String {
       "Shaman traversal diagnostics (fixture)"
     }
 
     public func checkConnectivity(_ remote: String) async throws(ActError) {
-      let exists = held.withLock { $0.contains { $0.remote == remote } }
-      guard exists else {
+      let matched = held.withLock {
+        $0.first { $0.remote == remote || $0.fingerprint == remote || $0.name == remote }
+      }
+      guard let matched else {
         throw .Gone(message: "This phone is no longer paired with that server")
       }
-      let started = checkingRemotes.withLock { $0.insert(remote).inserted }
+      let key = matched.remote
+      let started = checkingRemotes.withLock { $0.insert(key).inserted }
       guard started else {
         // Coalesce concurrent checks while one is already running.
-        while checkingRemotes.withLock({ $0.contains(remote) }) {
+        while checkingRemotes.withLock({ $0.contains(key) }) {
           try? await Task.sleep(for: .milliseconds(10))
         }
         return
       }
       _ = connectivityCheckCount.add(1, ordering: .relaxed)
       tellServers()
+      updateNetworkMap { _ in }
       try? await Task.sleep(for: .milliseconds(40))
-      checkingRemotes.withLock { _ = $0.remove(remote) }
-      checkedRemotes.withLock { _ = $0.insert(remote) }
+      checkingRemotes.withLock { _ = $0.remove(key) }
+      checkedRemotes.withLock { _ = $0.insert(key) }
       tellServers()
+      updateNetworkMap { _ in }
     }
 
     /// The Servers and Relays sections as the core would show them: a Remote reached through the relay with that way
@@ -1060,6 +2002,7 @@
         if checked.contains(held.remote) {
           row.connection.lastCheckAge = "just now"
         }
+        row.networkSharing = self.networkSharingInfo(for: row, accessSummary: accessSummary)
         if relayed.contains(held.name) {
           row.ways.append(Self.relayWay(standings[Self.relay]))
         }
@@ -1078,6 +2021,7 @@
 
     private func tellServers() {
       serversListeners.tell(currentServers())
+      updateNetworkMap { _ in }
     }
 
     private static func relayWay(_ standing: FakeRelayStanding?) -> WayRow {
@@ -1243,7 +2187,10 @@
     }
 
     private func fakeReadInvite(_ invite: String) -> InviteReading {
-      let heldAs = held.withLock { $0.first { $0.fingerprint == Self.fingerprint }?.name }
+      let heldRow = held.withLock { $0.first { $0.fingerprint == Self.fingerprint } }
+      let heldAs = heldRow?.name
+      let existingShare = heldRow.map { fakeSharingState(for: $0.remote).localShare } ?? true
+      let displayName = heldAs ?? "workstation"
       let loggedIn = relayStandings.withLock { $0[Self.relay] }.map { if case .loggedIn = $0 { true } else { false } }
       let relayWay = OfferedWay(
         address: "Relay \(Self.relay)", note: loggedIn == true ? nil : "login needed",
@@ -1253,20 +2200,74 @@
         OfferedWay(address: "100.64.0.7:7791", note: nil, login: nil),
         OfferedWay(address: "[fe80::1c2b:3a4d:5e6f:7a8b%7]:7791", note: "not dialled from a phone", login: nil),
       ]
+      let sharingNote = pairingSharingNoteFor(otherName: displayName)
       return .readable(
         invite: ReadInvite(
           hostname: "workstation", fingerprint: Self.fingerprint,
           ways: invite.contains("relayonly")
             ? [relayWay] : invite.contains("relay") ? direct + [relayWay] : direct,
-          remoteName: heldAs ?? "workstation",
+          remoteName: displayName,
           held: heldAs.map {
             "This phone is already paired with this server as \($0). Pairing again replaces that pairing."
           },
-          deviceName: device.withLock { $0.name }))
+          deviceName: device.withLock { $0.name },
+          initialShareConnectionDetails: existingShare,
+          sharingToggleLabel: networkSharingWords().shareToggleLabel,
+          sharingNote: sharingNote))
+    }
+
+    /// Invites that completed authenticated `preparePairing` with review support, mirroring the Rust core's
+    /// prepared-pairing guard so un-prepared confirmation never activates sharing.
+    private let preparedInvites = Mutex<Set<String>>([])
+
+    /// Runs authenticated preparation for `invite`, returning actual proposed read access and both sharing choices
+    /// without spending the invite or modifying local pairing records.
+    func preparePairing(invite: String) async -> PreparePairingOutcome {
+      try? await Task.sleep(for: .milliseconds(150))
+      if invite.contains("dead") {
+        return .failed(message: "Invite has expired", again: .scanAgain)
+      }
+      let loggedIn = relayStandings.withLock { $0[Self.relay] }.map { if case .loggedIn = $0 { true } else { false } }
+      if invite.contains("relayonly") && loggedIn != true {
+        return .loginNeeded(
+          message:
+            "No way this invite offers answered. It offers the relay at relay.example.com, where this phone needs to "
+            + "log in: log in there and pairing goes on by itself, or try again once this phone can reach the server.",
+          login: LoginOffer(relay: Self.relay, words: "Log in"), tryAgain: "Try again")
+      }
+      if invite.contains("unanswered") {
+        return .failed(
+          message:
+            "No way this invite offers answered. Check that the server is serving and that this phone can reach it.",
+          again: .tryAgain)
+      }
+      let heldRow = held.withLock { $0.first { $0.fingerprint == Self.fingerprint } }
+      let retainedIdentity = heldRow != nil
+      let displayName = heldRow?.name ?? "workstation"
+      let supportsReview = !invite.contains("older")
+      let networkReadAllowed = !invite.contains("noread")
+      let servingShare: Bool? = supportsReview ? !invite.contains("serverprivate") : nil
+      let existingShare = heldRow.map { fakeSharingState(for: $0.remote).localShare } ?? true
+      let initialLocalShare = supportsReview ? existingShare : false
+      if supportsReview {
+        preparedInvites.withLock { _ = $0.insert(invite) }
+      }
+      return .prepared(
+        prepared: fakePreparedPairing(
+          hostname: "workstation",
+          displayName: displayName,
+          fingerprint: Self.fingerprint,
+          supportsReview: supportsReview,
+          networkReadAllowed: networkReadAllowed,
+          servingShare: servingShare,
+          retainedIdentity: retainedIdentity,
+          initialLocalShare: initialLocalShare))
     }
 
     /// Pairs with the Server `invite` is from, as a window's `confirmPairing` asks, which turns that window toward it.
-    func pair(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome {
+    func pair(
+      invite: String, remoteName: String, deviceName: String, reviewedSharing: Bool?
+    ) async -> PairingOutcome {
       try? await Task.sleep(for: .milliseconds(300))
       if invite.contains("dead") {
         return .failed(message: "Invite has expired", again: .scanAgain)
@@ -1294,9 +2295,25 @@
         return .remoteNameRefused(
           message: "A remote's name must contain non-whitespace characters without outer whitespace")
       }
+      let wasPrepared = preparedInvites.withLock { $0.remove(invite) != nil }
       held.withLock { held in
         held.removeAll { $0.fingerprint == Self.fingerprint }
         held.append(Self.workstation(named: remoteName))
+      }
+      if reviewedSharing == false {
+        fakeSharing.withLock { state in
+          var entry = state[Self.fingerprint] ?? FakeSharingState()
+          entry.localShare = false
+          entry.pendingWithdrawal = false
+          state[Self.fingerprint] = entry
+        }
+      } else if reviewedSharing == true && wasPrepared {
+        fakeSharing.withLock { state in
+          var entry = state[Self.fingerprint] ?? FakeSharingState()
+          entry.localShare = true
+          entry.pendingWithdrawal = false
+          state[Self.fingerprint] = entry
+        }
       }
       relayed.withLock { $0 = invite.contains("relay") ? [remoteName] : [] }
       turn(remoteName)
@@ -1377,6 +2394,98 @@
         throw .Gone(message: "This phone is no longer paired with that server")
       }
       forget(row, removedThere: false)
+    }
+
+    private struct FakeSharingState: Sendable {
+      var localShare = false
+      var remoteShare = true
+      var pendingWithdrawal = false
+    }
+
+    private let fakeSharing = Mutex<[String: FakeSharingState]>([:])
+
+    private func fakeSharingState(for remote: String) -> FakeSharingState {
+      fakeSharing.withLock { $0[remote] ?? FakeSharingState() }
+    }
+
+    private func networkSharingInfo(for row: ServerRow, accessSummary: String?) -> NetworkSharingInfo {
+      let paused = accessSummary == "Paused"
+      let needsUpdate = scenario == .releases && row.name == "homelab"
+      let state = fakeSharingState(for: row.remote)
+      let networkReadAllowed = !paused && accessSummary != "Observe" && !needsUpdate
+      return fakeNetworkSharingInfo(
+        name: row.name,
+        paused: paused,
+        needsUpdate: needsUpdate,
+        networkReadAllowed: networkReadAllowed,
+        localShare: state.localShare,
+        remoteShare: state.remoteShare,
+        pendingWithdrawal: state.pendingWithdrawal)
+    }
+
+    public func reviewNetworkSharingExpansion(_ remotes: [String]) -> NetworkSharingExpansionReview {
+      let current = currentServers().remotes
+      let isBulk = remotes.count > 1
+      var eligibleNames: [String] = []
+      var eligibleRemotes: [String] = []
+      var excluded: [String] = []
+      for key in remotes {
+        guard let row = current.first(where: { $0.remote == key || $0.name == key }) else { continue }
+        guard !eligibleRemotes.contains(row.remote) else { continue }
+        if row.networkSharing.localShare {
+          if isBulk { excluded.append("\(row.name) (already sharing)") }
+          continue
+        }
+        if !row.networkSharing.canEnable {
+          excluded.append("\(row.name) (update required)")
+          continue
+        }
+        if isBulk && !row.networkSharing.eligibleForBulkEnable {
+          excluded.append("\(row.name) (paused)")
+          continue
+        }
+        eligibleNames.append(row.name)
+        eligibleRemotes.append(row.remote)
+      }
+      return fakeNetworkSharingExpansionReview(
+        eligibleNames: eligibleNames,
+        eligibleRemotes: eligibleRemotes,
+        excludedReasons: excluded)
+    }
+
+    public func setNetworkSharing(_ remote: String, share: Bool) async throws(ActError) {
+      let current = currentServers().remotes
+      guard let row = current.first(where: { $0.remote == remote || $0.name == remote }) else {
+        throw .Gone(message: "This phone is no longer paired with that server")
+      }
+      let isOffline = scenario == .offline || (scenario == .unreachable && row.name == "homelab")
+      fakeSharing.withLock { state in
+        var entry = state[row.remote] ?? FakeSharingState()
+        let changed = entry.localShare != share
+        entry.localShare = share
+        entry.pendingWithdrawal = !share && changed && isOffline
+        state[row.remote] = entry
+      }
+      tellServers()
+    }
+
+    public func setNetworkSharingBulk(_ remotes: [String], share: Bool) async throws(ActError) {
+      let current = currentServers().remotes
+      var seen: Set<String> = []
+      for key in remotes {
+        guard let row = current.first(where: { $0.remote == key || $0.name == key }) else { continue }
+        guard seen.insert(row.remote).inserted else { continue }
+        let apply = share ? row.networkSharing.eligibleForBulkEnable : row.networkSharing.localShare
+        guard apply else { continue }
+        let isOffline = scenario == .offline || (scenario == .unreachable && row.name == "homelab")
+        fakeSharing.withLock { state in
+          var entry = state[row.remote] ?? FakeSharingState()
+          entry.localShare = share
+          entry.pendingWithdrawal = !share && isOffline
+          state[row.remote] = entry
+        }
+      }
+      tellServers()
     }
 
     /// Forgets the Remote `row`, as its Pairing ended, by this phone's user removing it or, where `removedThere`, by
@@ -1463,9 +2572,21 @@
         redactedHistoryCopy: "Shaman connectivity history (redacted)\n\(copyBody)")
     }
 
-    private static func workstation(named name: String) -> ServerRow {
-      ServerRow(
-        remote: fingerprint, name: name, fingerprint: fingerprint, access: "Full", accessRemedy: nil,
+    private static func defaultNetworkSharing(named name: String) -> NetworkSharingInfo {
+      fakeNetworkSharingInfo(
+        name: name,
+        paused: false,
+        needsUpdate: false,
+        networkReadAllowed: true,
+        localShare: false,
+        remoteShare: true,
+        pendingWithdrawal: false)
+    }
+
+    private static func workstation(named name: String, fingerprint customFingerprint: String? = nil) -> ServerRow {
+      let fp = customFingerprint ?? Self.fingerprint
+      return ServerRow(
+        remote: fp, name: name, fingerprint: fp, access: "Full", accessRemedy: nil,
         checking: false, wrongPinNote: nil, connection: defaultConnection(),
         ways: [
           WayRow(address: "192.168.1.20:7791", state: .answering, words: "answering", login: nil),
@@ -1473,7 +2594,8 @@
         ], removal: removal(of: name),
         identityAlgorithm: "ML-DSA-87",
         identityStorageClaim: "This machine reports keeping its key in hardware.",
-        identityUnknown: false)
+        identityUnknown: false,
+        networkSharing: defaultNetworkSharing(named: name))
     }
 
     /// What removing the Remote `name` asks, as the core says it.
@@ -1491,7 +2613,8 @@
       removal: removal(of: "scratch"),
       identityAlgorithm: "P-256 with ML-DSA-65",
       identityStorageClaim: "This machine reports splitting its key between hardware and software.",
-      identityUnknown: false)
+      identityUnknown: false,
+      networkSharing: defaultNetworkSharing(named: "scratch"))
 
     private static let laptop = ServerRow(
       remote: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", name: "laptop",
@@ -1501,7 +2624,8 @@
       removal: removal(of: "laptop"),
       identityAlgorithm: "ML-DSA-87",
       identityStorageClaim: "This machine reports keeping its key in hardware.",
-      identityUnknown: false)
+      identityUnknown: false,
+      networkSharing: defaultNetworkSharing(named: "laptop"))
 
     private static let homelab = ServerRow(
       remote: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", name: "homelab",
@@ -1511,7 +2635,8 @@
       removal: removal(of: "homelab"),
       identityAlgorithm: "ML-DSA-87",
       identityStorageClaim: "This machine reports keeping its key in software.",
-      identityUnknown: false)
+      identityUnknown: false,
+      networkSharing: defaultNetworkSharing(named: "homelab"))
 
     private static func device(in scenario: Scenario) -> ThisDevice {
       let note =

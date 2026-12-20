@@ -449,10 +449,11 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 44 (29 Fixed + 4 pure Numeric + 5 hybrid Numeric +
+    // Total non-Providers listed Settings offered to Desktop: 45 (30 Fixed + 4 pure Numeric + 5 hybrid Numeric +
     // serving.bindAddress + 3 TextList + 1 Text + 1 AgentSelection, including worktree.newForIssues, visuals.display,
-    // visuals.previewBrowser, serving.udpPort, serving.hostnames, serving.discovery, and interactive_pairing).
-    assert_eq!(all_seen.len(), 44);
+    // visuals.previewBrowser, serving.udpPort, serving.hostnames, serving.discovery, networkMap.tailscale, and
+    // interactive_pairing).
+    assert_eq!(all_seen.len(), 45);
 
     // All Fixed Server and Desktop visual Settings plus the 4 pure Numeric, 5 hybrid Numeric, serving.bindAddress,
     // 3 TextList, and AgentSelection Open Settings are present.
@@ -5152,7 +5153,7 @@ fn all_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicate
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 52);
+    assert_eq!(expected_in_scope.len(), 53);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
@@ -5867,6 +5868,7 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
         capabilities: Some(Vec::new()),
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
 
@@ -6163,6 +6165,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
 
@@ -6217,6 +6220,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
                     path: Some(ServingPathKind::DirectTcp),
                     reason: RemoteDiagnosticReason::UdpDidNotAnswer,
                     repeat_count: 2,
+                    ..Default::default()
                 }],
                 redacted_history_copy: String::new(),
             });

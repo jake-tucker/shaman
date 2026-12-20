@@ -1487,6 +1487,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     }]))
     .unwrap();
     key(&mut app, KeyCode::Up);

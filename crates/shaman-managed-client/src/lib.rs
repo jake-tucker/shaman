@@ -28,12 +28,12 @@ use crate::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
         CreateSessionRequest, Health, InterruptOutcome, InvitePreview, IssueInviteRequest,
         IssuedInvite, LifecycleState, ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, Peer,
-        Prompt, PromptId, RedeemInviteRequest, Relay, RelayListing, RelayLogin, RelayMachines,
-        RelayRemoval, Remote, RemoteHealth, RemoteRemoval, ResolveWorkspaceRequest,
-        RuntimeDescriptor, SessionApprovalPosture, SessionId, SessionListItem, SessionSnapshot,
-        SessionSummary, SettingMutation, SettingsSnapshot, ShutdownReason, SkillCatalog,
-        SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
-        ViewSessionRequest, WorkspaceId, WorkspaceListing,
+        PrepareInviteRequest, PreparedInvite, Prompt, PromptId, RedeemInviteRequest, Relay,
+        RelayListing, RelayLogin, RelayMachines, RelayRemoval, Remote, RemoteHealth, RemoteRemoval,
+        ResolveWorkspaceRequest, RuntimeDescriptor, SessionApprovalPosture, SessionId,
+        SessionListItem, SessionSnapshot, SessionSummary, SettingMutation, SettingsSnapshot,
+        ShutdownReason, SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
+        UpdateApprovalPostureRequest, ViewSessionRequest, WorkspaceId, WorkspaceListing,
     },
 };
 
@@ -52,7 +52,10 @@ mod recovery;
 pub mod temporary;
 pub mod update_leftovers;
 
-pub use administration::{Administration, InteractiveDesktopStream, InteractiveLaptopStream};
+pub use administration::{
+    Administration, InteractiveDesktopStream, InteractiveLaptopStream, LocalConnectivityEvent,
+    LocalConnectivityStream,
+};
 pub use handover::{LaunchedServer, ReplacementStop, ask_replacement_stop, launch_server};
 pub use keeper::{
     KeeperTimings, WSL_KEEP_MANUAL_STOP_EXIT_CODE, WslKeepOutcome, keep_server, keep_wsl_server,
@@ -841,6 +844,10 @@ impl ManagedClient {
         self.administration().preview_invite(invite.into()).await
     }
 
+    pub async fn prepare_invite(&self, request: PrepareInviteRequest) -> Result<PreparedInvite> {
+        self.administration().prepare_invite(request).await
+    }
+
     pub async fn redeem_invite(&self, request: RedeemInviteRequest) -> Result<Remote> {
         self.administration().redeem_invite(request).await
     }
@@ -869,6 +876,22 @@ impl ManagedClient {
         request: &crate::protocol::UpdatePeerRequest,
     ) -> Result<Peer> {
         self.administration().update_peer(peer_id, request).await
+    }
+
+    pub async fn set_peer_network_sharing(&self, peer_id: &str, share: bool) -> Result<Peer> {
+        self.administration()
+            .set_peer_network_sharing(peer_id, share)
+            .await
+    }
+
+    pub async fn set_remote_network_sharing(
+        &self,
+        name: &str,
+        share: bool,
+    ) -> Result<crate::protocol::Remote> {
+        self.administration()
+            .set_remote_network_sharing(name, share)
+            .await
     }
 
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {

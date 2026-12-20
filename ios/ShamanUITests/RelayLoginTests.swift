@@ -197,6 +197,8 @@ final class RelayLoginTests: XCTestCase {
     XCTAssertTrue(app.buttons["confirm.way.3.login"].exists, "the way offers the login")
     attach("A relay way needing a login beside direct ways")
 
+    app.scrolled(to: app.buttons["confirm.continue"]).tap()
+    XCTAssertTrue(app.scrolled(to: app.buttons["confirm.pair"]).waitForExistence(timeout: 10))
     app.scrolled(to: app.buttons["confirm.pair"]).tap()
     XCTAssertTrue(app.buttons["home.servers"].waitForExistence(timeout: 15), "paired by a direct way, no login asked")
     app.buttons["home.servers"].tap()
@@ -214,7 +216,7 @@ final class RelayLoginTests: XCTestCase {
     XCTAssertTrue(app.buttons["confirm.way.0.login"].exists, "the way offers the login")
     attach("A relay way needing a login on the confirmation screen")
 
-    app.scrolled(to: app.buttons["confirm.pair"]).tap()
+    app.scrolled(to: app.buttons["confirm.continue"]).tap()
     let failure = app.staticTexts["confirm.failure"]
     XCTAssertTrue(failure.waitForExistence(timeout: 10))
     XCTAssertTrue(failure.label.contains("pairing goes on by itself"), failure.label)
@@ -228,7 +230,9 @@ final class RelayLoginTests: XCTestCase {
     XCTAssertTrue(app.staticTexts["login.code"].waitForExistence(timeout: 10))
     XCTAssertTrue(gone(app.staticTexts["login.code"]), "the login's sheet closes itself once confirmed")
 
-    // Logged in, the same Invite pairs by itself and the app lands on the listing.
+    // Logged in, preparation runs by itself and presents the authenticated review before commit.
+    XCTAssertTrue(app.scrolled(to: app.buttons["confirm.pair"]).waitForExistence(timeout: 15))
+    app.scrolled(to: app.buttons["confirm.pair"]).tap()
     XCTAssertTrue(app.buttons["home.servers"].waitForExistence(timeout: 15), "paired, the listing stands")
   }
 

@@ -400,6 +400,7 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .expect("list remotes");
     application

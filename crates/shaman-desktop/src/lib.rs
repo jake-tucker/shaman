@@ -50,6 +50,7 @@ mod menu_bar;
 mod mermaid;
 mod metrics;
 mod model;
+mod network_map;
 mod notice_strip;
 mod notifications;
 mod onboarding;

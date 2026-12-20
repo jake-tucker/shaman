@@ -85,6 +85,7 @@ impl ClientModel {
         // but what is listed of them.
         if let ManagedEvent::Peers(peers) = event {
             self.peers.clone_from(peers);
+            self.peers_heard = true;
             return Applied::default();
         }
         if let ManagedEvent::OwnFingerprint(fingerprint) = event {

@@ -504,30 +504,65 @@ pub(super) fn grant_editor_lines(
     let about = GrantRow::ALL[editor.focus.index()]
         .words(editor.draft)
         .about;
-    let mut said = editor.draft.warning().map_or_else(Vec::new, |warning| {
-        wrapped_lines(warning, width, theme.feedback.warning)
-    });
-    if let Some(refusal) = editor.refusal {
-        said.extend(wrapped_lines(refusal, width, theme.feedback.error));
-    }
+    let enter_hint = if editor.network_read_review_armed {
+        "Enter confirm"
+    } else if editor.network_read_review.is_some() {
+        "Enter review"
+    } else if whose.is_some() {
+        "Enter save"
+    } else {
+        "Enter keep"
+    };
     let keys = if editor.saving {
         vec![Line::styled("Saving…", theme.text.subdued)]
     } else {
         key_lines(
-            &[
-                "↑↓ move",
-                "←→ or Space change",
-                if whose.is_some() {
-                    "Enter save"
-                } else {
-                    "Enter keep"
-                },
-                "Esc cancel",
-            ],
+            &["↑↓ move", "←→ or Space change", enter_hint, "Esc cancel"],
             width,
             theme.text.subdued,
         )
     };
+    let mut said = Vec::new();
+    if let Some(review) = editor.network_read_review {
+        said.extend(wrapped_lines(
+            review.heading,
+            width,
+            theme.text.primary.add_modifier(Modifier::BOLD),
+        ));
+        said.extend(wrapped_lines(review.explanation, width, theme.text.subdued));
+        let eligible_summary = shaman_client_model::paired_peers::eligible_relationships_summary(
+            state.model.peers(),
+            state.connect_overlay.remotes(),
+        );
+        let eligible_lines = wrapped_lines(&eligible_summary, width, theme.text.primary);
+        let disclosure_lines = wrapped_lines(review.disclosure_note, width, theme.text.subdued);
+        let armed_lines = if editor.network_read_review_armed {
+            wrapped_lines(
+                "Press Enter again to confirm granting network read access.",
+                width,
+                theme.feedback.warning,
+            )
+        } else {
+            Vec::new()
+        };
+        if said.len()
+            + eligible_lines.len()
+            + disclosure_lines.len()
+            + armed_lines.len()
+            + keys.len()
+            <= height
+        {
+            said.extend(eligible_lines);
+        }
+        said.extend(disclosure_lines);
+        said.extend(armed_lines);
+    }
+    if let Some(warning) = editor.draft.warning() {
+        said.extend(wrapped_lines(warning, width, theme.feedback.warning));
+    }
+    if let Some(refusal) = editor.refusal {
+        said.extend(wrapped_lines(refusal, width, theme.feedback.error));
+    }
     let mut around = [
         Part {
             gives_way: 1,

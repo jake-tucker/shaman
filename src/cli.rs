@@ -566,7 +566,13 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
                     say(&mut err, &format!("Warning: {}", warning.message()));
                 }
             }
-            print_invite(&offered, arguments.json, pre_disclosure, &mut out, &mut err)
+            let status = print_invite(&offered, arguments.json, pre_disclosure, &mut out, &mut err);
+            if status == SUCCESS
+                && let Some(note) = arguments.grant.unreviewed_preset_note()
+            {
+                say(&mut err, note);
+            }
+            status
         }
         Ok(refused) => invite_refused(&refused, &mut err),
         Err(error) => failed(&error, &mut err),
@@ -1512,6 +1518,7 @@ mod tests {
                     "usage:read",
                     "forge:read",
                     "forge:write",
+                    "network:read",
                 ],
                 "posture_ceiling": "routine",
             })
@@ -1888,6 +1895,7 @@ mod tests {
             opens_network_listener: true,
             udp_listener: crate::protocol::UdpBindStatus::Off,
             forwarding_warnings: Vec::new(),
+            local_discovery: crate::protocol::LocalDiscoverySnapshot::default(),
         };
         let (mut out3, mut err3) = (Vec::new(), Vec::new());
         let pre = disclose_before_invite(&starting_off_with_network_listener, &mut err3);
@@ -1926,6 +1934,7 @@ mod tests {
             opens_network_listener: false,
             udp_listener: crate::protocol::UdpBindStatus::Off,
             forwarding_warnings: Vec::new(),
+            local_discovery: crate::protocol::LocalDiscoverySnapshot::default(),
         };
         let (mut out4, mut err4) = (Vec::new(), Vec::new());
         let pre4 = disclose_before_invite(&listener_opted_out, &mut err4);
@@ -1982,6 +1991,7 @@ mod tests {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         };
         remote.hear_grant(Some(PeerGrantPreset::Operate.grant()));
 

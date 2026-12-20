@@ -632,7 +632,44 @@ impl ClientPaths {
         response.is_some_and(|(owner, at)| at >= start && self.has_live_leg(owner))
     }
 
-    fn has_live_leg(&self, owner: RouteOwner) -> bool {
+    pub(crate) fn backup_observations(
+        &self,
+        quic: &noq::Connection,
+    ) -> Vec<shaman_pairing::CustomBackupObservation> {
+        let observed = self.handle.observed.borrow().clone();
+        observed
+            .backups
+            .into_iter()
+            .filter_map(|backup| {
+                let (kind, local_relay_udp, live_leg) = if backup.owner.is_relay() {
+                    let local_udp = self.local_udp_for(backup.owner);
+                    (
+                        shaman_pairing::CarrierKind::Http3Relay,
+                        local_udp,
+                        local_udp.is_some(),
+                    )
+                } else {
+                    (shaman_pairing::CarrierKind::Http3DirectQuic, None, true)
+                };
+                if backup.owner.is_relay() && !live_leg {
+                    return None;
+                }
+                let smoothed_rtt = quic
+                    .path_stats(backup.path_id)
+                    .and_then(|s| s.smoothed_rtt.zip(s.rtt_sample_at));
+                Some(shaman_pairing::CustomBackupObservation {
+                    route_id: backup.route_id,
+                    kind,
+                    local_relay_udp,
+                    state: backup.state,
+                    last_validation_at: backup.last_validation_at,
+                    smoothed_rtt,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_live_leg(&self, owner: RouteOwner) -> bool {
         self.live_carrier(owner).is_some()
     }
 

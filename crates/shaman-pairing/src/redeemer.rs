@@ -39,15 +39,16 @@ use super::{
     Behind, BoxError, DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectIpOffer,
     EnrollmentPhase, EnrollmentRequest, EnrollmentResponse, FORWARDED_AUTHOR_PROOF_HEADER,
     FORWARDED_PEER_HEADER, GivenRelays, HostResolver, HostnameKey, Identity, IdentityMaterial,
-    IpProvenance, Keepalive, OsHostResolver, PAIRING_ANSWER_BUDGET, PAIRING_UPDATES_PATH,
+    IpProvenance, Keepalive, NetworkSharingSyncRequest, NetworkSharingSyncResponse, OsHostResolver,
+    PAIRING_ANSWER_BUDGET, PAIRING_NETWORK_SHARING_PATH, PAIRING_UPDATES_PATH,
     PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol,
     PairingUpdate, PairingUpdateStream, PairingUpdateStreamError, ParsedInvite, RelayWays,
     STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays, ToldOffer, TransportSupport,
     WslTransport, author_header,
     client::{
-        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
-        DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
-        PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
+        Answer, AnswerBody, Answered, AttemptFailures, Carrier, CheckedConnection,
+        DeliveryDecision, DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient,
+        PinnedTls, PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
         dial_enrollment_staged, first_answer, first_answer_staged_for_health,
         first_answer_staged_with_policy, next_observation,
     },
@@ -65,9 +66,13 @@ use super::{
     validate_pairing_update, validate_remote_name, way_to_default_staged_way, write_private_json,
 };
 use crate::protocol::{
-    AUTHOR_HEADER, Author, IdentityAlgorithmTag, IdentityStrategyTag, PeerCapability, PeerGrant,
-    RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, SavedIdentityDetails,
-    SessionError, SessionErrorCode, SessionTimestamp, Way,
+    AUTHOR_HEADER, Author, DisclosedConnectionDetail, DisclosedConnectionDetailRequest,
+    IdentityAlgorithmTag, IdentityStrategyTag, NETWORK_SHARING_SINCE,
+    NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
+    NetworkSharingState, NetworkTopologyEvent, NetworkTopologySnapshot,
+    PAIRING_SHARING_REVIEW_SINCE, PeerCapability, PeerGrant, PeerGrantPreset, PrepareInviteRequest,
+    PreparedInvite, RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus,
+    SavedIdentityDetails, SessionError, SessionErrorCode, SessionTimestamp, StatedGrant, Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.
@@ -233,6 +238,60 @@ pub struct Redemption {
     /// taking its name where it asks for it, rather than standing beside
     /// them: a thin Client holds one Remote for each Server.
     pub replacing: bool,
+    /// Explicitly reviewed local network sharing choice for this pairing
+    /// (`Some(true)` = owner reviewed and agreed to share, `Some(false)` =
+    /// owner reviewed and declined sharing, `None` = unreviewed flow that
+    /// stays private for fresh pairings and preserves existing local choice
+    /// on retained re-pairing). Clamped to private whenever the serving server
+    /// does not support network sharing (#1274, #1294).
+    pub reviewed_network_sharing: Option<bool>,
+    /// Whether the redeemer explicitly completed authenticated `Prepare` and
+    /// reviewed proposed access and sharing choices before commit (#1292).
+    pub network_sharing_reviewed: bool,
+    /// Serving Server's `serving_share` observed during `Prepare`, echoed on
+    /// `Commit` so mutual agreement confirms only if it did not change (#1292).
+    pub acked_serving_share: Option<bool>,
+}
+
+/// Computes the persisted [`NetworkSharingState`] for a newly committed or
+/// re-enrolled pairing, applying an explicitly reviewed choice only when the
+/// serving server supports reviewed network sharing during pairing, and
+/// preserving retained local choices unless explicitly changed (#1274, #1292,
+/// #1294).
+fn apply_redemption_sharing(
+    base: Option<NetworkSharingState>,
+    reviewed: Option<bool>,
+    server_protocol_version: u32,
+) -> NetworkSharingState {
+    let supports_sharing = server_protocol_version >= NETWORK_SHARING_SINCE;
+    let supports_review = server_protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
+    if !supports_sharing {
+        let mut state = NetworkSharingState::default();
+        state.mark_remote_supported(false);
+        return state;
+    }
+    match base {
+        Some(existing) => {
+            // Retained identity: preserve existing local choice unless
+            // explicitly changed in review. When the server lacks pairing-time
+            // review support, never expand a previously private retained choice
+            // from pairing defaults.
+            let applied = match reviewed {
+                Some(true) if !existing.local_share && !supports_review => None,
+                other => other,
+            };
+            existing.for_reenrollment(applied)
+        }
+        None => {
+            // Fresh pairing: only enable sharing when reviewed AND the server
+            // supports pairing-time sharing review (#1274, #1292).
+            if supports_review {
+                NetworkSharingState::default().for_reenrollment(reviewed)
+            } else {
+                NetworkSharingState::default()
+            }
+        }
+    }
 }
 
 /// Shared default Phase 1 Check connectivity concurrency limit for direct
@@ -409,6 +468,18 @@ pub struct StoredMadeOffer {
     /// Whether this Server's user withdrew it, for the Remote to hear of next.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// Independently chosen reverse grant for this pair-back offer (`None` for
+    /// legacy/unreviewed offers, which default to `Operate.unreviewed_grant()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<StatedGrant>,
+    /// Independently chosen reverse local sharing preference (`None` for
+    /// legacy/unreviewed offers, which stay private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// Whether the reverse choices were explicitly reviewed when the offer was
+    /// made (`false` for legacy offers, keeping them private across upgrades).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed: bool,
 }
 
 /// The redeeming side of Pairing: what redeems Invites, and owns the Remotes
@@ -545,12 +616,13 @@ pub struct Redeemer {
     /// expiry while backgrounded without closing primary connections.
     backgrounded: Arc<crate::KeepalivePause>,
     /// Bounded memory-only redacted connectivity history (15 min TTL, 32 per
-    /// remote, 512 total; ADR-0124, #1190). Cleared on removal or identity
-    /// replacement.
+    /// remote, 512 total; ADR-0124, #1190, #1281). Cleared on removal or
+    /// identity replacement.
     connectivity_history: Arc<StdMutex<shaman_protocol::ConnectivityHistory>>,
-    /// Monotonic process epoch start used to stamp connectivity history
-    /// entries without exposing wall-clock dates.
-    history_epoch_start: std::time::Instant,
+    /// Injectable monotonic millisecond clock used to stamp and expire
+    /// connectivity history entries without exposing wall-clock dates or
+    /// sleeping in tests (`#1281`).
+    history_clock: Arc<StdMutex<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     /// Monotonic timestamp of the latest explicit `Check connectivity`
     /// completion per pairing, expired automatically on network, pairing, or
     /// way changes (ADR-0124, #1190).
@@ -653,7 +725,12 @@ impl Redeemer {
             low_data_mode: Arc::default(),
             backgrounded: Arc::default(),
             connectivity_history: Arc::default(),
-            history_epoch_start: std::time::Instant::now(),
+            history_clock: {
+                let epoch = std::time::Instant::now();
+                let default_clock: Arc<dyn Fn() -> u64 + Send + Sync> =
+                    Arc::new(move || epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                Arc::new(StdMutex::new(default_clock))
+            },
             last_check_completed_at: Arc::default(),
             last_diagnostic_reason: Arc::default(),
             connectivity_changes: Arc::new(watch::channel(0).0),
@@ -948,15 +1025,17 @@ impl Redeemer {
         next
     }
 
-    /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
-    /// wake), advancing the network generation fence, cancelling in-flight
-    /// background direct upgrade dials, evicting all memory-only LAN discovery
-    /// candidates, clearing ephemeral standing LAN carriers for future
-    /// requests, and returning the new network generation.
-    pub fn note_network_change(&self) -> u64 {
+    /// Records a partial interface change where at least one unrelated
+    /// interface survived unchanged (`#1286`): runs the exact same transport
+    /// recovery as [`Self::note_network_change`] (advancing
+    /// `network_generation`, resetting UDP suppression, clearing standing LAN
+    /// carriers, cancelling in-flight direct retries, expiring check results,
+    /// and recording `PathChanged`) WITHOUT wiping unaffected interfaces in
+    /// `lan_discovery_cache` (callers evict only removed/changed interfaces
+    /// via [`Self::on_interface_removed`]).
+    pub fn note_partial_interface_change(&self) -> u64 {
         let next = self.advance_network_generation();
         self.udp_suppression.on_network_change(next);
-        let _ = self.lan_discovery_cache.on_network_change();
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
         self.expire_check_results(None);
@@ -968,14 +1047,52 @@ impl Redeemer {
                 shaman_protocol::RemoteDiagnosticReason::NetworkChanged,
             );
         }
+        // Invalidate pre-roam check and unconfirmed backup validation evidence
+        // even on partial interface loss (e.g. Wi-Fi lost while Ethernet stays
+        // up) while keeping saved pairings and unaffected LAN interfaces (#1280).
+        self.invalidate_active_client_evidence(std::time::Instant::now());
+        next
+    }
+
+    fn invalidate_active_client_evidence(&self, now: std::time::Instant) {
+        let active_clients: Vec<Arc<PairingHttpClient>> = {
+            let clients = self
+                .remote_clients
+                .lock()
+                .expect("remote_clients lock is not poisoned");
+            clients.values().filter_map(Weak::upgrade).collect()
+        };
+        for client in active_clients {
+            client.invalidate_route_evidence_at(now);
+        }
+        self.last_diagnostic_reason
+            .lock()
+            .expect("last diagnostic reason lock is not poisoned")
+            .clear();
+        self.connectivity_changes
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
+    /// wake), advancing the network generation fence, cancelling in-flight
+    /// background direct upgrade dials, evicting all memory-only LAN discovery
+    /// candidates, clearing ephemeral standing LAN carriers for future
+    /// requests, invalidating pre-roam check and backup validation evidence
+    /// while preserving saved pairings and confirmed survivors, and returning
+    /// the new network generation.
+    pub fn note_network_change(&self) -> u64 {
+        let next = self.note_partial_interface_change();
+        let _ = self.lan_discovery_cache.on_network_change();
         next
     }
 
     /// Records a system wake event: advances the network generation fence,
     /// cancelling in-flight background direct upgrade dials, evicting all
     /// memory-only LAN discovery candidates (even if IP addresses stayed the
-    /// same), clearing ephemeral standing LAN carriers, and bumping the browse
-    /// generation to fence stale callbacks.
+    /// same), clearing ephemeral standing LAN carriers, invalidating pre-wake
+    /// check and backup validation evidence while preserving saved pairings
+    /// and confirmed survivors, and bumping the browse generation to fence
+    /// stale callbacks.
     pub fn note_system_wake(&self) -> (u64, u64) {
         let net_gen = self.advance_network_generation();
         self.udp_suppression.on_network_change(net_gen);
@@ -983,17 +1100,53 @@ impl Redeemer {
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
         self.expire_check_results(None);
-        // A same-address wake need not change scene or network availability.
-        self.connectivity_changes
-            .send_modify(|seq| *seq = seq.wrapping_add(1));
+        // A same-address wake need not change scene or network availability,
+        // but pre-wake route/backup evidence must be invalidated immediately.
+        self.invalidate_active_client_evidence(std::time::Instant::now());
         (net_gen, browse_gen)
     }
 
-    fn history_now_ms(&self) -> u64 {
-        self.history_epoch_start
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64
+    /// Returns the current monotonic millisecond timestamp for connectivity
+    /// history (`#1281`).
+    pub fn history_now_ms(&self) -> u64 {
+        let clock = self
+            .history_clock
+            .lock()
+            .expect("history_clock lock is not poisoned")
+            .clone();
+        clock()
+    }
+
+    /// Overrides the monotonic millisecond clock used for connectivity history
+    /// so tests can verify 15-minute expiry deterministically without sleeping
+    /// (`#1281`).
+    pub fn set_history_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self
+            .history_clock
+            .lock()
+            .expect("history_clock lock is not poisoned") = clock;
+    }
+
+    /// Returns the shared bounded connectivity history store so incoming peer
+    /// activity shares the same 512-event global cap and clearing lifecycle
+    /// (`#1281`).
+    pub fn shared_connectivity_history(
+        &self,
+    ) -> Arc<StdMutex<shaman_protocol::ConnectivityHistory>> {
+        Arc::clone(&self.connectivity_history)
+    }
+
+    /// Returns a cloneable monotonic clock handle sharing this `Redeemer`'s
+    /// injectable history clock (`#1281`).
+    pub fn shared_history_clock(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let slot = Arc::clone(&self.history_clock);
+        Arc::new(move || {
+            let clock = slot
+                .lock()
+                .expect("history_clock lock is not poisoned")
+                .clone();
+            clock()
+        })
     }
 
     /// Subscribes to passive connectivity-detail changes (transport
@@ -1003,20 +1156,20 @@ impl Redeemer {
         self.connectivity_changes.subscribe()
     }
 
-    /// Records one significant redacted connectivity transition in memory
-    /// (15 min TTL, 32/remote, 512 total; ADR-0124, #1190).
-    pub fn note_connectivity_transition(
+    /// Records one structured redacted connectivity event in memory (15 min
+    /// TTL, 32/remote, 512 total; ADR-0124, #1190, #1281).
+    pub fn note_connectivity_event(
         &self,
         remote_name: &str,
-        transition: shaman_protocol::ConnectivityTransitionKind,
-        path: Option<shaman_protocol::ServingPathKind>,
-        reason: shaman_protocol::RemoteDiagnosticReason,
+        event: shaman_protocol::ConnectivityHistoryEvent,
     ) {
+        let transition = event.transition;
+        let reason = event.reason;
         let now_ms = self.history_now_ms();
         self.connectivity_history
             .lock()
             .expect("connectivity history lock is not poisoned")
-            .record(remote_name, transition, path, reason, now_ms);
+            .record_event(remote_name, event, now_ms);
         if let Ok(stored) = self.stored_remote(remote_name) {
             let mut reasons = self
                 .last_diagnostic_reason
@@ -1034,6 +1187,23 @@ impl Redeemer {
         }
         self.connectivity_changes
             .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    /// Records one significant redacted connectivity transition in memory
+    /// (15 min TTL, 32/remote, 512 total; ADR-0124, #1190).
+    pub fn note_connectivity_transition(
+        &self,
+        remote_name: &str,
+        transition: shaman_protocol::ConnectivityTransitionKind,
+        path: Option<shaman_protocol::ServingPathKind>,
+        reason: shaman_protocol::RemoteDiagnosticReason,
+    ) {
+        self.note_connectivity_event(
+            remote_name,
+            shaman_protocol::ConnectivityHistoryEvent::outgoing(transition)
+                .with_path(path)
+                .with_reason(reason),
+        );
     }
 
     /// Records that an explicit `Check connectivity` completed for `remote_name`.
@@ -1178,6 +1348,250 @@ impl Redeemer {
             .collect()
     }
 
+    /// Passively reads a coherent snapshot of this observer's accepted, current
+    /// per-interface local discovery groups without initiating discovery,
+    /// prompts, probes, or dials (`#1286`).
+    pub fn local_discovery_snapshot(&self) -> shaman_protocol::LocalDiscoverySnapshot {
+        self.local_discovery_snapshot_at(tokio::time::Instant::now())
+    }
+
+    /// Like [`Self::local_discovery_snapshot`], using an explicit timestamp for
+    /// deterministic expiry and age tests.
+    pub fn local_discovery_snapshot_at(
+        &self,
+        now: tokio::time::Instant,
+    ) -> shaman_protocol::LocalDiscoverySnapshot {
+        self.lan_discovery_cache
+            .snapshot_at(&self.direct_proxies, now)
+    }
+
+    /// Records OS local-network permission denial separately from user policy
+    /// so wake/network-change retries can recover automatically when permission
+    /// is granted (`#1286`).
+    pub fn set_lan_discovery_os_permission_denied(&self, denied: bool) -> (u64, usize) {
+        let result = self.lan_discovery_cache.set_os_permission_denied(denied);
+        if denied {
+            self.clear_all_standing_lan_carriers();
+        }
+        result
+    }
+
+    /// Passively reads all currently live outgoing authenticated connections
+    /// across every paired Remote (standing and draining alike, until actual
+    /// closure) without initiating any network I/O or prolonging any carrier
+    /// (`#1278`).
+    pub fn live_outgoing_connections(&self) -> Vec<shaman_protocol::LiveConnectionRecord> {
+        self.live_outgoing_connections_at(std::time::Instant::now())
+    }
+
+    /// Like [`Self::live_outgoing_connections`], also returning each live
+    /// connection's current actual remote socket address for local passive
+    /// Tailscale correlation (`#1288`).
+    pub fn live_outgoing_connections_with_sockets(
+        &self,
+    ) -> Vec<shaman_protocol::LiveConnectionWithSocket> {
+        self.live_outgoing_connections_with_sockets_at(std::time::Instant::now())
+    }
+
+    /// Like [`Self::live_outgoing_connections`], using an explicit timestamp
+    /// for deterministic injected-clock tests (`#1280`).
+    pub fn live_outgoing_connections_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<shaman_protocol::LiveConnectionRecord> {
+        self.live_outgoing_connections_with_sockets_at(now)
+            .into_iter()
+            .map(|entry| entry.record)
+            .collect()
+    }
+
+    pub fn live_outgoing_connections_with_sockets_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<shaman_protocol::LiveConnectionWithSocket> {
+        let active_clients: Vec<(String, Arc<PairingHttpClient>)> = {
+            let clients = self
+                .remote_clients
+                .lock()
+                .expect("remote_clients lock is not poisoned");
+            clients
+                .iter()
+                .filter_map(|(name, weak)| weak.upgrade().map(|c| (name.clone(), c)))
+                .collect()
+        };
+        let mut records = Vec::new();
+        for (name, client) in active_clients {
+            records.extend(client.live_connection_records_with_sockets_at(&name, now));
+        }
+        records.sort_by(|a, b| a.record.connection_id.cmp(&b.record.connection_id));
+        records
+    }
+
+    /// Returns an already-open standing carrier to `server_pin`, if any exists,
+    /// without dialling, probing, starting recovery, or prolonging the carrier
+    /// (`#1295`).
+    fn existing_carrier_for_pin(&self, server_pin: Fingerprint) -> Option<Carrier> {
+        let clients: Vec<Arc<PairingHttpClient>> = {
+            let guard = self
+                .remote_clients
+                .lock()
+                .expect("remote_clients lock is not poisoned");
+            guard
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|client| client.tls.expected_pin() == server_pin)
+                .collect()
+        };
+        clients
+            .into_iter()
+            .find_map(|client| client.existing_standing_carrier())
+    }
+
+    /// Fetches a single filtered [`NetworkTopologySnapshot`] from `server_pin`
+    /// strictly over an already-open standing carrier (never dials, probes, or
+    /// sets packet demand; `#1295`).
+    pub async fn fetch_existing_network_topology(
+        &self,
+        server_pin: Fingerprint,
+    ) -> ExistingTopologyFetch {
+        let Some(carrier) = self.existing_carrier_for_pin(server_pin) else {
+            return ExistingTopologyFetch::NoExistingConnection;
+        };
+        let mut request = match Request::get(format!("{PEER_API_PREFIX}{NETWORK_TOPOLOGY_PATH}"))
+            .body(RequestBody::new(Bytes::new()))
+        {
+            Ok(req) => req,
+            Err(_) => return ExistingTopologyFetch::Unavailable,
+        };
+        request.headers_mut().extend(self.protocol.stated());
+        let response =
+            match tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request)).await
+            {
+                Ok(Ok(response)) => response,
+                _ => return ExistingTopologyFetch::Unavailable,
+            };
+        match classify_topology_status(&response, self.protocol) {
+            TopologyStatus::Ok => {}
+            TopologyStatus::AccessRestricted => return ExistingTopologyFetch::AccessRestricted,
+            TopologyStatus::ReporterNeedsUpdate => {
+                return ExistingTopologyFetch::ReporterNeedsUpdate;
+            }
+            TopologyStatus::LocalNeedsUpdate => return ExistingTopologyFetch::LocalNeedsUpdate,
+            TopologyStatus::Unavailable => return ExistingTopologyFetch::Unavailable,
+        }
+        let Ok(collected) = Limited::new(response.into_body(), PAIRING_ANSWER_BUDGET)
+            .collect()
+            .await
+        else {
+            return ExistingTopologyFetch::Unavailable;
+        };
+        match serde_json::from_slice::<NetworkTopologySnapshot>(&collected.to_bytes()) {
+            Ok(snapshot) => ExistingTopologyFetch::Snapshot(snapshot),
+            Err(_) => ExistingTopologyFetch::Unavailable,
+        }
+    }
+
+    /// Opens a live SSE subscription to `GET /v1/network/topology/events` on
+    /// `server_pin` strictly over an already-open standing carrier (never
+    /// dials, probes, or sets packet demand; `#1295`).
+    pub async fn open_existing_network_topology_events(
+        &self,
+        server_pin: Fingerprint,
+    ) -> ExistingTopologyStreamOpen {
+        let Some(carrier) = self.existing_carrier_for_pin(server_pin) else {
+            return ExistingTopologyStreamOpen::NoExistingConnection;
+        };
+        let mut request =
+            match Request::get(format!("{PEER_API_PREFIX}{NETWORK_TOPOLOGY_EVENTS_PATH}"))
+                .header(http::header::ACCEPT, "text/event-stream")
+                .body(RequestBody::new(Bytes::new()))
+            {
+                Ok(req) => req,
+                Err(_) => return ExistingTopologyStreamOpen::Unavailable,
+            };
+        request.headers_mut().extend(self.protocol.stated());
+        let connection_id = carrier.observation.connection_id();
+        let response =
+            match tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request)).await
+            {
+                Ok(Ok(response)) => response,
+                _ => return ExistingTopologyStreamOpen::Unavailable,
+            };
+        let reporter_protocol_version = stated_version(response.headers());
+        match classify_topology_status(&response, self.protocol) {
+            TopologyStatus::Ok => {
+                ExistingTopologyStreamOpen::Stream(NetworkTopologyEventStream::new(
+                    connection_id,
+                    reporter_protocol_version,
+                    response.into_body(),
+                ))
+            }
+            TopologyStatus::AccessRestricted => ExistingTopologyStreamOpen::AccessRestricted,
+            TopologyStatus::ReporterNeedsUpdate => ExistingTopologyStreamOpen::ReporterNeedsUpdate,
+            TopologyStatus::LocalNeedsUpdate => ExistingTopologyStreamOpen::LocalNeedsUpdate,
+            TopologyStatus::Unavailable => ExistingTopologyStreamOpen::Unavailable,
+        }
+    }
+
+    /// Fetches on-demand identifying network details for one already-disclosed
+    /// live connection via a temporary viewer/subscription/connection-scoped
+    /// opaque reference (`POST /v1/network/topology/connection-details`)
+    /// strictly over an already-open standing carrier (never dials, probes, or
+    /// sets packet demand; `#1298`).
+    pub async fn fetch_existing_network_topology_connection_details(
+        &self,
+        server_pin: Fingerprint,
+        detail_ref: String,
+    ) -> ExistingTopologyDetailFetch {
+        let Some(carrier) = self.existing_carrier_for_pin(server_pin) else {
+            return ExistingTopologyDetailFetch::NoExistingConnection;
+        };
+        let Ok(body) = serde_json::to_vec(&DisclosedConnectionDetailRequest { detail_ref }) else {
+            return ExistingTopologyDetailFetch::Unavailable;
+        };
+        let mut request = match Request::post(format!(
+            "{PEER_API_PREFIX}{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}"
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(RequestBody::new(Bytes::from(body)))
+        {
+            Ok(req) => req,
+            Err(_) => return ExistingTopologyDetailFetch::Unavailable,
+        };
+        request.headers_mut().extend(self.protocol.stated());
+        let response =
+            match tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request)).await
+            {
+                Ok(Ok(response)) => response,
+                _ => return ExistingTopologyDetailFetch::Unavailable,
+            };
+        if response.status() == StatusCode::GONE {
+            return ExistingTopologyDetailFetch::ReferenceExpired;
+        }
+        match classify_topology_status(&response, self.protocol) {
+            TopologyStatus::Ok => {}
+            TopologyStatus::AccessRestricted => {
+                return ExistingTopologyDetailFetch::AccessRestricted;
+            }
+            TopologyStatus::ReporterNeedsUpdate => {
+                return ExistingTopologyDetailFetch::ReporterNeedsUpdate;
+            }
+            TopologyStatus::LocalNeedsUpdate => {
+                return ExistingTopologyDetailFetch::LocalNeedsUpdate;
+            }
+            TopologyStatus::Unavailable => return ExistingTopologyDetailFetch::Unavailable,
+        }
+        let Ok(collected) = Limited::new(response.into_body(), PAIRING_ANSWER_BUDGET)
+            .collect()
+            .await
+        else {
+            return ExistingTopologyDetailFetch::Unavailable;
+        };
+        match serde_json::from_slice::<DisclosedConnectionDetail>(&collected.to_bytes()) {
+            Ok(detail) => ExistingTopologyDetailFetch::Detail(Box::new(detail)),
+            Err(_) => ExistingTopologyDetailFetch::Unavailable,
+        }
+    }
     /// Enables or disables LAN discovery policy (evicting all cached candidates
     /// and bumping `browse_generation` on change).
     pub fn set_lan_discovery_policy_enabled(&self, enabled: bool) -> (u64, usize) {
@@ -1637,7 +2051,26 @@ impl Redeemer {
             .capabilities
             .as_ref()
             .is_some_and(Vec::is_empty);
-        *followed = stored.clone();
+
+        // Apply per-directed-pairing network sharing state across all aliases
+        // targeting the same serving server identity (Spec #1276 Phase 3, #1291).
+        let mut sharing_changed = false;
+        for alias in remotes.iter_mut().filter(|entry| {
+            !entry.uncommitted
+                && entry.server_pin == fence.server_pin
+                && entry.remote.status != RemoteStatus::Revoked
+        }) {
+            if let Some(ns) = update.network_sharing {
+                sharing_changed |= alias
+                    .remote
+                    .network_sharing
+                    .apply_remote_choice(ns.serving_share, ns.serving_seq);
+                sharing_changed |= alias.remote.network_sharing.apply_ack(ns.ack_peer_seq);
+            } else if spoken < NETWORK_SHARING_SINCE {
+                sharing_changed |= alias.remote.network_sharing.mark_remote_supported(false);
+            }
+        }
+        *followed = remotes[index].clone();
 
         drop((remotes, clients));
 
@@ -1702,7 +2135,7 @@ impl Redeemer {
         // Mark `unstored` BEFORE releasing `self.changing()` so a concurrent
         // `flush_pending_writes_sync()` or `shutdown()` can never miss this
         // mutation.
-        if ways_changed || grant_changed {
+        if ways_changed || grant_changed || sharing_changed {
             self.told.unstored.store(true, Ordering::SeqCst);
         }
 
@@ -1711,7 +2144,7 @@ impl Redeemer {
         // Always tick `grants_said` so equal-final grant edits wake
         // `allowed_again()` waiters.
         self.note_grant_said();
-        if ways_changed || grant_changed {
+        if ways_changed || grant_changed || sharing_changed {
             self.told_changes
                 .send_modify(|changes| *changes = changes.wrapping_add(1));
             self.note_listing_change();
@@ -2018,7 +2451,6 @@ impl Redeemer {
             return None;
         };
         let winner_way = winner.way.clone();
-        let winner_path = winner.carrier.kind.to_serving_path_kind();
         let lan_key = winner.lan_candidate;
         let mut pending_winner = Some(winner);
 
@@ -2063,13 +2495,9 @@ impl Redeemer {
 
         // Notify every attached subscription to fence its old publisher locally
         // and reopen on the freshly proven upgraded connection.
+        // (`install_upgraded_direct_winner` already recorded `Replaced` on the
+        // superseded connection and `Connected` on the new upgraded connection.)
         let _ = self.bump_connection_epoch(fence.key);
-        self.note_connectivity_transition(
-            &current_remote.remote.name,
-            shaman_protocol::ConnectivityTransitionKind::PathChanged,
-            Some(winner_path),
-            shaman_protocol::RemoteDiagnosticReason::None,
-        );
         Some(direct_key)
     }
 
@@ -2493,7 +2921,6 @@ impl Redeemer {
         let health = Box::new((*health_arc).clone());
         let observation = client.next_observation();
         let winner_way = winner.way.clone();
-        let winner_path = winner.carrier.kind.to_serving_path_kind();
         let lan_key = winner.lan_candidate;
         let mut pending_winner = Some(winner);
 
@@ -2534,12 +2961,8 @@ impl Redeemer {
 
         self.keep_up_with(&current_remote, client);
         let epoch = self.bump_connection_epoch(fence.key);
-        self.note_connectivity_transition(
-            &current_remote.remote.name,
-            shaman_protocol::ConnectivityTransitionKind::PathChanged,
-            Some(winner_path),
-            shaman_protocol::RemoteDiagnosticReason::None,
-        );
+        // (`install_replaced_winner` already recorded `Replaced` on the
+        // superseded connection and `Connected` on the replacement connection.)
         Ok(ConnectionCheckOrReplaceOutcome::Replaced {
             epoch,
             way: installed_way,
@@ -2654,6 +3077,28 @@ impl Redeemer {
             _ => return Followed::LetGo,
         }
 
+        let mut acked_serving_seq: u64 = 0;
+        if let Some(ns) = initial.network_sharing {
+            let state = remote.remote.network_sharing.clone();
+            if ns.ack_peer_seq < state.local_seq
+                || !ns.peer_choice_known
+                || ns.serving_seq > acked_serving_seq
+            {
+                let carrier = client.any_standing_carrier();
+                if !self
+                    .try_sync_network_sharing_step(
+                        remote.server_pin,
+                        carrier,
+                        &mut acked_serving_seq,
+                        &mut cancelled,
+                        None,
+                    )
+                    .await
+                {
+                    return Followed::LetGo;
+                }
+            }
+        }
         drop(client);
         let mut pairings = self.pairing_changes();
         loop {
@@ -2665,6 +3110,27 @@ impl Redeemer {
                     if changed.is_err() || !self.still_followed(remote, &held) {
                         return Followed::LetGo;
                     }
+                    let pending = self
+                        .network_sharing_for_pin(remote.server_pin)
+                        .filter(|state| {
+                            state.has_pending_local_sync()
+                                && state.remote_supported != Some(false)
+                        });
+                    if pending.is_some() {
+                        let carrier = held.upgrade().and_then(|c| c.any_standing_carrier());
+                        if !self
+                            .try_sync_network_sharing_step(
+                                remote.server_pin,
+                                carrier,
+                                &mut acked_serving_seq,
+                                &mut cancelled,
+                                Some(&mut interest),
+                            )
+                            .await
+                        {
+                            return Followed::LetGo;
+                        }
+                    }
                 }
                 next = updates.next() => match next {
                     Ok(update) => {
@@ -2672,6 +3138,27 @@ impl Redeemer {
                             PairingUpdateApplyOutcome::Applied { .. } => {
                                 if let Some(client) = held.upgrade() {
                                     self.hooked(|hooks| hooks.told(self, &*remote, &client, update.offer));
+                                }
+                                if let Some(ns) = update.network_sharing {
+                                    let state = remote.remote.network_sharing.clone();
+                                    if ns.ack_peer_seq < state.local_seq
+                                        || !ns.peer_choice_known
+                                        || ns.serving_seq > acked_serving_seq
+                                    {
+                                        let carrier = held.upgrade().and_then(|c| c.any_standing_carrier());
+                                        if !self
+                                            .try_sync_network_sharing_step(
+                                                remote.server_pin,
+                                                carrier,
+                                                &mut acked_serving_seq,
+                                                &mut cancelled,
+                                                Some(&mut interest),
+                                            )
+                                            .await
+                                        {
+                                            return Followed::LetGo;
+                                        }
+                                    }
                                 }
                             }
                             PairingUpdateApplyOutcome::RejectedInvalidUpdate => {
@@ -3562,6 +4049,104 @@ impl Redeemer {
             "Remote was removed from this machine",
         )
     }
+    /// Runs authenticated `EnrollmentPhase::Prepare` against the Serving Server
+    /// without spending the invite or modifying local pairing records, so the
+    /// user can review actual proposed access and both sharing choices before
+    /// committing or cancelling (#1274, #1292).
+    pub async fn prepare_invite(
+        &self,
+        request: PrepareInviteRequest,
+    ) -> std::result::Result<PreparedInvite, PairingFailure> {
+        let invite = parse_invite(&request.invite)?;
+        self.prepare_parsed_invite(invite, request.ways).await
+    }
+
+    /// Runs authenticated `EnrollmentPhase::Prepare` for an already-parsed
+    /// `invite` without spending the invite or modifying local pairing records.
+    pub async fn prepare_parsed_invite(
+        &self,
+        invite: ParsedInvite,
+        requested_ways: Vec<Way>,
+    ) -> std::result::Result<PreparedInvite, PairingFailure> {
+        let policy = self.timings.direct_address_policy;
+        let offered = policy.sanitize_ways(&invite.ways);
+        if offered.is_empty() {
+            return Err(PairingFailure::new(
+                SessionErrorCode::InvalidInviteWays,
+                "This invite offers no usable direct, WSL, or relay way",
+            ));
+        }
+        let chosen = if requested_ways.is_empty() {
+            Vec::new()
+        } else {
+            let chosen = policy.sanitize_ways(&requested_ways);
+            if chosen.is_empty() {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    "ordered addresses must contain each offered address exactly once",
+                ));
+            }
+            chosen
+        };
+        let ways = ordered_ways(&offered, &chosen)?;
+        let raw_staged: Vec<StagedWay> = if invite.staged_ways.is_empty() {
+            ways.iter().filter_map(way_to_default_staged_way).collect()
+        } else {
+            invite.staged_ways.clone()
+        };
+        let staged_ways = reorder_staged_ways_to_match(&raw_staged, &ways);
+        let identity = self.identity.material().await?;
+        let existing = self.network_sharing_for_pin(invite.server_pin);
+        let prepare = EnrollmentRequest {
+            protocol_version: self.protocol.version,
+            phase: EnrollmentPhase::Prepare,
+            hostname: None,
+            offer: None,
+            network_sharing_reviewed: true,
+            retained_identity: existing.is_some(),
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+        };
+        let (enrolled, _) = dial_enrollment_staged(
+            &staged_ways,
+            invite.server_pin,
+            &invite.token,
+            &identity,
+            self.way_dialer(invite.server_pin),
+            Arc::clone(&self.host_resolver),
+            self.direct_dial_limits,
+            self.protocol,
+            &prepare,
+        )
+        .await?;
+        if !self.protocol.speaks_with(enrolled.protocol_version) {
+            return Err(Behind::Server.pairing_refused());
+        }
+        let supports_review = enrolled.protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
+        let retained_identity = existing.is_some() || enrolled.server_retained_identity;
+        let existing_local_share = existing.as_ref().map(|state| state.local_share);
+        let initial_local_share =
+            existing_local_share.unwrap_or(supports_review && !retained_identity);
+        let grant = enrolled
+            .grant
+            .grant_spoken_at(enrolled.protocol_version)
+            .map(StatedGrant::from)
+            .unwrap_or_default();
+        Ok(PreparedInvite {
+            hostname: enrolled.hostname,
+            fingerprint: invite.server_pin.to_hex(),
+            grant,
+            serving_share: supports_review.then_some(enrolled.serving_share).flatten(),
+            supports_network_sharing_review: supports_review,
+            retained_identity,
+            existing_local_share,
+            initial_local_share,
+        })
+    }
+
     pub async fn redeem_invite(
         &self,
         request: RedeemInviteRequest,
@@ -3626,19 +4211,57 @@ impl Redeemer {
             validate_remote_name(name)?;
             self.ensure_remote_name_free(name, replaced)?;
         }
-        let offer = request
+        let mut offer = request
             .pair_back
-            .then(|| self.new_offer(invite.server_pin, &ways))
+            .then(|| {
+                self.new_offer(invite.server_pin, &ways).map(|mut offer| {
+                    if request.pair_back_reviewed {
+                        let reverse_grant = request
+                            .pair_back_grant
+                            .as_ref()
+                            .and_then(StatedGrant::grant)
+                            .unwrap_or_else(|| PeerGrantPreset::Operate.grant());
+                        offer.grant = Some(reverse_grant.into());
+                        offer.network_sharing =
+                            Some(request.pair_back_network_sharing.unwrap_or(true));
+                        offer.reviewed = true;
+                    }
+                    offer
+                })
+            })
             .transpose()?;
         // Taken before the key is, so a key given up from here on ends this
         // redemption rather than leaving a record made under it.
         let epoch = self.identity_epoch.load(Ordering::Acquire);
         let identity = self.identity.material().await?;
+        let redeemer_reviewed =
+            redemption.network_sharing_reviewed || request.network_sharing_reviewed;
+        let requested_sharing = redemption
+            .reviewed_network_sharing
+            .or(request.network_sharing);
+        // Always honour an explicit `false` (declining/withdrawing sharing)
+        // even without preparation so turning sharing off on an already-shared
+        // pairing never leaves it shared (#1292).
+        let reviewed_sharing = if redeemer_reviewed {
+            requested_sharing
+        } else if requested_sharing == Some(false) {
+            Some(false)
+        } else {
+            None
+        };
+        let existing_sharing = self.network_sharing_for_pin(invite.server_pin);
         let prepare = EnrollmentRequest {
             protocol_version: self.protocol.version,
             phase: EnrollmentPhase::Prepare,
             hostname: None,
             offer: None,
+            network_sharing_reviewed: redeemer_reviewed,
+            retained_identity: existing_sharing.is_some(),
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
         let (enrolled, prepared_identity) = dial_enrollment_staged(
             &staged_ways,
@@ -3655,10 +4278,49 @@ impl Redeemer {
         if !self.protocol.speaks_with(enrolled.protocol_version) {
             return Err(Behind::Server.pairing_refused());
         }
+        let supports_review = enrolled.protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
+        // Legacy server (< 162) cannot present reverse pair-back review; clamp
+        // the persisted made offer to unreviewed/private so it never activates
+        // defaults when the server later upgrades (#1292).
+        if let Some(made_offer) = offer.as_mut()
+            && !supports_review
+        {
+            made_offer.grant = None;
+            made_offer.network_sharing = None;
+            made_offer.reviewed = false;
+        }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
+        let acked_serving_share = redemption
+            .acked_serving_share
+            .or(request.acked_serving_share)
+            .or(enrolled.serving_share);
+        let network_sharing = apply_redemption_sharing(
+            existing_sharing.clone(),
+            reviewed_sharing,
+            enrolled.protocol_version,
+        );
+        let commit_share = supports_review.then_some(network_sharing.local_share);
+        let commit_share_seq = supports_review.then_some(network_sharing.local_seq);
+        let commit_acked_serving_share = supports_review
+            .then_some(acked_serving_share)
+            .flatten()
+            .filter(|_| redeemer_reviewed);
+        let (offer_network_read, offer_network_sharing) = match offer.as_ref() {
+            Some(offer) if offer.reviewed && supports_review => (
+                Some(
+                    offer
+                        .grant
+                        .as_ref()
+                        .and_then(StatedGrant::grant)
+                        .is_some_and(|g| g.reads_network()),
+                ),
+                offer.network_sharing,
+            ),
+            _ => (None, None),
+        };
         let mut remote = Remote {
             name: name.clone(),
             fingerprint: invite.server_pin.to_hex(),
@@ -3668,6 +4330,7 @@ impl Redeemer {
             capabilities: None,
             posture_ceiling: None,
             identity: Some(saved_identity_details(&prepared_identity)),
+            network_sharing: network_sharing.clone(),
         };
         remote.hear_grant(grant);
         // Stored ahead of the commit, marked uncommitted, so in-flight
@@ -3687,11 +4350,19 @@ impl Redeemer {
             initial_direct_ways,
         )?;
 
+        let send_share = redeemer_reviewed || reviewed_sharing == Some(false);
         let commit = EnrollmentRequest {
             protocol_version: self.protocol.version,
             phase: EnrollmentPhase::Commit,
             hostname: Some(redemption.peer_name.unwrap_or_else(machine_hostname)),
             offer: offer_id,
+            network_sharing_reviewed: redeemer_reviewed,
+            retained_identity: existing_sharing.is_some(),
+            network_sharing: commit_share.filter(|_| send_share),
+            network_sharing_seq: commit_share_seq.filter(|_| send_share),
+            acked_serving_share: commit_acked_serving_share.filter(|_| redeemer_reviewed),
+            offer_network_read,
+            offer_network_sharing,
         };
         let (enrolled, committed_identity) = match dial_enrollment_staged(
             &staged_ways,
@@ -3720,6 +4391,38 @@ impl Redeemer {
         // stands, and is answered as made — unless the key it was made under
         // was given up meanwhile, which took its record with it.
         let replaced = self.committed(generation, replaced, epoch, grant, saved_identity)?;
+        let committed_ns = (enrolled.protocol_version >= NETWORK_SHARING_SINCE)
+            .then_some(enrolled.network_sharing)
+            .flatten();
+        let _ = self.change_remotes(|remotes| {
+            for stored in remotes.iter_mut().filter(|stored| {
+                !stored.uncommitted
+                    && stored.server_pin == invite.server_pin
+                    && stored.remote.status != RemoteStatus::Revoked
+            }) {
+                let mut updated = if stored.generation == generation {
+                    network_sharing.clone()
+                } else {
+                    apply_redemption_sharing(
+                        Some(stored.remote.network_sharing.clone()),
+                        reviewed_sharing,
+                        enrolled.protocol_version,
+                    )
+                };
+                if let Some(ns) = committed_ns {
+                    updated.apply_remote_choice(ns.serving_share, ns.serving_seq);
+                    updated.apply_ack(ns.ack_peer_seq);
+                }
+                stored.remote.network_sharing = updated;
+            }
+            Ok(())
+        });
+        if let Some(ns) = committed_ns {
+            remote
+                .network_sharing
+                .apply_remote_choice(ns.serving_share, ns.serving_seq);
+            remote.network_sharing.apply_ack(ns.ack_peer_seq);
+        }
         let committed_stored = self
             .remotes
             .read()
@@ -4327,6 +5030,166 @@ impl Redeemer {
             stored.remote.icon = Some(icon.to_owned());
             Ok(())
         })
+    }
+
+    /// Sets this machine's local network sharing choice for the directed
+    /// outgoing pairing named `name` (and every alias pointing to the same
+    /// serving identity pin). Persists immediately to `remotes.json` without
+    /// dialling or extending any connection's lifetime; if an authenticated
+    /// pairing feed is already open, it wakes on `pairing_changes` and syncs
+    /// over the existing standing carrier (Spec #1276 Phase 3, #1291).
+    pub fn set_remote_network_sharing(
+        &self,
+        name: &str,
+        share: bool,
+    ) -> std::result::Result<Remote, PairingFailure> {
+        let mut any_changed = false;
+        let updated = self.change_remotes(|remotes| {
+            let Some(server_pin) = remotes
+                .iter()
+                .find(|stored| !stored.uncommitted && stored.remote.name == name)
+                .map(|stored| stored.server_pin)
+            else {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::RemoteNotFound,
+                    "Remote not found",
+                ));
+            };
+            let mut updated = None;
+            for stored in remotes
+                .iter_mut()
+                .filter(|stored| !stored.uncommitted && stored.server_pin == server_pin)
+            {
+                any_changed |= stored.remote.network_sharing.set_local_share(share);
+                if stored.remote.name == name {
+                    updated = Some(stored.remote.clone());
+                }
+            }
+            updated.ok_or_else(|| {
+                PairingFailure::new(SessionErrorCode::RemoteNotFound, "Remote not found")
+            })
+        })?;
+        if any_changed {
+            self.note_pairing_change();
+        }
+        Ok(updated)
+    }
+
+    /// Returns the persisted per-directed-pairing network sharing state for
+    /// any committed, non-revoked Remote targeting `server_pin`.
+    pub fn network_sharing_for_pin(&self, server_pin: Fingerprint) -> Option<NetworkSharingState> {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| {
+                !stored.uncommitted
+                    && stored.server_pin == server_pin
+                    && stored.remote.status != RemoteStatus::Revoked
+            })
+            .map(|stored| stored.remote.network_sharing.clone())
+    }
+
+    /// Runs one best-effort network sharing sync over `carrier` (when present),
+    /// cancelling immediately if `cancelled` or `interest` closes. Returns
+    /// `false` if the stream should stop (`Followed::LetGo`), `true` otherwise.
+    async fn try_sync_network_sharing_step<F: Future<Output = ()>>(
+        &self,
+        server_pin: Fingerprint,
+        carrier: Option<Carrier>,
+        acked_serving_seq: &mut u64,
+        cancelled: &mut std::pin::Pin<&mut F>,
+        interest: Option<&mut watch::Receiver<()>>,
+    ) -> bool {
+        let Some(carrier) = carrier else {
+            return true;
+        };
+        let interest_closed = async {
+            match interest {
+                Some(rx) => while rx.changed().await.is_ok() {},
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let sync = self.sync_network_sharing_on_carrier(server_pin, carrier);
+        tokio::select! {
+            biased;
+            () = cancelled.as_mut() => false,
+            () = interest_closed => false,
+            synced = sync => {
+                if let Some(seq) = synced {
+                    *acked_serving_seq = (*acked_serving_seq).max(seq);
+                }
+                true
+            }
+        }
+    }
+
+    /// Sends this machine's current network sharing choice and acknowledgement
+    /// over an already-open standing `carrier` (never dialling). Updates all
+    /// aliases for `server_pin` with the Serving Server's answer, ignoring
+    /// stale sequence numbers. Returns the acknowledged `serving_seq` when
+    /// confirmed.
+    async fn sync_network_sharing_on_carrier(
+        &self,
+        server_pin: Fingerprint,
+        carrier: Carrier,
+    ) -> Option<u64> {
+        let state = self.network_sharing_for_pin(server_pin)?;
+        if state.remote_supported == Some(false) {
+            return None;
+        }
+        let body = serde_json::to_vec(&NetworkSharingSyncRequest {
+            peer_share: state.local_share,
+            peer_seq: state.local_seq,
+            ack_serving_seq: state.remote_seq,
+        })
+        .ok()?;
+        let mut request = Request::post(PAIRING_NETWORK_SHARING_PATH)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(RequestBody::new(Bytes::from(body)))
+            .ok()?;
+        request.headers_mut().extend(self.protocol.stated());
+        let response = tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request))
+            .await
+            .ok()?
+            .ok()?;
+        if response.status() == StatusCode::NOT_FOUND {
+            let _ = self.change_remotes(|remotes| {
+                for stored in remotes.iter_mut().filter(|stored| {
+                    !stored.uncommitted
+                        && stored.server_pin == server_pin
+                        && stored.remote.status != RemoteStatus::Revoked
+                }) {
+                    stored.remote.network_sharing.mark_remote_supported(false);
+                }
+                Ok(())
+            });
+            return None;
+        }
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = Limited::new(response.into_body(), PAIRING_ANSWER_BUDGET)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        let answer: NetworkSharingSyncResponse = serde_json::from_slice(&bytes).ok()?;
+        let _ = self.change_remotes(|remotes| {
+            for stored in remotes.iter_mut().filter(|stored| {
+                !stored.uncommitted
+                    && stored.server_pin == server_pin
+                    && stored.remote.status != RemoteStatus::Revoked
+            }) {
+                stored
+                    .remote
+                    .network_sharing
+                    .apply_remote_choice(answer.serving_share, answer.serving_seq);
+                stored.remote.network_sharing.apply_ack(answer.ack_peer_seq);
+            }
+            Ok(())
+        });
+        Some(answer.serving_seq)
     }
 
     /// Renames the Remote `name` to `new_name`, which the shared rule must
@@ -5217,14 +6080,23 @@ impl Redeemer {
         }
         if applied && let Some((name, prev_status, direct_suspended, has_relay)) = status_transition
         {
+            let active_conn_id = {
+                let live = self.live_outgoing_connections();
+                let matching: Vec<_> = live
+                    .into_iter()
+                    .filter(|c| c.remote_alias.as_deref() == Some(name.as_str()))
+                    .collect();
+                (matching.len() == 1).then(|| matching[0].connection_id.clone())
+            };
             match (prev_status, status) {
                 (RemoteStatus::Unavailable, RemoteStatus::Available) => {
-                    self.note_connectivity_transition(
-                        &name,
+                    let mut event = shaman_protocol::ConnectivityHistoryEvent::outgoing(
                         shaman_protocol::ConnectivityTransitionKind::Recovered,
-                        None,
-                        shaman_protocol::RemoteDiagnosticReason::None,
                     );
+                    if let Some(conn_id) = active_conn_id {
+                        event = event.with_connection_id(conn_id);
+                    }
+                    self.note_connectivity_event(&name, event);
                 }
                 (_, RemoteStatus::Unavailable) => {
                     let reason = if direct_suspended && !has_relay {
@@ -5232,12 +6104,14 @@ impl Redeemer {
                     } else {
                         shaman_protocol::RemoteDiagnosticReason::StalePath
                     };
-                    self.note_connectivity_transition(
-                        &name,
+                    let mut event = shaman_protocol::ConnectivityHistoryEvent::outgoing(
                         shaman_protocol::ConnectivityTransitionKind::Interruption,
-                        None,
-                        reason,
-                    );
+                    )
+                    .with_reason(reason);
+                    if let Some(conn_id) = active_conn_id {
+                        event = event.with_connection_id(conn_id);
+                    }
+                    self.note_connectivity_event(&name, event);
                 }
                 (_, RemoteStatus::Behind | RemoteStatus::Ahead) => {
                     self.note_connectivity_transition(
@@ -5248,12 +6122,15 @@ impl Redeemer {
                     );
                 }
                 (_, RemoteStatus::Revoked) => {
-                    self.note_connectivity_transition(
-                        &name,
-                        shaman_protocol::ConnectivityTransitionKind::Disconnected,
-                        None,
-                        shaman_protocol::RemoteDiagnosticReason::None,
-                    );
+                    if let Some(conn_id) = active_conn_id {
+                        self.note_connectivity_event(
+                            &name,
+                            shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                                shaman_protocol::ConnectivityTransitionKind::Disconnected,
+                            )
+                            .with_connection_id(conn_id),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -5486,43 +6363,45 @@ impl Redeemer {
         let observer_history = Arc::clone(&self.connectivity_history);
         let observer_reason = Arc::clone(&self.last_diagnostic_reason);
         let observer_changes = Arc::clone(&self.connectivity_changes);
-        let observer_epoch = self.history_epoch_start;
-        let connectivity_observer: crate::client::ConnectivityObserver =
-            Arc::new(move |transition, path, reason| {
-                let current_name = observer_remotes
-                    .read()
-                    .expect("Remote record lock is not poisoned")
-                    .iter()
-                    .find(|stored| PairingKey::of(stored) == key)
-                    .map(|stored| stored.remote.name.clone());
-                let Some(remote_name) = current_name else {
-                    return;
-                };
-                let now_ms = observer_epoch
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
-                observer_history
+        let observer_clock = self.shared_history_clock();
+        let connectivity_observer: crate::client::ConnectivityObserver = Arc::new(move |event| {
+            let current_name = observer_remotes
+                .read()
+                .expect("Remote record lock is not poisoned")
+                .iter()
+                .find(|stored| PairingKey::of(stored) == key)
+                .map(|stored| stored.remote.name.clone());
+            let Some(remote_name) = current_name else {
+                return;
+            };
+            let transition = event.transition;
+            let reason = event.reason;
+            let now_ms = observer_clock();
+            observer_history
+                .lock()
+                .expect("connectivity history lock is not poisoned")
+                .record_event(&remote_name, event, now_ms);
+            if reason != shaman_protocol::RemoteDiagnosticReason::None {
+                observer_reason
                     .lock()
-                    .expect("connectivity history lock is not poisoned")
-                    .record(&remote_name, transition, path, reason, now_ms);
-                if reason != shaman_protocol::RemoteDiagnosticReason::None {
-                    observer_reason
-                        .lock()
-                        .expect("last diagnostic reason lock is not poisoned")
-                        .insert(key, reason);
-                } else if matches!(
-                    transition,
-                    shaman_protocol::ConnectivityTransitionKind::Connected
-                        | shaman_protocol::ConnectivityTransitionKind::Recovered
-                ) {
-                    observer_reason
-                        .lock()
-                        .expect("last diagnostic reason lock is not poisoned")
-                        .remove(&key);
-                }
-                observer_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
-            });
+                    .expect("last diagnostic reason lock is not poisoned")
+                    .insert(key, reason);
+            } else if matches!(
+                transition,
+                shaman_protocol::ConnectivityTransitionKind::Connected
+                    | shaman_protocol::ConnectivityTransitionKind::Recovered
+            ) {
+                observer_reason
+                    .lock()
+                    .expect("last diagnostic reason lock is not poisoned")
+                    .remove(&key);
+            }
+            observer_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
+        });
+        let conn_changes = Arc::clone(&self.connectivity_changes);
+        let connection_change_notifier: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            conn_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
+        });
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
             health_protocol: Some(self.protocol),
@@ -5531,6 +6410,7 @@ impl Redeemer {
             backgrounded: Arc::clone(&self.backgrounded),
             carrier_installed: self.packet_changes.clone(),
             connectivity_observer: Some(connectivity_observer),
+            connection_change_notifier: Some(connection_change_notifier),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
         clients.insert(remote.remote.name.clone(), Arc::downgrade(&client));
@@ -6800,6 +7680,255 @@ fn remote_answer(response: Answer, client: StrongClient) -> http::Response<Remot
     http::Response::from_parts(parts, RemoteBody::coming(body, client))
 }
 
+/// Outcome of a passive one-shot fetch of `GET /v1/network/topology` over an
+/// already-open standing carrier (`#1295`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExistingTopologyFetch {
+    Snapshot(NetworkTopologySnapshot),
+    NoExistingConnection,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+/// Outcome of opening a passive `GET /v1/network/topology/events` SSE stream
+/// over an already-open standing carrier (`#1295`).
+pub enum ExistingTopologyStreamOpen {
+    Stream(NetworkTopologyEventStream),
+    NoExistingConnection,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+/// Outcome of an on-demand `POST /v1/network/topology/connection-details`
+/// reveal over an already-open standing carrier (`#1298`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExistingTopologyDetailFetch {
+    Detail(Box<DisclosedConnectionDetail>),
+    ReferenceExpired,
+    NoExistingConnection,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+enum TopologyStatus {
+    Ok,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+fn classify_topology_status(
+    response: &http::Response<AnswerBody>,
+    protocol: PairingProtocol,
+) -> TopologyStatus {
+    let status = response.status();
+    if status.is_success() {
+        return TopologyStatus::Ok;
+    }
+    if status == StatusCode::FORBIDDEN {
+        return TopologyStatus::AccessRestricted;
+    }
+    if status == StatusCode::NOT_FOUND {
+        return TopologyStatus::ReporterNeedsUpdate;
+    }
+    if status == StatusCode::UPGRADE_REQUIRED {
+        if let Some(remote_version) = stated_version(response.headers())
+            && !protocol.speaks_with(remote_version)
+        {
+            return TopologyStatus::ReporterNeedsUpdate;
+        }
+        return TopologyStatus::LocalNeedsUpdate;
+    }
+    TopologyStatus::Unavailable
+}
+
+/// One typed SSE item received from a reporter's
+/// `GET /v1/network/topology/events` stream (`#1295`, `#1296`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NetworkTopologyStreamItem {
+    /// Initial coherent filtered topology snapshot (`event: snapshot`).
+    /// Excluded from sustained traffic budgets.
+    Snapshot {
+        event: NetworkTopologyEvent,
+        wire_bytes: usize,
+    },
+    /// Numbered filtered topology update (`event: changed`).
+    Changed {
+        event: NetworkTopologyEvent,
+        wire_bytes: usize,
+    },
+    /// Delivery continuity heartbeat (`event: heartbeat`). Never refreshes
+    /// path validation or peer response ages.
+    Heartbeat {
+        heartbeat: shaman_protocol::NetworkTopologyHeartbeat,
+        wire_bytes: usize,
+    },
+    /// Explicit mid-stream access withdrawal (`event: withdrawn`).
+    Withdrawn(shaman_protocol::NetworkTopologyWithdrawn),
+}
+
+/// Bounded SSE reader for `GET /v1/network/topology/events` over an existing
+/// standing carrier (`#1295`, `#1296`). Drops cleanly when the consumer stops
+/// listening.
+pub struct NetworkTopologyEventStream {
+    connection_id: String,
+    reporter_protocol_version: Option<u32>,
+    body: AnswerBody,
+    buffer: Vec<u8>,
+    ended: bool,
+}
+
+impl NetworkTopologyEventStream {
+    fn new(
+        connection_id: String,
+        reporter_protocol_version: Option<u32>,
+        body: AnswerBody,
+    ) -> Self {
+        Self {
+            connection_id,
+            reporter_protocol_version,
+            body,
+            buffer: Vec::new(),
+            ended: false,
+        }
+    }
+
+    /// Process-local opaque connection ID of the standing carrier carrying
+    /// this topology stream, so the viewer can drop the stream immediately if
+    /// that carrier is retired/draining (`#1295`).
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+
+    /// Pairing protocol version stated by the reporting server on the SSE
+    /// response headers, if present (`#1296`). Used to distinguish v157
+    /// reporters (which do not send v158 heartbeats) from v158+ reporters.
+    pub fn reporter_protocol_version(&self) -> Option<u32> {
+        self.reporter_protocol_version
+    }
+
+    /// Reads the next typed [`NetworkTopologyStreamItem`] from the SSE stream,
+    /// or returns `None` when the stream closes or errors.
+    pub async fn next_item(&mut self) -> Option<NetworkTopologyStreamItem> {
+        loop {
+            if let Some(frame) = take_sse_frame(&mut self.buffer) {
+                if let Some(item) = parse_topology_sse_frame(&frame) {
+                    return Some(item);
+                }
+                continue;
+            }
+            if self.ended {
+                return None;
+            }
+            match self.body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if self.buffer.len().saturating_add(data.len()) > PAIRING_ANSWER_BUDGET {
+                            self.ended = true;
+                            return None;
+                        }
+                        self.buffer.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(_)) | None => {
+                    self.ended = true;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Reads the next [`NetworkTopologyEvent`] (`snapshot` or `changed`),
+    /// skipping heartbeats.
+    pub async fn next_event(&mut self) -> Option<NetworkTopologyEvent> {
+        loop {
+            match self.next_item().await? {
+                NetworkTopologyStreamItem::Snapshot { event, .. }
+                | NetworkTopologyStreamItem::Changed { event, .. } => return Some(event),
+                NetworkTopologyStreamItem::Heartbeat { .. } => continue,
+                NetworkTopologyStreamItem::Withdrawn(_) => return None,
+            }
+        }
+    }
+}
+
+fn take_sse_frame(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    // Look for `\n\n` or `\r\n\r\n` frame delimiter.
+    let mut i = 0;
+    while i + 1 < buffer.len() {
+        if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
+            let frame = buffer[..i].to_vec();
+            buffer.drain(..i + 2);
+            return Some(frame);
+        }
+        if i + 3 < buffer.len()
+            && buffer[i] == b'\r'
+            && buffer[i + 1] == b'\n'
+            && buffer[i + 2] == b'\r'
+            && buffer[i + 3] == b'\n'
+        {
+            let frame = buffer[..i].to_vec();
+            buffer.drain(..i + 4);
+            return Some(frame);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_topology_sse_frame(frame: &[u8]) -> Option<NetworkTopologyStreamItem> {
+    let text = std::str::from_utf8(frame).ok()?;
+    let mut event_name: Option<&str> = None;
+    let mut data_lines = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_name = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let payload = data_lines.join("\n");
+    let wire_bytes = frame.len();
+    match event_name {
+        Some(shaman_protocol::NETWORK_TOPOLOGY_HEARTBEAT_EVENT) => {
+            let heartbeat =
+                serde_json::from_str::<shaman_protocol::NetworkTopologyHeartbeat>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Heartbeat {
+                heartbeat,
+                wire_bytes,
+            })
+        }
+        Some(shaman_protocol::NETWORK_TOPOLOGY_WITHDRAWN_EVENT) => {
+            let withdrawn =
+                serde_json::from_str::<shaman_protocol::NetworkTopologyWithdrawn>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Withdrawn(withdrawn))
+        }
+        Some(shaman_protocol::NETWORK_TOPOLOGY_SNAPSHOT_EVENT) => {
+            let event = serde_json::from_str::<NetworkTopologyEvent>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Snapshot { event, wire_bytes })
+        }
+        Some(shaman_protocol::NETWORK_TOPOLOGY_CHANGED_EVENT) | None => {
+            let event = serde_json::from_str::<NetworkTopologyEvent>(&payload).ok()?;
+            Some(NetworkTopologyStreamItem::Changed { event, wire_bytes })
+        }
+        Some(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{net::SocketAddr, sync::atomic::AtomicUsize, time::Duration};
@@ -6947,6 +8076,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -6989,10 +8119,17 @@ mod tests {
                 name: Some(name.to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             },
             Redemption {
                 peer_name: Some("Pocket".to_owned()),
                 replacing: true,
+                ..Default::default()
             },
         )
     }
@@ -7242,6 +8379,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: test_pin(status),
             answered: Vec::new(),
@@ -7545,6 +8683,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: serving_identity.fingerprint(),
             answered: Vec::new(),
@@ -7752,6 +8891,13 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             },
         )
         .await;
@@ -7783,6 +8929,7 @@ mod tests {
                         capabilities: None,
                         posture_ceiling: None,
                         identity: None,
+                        network_sharing: Default::default(),
                     },
                     server_pin,
                     answered: Vec::new(),
@@ -8253,6 +9400,7 @@ mod tests {
                         capabilities: None,
                         posture_ceiling: None,
                         identity: None,
+                        network_sharing: Default::default(),
                     },
                     server_pin,
                     answered: Vec::new(),
@@ -8443,6 +9591,7 @@ mod tests {
             capabilities: None,
             posture_ceiling: None,
             identity: Some(saved_identity_details(serving.identity())),
+            network_sharing: Default::default(),
         };
         remote.hear_grant(Some(grant));
         redeemer
@@ -9405,6 +10554,12 @@ mod tests {
                         name: Some("workstation".to_owned()),
                         ways: Vec::new(),
                         pair_back: false,
+                        network_sharing: None,
+                        network_sharing_reviewed: false,
+                        acked_serving_share: None,
+                        pair_back_grant: None,
+                        pair_back_network_sharing: None,
+                        pair_back_reviewed: false,
                     },
                     Redemption::default(),
                 )
@@ -9693,6 +10848,9 @@ mod tests {
                 id: Uuid::new_v4(),
                 made_at: SessionTimestamp::now(),
                 withdrawn: false,
+                grant: None,
+                network_sharing: None,
+                reviewed: false,
             })
         }
 
@@ -9743,10 +10901,17 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -9785,6 +10950,12 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption::default(),
             )
@@ -9803,10 +10974,17 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -9838,10 +11016,17 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -9891,10 +11076,17 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -9933,6 +11125,12 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption::default(),
             )
@@ -9951,6 +11149,12 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption::default(),
             )
@@ -9970,10 +11174,17 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("peer-a".to_owned()),
                     replacing: false,
+                    ..Default::default()
                 },
             ),
             redeemer_b.redeem_as(
@@ -9983,10 +11194,17 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("peer-b".to_owned()),
                     replacing: false,
+                    ..Default::default()
                 },
             ),
         );
@@ -10072,10 +11290,17 @@ mod tests {
                     name: Some("office".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
                     replacing: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -10141,6 +11366,7 @@ mod tests {
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: pin_a,
                 answered: vec![
@@ -10165,6 +11391,7 @@ mod tests {
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: pin_b,
                 answered: vec![Way::Direct("[fe80::1]:7777".parse().unwrap())],
@@ -10246,6 +11473,12 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
             )
             .await
@@ -10316,6 +11549,12 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
             )
             .await
@@ -10371,6 +11610,7 @@ mod tests {
             grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
             discovery_secret: secret,
             transport_support: crate::TransportSupport::empty(),
+            network_sharing: None,
         };
 
         let seq1 = redeemer.next_discovery_update_seq();
@@ -10620,6 +11860,7 @@ mod tests {
             .into(),
             discovery_secret: Some(secret.clone()),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(matches!(
             redeemer.apply_staged_pairing_update(
@@ -10747,6 +11988,7 @@ mod tests {
             .into(),
             discovery_secret: Some(secret.clone()),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(matches!(
             redeemer.apply_staged_pairing_update(
@@ -10837,6 +12079,7 @@ mod tests {
             .into(),
             discovery_secret: Some(secret.clone()),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(matches!(
             redeemer.apply_staged_pairing_update(
@@ -11608,6 +12851,7 @@ mod tests {
             .into(),
             discovery_secret: Some(secret.clone()),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(matches!(
             redeemer.apply_staged_pairing_update(
@@ -11666,6 +12910,7 @@ mod tests {
             .into(),
             discovery_secret: Some(secret),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(matches!(
             redeemer.apply_staged_pairing_update(
@@ -11931,6 +13176,7 @@ mod tests {
             .into(),
             discovery_secret: Some(secret.clone()),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(matches!(
             redeemer.apply_staged_pairing_update(
@@ -12060,6 +13306,7 @@ mod tests {
             .into(),
             discovery_secret: Some(secret),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert!(matches!(
             redeemer.apply_staged_pairing_update(
@@ -12295,6 +13542,7 @@ mod tests {
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(crate::protocol::PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -12410,6 +13658,216 @@ mod tests {
         assert!(client.over(&Way::Direct(direct_addr)).standing().is_none());
         assert_eq!(*conn_epochs.borrow(), 0);
         assert!(client.is_pairing_feed_current(feed_gen));
+
+        redeemer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wake_and_roam_invalidate_checks_keep_pairings_and_passive_observation_releases_standby()
+     {
+        let data = tempfile::tempdir().unwrap();
+        let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+        let timings = RedeemerTimings {
+            handshake_timeout: tokio::time::Duration::from_secs(2),
+            direct_address_policy: policy,
+            ..RedeemerTimings::default()
+        };
+        let redeemer = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+            timings,
+        )
+        .unwrap();
+        struct StandbyRelayWays;
+        impl RelayWays for StandbyRelayWays {
+            fn served_through(&self, _relay: &str) -> Option<String> {
+                None
+            }
+
+            fn chosen(&self, _relay: &str) -> bool {
+                true
+            }
+
+            fn join(
+                &self,
+                _relay: String,
+                _server: Fingerprint,
+                _wanted: crate::Wanted,
+            ) -> crate::RelayJoin {
+                Box::pin(async { Err(std::io::Error::other("unused in passive test")) })
+            }
+        }
+        redeemer.reach_relays_through(Arc::new(StandbyRelayWays));
+        let serving = IdentityMaterial::fresh();
+        let server_pin = serving.fingerprint();
+        let stored = StoredRemote {
+            remote: Remote {
+                name: "studio".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Relay("https://relay.example.com".to_owned())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+                network_sharing: Default::default(),
+            },
+            server_pin,
+            generation: 1,
+            direct_ways: Default::default(),
+            answered: Vec::new(),
+            offer: None,
+            uncommitted: false,
+        };
+        redeemer.remotes.write().unwrap().push(stored);
+
+        // Record check evidence and subscribe to passive connectivity changes.
+        let mut changes = redeemer.connectivity_changes();
+        let _ = *changes.borrow_and_update();
+        redeemer.note_explicit_check_completed("studio");
+        assert!(
+            redeemer
+                .connectivity_snapshot("studio")
+                .last_check_age_ms
+                .is_some(),
+            "check evidence must be recorded"
+        );
+
+        // 1. System wake invalidates check results and fires connectivity_changes while keeping saved pairing.
+        let _ = redeemer.note_system_wake();
+        assert!(changes.has_changed().unwrap_or(false));
+        let _ = *changes.borrow_and_update();
+        assert_eq!(redeemer.list_remotes().len(), 1);
+        assert_eq!(
+            redeemer.connectivity_snapshot("studio").last_check_age_ms,
+            None,
+            "wake must invalidate check evidence"
+        );
+
+        // 2. Partial interface change (e.g. Wi-Fi dropped while Ethernet stays up)
+        //    also invalidates check results and active client backup readiness while
+        //    keeping saved pairings.
+        redeemer.note_explicit_check_completed("studio");
+        let _ = *changes.borrow_and_update();
+        let _ = redeemer.note_partial_interface_change();
+        assert!(changes.has_changed().unwrap_or(false));
+        assert_eq!(redeemer.list_remotes().len(), 1);
+        assert_eq!(
+            redeemer.connectivity_snapshot("studio").last_check_age_ms,
+            None,
+            "partial interface change must invalidate check evidence"
+        );
+
+        // 3. Full network roam also invalidates check results and fires connectivity_changes while keeping saved pairing.
+        redeemer.note_explicit_check_completed("studio");
+        assert!(
+            redeemer
+                .connectivity_snapshot("studio")
+                .last_check_age_ms
+                .is_some()
+        );
+        let _ = *changes.borrow_and_update();
+        let _ = redeemer.note_network_change();
+        assert!(changes.has_changed().unwrap_or(false));
+        assert_eq!(redeemer.list_remotes().len(), 1);
+        assert_eq!(
+            redeemer.connectivity_snapshot("studio").last_check_age_ms,
+            None,
+            "roam must invalidate check evidence"
+        );
+
+        // 4. Closing the last active session viewer releases viewing-dependent standby
+        //    demand on the live carrier EVEN WHILE passive connectivity observation
+        //    (`connectivity_changes()` + `live_outgoing_connections()`) stays open.
+        struct RecordingDemandCarrier {
+            demands: std::sync::Mutex<Vec<crate::PacketDemand>>,
+        }
+        impl crate::CustomCarrier for RecordingDemandCarrier {
+            fn send(
+                &self,
+                _request: http::Request<crate::RequestBody>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<http::Response<crate::BoxAnswerBody>, crate::CustomUnanswered>,
+            > {
+                Box::pin(async {
+                    Err(crate::CustomUnanswered {
+                        delivered: false,
+                        stale: false,
+                    })
+                })
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn give_up(&self) {}
+            fn set_packet_demand(&self, demand: crate::PacketDemand) {
+                self.demands.lock().unwrap().push(demand);
+            }
+            fn kind(&self) -> crate::CarrierKind {
+                crate::CarrierKind::Http3DirectQuic
+            }
+        }
+        let stored_clone = redeemer
+            .stored_remote("studio")
+            .ok()
+            .expect("stored remote studio");
+        let client = redeemer
+            .staged_pairing_client(&stored_clone)
+            .await
+            .ok()
+            .expect("staged pairing client");
+        let recorder = Arc::new(RecordingDemandCarrier {
+            demands: std::sync::Mutex::new(Vec::new()),
+        });
+        let relay_way = Way::Relay("https://relay.example.com".to_owned());
+        client
+            .over(&relay_way)
+            .install_standing(crate::Carrier::from_custom(
+                recorder.clone(),
+                AuthenticatedServerConnection::for_test(serving.identity().clone()),
+            ));
+        let origin = server_pin.to_hex();
+
+        // Active session viewing requests Proactive standby.
+        redeemer.update_phone_demand("studio", &origin, crate::PhonePacketDemand::Viewing);
+        assert_eq!(
+            recorder.demands.lock().unwrap().last().map(|d| d.standby),
+            Some(crate::RelayStandby::Proactive),
+            "active session viewing must request Proactive standby"
+        );
+
+        // Read passive observations while `changes` (SSE map viewer) remains subscribed.
+        assert_eq!(redeemer.live_outgoing_connections().len(), 1);
+        let _ = redeemer.all_connectivity_snapshots();
+
+        // Closing the last active session (Viewing -> Listing) must immediately release
+        // viewing-dependent standby to Disabled even while the map viewer stays open.
+        redeemer.update_phone_demand("studio", &origin, crate::PhonePacketDemand::Listing);
+        assert_eq!(
+            recorder.demands.lock().unwrap().last().map(|d| d.standby),
+            Some(crate::RelayStandby::Disabled),
+            "closing the last active session must release viewing-dependent standby even while map observations stay open"
+        );
+
+        // Likewise, dropping the local app stream guard releases upgrade demand to false
+        // and standby to Disabled while the map viewer stays subscribed.
+        let (_logins_tx, logins_rx) = tokio::sync::watch::channel(shaman_protocol::RelayListing {
+            instance: uuid::Uuid::new_v4(),
+            revision: 0,
+            relays: Vec::new(),
+        });
+        let app_guard = redeemer.open_app(logins_rx);
+        assert_eq!(
+            recorder.demands.lock().unwrap().last().map(|d| d.upgrades),
+            Some(true)
+        );
+        drop(app_guard);
+        let after_drop = recorder.demands.lock().unwrap().last().cloned().unwrap();
+        assert!(!after_drop.upgrades);
+        assert_eq!(after_drop.standby, crate::RelayStandby::Disabled);
+        assert_eq!(redeemer.live_outgoing_connections().len(), 1);
 
         redeemer.shutdown().await;
     }

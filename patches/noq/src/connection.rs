@@ -830,6 +830,36 @@ impl Connection {
         self.0.lock_without_waking("path_stats").path_stats(path_id)
     }
 
+    /// Returns the actual live remote `SocketAddr` for `path_id`, if active
+    /// (`#1288`).
+    pub fn path_remote_address(&self, path_id: PathId) -> Option<SocketAddr> {
+        self.0
+            .lock_without_waking("path_remote_address")
+            .inner
+            .network_path(path_id)
+            .ok()
+            .map(|p| p.remote())
+    }
+
+    /// Resets displayable RTT sample state and the rolling 30-second sending
+    /// loss window for `path_id` (e.g. on relay carrier change; `#1252`, `#1282`).
+    pub fn reset_path_measurements(&self, path_id: PathId) {
+        self.0
+            .lock_without_waking("reset_path_measurements")
+            .inner
+            .reset_path_measurements(path_id);
+    }
+
+    /// Resets displayable RTT sample state and the rolling 30-second sending
+    /// loss window across all active paths (e.g. on system wake or network
+    /// roam; `#1252`, `#1282`).
+    pub fn reset_all_path_measurements(&self) {
+        self.0
+            .lock_without_waking("reset_all_path_measurements")
+            .inner
+            .reset_all_path_measurements();
+    }
+
     /// Current state of the congestion control algorithm, for debugging purposes
     pub fn congestion_state(&self, path_id: PathId) -> Option<Box<dyn Controller>> {
         self.0
@@ -2020,8 +2050,9 @@ impl State {
     /// This gets the stats from [`proto::Connection`]. If that returns `None`
     /// it gets them from `Self::final_path_stats` instead.
     pub(crate) fn path_stats(&mut self, path_id: PathId) -> Option<PathStats> {
+        let now = self.runtime.now();
         self.inner
-            .path_stats(path_id)
+            .path_stats_at(path_id, now)
             .or_else(|| self.final_path_stats.get(&path_id).copied())
     }
 

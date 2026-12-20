@@ -363,6 +363,12 @@ impl ServingServer {
                 name: Some(name.to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect("pair with the other Server");
@@ -461,6 +467,17 @@ impl ServingServer {
             .0
     }
 
+    pub async fn invite_reviewed(&self, ways: Vec<Way>) -> String {
+        self.client
+            .issue_invite(
+                IssueInviteRequest::offering(ways).with_reviewed_sharing(true, false, false),
+            )
+            .await
+            .expect("issue a reviewed Invite")
+            .invite
+            .0
+    }
+
     /// An Invite to this Server granting what one does unless its user says
     /// otherwise.
     pub async fn invite_as_issued(&self) -> String {
@@ -505,6 +522,39 @@ impl ServingServer {
             .update_peer(&peer.id, &request)
             .await
             .expect("edit what the Peer may do");
+    }
+
+    /// Sets this Serving Server's own network sharing consent for the Peer
+    /// named by `fingerprint`.
+    pub async fn set_peer_network_sharing(&self, fingerprint: &str, share: bool) {
+        let peer = self
+            .peers()
+            .await
+            .into_iter()
+            .find(|peer| peer.fingerprint == fingerprint)
+            .expect("the Peer is paired");
+        self.client
+            .set_peer_network_sharing(&peer.id, share)
+            .await
+            .expect("set peer network sharing");
+    }
+
+    /// Sets this Server's network-sharing choice for the outgoing Remote
+    /// named `remote_name`.
+    pub async fn set_remote_network_sharing(&self, remote_name: &str, share: bool) {
+        self.client
+            .set_remote_network_sharing(remote_name, share)
+            .await
+            .expect("set remote network sharing");
+    }
+
+    /// Triggers an independent connectivity probe to the outgoing Remote named
+    /// `remote_name` so sharing choices converge and a standing carrier opens.
+    pub async fn probe_remote(&self, remote_name: &str) {
+        self.client
+            .probe_remote(remote_name)
+            .await
+            .expect("probe remote");
     }
 
     /// Has every Session of its ACP Provider run unrestricted until told

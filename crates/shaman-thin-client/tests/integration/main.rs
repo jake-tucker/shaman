@@ -6,6 +6,8 @@ mod choosing;
 mod compatibility;
 mod drafts;
 mod listing;
+mod network_map;
+mod network_sharing;
 mod pairing;
 mod reach;
 mod recovery;

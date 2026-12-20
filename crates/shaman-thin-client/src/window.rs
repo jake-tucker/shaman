@@ -17,8 +17,8 @@ use shaman_protocol::AgentSelection;
 
 use crate::{
     ActError, Draft, DraftListener, LandingListener, ListingListener, NoticeListener, OpenSession,
-    OutlookListener, PairingOutcome, Subscription, ThinClient, TryInstead, WorkspacesListener,
-    beginning, frame,
+    OutlookListener, PairingOutcome, PreparePairingOutcome, Subscription, ThinClient, TryInstead,
+    WorkspacesListener, beginning, frame,
     listing::ListingView,
     models::{Choosing, Offer, OptionSet},
     notices::WindowNotices,
@@ -679,18 +679,82 @@ impl ThinClientWindow {
     /// the old, and every window remembers of it what it remembered. Keeps
     /// dialling for a few seconds while no way answers, and keeps nothing
     /// where it fails.
+    ///
+    /// This unreviewed flow never enables network sharing on a fresh pairing
+    /// and preserves any existing local choice on retained re-pairing (#1274,
+    /// #1294). Use [`Self::confirm_pairing_reviewed`] when the pairing
+    /// confirmation screen presented the sharing review.
     pub async fn confirm_pairing(
         &self,
         invite: String,
         remote_name: String,
         device_name: String,
     ) -> PairingOutcome {
+        self.confirm_pairing_inner(invite, remote_name, device_name, None)
+            .await
+    }
+
+    /// Runs authenticated `Prepare` on `invite` without spending the invite or
+    /// modifying local pairing state, returning actual proposed access and both
+    /// sharing choices for review before commit (#1274, #1292).
+    pub async fn prepare_pairing(&self, invite: String) -> PreparePairingOutcome {
+        let inner = self.device.inner.clone();
+        let under_way = inner.acts.begin();
+        let prepared = self.device.run(async move {
+            let _under_way = under_way;
+            pairing::prepare(&inner, &invite).await
+        });
+        prepared
+            .await
+            .unwrap_or_else(|error| PreparePairingOutcome::Failed {
+                message: error.to_string(),
+                again: TryInstead::TryAgain,
+            })
+    }
+
+    /// Pairs with the Server `invite` is from after the user reviewed the
+    /// phone's network sharing choice `share_connection_details` on the
+    /// confirmation screen (#1274, #1294). When the server does not support
+    /// per-pairing network sharing, sharing stays private.
+    pub async fn confirm_pairing_reviewed(
+        &self,
+        invite: String,
+        remote_name: String,
+        device_name: String,
+        share_connection_details: bool,
+    ) -> PairingOutcome {
+        self.confirm_pairing_inner(
+            invite,
+            remote_name,
+            device_name,
+            Some(share_connection_details),
+        )
+        .await
+    }
+}
+
+impl ThinClientWindow {
+    async fn confirm_pairing_inner(
+        &self,
+        invite: String,
+        remote_name: String,
+        device_name: String,
+        reviewed_network_sharing: Option<bool>,
+    ) -> PairingOutcome {
         let inner = self.device.inner.clone();
         let window = self.window.clone();
         let under_way = inner.acts.begin();
         let confirmed = self.device.run(async move {
             let _under_way = under_way;
-            pairing::confirm(&inner, &window, &invite, &remote_name, &device_name).await
+            pairing::confirm(
+                &inner,
+                &window,
+                &invite,
+                &remote_name,
+                &device_name,
+                reviewed_network_sharing,
+            )
+            .await
         });
         confirmed
             .await
@@ -699,9 +763,6 @@ impl ThinClientWindow {
                 again: TryInstead::TryAgain,
             })
     }
-}
-
-impl ThinClientWindow {
     /// Turns this window's Outlook as `turn` says, keeping it as the phone's
     /// latest turn.
     async fn turn(&self, turn: crate::listing::Turn) -> Result<(), ActError> {

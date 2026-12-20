@@ -283,6 +283,11 @@ impl KnownRemotes {
         Pairings::new(self.own_fingerprint.clone(), self.listed())
     }
 
+    /// The fingerprint of the Client's own Server's key, once told.
+    pub fn own_fingerprint(&self) -> Option<&str> {
+        self.own_fingerprint.as_deref()
+    }
+
     /// Takes the fingerprint of the Client's own Server's key.
     pub(crate) fn know_own_fingerprint(&mut self, fingerprint: String) {
         self.own_fingerprint = Some(fingerprint);
@@ -437,6 +442,7 @@ mod tests {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }
     }
 

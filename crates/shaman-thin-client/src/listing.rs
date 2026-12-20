@@ -1819,6 +1819,27 @@ impl Listings {
             .map(|followed| followed.answered.fingerprint.clone())
     }
 
+    /// Passive reachability and compatibility standing for `fingerprint` from
+    /// what this Remote has already answered (never initiates network work).
+    pub(crate) fn remote_reach_state(&self, fingerprint: &str) -> (bool, Option<String>) {
+        self.shared
+            .lock()
+            .remotes
+            .iter()
+            .find(|followed| followed.answered.fingerprint == fingerprint)
+            .map(|followed| {
+                let unreachable = followed.answered.unreached.is_some();
+                let behind_note = followed.answered.behind.map(|behind| match behind {
+                    crate::behind::Behind::App => "Update this app".to_owned(),
+                    crate::behind::Behind::Server => {
+                        format!("Update Shaman on {}", followed.answered.name)
+                    }
+                });
+                (unreachable, behind_note)
+            })
+            .unwrap_or((false, None))
+    }
+
     /// Asks the Remote `name` again which Agent a new Session would get, as
     /// the Landing opens.
     pub fn ask_for_agent(&self, name: &str) {
@@ -2276,6 +2297,7 @@ impl Listings {
                     .map(|grant| grant.capabilities().to_vec()),
                 posture_ceiling: answered.grant.as_ref().map(PeerGrant::posture_ceiling),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: shaman_identity::Fingerprint::from_hex(&answered.fingerprint)
                 .unwrap_or_else(|_| {

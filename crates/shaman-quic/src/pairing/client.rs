@@ -448,10 +448,14 @@ impl fmt::Display for H3EnrollmentError {
 impl std::error::Error for H3EnrollmentError {}
 
 /// Streaming HTTP/3 pairing answer body holding a concurrent-stream semaphore
-/// place until the body finishes or is dropped/cancelled.
+/// place and the underlying HTTP/3 client/driver handles until the body
+/// finishes or is dropped/cancelled, matching HTTP/2's behaviour of letting
+/// open response streams drain cleanly when a carrier retires or is dropped.
 pub struct H3PairingAnswerBody {
     body: H3ResponseBody,
     _place: Option<OwnedSemaphorePermit>,
+    _h3: H3Client,
+    _driver: Arc<DriverLifecycleGuard>,
 }
 
 impl H3PairingAnswerBody {
@@ -649,10 +653,16 @@ impl H3PairingConnection {
         }
 
         match self.h3.send_request_tracked(request).await {
-            Ok(response) => Ok(response.map(|body| H3PairingAnswerBody {
-                body,
-                _place: place,
-            })),
+            Ok(response) => {
+                let h3 = self.h3.clone();
+                let driver = Arc::clone(&self.driver);
+                Ok(response.map(|body| H3PairingAnswerBody {
+                    body,
+                    _place: place,
+                    _h3: h3,
+                    _driver: driver,
+                }))
+            }
             Err(H3SendError { error, delivered }) => Err(H3Unanswered { delivered, error }),
         }
     }
@@ -1136,6 +1146,13 @@ impl H3PairingClient {
             protocol_version: target.config.protocol.version,
             offer: None,
             phase: EnrollmentPhase::Prepare,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         };
         let (prepare_resp, prepare_connection_id) =
             match Self::prepare_enrolment(target, token.clone(), &prepare_req).await? {
@@ -1154,6 +1171,13 @@ impl H3PairingClient {
             protocol_version: target.config.protocol.version,
             offer: None,
             phase: EnrollmentPhase::Commit,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         };
         let commit = Self::commit_enrolment(target, token, &commit_req).await?;
 

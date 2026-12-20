@@ -462,6 +462,12 @@ async fn pair_windows_to_wsl(
             name: Some(DISTRO_NAME.to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("Windows redeems WSL2 Invite over AF_HYPERV");
@@ -523,6 +529,12 @@ async fn pair_wsl_back_to_windows(
             name: Some("windows".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("WSL2 redeems Windows Invite over AF_VSOCK");

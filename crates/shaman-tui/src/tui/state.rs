@@ -4645,6 +4645,15 @@ pub enum ApplicationEvent {
         invite: crate::protocol::InviteText,
         error: String,
     },
+    /// Authenticated `Prepare` answer before commit (#1274, #1292).
+    InvitePrepared {
+        request: ConnectRequest,
+        prepared: crate::protocol::PreparedInvite,
+    },
+    InvitePrepareFailed {
+        request: ConnectRequest,
+        error: String,
+    },
     /// The Remote the redemption `request` asked for paired with.
     RemoteRedeemed {
         request: ConnectRequest,
@@ -5038,6 +5047,14 @@ pub enum CommandId {
         column: u16,
         screen_row: u16,
     },
+    /// Toggles the serving-side connection-sharing choice during `/serve` invite creation.
+    ServeToggleNetworkSharing,
+    /// Toggles this machine's connection-sharing choice during `/pair` or pair-back review.
+    ConnectToggleNetworkSharing,
+    /// Toggles reverse pair-back `network:read` during `/pair` review.
+    ConnectTogglePairBackNetworkRead,
+    /// Toggles reverse pair-back connection sharing during `/pair` review.
+    ConnectTogglePairBackNetworkSharing,
     InvokeSemantic(SemanticCommandId),
     /// A semantic command that carries typed text as its own payload rather
     /// than acting on a target already in view state — the Icon Picker's
@@ -5504,6 +5521,12 @@ pub enum ApplicationTransition {
     PreviewInvite {
         request: ConnectRequest,
         invite: crate::protocol::InviteText,
+    },
+    /// Run authenticated `Prepare` before commit without spending the invite
+    /// or modifying permissions (#1274, #1292).
+    PrepareInvite {
+        request: ConnectRequest,
+        prepare: crate::protocol::PrepareInviteRequest,
     },
     /// Redeem an Invite as the reader configured it, and answer with
     /// [`ApplicationEvent::RemoteRedeemed`] or
@@ -6940,6 +6963,14 @@ impl Application {
                     .fail_preview(request, invite, error);
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::InvitePrepared { request, prepared } => {
+                self.state.connect_overlay.show_prepared(request, prepared);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::InvitePrepareFailed { request, error } => {
+                self.state.connect_overlay.fail_prepare(request, error);
+                Ok(ApplicationTransition::Continue)
+            }
             ApplicationEvent::RemoteRedeemed { request, remote } => {
                 self.state.connect_overlay.remote_redeemed(request, remote);
                 Ok(ApplicationTransition::Continue)
@@ -7684,6 +7715,24 @@ impl Application {
                 } else {
                     Ok(ApplicationTransition::Continue)
                 }
+            }
+            CommandId::ServeToggleNetworkSharing => {
+                self.state.serve_overlay.toggle_network_sharing();
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::ConnectToggleNetworkSharing => {
+                self.state.connect_overlay.toggle_network_sharing();
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::ConnectTogglePairBackNetworkRead => {
+                self.state.connect_overlay.toggle_pair_back_network_read();
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::ConnectTogglePairBackNetworkSharing => {
+                self.state
+                    .connect_overlay
+                    .toggle_pair_back_network_sharing();
+                Ok(ApplicationTransition::Continue)
             }
             CommandId::InsertConnectText(text) => {
                 self.state.connect_overlay.insert(&text);
@@ -11848,7 +11897,19 @@ impl Application {
             | SemanticCommandId::UpdateApply
             | SemanticCommandId::UpdateApplyCancel
             | SemanticCommandId::UpdateCopyCommand
-            | SemanticCommandId::UpdateCopyReleaseUrl => Ok(ApplicationTransition::Continue),
+            | SemanticCommandId::UpdateCopyReleaseUrl
+            | SemanticCommandId::NetworkMapToggle
+            | SemanticCommandId::NetworkMapBack
+            | SemanticCommandId::NetworkMapForward
+            | SemanticCommandId::NetworkMapSearch
+            | SemanticCommandId::NetworkMapZoomIn
+            | SemanticCommandId::NetworkMapZoomOut
+            | SemanticCommandId::NetworkMapFitAll
+            | SemanticCommandId::NetworkMapResetLayout
+            | SemanticCommandId::NetworkMapCentre
+            | SemanticCommandId::NetworkMapFocusSelection
+            | SemanticCommandId::NetworkMapShowGraph
+            | SemanticCommandId::NetworkMapShowList => Ok(ApplicationTransition::Continue),
             SemanticCommandId::WslOpen => Ok(self.invoke_wsl_open()),
             SemanticCommandId::HyperlinkOpen => {
                 let target = match invocation.subject {
@@ -12090,10 +12151,14 @@ impl Application {
                 }
             }
             SemanticCommandId::ConnectConfirm => {
-                if let Some((id, name)) = self.state.connect_overlay.accept_offer() {
+                if let Some((id, name, network_sharing)) = self.state.connect_overlay.accept_offer()
+                {
                     return Ok(ApplicationTransition::AnswerOffer {
                         id,
-                        answer: crate::protocol::AnswerOfferRequest::Accept { name },
+                        answer: crate::protocol::AnswerOfferRequest::Accept {
+                            name,
+                            network_sharing,
+                        },
                     });
                 }
                 if self.state.connect_overlay.accepting().is_some() {
@@ -12108,8 +12173,8 @@ impl Application {
                     }
                     return Ok(ApplicationTransition::Continue);
                 }
-                if self.state.connect_overlay.confirm() {
-                    return Ok(ApplicationTransition::Continue);
+                if let Some((request, prepare)) = self.state.connect_overlay.begin_prepare() {
+                    return Ok(ApplicationTransition::PrepareInvite { request, prepare });
                 }
                 if self.state.settings().interactive_pairing {
                     match self.state.connect_overlay.choose_machine_interactive() {

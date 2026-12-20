@@ -51,6 +51,21 @@ pub struct ReadInvite {
     pub held: Option<String>,
     /// The name this phone goes by, as it will give itself to the Server.
     pub device_name: String,
+    /// Initial local sharing choice offered on the reviewed pairing
+    /// confirmation screen (`true` for a fresh ordinary pairing; preserved
+    /// existing local choice when re-pairing a server this phone already
+    /// holds).
+    pub initial_share_connection_details: bool,
+    /// Core-owned label for the pairing confirmation screen's sharing toggle.
+    pub sharing_toggle_label: String,
+    /// Core-owned explanation shown beside the pairing confirmation screen's
+    /// network sharing control.
+    ///
+    /// Note: #1294 provides the phone's sharing review on the confirmation
+    /// screen and clamps older servers to private on commit; #1292 will
+    /// upgrade this to post-preparation actual proposed read access and both
+    /// sharing choices once two-phase prepare-before-commit lands.
+    pub sharing_note: String,
 }
 
 /// A way an Invite offers.
@@ -158,7 +173,7 @@ fn build_read_invite(
     fingerprint: String,
     hostname: String,
     ways: &[Way],
-    held: Option<String>,
+    held: Option<(String, bool)>,
 ) -> ReadInvite {
     let policy = inner.timings.redeemer.direct_address_policy;
     let ways = policy.sanitize_ways(ways);
@@ -174,6 +189,12 @@ fn build_read_invite(
             _ => None,
         })
         .collect();
+    let (held_name, initial_share_connection_details) = match held {
+        Some((name, local_share)) => (Some(name), local_share),
+        None => (None, true),
+    };
+    let display_name = held_name.as_deref().unwrap_or(&hostname);
+    let sharing_note = crate::network_sharing::pairing_sharing_note(display_name);
     ReadInvite {
         fingerprint,
         ways: ways
@@ -195,8 +216,8 @@ fn build_read_invite(
                 }
             })
             .collect(),
-        remote_name: held.clone().unwrap_or_else(|| hostname.clone()),
-        held: held.map(|name| {
+        remote_name: held_name.clone().unwrap_or_else(|| hostname.clone()),
+        held: held_name.map(|name| {
             format!(
                 "This phone is already paired with this server as {name}. Pairing again replaces \
                  that pairing."
@@ -204,6 +225,210 @@ fn build_read_invite(
         }),
         hostname,
         device_name: inner.device.borrow().name.clone(),
+        initial_share_connection_details,
+        sharing_toggle_label: shaman_client_model::paired_peers::SHARE_CONNECTION_DETAILS_LABEL
+            .to_owned(),
+        sharing_note,
+    }
+}
+
+/// Post-preparation review details for the phone's pairing confirmation screen
+/// after authenticated `Prepare` and before `Commit` (#1274, #1292). Never
+/// includes the Serving Server's topology.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PreparedPairing {
+    /// Server hostname reported in authenticated `Prepare`.
+    pub hostname: String,
+    /// Full fingerprint of the Serving Server's identity key.
+    pub fingerprint: String,
+    /// Actual proposed `network:read` status line (e.g. `"Network read: allowed"`).
+    pub proposed_read_access: String,
+    /// Serving Server's sharing choice line (e.g. `"Studio’s sharing choice: on"`).
+    pub other_sharing_line: String,
+    /// Core-owned label for this phone's sharing toggle.
+    pub local_sharing_label: String,
+    /// Core-owned disclosure explaining what is revealed and excluded.
+    pub disclosure: String,
+    /// Core-owned cancellation assurance (invite stays unspent, permissions unchanged).
+    pub cancellation_note: String,
+    /// Optional note when this phone already retains a pairing with this server.
+    pub retained_note: Option<String>,
+    /// Whether the Serving Server supports reviewed network sharing during pairing.
+    pub supports_review: bool,
+    /// Initial value for this phone's sharing toggle.
+    pub initial_local_share: bool,
+}
+
+/// What came of running authenticated `Prepare` before commit on the phone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PreparePairingOutcome {
+    Prepared {
+        prepared: PreparedPairing,
+    },
+    Failed {
+        message: String,
+        again: TryInstead,
+    },
+    LoginNeeded {
+        message: String,
+        login: LoginOffer,
+        try_again: String,
+    },
+}
+
+/// Builds a [`PreparedPairing`] using the core's own [`shaman_client_model::paired_peers::PairingPreparationReview`]
+/// projection so debug fake scenarios never duplicate core prose in Swift.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn fake_prepared_pairing(
+    hostname: String,
+    display_name: String,
+    fingerprint: String,
+    supports_review: bool,
+    network_read_allowed: bool,
+    serving_share: Option<bool>,
+    retained_identity: bool,
+    initial_local_share: bool,
+) -> PreparedPairing {
+    let mut capabilities = vec![shaman_protocol::PeerCapability::SessionsRead];
+    if network_read_allowed {
+        capabilities.push(shaman_protocol::PeerCapability::NetworkRead);
+    }
+    let grant = shaman_protocol::PeerGrant::new(
+        capabilities,
+        shaman_protocol::PostureCeiling::Unrestricted,
+    );
+    let prepared = shaman_protocol::PreparedInvite {
+        hostname: hostname.clone(),
+        fingerprint: fingerprint.clone(),
+        grant: shaman_protocol::StatedGrant::from(grant),
+        serving_share: supports_review.then_some(serving_share).flatten(),
+        supports_network_sharing_review: supports_review,
+        retained_identity,
+        existing_local_share: retained_identity.then_some(initial_local_share),
+        initial_local_share: supports_review && initial_local_share,
+    };
+    let review =
+        shaman_client_model::paired_peers::PairingPreparationReview::of(&prepared, &display_name);
+    PreparedPairing {
+        hostname,
+        fingerprint,
+        proposed_read_access: review.proposed_read_access,
+        other_sharing_line: review.other_sharing_line,
+        local_sharing_label: review.local_sharing_label.to_owned(),
+        disclosure: review.disclosure.to_owned(),
+        cancellation_note: review.cancellation_note.to_owned(),
+        retained_note: review.retained_note,
+        supports_review: review.supports_review,
+        initial_local_share: review.initial_local_share,
+    }
+}
+
+/// Runs authenticated `EnrollmentPhase::Prepare` for `text` without spending
+/// the invite or modifying local pairing records (#1274, #1292).
+pub(crate) async fn prepare(inner: &Arc<Inner>, text: &str) -> PreparePairingOutcome {
+    let mut invite = match shaman_pairing::invite_v2::parse_staged_user_invite_v2(text) {
+        Ok(invite) => ParsedInvite::from(invite),
+        Err(error) => {
+            return PreparePairingOutcome::Failed {
+                message: unread_v2(&error),
+                again: TryInstead::ScanAgain,
+            };
+        }
+    };
+    let policy = inner.timings.redeemer.direct_address_policy;
+    invite.ways = policy
+        .sanitize_ways(&invite.ways)
+        .into_iter()
+        .filter(|way| dialled(way, policy))
+        .collect();
+    invite
+        .staged_ways
+        .retain(|way| !matches!(way, shaman_pairing::StagedWay::Wsl { .. }));
+    if invite.ways.is_empty() {
+        return PreparePairingOutcome::Failed {
+            message: "This invite offers no way a phone can dial.".to_owned(),
+            again: TryInstead::ScanAgain,
+        };
+    }
+    let ways = invite.ways.clone();
+    let held_name = held_as(inner, &invite);
+    let prepared_key = (
+        invite.server_pin.to_string(),
+        invite.token.enrollment_common_name().as_str().to_owned(),
+    );
+    match inner
+        .redeemer
+        .prepare_parsed_invite(invite, Vec::new())
+        .await
+    {
+        Ok(prepared) => {
+            inner.prepared_pairings.lock().unwrap().insert(
+                prepared_key,
+                (
+                    prepared.supports_network_sharing_review,
+                    prepared.serving_share,
+                ),
+            );
+            let display_name = held_name.as_deref().unwrap_or(&prepared.hostname);
+            let review = shaman_client_model::paired_peers::PairingPreparationReview::of(
+                &prepared,
+                display_name,
+            );
+            PreparePairingOutcome::Prepared {
+                prepared: PreparedPairing {
+                    hostname: prepared.hostname,
+                    fingerprint: prepared.fingerprint,
+                    proposed_read_access: review.proposed_read_access,
+                    other_sharing_line: review.other_sharing_line,
+                    local_sharing_label: review.local_sharing_label.to_owned(),
+                    disclosure: review.disclosure.to_owned(),
+                    cancellation_note: review.cancellation_note.to_owned(),
+                    retained_note: review.retained_note,
+                    supports_review: review.supports_review,
+                    initial_local_share: review.initial_local_share,
+                },
+            }
+        }
+        Err(failure) => {
+            let relay_hint = refused_at(&failure).or_else(|| inner.relays.hint(&ways));
+            match relay_hint {
+                Some(hint)
+                    if (failure.code == SessionErrorCode::PairingConnectionFailed
+                        && !failure.said_by_the_other)
+                        || matches!(
+                            failure.code,
+                            SessionErrorCode::RelayLoginNeeded
+                                | SessionErrorCode::RelayDifferentAccounts
+                        ) =>
+                {
+                    match login_needed(&hint) {
+                        PairingOutcome::LoginNeeded {
+                            message,
+                            login,
+                            try_again,
+                        } => PreparePairingOutcome::LoginNeeded {
+                            message,
+                            login,
+                            try_again,
+                        },
+                        _ => PreparePairingOutcome::Failed {
+                            message: failure.message,
+                            again: TryInstead::TryAgain,
+                        },
+                    }
+                }
+                _ => match failed(failure) {
+                    PairingOutcome::Failed { message, again } => {
+                        PreparePairingOutcome::Failed { message, again }
+                    }
+                    _ => PreparePairingOutcome::Failed {
+                        message: "Pairing preparation failed.".to_owned(),
+                        again: TryInstead::TryAgain,
+                    },
+                },
+            }
+        }
     }
 }
 
@@ -217,6 +442,7 @@ pub(crate) async fn confirm(
     text: &str,
     remote_name: &str,
     device_name: &str,
+    reviewed_network_sharing: Option<bool>,
 ) -> PairingOutcome {
     let mut invite = match shaman_pairing::invite_v2::parse_staged_user_invite_v2(text) {
         Ok(invite) => ParsedInvite::from(invite),
@@ -271,10 +497,46 @@ pub(crate) async fn confirm(
 
     // One pairing at a time, so two never replace one another's Remote.
     let _pairing = inner.pairing.lock().await;
+    let prepared_key = (
+        invite.server_pin.to_string(),
+        invite.token.enrollment_common_name().as_str().to_owned(),
+    );
+    let prepared_state = inner
+        .prepared_pairings
+        .lock()
+        .unwrap()
+        .get(&prepared_key)
+        .copied();
+    let (network_sharing_reviewed, effective_sharing, acked_serving_share) =
+        match (reviewed_network_sharing, prepared_state) {
+            (Some(choice), Some((true, serving_share))) => (true, Some(choice), serving_share),
+            // Always honour an explicit `false` (declining/withdrawing sharing)
+            // even without preparation, without claiming review or activating
+            // network:read (#1292).
+            (Some(false), _) => (false, Some(false), None),
+            _ => (false, None, None),
+        };
     let replaced = held_as(inner, &invite);
     let ways = invite.ways.clone();
-    let remote = match keep_dialling(inner, invite, &remote_name, &device_name).await {
-        Ok(remote) => remote,
+    let remote = match keep_dialling(
+        inner,
+        invite,
+        &remote_name,
+        &device_name,
+        effective_sharing,
+        network_sharing_reviewed,
+        acked_serving_share,
+    )
+    .await
+    {
+        Ok(remote) => {
+            inner
+                .prepared_pairings
+                .lock()
+                .unwrap()
+                .remove(&prepared_key);
+            remote
+        }
         Err(failure) => {
             // Whatever was shown of it while it was under way goes.
             inner.remotes.refresh();
@@ -342,6 +604,9 @@ async fn keep_dialling(
     invite: ParsedInvite,
     remote_name: &str,
     device_name: &str,
+    reviewed_network_sharing: Option<bool>,
+    network_sharing_reviewed: bool,
+    acked_serving_share: Option<bool>,
 ) -> Result<shaman_protocol::Remote, PairingFailure> {
     let until = tokio::time::Instant::now() + inner.timings.pairing_keeps_dialling;
     loop {
@@ -354,10 +619,19 @@ async fn keep_dialling(
                     name: Some(remote_name.to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: reviewed_network_sharing,
+                    network_sharing_reviewed,
+                    acked_serving_share,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some(device_name.to_owned()),
                     replacing: true,
+                    reviewed_network_sharing,
+                    network_sharing_reviewed,
+                    acked_serving_share,
                 },
             )
             .await;
@@ -458,8 +732,13 @@ fn read_categorised(inner: &Inner, text: &str) -> CategorisedInviteReading {
         .redeemer
         .records()
         .into_iter()
-        .find(|stored| stored.server_pin == invite.serving_pin)
-        .map(|stored| stored.remote.name);
+        .find(|stored| stored.server_pin == invite.serving_pin && !stored.uncommitted)
+        .map(|stored| {
+            (
+                stored.remote.name,
+                stored.remote.network_sharing.local_share,
+            )
+        });
     let hostname =
         shaman_pairing::invite_v2::shown_invite_hostname(&invite.hostname, &invite.serving_pin);
     CategorisedInviteReading::Readable {

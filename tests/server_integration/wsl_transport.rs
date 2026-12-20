@@ -193,6 +193,12 @@ async fn two_real_servers_pair_pair_back_and_rebind_vm_id_over_way_wsl() {
             name: Some("ubuntu".to_owned()),
             ways: Vec::new(),
             pair_back: true,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem WSL Invite over AF_HYPERV <-> AF_VSOCK mutual TLS 1.3");
@@ -218,6 +224,7 @@ async fn two_real_servers_pair_pair_back_and_rebind_vm_id_over_way_wsl() {
             offer_id,
             AnswerOfferRequest::Accept {
                 name: "windows".to_owned(),
+                network_sharing: None,
             },
         )
         .await
@@ -445,6 +452,12 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             name: Some("mac-peer".to_owned()),
             ways: Vec::new(),
             pair_back: true,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("Windows pairs with non-WSL Peer offering pair-back");
@@ -455,6 +468,7 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             lan_offers.held[0].id,
             AnswerOfferRequest::Accept {
                 name: "win-lan".to_owned(),
+                network_sharing: None,
             },
         )
         .await
@@ -509,6 +523,12 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             name: Some("debian".to_owned()),
             ways: Vec::new(),
             pair_back: true,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("Windows pairs with WSL Peer offering pair-back");
@@ -519,6 +539,7 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
             wsl_offers.held[0].id,
             AnswerOfferRequest::Accept {
                 name: "windows".to_owned(),
+                network_sharing: None,
             },
         )
         .await
@@ -605,6 +626,12 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
             name: Some("windows-temp".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .unwrap();
@@ -642,6 +669,12 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
             name: Some("ubuntu-direct".to_owned()),
             ways: Vec::new(),
             pair_back: true,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .unwrap();
@@ -652,6 +685,7 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
             offers.held[0].id,
             AnswerOfferRequest::Accept {
                 name: "windows-back".to_owned(),
+                network_sharing: None,
             },
         )
         .await

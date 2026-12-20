@@ -26,6 +26,7 @@ public struct DeviceScreen: View {
   @State private var model: DeviceModel
   @State private var path: [DeviceRoute] = []
   @State private var scanning: ScanningModel
+  @State private var networkMap: NetworkMapPresentation?
   /// The Remote whose name is being written, while one is.
   @FocusState private var naming: String?
   @Environment(\.dismiss) private var dismiss
@@ -46,6 +47,14 @@ public struct DeviceScreen: View {
         if let device = model.device {
           if let pairAgain = device.pairAgain {
             self.pairAgain(pairAgain, warning: device.lingeringAuthorityWarning)
+          }
+          Section {
+            Button {
+              networkMap = NetworkMapPresentation(focusRemote: nil)
+            } label: {
+              Label(networkMapWords().openFromDeviceLabel, systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            .accessibilityIdentifier("servers.networkMap")
           }
           servers(model.servers?.remotes ?? [])
           if let servers = model.servers {
@@ -76,7 +85,17 @@ public struct DeviceScreen: View {
             dismiss()
           }
         case .serverDetails(let remote):
-          ServerDetailsScreen(remote: remote, device: core.device)
+          ServerDetailsScreen(
+            remote: remote,
+            device: core.device,
+            manageNetworkSharing: {
+              path.append(.networkSharing(focus: remote.remote))
+            },
+            showOnNetworkMap: {
+              networkMap = NetworkMapPresentation(focusRemote: remote.remote)
+            })
+        case .networkSharing(let focus):
+          NetworkSharingScreen(device: core.device, focusedRemote: focus)
         }
       }
       .navigationTitle("Servers & device")
@@ -105,6 +124,9 @@ public struct DeviceScreen: View {
       Text(verbatim: row.removal)
     }
     .relayLogin($model.loggingIn, core: core) { _ in }
+    .fullScreenCover(item: $networkMap) { presentation in
+      NetworkMapScreen(device: core.device, focusRemote: presentation.focusRemote)
+    }
     .confirmationDialog(
       "Remove relay", isPresented: model.removingShown, titleVisibility: .visible, presenting: model.removing
     ) { row in
@@ -164,6 +186,16 @@ public struct DeviceScreen: View {
               .foregroundStyle(.orange)
               .accessibilityIdentifier("server.\(remote.name).accessRemedy")
           }
+          Text(verbatim: remote.networkSharing.statusLine)
+            .font(.footnote)
+            .foregroundStyle(sharingStatusColor(remote.networkSharing.effective))
+            .accessibilityIdentifier("server.\(remote.name).sharing")
+          if let warning = remote.networkSharing.pendingWithdrawalWarning {
+            Text(verbatim: warning)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+              .accessibilityIdentifier("server.\(remote.name).sharingWarning")
+          }
           if let diagnostic = remote.connection.diagnosticNote {
             Text(diagnostic)
               .font(.footnote)
@@ -220,6 +252,12 @@ public struct DeviceScreen: View {
           Button("Remove", role: .destructive) { model.removingRemote = remote }
             .accessibilityIdentifier("server.\(remote.name).remove")
         }
+      }
+      if !remotes.isEmpty {
+        NavigationLink(value: DeviceRoute.networkSharing(focus: nil)) {
+          Label("Network sharing", systemImage: "network")
+        }
+        .accessibilityIdentifier("servers.networkSharing")
       }
       NavigationLink(value: DeviceRoute.pairAnother) {
         Label("Pair another server", systemImage: "plus")
@@ -384,10 +422,30 @@ public struct DeviceScreen: View {
   }
 }
 
-/// Passive connection details, bounded redacted history, and saved identity details for a paired server.
+/// Passive connection details, bounded redacted history, network sharing summary, and saved identity details for a
+/// paired server.
 struct ServerDetailsScreen: View {
-  let remote: ServerRow
+  let initialRemote: ServerRow
   let device: any DeviceCore
+  let manageNetworkSharing: () -> Void
+  let showOnNetworkMap: () -> Void
+  @State private var liveRemote: ServerRow?
+
+  init(
+    remote: ServerRow,
+    device: any DeviceCore,
+    manageNetworkSharing: @escaping () -> Void = {},
+    showOnNetworkMap: @escaping () -> Void = {}
+  ) {
+    self.initialRemote = remote
+    self.device = device
+    self.manageNetworkSharing = manageNetworkSharing
+    self.showOnNetworkMap = showOnNetworkMap
+  }
+
+  private var remote: ServerRow {
+    liveRemote ?? initialRemote
+  }
 
   var body: some View {
     Form {
@@ -424,6 +482,34 @@ struct ServerDetailsScreen: View {
             .foregroundStyle(.orange)
             .accessibilityIdentifier("server.details.diagnostic")
         }
+        Button {
+          showOnNetworkMap()
+        } label: {
+          Label(networkMapWords().openFromServerLabel, systemImage: "point.3.connected.trianglepath.dotted")
+        }
+        .accessibilityIdentifier("server.details.networkMap")
+      }
+      Section("Network sharing") {
+        Text(verbatim: remote.networkSharing.networkReadLabel)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("server.details.networkRead")
+        Text(verbatim: remote.networkSharing.localLabel)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("server.details.localSharing")
+        Text(verbatim: remote.networkSharing.statusLine)
+          .font(.footnote)
+          .foregroundStyle(sharingStatusColor(remote.networkSharing.effective))
+          .accessibilityIdentifier("server.details.effectiveSharing")
+        if let warning = remote.networkSharing.pendingWithdrawalWarning {
+          Text(verbatim: warning)
+            .font(.footnote)
+            .foregroundStyle(.orange)
+            .accessibilityIdentifier("server.details.sharingWarning")
+        }
+        Button("Manage network sharing", action: manageNetworkSharing)
+          .accessibilityIdentifier("server.details.manageNetworkSharing")
       }
       Section("Recent history") {
         if remote.connection.historyLines.isEmpty {
@@ -483,6 +569,13 @@ struct ServerDetailsScreen: View {
     }
     .navigationTitle(remote.name)
     .navigationBarTitleDisplayMode(.inline)
+    .task {
+      for await servers in device.servers() {
+        if let updated = servers.remotes.first(where: { $0.remote == initialRemote.remote }) {
+          liveRemote = updated
+        }
+      }
+    }
   }
 }
 
@@ -496,6 +589,8 @@ private enum DeviceRoute: Hashable {
   case confirm(String)
   /// Viewing saved identity details of a paired server.
   case serverDetails(ServerRow)
+  /// Managing per-directed-pairing network sharing across paired servers, optionally highlighting one server.
+  case networkSharing(focus: String?)
 }
 
 /// What the sheet of Servers, Relays and This device holds while it is up.
@@ -716,6 +811,7 @@ struct Fingerprint: View {
 struct Banner: View {
   let text: String
   var quiet = false
+  var identifier = "banner"
 
   var body: some View {
     Text(text)
@@ -730,7 +826,7 @@ struct Banner: View {
         }
       }
       .padding(.horizontal)
-      .accessibilityIdentifier("banner")
+      .accessibilityIdentifier(identifier)
   }
 }
 
@@ -774,6 +870,11 @@ public struct CoreFailedScreen: View {
       description: Text(message)
     )
   }
+}
+
+private struct NetworkMapPresentation: Identifiable {
+  let id = UUID()
+  let focusRemote: String?
 }
 
 #if DEBUG

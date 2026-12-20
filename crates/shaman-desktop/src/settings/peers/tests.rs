@@ -55,7 +55,14 @@ fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     rt.update(|window, _| {
         window.settings.pose_open();
         window.settings.group = SettingGroup::Orchestration;
-        window.settings.preview_scroll_bottom = true;
+    });
+    settled(rt);
+    let scroll_target = peers
+        .last()
+        .map(|peer| peer_key(&peer.id))
+        .unwrap_or_else(|| SECTION_KEY.to_owned());
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, scroll_target);
     });
     settled(rt);
     let _ = asked(&mut replies);
@@ -484,5 +491,423 @@ fn peer_details_reveal_full_fingerprint_and_attributed_storage_claim_without_lis
             &part_key(&preserved_peer.id, "identity-unknown-attempt")
         ),
         "Update Shaman on this machine to recognise this identity."
+    );
+}
+
+#[test]
+fn network_read_access_shows_effective_rights_requires_review_and_never_resumes_paused_peers() {
+    let upgraded_full = fixtures::peer(
+        "studio",
+        "aa11bb22",
+        PeerGrantPreset::Full.unreviewed_grant(),
+    );
+    let paused = fixtures::peer(
+        "tablet",
+        "cc33dd44",
+        PeerGrant::new([], PostureCeiling::Ask),
+    );
+    let reader = phone(); // Operate includes network:read
+
+    let (Opened { mut rt, .. }, mut replies) =
+        on_paired_peers(&[reader.clone(), upgraded_full.clone(), paused.clone()]);
+
+    // Each incoming peer shows its effective network read right and separate disclosure state.
+    assert_eq!(
+        text_of(&rt, &part_key(&reader.id, "network-read")),
+        "Network read: allowed"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&reader.id, "sharing-local")),
+        "Local sharing: off"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&reader.id, "sharing-status")),
+        "Connection sharing: Private on this machine"
+    );
+    assert_eq!(text_of(&rt, &part_key(&upgraded_full.id, "access")), "Full");
+    assert_eq!(
+        text_of(&rt, &part_key(&upgraded_full.id, "network-read")),
+        "Network read: off"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&paused.id, "network-read")),
+        "Network read: paused"
+    );
+
+    // Expanding network:read via Full preset on an upgraded Full peer requires deliberate review.
+    press(&mut rt, &part_key(&upgraded_full.id, "edit"));
+    settled(&mut rt);
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_none());
+
+    pick(&mut rt, PRESETS_KEY, "Full");
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_some());
+    let tree = rt.accessibility_json();
+    assert!(
+        a11y_states(a11y_node(&tree, SAVE_KEY).unwrap()).contains(&"disabled"),
+        "Save must stay disabled until network:read expansion is reviewed"
+    );
+    press(&mut rt, SAVE_KEY);
+    settled(&mut rt);
+    assert_eq!(requests(&mut replies), []);
+
+    // Confirming the review enables Save and sends the explicit network:read addition.
+    press(&mut rt, NETWORK_REVIEW_CONFIRM_KEY);
+    settled(&mut rt);
+    press(&mut rt, SAVE_KEY);
+    let asked_for = requests(&mut replies);
+    let [
+        PeersRequest::Update {
+            request_id,
+            peer_id,
+            request,
+        },
+    ] = &asked_for[..]
+    else {
+        panic!("expected one Update request after review confirmation: {asked_for:?}");
+    };
+    assert_eq!(*peer_id, upgraded_full.id);
+    assert!(
+        request
+            .add_capabilities
+            .contains(&PeerCapability::NetworkRead)
+    );
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Updated {
+            request_id: *request_id,
+            result: Ok(()),
+        }),
+    );
+    settled(&mut rt);
+
+    // Withdrawing network:read requires no confirmation.
+    let reader_edit = part_key(&reader.id, "edit");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, reader_edit));
+    settled(&mut rt);
+    press(&mut rt, &part_key(&reader.id, "edit"));
+    settled(&mut rt);
+    press(&mut rt, &capability_key(PeerCapability::NetworkRead));
+    settled(&mut rt);
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_none());
+    press(&mut rt, SAVE_KEY);
+    let withdrew = requests(&mut replies);
+    let [
+        PeersRequest::Update {
+            request_id,
+            request,
+            ..
+        },
+    ] = &withdrew[..]
+    else {
+        panic!("expected withdrawal request without review confirmation: {withdrew:?}");
+    };
+    assert_eq!(
+        request.remove_capabilities,
+        vec![PeerCapability::NetworkRead]
+    );
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Updated {
+            request_id: *request_id,
+            result: Ok(()),
+        }),
+    );
+    settled(&mut rt);
+
+    // Editing a paused peer disables Read network observations so it can never resume it.
+    press(&mut rt, &part_key(&paused.id, "edit"));
+    settled(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(
+        a11y_states(a11y_node(&tree, &capability_key(PeerCapability::NetworkRead)).unwrap())
+            .contains(&"disabled"),
+        "Read network observations must be disabled for a paused peer"
+    );
+    press(&mut rt, &capability_key(PeerCapability::NetworkRead));
+    settled(&mut rt);
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_none());
+    assert_eq!(requests(&mut replies), []);
+}
+
+#[test]
+fn paired_remotes_show_received_network_read_grant_separate_from_disclosure() {
+    use crate::settings::serving::remote_part_key;
+    use shaman_protocol::{Remote, RemoteStatus};
+
+    let make_remote = |name: &str, grant: Option<PeerGrant>| Remote {
+        name: name.to_owned(),
+        fingerprint: "1234567890abcdef".repeat(4),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: grant.as_ref().map(|g| g.capabilities().to_vec()),
+        posture_ceiling: grant.as_ref().map(PeerGrant::posture_ceiling),
+        identity: None,
+        network_sharing: Default::default(),
+    };
+
+    let granted = make_remote("studio", Some(PeerGrantPreset::Operate.grant()));
+    let not_granted = make_remote("mini", Some(PeerGrantPreset::Full.unreviewed_grant()));
+    let paused = make_remote("nas", Some(PeerGrant::new([], PostureCeiling::Ask)));
+
+    let (Opened { mut rt, .. }, _) = on_paired_peers(&[]);
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![granted, not_granted, paused])),
+    );
+    settled(&mut rt);
+
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "network-read")),
+        "Network read: granted"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "sharing-local")),
+        "Local sharing: off"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "sharing-status")),
+        "Connection sharing: Private on this machine"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("mini", "network-read")),
+        "Network read: not granted"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("nas", "network-read")),
+        "Network read: paused"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("nas", "sharing-status")),
+        "Connection sharing: Paused"
+    );
+}
+
+#[test]
+fn directed_pairing_sharing_review_names_local_readers_and_withdraws_immediately() {
+    use crate::settings::serving::remote_part_key;
+    use shaman_protocol::{NetworkSharingState, Remote, RemoteStatus};
+
+    // Locally known authorised reader ("MacBook") vs non-reader ("Observer")
+    // vs paused peer ("Paused").
+    let mut reader = fixtures::peer("MacBook", "reader-id", PeerGrantPreset::Operate.grant());
+    let observer = fixtures::peer("Observer", "observer-id", PeerGrantPreset::Observe.grant());
+    let paused = fixtures::peer(
+        "Paused",
+        "paused-id",
+        PeerGrant::new([], PostureCeiling::Routine),
+    );
+
+    // Outgoing remote ("Studio") with confirmed sharing -> then pending offline withdrawal.
+    let mut studio = Remote {
+        name: "Studio".to_owned(),
+        fingerprint: "1234567890abcdef".repeat(4),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: Some(PeerGrantPreset::Operate.grant().capabilities().to_vec()),
+        posture_ceiling: Some(PostureCeiling::Routine),
+        identity: None,
+        network_sharing: NetworkSharingState::default(),
+    };
+
+    let (Opened { mut rt, .. }, mut replies) =
+        on_paired_peers(&[reader.clone(), observer.clone(), paused.clone()]);
+    land(&mut rt, server(ManagedEvent::Remotes(vec![studio.clone()])));
+    settled(&mut rt);
+
+    // 1. Expanding sharing on incoming peer ("Observer") opens review naming
+    //    only locally known readers ("MacBook"), explains remote & future
+    //    viewers, and disables submit until confirmed.
+    press(&mut rt, &part_key(&observer.id, "sharing-toggle"));
+    settled(&mut rt);
+    assert!(find(&rt, &part_key(&observer.id, "sharing-review")).is_some());
+    let readers_text = text_of(&rt, &part_key(&observer.id, "sharing-review-readers"));
+    assert!(readers_text.contains("MacBook"), "{readers_text}");
+    assert!(!readers_text.contains("Observer"), "{readers_text}");
+    assert!(!readers_text.contains("Paused"), "{readers_text}");
+    let explanation = text_of(&rt, &part_key(&observer.id, "sharing-review-explanation"));
+    assert!(explanation.contains("Observer’s viewers"), "{explanation}");
+    assert!(
+        explanation.contains("future authorised viewers"),
+        "{explanation}"
+    );
+    assert!(
+        explanation.contains("does not fetch Observer’s reader list"),
+        "{explanation}"
+    );
+
+    // Submit stays disabled until confirmed.
+    press(&mut rt, &part_key(&observer.id, "sharing-review-enable"));
+    settled(&mut rt);
+    assert_eq!(requests(&mut replies), []);
+
+    // Confirm and enable -> sends PeersRequest::SetNetworkSharing { share: true }.
+    press(&mut rt, &part_key(&observer.id, "sharing-review-confirm"));
+    settled(&mut rt);
+    press(&mut rt, &part_key(&observer.id, "sharing-review-enable"));
+    settled(&mut rt);
+    let sent = requests(&mut replies);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        &sent[0],
+        PeersRequest::SetNetworkSharing {
+            peer_id,
+            share: true,
+            ..
+        } if peer_id == &observer.id
+    ));
+
+    // 2. Withdrawing on an already-shared incoming peer ("MacBook") sends
+    //    share: false immediately without any review panel.
+    reader.network_sharing.set_local_share(true);
+    reader.network_sharing.apply_remote_choice(true, 1);
+    reader.network_sharing.apply_ack(1);
+    land(
+        &mut rt,
+        server(ManagedEvent::Peers(vec![
+            reader.clone(),
+            observer.clone(),
+            paused.clone(),
+        ])),
+    );
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, &part_key(&reader.id, "sharing-local")),
+        "Local sharing: on"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&reader.id, "sharing-status")),
+        "Connection sharing: Shared"
+    );
+    press(&mut rt, &part_key(&reader.id, "sharing-toggle"));
+    settled(&mut rt);
+    assert!(find(&rt, &part_key(&reader.id, "sharing-review")).is_none());
+    let sent = requests(&mut replies);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        &sent[0],
+        PeersRequest::SetNetworkSharing {
+            peer_id,
+            share: false,
+            ..
+        } if peer_id == &reader.id
+    ));
+
+    // 3. Outgoing remote ("Studio"): expansion review names local readers,
+    //    and pending offline withdrawal renders the explicit warning.
+    let studio_toggle = remote_part_key("Studio", "sharing-toggle");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, studio_toggle));
+    settled(&mut rt);
+    press(&mut rt, &remote_part_key("Studio", "sharing-toggle"));
+    settled(&mut rt);
+    assert!(find(&rt, &remote_part_key("Studio", "sharing-review")).is_some());
+    assert!(text_of(&rt, &remote_part_key("Studio", "sharing-review-readers")).contains("MacBook"));
+    press(
+        &mut rt,
+        &remote_part_key("Studio", "sharing-review-confirm"),
+    );
+    settled(&mut rt);
+    press(&mut rt, &remote_part_key("Studio", "sharing-review-enable"));
+    settled(&mut rt);
+    let own_sent: Vec<_> = asked(&mut replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            crate::run::Ask::Own(own) => Some(own),
+            _ => None,
+        })
+        .collect();
+    assert!(own_sent.iter().any(|req| matches!(
+        req,
+        crate::run::own::OwnRequest::SetRemoteNetworkSharing {
+            remote,
+            share: true,
+            ..
+        } if remote == "Studio"
+    )));
+
+    // Pending offline withdrawal on outgoing remote shows warning immediately.
+    studio.network_sharing.set_local_share(true);
+    studio.network_sharing.apply_remote_choice(true, 1);
+    studio.network_sharing.apply_ack(1);
+    studio.network_sharing.set_local_share(false);
+    land(&mut rt, server(ManagedEvent::Remotes(vec![studio])));
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, &remote_part_key("Studio", "sharing-local")),
+        "Local sharing: off"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("Studio", "sharing-status")),
+        "Connection sharing: Private on this machine"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("Studio", "sharing-warning")),
+        "Studio may still share this pairing until it receives your change."
+    );
+}
+
+#[test]
+fn named_sharing_scenes_render_review_warning_unsupported_and_refusal() {
+    use crate::testing::{Opening, pose};
+
+    // 1. settings-peer-sharing-review poses the inline expansion review panel.
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "settings-peer-sharing-review");
+    let first_id = rt.state.model.peers()[0].id.clone();
+    assert!(find(&rt, &part_key(&first_id, "sharing-review")).is_some());
+    assert!(
+        text_of(&rt, &part_key(&first_id, "sharing-review-explanation"))
+            .contains("future authorised viewers")
+    );
+
+    // 2. settings-peer-sharing-warning poses pending offline withdrawal warning
+    //    and an older unsupported peer ("Update <name>" without "version"/"floor").
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "settings-peer-sharing-warning");
+    let peers = rt.state.model.peers().to_vec();
+    let first = &peers[0];
+    let last = peers.last().unwrap();
+    assert_eq!(
+        text_of(&rt, &part_key(&first.id, "sharing-warning")),
+        format!(
+            "{} may still share this pairing until it receives your change.",
+            first.name
+        )
+    );
+    let unsupported_status = text_of(&rt, &part_key(&last.id, "sharing-status"));
+    assert_eq!(
+        unsupported_status,
+        format!("Connection sharing: Update {}", last.name)
+    );
+    assert!(!unsupported_status.to_lowercase().contains("version"));
+    assert!(!unsupported_status.to_lowercase().contains("floor"));
+
+    // 3. settings-peer-sharing-refusal poses the refusal banner.
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "settings-peer-sharing-refusal");
+    let first_id = rt.state.model.peers()[0].id.clone();
+    assert_eq!(
+        text_of(&rt, &part_key(&first_id, "sharing-refusal")),
+        "Shaman's server isn't answering."
+    );
+
+    // 4. settings-peer-network-read-review poses granting network:read with the
+    //    local preview of eligible shared relationships (excluding private ones).
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "settings-peer-network-read-review");
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_some());
+    let eligible = text_of(&rt, NETWORK_REVIEW_ELIGIBLE_KEY);
+    assert!(
+        eligible.contains("this machine \u{2192} studio"),
+        "shared outgoing relationship must appear in local preview: {eligible}"
+    );
+    assert!(
+        eligible.contains("Future shared relationships will appear too."),
+        "local preview must note future shared relationships: {eligible}"
+    );
+    assert!(
+        !eligible.contains("vault"),
+        "private relationship must stay excluded from local preview: {eligible}"
     );
 }

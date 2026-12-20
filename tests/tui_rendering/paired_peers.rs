@@ -48,6 +48,7 @@ fn peer(name: &str, grant: PeerGrant) -> Peer {
         grant: grant.into(),
         identity: None,
         active_paths: Vec::new(),
+        network_sharing: Default::default(),
     }
 }
 
@@ -207,11 +208,15 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
     // Reading what agents used, and work up to the contained limit, besides.
     press_each(&mut application, [KeyCode::Down; 4]);
     press_each(&mut application, [KeyCode::Char(' ')]);
-    // Past reading and changing GitHub and letting its agents act.
-    press_each(&mut application, [KeyCode::Down; 4]);
+    // Past reading and changing GitHub, network read, and letting its agents act.
+    press_each(&mut application, [KeyCode::Down; 5]);
     press_each(&mut application, [KeyCode::Right; 2]);
     press_each(&mut application, [KeyCode::Enter]);
     assert_says(&application, "Whoever redeems it gets: Custom · contained");
+    // Render at a standard 80×24 terminal so the inline sharing disclosure is
+    // visible before pressing Enter (assert_says finishes on a tiny terminal
+    // where the disclosure intentionally yields).
+    let _ = said(&application, (80, 24));
 
     let ApplicationTransition::IssueInvite { request, issuance } =
         press(&mut application, KeyCode::Enter)
@@ -222,7 +227,12 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
         [PeerCapability::SessionsRead, PeerCapability::UsageRead],
         PostureCeiling::Contained,
     );
-    assert_eq!(issuance, offering(vec![way.clone()]).granting(grant));
+    assert_eq!(
+        issuance,
+        offering(vec![way.clone()])
+            .granting(grant)
+            .with_reviewed_sharing(true, false, true)
+    );
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
@@ -317,9 +327,9 @@ fn what_a_peer_may_do_is_edited_in_place_and_saved_as_one_change() {
         assert_says(&application, "[x] Let its agents act here");
         assert_says(&application, "‹ Unrestricted ›");
 
-        // Down to letting its Agents act, past GitHub's two, and then to the
-        // limit.
-        press_each(&mut application, [KeyCode::Down; 7]);
+        // Down to letting its Agents act, past GitHub's two and network read,
+        // and then to the limit.
+        press_each(&mut application, [KeyCode::Down; 8]);
         press_each(&mut application, [KeyCode::Char(' ')]);
         assert_says(&application, "[ ] Let its agents act here");
         assert_says(
@@ -356,6 +366,158 @@ fn what_a_peer_may_do_is_edited_in_place_and_saved_as_one_change() {
         deliver_peers(&mut application, peers);
         assert_says(&application, "Operate · contained · desk0123");
     }
+}
+
+#[test]
+fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requires_confirmation() {
+    // 1. Peer editor: upgrading an existing Full peer (without network:read)
+    //    shows the review text and requires confirmation before saving.
+    let upgraded_full = Peer {
+        id: "peer-studio".to_owned(),
+        fingerprint: "11223344".repeat(8),
+        name: "studio".to_owned(),
+        behind: false,
+        connected: true,
+        active_paths: Vec::new(),
+        paired_at: None,
+        last_seen_at: None,
+        grant: PeerGrantPreset::Full.unreviewed_grant().into(),
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    let mut application = opened(true, vec![upgraded_full]);
+    press_each(&mut application, [KeyCode::Enter]);
+    // Toggle Read network observations (row 7 under Preset).
+    press_each(&mut application, [KeyCode::Down; 7]);
+    press_each(&mut application, [KeyCode::Char(' ')]);
+    assert_says(&application, "Review network read access");
+    assert_says(&application, "Reading is separate from connection sharing");
+    assert_says(&application, "Enter review");
+
+    // First Enter arms confirmation without saving.
+    let first = press(&mut application, KeyCode::Enter);
+    assert!(
+        !matches!(first, ApplicationTransition::UpdatePeer { .. }),
+        "first Enter must not save without review confirmation: {first:?}"
+    );
+    assert_says(
+        &application,
+        "Press Enter again to confirm granting network read access.",
+    );
+    assert_says(&application, "Enter confirm");
+
+    // Second Enter confirms and emits the UpdatePeer request.
+    let (_request, peer_id, update) = saving(press(&mut application, KeyCode::Enter));
+    assert_eq!(peer_id, "peer-studio");
+    assert!(
+        update
+            .add_capabilities
+            .contains(&PeerCapability::NetworkRead)
+    );
+
+    // 2. Invite editor: ordinary fresh invites start with Operate (including
+    //    network:read) and sharing on (#1292). Switching to Observe removes
+    //    network:read; re-enabling network:read shows the review text and
+    //    requires confirmation before keeping the grant.
+    let mut invite_app = self::application(true, Vec::new());
+    let way = Way::Direct("192.168.1.20:7777".parse().unwrap());
+    let request = begin_invite(&mut invite_app);
+    deliver_listener(&mut invite_app, open_at(7777));
+    invite_app
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![way.clone()],
+            addresses_unavailable: None,
+        })
+        .expect("load the ways");
+    // Default fresh invite starts with Operate (network:read on) and sharing on.
+    press_each(&mut invite_app, [KeyCode::Char('g')]);
+    // Switch from Operate to Observe (removes network:read) and keep it.
+    press_each(&mut invite_app, [KeyCode::Left, KeyCode::Enter]);
+    // Re-open grant editor and expand network:read -> requires review confirmation.
+    press_each(&mut invite_app, [KeyCode::Char('g')]);
+    press_each(&mut invite_app, [KeyCode::Down; 7]);
+    press_each(&mut invite_app, [KeyCode::Char(' ')]);
+    assert_says(&invite_app, "Review network read access");
+    assert!(
+        said(&invite_app, (140, 40)).contains("Relationships this machine may currently report:")
+    );
+    assert_says(&invite_app, "Enter review");
+
+    // First Enter keeps the editor open and arms confirmation.
+    press_each(&mut invite_app, [KeyCode::Enter]);
+    assert_says(
+        &invite_app,
+        "Press Enter again to confirm granting network read access.",
+    );
+    assert_says(&invite_app, "Enter confirm");
+
+    // Esc cancels without granting network:read on the invite; render the picker
+    // so the inline disclosure is shown before issuing.
+    press_each(&mut invite_app, [KeyCode::Esc]);
+    assert!(said(&invite_app, (140, 40)).contains("[x] Share connection details (s to toggle)"));
+    let ApplicationTransition::IssueInvite { issuance, .. } =
+        press(&mut invite_app, KeyCode::Enter)
+    else {
+        panic!("Enter issues the invite");
+    };
+    assert!(
+        !issuance.grant.grant().unwrap().reads_network(),
+        "cancelled invite review must not grant network:read"
+    );
+    assert!(issuance.network_sharing_reviewed);
+    assert_eq!(issuance.network_sharing, Some(true));
+
+    // Fresh default invite: after rendering inline disclosure + local eligible
+    // relationships preview, pressing `s` toggles sharing off explicitly;
+    // without rendering disclosure, issuing stays unreviewed/private.
+    let mut unshown_app = self::application(true, Vec::new());
+    let request = begin_invite(&mut unshown_app);
+    deliver_listener(&mut unshown_app, open_at(7777));
+    unshown_app
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![way.clone()],
+            addresses_unavailable: None,
+        })
+        .expect("load the ways");
+    let ApplicationTransition::IssueInvite { issuance, .. } =
+        press(&mut unshown_app, KeyCode::Enter)
+    else {
+        panic!("Enter issues unreviewed private invite when disclosure was never shown");
+    };
+    assert!(!issuance.network_sharing_reviewed);
+    assert_eq!(issuance.network_sharing, None);
+    assert!(!issuance.grant.grant().unwrap().reads_network());
+
+    let mut confirmed_app = self::application(true, Vec::new());
+    let request = begin_invite(&mut confirmed_app);
+    deliver_listener(&mut confirmed_app, open_at(7777));
+    confirmed_app
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![way],
+            addresses_unavailable: None,
+        })
+        .expect("load the ways");
+    let picker_text = said(&confirmed_app, (140, 40));
+    assert!(picker_text.contains("[x] Share connection details (s to toggle)"));
+    assert!(picker_text.contains("Relationships this machine may currently report:"));
+    assert!(picker_text.contains("full identity fingerprints"));
+    press_each(&mut confirmed_app, [KeyCode::Char('s')]);
+    assert!(said(&confirmed_app, (140, 40)).contains("[ ] Share connection details (s to toggle)"));
+    let ApplicationTransition::IssueInvite { issuance, .. } =
+        press(&mut confirmed_app, KeyCode::Enter)
+    else {
+        panic!("Enter issues the reviewed invite after toggling sharing");
+    };
+    assert!(issuance.network_sharing_reviewed);
+    assert_eq!(issuance.network_sharing, Some(false));
+    assert!(issuance.network_sharing_explicit);
+    assert!(issuance.grant.grant().unwrap().reads_network());
 }
 
 #[test]

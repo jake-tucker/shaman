@@ -122,6 +122,67 @@ pub struct PacketDemand {
     pub changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
+/// One validated, permitted, ready standby backup path reported atomically
+/// alongside the primary path of a [`CustomCarrier`] (`#1279`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedBackupPath {
+    pub route_id: u64,
+    pub kind: CarrierKind,
+    /// Known local relay leg carrier (`Some(true)` = UDP, `Some(false)` = WebSocket),
+    /// or `None` for direct paths or when unknown. Never infers the remote leg.
+    pub local_relay_udp: Option<bool>,
+}
+
+/// Atomic per-connection observation of a [`CustomCarrier`]'s current primary
+/// path and validated ready standby backups (`#1279`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomCarrierPaths {
+    /// Monotonically increasing observation sequence for this connection.
+    /// Delayed updates with a lower sequence are rejected.
+    pub observation_seq: u64,
+    pub primary_route_id: Option<u64>,
+    pub primary_kind: CarrierKind,
+    pub primary_local_relay_udp: Option<bool>,
+    pub validated_backups: Vec<ObservedBackupPath>,
+    /// `true` when `validated_backups` reflects complete backup visibility for
+    /// this connection (so an empty list warrants `"No backup"`).
+    pub backup_evidence_complete: bool,
+}
+
+/// Passive per-path performance readings from a [`CustomCarrier`] (`#1252`,
+/// `#1282`). Never initiates probes, wakeups, or connection demand.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CustomPathPerformance {
+    /// Actual measured smoothed RTT and its monotonic timestamp, if any.
+    pub smoothed_rtt: Option<(Duration, std::time::Instant)>,
+    /// Rolling 30-second sending-path `(eligible_sent, attributed_lost)`
+    /// counts excluding identifiable probes.
+    pub loss_window: Option<(u64, u64)>,
+    /// Raw cumulative local transport byte counters.
+    pub traffic_counters: Option<shaman_protocol::TransportByteCounters>,
+}
+
+/// One known non-primary backup/standby path observed on a [`CustomCarrier`]
+/// (`#1248`, `#1280`).
+#[derive(Clone, Debug)]
+pub struct CustomBackupObservation {
+    /// Process-local route/path instance ID from the transport scheduler.
+    pub route_id: u64,
+    /// Transport kind of this backup path.
+    pub kind: CarrierKind,
+    /// Known local relay leg carrier (`Some(true)` = UDP, `Some(false)` = WebSocket).
+    pub local_relay_udp: Option<bool>,
+    /// Readiness state of this backup path.
+    pub state: shaman_protocol::BackupPathState,
+    /// Monotonic timestamp of this backup's own last successful validation or
+    /// on-path response, independent of the primary path and never refreshed
+    /// by sending a probe.
+    pub last_validation_at: Option<std::time::Instant>,
+    /// Actual measured smoothed RTT and its monotonic timestamp on this backup
+    /// path, independent of the primary path (`#1252`, `#1282`).
+    pub smoothed_rtt: Option<(Duration, std::time::Instant)>,
+}
+
 /// Transport-agnostic multiplexed HTTP carrier (e.g. HTTP/3 over `noq` + `h3`
 /// in `crates/shaman-quic`) plugged into [`crate::Carrier`].
 pub trait CustomCarrier: Send + Sync + 'static {
@@ -141,6 +202,74 @@ pub trait CustomCarrier: Send + Sync + 'static {
     /// A known local packet leg. Never infer the remote carrier.
     fn local_relay_udp(&self) -> Option<bool> {
         None
+    }
+
+    /// Separate opaque connection correlation identifier agreed by both
+    /// endpoints over the authenticated TLS 1.3 session (`#1297`), preserved
+    /// across path handoffs and replaced on reconnect.
+    fn correlation_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Process-local identifier for the scheduler's current primary path
+    /// instance, when the transport tracks distinct path instances.
+    fn primary_path_instance_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Atomic primary and validated standby backup path observation for this
+    /// connection, when the transport tracks per-connection backups (`#1279`).
+    fn observed_paths(&self) -> Option<CustomCarrierPaths> {
+        None
+    }
+    /// Monotonic timestamp of the last actual transport response (ACK, HTTP
+    /// response, or on-path response) on the primary path. Never refreshed by
+    /// sending a probe (`#1280`).
+    fn primary_last_response_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    /// Known non-primary backup/standby paths belonging to this connection,
+    /// each with its own independent validation/on-path response timestamp
+    /// (`#1280`).
+    fn backup_observations(&self) -> Vec<CustomBackupObservation> {
+        Vec::new()
+    }
+
+    /// Registers a passive callback invoked whenever [`Self::observed_paths`]
+    /// or closure state changes, even when no map or SSE viewer is open
+    /// (`#1281`). Must never prolong the connection or trigger probes.
+    fn set_observation_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Passive performance metrics for the current primary path (`#1252`,
+    /// `#1282`). Never initiates probes or wakeups.
+    fn primary_performance(&self) -> Option<CustomPathPerformance> {
+        None
+    }
+
+    /// Actual live remote `SocketAddr` of the current primary path's outer
+    /// socket, or `None` when unknown, synthetic, or unavailable (`#1288`).
+    /// Never returns a saved way, hostname, or wildcard binding.
+    fn primary_remote_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
+    /// Actual live local `IpAddr` of the current primary path's outer socket,
+    /// or `None` when unknown, unspecified/wildcard, synthetic, or unavailable
+    /// (`#1289`).
+    fn primary_local_ip(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+
+    /// Resets displayable RTT sample state and rolling 30 s sending loss
+    /// windows across all paths on wake or roam (`#1252`, `#1282`).
+    fn reset_measurements(&self) {}
+
+    /// Resets displayable RTT sample state and rolling 30 s sending loss
+    /// window for the current primary path only (e.g. on a `UDP <-> WebSocket`
+    /// relay carrier change without disturbing other paths; `#1252`, `#1282`).
+    fn reset_primary_measurements(&self) {
+        self.reset_measurements();
     }
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {

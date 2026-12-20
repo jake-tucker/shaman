@@ -828,9 +828,19 @@ impl Window {
         let before_origins = self.catalog_origins();
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
+        let map_evidence_changed = matches!(
+            event,
+            ManagedEvent::Remotes(_)
+                | ManagedEvent::Peers(_)
+                | ManagedEvent::OwnFingerprint(_)
+                | ManagedEvent::SettingsSnapshot(_)
+        );
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
             self.settings.clear_transient();
+            self.settings.serving.reset_passive_connectivity();
+            self.reset_remote_topology_epoch();
+            self.reconcile_network_map();
             self.onboarding.reset_for_connection();
             if self.platform == crate::platform::Platform::Windows {
                 self.model.wsl_mut().server_answered();
@@ -904,6 +914,9 @@ impl Window {
         }
         if peers_told {
             self.peers_told(tx);
+        }
+        if map_evidence_changed {
+            self.reconcile_network_map();
         }
         asks
     }
@@ -1297,6 +1310,9 @@ impl Window {
     pub(crate) fn focus_changed(&mut self, focused: bool, _tx: &mut Tx) {
         if focused && !self.model.notifications().has_attention() {
             self.settings.notification_permission.refresh();
+        }
+        if !focused {
+            self.hide_in_place_network_map_revealed_details();
         }
         self.pr.inactive = !focused;
         self.withdrawn_on_focus = None;

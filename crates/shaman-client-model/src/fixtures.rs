@@ -513,6 +513,7 @@ pub(crate) fn remote(
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 

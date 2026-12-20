@@ -146,7 +146,7 @@ fn ran(said: Vec<ManagedEvent>, then: Then) -> (Vec<Landed>, bool) {
         let feed = (then != Then::Ends).then_some(feed);
         let mut runtime = Runtime::new(
             client,
-            Desktop,
+            Desktop::default(),
             Whereabouts::default(),
             RuntimeTimings::default(),
         );

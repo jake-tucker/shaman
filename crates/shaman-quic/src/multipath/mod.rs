@@ -17,8 +17,9 @@ pub use config::{
 };
 pub use model::{
     FreshRecoveryNeed, FreshRecoveryReason, ManagedRouteSnapshot, MultipathError, MultipathEvent,
-    MultipathSnapshot, PathRole, PolicyCut, PolicyCutOutcome, PromotionReason, RetireReason,
-    RouteDescriptor, RouteId, RouteOwner, RoutePolicy, RoutePreference, StaleRelayGeneration,
+    MultipathSnapshot, ObservedMultipathPaths, PathRole, PolicyCut, PolicyCutOutcome,
+    PromotionReason, RetireReason, RouteDescriptor, RouteId, RouteOwner, RoutePolicy,
+    RoutePreference, StaleRelayGeneration,
 };
 pub use server::{
     ServerMultipathCoordinator, ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry,

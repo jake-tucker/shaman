@@ -391,6 +391,13 @@ async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
         protocol_version: shaman_protocol::PROTOCOL_VERSION,
         offer: None,
         phase: EnrollmentPhase::Prepare,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     let prepare = routes.install(first)?;
     ensure!(matches!(

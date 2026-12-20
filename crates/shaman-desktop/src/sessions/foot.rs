@@ -33,7 +33,8 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
         .child(crate::settings::gear_button(window, kit))
         .child(crate::metrics::sidebar_button(window, kit))
-        .child(crate::issues::sidebar_button(window, kit));
+        .child(crate::issues::sidebar_button(window, kit))
+        .child(crate::network_map::sidebar_button(window, kit));
     if window.channel.is_release() {
         return strip;
     }

@@ -38,6 +38,8 @@ final class LivePairingTests: XCTestCase {
     let hostname = app.descendants(matching: .any)["confirm.hostname"]
     XCTAssertTrue(hostname.waitForExistence(timeout: 10))
     attach("A scratch Server's invite")
+    app.scrolled(to: app.buttons["confirm.continue"]).tap()
+    XCTAssertTrue(app.scrolled(to: app.buttons["confirm.pair"]).waitForExistence(timeout: 30))
     app.scrolled(to: app.buttons["confirm.pair"]).tap()
 
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]

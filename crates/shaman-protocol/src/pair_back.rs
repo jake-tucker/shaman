@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::SessionTimestamp;
+use super::{SessionTimestamp, StatedGrant};
 
 /// The event a Server pushes its offers on: as a Client connects where any stand,
 /// as how a short code stands is, so a Client takes hearing nothing to mean none
@@ -42,6 +42,19 @@ pub struct HeldOffer {
     pub notice: bool,
     /// What its reader answered, and how that stands.
     pub answer: Option<OfferAcceptance>,
+    /// Whether the offering peer proposed `network:read` in the reverse
+    /// pairing (`None` for legacy/unreviewed offers, which start private;
+    /// #1274, #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_network_read: Option<bool>,
+    /// The offering peer's chosen sharing preference for the reverse pairing
+    /// (`None` for legacy/unreviewed offers, which start private; #1274, #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_network_sharing: Option<bool>,
+    /// Whether this offer was created by a build supporting reviewed reverse
+    /// network sharing choices (`false` for legacy offers).
+    #[serde(default)]
+    pub supports_network_sharing_review: bool,
 }
 
 /// An accepted offer, waiting on the machine that made it.
@@ -52,6 +65,10 @@ pub struct OfferAcceptance {
     pub name: String,
     /// Why the Pairing has not formed since, where that is known.
     pub held_up: Option<OfferHeldUp>,
+    /// The accepting user's reviewed local sharing preference for the reverse
+    /// pairing (`None` for legacy/unreviewed acceptance, which stays private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
 }
 
 /// An offer this Server made a Remote, which stands until the Remote's user
@@ -67,6 +84,14 @@ pub struct MadeOffer {
     pub withdrawn: bool,
     /// Why an acceptance has not formed the Pairing, where that is known.
     pub held_up: Option<OfferHeldUp>,
+    /// The reverse grant chosen when this offer was made (`None` for legacy
+    /// offers, which default to `Operate.unreviewed_grant()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<StatedGrant>,
+    /// This server's chosen sharing preference for the reverse pairing (`None`
+    /// for legacy offers, which stay private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
 }
 
 /// Why an accepted offer has not come to be a Pairing.
@@ -128,6 +153,11 @@ pub enum AnswerOfferRequest {
     /// Let the machine that made it be reached, as a Remote named `name`.
     Accept {
         name: String,
+        /// The accepting user's reviewed local sharing choice for the reverse
+        /// pairing (`None` for unreviewed/legacy acceptance, which stays
+        /// private; #1274, #1292).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_sharing: Option<bool>,
     },
     Decline,
 }

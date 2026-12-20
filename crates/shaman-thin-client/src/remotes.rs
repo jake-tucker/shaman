@@ -37,6 +37,7 @@ use tokio::sync::watch;
 
 use crate::{
     device::RememberedWorkspace,
+    network_sharing::NetworkSharingInfo,
     relays::{self, LoginOffer, RelayRow, Relays, Standing},
 };
 
@@ -189,6 +190,9 @@ pub struct ServerRow {
     /// True when the saved identity uses an unrecognised format, strategy, or
     /// algorithm.
     pub identity_unknown: bool,
+    /// Granted `network:read` access, local sharing choice, confirmed
+    /// effective status, and any pending offline withdrawal warning (#1294).
+    pub network_sharing: NetworkSharingInfo,
 }
 
 /// One way of a Remote, and how it stood when it was last asked.
@@ -942,6 +946,60 @@ impl Remotes {
         self.refresh();
     }
 
+    /// Returns the explicit bounded check standing for `name`, strictly
+    /// separate from live paths (`#1283`, `#1302`).
+    pub(crate) fn explicit_check_standing(
+        &self,
+        name: &str,
+        snapshot: &shaman_protocol::RemoteConnectivitySnapshot,
+    ) -> shaman_client_model::connectivity::ExplicitCheckStanding {
+        use shaman_client_model::connectivity::{ExplicitCheckOutcome, ExplicitCheckStanding};
+
+        let Some(generation) = self.generation_of(name) else {
+            return ExplicitCheckStanding::NotRun;
+        };
+        let is_checking = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(&(name.to_owned(), generation));
+        if is_checking {
+            return ExplicitCheckStanding::Checking;
+        }
+        let Some(age_ms) = snapshot.last_check_age_ms else {
+            return ExplicitCheckStanding::NotRun;
+        };
+        let outcome = {
+            let shown = self
+                .standings
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match shown
+                .get(name)
+                .filter(|asked| asked.generation == generation)
+                .and_then(|asked| asked.standings.as_ref())
+            {
+                Some(ways) if !ways.is_empty() => {
+                    if ways.iter().any(|(_, s)| *s == WayStanding::Answering) {
+                        ExplicitCheckOutcome::Reachable
+                    } else if ways.iter().any(|(_, s)| *s == WayStanding::WrongPin) {
+                        ExplicitCheckOutcome::Unavailable {
+                            reason: None,
+                            wrong_pin: true,
+                        }
+                    } else {
+                        ExplicitCheckOutcome::Unavailable {
+                            reason: None,
+                            wrong_pin: false,
+                        }
+                    }
+                }
+                _ => ExplicitCheckOutcome::Recorded,
+            }
+        };
+        ExplicitCheckStanding::completed(outcome, age_ms)
+    }
+
     /// Expires cached Check connectivity standings across every Remote (e.g.
     /// after a network path or VPN change).
     pub fn forget_all_ways(&self) {
@@ -1217,6 +1275,7 @@ fn row(
             }
         }),
         identity_unknown: saved_identity.is_some_and(|details| details.unknown),
+        network_sharing: NetworkSharingInfo::of(remote),
     }
 }
 
@@ -1352,6 +1411,7 @@ mod tests {
                 algorithm: IdentityAlgorithmTag::MlDsa87,
                 unknown_attempt: false,
             }),
+            network_sharing: Default::default(),
         };
         let details = super::describe_saved_identity(saved.identity.as_ref().unwrap());
         assert_eq!(details.algorithm, Some("ML-DSA-87"));

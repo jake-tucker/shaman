@@ -128,6 +128,18 @@ pub trait H3PairingBinder: Send + Sync + 'static {
     /// pairing application service.
     fn bind_peer(&self, facts: CompletedQuicPeerFacts) -> H3BoundPeerService<Self::Service>;
 
+    /// Like [`Self::bind_peer`], also providing the actual live remote
+    /// `SocketAddr` and local `IpAddr` observed on the accepted QUIC
+    /// connection (`#1288`, `#1289`).
+    fn bind_peer_with_addrs(
+        &self,
+        facts: CompletedQuicPeerFacts,
+        _remote_addr: std::net::SocketAddr,
+        _local_ip: Option<std::net::IpAddr>,
+    ) -> H3BoundPeerService<Self::Service> {
+        self.bind_peer(facts)
+    }
+
     /// Bind the same service with path-specific policy cuts available.
     fn bind_multipath_peer(
         &self,
@@ -136,6 +148,20 @@ pub trait H3PairingBinder: Send + Sync + 'static {
         _paths: crate::ServerMultipathHandle,
     ) -> H3BoundPeerService<Self::Service> {
         self.bind_peer(facts)
+    }
+
+    /// Like [`Self::bind_multipath_peer`], also providing the initial live
+    /// remote `SocketAddr` and local `IpAddr` observed on the accepted QUIC
+    /// connection (`#1288`, `#1289`).
+    fn bind_multipath_peer_with_addrs(
+        &self,
+        facts: CompletedQuicPeerFacts,
+        owner: crate::RouteOwner,
+        paths: crate::ServerMultipathHandle,
+        _remote_addr: std::net::SocketAddr,
+        _local_ip: Option<std::net::IpAddr>,
+    ) -> H3BoundPeerService<Self::Service> {
+        self.bind_multipath_peer(facts, owner, paths)
     }
 }
 
@@ -714,12 +740,22 @@ async fn serve_admitted_incoming<B>(
     let _conn_guard = AtomicCounterGuard::new(&ctx.counters.active_connections);
     ctx.counters.total_accepted.fetch_add(1, Ordering::AcqRel);
 
+    let local_ip = established
+        .connection
+        .path(noq::PathId::ZERO)
+        .and_then(|p| p.local_ip().ok().flatten())
+        .and_then(|ip| crate::filter_observed_socket_ip(ip, false));
     let bound = match paths {
-        Some((owner, handle)) => {
-            ctx.binder
-                .bind_multipath_peer(established.authenticated, owner, handle)
-        }
-        None => ctx.binder.bind_peer(established.authenticated),
+        Some((owner, handle)) => ctx.binder.bind_multipath_peer_with_addrs(
+            established.authenticated,
+            owner,
+            handle,
+            remote,
+            local_ip.and_then(|ip| crate::filter_observed_socket_ip(ip, owner.is_relay())),
+        ),
+        None => ctx
+            .binder
+            .bind_peer_with_addrs(established.authenticated, remote, local_ip),
     };
     let (h3_server, h3_handle) = match H3ServerConnection::accept_with_observer(
         established.connection.clone(),

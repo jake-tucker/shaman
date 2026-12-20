@@ -134,6 +134,7 @@ fn granting(grant: PeerGrant) -> KnownAccess {
         status: RemoteStatus::Available,
         icon: None,
         identity: None,
+        network_sharing: Default::default(),
     }])
 }
 

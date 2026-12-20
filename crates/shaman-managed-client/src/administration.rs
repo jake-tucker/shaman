@@ -11,11 +11,12 @@ use tokio::sync::watch;
 use crate::protocol::{
     AddRelayRequest, ForgeAdministration, ForgeHostConfig, ForgeHostDiagnostics, ForgeTokenCheck,
     ForgeTokenRequest, InvitePreview, IssueInviteRequest, IssuedInvite, ManualAcpProvider,
-    ManualAcpProviderSaved, Peer, PeersRemoved, PreviewInviteRequest, ProviderId,
-    ProviderInventory, RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
-    RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
-    RelayRemoval, RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
-    SetRemoteIconRequest, SettingMutation, SettingsSnapshot, UpdatePeerRequest,
+    ManualAcpProviderSaved, Peer, PeersRemoved, PrepareInviteRequest, PreparedInvite,
+    PreviewInviteRequest, ProviderId, ProviderInventory, RedeemInviteRequest, RegistryCatalog,
+    RegistryCatalogQuery, RegistryInstall, RegistryInstallRequest, RegistryUpdate, Relay,
+    RelayListing, RelayLogin, RelayMachines, RelayRemoval, RelayServeThroughRequest, Remote,
+    RemoteHealth, RemoteRemoval, RuntimeDescriptor, SetNetworkSharingRequest, SetRemoteIconRequest,
+    SettingMutation, SettingsSnapshot, UpdatePeerRequest,
 };
 
 use crate::protocol::interactive_pairing::{
@@ -118,6 +119,89 @@ impl Administration {
     ) -> Result<Vec<crate::protocol::RemoteConnectivitySnapshot>> {
         self.get(&["pairing", "connectivity"], "Remote connectivity details")
             .await
+    }
+
+    /// Coherent passive local snapshot of all live authenticated connections
+    /// (outbound and inbound, idle and draining) plus per-remote connectivity
+    /// details (`#1278`).
+    pub async fn local_connectivity_snapshot(
+        &self,
+    ) -> Result<crate::protocol::LocalConnectivitySnapshot> {
+        self.get(
+            &["pairing", "connectivity", "snapshot"],
+            "Local connectivity snapshot",
+        )
+        .await
+    }
+
+    /// Subscribes to the passive authenticated loopback SSE stream of coherent
+    /// revisioned [`crate::protocol::LocalConnectivitySnapshot`] updates
+    /// (`#1278`).
+    pub async fn local_connectivity_events(&self) -> Result<LocalConnectivityStream> {
+        let response = self
+            .send(
+                reqwest::Method::GET,
+                &["pairing", "connectivity", "events"],
+                Option::<&()>::None,
+            )
+            .await
+            .context("open local connectivity events stream")?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "Local connectivity events").await);
+        }
+        Ok(LocalConnectivityStream::from_response(response))
+    }
+
+    /// Passively reads this machine's current aggregated remote network
+    /// topology reports and source coverage over existing outgoing connections
+    /// (`#1295`).
+    pub async fn local_remote_topology_snapshot(
+        &self,
+    ) -> Result<crate::protocol::RemoteNetworkTopologySnapshot> {
+        self.get(
+            &["pairing", "network", "remote-topology"],
+            "Remote network topology snapshot",
+        )
+        .await
+    }
+
+    /// Subscribes to the loopback SSE stream of coherent revisioned
+    /// [`crate::protocol::RemoteNetworkTopologySnapshot`] updates (`#1295`).
+    /// Dropping the returned stream cancels all remote reporter subscriptions
+    /// and clears remotely obtained state.
+    pub async fn local_remote_topology_events(&self) -> Result<RemoteNetworkTopologyStream> {
+        let response = self
+            .send(
+                reqwest::Method::GET,
+                &["pairing", "network", "remote-topology", "events"],
+                Option::<&()>::None,
+            )
+            .await
+            .context("open remote network topology events stream")?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "Remote network topology events").await);
+        }
+        Ok(RemoteNetworkTopologyStream::from_response(response))
+    }
+
+    /// Requests on-demand identifying network details for one currently
+    /// disclosed remote connection over an existing outgoing connection via the
+    /// local Server's shared topology hub (`#1298`).
+    pub async fn local_remote_connection_details(
+        &self,
+        request: crate::protocol::RemoteConnectionDetailRequest,
+    ) -> Result<crate::protocol::RemoteConnectionDetailResponse> {
+        self.post(
+            &[
+                "pairing",
+                "network",
+                "remote-topology",
+                "connection-details",
+            ],
+            &request,
+            "Remote connection details",
+        )
+        .await
     }
 
     pub async fn offer_invite(
@@ -248,6 +332,15 @@ impl Administration {
         .await
     }
 
+    pub async fn prepare_invite(&self, request: PrepareInviteRequest) -> Result<PreparedInvite> {
+        self.post(
+            &["pairing", "invites", "prepare"],
+            &request,
+            "Invite preparation command",
+        )
+        .await
+    }
+
     pub async fn redeem_invite(&self, request: RedeemInviteRequest) -> Result<Remote> {
         self.post(
             &["pairing", "remotes"],
@@ -298,6 +391,37 @@ impl Administration {
             .await
             .context("send Peer update")?;
         decode_api_response(response, "Peer update").await
+    }
+
+    /// Sets this machine's local network sharing choice for the incoming Peer
+    /// `peer_id` without modifying its Grant or resuming a paused Peer.
+    pub async fn set_peer_network_sharing(&self, peer_id: &str, share: bool) -> Result<Peer> {
+        let request = SetNetworkSharingRequest { share };
+        let response = self
+            .send(
+                reqwest::Method::PUT,
+                &["pairing", "peers", peer_id, "network-sharing"],
+                Some(&request),
+            )
+            .await
+            .context("send Peer network sharing update")?;
+        decode_api_response(response, "Peer network sharing update").await
+    }
+
+    /// Sets this machine's local network sharing choice for the outgoing
+    /// Remote `name` (and any alias targeting the same server identity)
+    /// without dialling.
+    pub async fn set_remote_network_sharing(&self, name: &str, share: bool) -> Result<Remote> {
+        let request = SetNetworkSharingRequest { share };
+        let response = self
+            .send(
+                reqwest::Method::PUT,
+                &["pairing", "remotes", name, "network-sharing"],
+                Some(&request),
+            )
+            .await
+            .context("send Remote network sharing update")?;
+        decode_api_response(response, "Remote network sharing update").await
     }
 
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {
@@ -1136,6 +1260,141 @@ impl Administration {
             .await
             .with_context(|| format!("send {operation}"))?;
         decode_api_response(response, answered(operation)).await
+    }
+}
+
+/// One event received on [`LocalConnectivityStream`] (`#1278`, `#1280`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalConnectivityEvent {
+    /// Initial coherent snapshot or coalesced resnapshot.
+    Snapshot(crate::protocol::LocalConnectivitySnapshot),
+    /// Revisioned incremental coherent update.
+    Changed(crate::protocol::LocalConnectivitySnapshot),
+    /// Local delivery heartbeat confirming stream continuity only; says
+    /// nothing about any peer and never refreshes primary or backup ages.
+    Heartbeat(crate::protocol::LocalConnectivityHeartbeat),
+}
+
+/// Passive authenticated loopback SSE stream of coherent revisioned
+/// [`crate::protocol::LocalConnectivitySnapshot`] updates and 10 s local
+/// delivery heartbeats (`#1278`, `#1280`).
+pub struct LocalConnectivityStream {
+    events:
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<LocalConnectivityEvent>> + Send>>,
+}
+
+impl LocalConnectivityStream {
+    fn from_response(response: TransportResponse) -> Self {
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+        use shaman_client::sse::Eventsource;
+
+        let events = response
+            .into_body()
+            .into_data_stream()
+            .eventsource()
+            .filter_map(|item| async move {
+                match item {
+                    Ok(event)
+                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_SNAPSHOT_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::LocalConnectivitySnapshot>(
+                                &event.data,
+                            )
+                            .map(LocalConnectivityEvent::Snapshot)
+                            .context("decode local connectivity snapshot"),
+                        )
+                    }
+                    Ok(event)
+                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_CHANGED_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::LocalConnectivitySnapshot>(
+                                &event.data,
+                            )
+                            .map(LocalConnectivityEvent::Changed)
+                            .context("decode local connectivity update"),
+                        )
+                    }
+                    Ok(event)
+                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_HEARTBEAT_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::LocalConnectivityHeartbeat>(
+                                &event.data,
+                            )
+                            .map(LocalConnectivityEvent::Heartbeat)
+                            .context("decode local connectivity heartbeat"),
+                        )
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        Some(Err(anyhow!("{error}")).context("read local connectivity update"))
+                    }
+                }
+            });
+        Self {
+            events: Box::pin(events),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<LocalConnectivityEvent>> {
+        use futures_util::StreamExt;
+        self.events.next().await
+    }
+}
+
+/// Passive authenticated loopback SSE stream of coherent revisioned
+/// [`crate::protocol::RemoteNetworkTopologySnapshot`] updates (`#1295`).
+pub struct RemoteNetworkTopologyStream {
+    events: std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<Item = Result<crate::protocol::RemoteNetworkTopologySnapshot>>
+                + Send,
+        >,
+    >,
+}
+
+impl RemoteNetworkTopologyStream {
+    fn from_response(response: TransportResponse) -> Self {
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+        use shaman_client::sse::Eventsource;
+
+        let events = response
+            .into_body()
+            .into_data_stream()
+            .eventsource()
+            .filter_map(|item| async move {
+                match item {
+                    Ok(event)
+                        if event.event
+                            == crate::protocol::REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT
+                            || event.event
+                                == crate::protocol::REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::RemoteNetworkTopologySnapshot>(
+                                &event.data,
+                            )
+                            .context("decode remote network topology snapshot"),
+                        )
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        Some(Err(anyhow!("{error}")).context("read remote network topology update"))
+                    }
+                }
+            });
+        Self {
+            events: Box::pin(events),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<crate::protocol::RemoteNetworkTopologySnapshot>> {
+        use futures_util::StreamExt;
+        self.events.next().await
     }
 }
 

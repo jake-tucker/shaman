@@ -46,6 +46,9 @@ mod lan_discovery;
 mod listing;
 mod mermaid;
 mod models;
+mod network_map;
+mod network_map_remote;
+mod network_sharing;
 mod notices;
 mod pairing;
 mod picker;
@@ -55,6 +58,7 @@ mod providers;
 mod reach;
 mod recovery;
 mod relays;
+mod remote_topology;
 mod remotes;
 mod session;
 mod tree;
@@ -101,8 +105,38 @@ pub use models::{
     ModelOptionChoiceRow, ModelOptionControl, ModelOptionRow, ModelRow, ModelSection,
     ModelSelector, ModelSheet, ModelTile,
 };
+pub use network_map::{
+    NetworkMapBackupObservation, NetworkMapCheckOutcome, NetworkMapConnection,
+    NetworkMapConnectionObservation, NetworkMapConnectionState, NetworkMapDiscoveryBanner,
+    NetworkMapDiscoveryGroup, NetworkMapDiscoveryGroupInput, NetworkMapDiscoveryMember,
+    NetworkMapDiscoveryMemberInput, NetworkMapDiscoveryObservation, NetworkMapDiscoveryStanding,
+    NetworkMapFreshness, NetworkMapHistoryEvent, NetworkMapListener, NetworkMapPathKind,
+    NetworkMapPhone, NetworkMapProjectorHandle, NetworkMapRelayCarrier, NetworkMapSensitiveDetails,
+    NetworkMapServer, NetworkMapServerObservation, NetworkMapServerStanding, NetworkMapSnapshot,
+    NetworkMapWords, THIS_IPHONE_NODE_ID, network_map_words,
+};
+pub use network_map_remote::{
+    NetworkMapAttributedAccount, NetworkMapRelatedMachine, NetworkMapRemoteAddressInput,
+    NetworkMapRemoteAddressKind, NetworkMapRemoteAddressSource, NetworkMapRemoteConnection,
+    NetworkMapRemoteConnectionDetails, NetworkMapRemoteConnectionInput,
+    NetworkMapRemoteConnectivity, NetworkMapRemoteDetailInput, NetworkMapRemoteDetailStatus,
+    NetworkMapRemoteDirection, NetworkMapRemoteInterfaceInput, NetworkMapRemoteInterfaceKind,
+    NetworkMapRemoteMachine, NetworkMapRemoteObservation, NetworkMapRemoteObservationInput,
+    NetworkMapRemoteObservationKind, NetworkMapRemoteRelationship,
+    NetworkMapRemoteRelationshipInput, NetworkMapRemoteReportInput, NetworkMapReporterCoverage,
+    NetworkMapReporterCoverageInput, NetworkMapReporterCoverageState,
+    network_map_format_remote_details,
+};
+pub use network_sharing::{
+    EffectiveSharingKind, NetworkSharingExpansionReview, NetworkSharingInfo, NetworkSharingWords,
+    fake_network_sharing_expansion_review, fake_network_sharing_info,
+    network_sharing_selected_count, network_sharing_words, pairing_sharing_note_for,
+};
 pub use notices::Notice;
-pub use pairing::{InviteReading, OfferedWay, PairingOutcome, ReadInvite, ScanWords, TryInstead};
+pub use pairing::{
+    InviteReading, OfferedWay, PairingOutcome, PreparePairingOutcome, PreparedPairing, ReadInvite,
+    ScanWords, TryInstead, fake_prepared_pairing,
+};
 pub use picker::{WorkspacePicker, WorkspaceRow, WorkspaceSection};
 use pq_identity::{BlobStoreLegacyDeleter, LazyPhoneIdentity};
 pub use pq_identity::{
@@ -117,6 +151,7 @@ pub use recovery::{AppSceneState, RecoveryTimings, RemoteViewingMode};
 pub use recovery::{DeviceVisibility, SceneTransition, follow_packet_viewing};
 use relays::Relays;
 pub use relays::{DeviceLogin, LoginOffer, RelayRow, RelayRowState};
+pub use remote_topology::ThinRemoteTopologyTimings;
 use remotes::Remotes;
 pub use remotes::{BeginsIn, Outlook, ServerRow, Servers, WayRow, WayState};
 pub use session::{
@@ -181,6 +216,12 @@ pub struct CoreTimings {
     /// How long a draft waits after its last change before it is written to
     /// the core's directory: a moment after typing stops.
     pub draft_written_after: Duration,
+    /// Injectable staleness, expiry, and staggering timings for passive remote
+    /// network topology subscriptions (`#1250`, `#1296`, `#1303`).
+    pub remote_topology: ThinRemoteTopologyTimings,
+    /// Minimum interval between routine measurement-only network map updates
+    /// while Low Data Mode (`NWPath.isConstrained`) is active (`#1251`, `#1304`).
+    pub low_data_measurement_min_interval: Duration,
 }
 
 impl Default for CoreTimings {
@@ -203,6 +244,9 @@ impl Default for CoreTimings {
             recovery: RecoveryTimings::default(),
             connectivity_check_deadline: shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
             draft_written_after: Duration::from_secs(1),
+            remote_topology: ThinRemoteTopologyTimings::default(),
+            low_data_measurement_min_interval:
+                network_map::DEFAULT_LOW_DATA_MEASUREMENT_MIN_INTERVAL,
         }
     }
 }
@@ -217,6 +261,8 @@ pub struct ThinClient {
     runtime: Option<Runtime>,
     inner: Arc<Inner>,
 }
+
+type PreparedPairings = HashMap<(String, String), (bool, Option<bool>)>;
 
 /// Everything the core holds, shared by the acts running on its runtime.
 pub(crate) struct Inner {
@@ -237,6 +283,11 @@ pub(crate) struct Inner {
     /// The Relays the Invite last read offers, at which a login may be asked
     /// for before its Server is a Remote.
     invited_relays: Mutex<Vec<String>>,
+    /// Invites that completed authenticated `Prepare` in this process, keyed
+    /// by `(server_pin_hex, invite_token)` -> `(supports_review, serving_share)`,
+    /// so un-prepared `confirm` calls never signal `network_sharing_reviewed`
+    /// (#1292).
+    prepared_pairings: Mutex<PreparedPairings>,
     remotes: Remotes,
     /// Every Remote's Sessions, merged into the one listing each window
     /// narrows as it will.
@@ -264,6 +315,13 @@ pub(crate) struct Inner {
     /// Device-wide scene state, foreground/background, Low Data Mode, and
     /// visible session origin tracker across windows (ADR-0123).
     visibility: Arc<recovery::DeviceVisibility>,
+    /// Shared device-wide passive network map observations across all windows
+    /// (Spec #1276 Phase 4, #1301).
+    network_map: network_map::NetworkMapTracker,
+    /// Shared device-wide remote topology subscription hub (ONE subscription
+    /// per authorised reporter over existing connections only, purged when the
+    /// last foreground map leaves or the app backgrounds; #1250, #1251, #1303).
+    remote_topology: Arc<remote_topology::ThinRemoteTopologyHub>,
     timings: CoreTimings,
 }
 
@@ -376,6 +434,73 @@ impl ThinClient {
         })
     }
 
+    /// Tells `listener` what this iPhone's network map shows now, and again on
+    /// every change, until the subscription is cancelled. Opening or watching
+    /// the map is strictly passive: it starts no discovery, permission prompt,
+    /// probe, dial, recovery, upgrade, standby, or viewing demand, and leaves
+    /// every window's outlook and sessions unchanged (Spec #1276 Phase 4, #1301).
+    pub fn watch_network_map(&self, listener: Arc<dyn NetworkMapListener>) -> Arc<Subscription> {
+        let watcher_guard = self.inner.remote_topology.acquire_watcher();
+        let sub = self.watch(self.inner.network_map.subscribe(), move |snapshot| {
+            listener.changed(snapshot);
+        });
+        sub.set_on_cancel(Box::new(move || {
+            drop(watcher_guard);
+        }));
+        sub
+    }
+
+    /// Reveals scoped identifying details for one currently disclosed live
+    /// remote connection strictly over an existing outgoing connection
+    /// (`#1298`, `#1303`). Rejects late replies if revoked, superseded, stale,
+    /// backgrounded, or after the last foreground map closes.
+    pub async fn network_map_remote_connection_details(
+        &self,
+        target_id: String,
+    ) -> NetworkMapRemoteConnectionDetails {
+        let hub = Arc::clone(&self.inner.remote_topology);
+        match self
+            .run(async move {
+                let (status, detail, reporter_name) =
+                    hub.reveal_connection_details(&target_id).await;
+                network_map_remote::format_remote_connection_details(status, detail, &reporter_name)
+            })
+            .await
+        {
+            Ok(details) => details,
+            Err(_) => network_map_remote::format_remote_connection_details(
+                shaman_protocol::RemoteConnectionDetailStatus::Unavailable,
+                None,
+                "server",
+            ),
+        }
+    }
+
+    /// Materializes permitted sensitive technical network details (raw offered
+    /// addresses, hostnames, relay URLs, and current receiving OS interface
+    /// names) strictly on demand when the reader taps "Show network details"
+    /// (`#1251`, `#1283`, `#1302`).
+    pub fn network_map_sensitive_details(
+        &self,
+        target_id: String,
+    ) -> Option<NetworkMapSensitiveDetails> {
+        self.inner.network_map.sensitive_details(&target_id)
+    }
+
+    /// Formats a user-initiated redacted diagnostic summary for the selected
+    /// paired server or connection using the strict `#1252` / `#1283` allowlist
+    /// (excluding IP addresses, hostnames, relay URLs, interface names, machine
+    /// aliases, fingerprints, traffic rates, credentials, and raw errors).
+    pub fn network_map_redacted_diagnostics(
+        &self,
+        machine_id: String,
+        connection_id: Option<String>,
+    ) -> String {
+        self.inner
+            .network_map
+            .redacted_diagnostics(&machine_id, connection_id.as_deref())
+    }
+
     /// Runs an explicit, bounded, coalesced connectivity check for `remote`
     /// (identified by the fingerprint from [`ServerRow::remote`], or by name),
     /// updating [`Servers`] once its ways answer or time out without
@@ -458,11 +583,16 @@ impl ThinClient {
                     directive.permission == LanDiscoveryPermission::Denied,
                 );
                 if transition == recovery::SceneTransition::EnteredForeground {
+                    self.inner.remote_topology.on_foreground_return();
+                    self.inner.mark_network_map_refreshing();
                     self.wake_check();
+                } else {
+                    self.inner.remote_topology.set_backgrounded(false);
                 }
             }
             recovery::SceneTransition::LeftForeground => {
                 self.inner.redeemer.set_backgrounded(true);
+                self.inner.remote_topology.set_backgrounded(true);
                 self.inner.lan_discovery.on_left_front();
                 self.inner.drafts.write_now();
                 self.inner.redeemer.flush_pending_writes_sync();
@@ -492,6 +622,8 @@ impl ThinClient {
         self.inner
             .listing
             .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
+        self.inner.remote_topology.on_foreground_return();
+        self.inner.mark_network_map_refreshing();
         self.wake_check();
     }
 
@@ -503,6 +635,7 @@ impl ThinClient {
     /// however iOS ends the app.
     pub fn left_front(&self) {
         self.inner.redeemer.set_backgrounded(true);
+        self.inner.remote_topology.set_backgrounded(true);
         self.inner.visibility.mark_legacy_left_front();
         self.inner.lan_discovery.on_left_front();
         self.inner.drafts.write_now();
@@ -520,6 +653,8 @@ impl ThinClient {
         self.inner
             .listing
             .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
+        self.inner.remote_topology.on_foreground_return();
+        self.inner.mark_network_map_refreshing();
         if !self.inner.visibility.is_backgrounded() && self.inner.lan_discovery.has_network_path() {
             self.wake_check();
         }
@@ -583,11 +718,13 @@ impl ThinClient {
                     .await;
             });
         });
-        self.inner.lan_discovery.ingest_resolved(
+        let report = self.inner.lan_discovery.ingest_resolved(
             service,
             self.runtime().handle(),
             Some(on_recovered),
-        )
+        );
+        self.inner.refresh_network_map_preserving_freshness();
+        report
     }
 
     /// Handles a Bonjour service removal / goodbye callback, fenced by
@@ -598,9 +735,15 @@ impl ThinClient {
         interface_index: u32,
         browse_generation: u64,
     ) -> u32 {
-        self.inner
-            .lan_discovery
-            .remove_instance(&instance_name, interface_index, browse_generation)
+        let removed = self.inner.lan_discovery.remove_instance(
+            &instance_name,
+            interface_index,
+            browse_generation,
+        );
+        if removed > 0 {
+            self.inner.refresh_network_map_preserving_freshness();
+        }
+        removed
     }
 
     /// Reports iOS local network permission state (`Unknown`, `Allowed`,
@@ -623,6 +766,7 @@ impl ThinClient {
                 .listing
                 .trigger_all(recovery::RecoveryTriggerKind::ConditionChanged);
         }
+        self.inner.refresh_network_map_preserving_freshness();
         directive
     }
 
@@ -696,6 +840,87 @@ impl ThinClient {
             .await?
     }
 
+    /// Builds the expansion review for enabling connection sharing on one or
+    /// more paired servers identified by `remotes` (fingerprints or names).
+    /// Purely local: never dials or fetches another machine's reader list
+    /// (#1274, #1294).
+    pub fn review_network_sharing_expansion(
+        &self,
+        remotes: Vec<String>,
+    ) -> NetworkSharingExpansionReview {
+        let held = self.inner.remotes.held();
+        network_sharing::review_expansion(&held, &remotes)
+    }
+
+    /// Sets this phone's local network sharing choice for `remote` (by
+    /// fingerprint or name). Persists immediately offline without dialling,
+    /// without adding viewing demand, and without resuming a paused server;
+    /// if an authenticated connection is already open, synchronises over the
+    /// existing standing carrier (#1274, #1291, #1294).
+    pub async fn set_network_sharing(&self, remote: String, share: bool) -> Result<(), ActError> {
+        let inner = self.inner.clone();
+        self.run(async move {
+            let stored = inner.held_remote(&remote).ok_or_else(remotes::gone)?;
+            inner
+                .redeemer
+                .set_remote_network_sharing(&stored.remote.name, share)
+                .map_err(|failure| ActError::Refused {
+                    message: failure.message,
+                })?;
+            inner.remotes.refresh();
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Applies this phone's local network sharing choice in bulk across
+    /// `remotes` (fingerprints or names). When `share` is `true`, skips
+    /// paused servers, servers that need an update, and servers already
+    /// sharing locally. When `share` is `false`, withdraws immediately without
+    /// confirmation for every selected server currently sharing locally. Never
+    /// dials, never resumes paused servers, and never adds viewing demand
+    /// (#1274, #1294).
+    pub async fn set_network_sharing_bulk(
+        &self,
+        remotes: Vec<String>,
+        share: bool,
+    ) -> Result<(), ActError> {
+        let inner = self.inner.clone();
+        self.run(async move {
+            let held = inner.remotes.held();
+            let mut seen = std::collections::HashSet::new();
+            for key in remotes {
+                let Some(stored) = held
+                    .iter()
+                    .find(|s| s.remote.fingerprint == key || s.remote.name == key)
+                else {
+                    continue;
+                };
+                if !seen.insert(stored.remote.fingerprint.clone()) {
+                    continue;
+                }
+                let info = NetworkSharingInfo::of(&stored.remote);
+                let apply = if share {
+                    info.eligible_for_bulk_enable
+                } else {
+                    info.local_share
+                };
+                if !apply {
+                    continue;
+                }
+                inner
+                    .redeemer
+                    .set_remote_network_sharing(&stored.remote.name, share)
+                    .map_err(|failure| ActError::Refused {
+                        message: failure.message,
+                    })?;
+            }
+            inner.remotes.refresh();
+            Ok(())
+        })
+        .await?
+    }
+
     /// Removes the Remote a row of the Servers section hands back, ending
     /// its Pairing: the Remote is asked to withdraw this phone's Peer, and
     /// one that does not answer within a moment is forgotten here all the
@@ -723,6 +948,7 @@ impl ThinClient {
             PathChange::IgnoredStale | PathChange::NoOp => {}
             PathChange::ConstraintsOnly { low_data_mode } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
             }
             PathChange::ConnectivityLost {
                 low_data_mode,
@@ -730,18 +956,24 @@ impl ThinClient {
                 ..
             } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
                 if local_network_denied {
                     self.inner.listing.set_local_network_denied(true);
                 }
                 self.inner.remotes.forget_all_ways();
                 self.inner.remotes.refresh();
                 self.inner.listing.network_path(false);
+                self.inner.remote_topology.notify_changed();
+                self.inner.mark_network_map_refreshing();
             }
             PathChange::ConnectivityRestored { low_data_mode, .. } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
                 self.inner.remotes.forget_all_ways();
                 self.inner.remotes.refresh();
                 self.inner.listing.network_path(true);
+                self.inner.remote_topology.notify_changed();
+                self.inner.mark_network_map_refreshing();
                 if !self.inner.visibility.is_backgrounded() {
                     self.inner
                         .listing
@@ -755,12 +987,19 @@ impl ThinClient {
                 ..
             } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
                 self.inner.listing.set_local_network_denied(
                     directive.permission == LanDiscoveryPermission::Denied || local_network_denied,
                 );
                 self.inner.remotes.forget_all_ways();
                 self.inner.remotes.refresh();
                 self.inner.listing.network_path(true);
+                self.inner.remote_topology.notify_changed();
+                if !is_initial {
+                    self.inner.mark_network_map_refreshing();
+                } else {
+                    self.inner.refresh_network_map_preserving_freshness();
+                }
                 if !self.inner.visibility.is_backgrounded() {
                     self.inner.listing.route_changed(is_initial);
                 }
@@ -992,6 +1231,12 @@ impl ThinClient {
         listing.follow(&remotes.held());
         let trees = tree::Trees::new(runtime.handle().clone(), listing.notices());
         let lan_discovery = LanDiscoveryController::new(redeemer.clone());
+        let remote_topology = Arc::new(remote_topology::ThinRemoteTopologyHub::new(
+            redeemer.clone(),
+            remotes.clone(),
+            runtime.handle().clone(),
+            timings.remote_topology,
+        ));
         let inner = Arc::new(Inner {
             records,
             agents: watch::Sender::new(record.agents.clone()),
@@ -1001,6 +1246,7 @@ impl ThinClient {
             redeemer,
             relays,
             invited_relays: Mutex::default(),
+            prepared_pairings: Mutex::default(),
             remotes,
             listing,
             pairing: AsyncMutex::new(()),
@@ -1016,8 +1262,13 @@ impl ThinClient {
             ended_unclaimed: Mutex::default(),
             lan_discovery,
             visibility,
+            network_map: network_map::NetworkMapTracker::new(
+                timings.low_data_measurement_min_interval,
+            ),
+            remote_topology,
             timings,
         });
+        inner.refresh_network_map();
         {
             let weak = Arc::downgrade(&inner);
             let handle = runtime.handle().clone();
@@ -1104,6 +1355,21 @@ impl ThinClient {
                 seen = now;
             }
         });
+        // Refresh `Servers` whenever `Redeemer` persists a Remote record change
+        // (such as a network sharing acknowledgement or remote sharing choice
+        // synced over a standing carrier).
+        let mut listing_changed = inner.redeemer.listing_changes();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while listing_changed.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                inner.remotes.refresh();
+                inner.remote_topology.notify_changed();
+                inner.refresh_network_map_preserving_freshness();
+            }
+        });
         // Refresh passive connection details and redacted history in `Servers`
         // whenever a real transport transition or connection replacement lands.
         let mut connectivity_changed = inner.redeemer.connectivity_changes();
@@ -1113,7 +1379,80 @@ impl ThinClient {
                 let Some(inner) = shown.upgrade() else {
                     return;
                 };
+                let seq = *connectivity_changed.borrow();
                 inner.remotes.refresh();
+                inner.remote_topology.notify_changed();
+                inner.refresh_network_map_on_connectivity_change(seq);
+            }
+        });
+        // Refresh the passive network map whenever the paired Servers list
+        // changes (pair, rename, remove, access change, or way update).
+        let mut servers_changed = inner.remotes.servers();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while servers_changed.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                inner.remote_topology.notify_changed();
+                inner.refresh_network_map_preserving_freshness();
+            }
+        });
+        // Refresh the passive network map whenever authorised remote topology
+        // reports or coverage change.
+        let mut remote_topology_changed = inner.remote_topology.subscribe();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while remote_topology_changed.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                inner.refresh_network_map_preserving_freshness();
+            }
+        });
+        // Flush deferred Low Data Mode routine measurement snapshots once
+        // `low_data_measurement_min_interval` elapses so deferred readings are
+        // never dropped permanently (`#1251`, `#1304`).
+        let deferred_notify = inner.network_map.deferred_notify();
+        let inner_weak = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            loop {
+                let deadline = {
+                    let Some(inner) = inner_weak.upgrade() else {
+                        return;
+                    };
+                    inner.network_map.deferred_deadline()
+                };
+                match deadline {
+                    Some(at) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
+                                let Some(inner) = inner_weak.upgrade() else {
+                                    return;
+                                };
+                                inner.network_map.flush_deferred_at(std::time::Instant::now());
+                            }
+                            _ = deferred_notify.notified() => {}
+                        }
+                    }
+                    None => {
+                        deferred_notify.notified().await;
+                    }
+                }
+            }
+        });
+        // Refresh the passive network map whenever reachability or server
+        // listings change (e.g. a server becomes unreachable or needs an
+        // update). Never clear `Refreshing` back to `Fresh` on a listing
+        // re-render alone; wait for fresh post-wake transport evidence.
+        let mut listing_moved = inner.listing.moved();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while listing_moved.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                inner.refresh_network_map_preserving_freshness();
             }
         });
         // Keep passive LAN discovery status and permission remedy in `Servers`
@@ -1348,6 +1687,210 @@ fn told_ways(
 }
 
 impl Inner {
+    /// Collects current passive server projection inputs from stored pairings,
+    /// passive reachability state, and recorded connectivity snapshots without
+    /// initiating any network work.
+    fn network_map_inputs(&self) -> Vec<network_map::ServerProjectionInput> {
+        self.remotes
+            .held()
+            .into_iter()
+            .map(|stored| {
+                let (access_label, access_category, access_paused, access_remedy) =
+                    network_map::remote_access_fields(&stored.remote);
+                let (unreachable, needs_update_note) =
+                    self.listing.remote_reach_state(&stored.remote.fingerprint);
+                let offered_way_categories = stored
+                    .remote
+                    .ways
+                    .iter()
+                    .map(shaman_client_model::connectivity::OfferedWayCategory::from_way)
+                    .collect();
+                let raw_offered_ways = stored
+                    .remote
+                    .ways
+                    .iter()
+                    .map(network_map::format_offered_way)
+                    .collect();
+                let snapshot = self.redeemer.connectivity_snapshot(&stored.remote.name);
+                let check_standing = self
+                    .remotes
+                    .explicit_check_standing(&stored.remote.name, &snapshot);
+                network_map::ServerProjectionInput {
+                    fingerprint: stored.remote.fingerprint,
+                    remote_name: stored.remote.name,
+                    access_label,
+                    access_category,
+                    access_paused,
+                    access_remedy,
+                    unreachable,
+                    needs_update_note,
+                    offered_way_categories,
+                    raw_offered_ways,
+                    check_standing,
+                    diagnostic_note_override: None,
+                    snapshot,
+                }
+            })
+            .collect()
+    }
+
+    fn network_map_discovery(
+        &self,
+    ) -> (
+        shaman_protocol::LocalDiscoverySnapshot,
+        NetworkMapDiscoveryStanding,
+    ) {
+        let directive = self.lan_discovery.directive();
+        let standing = match directive.permission {
+            LanDiscoveryPermission::Denied => NetworkMapDiscoveryStanding::Denied,
+            LanDiscoveryPermission::Allowed => {
+                if directive.should_browse {
+                    NetworkMapDiscoveryStanding::Active
+                } else {
+                    NetworkMapDiscoveryStanding::Idle
+                }
+            }
+            LanDiscoveryPermission::Unknown => {
+                if !self.lan_discovery.has_network_path() {
+                    NetworkMapDiscoveryStanding::Unavailable
+                } else if directive.should_browse {
+                    NetworkMapDiscoveryStanding::Active
+                } else {
+                    NetworkMapDiscoveryStanding::Idle
+                }
+            }
+        };
+        let snapshot = self.redeemer.local_discovery_snapshot();
+        (snapshot, standing)
+    }
+
+    fn local_phone_fingerprint(&self) -> String {
+        let fp = self.device.borrow().fingerprint.clone();
+        if fp.is_empty() {
+            THIS_IPHONE_NODE_ID.to_owned()
+        } else {
+            fp
+        }
+    }
+
+    /// Publishes an initial fresh passive network map snapshot.
+    fn refresh_network_map(&self) {
+        let seq = *self.redeemer.connectivity_changes().borrow();
+        let local_fp = self.local_phone_fingerprint();
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        let remote_snapshot = self.remote_topology.snapshot();
+        self.network_map.refresh_on_connectivity_change(
+            &local_fp,
+            seq,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+            &remote_snapshot,
+            |rep, dir, peer, cid| {
+                self.remote_topology
+                    .has_live_detail_ref(rep, dir, peer, cid)
+            },
+        );
+    }
+
+    /// Publishes a network map snapshot after a genuine `Redeemer`
+    /// connectivity/transport observation update.
+    fn refresh_network_map_on_connectivity_change(&self, seq: u64) {
+        let local_fp = self.local_phone_fingerprint();
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        let remote_snapshot = self.remote_topology.snapshot();
+        self.network_map.refresh_on_connectivity_change(
+            &local_fp,
+            seq,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+            &remote_snapshot,
+            |rep, dir, peer, cid| {
+                self.remote_topology
+                    .has_live_detail_ref(rep, dir, peer, cid)
+            },
+        );
+    }
+
+    /// Re-projects the network map while preserving current freshness (e.g.
+    /// when pairings, discovery, explicit checks, remote topology, or listing
+    /// state change without fresh post-wake transport evidence).
+    fn refresh_network_map_preserving_freshness(&self) {
+        let local_fp = self.local_phone_fingerprint();
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        let remote_snapshot = self.remote_topology.snapshot();
+        self.network_map.refresh_preserving_freshness(
+            &local_fp,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+            &remote_snapshot,
+            |rep, dir, peer, cid| {
+                self.remote_topology
+                    .has_live_detail_ref(rep, dir, peer, cid)
+            },
+        );
+    }
+
+    /// Updates Low Data Mode (`NWPath.isConstrained`) on the passive network
+    /// map without invalidating current freshness.
+    fn set_network_map_low_data_mode(&self, enabled: bool) {
+        let local_fp = self.local_phone_fingerprint();
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        let remote_snapshot = self.remote_topology.snapshot();
+        self.network_map.set_low_data_mode(
+            enabled,
+            &local_fp,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+            &remote_snapshot,
+            |rep, dir, peer, cid| {
+                self.remote_topology
+                    .has_live_detail_ref(rep, dir, peer, cid)
+            },
+        );
+    }
+
+    /// Marks local network map observations stale immediately on wake, route
+    /// change, or genuine foreground return, withdrawing backup readiness,
+    /// discovery matches, and measurements until genuine post-wake transport
+    /// evidence arrives.
+    fn mark_network_map_refreshing(&self) {
+        let seq = *self.redeemer.connectivity_changes().borrow();
+        let local_fp = self.local_phone_fingerprint();
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        let remote_snapshot = self.remote_topology.snapshot();
+        self.network_map.mark_refreshing(
+            &local_fp,
+            seq,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+            &remote_snapshot,
+            |rep, dir, peer, cid| {
+                self.remote_topology
+                    .has_live_detail_ref(rep, dir, peer, cid)
+            },
+        );
+    }
+
     /// Whether a login may be asked for at the Relay at `address`: one a
     /// Remote held offers, or the Invite last read.
     fn offers_relay(&self, address: &str) -> bool {
@@ -1866,13 +2409,22 @@ pub trait ActsListener: Send + Sync {
 #[derive(uniffi::Object)]
 pub struct Subscription {
     task: Mutex<Option<JoinHandle<()>>>,
+    on_cancel: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Subscription {
     fn of(task: JoinHandle<()>) -> Arc<Self> {
         Arc::new(Self {
             task: Mutex::new(Some(task)),
+            on_cancel: Mutex::new(None),
         })
+    }
+
+    fn set_on_cancel(&self, callback: Box<dyn FnOnce() + Send>) {
+        *self
+            .on_cancel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(callback);
     }
 }
 
@@ -1886,6 +2438,14 @@ impl Subscription {
             .take()
         {
             task.abort();
+        }
+        if let Some(cb) = self
+            .on_cancel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            cb();
         }
     }
 }
@@ -2495,6 +3055,7 @@ mod tests {
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: Fingerprint::from_bytes([(idx as u8).wrapping_add(1); 32]),
                 answered: Vec::new(),
@@ -2720,6 +3281,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: vec![Way::Direct(manual_ip)],
@@ -2757,6 +3319,7 @@ mod tests {
             grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         core.runtime().block_on(async {
             core.inner.redeemer.apply_staged_pairing_update(
@@ -2788,6 +3351,7 @@ mod tests {
             grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         core.runtime().block_on(async {
             core.inner.redeemer.apply_staged_pairing_update(
@@ -2884,6 +3448,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2908,6 +3473,9 @@ mod tests {
             )
             .into(),
             discovery_secret: Some(secret.clone()),
+            serving_share: None,
+            network_sharing: None,
+            server_retained_identity: false,
         };
         assert_eq!(
             core.inner.redeemer.apply_staged_commit_discovery(
@@ -3331,6 +3899,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -3362,6 +3931,9 @@ mod tests {
             )
             .into(),
             discovery_secret: Some(secret.clone()),
+            serving_share: None,
+            network_sharing: None,
+            server_retained_identity: false,
         };
         assert_eq!(
             core.inner.redeemer.apply_staged_commit_discovery(

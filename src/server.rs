@@ -87,6 +87,7 @@ mod git_actions;
 mod identity;
 mod interactive_pairing;
 mod issues;
+mod network_topology;
 mod older_peers;
 pub(crate) mod operations;
 mod providers;
@@ -215,11 +216,106 @@ impl std::fmt::Debug for SharedPreviewBrowserManager {
     }
 }
 
+/// Shared injectable passive Tailscale status provider for [`ServerTimings`] (`#1288`).
+#[derive(Clone)]
+pub struct SharedTailscaleStatusProvider(pub Arc<dyn crate::tailscale::TailscaleStatusProvider>);
+
+impl std::fmt::Debug for SharedTailscaleStatusProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedTailscaleStatusProvider(..)")
+    }
+}
+
+/// Shared injectable passive Tailscale route/tunnel inspector for
+/// [`ServerTimings`] (`#1289`).
+#[derive(Clone)]
+pub struct SharedTailscaleRouteInspector(pub Arc<dyn crate::tailscale::TailscaleRouteInspector>);
+
+impl std::fmt::Debug for SharedTailscaleRouteInspector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedTailscaleRouteInspector(..)")
+    }
+}
+
+/// Shared injectable wall+monotonic clock for server-level wake detection
+/// independent of LAN discovery (`#1288`).
+#[derive(Clone)]
+pub struct SharedWakeClock(
+    pub Arc<dyn Fn() -> (std::time::SystemTime, std::time::Instant) + Send + Sync>,
+);
+
+impl std::fmt::Debug for SharedWakeClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedWakeClock(..)")
+    }
+}
+
 /// Wall-clock intervals the server schedules against; injectable so tests can
 /// observe periodic behavior without waiting out production-scale delays.
 #[derive(Clone, Debug)]
 pub struct ServerTimings {
     pub sse_keepalive_interval: Duration,
+    /// Interval between local loopback connectivity SSE delivery heartbeats
+    /// (`GET /v1/pairing/connectivity/events`, `#1280`). Confirms stream
+    /// continuity only; says nothing about any peer.
+    pub local_connectivity_heartbeat_interval: Duration,
+    /// Interval between remote topology reporting heartbeats on
+    /// `GET /v1/network/topology/events` (`#1250`, `#1296`). Confirms delivery
+    /// continuity only; never refreshes path validation or peer response ages.
+    pub remote_topology_heartbeat_interval: Duration,
+    /// Interval between routine authorised remote latency refreshes from
+    /// existing available evidence on `GET /v1/network/topology/events`
+    /// (`#1250`, `#1252`, `#1299`). Never triggers probes or wakeups.
+    pub remote_topology_latency_refresh_interval: Duration,
+    /// Maximum retention window for remotely obtained connectivity history on
+    /// the viewer (`15 min` default; `#1252`, `#1299`).
+    pub remote_topology_history_ttl: Duration,
+    /// Silence window before a reporter's retained observation is marked stale
+    /// and its live connection claims are withdrawn (`#1250`, `#1296`).
+    pub remote_topology_stale_after: Duration,
+    /// Expiry deadline from last valid progress (including time before
+    /// staleness) after which stale remote evidence is removed (`#1250`,
+    /// `#1296`).
+    pub remote_topology_expire_after: Duration,
+    /// Stagger delay step between initial remote topology subscriptions across
+    /// multiple connected reporters (`#1250`, `#1296`).
+    pub remote_topology_stagger_step: Duration,
+    /// Ceiling on total initial-subscription stagger delay across reporters
+    /// (`#1250`, `#1296`).
+    pub remote_topology_max_stagger_delay: Duration,
+    /// Sustained per-reporter observation traffic budget in bytes/sec excluding
+    /// initial snapshots (default `4 KiB/s`; `#1250`, `#1296`).
+    pub remote_topology_reporter_bytes_per_sec: u64,
+    /// Bounded per-reporter burst allowance in bytes (default `8 KiB`; `#1296`).
+    pub remote_topology_reporter_burst_bytes: u64,
+    /// Sustained per-viewer observation traffic budget across all reporters in
+    /// bytes/sec excluding initial snapshots (default `32 KiB/s`; `#1250`,
+    /// `#1296`).
+    pub remote_topology_viewer_bytes_per_sec: u64,
+    /// Bounded per-viewer burst allowance in bytes (default `64 KiB`; `#1296`).
+    pub remote_topology_viewer_burst_bytes: u64,
+    /// Bounded periodic cadence for passive local Tailscale status collection,
+    /// shared independently of network map visibility (`#1288`).
+    pub tailscale_refresh_interval: Duration,
+    /// Freshness window for a local Tailscale status sample before derived
+    /// address matches become stale and are cleared (`#1288`).
+    pub tailscale_sample_ttl: Duration,
+    /// Optional injectable Tailscale status provider for deterministic tests.
+    /// When `None`, production uses [`crate::tailscale::SystemTailscaleProvider`].
+    pub tailscale_provider: Option<SharedTailscaleStatusProvider>,
+    /// Optional injectable passive Tailscale tunnel/route inspector for
+    /// deterministic tests (`#1289`). When `None`, production uses
+    /// [`crate::tailscale::SystemTailscaleRouteInspector`].
+    pub tailscale_route_inspector: Option<SharedTailscaleRouteInspector>,
+    /// Poll interval for server-level wake detection feeding passive Tailscale
+    /// invalidation independently of `enable_lan_discovery` (`#1288`).
+    pub tailscale_wake_poll_interval: Duration,
+    /// Optional injectable `(SystemTime, Instant)` wake clock for deterministic
+    /// wake-invalidation tests (`#1288`).
+    pub tailscale_wake_clock: Option<SharedWakeClock>,
+    /// Lifetime of a temporary opaque connection detail reference issued on
+    /// `GET /v1/network/topology/events` (default `60 s`; `#1298`).
+    pub remote_topology_detail_ref_ttl: Duration,
     pub checkout_observation_interval: Duration,
     /// How long after a discovery of the Repositories within the Workspace
     /// Roots finished the Workspace listings that follow reuse it before one
@@ -607,6 +703,31 @@ impl Default for ServerTimings {
         let redeemer = crate::pairing::RedeemerTimings::default();
         Self {
             sse_keepalive_interval: Duration::from_secs(10),
+            local_connectivity_heartbeat_interval:
+                crate::protocol::DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL,
+            remote_topology_heartbeat_interval:
+                crate::protocol::DEFAULT_REMOTE_TOPOLOGY_HEARTBEAT_INTERVAL,
+            remote_topology_latency_refresh_interval:
+                crate::protocol::DEFAULT_REMOTE_LATENCY_REFRESH_INTERVAL,
+            remote_topology_history_ttl: crate::protocol::CONNECTIVITY_HISTORY_TTL,
+            remote_topology_stale_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STALE_AFTER,
+            remote_topology_expire_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER,
+            remote_topology_stagger_step: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP,
+            remote_topology_max_stagger_delay:
+                crate::protocol::DEFAULT_REMOTE_TOPOLOGY_MAX_STAGGER_DELAY,
+            remote_topology_reporter_bytes_per_sec:
+                crate::protocol::DEFAULT_REPORTER_BUDGET_BYTES_PER_SEC,
+            remote_topology_reporter_burst_bytes: crate::protocol::DEFAULT_REPORTER_BURST_BYTES,
+            remote_topology_viewer_bytes_per_sec:
+                crate::protocol::DEFAULT_VIEWER_BUDGET_BYTES_PER_SEC,
+            remote_topology_viewer_burst_bytes: crate::protocol::DEFAULT_VIEWER_BURST_BYTES,
+            tailscale_refresh_interval: crate::protocol::DEFAULT_TAILSCALE_REFRESH_INTERVAL,
+            tailscale_sample_ttl: crate::protocol::DEFAULT_TAILSCALE_SAMPLE_TTL,
+            tailscale_provider: None,
+            tailscale_route_inspector: None,
+            tailscale_wake_poll_interval: Duration::from_secs(2),
+            tailscale_wake_clock: None,
+            remote_topology_detail_ref_ttl: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_DETAIL_REF_TTL,
             checkout_observation_interval: Duration::from_secs(1),
             root_discovery_memo: Duration::from_secs(3),
             root_discovery_wait: Duration::from_secs(1),
@@ -2048,6 +2169,11 @@ impl std::ops::Deref for AppState {
     }
 }
 
+struct CachedConnectivityRevision {
+    seq_triple: (u64, u64, u64),
+    revision: u64,
+}
+
 /// The parts of a running Server its routes reach.
 struct ServerParts {
     channel: Arc<str>,
@@ -2074,6 +2200,32 @@ struct ServerParts {
     /// now: an outside edit of most Settings waits for the next start.
     settings: Arc<watch::Sender<SettingsSnapshot>>,
     serving: ServingController,
+    /// Unique non-zero epoch for this Server lifetime so loopback connectivity
+    /// clients preserve a strict monotonic revision floor across reconnects to
+    /// the same Server while accepting revision 1 from a restarted Server (`#1280`).
+    local_connectivity_epoch: u64,
+    /// Monotonic Server start instant used to stamp `TransportByteCounters::sampled_at_ms`
+    /// for exact server-side rate intervals (`#1252`, `#1282`).
+    local_connectivity_started_at: std::time::Instant,
+    /// Latest connectivity snapshot revision published by this Server process,
+    /// used by local delivery heartbeats so forward revision gaps are detected (`#1280`).
+    local_connectivity_latest_revision: std::sync::atomic::AtomicU64,
+    /// Shared per-server revision cache keyed by `(outgoing_seq, incoming_seq, tailscale_seq)`
+    /// so concurrent local viewers share revision numbering while every read
+    /// rebuilds fresh live connection ages and backup readiness from current
+    /// transport timestamps (`#1280`, `#1288`).
+    local_connectivity_cache: std::sync::Mutex<Option<CachedConnectivityRevision>>,
+    /// Shared viewer-side remote topology hub so all open maps on this Server
+    /// share one subscription per available authorised reporter and clear all
+    /// remote state when the last map closes (`#1296`).
+    remote_topology_hub: network_topology::SharedRemoteTopologyHub,
+    /// Shared passive local Tailscale status observer, bounded independently of
+    /// network map visibility (`#1288`).
+    tailscale: Arc<crate::tailscale::TailscaleObserver>,
+    /// Reporter-side registry of temporary opaque connection detail references
+    /// scoped to viewer, active SSE subscription, and already-disclosed live
+    /// connection (`#1298`).
+    topology_detail_refs: network_topology::TopologyDetailRefRegistry,
     /// Experimental post-quantum interactive pairing bridge bound to
     /// `serving.subscribe_interactive_pairing()` (ADR-0118, #1144).
     interactive_pairing: crate::serving::pq_interactive::InteractivePairingBridge,
@@ -2156,8 +2308,21 @@ pub fn spawn_with_timings(config: ServerConfig, timings: ServerTimings) -> impl 
 /// installed on this machine once it has started. Every other way of spawning
 /// a Server hosts only what it is handed and looks at nothing on the machine
 /// it runs on, so a test's Server finds nothing its developer installed.
-pub fn spawn_on_this_machine(config: ServerConfig, timings: ServerTimings) -> impl ServerLaunch {
+pub fn spawn_on_this_machine(
+    config: ServerConfig,
+    mut timings: ServerTimings,
+) -> impl ServerLaunch {
     let config = election::follow_last_stop(config);
+    if timings.tailscale_provider.is_none() {
+        timings.tailscale_provider = Some(SharedTailscaleStatusProvider(Arc::new(
+            crate::tailscale::SystemTailscaleProvider::default(),
+        )));
+    }
+    if timings.tailscale_route_inspector.is_none() {
+        timings.tailscale_route_inspector = Some(SharedTailscaleRouteInspector(Arc::new(
+            crate::tailscale::SystemTailscaleRouteInspector::default(),
+        )));
+    }
     let pricing = Arc::new(crate::pricing::PricingSource::new(config.data_dir()));
     let runtimes = crate::provider::built_in_runtimes_priced_by(pricing.clone());
     let machine = crate::provider::detection::Machine::this_one(config.home_dir());
@@ -3149,6 +3314,7 @@ async fn started(
             serving.subscribe_interactive_pairing(),
         ),
     };
+    let initial_tailscale_enabled = settings.borrow().settings.network_map.tailscale;
     let state = AppState(Arc::new(ServerParts {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -3168,8 +3334,19 @@ async fn started(
         skill_catalog,
         landing_agent_selection,
         onboarded,
+        tailscale: Arc::new(crate::tailscale::TailscaleObserver::with_ttl_and_clock(
+            initial_tailscale_enabled,
+            timings.tailscale_sample_ttl,
+            Arc::new(std::time::Instant::now),
+        )),
         settings,
         serving: serving.clone(),
+        local_connectivity_epoch: (uuid::Uuid::new_v4().as_u128() as u64) | 1,
+        local_connectivity_started_at: std::time::Instant::now(),
+        local_connectivity_latest_revision: std::sync::atomic::AtomicU64::new(0),
+        local_connectivity_cache: std::sync::Mutex::new(None),
+        remote_topology_hub: network_topology::SharedRemoteTopologyHub::new(),
+        topology_detail_refs: network_topology::TopologyDetailRefRegistry::new(),
         interactive_pairing,
         wsl: wsl.clone(),
         wsl_service: wsl_service.clone(),
@@ -3216,6 +3393,126 @@ async fn started(
             () = wait_for_shutdown(&mut peers_stopping) => {}
         }
     });
+    // Bounded shared passive Tailscale status collection independent of map
+    // visibility and LAN discovery (`#1288`). Watches `networkMap.tailscale`
+    // for immediate opt-out invalidation, runs server-level wake detection even
+    // when `enable_lan_discovery == false`, and stops cleanly on shutdown.
+    {
+        let tailscale_bg = Arc::clone(&state.tailscale);
+        let tailscale_for_wake = Arc::clone(&state.tailscale);
+        serving.set_wake_invalidation_hook(Some(Arc::new(move || {
+            tailscale_for_wake.invalidate_on_wake_or_roam();
+        })));
+        let provider = state
+            .timings
+            .tailscale_provider
+            .as_ref()
+            .map(|p| Arc::clone(&p.0));
+        let route_inspector = state
+            .timings
+            .tailscale_route_inspector
+            .as_ref()
+            .map(|r| Arc::clone(&r.0));
+        let refresh_interval = state
+            .timings
+            .tailscale_refresh_interval
+            .max(Duration::from_millis(5));
+        let wake_poll_interval = state
+            .timings
+            .tailscale_wake_poll_interval
+            .max(Duration::from_millis(5));
+        let wake_clock: Arc<dyn Fn() -> (std::time::SystemTime, std::time::Instant) + Send + Sync> =
+            state
+                .timings
+                .tailscale_wake_clock
+                .as_ref()
+                .map(|c| Arc::clone(&c.0))
+                .unwrap_or_else(|| {
+                    Arc::new(|| (std::time::SystemTime::now(), std::time::Instant::now()))
+                });
+        let serving_for_live_ips = serving.clone();
+        let live_socket_ips = move || -> std::collections::HashSet<std::net::IpAddr> {
+            let mut ips = std::collections::HashSet::new();
+            for entry in serving_for_live_ips
+                .redeemer()
+                .live_outgoing_connections_with_sockets()
+            {
+                if let Some(addr) = entry.remote_addr {
+                    ips.insert(crate::tailscale::normalize_ip(addr.ip()));
+                }
+            }
+            for entry in serving_for_live_ips.live_incoming_connections_with_sockets() {
+                if let Some(addr) = entry.remote_addr {
+                    ips.insert(crate::tailscale::normalize_ip(addr.ip()));
+                }
+            }
+            ips
+        };
+        let mut settings_rx = state.settings.subscribe();
+        let mut ts_stopping = shutdown.provider_shutdown.subscribe();
+        if let Some(provider) = provider {
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(refresh_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut wake_ticker = tokio::time::interval(wake_poll_interval);
+                wake_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                wake_ticker.tick().await;
+                let (mut last_wall, mut last_mono) = (wake_clock)();
+                let wake_jump_threshold = Duration::from_secs(15);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut ts_stopping) => break,
+                        changed = settings_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let enabled = settings_rx.borrow_and_update().settings.network_map.tailscale;
+                            let was_enabled = tailscale_bg.is_enabled();
+                            tailscale_bg.set_enabled(enabled);
+                            if enabled && !was_enabled {
+                                tailscale_bg
+                                    .refresh_once(
+                                        provider.as_ref(),
+                                        route_inspector.as_deref(),
+                                        &live_socket_ips,
+                                    )
+                                    .await;
+                                ticker.reset();
+                            }
+                        }
+                        _ = wake_ticker.tick() => {
+                            let (now_wall, now_mono) = (wake_clock)();
+                            let wall_delta = now_wall
+                                .duration_since(last_wall)
+                                .unwrap_or(Duration::ZERO);
+                            let mono_delta = now_mono.saturating_duration_since(last_mono);
+                            last_wall = now_wall;
+                            last_mono = now_mono;
+                            let jumped = wall_delta
+                                > mono_delta.saturating_add(wake_jump_threshold)
+                                || mono_delta
+                                    > wake_poll_interval.saturating_add(wake_jump_threshold);
+                            if jumped {
+                                tailscale_bg.invalidate_on_wake_or_roam();
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if tailscale_bg.is_enabled() {
+                                tailscale_bg
+                                    .refresh_once(
+                                        provider.as_ref(),
+                                        route_inspector.as_deref(),
+                                        &live_socket_ips,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
     let (app, _) = served_routes(Some(&state)).into_parts();
     let app = app
         .layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT))
@@ -4118,6 +4415,23 @@ async fn preview_invite(State(state): State<AppState>, request: Request) -> Resp
     }
 }
 
+async fn prepare_invite(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<crate::protocol::PrepareInviteRequest>(
+        &state,
+        request,
+        "Invite preparation",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state.serving.redeemer().prepare_invite(request).await {
+        Ok(prepared) => Json(prepared).into_response(),
+        Err(error) => own_pairing_error_response(&state, error),
+    }
+}
+
 async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
     let request =
         match decode_session_command::<RedeemInviteRequest>(&state, request, "Invite redemption")
@@ -4157,6 +4471,55 @@ async fn update_peer(
     };
     match state.serving.update_peer(&peer_id, &request) {
         Ok(peer) => Json(peer).into_response(),
+        Err(error) => pairing_error_response(error),
+    }
+}
+
+async fn set_peer_network_sharing(
+    State(state): State<AppState>,
+    AxumPath(peer_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<crate::protocol::SetNetworkSharingRequest>(
+        &state,
+        request,
+        "Peer network sharing",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .serving
+        .set_peer_network_sharing(&peer_id, request.share)
+    {
+        Ok(peer) => Json(peer).into_response(),
+        Err(error) => pairing_error_response(error),
+    }
+}
+
+async fn set_remote_network_sharing(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<crate::protocol::SetNetworkSharingRequest>(
+        &state,
+        request,
+        "Remote network sharing",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .serving
+        .redeemer()
+        .set_remote_network_sharing(&name, request.share)
+    {
+        Ok(remote) => Json(remote).into_response(),
         Err(error) => pairing_error_response(error),
     }
 }
@@ -4768,6 +5131,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/settings", mutate_setting)
         .post("/v1/pairing/invites", issue_invite)
         .post("/v1/pairing/invites/preview", preview_invite)
+        .post("/v1/pairing/invites/prepare", prepare_invite)
         .get("/v1/pairing/remotes", list_remotes)
         .post("/v1/pairing/remotes", redeem_invite)
         .post("/v1/pairing/remotes/{name}/health", probe_remote)
@@ -4777,6 +5141,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         )
         .post("/v1/pairing/remotes/{name}/icon", set_remote_icon)
         .post("/v1/pairing/remotes/{name}/name", rename_remote)
+        .put(
+            "/v1/pairing/remotes/{name}/network-sharing",
+            set_remote_network_sharing,
+        )
         .delete("/v1/pairing/remotes/{name}", remove_remote)
         .any("/v1/remotes/{name}/{*path}", proxy_remote)
         .get("/v1/pairing/offers", list_offers)
@@ -4786,6 +5154,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .get("/v1/pairing/peers", list_peers)
         .delete("/v1/pairing/peers", remove_every_peer)
         .patch("/v1/pairing/peers/{peer_id}", update_peer)
+        .put(
+            "/v1/pairing/peers/{peer_id}/network-sharing",
+            set_peer_network_sharing,
+        )
         .delete("/v1/pairing/peers/{peer_id}", remove_peer)
         .get("/v1/models", list_models)
         .post("/v1/models/refresh", refresh_models)
@@ -4934,6 +5306,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(identity::routes())
         .merge(providers::routes())
         .merge(serve::routes())
+        .merge(network_topology::routes())
         .merge(interactive_pairing::routes())
         .merge(wsl::routes())
         .merge(forge::routes())

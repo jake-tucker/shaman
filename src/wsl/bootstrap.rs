@@ -1621,6 +1621,12 @@ impl WslService {
                     name: Some(remote_name.clone()),
                     ways: enabled.ways,
                     pair_back: false,
+                    network_sharing: None,
+                    network_sharing_reviewed: false,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 &cancel_rx,
             )
@@ -2230,6 +2236,7 @@ impl WslService {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         });
         Ok(remote.name)
     }

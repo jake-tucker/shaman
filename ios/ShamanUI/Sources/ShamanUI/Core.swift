@@ -42,6 +42,22 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// The Servers section of the sheet of Servers, Relays and This device, now and on every change.
   func servers() -> AsyncStream<Servers>
 
+  /// This iPhone's passive network map observations across all paired servers, now and on every change.
+  /// Opening or watching the map never initiates probes, dials, discovery, permission prompts, or viewing demand.
+  func networkMap() -> AsyncStream<NetworkMapSnapshot>
+
+  /// Materializes permitted sensitive technical network details strictly on demand for a server fingerprint or
+  /// Bonjour discovery group ID, released by the UI when leaving inspection.
+  func networkMapSensitiveDetails(_ targetId: String) -> NetworkMapSensitiveDetails?
+
+  /// Reveals scoped identifying details for one currently disclosed live remote connection strictly over an
+  /// existing outgoing connection, released on leaving inspection and rejecting late replies after revocation.
+  func networkMapRemoteConnectionDetails(_ targetId: String) async -> NetworkMapRemoteConnectionDetails
+
+  /// Formats a user-initiated redacted diagnostic copy using the strict allowlist (excluding addresses, hostnames,
+  /// relay URLs, interface names, machine aliases, fingerprints, traffic rates, credentials, and raw errors).
+  func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String
+
   /// Local network diagnostics for all recent connections on this device.
   func traversalDiagnosticsCopy() -> String
 
@@ -144,6 +160,18 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// Outlook stood there turns to the Remote the phone was most recently turned toward that is still held, which a
   /// notice says in that window, or to none.
   func removeRemote(_ remote: String) async throws(ActError)
+
+  /// Builds the local expansion review for enabling connection sharing on one or more paired servers (`remotes`).
+  /// Purely local: never dials or fetches another machine's reader list.
+  func reviewNetworkSharingExpansion(_ remotes: [String]) -> NetworkSharingExpansionReview
+
+  /// Sets this phone's local network sharing choice for `remote`. Persists immediately offline without dialling,
+  /// adding viewing demand, or resuming a paused server.
+  func setNetworkSharing(_ remote: String, share: Bool) async throws(ActError)
+
+  /// Applies this phone's local network sharing choice in bulk across `remotes`, excluding paused and unsupported
+  /// servers from bulk enablement and withdrawing immediately without confirmation.
+  func setNetworkSharingBulk(_ remotes: [String], share: Bool) async throws(ActError)
 }
 
 extension DeviceCore {
@@ -273,11 +301,21 @@ public protocol WindowCore: AnyObject, Sendable {
   /// Says the notice `id` names has been seen, so the next waiting is shown.
   func noticeSeen(_ id: UInt64)
 
+  /// Runs authenticated preparation on `invite` without spending the invite or modifying local pairing records,
+  /// returning actual proposed read access and both sharing choices for review before commit.
+  func preparePairing(invite: String) async -> PreparePairingOutcome
+
   /// Pairs with the Server `invite` is from, naming it `remoteName` and this phone `deviceName`, replacing any Pairing
   /// with that Server, and turns this window's Outlook toward it. It keeps dialling for a few seconds while no way
   /// answers, and keeps nothing where it fails. Where no way answered but a Relay way at a Relay this phone needs to
   /// log in at, it says so and offers the login, after which the same Invite pairs.
   func confirmPairing(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome
+
+  /// Pairs with the Server `invite` is from after the user reviewed the phone's network sharing choice
+  /// `shareConnectionDetails` on the confirmation screen. Stays private when the server lacks support.
+  func confirmPairingReviewed(
+    invite: String, remoteName: String, deviceName: String, shareConnectionDetails: Bool
+  ) async -> PairingOutcome
 }
 
 /// One Session open on a pushed screen, read live until it is closed.

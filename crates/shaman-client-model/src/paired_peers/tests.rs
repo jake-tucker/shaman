@@ -27,6 +27,7 @@ fn laptop(grant: PeerGrant) -> Peer {
         last_seen_at: before(2 * HOUR),
         grant: grant.into(),
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 
@@ -148,6 +149,7 @@ fn a_preset_chosen_is_asked_for_whole() {
                 PeerCapability::UsageRead,
                 PeerCapability::ForgeRead,
                 PeerCapability::ForgeWrite,
+                PeerCapability::NetworkRead,
                 PeerCapability::AgentsRemote
             ],
             Some(PostureCeiling::Ask)
@@ -175,6 +177,7 @@ fn pausing_allows_nothing_and_leaves_the_ceiling_to_be_found_again() {
                 PeerCapability::UsageRead,
                 PeerCapability::ForgeRead,
                 PeerCapability::ForgeWrite,
+                PeerCapability::NetworkRead,
                 PeerCapability::AgentsRemote
             ],
             None
@@ -186,7 +189,7 @@ fn pausing_allows_nothing_and_leaves_the_ceiling_to_be_found_again() {
 fn an_edit_made_elsewhere_shows_through_what_the_reader_has_not_said() {
     let mut peer = operating();
     let mut edit = editing(&peer);
-    edit.draft_mut().unwrap().toggle(PeerCapability::UsageRead);
+    assert!(edit.change_draft(|draft| draft.toggle(PeerCapability::UsageRead)));
 
     peer.grant = PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into();
     assert!(edit.follow(std::slice::from_ref(&peer)));
@@ -224,13 +227,14 @@ fn an_edit_is_saved_once_and_stands_as_it_was_where_it_is_refused() {
     assert_eq!(edit.save(1), None, "nothing changed");
     assert!(!edit.is_saving());
 
-    edit.draft_mut()
-        .unwrap()
-        .choose(GrantChoice::Preset(PeerGrantPreset::Full));
+    assert!(edit.change_draft(|draft| draft.choose(GrantChoice::Preset(PeerGrantPreset::Full))));
     assert!(edit.save(1).is_some());
     assert!(edit.is_saving());
     assert_eq!(edit.save(2), None, "it is being saved");
-    assert!(edit.draft_mut().is_none(), "and takes no change meanwhile");
+    assert!(
+        !edit.change_draft(|draft| draft.toggle(PeerCapability::UsageRead)),
+        "and takes no change meanwhile"
+    );
 
     let refused = || Err("The peers could not be stored".to_owned());
     assert_eq!(edit.answered(2, refused()), PeerEditAnswered::NotAwaited);
@@ -340,4 +344,359 @@ fn no_words_for_access_name_a_version_or_a_floor() {
             );
         }
     }
+}
+
+#[test]
+fn incoming_peer_reading_shows_effective_network_read_right_separate_from_disclosure() {
+    use super::{EffectiveSharingStatus, PeerNetworkReadRight};
+
+    let allowed = operating();
+    let reading = PeerReading::of(&allowed, NOW);
+    assert_eq!(reading.network_read, Some(PeerNetworkReadRight::Allowed));
+    assert_eq!(reading.sharing.local_label, "Local sharing: off");
+    assert_eq!(
+        reading.sharing.effective,
+        EffectiveSharingStatus::PrivateLocal
+    );
+    assert_eq!(
+        reading.sharing.status_line,
+        "Connection sharing: Private on this machine"
+    );
+
+    let upgraded_full = laptop(PeerGrantPreset::Full.unreviewed_grant());
+    let reading = PeerReading::of(&upgraded_full, NOW);
+    assert_eq!(reading.access.as_deref(), Some("Full"));
+    assert_eq!(reading.network_read, Some(PeerNetworkReadRight::NotAllowed));
+    assert_eq!(
+        reading.sharing.effective,
+        EffectiveSharingStatus::PrivateLocal
+    );
+
+    let paused = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    let reading = PeerReading::of(&paused, NOW);
+    assert_eq!(reading.network_read, Some(PeerNetworkReadRight::Paused));
+    assert_eq!(reading.sharing.effective, EffectiveSharingStatus::Paused);
+    assert_eq!(reading.sharing.status_line, "Connection sharing: Paused");
+}
+
+#[test]
+fn presented_network_sharing_covers_all_effective_statuses_and_pending_withdrawal() {
+    use super::{
+        EffectiveSharingStatus, NetworkSharingReview, PresentedNetworkSharing,
+        locally_known_network_readers,
+    };
+    use shaman_protocol::NetworkSharingState;
+
+    // 1. Default unknown -> private on this machine.
+    let mut state = NetworkSharingState::default();
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.local_label, "Local sharing: off");
+    assert_eq!(shown.effective, EffectiveSharingStatus::PrivateLocal);
+    assert_eq!(shown.effective_label, "Private on this machine");
+    assert!(shown.pending_withdrawal_warning.is_none());
+
+    // 2. Local on, remote unknown -> Waiting for Studio.
+    state.set_local_share(true);
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.local_label, "Local sharing: on");
+    assert_eq!(shown.effective, EffectiveSharingStatus::WaitingForOther);
+    assert_eq!(shown.effective_label, "Waiting for Studio");
+
+    // 3. Local on, remote explicitly declined -> Private on Studio.
+    state.apply_remote_choice(false, 1);
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.effective, EffectiveSharingStatus::PrivateRemote);
+    assert_eq!(shown.effective_label, "Private on Studio");
+
+    // 4. Both agreed and confirmed -> Shared.
+    state.apply_remote_choice(true, 2);
+    state.apply_ack(1);
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.effective, EffectiveSharingStatus::Shared);
+    assert_eq!(shown.effective_label, "Shared");
+
+    // 5. Paused overrides effective status while keeping local choice visible.
+    let paused = PresentedNetworkSharing::of(&state, "Studio", true);
+    assert!(paused.local_share);
+    assert_eq!(paused.effective, EffectiveSharingStatus::Paused);
+    assert_eq!(paused.effective_label, "Paused");
+
+    // 6. Offline withdrawal -> immediately private locally with pending warning.
+    state.set_local_share(false);
+    let withdrawn = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(withdrawn.local_label, "Local sharing: off");
+    assert_eq!(withdrawn.effective, EffectiveSharingStatus::PrivateLocal);
+    assert_eq!(
+        withdrawn.pending_withdrawal_warning.as_deref(),
+        Some("Studio may still share this pairing until it receives your change.")
+    );
+
+    // 7. Unsupported peer names side to update without saying "version" or "floor".
+    let mut unsupported = NetworkSharingState::default();
+    unsupported.mark_remote_supported(false);
+    let shown = PresentedNetworkSharing::of(&unsupported, "Studio", false);
+    assert_eq!(shown.effective, EffectiveSharingStatus::OtherNeedsUpdate);
+    assert_eq!(shown.effective_label, "Update Studio");
+    let lower = shown.status_line.to_lowercase();
+    assert!(!lower.contains("version") && !lower.contains("floor"));
+
+    // 8. Expansion review names locally known readers (excluding paused/non-readers)
+    //    and explains remote and future viewers.
+    let mut reader_peer = operating();
+    reader_peer.name = "MacBook".to_owned();
+    let mut non_reader = laptop(PeerGrantPreset::Observe.grant());
+    non_reader.name = "ViewerOff".to_owned();
+    let mut paused_peer = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    paused_peer.name = "PausedPeer".to_owned();
+    let readers = locally_known_network_readers(&[reader_peer, non_reader, paused_peer]);
+    assert_eq!(readers, vec!["MacBook".to_owned()]);
+    let review = NetworkSharingReview::for_expansion("Studio", &readers);
+    assert!(review.local_readers_summary.contains("MacBook"));
+    assert!(!review.local_readers_summary.contains("ViewerOff"));
+    assert!(!review.local_readers_summary.contains("PausedPeer"));
+    assert!(review.explanation.contains("Studio’s viewers"));
+    assert!(review.explanation.contains("future authorised viewers"));
+    assert!(
+        review
+            .explanation
+            .contains("does not fetch Studio’s reader list")
+    );
+}
+
+#[test]
+fn expanding_network_read_requires_deliberate_review_and_withdrawing_does_not() {
+    // An upgraded Full peer without network:read requires review when Full or
+    // network:read is applied.
+    let upgraded_full = laptop(PeerGrantPreset::Full.unreviewed_grant());
+    let mut edit = editing(&upgraded_full);
+    assert!(!edit.needs_network_read_review());
+
+    assert!(edit.change_draft(|draft| draft.choose(GrantChoice::Preset(PeerGrantPreset::Full))));
+    assert!(edit.draft().expands_network_read());
+    assert!(edit.needs_network_read_review());
+    assert!(!edit.can_save());
+    assert_eq!(edit.save(1), None, "cannot save before deliberate review");
+
+    edit.confirm_network_read_review();
+    assert!(!edit.needs_network_read_review());
+    assert!(edit.can_save());
+
+    // Changing the draft again resets review confirmation so the final state is reviewed.
+    assert!(edit.change_draft(|draft| draft.toggle(PeerCapability::UsageRead)));
+    assert!(edit.needs_network_read_review());
+    assert_eq!(edit.save(2), None);
+
+    edit.confirm_network_read_review();
+    let saved = edit.save(3).expect("reviewed expansion saves");
+    assert!(
+        saved
+            .add_capabilities
+            .contains(&PeerCapability::NetworkRead)
+    );
+
+    // Withdrawing network:read needs no review confirmation.
+    let mut active = editing(&operating());
+    assert!(active.change_draft(|draft| draft.toggle(PeerCapability::NetworkRead)));
+    assert!(!active.draft().expands_network_read());
+    assert!(!active.needs_network_read_review());
+    assert!(active.can_save());
+    let withdrew = active.save(4).expect("withdrawal saves immediately");
+    assert_eq!(
+        withdrew.remove_capabilities,
+        vec![PeerCapability::NetworkRead]
+    );
+}
+
+#[test]
+fn toggling_network_read_never_resumes_a_paused_peer() {
+    let paused = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    let mut draft = GrantDraft::new(paused.grant.grant().unwrap());
+    assert!(!draft.can_toggle(PeerCapability::NetworkRead));
+    draft.toggle(PeerCapability::NetworkRead);
+    assert!(draft.grant().is_paused());
+    assert!(!draft.allows(PeerCapability::NetworkRead));
+    assert_eq!(draft.request(), None);
+}
+
+#[test]
+fn eligible_relationships_preview_excludes_private_paused_and_revoked_pairings() {
+    use super::{InviteCreationSharingReview, eligible_relationships_summary};
+    use shaman_protocol::{NetworkSharingState, Remote, RemoteStatus};
+
+    let mut shared_peer = laptop(PeerGrantPreset::Operate.grant());
+    shared_peer.name = "macbook".to_owned();
+    shared_peer.network_sharing.set_local_share(true);
+    shared_peer.network_sharing.apply_remote_choice(true, 1);
+    shared_peer.network_sharing.apply_ack(1);
+
+    let mut paused_shared_peer = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    paused_shared_peer.name = "paused-box".to_owned();
+    paused_shared_peer.network_sharing.set_local_share(true);
+    paused_shared_peer
+        .network_sharing
+        .apply_remote_choice(true, 1);
+    paused_shared_peer.network_sharing.apply_ack(1);
+
+    let mut private_peer = laptop(PeerGrantPreset::Operate.grant());
+    private_peer.name = "secret-peer".to_owned();
+
+    let mut shared_remote = Remote {
+        name: "studio".to_owned(),
+        fingerprint: "aa".repeat(32),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: Some(PeerGrantPreset::Operate.grant().capabilities().to_vec()),
+        posture_ceiling: Some(PostureCeiling::Routine),
+        identity: None,
+        network_sharing: NetworkSharingState::default(),
+    };
+    shared_remote.network_sharing.set_local_share(true);
+    shared_remote.network_sharing.apply_remote_choice(true, 1);
+    shared_remote.network_sharing.apply_ack(1);
+
+    let mut revoked_remote = shared_remote.clone();
+    revoked_remote.name = "revoked-box".to_owned();
+    revoked_remote.status = RemoteStatus::Revoked;
+
+    let mut private_remote = shared_remote.clone();
+    private_remote.name = "vault".to_owned();
+    private_remote.network_sharing = NetworkSharingState::default();
+
+    let peers = vec![shared_peer, paused_shared_peer, private_peer];
+    let remotes = vec![shared_remote, revoked_remote, private_remote];
+    let summary = eligible_relationships_summary(&peers, &remotes);
+    assert!(summary.contains("macbook \u{2192} this machine"));
+    assert!(summary.contains("this machine \u{2192} studio"));
+    assert!(summary.contains("Future shared relationships will appear too."));
+    assert!(!summary.contains("paused-box"));
+    assert!(!summary.contains("secret-peer"));
+    assert!(!summary.contains("revoked-box"));
+    assert!(!summary.contains("vault"));
+
+    // Invite creation review includes eligible preview only when network:read is granted.
+    let with_read = InviteCreationSharingReview::of(true, &peers, &remotes);
+    assert!(with_read.eligible_relationships_summary.is_some());
+    assert!(with_read.disclosure.contains("full identity fingerprints"));
+    assert!(with_read.disclosure.contains("never included"));
+    let without_read = InviteCreationSharingReview::of(false, &peers, &remotes);
+    assert!(without_read.eligible_relationships_summary.is_none());
+}
+
+#[test]
+fn pairing_preparation_and_pair_back_reviews_name_side_to_update_without_version_or_floor() {
+    use super::{PairBackOfferReview, PairingPreparationReview};
+    use shaman_protocol::{HeldOffer, PreparedInvite};
+
+    let supported = PreparedInvite {
+        hostname: "Studio".to_owned(),
+        fingerprint: "bb".repeat(32),
+        grant: PeerGrantPreset::Operate.grant().into(),
+        serving_share: Some(true),
+        supports_network_sharing_review: true,
+        retained_identity: false,
+        existing_local_share: None,
+        initial_local_share: true,
+    };
+    let review = PairingPreparationReview::of(&supported, "Studio");
+    assert_eq!(review.proposed_read_access, "Network read: allowed");
+    assert_eq!(
+        review.other_sharing_line,
+        "Studio\u{2019}s sharing choice: on"
+    );
+    assert!(review.initial_local_share);
+    assert!(review.retained_note.is_none());
+    assert!(review.cancellation_note.contains("unspent"));
+
+    let older = PreparedInvite {
+        hostname: "Studio".to_owned(),
+        fingerprint: "bb".repeat(32),
+        grant: PeerGrantPreset::Operate.unreviewed_grant().into(),
+        serving_share: None,
+        supports_network_sharing_review: false,
+        retained_identity: false,
+        existing_local_share: None,
+        initial_local_share: false,
+    };
+    let older_review = PairingPreparationReview::of(&older, "Studio");
+    assert!(older_review.proposed_read_access.contains("update Studio"));
+    assert!(older_review.other_sharing_line.contains("update Studio"));
+    assert!(!older_review.initial_local_share);
+    assert!(
+        !older_review
+            .proposed_read_access
+            .to_lowercase()
+            .contains("version")
+    );
+    assert!(
+        !older_review
+            .proposed_read_access
+            .to_lowercase()
+            .contains("floor")
+    );
+    assert!(
+        !older_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("version")
+    );
+    assert!(
+        !older_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("floor")
+    );
+
+    // Legacy pair-back offer starts private.
+    let legacy_offer = HeldOffer {
+        id: uuid::Uuid::new_v4(),
+        peer: "Mac".to_owned(),
+        fingerprint: "cc".repeat(32),
+        made_at: SessionTimestamp(0),
+        offered_name: "mac".to_owned(),
+        notice: false,
+        answer: None,
+        proposed_network_read: None,
+        peer_network_sharing: None,
+        supports_network_sharing_review: false,
+    };
+    let legacy_review = PairBackOfferReview::of(&legacy_offer);
+    assert!(!legacy_review.supports_review);
+    assert!(!legacy_review.initial_local_share);
+    let legacy_note = legacy_review
+        .legacy_note
+        .as_deref()
+        .expect("legacy offer includes update note");
+    assert!(legacy_note.contains("Update Mac"), "{legacy_note}");
+    assert!(!legacy_note.to_lowercase().contains("version"));
+    assert!(!legacy_note.to_lowercase().contains("floor"));
+    assert!(legacy_review.other_sharing_line.contains("update Mac"));
+    assert!(
+        !legacy_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("version")
+    );
+    assert!(
+        !legacy_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("floor")
+    );
+
+    // Reviewed pair-back offer reflects peer's independent choices.
+    let reviewed_offer = HeldOffer {
+        proposed_network_read: Some(false),
+        peer_network_sharing: Some(true),
+        supports_network_sharing_review: true,
+        ..legacy_offer
+    };
+    let reviewed = PairBackOfferReview::of(&reviewed_offer);
+    assert!(reviewed.supports_review);
+    assert_eq!(reviewed.proposed_read_access, "Network read: off");
+    assert_eq!(
+        reviewed.other_sharing_line,
+        "Mac\u{2019}s sharing choice: on"
+    );
+    assert!(reviewed.initial_local_share);
 }

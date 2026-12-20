@@ -5858,6 +5858,7 @@ fn remote(name: &str, status: RemoteStatus) -> Remote {
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 

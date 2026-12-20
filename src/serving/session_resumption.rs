@@ -291,6 +291,13 @@ impl<'serving> Dialer<'serving> {
             phase: EnrollmentPhase::Commit,
             hostname: Some("laptop".to_owned()),
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         })
         .unwrap();
         self.asks(request(Method::POST, "/v1/pairing/enroll", body.into()))

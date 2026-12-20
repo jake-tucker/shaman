@@ -116,12 +116,14 @@ naming its Watch, and `laptop-key/4` waits on two Approvals, presented one by on
 never read, so its loading mark stands; and in `unreachable`, the home lab no longer answers, so `homelab-key/2` opens
 with its composer taking nothing and saying why. In `unreachable` the home lab, every way to which is on the local
 network, stands as a slim row at the foot of the listing and answers once tried again; in `offline` the phone has no
-network, so its one Remote reads Unreachable however often it is tried; in `unreadTree` and `unreadableTree` the
+network, so its one Remote reads Unreachable however often it is tried and withdrawing connection sharing leaves a
+pending withdrawal warning; in `unreadTree` and `unreadableTree` the
 `paired` phone's trees are never read, or cannot be, so `/12`'s sheet stands at "Loading" or says why; and in
 `subagentStopRefused` every Subagent's stop is refused, which `/12`'s sheet says in its own banner. In `releases` the
 `several` phone pairs across releases: the laptop no longer works with an app as old as this one and the home lab's
 Shaman is too old for the app, so each stands at the listing's foot where an Unreachable row would, naming the side to
-update, and trying either again is refused saying so; a Session on either opens unread, saying why where its
+update, and trying either again is refused saying so; in Network sharing the home lab reads "Update homelab" and is
+excluded from bulk enablement; a Session on either opens unread, saying why where its
 conversation would be, its composer taking nothing; and the workstation is newer, which a quiet banner beneath the bar
 says once, at launch, until it is tapped away or has stood on screen a while, a sheet over it stopping that while;
 `--notice-stands <seconds>` makes the while as long as a UI test needs. In `subagentWaits` `/12` waits on an Approval of
@@ -140,10 +142,37 @@ home lab holds Parser to less than its spawner would have it take, which its hea
 it only read, so a Session there has a line in its composer's place and `/3`'s Approval presents no sheet; the laptop
 holds it to routine work, which `laptop-key/4`, waiting on two Approvals, and `/5`, at rest, run above, so a banner over
 the composer lowers each in one tap; and the home lab has paused it, so "homelab [access paused]" stands in place of its
-Sessions and `homelab-key/2` opens saying why it cannot be read. In `pausedThere` the `paired` phone's workstation
+Sessions, `homelab-key/2` opens saying why it cannot be read, and in Network sharing the home lab reads "Network read:
+paused" and "Connection sharing: Paused" and is excluded from bulk enablement. In `pausedThere` the `paired` phone's workstation
 pauses it as `com.jaketucker.shaman.fake.pause` is posted on the simulator, by a UI test at the moment it chooses or by
 `xcrun simctl spawn "$UDID" notifyutil -p` and that name, and lets it go on again as `com.jaketucker.shaman.fake.resume`
-is, so a Session open stays readable and then heals by itself. In `sidekick` the `several` phone also lists a Sidekick's
+is, so a Session open stays readable and then heals by itself. In `networkMap` the phone is paired with Studio (two
+concurrent connections, A on direct QUIC with measured latency, packet loss, local transport traffic, and a validated
+relay QUIC backup and B direct on TCP), laptop (direct QUIC with historical latency age and insufficient traffic for
+loss), homelab (direct QUIC awaiting measurement), and scratch (an idle outgoing pairing that stays idle after an
+explicit connectivity check), with current Bonjour matches grouped by receiving interface (Wi-Fi for Studio and laptop
+on `en0`, Ethernet for homelab on `en5`, hidden behind "Show network details" along with raw offered ways); posting
+`com.jaketucker.shaman.fake.mapHandoff` promotes A to its validated relay backup while B stays direct and Studio
+remains in its Wi-Fi Bonjour group, `com.jaketucker.shaman.fake.mapReplace` ends A and opens replacement C on the relay
+while keeping ended A separate, `com.jaketucker.shaman.fake.mapWake` marks observations stale and withdraws backup
+readiness and Bonjour matches, `com.jaketucker.shaman.fake.mapFresh` restores fresh observations,
+`com.jaketucker.shaman.fake.mapDenyLocalNetwork` confirms local network denial with an Open Settings banner while
+retaining independently known connections, and `com.jaketucker.shaman.fake.mapAllowLocalNetwork` restores Bonjour
+matches. In `authorisedNetwork` the phone is paired with Studio (reporting), laptop (reporting), homelab (needs
+updating), and scratch (access restricted) showing "2 of 4 servers reporting", report-only machines (NAS reported by
+Studio and laptop, attic reported solely by Studio), correlated connections (`This iPhone → Studio` and
+`Studio → laptop`), attributed desktop Tailscale observations revealed only on demand during inspection, and redacted
+diagnostics; posting `com.jaketucker.shaman.fake.mapRevokeStudio` revokes Studio's read access mid-inspection and
+purges attic from selection, history, and Back while preserving local Studio evidence and laptop's report for NAS,
+`com.jaketucker.shaman.fake.mapStaleStudio` marks Studio's report stale without declaring a disconnection,
+`com.jaketucker.shaman.fake.mapDisagree` introduces endpoint disagreement ("Reports differ" with source ages),
+`com.jaketucker.shaman.fake.mapRestoreRemote` restores fresh reporting, `com.jaketucker.shaman.fake.mapLowDataOn` and
+`com.jaketucker.shaman.fake.mapLowDataOff` toggle Low Data Mode on the map (preserving handoffs and withdrawals while
+deferring details), and `com.jaketucker.shaman.fake.mapBackgroundReturn` simulates backgrounding the last map,
+withdrawing Studio access, switching networks to cellular with Low Data Mode, and returning with "Refreshing network".
+In `crowdedNetworkMap` the phone is paired with 8 servers alongside 6 report-only machines reported by Studio and two
+Bonjour receiving-interface groups, for verifying crowded graph layout clearance, Dynamic Type, zoom/pan reachability,
+and accessible list navigation. In `sidekick` the `several` phone also lists a Sidekick's
 Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone,
 `/20.2` working and `/20.1` settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed
 as a row of its own. In `longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items
@@ -251,9 +280,11 @@ will not take in the named item before the app looks for its key. To read what t
 debug build launched with `--servers-and-device`, which shows the sheet of Servers, Relays and This device by itself.
 In a debug build an Invite can arrive by the launch environment's `SHAMAN_INVITE`, and the app opens on its
 confirmation screen. Over the fake, `FakeCore.invite` reads as the workstation's; one holding "dead" or "unanswered"
-fails as a dead Invite or one no way answered does. One holding "relay" also offers `relay.example.com`, where the phone
-needs to log in, and pairs by its direct ways with no login; one holding "relayonly" offers the relay alone, so Pair
-asks for the login and pairs by itself once it is done. In `pairAgain` the phone's records were of a key it no longer
+fails as a dead Invite or one no way answered does; one holding "older" prepares as a server needing an update to
+review network sharing, "noread" prepares without `network:read`, and "serverprivate" prepares with the server's
+sharing choice off. One holding "relay" also offers `relay.example.com`, where the phone
+needs to log in, and pairs by its direct ways with no login; one holding "relayonly" offers the relay alone, so Continue
+asks for the login and preparation goes on by itself once it is done, presenting the review before Pair commits. In `pairAgain` the phone's records were of a key it no longer
 has, so no Server knows it, which the pairing screen says until it is dismissed.
 
 At the root, and not in the sheet, which pushes the same screens and which the system places, where pairing begins and

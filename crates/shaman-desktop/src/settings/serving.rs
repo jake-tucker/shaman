@@ -16,19 +16,22 @@ use shaman_client_model::{
     connection::{relay_login_command, unreachable_reason_actionable_in_full},
     connectivity::{
         BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL, COPY_REDACTED_HISTORY_LABEL,
-        PAUSED_ACCESS_REMEDY, PassiveRemoteDetails, PassiveServingSummary, PresentedWay,
-        PresentedWayOrigin, PresentedWayStanding, WRONG_PIN_ATTEMPT_MESSAGE,
+        ExplicitCheckOutcome, ExplicitCheckStanding, PAUSED_ACCESS_REMEDY, PassiveRemoteDetails,
+        PassiveServingSummary, PresentedWay, PresentedWayOrigin, PresentedWayStanding,
+        WRONG_PIN_ATTEMPT_MESSAGE,
     },
     identity_copy::describe_saved_identity,
     status::StatusRole,
 };
 use shaman_protocol::{
-    Remote, RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus, ServingForwardingWarning,
-    UdpBindStatus, UnreachableReason, Way,
+    LiveConnectionRecord, LocalConnectivityHeartbeat, LocalConnectivitySnapshot,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, RedactedHistoryEntry, Remote,
+    RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus, ServingForwardingWarning,
+    TailscaleStatusStanding, UdpBindStatus, UnreachableReason, Way,
 };
 
 use crate::run::Ask;
-use crate::run::own::{OwnRequest, ProviderFailure};
+use crate::run::own::{OwnRequest, PassiveStandingUpdate, ProviderFailure};
 use crate::theme;
 use crate::window::Window;
 
@@ -59,13 +62,15 @@ pub(crate) fn remote_part_key(name: &str, part: &str) -> String {
     format!("settings-remote-{name}-{part}")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct RemoteObservation {
     fingerprint: String,
     ways: Vec<Way>,
     base_status: RemoteStatus,
     health: Result<RemoteHealth, String>,
     wrong_pin: bool,
+    outcome: ExplicitCheckOutcome,
+    checked_at_clock: Option<f64>,
 }
 
 /// Transient view state for the passive Serving status and Paired remotes
@@ -92,9 +97,63 @@ pub(crate) struct ServingView {
     /// overlapping connections, validated backup, attempts, check age,
     /// repeated fallback diagnostics, and bounded redacted history).
     connectivity: HashMap<String, RemoteConnectivitySnapshot>,
+    /// Passive snapshot of accepted, current per-interface local discovery
+    /// groups on this observer (`#1286`).
+    local_discovery: LocalDiscoverySnapshot,
+    /// Monotonic UI clock (`f64` seconds) when `local_discovery` was last
+    /// received, used to advance displayed ages and expire stale entries while
+    /// the network map stays open (`#1286`).
+    discovery_received_at_clock: Option<f64>,
+    /// Latest passive standing/discovery request ID applied so late out-of-order
+    /// loopback replies are rejected cleanly (`#1286`).
+    latest_standing_request_id: u64,
+    /// Latest passive connectivity request ID applied, fenced independently of
+    /// standing reads so explicit connectivity checks are never dropped (`#1286`).
+    latest_connectivity_request_id: u64,
+    /// Live per-connection observations (outbound and inbound, idle and
+    /// draining) from the latest coherent loopback snapshot (`#1278`).
+    live_connections: Vec<LiveConnectionRecord>,
+    /// Bounded redacted history snapshots for incoming peers, keyed by
+    /// `peer_id` (`#1281`).
+    incoming_history: HashMap<String, Vec<RedactedHistoryEntry>>,
+    /// Latest applied coherent loopback connectivity revision (`#1278`).
+    local_connectivity_revision: u64,
+    /// Server lifetime epoch of the latest applied loopback connectivity
+    /// snapshot (`#1280`). Kept across stream loss so delayed older replies
+    /// from the same Server are rejected while a restarted Server's fresh
+    /// epoch is accepted.
+    local_connectivity_epoch: u64,
+    /// Monotonic UI clock when the latest coherent `LocalConnectivitySnapshot`
+    /// landed, used strictly to advance displayed primary and backup evidence
+    /// ages (never reset by delivery heartbeats; `#1280`).
+    connectivity_received_at_clock: Option<f64>,
+    /// Monotonic UI clock when the latest loopback stream progress (snapshot,
+    /// update, or 10 s delivery heartbeat) landed, used for the 30 s stream
+    /// staleness timer (`#1280`).
+    connectivity_stream_progress_at_clock: Option<f64>,
+    /// Whether live connection observations are currently marked temporarily
+    /// stale due to a known discontinuity, revision gap, or 30 s stall without
+    /// stream progress (`#1280`).
+    connectivity_stream_stale: bool,
+    /// Passive standing of local Tailscale status collection (`#1288`).
+    tailscale_status: TailscaleStatusStanding,
+    /// Age in milliseconds of the last accepted local Tailscale status sample
+    /// (`#1288`).
+    tailscale_sample_age_ms: Option<u64>,
+    /// Configured freshness TTL in milliseconds for local Tailscale status
+    /// samples reported by the Server (`#1288`).
+    tailscale_sample_ttl_ms: Option<u64>,
+    /// Whether passive loopback serving diagnostics have been read at least once
+    /// during this connection.
+    passive_diagnostics_loaded: bool,
     /// Optional local-network permission override for browsing discovery
     /// presentation (defaults to live browsing for non-revoked remotes).
     browsing_discovery: Option<BrowsingDiscoveryState>,
+    /// Outgoing Remote whose connection-sharing expansion review panel is open,
+    /// together with whether the owner has ticked the review confirmation.
+    sharing_review: Option<(String, bool)>,
+    /// Last refusal returned by `PUT /v1/pairing/remotes/{name}/network-sharing`.
+    sharing_refusal: Option<(String, String)>,
     next_request_id: u64,
 }
 
@@ -102,6 +161,22 @@ impl ServingView {
     pub(super) fn clear(&mut self) {
         *self = Self {
             next_request_id: self.next_request_id,
+            connectivity: std::mem::take(&mut self.connectivity),
+            local_discovery: std::mem::take(&mut self.local_discovery),
+            discovery_received_at_clock: self.discovery_received_at_clock,
+            latest_standing_request_id: self.latest_standing_request_id,
+            latest_connectivity_request_id: self.latest_connectivity_request_id,
+            live_connections: std::mem::take(&mut self.live_connections),
+            incoming_history: std::mem::take(&mut self.incoming_history),
+            local_connectivity_revision: self.local_connectivity_revision,
+            local_connectivity_epoch: self.local_connectivity_epoch,
+            connectivity_received_at_clock: self.connectivity_received_at_clock,
+            connectivity_stream_progress_at_clock: self.connectivity_stream_progress_at_clock,
+            connectivity_stream_stale: self.connectivity_stream_stale,
+            tailscale_status: self.tailscale_status,
+            tailscale_sample_age_ms: self.tailscale_sample_age_ms,
+            tailscale_sample_ttl_ms: self.tailscale_sample_ttl_ms,
+            passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
     }
@@ -109,6 +184,205 @@ impl ServingView {
     fn take_request_id(&mut self) -> u64 {
         self.next_request_id += 1;
         self.next_request_id
+    }
+
+    /// Resets cached passive loopback connectivity and local discovery snapshots
+    /// (e.g. on server reconnect) so stale live claims are never carried across
+    /// connections.
+    pub(crate) fn reset_passive_connectivity(&mut self) {
+        self.connectivity.clear();
+        self.observations.clear();
+        self.local_discovery = LocalDiscoverySnapshot::default();
+        self.discovery_received_at_clock = None;
+        self.latest_standing_request_id = 0;
+        self.latest_connectivity_request_id = 0;
+        self.live_connections.clear();
+        self.incoming_history.clear();
+        self.local_connectivity_revision = 0;
+        self.local_connectivity_epoch = 0;
+        self.connectivity_received_at_clock = None;
+        self.connectivity_stream_progress_at_clock = None;
+        self.connectivity_stream_stale = false;
+        self.passive_diagnostics_loaded = false;
+    }
+
+    /// Withdraws live connection claims on loopback SSE discontinuity while
+    /// preserving the monotonic `(local_connectivity_epoch, local_connectivity_revision)`
+    /// floor so delayed older replies from before the drop are always rejected (`#1280`).
+    pub(crate) fn withdraw_live_connectivity_preserving_floor(&mut self) {
+        self.connectivity.clear();
+        self.observations.clear();
+        self.live_connections.clear();
+        self.connectivity_received_at_clock = None;
+        self.connectivity_stream_progress_at_clock = None;
+        self.connectivity_stream_stale = true;
+        self.passive_diagnostics_loaded = false;
+    }
+
+    /// Stamps the UI clock for the current live connectivity snapshot if not
+    /// already stamped, and returns milliseconds elapsed since snapshot receipt
+    /// (for advancing displayed primary response and backup validation ages).
+    pub(crate) fn stamp_and_connectivity_elapsed_ms(&mut self, clock: f64) -> u64 {
+        if self.live_connections.is_empty() {
+            return 0;
+        }
+        let received = *self.connectivity_received_at_clock.get_or_insert(clock);
+        let _ = self
+            .connectivity_stream_progress_at_clock
+            .get_or_insert(clock);
+        ((clock - received).max(0.0) * 1000.0) as u64
+    }
+
+    /// Milliseconds elapsed since the latest live connectivity snapshot landed
+    /// at `clock`.
+    pub(crate) fn connectivity_elapsed_ms(&self, clock: Option<f64>) -> u64 {
+        match (self.connectivity_received_at_clock, clock) {
+            (Some(received), Some(now)) if now > received => ((now - received) * 1000.0) as u64,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn connectivity_stream_progress_at(&self) -> Option<f64> {
+        self.connectivity_stream_progress_at_clock
+    }
+
+    /// Whether any outgoing remote currently has an explicit connectivity check
+    /// in flight or completed (`#1283`), so the map's 1 s tick can advance
+    /// check ages and transition fresh checks to stale at 30 s.
+    pub(crate) fn has_explicit_checks(&self) -> bool {
+        !self.checking_remotes.is_empty()
+            || !self.observations.is_empty()
+            || self
+                .connectivity
+                .values()
+                .any(|c| c.last_check_age_ms.is_some())
+    }
+
+    /// Withdraws cached explicit check observations whenever the Server clears
+    /// a previously recorded `last_check_age_ms` (`Some(_) -> None`, e.g. on
+    /// wake, roam, or network invalidation; `#1283`). Preserves failed,
+    /// timed-out, or wrong-pin observations whose post-check snapshot never had
+    /// `last_check_age_ms: Some(_)`.
+    fn reconcile_observations_with_connectivity(&mut self, previously_recorded: &HashSet<String>) {
+        for (remote, snapshot) in &self.connectivity {
+            if snapshot.last_check_age_ms.is_none() && previously_recorded.contains(remote) {
+                self.observations.remove(remote);
+            }
+        }
+    }
+
+    fn remotes_with_server_check_age(&self) -> HashSet<String> {
+        self.connectivity
+            .iter()
+            .filter(|(_, snap)| snap.last_check_age_ms.is_some())
+            .map(|(remote, _)| remote.clone())
+            .collect()
+    }
+
+    /// Computes typed explicit-check standings for every outgoing remote with
+    /// an in-flight, completed, or server-recorded check (`#1283`).
+    pub(crate) fn check_standings(
+        &self,
+        now_clock: Option<f64>,
+        connectivity_elapsed_ms: u64,
+    ) -> HashMap<String, ExplicitCheckStanding> {
+        let mut standings = HashMap::new();
+        for (name, snapshot) in &self.connectivity {
+            if let Some(base_age_ms) = snapshot.last_check_age_ms {
+                let age_ms = base_age_ms.saturating_add(connectivity_elapsed_ms);
+                standings.insert(
+                    name.clone(),
+                    ExplicitCheckStanding::completed(ExplicitCheckOutcome::Recorded, age_ms),
+                );
+            }
+        }
+        for (name, obs) in &self.observations {
+            let age_ms = match (obs.checked_at_clock, now_clock) {
+                (Some(checked_at), Some(now)) if now > checked_at => {
+                    ((now - checked_at) * 1000.0) as u64
+                }
+                _ => self
+                    .connectivity
+                    .get(name)
+                    .and_then(|c| c.last_check_age_ms)
+                    .map(|ms| ms.saturating_add(connectivity_elapsed_ms))
+                    .unwrap_or(0),
+            };
+            standings.insert(
+                name.clone(),
+                ExplicitCheckStanding::completed(obs.outcome, age_ms),
+            );
+        }
+        for name in &self.checking_remotes {
+            standings.insert(name.clone(), ExplicitCheckStanding::Checking);
+        }
+        standings
+    }
+
+    pub(crate) fn stamp_connectivity_stream_progress(&mut self, clock: f64) {
+        self.connectivity_stream_progress_at_clock = Some(clock);
+    }
+
+    pub(crate) fn connectivity_stream_stale(&self) -> bool {
+        self.connectivity_stream_stale
+    }
+
+    pub(crate) fn tailscale_status(&self) -> TailscaleStatusStanding {
+        self.tailscale_status
+    }
+
+    pub(crate) fn tailscale_sample_age_ms(&self) -> Option<u64> {
+        self.tailscale_sample_age_ms
+    }
+
+    pub(crate) fn tailscale_sample_ttl_ms(&self) -> Option<u64> {
+        self.tailscale_sample_ttl_ms
+    }
+
+    /// Read-only view of the latest passive loopback per-remote connectivity snapshots.
+    pub(crate) fn passive_connectivity(&self) -> &HashMap<String, RemoteConnectivitySnapshot> {
+        &self.connectivity
+    }
+
+    /// Read-only view of the latest passive loopback local discovery snapshot.
+    pub(crate) fn passive_local_discovery(&self) -> &LocalDiscoverySnapshot {
+        &self.local_discovery
+    }
+
+    /// Stamps the UI clock for the current `local_discovery` snapshot if not
+    /// already stamped, and returns milliseconds elapsed since receipt.
+    pub(crate) fn stamp_and_discovery_elapsed_ms(&mut self, clock: f64) -> u64 {
+        let received = *self.discovery_received_at_clock.get_or_insert(clock);
+        ((clock - received).max(0.0) * 1000.0) as u64
+    }
+
+    /// Milliseconds elapsed since `local_discovery` was received at `clock`.
+    pub(crate) fn discovery_elapsed_ms(&self, clock: Option<f64>) -> u64 {
+        match (clock, self.discovery_received_at_clock) {
+            (Some(now), Some(received)) => ((now - received).max(0.0) * 1000.0) as u64,
+            _ => 0,
+        }
+    }
+
+    /// Read-only view of the latest coherent live per-connection records (`#1278`).
+    pub(crate) fn live_connections(&self) -> &[LiveConnectionRecord] {
+        &self.live_connections
+    }
+
+    /// Read-only view of bounded redacted history for incoming peers (`#1281`).
+    pub(crate) fn incoming_history(&self) -> &HashMap<String, Vec<RedactedHistoryEntry>> {
+        &self.incoming_history
+    }
+    /// Whether passive loopback serving diagnostics have been received at least once.
+    pub(crate) fn passive_diagnostics_loaded(&self) -> bool {
+        self.passive_diagnostics_loaded
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn set_local_discovery_for_test(&mut self, snapshot: LocalDiscoverySnapshot) {
+        self.local_discovery = snapshot;
+        self.discovery_received_at_clock = None;
+        self.passive_diagnostics_loaded = true;
     }
 
     #[cfg(test)]
@@ -129,6 +403,7 @@ impl ServingView {
     #[cfg(test)]
     pub(crate) fn set_connectivity_for_test(&mut self, snapshot: RemoteConnectivitySnapshot) {
         self.connectivity.insert(snapshot.remote.clone(), snapshot);
+        self.passive_diagnostics_loaded = true;
     }
 }
 
@@ -143,22 +418,227 @@ impl Window {
         })]);
     }
 
-    /// Applies a passive loopback serving/connectivity snapshot answer.
+    /// Applies a passive loopback serving/connectivity snapshot answer,
+    /// fencing standing/discovery updates independently from connectivity
+    /// updates, rejecting older discovery browse generations, and immediately
+    /// withdrawing stale local discovery associations on a failed refresh
+    /// (`#1286`).
     pub(crate) fn land_passive_serving_diagnostics(
         &mut self,
-        standing: Option<shaman_protocol::ServingStanding>,
+        standing_request_id: Option<u64>,
+        connectivity_request_id: Option<u64>,
+        standing: PassiveStandingUpdate,
         connectivity: Vec<RemoteConnectivitySnapshot>,
     ) {
-        if let Some(standing) = standing {
-            self.settings.serving.udp_listener = standing.udp_listener;
-            self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
+        let mut changed = false;
+
+        let apply_standing = match standing_request_id {
+            Some(id) if id < self.settings.serving.latest_standing_request_id => false,
+            Some(id) => {
+                self.settings.serving.latest_standing_request_id = id;
+                true
+            }
+            None => true,
+        };
+        if apply_standing {
+            match standing {
+                PassiveStandingUpdate::Unchanged => {}
+                PassiveStandingUpdate::Loaded(standing) => {
+                    self.settings.serving.udp_listener = standing.udp_listener;
+                    self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
+                    let incoming_gen = standing.local_discovery.browse_generation;
+                    let current_gen = self.settings.serving.local_discovery.browse_generation;
+                    if incoming_gen >= current_gen {
+                        self.settings.serving.local_discovery = standing.local_discovery;
+                        self.settings.serving.discovery_received_at_clock =
+                            self.network_map.last_clock();
+                    }
+                    changed = true;
+                }
+                PassiveStandingUpdate::Failed => {
+                    // Immediately withdraw stale local discovery associations on a
+                    // failed passive refresh while keeping `browse_generation` so
+                    // late older-generation replies stay rejected.
+                    self.settings.serving.local_discovery.standing =
+                        LocalDiscoveryStanding::Unavailable;
+                    self.settings.serving.local_discovery.groups.clear();
+                    self.settings.serving.discovery_received_at_clock =
+                        self.network_map.last_clock();
+                    changed = true;
+                }
+            }
         }
-        for snapshot in connectivity {
+
+        let apply_connectivity = match connectivity_request_id {
+            Some(id) if id < self.settings.serving.latest_connectivity_request_id => false,
+            Some(id) => {
+                self.settings.serving.latest_connectivity_request_id = id;
+                true
+            }
+            None => true,
+        };
+        if apply_connectivity {
+            let previously_recorded = self.settings.serving.remotes_with_server_check_age();
+            self.settings.serving.connectivity.clear();
+            for snapshot in connectivity {
+                self.settings
+                    .serving
+                    .connectivity
+                    .insert(snapshot.remote.clone(), snapshot);
+            }
+            self.settings
+                .serving
+                .reconcile_observations_with_connectivity(&previously_recorded);
+            self.settings.serving.passive_diagnostics_loaded = true;
+            changed = true;
+        }
+
+        if changed {
+            self.reconcile_network_map();
+        }
+    }
+
+    /// Applies one coherent revisioned local connectivity snapshot from
+    /// authenticated loopback SSE, rejecting older revisions from the same
+    /// Server epoch even after stream loss (`#1278`, `#1280`).
+    pub(crate) fn land_local_connectivity_snapshot(&mut self, snapshot: LocalConnectivitySnapshot) {
+        let restarted_server = self.settings.serving.local_connectivity_epoch != 0
+            && snapshot.server_epoch != 0
+            && snapshot.server_epoch != self.settings.serving.local_connectivity_epoch;
+        if !restarted_server
+            && snapshot.revision < self.settings.serving.local_connectivity_revision
+        {
+            return;
+        }
+        let clock = self.network_map.last_clock();
+        if snapshot.server_epoch != 0 {
+            self.settings.serving.local_connectivity_epoch = snapshot.server_epoch;
+        }
+        self.settings.serving.local_connectivity_revision = snapshot.revision;
+        self.settings.serving.live_connections = snapshot.connections;
+        self.settings.serving.tailscale_status = snapshot.tailscale_status;
+        self.settings.serving.tailscale_sample_age_ms = snapshot.tailscale_sample_age_ms;
+        self.settings.serving.tailscale_sample_ttl_ms = snapshot.tailscale_sample_ttl_ms;
+        self.settings.serving.connectivity_received_at_clock = clock;
+        self.settings.serving.connectivity_stream_progress_at_clock = clock;
+        self.settings.serving.connectivity_stream_stale = false;
+        let previously_recorded = self.settings.serving.remotes_with_server_check_age();
+        self.settings.serving.connectivity.clear();
+        for remote in snapshot.remotes {
             self.settings
                 .serving
                 .connectivity
-                .insert(snapshot.remote.clone(), snapshot);
+                .insert(remote.remote.clone(), remote);
         }
+        self.settings
+            .serving
+            .reconcile_observations_with_connectivity(&previously_recorded);
+        self.settings.serving.incoming_history.clear();
+        for peer in snapshot.incoming_history {
+            self.settings
+                .serving
+                .incoming_history
+                .insert(peer.peer_id, peer.history);
+        }
+        self.settings.serving.passive_diagnostics_loaded = true;
+        self.network_map.sample_traffic_rates(
+            self.settings.serving.local_connectivity_epoch,
+            clock,
+            &self.settings.serving.live_connections,
+        );
+        self.reconcile_network_map();
+    }
+
+    /// Applies fresh live connection ages and backup readiness from
+    /// `ReadPassiveServingDiagnostics` while the loopback SSE stream is healthy
+    /// (same epoch and revision >= floor, or initial fallback before SSE lands).
+    /// NEVER resets SSE stream progress (`connectivity_stream_progress_at_clock`)
+    /// and NEVER clears SSE staleness (`#1280`).
+    pub(crate) fn land_passive_local_snapshot_fallback(
+        &mut self,
+        snapshot: LocalConnectivitySnapshot,
+    ) {
+        if self.settings.serving.connectivity_stream_stale {
+            return;
+        }
+        let different_epoch = self.settings.serving.local_connectivity_epoch != 0
+            && snapshot.server_epoch != 0
+            && snapshot.server_epoch != self.settings.serving.local_connectivity_epoch;
+        if different_epoch || snapshot.revision < self.settings.serving.local_connectivity_revision
+        {
+            return;
+        }
+        let clock = self.network_map.last_clock();
+        if snapshot.server_epoch != 0 {
+            self.settings.serving.local_connectivity_epoch = snapshot.server_epoch;
+        }
+        self.settings.serving.local_connectivity_revision = snapshot.revision;
+        self.settings.serving.live_connections = snapshot.connections;
+        self.settings.serving.tailscale_status = snapshot.tailscale_status;
+        self.settings.serving.tailscale_sample_age_ms = snapshot.tailscale_sample_age_ms;
+        self.settings.serving.tailscale_sample_ttl_ms = snapshot.tailscale_sample_ttl_ms;
+        self.settings.serving.connectivity_received_at_clock = clock;
+        let previously_recorded = self.settings.serving.remotes_with_server_check_age();
+        self.settings.serving.connectivity.clear();
+        for remote in snapshot.remotes {
+            self.settings
+                .serving
+                .connectivity
+                .insert(remote.remote.clone(), remote);
+        }
+        self.settings
+            .serving
+            .reconcile_observations_with_connectivity(&previously_recorded);
+        self.settings.serving.passive_diagnostics_loaded = true;
+        self.network_map.sample_traffic_rates(
+            self.settings.serving.local_connectivity_epoch,
+            clock,
+            &self.settings.serving.live_connections,
+        );
+        self.reconcile_network_map();
+    }
+
+    /// Applies one local delivery heartbeat from the loopback SSE stream
+    /// (`#1280`). Confirms stream continuity ONLY — never refreshes primary
+    /// response age or backup validation ages. Rejects old revisions and
+    /// immediately triggers a stale resnapshot on a forward revision gap.
+    pub(crate) fn land_local_connectivity_heartbeat(
+        &mut self,
+        heartbeat: LocalConnectivityHeartbeat,
+    ) {
+        let current = self.settings.serving.local_connectivity_revision;
+        if heartbeat.revision < current {
+            return;
+        }
+        if current > 0 && heartbeat.revision > current {
+            // Forward revision gap: a snapshot update was missed. Mark stale
+            // immediately and request a fresh coherent snapshot.
+            self.land_local_connectivity_stream_lost();
+            if self.network_map.any_open() {
+                self.reply(vec![Ask::Own(OwnRequest::ResnapshotLocalConnectivity)]);
+            }
+            return;
+        }
+        // Revision matches: advance ONLY stream progress clock, leaving
+        // `connectivity_received_at_clock` (and therefore primary/backup
+        // response ages) untouched.
+        if let Some(clock) = self.network_map.last_clock() {
+            self.settings.serving.connectivity_stream_progress_at_clock = Some(clock);
+        }
+    }
+
+    /// Withdraws live connection claims immediately when the loopback
+    /// connectivity stream drops, detects a revision gap, or stalls past 30 s
+    /// without progress; keeps saved pairings visible and preserves the
+    /// monotonic revision floor for the current Server epoch so delayed older
+    /// replies from before the drop are rejected (`#1278`, `#1280`).
+    pub(crate) fn land_local_connectivity_stream_lost(&mut self) {
+        self.network_map.clear_selected_connection_continuity();
+        self.network_map.invalidate_traffic_rates();
+        self.settings
+            .serving
+            .withdraw_live_connectivity_preserving_floor();
+        self.reconcile_network_map();
     }
 
     /// Toggles the passive details panel for paired remote `name` without
@@ -186,6 +666,7 @@ impl Window {
         }
         self.settings.serving.observations.remove(name);
         let request_id = self.settings.serving.take_request_id();
+        self.reconcile_network_map();
         self.reply(vec![Ask::Own(OwnRequest::CheckRemoteConnectivity {
             request_id,
             remote: name.to_owned(),
@@ -201,12 +682,18 @@ impl Window {
         self.settings.serving.checking_remotes.remove(&remote);
         let Some(listed) = self.model.remotes().named(&remote) else {
             self.settings.serving.observations.remove(&remote);
+            self.reconcile_network_map();
             return;
         };
         let fingerprint = listed.fingerprint.clone();
         let ways = listed.ways.clone();
         let base_status = listed.status;
         let wrong_pin = result.as_ref().is_ok_and(|health| health.wrong_pin);
+        let outcome = match &result {
+            Ok(health) => ExplicitCheckOutcome::from_health(health),
+            Err(failure) => ExplicitCheckOutcome::from_failure_message(&failure.message),
+        };
+        let checked_at_clock = self.network_map.last_clock();
         self.settings.serving.observations.insert(
             remote,
             RemoteObservation {
@@ -215,8 +702,11 @@ impl Window {
                 base_status,
                 health: result.map_err(|failure| failure.message),
                 wrong_pin,
+                outcome,
+                checked_at_clock,
             },
         );
+        self.reconcile_network_map();
     }
 
     /// Expires cached Check connectivity observations whenever a remote is
@@ -265,6 +755,79 @@ impl Window {
         {
             self.settings.serving.expanded_remote = None;
         }
+        if let Some((review_remote, _)) = &self.settings.serving.sharing_review
+            && !by_name
+                .get(review_remote.as_str())
+                .is_some_and(|remote| !remote.network_sharing.local_share)
+        {
+            self.settings.serving.sharing_review = None;
+        }
+        self.reconcile_fleet_sharing();
+    }
+
+    /// Opens or closes the connection-sharing expansion review panel for
+    /// outgoing Remote `name`.
+    pub(crate) fn open_remote_sharing_review(&mut self, name: &str, tx: &mut Tx) {
+        let view = &mut self.settings.serving;
+        if view
+            .sharing_review
+            .as_ref()
+            .is_some_and(|(remote, _)| remote == name)
+        {
+            view.sharing_review = None;
+        } else {
+            view.sharing_review = Some((name.to_owned(), false));
+            tx.scroll_into_view_in(
+                super::SETTINGS_LIST_KEY,
+                remote_part_key(name, "sharing-review-enable"),
+            );
+        }
+        view.sharing_refusal = None;
+    }
+
+    /// Toggles the confirmation checkbox inside the open connection-sharing
+    /// review panel for outgoing Remote `name`.
+    pub(crate) fn toggle_remote_sharing_review_confirm(&mut self, name: &str) {
+        if let Some((remote, confirmed)) = self.settings.serving.sharing_review.as_mut()
+            && remote == name
+        {
+            *confirmed = !*confirmed;
+        }
+    }
+
+    /// Cancels any open connection-sharing review panel for an outgoing Remote.
+    pub(crate) fn cancel_remote_sharing_review(&mut self) {
+        self.settings.serving.sharing_review = None;
+    }
+
+    /// Sends `PUT /v1/pairing/remotes/{name}/network-sharing`. Withdrawing
+    /// (`share == false`) takes effect locally immediately without review or
+    /// dialling; enabling (`share == true`) is only sent after explicit
+    /// confirmation.
+    pub(crate) fn set_remote_network_sharing(&mut self, name: &str, share: bool) {
+        let request_id = self.settings.serving.take_request_id();
+        self.settings.serving.sharing_review = None;
+        self.settings.serving.sharing_refusal = None;
+        self.reply(vec![Ask::Own(OwnRequest::SetRemoteNetworkSharing {
+            request_id,
+            remote: name.to_owned(),
+            share,
+        })]);
+    }
+
+    /// Applies the answer to [`OwnRequest::SetRemoteNetworkSharing`].
+    pub(crate) fn land_remote_network_sharing_set(
+        &mut self,
+        request_id: u64,
+        remote: String,
+        result: Result<(), ProviderFailure>,
+    ) {
+        if self.settings.fleet_sharing.owns_request(request_id) {
+            self.land_fleet_sharing_answer(request_id, result.map_err(|failure| failure.message));
+            return;
+        }
+        self.settings.serving.sharing_refusal =
+            result.err().map(|failure| (remote, failure.message));
     }
 
     /// Copies the complete 64-hex fingerprint of paired remote `name`.
@@ -533,6 +1096,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
 
     let name_for_check = remote.name.clone();
     let name_for_details = remote.name.clone();
+    let name_for_map = remote.name.clone();
     let expanded = view.expanded_remote.as_deref() == Some(remote.name.as_str());
 
     let check_button = if checking {
@@ -558,6 +1122,16 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         .build(kit)
         .key(remote_part_key(&remote.name, "details-toggle"));
 
+    let show_on_map_button = Button::new("Show on network map")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.open_network_map_for_remote(&name_for_map, tx);
+        })
+        .build(kit)
+        .key(remote_part_key(&remote.name, "show-on-map"))
+        .label(format!("Show {} on network map", remote.name));
+
     let header = row()
         .w_full()
         .min_w(0.0)
@@ -571,6 +1145,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
+        .child(show_on_map_button)
         .child(details_button)
         .child(check_button);
 
@@ -588,6 +1163,24 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     })
     .wrap();
 
+    let key = |part: &str| remote_part_key(&remote.name, part);
+    let network_read_row = text(details.access.network_read_status)
+        .key(key("network-read"))
+        .font(kit.ty.small)
+        .color(if is_paused {
+            theme::role(kit, StatusRole::Warning)
+        } else {
+            c.text_muted
+        });
+    let sharing_row = super::sharing::sharing_row(
+        super::sharing::SharingTarget::Remote,
+        &remote.name,
+        &remote.name,
+        &details.access.sharing,
+        &key,
+        kit,
+    );
+
     let mut card = col()
         .key(remote_row_key(&remote.name))
         .w_full()
@@ -598,7 +1191,36 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         .fill(c.bg_base)
         .border(1.0, c.border_base)
         .child(header)
-        .child(status_line);
+        .child(status_line)
+        .child(network_read_row)
+        .child(sharing_row);
+
+    let sharing_refusal = window
+        .settings
+        .serving
+        .sharing_refusal
+        .as_ref()
+        .filter(|(name, _)| name == &remote.name)
+        .map(|(_, msg)| msg.as_str());
+    let review_confirmed = window
+        .settings
+        .serving
+        .sharing_review
+        .as_ref()
+        .filter(|(name, _)| name == &remote.name)
+        .map(|(_, confirmed)| *confirmed);
+    card = super::sharing::append_sharing_panels(
+        card,
+        window,
+        super::sharing::SharingTarget::Remote,
+        &remote.name,
+        &remote.name,
+        &details.access.sharing,
+        sharing_refusal,
+        review_confirmed,
+        &key,
+        kit,
+    );
 
     if is_paused {
         card = card.child(

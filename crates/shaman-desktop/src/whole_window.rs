@@ -90,6 +90,13 @@ pub(crate) struct Timings {
     pub(crate) update_quit_fallback: Duration,
     /// How long a Markdown block's copy button stays in its "Copied" confirmation state before reverting.
     pub(crate) markdown_copy_feedback: Duration,
+    /// How often an open network map passively refreshes local loopback diagnostics (zero peer dials or discovery).
+    pub(crate) network_map_refresh: Duration,
+    /// Elapsed time without local connectivity stream progress (snapshot, update, or 10 s heartbeat) before
+    /// live connection observations are marked temporarily stale and a fresh snapshot is requested (`#1280`).
+    pub(crate) network_map_stream_stale: Duration,
+    /// How long a newly promoted connection's handoff emphasis banner stays visible before expiring (`#1284`).
+    pub(crate) network_map_handoff_emphasis: Duration,
 }
 
 impl Default for Timings {
@@ -101,6 +108,9 @@ impl Default for Timings {
             intervention_arming: shaman_client_model::approval::INTERVENTION_ARMING_DELAY,
             update_quit_fallback: shaman_protocol::update::DESKTOP_WAIT + Duration::from_secs(2),
             markdown_copy_feedback: Duration::from_secs(2),
+            network_map_refresh: shaman_protocol::DEFAULT_LOCAL_PERFORMANCE_SAMPLE_INTERVAL,
+            network_map_stream_stale: shaman_protocol::DEFAULT_LOCAL_STREAM_STALE_AFTER,
+            network_map_handoff_emphasis: Duration::from_millis(1200),
         }
     }
 }

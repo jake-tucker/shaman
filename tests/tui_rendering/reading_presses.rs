@@ -372,6 +372,7 @@ fn a_listing_of_the_remotes_says_which_icon_each_is_drawn_beside() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ])))
         .expect("learn the remotes");

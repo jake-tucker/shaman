@@ -1284,6 +1284,7 @@ fn the_peers_this_machines_server_tells_are_held_as_it_last_told_them() {
             posture_ceiling: None,
         },
         identity: None,
+        network_sharing: Default::default(),
     };
     let mut model = crate::fixtures::model();
     assert!(model.peers().is_empty());
@@ -1322,6 +1323,7 @@ fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreach
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }])),
             moment: crate::fixtures::moment(),
         },
@@ -1403,6 +1405,7 @@ fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreach
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }])),
             moment: crate::fixtures::moment(),
         },
@@ -2048,6 +2051,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }])),
             moment: crate::fixtures::moment(),
         },
@@ -2106,6 +2110,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }])),
             moment: crate::fixtures::moment(),
         },

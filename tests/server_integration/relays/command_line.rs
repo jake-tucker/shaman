@@ -337,6 +337,12 @@ async fn a_headless_machine_goes_from_nothing_to_an_invite_that_redeems() {
             name: Some("headless".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem the Invite through the Relay");
@@ -1243,6 +1249,12 @@ async fn an_invite_issued_again_replaces_the_one_before_it() {
             name: Some("first".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("the earlier Invite is replaced");
@@ -1939,6 +1951,12 @@ async fn a_client_is_told_of_an_invite_spent_or_discarded() {
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem the Invite");

@@ -37,6 +37,12 @@ extension Forwarder: ServersListener where Model == Servers {
   }
 }
 
+extension Forwarder: NetworkMapListener where Model == NetworkMapSnapshot {
+  func changed(snapshot: NetworkMapSnapshot) {
+    send(snapshot)
+  }
+}
+
 extension Forwarder: OutlookListener where Model == Outlook {
   func changed(outlook: Outlook) {
     send(outlook)

@@ -718,6 +718,13 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
             protocol_version: PROTOCOL_VERSION,
             offer: None,
             phase: EnrollmentPhase::Prepare,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         },
     )
     .await
@@ -745,6 +752,13 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
         protocol_version: PROTOCOL_VERSION,
         offer: None,
         phase: EnrollmentPhase::Prepare,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     let prepare_json = serde_json::to_string(&prepare_req).expect("serialize EnrollmentRequest");
     assert!(
@@ -795,6 +809,13 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
         protocol_version: PROTOCOL_VERSION,
         offer: None,
         phase: EnrollmentPhase::Commit,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     let commit1 = H3PairingClient::commit_enrolment(&real_target, token.clone(), &commit_req)
         .await
@@ -1200,6 +1221,13 @@ async fn lost_commit_reply_submits_once_reports_outcome_unknown_and_preserves_ex
             protocol_version: PROTOCOL_VERSION,
             offer: None,
             phase: EnrollmentPhase::Commit,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         },
     )
     .await

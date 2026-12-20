@@ -563,6 +563,7 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }])),
             moment: t0,
         })

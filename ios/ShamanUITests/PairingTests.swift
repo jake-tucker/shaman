@@ -63,6 +63,13 @@ final class PairingTests: XCTestCase {
 
     app.write("desk", over: "confirm.remoteName")
     app.write("Pocket", over: "confirm.deviceName")
+    shown("confirm.continue", in: app).tap()
+    let proposed = shown("confirm.proposedReadAccess", in: app)
+    XCTAssertTrue(proposed.waitForExistence(timeout: 10), "authenticated review shows proposed read access")
+    XCTAssertEqual(proposed.label, "Network read: allowed")
+    XCTAssertEqual(shown("confirm.otherSharing", in: app).label, "workstation’s sharing choice: on")
+    XCTAssertTrue(shown("confirm.shareConnectionDetails", in: app).exists)
+    attach("Reviewing authenticated pairing")
     shown("confirm.pair", in: app).tap()
 
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]
@@ -79,7 +86,8 @@ final class PairingTests: XCTestCase {
     XCTAssertTrue(answering.label.hasSuffix("answering"), answering.label)
     let notAnswering = app.descendants(matching: .any)["server.desk.way.1"]
     XCTAssertTrue(notAnswering.label.hasSuffix("not answering"), notAnswering.label)
-    XCTAssertEqual(app.textFields["device.name"].value as? String, "Pocket", "the name chosen is kept")
+    XCTAssertEqual(
+      app.scrolled(to: app.textFields["device.name"]).value as? String, "Pocket", "the name chosen is kept")
     attach("The Remote with its ways")
   }
 
@@ -90,6 +98,7 @@ final class PairingTests: XCTestCase {
     let unreadable = app.staticTexts["confirm.unreadable"]
     XCTAssertTrue(unreadable.waitForExistence(timeout: 10))
     XCTAssertEqual(unreadable.label, "Invite must start with `shaman-`; was all of it copied?")
+    XCTAssertFalse(app.buttons["confirm.continue"].exists)
     XCTAssertFalse(app.buttons["confirm.pair"].exists)
     attach("A malformed invite")
 
@@ -102,7 +111,7 @@ final class PairingTests: XCTestCase {
     let app = launched("fresh")
     paste("shaman-v2-unanswered", in: app)
     XCTAssertEqual(hostname(in: app), "workstation")
-    shown("confirm.pair", in: app).tap()
+    shown("confirm.continue", in: app).tap()
     let failure = app.staticTexts["confirm.failure"]
     XCTAssertTrue(failure.waitForExistence(timeout: 10))
     XCTAssertTrue(failure.label.hasPrefix("No way this invite offers answered"), failure.label)
@@ -116,7 +125,7 @@ final class PairingTests: XCTestCase {
     let app = launched("fresh")
     paste("shaman-v2-dead", in: app)
     XCTAssertEqual(hostname(in: app), "workstation")
-    shown("confirm.pair", in: app).tap()
+    shown("confirm.continue", in: app).tap()
     let failure = app.staticTexts["confirm.failure"]
     XCTAssertTrue(failure.waitForExistence(timeout: 10))
     XCTAssertEqual(failure.label, "Invite has expired")
@@ -141,6 +150,8 @@ final class PairingTests: XCTestCase {
     attach("An invite from a server already held")
 
     app.write("studio", over: "confirm.remoteName")
+    shown("confirm.continue", in: app).tap()
+    XCTAssertTrue(shown("confirm.retainedNote", in: app).waitForExistence(timeout: 10))
     shown("confirm.pair", in: app).tap()
     // The listing stands in the hierarchy beneath the sheet, so it is read once the sheet has gone.
     XCTAssertTrue(app.navigationBars["Pair"].waitForNonExistence(timeout: 10), "paired, the sheet goes")
@@ -177,6 +188,8 @@ final class PairingTests: XCTestCase {
     XCTAssertEqual(hostname(in: app), "workstation", "the first invite read goes to its confirmation")
     XCTAssertTrue(app.staticTexts["scan.looking"].waitForNonExistence(timeout: 10), "the scanner is covered")
     attach("Confirming a scanned invite")
+    shown("confirm.continue", in: app).tap()
+    XCTAssertTrue(shown("confirm.pair", in: app).waitForExistence(timeout: 10))
     shown("confirm.pair", in: app).tap()
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]
     XCTAssertTrue(beginsIn.waitForExistence(timeout: 10))
@@ -190,7 +203,7 @@ final class PairingTests: XCTestCase {
     XCTAssertTrue(scan.waitForExistence(timeout: 10))
     scan.tap()
     XCTAssertEqual(hostname(in: app), "workstation")
-    shown("confirm.pair", in: app).tap()
+    shown("confirm.continue", in: app).tap()
     let failure = app.staticTexts["confirm.failure"]
     XCTAssertTrue(failure.waitForExistence(timeout: 10))
     XCTAssertEqual(failure.label, "Invite has expired")
@@ -199,6 +212,8 @@ final class PairingTests: XCTestCase {
     XCTAssertTrue(app.staticTexts["scan.looking"].waitForExistence(timeout: 10), "back at the scanner")
     XCTAssertEqual(hostname(in: app), "workstation", "which read the next invite")
     XCTAssertFalse(app.staticTexts["confirm.failure"].exists)
+    shown("confirm.continue", in: app).tap()
+    XCTAssertTrue(shown("confirm.pair", in: app).waitForExistence(timeout: 10))
     shown("confirm.pair", in: app).tap()
     XCTAssertTrue(app.descendants(matching: .any)["home.beginsIn"].waitForExistence(timeout: 10))
   }
@@ -300,5 +315,17 @@ final class PairingTests: XCTestCase {
   func testAnInviteByTheLaunchEnvironmentIsConfirmedAtOnce() {
     let app = launched("fresh", invite: invite)
     XCTAssertEqual(hostname(in: app), "workstation")
+  }
+
+  @MainActor
+  func testCancellingAfterPreparationLeavesThePhoneUnpaired() {
+    let app = launched("fresh")
+    paste(invite, in: app)
+    XCTAssertEqual(hostname(in: app), "workstation")
+    shown("confirm.continue", in: app).tap()
+    XCTAssertTrue(shown("confirm.proposedReadAccess", in: app).waitForExistence(timeout: 10))
+    shown("confirm.cancel", in: app).tap()
+    XCTAssertTrue(app.staticTexts["Pair with a server"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["home.servers"].exists)
   }
 }

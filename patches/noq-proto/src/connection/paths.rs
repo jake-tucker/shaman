@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{cmp, net::SocketAddr};
 
 use identity_hash::IdentityHashable;
@@ -226,6 +226,9 @@ pub(super) struct PathData {
     pub(super) total_recvd: u64,
     /// Number of valid on-path PATH_RESPONSE frames matched on this path
     pub(super) on_path_responses: u64,
+    /// Rolling 30-second sending-path loss attribution window excluding probes
+    /// (`#1252`, `#1282`).
+    pub(super) loss_window: PathLossWindow,
     /// The state of the MTU discovery process
     pub(super) mtud: MtuDiscovery,
     /// Packet number of the first packet sent after an RTT sample was collected on this path
@@ -336,6 +339,7 @@ impl PathData {
             total_sent: 0,
             total_recvd: 0,
             on_path_responses: 0,
+            loss_window: PathLossWindow::default(),
             mtud: config
                 .mtu_discovery_config
                 .as_ref()
@@ -379,9 +383,11 @@ impl PathData {
     ) -> Self {
         let congestion = prev.congestion.clone_box();
         let smoothed_rtt = prev.rtt.get();
+        let mut rtt = prev.rtt;
+        rtt.clear_display_sample();
         Self {
             network_path,
-            rtt: prev.rtt,
+            rtt,
             pacing: Pacer::new(
                 smoothed_rtt,
                 congestion.window(),
@@ -399,6 +405,7 @@ impl PathData {
             total_sent: 0,
             total_recvd: 0,
             on_path_responses: 0,
+            loss_window: PathLossWindow::default(),
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
@@ -812,6 +819,129 @@ impl RecoveryMetrics {
     }
 }
 
+/// Rolling 30-second sending-path packet loss window (`#1252`, `#1282`).
+///
+/// Tracks only eligible non-probe ack-eliciting sends and attributes late loss
+/// declarations back to their original `time_sent` bucket so losses from an
+/// earlier burst are never divided by a quiet interval's packet count.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PathLossWindow {
+    origin: Option<Instant>,
+    latest: Option<Instant>,
+    buckets: VecDeque<LossBucket>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LossBucket {
+    index: u64,
+    start: Instant,
+    sent: u32,
+    lost: u32,
+}
+
+impl PathLossWindow {
+    const WINDOW: Duration = Duration::from_secs(30);
+    const BUCKET_MS: u64 = 100;
+
+    fn bucket_index(origin: Instant, ts: Instant) -> u64 {
+        let elapsed_ms = ts.saturating_duration_since(origin).as_millis();
+        (elapsed_ms / u128::from(Self::BUCKET_MS)).min(u128::from(u64::MAX)) as u64
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(front) = self.buckets.front() {
+            if now.saturating_duration_since(front.start) >= Self::WINDOW {
+                self.buckets.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn record_send(&mut self, now: Instant) {
+        self.prune(now);
+        let origin = *self.origin.get_or_insert(now);
+        if self.latest.is_none_or(|prev| now >= prev) {
+            self.latest = Some(now);
+        }
+        let idx = Self::bucket_index(origin, now);
+        if let Some(back) = self.buckets.back_mut()
+            && back.index == idx
+        {
+            back.sent = back.sent.saturating_add(1);
+            return;
+        }
+        self.buckets.push_back(LossBucket {
+            index: idx,
+            start: now,
+            sent: 1,
+            lost: 0,
+        });
+    }
+
+    pub(super) fn record_loss(&mut self, time_sent: Instant, now: Instant) {
+        self.prune(now);
+        if self.latest.is_none_or(|prev| now >= prev) {
+            self.latest = Some(now);
+        }
+        if now.saturating_duration_since(time_sent) >= Self::WINDOW {
+            return;
+        }
+        let Some(origin) = self.origin else {
+            return;
+        };
+        if time_sent < origin {
+            return;
+        }
+        let idx = Self::bucket_index(origin, time_sent);
+        if let Ok(pos) = self.buckets.binary_search_by_key(&idx, |b| b.index) {
+            let bucket = &mut self.buckets[pos];
+            bucket.lost = bucket.lost.saturating_add(1).min(bucket.sent);
+        }
+    }
+
+    pub(super) fn undo_spurious_loss(&mut self, time_sent: Instant, now: Instant) {
+        self.prune(now);
+        let Some(origin) = self.origin else {
+            return;
+        };
+        if time_sent < origin {
+            return;
+        }
+        let idx = Self::bucket_index(origin, time_sent);
+        if let Ok(pos) = self.buckets.binary_search_by_key(&idx, |b| b.index) {
+            let bucket = &mut self.buckets[pos];
+            bucket.lost = bucket.lost.saturating_sub(1);
+        }
+    }
+
+    pub(super) fn snapshot(&self, now: Instant) -> (u64, u64) {
+        let mut sent = 0u64;
+        let mut lost = 0u64;
+        for bucket in &self.buckets {
+            if now.saturating_duration_since(bucket.start) < Self::WINDOW {
+                sent = sent.saturating_add(u64::from(bucket.sent));
+                lost = lost.saturating_add(u64::from(bucket.lost));
+            }
+        }
+        (sent, lost.min(sent))
+    }
+
+    pub(super) fn latest_time(&self) -> Option<Instant> {
+        self.latest
+    }
+
+    /// Resets the rolling loss window cleanly (e.g. on wake, roam, or relay
+    /// carrier change) so pre-change sends and late losses from before the
+    /// reset are never mixed into post-change loss percentages (`#1252`,
+    /// `#1282`).
+    pub(super) fn reset(&mut self) {
+        self.origin = None;
+        self.latest = None;
+        self.buckets.clear();
+    }
+}
+
 /// RTT estimation for a particular network path
 #[derive(Copy, Clone, Debug)]
 pub struct RttEstimator {
@@ -819,6 +949,8 @@ pub struct RttEstimator {
     latest: Duration,
     /// The smoothed RTT of the connection, computed as described in RFC6298
     smoothed: Option<Duration>,
+    /// Monotonic timestamp of the latest actual RTT sample recorded on this path.
+    last_sample_at: Option<Instant>,
     /// The RTT variance, computed as described in RFC6298
     var: Duration,
     /// The minimum RTT seen in the connection, ignoring ack delay.
@@ -830,6 +962,7 @@ impl RttEstimator {
         Self {
             latest: initial_rtt,
             smoothed: None,
+            last_sample_at: None,
             var: initial_rtt / 2,
             min: initial_rtt,
         }
@@ -865,6 +998,23 @@ impl RttEstimator {
         self.smoothed.is_some()
     }
 
+    /// Actual measured smoothed RTT on this path instance, or `None` while only
+    /// an initial or inherited pre-migration estimate exists.
+    pub(crate) fn measured_smoothed(&self) -> Option<Duration> {
+        self.last_sample_at.and(self.smoothed)
+    }
+
+    /// Monotonic timestamp of the latest actual RTT sample recorded on this path.
+    pub(crate) fn last_sample_at(&self) -> Option<Instant> {
+        self.last_sample_at
+    }
+
+    /// Withdraws the displayable sample timestamp on path migration while
+    /// preserving the internal PTO/pacing estimate.
+    pub(crate) fn clear_display_sample(&mut self) {
+        self.last_sample_at = None;
+    }
+
     /// Conservative estimate of RTT
     ///
     /// Takes the maximum of smoothed and latest RTT, as recommended
@@ -881,6 +1031,13 @@ impl RttEstimator {
     /// PTO computed as described in RFC9002#6.2.1.
     pub(crate) fn pto_base(&self) -> Duration {
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
+    }
+
+    /// Records an RTT sample along with its monotonic sample timestamp (`#1252`,
+    /// `#1282`).
+    pub(crate) fn update_at(&mut self, now: Instant, ack_delay: Duration, rtt: Duration) {
+        self.last_sample_at = Some(now);
+        self.update(ack_delay, rtt);
     }
 
     /// Records an RTT sample.
@@ -1389,5 +1546,71 @@ mod tests {
 
         // outside range saturates
         assert_eq!(PathId::MAX.saturating_add(1u8), PathId::MAX)
+    }
+
+    #[test]
+    fn rtt_estimator_distinguishes_initial_estimate_from_real_sample() {
+        let mut rtt = RttEstimator::new(Duration::from_millis(333));
+        assert_eq!(rtt.measured_smoothed(), None);
+        assert_eq!(rtt.last_sample_at(), None);
+
+        rtt.reset_initial_rtt(Duration::from_millis(40));
+        assert_eq!(rtt.measured_smoothed(), None);
+        assert_eq!(rtt.last_sample_at(), None);
+
+        let t1 = Instant::now();
+        rtt.update_at(t1, Duration::ZERO, Duration::from_millis(24));
+        assert_eq!(rtt.measured_smoothed(), Some(Duration::from_millis(24)));
+        assert_eq!(rtt.last_sample_at(), Some(t1));
+
+        // Migration clears the displayable sample until a fresh ACK arrives.
+        rtt.clear_display_sample();
+        assert_eq!(rtt.measured_smoothed(), None);
+        assert_eq!(rtt.last_sample_at(), None);
+    }
+
+    #[test]
+    fn path_loss_window_attributes_late_losses_to_original_send_time() {
+        let mut win = PathLossWindow::default();
+        let t0 = Instant::now();
+
+        // Send 100 eligible packets at t0.
+        for _ in 0..100 {
+            win.record_send(t0);
+        }
+        assert_eq!(win.snapshot(t0), (100, 0));
+
+        // Late loss declared at t0 + 25s for 3 packets originally sent at t0 -> inside 30s window.
+        let t25 = t0 + Duration::from_secs(25);
+        for _ in 0..3 {
+            win.record_loss(t0, t25);
+        }
+        assert_eq!(win.snapshot(t25), (100, 3));
+
+        // 1 spurious loss undone.
+        win.undo_spurious_loss(t0, t25);
+        assert_eq!(win.snapshot(t25), (100, 2));
+
+        // Quiet interval: 5 eligible packets sent at t0 + 29s.
+        let t29 = t0 + Duration::from_secs(29);
+        for _ in 0..5 {
+            win.record_send(t29);
+        }
+        assert_eq!(win.snapshot(t29), (105, 2));
+
+        // At t0 + 31s, t0 burst has rolled out of the 30s window AND a late loss
+        // for a packet originally sent at t0 must NOT be attributed to the 5 packets at t29!
+        let t31 = t0 + Duration::from_secs(31);
+        win.record_loss(t0, t31);
+        assert_eq!(win.snapshot(t31), (5, 0));
+
+        // Resetting the window (wake, roam, or relay carrier change) clears prior counts and
+        // ignores late losses for pre-reset sends even after post-reset sends arrive.
+        let t32 = t0 + Duration::from_secs(32);
+        win.reset();
+        assert_eq!(win.snapshot(t32), (0, 0));
+        win.record_send(t32);
+        win.record_loss(t29, t32);
+        assert_eq!(win.snapshot(t32), (1, 0));
     }
 }

@@ -2463,6 +2463,7 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .expect("list the remote");
     application

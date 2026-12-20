@@ -1318,6 +1318,7 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
         grant: Default::default(),
         identity: None,
         active_paths: Vec::new(),
+        network_sharing: Default::default(),
     };
     assert_eq!(
         serde_json::to_value(&peer).expect("encode a Peer"),

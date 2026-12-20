@@ -2077,6 +2077,7 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
                         capabilities: None,
                         posture_ceiling: None,
                         identity: None,
+                        network_sharing: Default::default(),
                     },
                     server_pin: shaman_identity::Fingerprint::from_bytes([0x11; 32]),
                     answered: Vec::new(),

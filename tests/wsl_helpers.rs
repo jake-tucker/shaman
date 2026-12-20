@@ -613,6 +613,12 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
             name: Some("Ubuntu-24.04".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: false,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("Windows redeems WSL2 Invite over Way::Wsl");
@@ -620,8 +626,9 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
     assert_eq!(wsl_remote.status, RemoteStatus::Available);
     assert_eq!(
         wsl_remote.grant(),
-        Some(PeerGrantPreset::Full.grant()),
-        "the distro holds the Windows machine that runs it to nothing"
+        Some(PeerGrantPreset::Full.unreviewed_grant()),
+        "the distro holds the Windows machine that runs it to nothing of ordinary access, \
+         while unattended setup never grants network:read implicitly"
     );
     assert_eq!(
         wsl_remote.ways,
@@ -715,8 +722,8 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
     assert_eq!(redeemed.status, RemoteStatus::Available);
     assert_eq!(
         redeemed.grant(),
-        Some(PeerGrantPreset::Operate.grant()),
-        "Windows holds the distro to what any new Peer is held to"
+        Some(PeerGrantPreset::Operate.unreviewed_grant()),
+        "Windows holds the distro to unreviewed Operate (without implicit network:read)"
     );
     assert_eq!(redeemed.ways, vec![Way::Wsl { port: win_port }]);
 

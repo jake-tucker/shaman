@@ -65,13 +65,25 @@ impl InviteGrantArguments {
     /// What was asked for and nothing else: a preset says both parts, and a
     /// part nothing says is the Server's to give.
     pub(super) fn stated(&self) -> StatedGrant {
-        let preset = self.preset.map(PeerGrantPreset::grant);
+        let preset = self.preset.map(PeerGrantPreset::unreviewed_grant);
         let named = (!self.capability.is_empty()).then(|| self.capability.clone());
         StatedGrant {
             capabilities: named.or(preset.as_ref().map(|grant| grant.capabilities().to_vec())),
             posture_ceiling: self
                 .posture_ceiling
                 .or(preset.map(|grant| grant.posture_ceiling())),
+        }
+    }
+
+    /// Note printed on stderr when `--preset` omits `network:read` in a
+    /// non-interactive terminal flow (#1290).
+    pub(super) const fn unreviewed_preset_note(&self) -> Option<&'static str> {
+        match self.preset {
+            Some(PeerGrantPreset::Operate | PeerGrantPreset::Full) => Some(
+                "Note: network:read is not granted automatically by --preset in non-interactive \
+                 CLI flows; pass --capability network:read explicitly or review it in Settings.",
+            ),
+            _ => None,
         }
     }
 }
@@ -180,7 +192,8 @@ impl UpdateArguments {
     fn request(&self) -> UpdatePeerRequest {
         let (added, removed) = (&self.add_capability, &self.remove_capability);
         if let Some(preset) = self.preset {
-            let capabilities = preset
+            let unreviewed = preset.unreviewed_grant();
+            let capabilities = unreviewed
                 .capabilities()
                 .iter()
                 .chain(added)
@@ -219,6 +232,23 @@ impl UpdateArguments {
              --add-capability, --remove-capability or --posture-ceiling"
                 .to_owned()
         })
+    }
+
+    /// Note printed on stderr when `--preset` omits `network:read` in a
+    /// non-interactive terminal flow (#1290).
+    fn unreviewed_preset_note(&self) -> Option<&'static str> {
+        if matches!(
+            self.preset,
+            Some(PeerGrantPreset::Operate | PeerGrantPreset::Full)
+        ) && !self.add_capability.contains(&PeerCapability::NetworkRead)
+        {
+            Some(
+                "Note: network:read is not granted automatically by --preset in non-interactive \
+                 CLI flows; add --add-capability network:read explicitly or review it in Settings.",
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -583,6 +613,9 @@ async fn update(
     if held.allows(agents) && !holds.allows(agents) {
         say(err, "Whatever its agents had running here is stopped");
     }
+    if let Some(note) = arguments.unreviewed_preset_note() {
+        say(err, note);
+    }
     if arguments.json {
         print_json(&printed(&updated)?, out)?;
     }
@@ -608,6 +641,7 @@ mod tests {
             last_seen_at: None,
             grant: PeerGrantPreset::Operate.grant().into(),
             identity: None,
+            network_sharing: Default::default(),
         }
     }
 
@@ -695,6 +729,7 @@ mod tests {
                             "usage:read",
                             "forge:read",
                             "forge:write",
+                            "network:read",
                         ],
                         "posture_ceiling": "routine",
                         "paired_at": "2023-11-14T22:13:20.123Z",
@@ -824,5 +859,29 @@ mod tests {
             let stated = Inviting::parse_from(arguments).grant.stated();
             assert_eq!(serde_json::to_value(stated).unwrap(), asks, "{flags:?}");
         }
+        assert!(
+            Inviting::parse_from(["invite", "--preset", "operate"])
+                .grant
+                .unreviewed_preset_note()
+                .is_some()
+        );
+        assert!(
+            Inviting::parse_from(["invite", "--preset", "full"])
+                .grant
+                .unreviewed_preset_note()
+                .is_some()
+        );
+        assert!(
+            Inviting::parse_from(["invite", "--preset", "observe"])
+                .grant
+                .unreviewed_preset_note()
+                .is_none()
+        );
+        assert!(
+            Inviting::parse_from(["invite"])
+                .grant
+                .unreviewed_preset_note()
+                .is_none()
+        );
     }
 }

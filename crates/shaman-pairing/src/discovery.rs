@@ -879,6 +879,7 @@ mod tests {
             grant: paused_grant.clone().into(),
             discovery_secret: Some(secret.clone()),
             transport_support: crate::updates::TransportSupport::empty(),
+            network_sharing: None,
         };
         let update_json = serde_json::to_string(&update).unwrap();
         let decoded_update: PairingUpdate = serde_json::from_str(&update_json).unwrap();

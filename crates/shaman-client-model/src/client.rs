@@ -170,6 +170,7 @@ pub struct ClientModel {
     access: KnownAccess,
     /// The Peers the Client's own Server last said it has enrolled.
     peers: Vec<shaman_protocol::Peer>,
+    peers_heard: bool,
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
     opening_loading_delay: Duration,
@@ -329,6 +330,7 @@ impl ClientModel {
             refused_catalogs: HashSet::new(),
             access: KnownAccess::default(),
             peers: Vec::new(),
+            peers_heard: false,
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),
             diff_sheet: None,
@@ -895,6 +897,11 @@ impl ClientModel {
     /// of then, so it is read of one that is not connected.
     pub fn peers(&self) -> &[shaman_protocol::Peer] {
         &self.peers
+    }
+
+    /// Whether this machine's own Server has reported its enrolled Peers yet.
+    pub fn peers_heard(&self) -> bool {
+        self.peers_heard
     }
 
     /// The Servers this Client reaches, by their keys, which a Session

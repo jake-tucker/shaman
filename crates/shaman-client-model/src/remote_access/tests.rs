@@ -26,26 +26,32 @@ fn claude(permission_mode: ClaudePermissionMode) -> ApprovalPosture {
 
 #[test]
 fn a_remote_that_limits_nothing_is_quiet() {
-    for access in [
-        RemoteAccess::new("desk", None),
-        desk(PeerGrantPreset::Full.grant()),
-    ] {
+    let unlimited = RemoteAccess::new("desk", None);
+    let full = desk(PeerGrantPreset::Full.grant());
+    for (access, allows_network_read) in [(&unlimited, false), (&full, true)] {
         assert_eq!(access.tag(), None);
         assert_eq!(access.barred(), None);
         assert_eq!(access.ceiling(), None);
         assert_eq!(access.why_modes_not_allowed(), None);
         for capability in PeerCapability::ALL {
-            assert_eq!(access.why_not_allowed(capability), None, "{capability:?}");
+            if capability == PeerCapability::NetworkRead && !allows_network_read {
+                assert_eq!(
+                    access.why_not_allowed(capability).as_deref(),
+                    Some("Reading network observations is not allowed on desk"),
+                    "missing grant never implicitly allows network:read"
+                );
+            } else {
+                assert_eq!(access.why_not_allowed(capability), None, "{capability:?}");
+            }
         }
         let unbounded = claude(ClaudePermissionMode::BypassPermissions);
         assert_eq!(access.why_posture_not_allowed(&unbounded), None);
         assert_eq!(access.above_ceiling(&unbounded), None);
     }
-    assert_eq!(RemoteAccess::new("desk", None).summary(), None);
-    assert_eq!(
-        desk(PeerGrantPreset::Full.grant()).summary().as_deref(),
-        Some("Full")
-    );
+    assert_eq!(unlimited.summary(), None);
+    assert!(!unlimited.reads_network());
+    assert_eq!(full.summary().as_deref(), Some("Full"));
+    assert!(full.reads_network());
 }
 
 #[test]

@@ -2072,6 +2072,12 @@ impl RunLoop {
                 invite,
                 error,
             },
+            PairingResult::InvitePrepared { request, prepared } => {
+                ApplicationEvent::InvitePrepared { request, prepared }
+            }
+            PairingResult::InvitePrepareFailed { request, error } => {
+                ApplicationEvent::InvitePrepareFailed { request, error }
+            }
             PairingResult::RemoteRedeemed { request, remote } => {
                 ApplicationEvent::RemoteRedeemed { request, remote }
             }
@@ -2775,6 +2781,7 @@ mod tests {
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 }],
             })
             .expect("discover the remote");

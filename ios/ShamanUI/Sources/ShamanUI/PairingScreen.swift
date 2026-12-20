@@ -230,11 +230,12 @@ struct PairingStart: View {
   }
 }
 
-/// The confirmation screen: what an Invite says of the Server before anything is dialled, the names the Remote and
-/// this phone will go by, and Pair. A failed pairing stays here with the Server's words and what to do next.
+/// The confirmation screen: first an offline preview of what an Invite says of the Server before anything is dialled,
+/// then an authenticated review showing actual proposed read access and both sharing choices before committing the
+/// pairing. A failed preparation or pairing stays here with the Server's words and what to do next.
 struct ConfirmationScreen: View {
   @State private var model: ConfirmationModel
-  /// Goes back for another Invite.
+  /// Goes back for another Invite or cancels without committing.
   private let scanAgain: () -> Void
   /// Told once the Remote is paired.
   private let paired: () -> Void
@@ -257,11 +258,20 @@ struct ConfirmationScreen: View {
             .accessibilityIdentifier("confirm.scanAgain")
         }
       case .readable(let invite):
-        readable(invite)
+        if let prepared = model.prepared {
+          reviewed(prepared)
+        } else {
+          preview(invite)
+        }
       }
     }
     .navigationTitle("Pair")
     .navigationBarTitleDisplayMode(.inline)
+    .safeAreaInset(edge: .top) {
+      if let failure = model.failure {
+        Banner(text: failure.message, identifier: "confirm.failure")
+      }
+    }
     .relayLogin($model.loggingIn, core: model.core) { _ in
       Task {
         if await model.loggedIn() {
@@ -272,7 +282,7 @@ struct ConfirmationScreen: View {
   }
 
   @ViewBuilder
-  private func readable(_ invite: ReadInvite) -> some View {
+  private func preview(_ invite: ReadInvite) -> some View {
     if let held = invite.held {
       Section {
         Label(held, systemImage: "arrow.triangle.2.circlepath")
@@ -281,28 +291,7 @@ struct ConfirmationScreen: View {
           .accessibilityIdentifier("confirm.held")
       }
     }
-    Section("Server") {
-      LabeledContent("Hostname", value: invite.hostname)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Hostname")
-        .accessibilityValue(invite.hostname)
-        .accessibilityIdentifier("confirm.hostname")
-      VStack(alignment: .leading, spacing: 4) {
-        Text("Fingerprint")
-        Fingerprint(invite.fingerprint)
-      }
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Fingerprint")
-      .accessibilityValue(invite.fingerprint)
-      .accessibilityIdentifier("confirm.fingerprint")
-      .contextMenu {
-        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = invite.fingerprint }
-      }
-      Button("Copy fingerprint", systemImage: "doc.on.doc") {
-        UIPasteboard.general.string = invite.fingerprint
-      }
-      .accessibilityIdentifier("confirm.copyFingerprint")
-    }
+    serverSection(hostname: invite.hostname, fingerprint: invite.fingerprint)
     Section("Ways") {
       ForEach(Array(invite.ways.enumerated()), id: \.offset) { index, way in
         HStack {
@@ -322,22 +311,75 @@ struct ConfirmationScreen: View {
             Button(login.words) { model.logIn(login) }
               .buttonStyle(.bordered)
               .controlSize(.small)
-              .disabled(model.pairing)
+              .disabled(model.busy)
               .accessibilityIdentifier("confirm.way.\(index).login")
           }
         }
       }
     }
-    Section("Names") {
-      name("Server", text: $model.remoteName, refusal: model.remoteRefusal, identifier: "confirm.remoteName")
-      name("This device", text: $model.deviceName, refusal: model.deviceRefusal, identifier: "confirm.deviceName")
+    namesSection()
+    Section {
+      if model.preparing {
+        HStack {
+          ProgressView()
+          Text("Preparing…")
+        }
+        .accessibilityIdentifier("confirm.preparing")
+      } else {
+        switch model.failure?.again {
+        case .logIn(let login, let tryAgain):
+          Button(login.words) { model.logIn(login) }
+            .bold()
+            .accessibilityIdentifier("confirm.login")
+          Button(tryAgain) { Task { await model.prepare() } }
+            .accessibilityIdentifier("confirm.tryAgain")
+        case .scanAgain:
+          Button("Scan again", action: scanAgain)
+            .accessibilityIdentifier("confirm.scanAgain")
+        case .tryAgain:
+          Button("Try again") { Task { await model.prepare() } }
+            .accessibilityIdentifier("confirm.tryAgain")
+        case nil:
+          Button("Continue") { Task { await model.prepare() } }
+            .bold()
+            .accessibilityIdentifier("confirm.continue")
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func reviewed(_ prepared: PreparedPairing) -> some View {
+    if let retainedNote = prepared.retainedNote {
+      Section {
+        Label(retainedNote, systemImage: "arrow.triangle.2.circlepath")
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel(retainedNote)
+          .accessibilityIdentifier("confirm.retainedNote")
+      }
+    }
+    serverSection(hostname: prepared.hostname, fingerprint: prepared.fingerprint)
+    namesSection()
+    Section("Network sharing") {
+      Text(verbatim: prepared.proposedReadAccess)
+        .accessibilityIdentifier("confirm.proposedReadAccess")
+      Text(verbatim: prepared.otherSharingLine)
+        .accessibilityIdentifier("confirm.otherSharing")
+      if prepared.supportsReview {
+        Toggle(prepared.localSharingLabel, isOn: $model.shareConnectionDetails)
+          .disabled(model.busy)
+          .accessibilityIdentifier("confirm.shareConnectionDetails")
+      }
+      Text(verbatim: prepared.disclosure)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("confirm.disclosure")
+      Text(verbatim: prepared.cancellationNote)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("confirm.cancellationNote")
     }
     Section {
-      if let failure = model.failure {
-        Text(failure.message)
-          .foregroundStyle(.red)
-          .accessibilityIdentifier("confirm.failure")
-      }
       if model.pairing {
         HStack {
           ProgressView()
@@ -363,7 +405,44 @@ struct ConfirmationScreen: View {
             .bold()
             .accessibilityIdentifier("confirm.pair")
         }
+        Button("Cancel", role: .cancel) {
+          model.cancelReview()
+          scanAgain()
+        }
+        .accessibilityIdentifier("confirm.cancel")
       }
+    }
+  }
+
+  private func serverSection(hostname: String, fingerprint: String) -> some View {
+    Section("Server") {
+      LabeledContent("Hostname", value: hostname)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Hostname")
+        .accessibilityValue(hostname)
+        .accessibilityIdentifier("confirm.hostname")
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Fingerprint")
+        Fingerprint(fingerprint)
+      }
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel("Fingerprint")
+      .accessibilityValue(fingerprint)
+      .accessibilityIdentifier("confirm.fingerprint")
+      .contextMenu {
+        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = fingerprint }
+      }
+      Button("Copy fingerprint", systemImage: "doc.on.doc") {
+        UIPasteboard.general.string = fingerprint
+      }
+      .accessibilityIdentifier("confirm.copyFingerprint")
+    }
+  }
+
+  private func namesSection() -> some View {
+    Section("Names") {
+      name("Server", text: $model.remoteName, refusal: model.remoteRefusal, identifier: "confirm.remoteName")
+      name("This device", text: $model.deviceName, refusal: model.deviceRefusal, identifier: "confirm.deviceName")
     }
   }
 
@@ -374,7 +453,7 @@ struct ConfirmationScreen: View {
           .multilineTextAlignment(.trailing)
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled()
-          .disabled(model.pairing)
+          .disabled(model.busy)
           .accessibilityIdentifier(identifier)
       }
       if let refusal {
@@ -400,19 +479,25 @@ final class ConfirmationModel {
   private let invite: String
   /// What the Invite reads as, read again once a login it offers is done.
   private(set) var reading: InviteReading
+  /// Post-preparation review received from authenticated `Prepare`, nil while on the offline invite preview.
+  private(set) var prepared: PreparedPairing?
   var remoteName: String
   var deviceName: String
+  var shareConnectionDetails: Bool
+  private(set) var preparing = false
   private(set) var pairing = false
-  /// Why the last pairing failed, and what it offers next.
+  var busy: Bool { preparing || pairing }
+  /// Why the last preparation or pairing failed, and what it offers next.
   private(set) var failure: (message: String, again: Again)?
   /// The login at a Relay the screen's sheet is carrying out, while it is up.
   var loggingIn: LoginAsk?
 
-  /// What a failed pairing offers next.
+  /// What a failed preparation or pairing offers next.
   enum Again {
     case scanAgain
     case tryAgain
-    /// A login at a Relay, after which the pairing goes on by itself, or trying again as it is, in the words given.
+    /// A login at a Relay, after which preparation or pairing goes on by itself, or trying again as it is, in the
+    /// words given.
     case logIn(LoginOffer, tryAgain: String)
   }
   private(set) var remoteRefusal: String?
@@ -426,20 +511,52 @@ final class ConfirmationModel {
     if case .readable(let read) = reading {
       remoteName = read.remoteName
       deviceName = read.deviceName
+      shareConnectionDetails = read.initialShareConnectionDetails
     } else {
       remoteName = ""
       deviceName = ""
+      shareConnectionDetails = false
     }
   }
 
-  /// Pairs as the names say, answering whether the Remote is paired.
+  /// Runs authenticated `Prepare` without spending the invite or modifying local pairing records.
+  func prepare() async {
+    preparing = true
+    defer { preparing = false }
+    failure = nil
+    remoteRefusal = nil
+    deviceRefusal = nil
+    switch await core.preparePairing(invite: invite) {
+    case .prepared(let prepared):
+      self.prepared = prepared
+      shareConnectionDetails = prepared.initialLocalShare
+    case .failed(let message, let again):
+      failure = (message, again == .scanAgain ? .scanAgain : .tryAgain)
+    case .loginNeeded(let message, let login, let tryAgain):
+      failure = (message, .logIn(login, tryAgain: tryAgain))
+    }
+  }
+
+  /// Leaves the post-preparation review without committing, preserving the invite and existing permissions.
+  func cancelReview() {
+    prepared = nil
+    failure = nil
+    remoteRefusal = nil
+    deviceRefusal = nil
+  }
+
+  /// Commits the reviewed pairing as the names and sharing choice say, answering whether the Remote is paired.
   func pair() async -> Bool {
+    guard prepared != nil else { return false }
     pairing = true
     defer { pairing = false }
     failure = nil
     remoteRefusal = nil
     deviceRefusal = nil
-    switch await core.confirmPairing(invite: invite, remoteName: remoteName, deviceName: deviceName) {
+    switch await core.confirmPairingReviewed(
+      invite: invite, remoteName: remoteName, deviceName: deviceName,
+      shareConnectionDetails: shareConnectionDetails)
+    {
     case .paired:
       return true
     case .failed(let message, let again):
@@ -459,11 +576,15 @@ final class ConfirmationModel {
     loggingIn = LoginAsk(relay: login.relay)
   }
 
-  /// A login done, what the Invite offers is read again, and where pairing waited on that login it goes on by itself:
-  /// answers whether the Remote is paired.
+  /// A login done, what the Invite offers is read again, and where preparation or pairing waited on that login it
+  /// goes on by itself: answers whether the Remote is paired.
   func loggedIn() async -> Bool {
     reading = core.device.readInvite(invite)
     guard case .logIn = failure?.again else { return false }
+    if prepared == nil {
+      await prepare()
+      return false
+    }
     return await pair()
   }
 }
