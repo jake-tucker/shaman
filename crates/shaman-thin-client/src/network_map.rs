@@ -304,6 +304,10 @@ pub struct NetworkMapConnection {
     /// Measured smoothed latency shown on half-height connection cards when
     /// available (`None` when awaiting, unavailable, or stale).
     pub latency_badge: Option<String>,
+    /// Core-resolved trailing status label on the connection card (measured
+    /// latency when available, otherwise the connection's work state) so Swift
+    /// never folds between fields.
+    pub card_status_label: String,
     /// Full end-to-end round-trip time reading shown in expanded measurements.
     pub primary_latency_label: String,
     /// Local rolling 30-second estimated packet loss (expanded details only).
@@ -2103,6 +2107,10 @@ fn project_live_connection(
         ),
     };
 
+    let card_status_label = latency_badge
+        .clone()
+        .unwrap_or_else(|| work_state_label.clone());
+
     NetworkMapConnection {
         id: conn.connection_id.clone(),
         badge: badge.to_owned(),
@@ -2118,6 +2126,7 @@ fn project_live_connection(
         work_state_label,
         direction_label: direction_label.to_owned(),
         latency_badge,
+        card_status_label,
         primary_latency_label,
         primary_loss_label,
         traffic_rate_label,
@@ -2175,6 +2184,7 @@ fn project_ended_connection(
         work_state_label: "Ended".to_owned(),
         direction_label: direction_label.to_owned(),
         latency_badge: None,
+        card_status_label: "Ended".to_owned(),
         primary_latency_label: "Unavailable".to_owned(),
         primary_loss_label: "Unavailable".to_owned(),
         traffic_rate_label: "Unavailable".to_owned(),
@@ -2538,6 +2548,7 @@ mod tests {
             s_start.connections[0].latency_badge.as_deref(),
             Some("14 ms · 2s ago")
         );
+        assert_eq!(s_start.connections[0].card_status_label, "14 ms · 2s ago");
         assert_eq!(
             s_start.connections[0].primary_loss_label,
             "0.0% (0/120 packets · 30s)"
@@ -2689,6 +2700,12 @@ mod tests {
         assert!(!copy.contains("en0"));
         assert!(!copy.contains("Studio"));
         assert!(!copy.contains("fp-studio"));
+
+        // Redacted diagnostics for the phone node itself is still non-empty and redacted.
+        let phone_copy = projector.redacted_diagnostics(THIS_IPHONE_NODE_ID, None);
+        assert!(phone_copy.contains("Shaman network diagnostics (redacted)"));
+        assert!(!phone_copy.contains("192.168.1.20"));
+        assert!(!phone_copy.contains("en0"));
     }
 
     #[test]

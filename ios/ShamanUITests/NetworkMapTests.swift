@@ -232,7 +232,7 @@ final class NetworkMapTests: XCTestCase {
     let listToggle = app.buttons["map.list"]
     listToggle.tap()
     let listView = app.collectionViews["map.list.view"]
-    let wifiGroupRow = app.scrolled(to: app.buttons["map.list.group.Wi-Fi"], over: listView)
+    let wifiGroupRow = app.scrolled(to: app.buttons["map.list.group.lan:1:4"], over: listView)
     wifiGroupRow.tap()
     XCTAssertTrue(waitForLabel("map.title", equals: "Wi-Fi", in: app))
     XCTAssertTrue(element("map.group.observer", in: app).waitForExistence(timeout: 20))

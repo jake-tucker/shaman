@@ -201,6 +201,13 @@ public final class NetworkMapModel {
     return snapshot.phone.name
   }
 
+  private func resetInspection() {
+    hideDetails()
+    copiedDiagnostics = false
+    selectedHistorySequence = nil
+    checkError = nil
+  }
+
   public func selectMachine(_ machineId: String, connectionId: String? = nil) {
     let sameMachine = selection.discoveryGroupId == nil && machineId == selection.machineId
     let resolvedConnection: String?
@@ -218,10 +225,7 @@ public final class NetworkMapModel {
 
     let changed = !sameMachine || resolvedConnection != selection.connectionId
     if changed {
-      hideDetails()
-      copiedDiagnostics = false
-      selectedHistorySequence = nil
-      checkError = nil
+      resetInspection()
       history.append(selection)
     }
     if !sameMachine {
@@ -245,10 +249,7 @@ public final class NetworkMapModel {
       }
       return
     }
-    hideDetails()
-    copiedDiagnostics = false
-    selectedHistorySequence = nil
-    checkError = nil
+    resetInspection()
     history.append(selection)
     selection = Selection(
       machineId: snapshot?.phone.id ?? Self.phoneNodeId,
@@ -262,20 +263,14 @@ public final class NetworkMapModel {
 
   public func goBack() {
     guard let previous = history.popLast() else { return }
-    hideDetails()
-    copiedDiagnostics = false
-    selectedHistorySequence = nil
-    checkError = nil
+    resetInspection()
     selection = previous
     focusHeadingTick &+= 1
   }
 
   public func centreOnThisIPhone() {
     let phoneId = snapshot?.phone.id ?? Self.phoneNodeId
-    hideDetails()
-    copiedDiagnostics = false
-    selectedHistorySequence = nil
-    checkError = nil
+    resetInspection()
     if selection.discoveryGroupId != nil || selection.machineId != phoneId || selection.pan != .zero
       || selection.zoom != 1.0
     {
@@ -375,6 +370,90 @@ public final class NetworkMapModel {
   }
 }
 
+/// Pure graph layout and Bonjour region geometry helpers so discovery regions never enclose non-member machines or
+/// this iPhone (`#1275`, `#1302`).
+public enum NetworkMapLayout {
+  private static let nodeObstacleSize = CGSize(width: 124, height: 68)
+
+  public static func serverPosition(index: Int, total: Int) -> CGPoint {
+    switch (total, index) {
+    case (1, 0): return CGPoint(x: 0, y: 155)
+    case (2, 0): return CGPoint(x: -90, y: 150)
+    case (2, 1): return CGPoint(x: 90, y: 150)
+    case (3, 0): return CGPoint(x: -90, y: 155)
+    case (3, 1): return CGPoint(x: 90, y: 155)
+    case (3, 2): return CGPoint(x: 0, y: -145)
+    case (4, 0): return CGPoint(x: -88, y: 155)
+    case (4, 1): return CGPoint(x: 88, y: 155)
+    case (4, 2): return CGPoint(x: -88, y: -145)
+    case (4, 3): return CGPoint(x: 88, y: -145)
+    default:
+      let angle = (Double(index) / Double(max(total, 1))) * (2.0 * .pi) + (.pi / 2.0)
+      let radius: CGFloat = total > 6 ? 210 : 175
+      return CGPoint(x: cos(angle) * radius, y: sin(angle) * radius)
+    }
+  }
+
+  public static func point(for machineId: String, in snapshot: NetworkMapSnapshot) -> CGPoint {
+    if machineId == snapshot.phone.id { return .zero }
+    if let index = snapshot.servers.firstIndex(where: { $0.id == machineId }) {
+      return serverPosition(index: index, total: snapshot.servers.count)
+    }
+    return .zero
+  }
+
+  /// Computes one or more disjoint region rects covering `group.memberIds` without ever enclosing `This iPhone`
+  /// at `(0, 0)` or any non-member server. Contiguous same-group members merge into one shared region; members
+  /// separated by the phone or non-members stay in separate member/cluster regions.
+  public static func regionRects(for group: NetworkMapDiscoveryGroup, in snapshot: NetworkMapSnapshot) -> [CGRect] {
+    let memberSet = Set(group.memberIds)
+    let memberPoints: [CGPoint] = snapshot.servers.enumerated().compactMap { index, server in
+      guard memberSet.contains(server.id) else { return nil }
+      return serverPosition(index: index, total: snapshot.servers.count)
+    }
+    guard !memberPoints.isEmpty else { return [] }
+
+    // Non-member obstacles: This iPhone at (0, 0) plus every server not in this Bonjour group.
+    var obstacles: [CGRect] = [
+      CGRect(
+        x: -nodeObstacleSize.width / 2,
+        y: -nodeObstacleSize.height / 2,
+        width: nodeObstacleSize.width,
+        height: nodeObstacleSize.height)
+    ]
+    for (index, server) in snapshot.servers.enumerated() where !memberSet.contains(server.id) {
+      let pt = serverPosition(index: index, total: snapshot.servers.count)
+      obstacles.append(
+        CGRect(
+          x: pt.x - nodeObstacleSize.width / 2,
+          y: pt.y - nodeObstacleSize.height / 2,
+          width: nodeObstacleSize.width,
+          height: nodeObstacleSize.height))
+    }
+
+    var rects: [CGRect] = memberPoints.map { pt in
+      CGRect(x: pt.x - 72, y: pt.y - 56, width: 144, height: 104)
+    }
+
+    var mergedAny = true
+    while mergedAny && rects.count > 1 {
+      mergedAny = false
+      outer: for i in 0..<rects.count {
+        for j in (i + 1)..<rects.count {
+          let candidate = rects[i].union(rects[j])
+          if !obstacles.contains(where: { candidate.intersects($0) }) {
+            rects[i] = candidate
+            rects.remove(at: j)
+            mergedAny = true
+            break outer
+          }
+        }
+      }
+    }
+    return rects
+  }
+}
+
 /// Native phone-centred network map with interactive graph, labelled Bonjour interface regions, equivalent
 /// accessible list, and 3-detent bottom sheet with connection cards, measurements, history, on-demand sensitive
 /// details, and redacted diagnostics copy (Spec #1276 Phase 4, #1251, #1252, #1275, #1301, #1302).
@@ -430,6 +509,10 @@ public struct NetworkMapScreen: View {
     GeometryReader { bounds in
       VStack(spacing: 0) {
         header
+        if let failure = model.checkError {
+          Banner(text: failure)
+            .accessibilityIdentifier("map.errorBanner")
+        }
         if let snapshot = model.snapshot {
           if let banner = snapshot.discoveryBanner, model.presentationMode == .graph {
             denialBanner(banner)
@@ -717,7 +800,7 @@ public struct NetworkMapScreen: View {
             .id(group.id)
             .accessibilityLabel(group.accessibilityLabel)
             .accessibilityAddTraits(groupSelected ? .isSelected : [])
-            .accessibilityIdentifier("map.list.group.\(group.title)")
+            .accessibilityIdentifier("map.list.group.\(group.id)")
 
             ForEach(group.members, id: \.serverId) { member in
               Button {
@@ -739,7 +822,7 @@ public struct NetworkMapScreen: View {
               }
               .buttonStyle(.plain)
               .accessibilityLabel(member.accessibilityLabel)
-              .accessibilityIdentifier("map.list.group.\(group.title).\(member.serverName)")
+              .accessibilityIdentifier("map.list.group.\(group.id).\(member.serverId)")
             }
           }
         }
@@ -762,64 +845,16 @@ public struct NetworkMapScreen: View {
     min(NetworkMapModel.maxZoom, max(NetworkMapModel.minZoom, model.selection.zoom * pinchScale))
   }
 
-  private func serverPosition(index: Int, total: Int) -> CGPoint {
-    switch (total, index) {
-    case (1, 0): return CGPoint(x: 0, y: 155)
-    case (2, 0): return CGPoint(x: -90, y: 150)
-    case (2, 1): return CGPoint(x: 90, y: 150)
-    case (3, 0): return CGPoint(x: -90, y: 155)
-    case (3, 1): return CGPoint(x: 90, y: 155)
-    case (3, 2): return CGPoint(x: 0, y: -145)
-    case (4, 0): return CGPoint(x: -88, y: 155)
-    case (4, 1): return CGPoint(x: 88, y: 155)
-    case (4, 2): return CGPoint(x: -88, y: -145)
-    case (4, 3): return CGPoint(x: 88, y: -145)
-    default:
-      let angle = (Double(index) / Double(max(total, 1))) * (2.0 * .pi) + (.pi / 2.0)
-      let radius: CGFloat = total > 6 ? 210 : 175
-      return CGPoint(x: cos(angle) * radius, y: sin(angle) * radius)
-    }
-  }
-
-  private func point(for machineId: String, in snapshot: NetworkMapSnapshot) -> CGPoint {
-    if machineId == snapshot.phone.id { return .zero }
-    if let index = snapshot.servers.firstIndex(where: { $0.id == machineId }) {
-      return serverPosition(index: index, total: snapshot.servers.count)
-    }
-    return .zero
-  }
-
-  private func regionRect(for group: NetworkMapDiscoveryGroup, in snapshot: NetworkMapSnapshot) -> CGRect? {
-    let points: [CGPoint] = group.memberIds.compactMap { memberId in
-      guard let index = snapshot.servers.firstIndex(where: { $0.id == memberId }) else { return nil }
-      return serverPosition(index: index, total: snapshot.servers.count)
-    }
-    guard let first = points.first else { return nil }
-    var minX = first.x
-    var maxX = first.x
-    var minY = first.y
-    var maxY = first.y
-    for pt in points.dropFirst() {
-      minX = min(minX, pt.x)
-      maxX = max(maxX, pt.x)
-      minY = min(minY, pt.y)
-      maxY = max(maxY, pt.y)
-    }
-    return CGRect(
-      x: minX - 72,
-      y: minY - 56,
-      width: (maxX - minX) + 144,
-      height: (maxY - minY) + 104)
-  }
-
   private func graph(_ snapshot: NetworkMapSnapshot) -> some View {
     GeometryReader { proxy in
       let center: CGFloat = 500
       let focus: CGPoint = {
-        if let group = model.selectedDiscoveryGroup, let rect = regionRect(for: group, in: snapshot) {
+        if let group = model.selectedDiscoveryGroup,
+          let rect = NetworkMapLayout.regionRects(for: group, in: snapshot).first
+        {
           return CGPoint(x: rect.midX, y: rect.midY)
         }
-        return point(for: model.selection.machineId, in: snapshot)
+        return NetworkMapLayout.point(for: model.selection.machineId, in: snapshot)
       }()
       let origin = CGPoint(
         x: proxy.size.width / 2 + model.selection.pan.width + dragTranslation.width - focus.x * activeScale,
@@ -841,8 +876,9 @@ public struct NetworkMapScreen: View {
         ZStack(alignment: .topLeading) {
           // Labelled Bonjour receiving-interface regions (#1275, #1302).
           ForEach(snapshot.discoveryGroups, id: \.id) { group in
-            if let rect = regionRect(for: group, in: snapshot) {
-              let selected = model.selection.discoveryGroupId == group.id
+            let rects = NetworkMapLayout.regionRects(for: group, in: snapshot)
+            let selected = model.selection.discoveryGroupId == group.id
+            ForEach(Array(rects.enumerated()), id: \.offset) { idx, rect in
               RoundedRectangle(cornerRadius: 22)
                 .fill(selected ? Color.teal.opacity(0.14) : Color.teal.opacity(0.07))
                 .overlay {
@@ -856,30 +892,32 @@ public struct NetworkMapScreen: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-              Button {
-                withAnimation(motion) {
-                  model.selectDiscoveryGroup(group.id)
-                }
-              } label: {
-                Label(group.badge, systemImage: "bonjour")
-                  .font(.caption.weight(.semibold))
-                  .padding(.horizontal, 10)
-                  .padding(.vertical, 5)
-                  .foregroundStyle(selected ? Color.white : Color.teal)
-                  .background(
-                    selected ? Color.teal : Color(uiColor: .secondarySystemGroupedBackground),
-                    in: Capsule()
-                  )
-                  .overlay {
-                    Capsule().stroke(Color.teal.opacity(0.6), lineWidth: 1)
+              if idx == 0 {
+                Button {
+                  withAnimation(motion) {
+                    model.selectDiscoveryGroup(group.id)
                   }
+                } label: {
+                  Label(group.badge, systemImage: "bonjour")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .foregroundStyle(selected ? Color.white : Color.teal)
+                    .background(
+                      selected ? Color.teal : Color(uiColor: .secondarySystemGroupedBackground),
+                      in: Capsule()
+                    )
+                    .overlay {
+                      Capsule().stroke(Color.teal.opacity(0.6), lineWidth: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityLabel(group.accessibilityLabel)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("map.region.\(group.id)")
+                .position(x: center + rect.midX, y: center + rect.minY + 12)
               }
-              .buttonStyle(.plain)
-              .fixedSize()
-              .accessibilityLabel(group.accessibilityLabel)
-              .accessibilityAddTraits(selected ? .isSelected : [])
-              .accessibilityIdentifier("map.region.\(group.title)")
-              .position(x: center + rect.midX, y: center + rect.minY + 12)
             }
           }
 
@@ -887,7 +925,7 @@ public struct NetworkMapScreen: View {
 
           // Tappable connection wire pills for live and retained ended connections.
           ForEach(Array(snapshot.servers.enumerated()), id: \.element.id) { serverIndex, server in
-            let target = serverPosition(index: serverIndex, total: snapshot.servers.count)
+            let target = NetworkMapLayout.serverPosition(index: serverIndex, total: snapshot.servers.count)
             ForEach(Array(server.connections.enumerated()), id: \.element.id) { connIndex, conn in
               let pillPoint = wireMidpoint(
                 from: .zero, to: target, laneIndex: connIndex, laneCount: server.connections.count)
@@ -938,7 +976,7 @@ public struct NetworkMapScreen: View {
 
           // Paired outgoing server nodes.
           ForEach(Array(snapshot.servers.enumerated()), id: \.element.id) { index, server in
-            let pos = serverPosition(index: index, total: snapshot.servers.count)
+            let pos = NetworkMapLayout.serverPosition(index: index, total: snapshot.servers.count)
             machineNode(
               id: server.id,
               title: server.name,
@@ -1038,7 +1076,7 @@ public struct NetworkMapScreen: View {
       }
 
       for (serverIndex, server) in snapshot.servers.enumerated() {
-        let target = serverPosition(index: serverIndex, total: snapshot.servers.count)
+        let target = NetworkMapLayout.serverPosition(index: serverIndex, total: snapshot.servers.count)
         let angle = atan2(target.y, target.x)
         let start = CGPoint(x: cos(angle) * 34, y: sin(angle) * 28)
         let end = CGPoint(x: target.x - cos(angle) * 38, y: target.y - sin(angle) * 30)
@@ -1134,6 +1172,11 @@ public struct NetworkMapScreen: View {
       .padding(.horizontal, 18)
       .padding(.bottom, 6)
 
+      if let failure = model.checkError {
+        Banner(text: failure)
+          .accessibilityIdentifier("map.sheet.errorBanner")
+      }
+
       ScrollView {
         if let snapshot = model.snapshot {
           VStack(alignment: .leading, spacing: 10) {
@@ -1201,7 +1244,7 @@ public struct NetworkMapScreen: View {
       }
       .buttonStyle(.plain)
       .accessibilityLabel(member.accessibilityLabel)
-      .accessibilityIdentifier("map.group.member.\(member.serverName)")
+      .accessibilityIdentifier("map.group.member.\(member.serverId)")
     }
 
     if model.sheetLevel == .expanded, group.hasSensitiveDetails {
@@ -1354,15 +1397,9 @@ public struct NetworkMapScreen: View {
               .font(.headline)
               .foregroundStyle(.primary)
             Spacer()
-            if let latency = conn.latencyBadge {
-              Text(verbatim: latency)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            } else {
-              Text(verbatim: conn.workStateLabel)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
+            Text(verbatim: conn.cardStatusLabel)
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.secondary)
           }
           Text(verbatim: conn.backupLabel)
             .font(.subheadline)
@@ -1456,53 +1493,14 @@ public struct NetworkMapScreen: View {
               .foregroundStyle(.orange)
           }
         }
+
+        recentChangesSection(events: conn.historyEvents, words: words)
       } else {
         Text(verbatim: server.collapsedSummary)
           .font(.subheadline)
           .foregroundStyle(.secondary)
-      }
 
-      // Recent changes timeline (#1252, #1281, #1302).
-      let events = connection?.historyEvents ?? server.historyEvents
-      Text(verbatim: words.recentChangesHeading)
-        .font(.subheadline.bold())
-        .padding(.top, 2)
-      if events.isEmpty {
-        Text(verbatim: words.noRecentChangesMessage)
-          .font(.footnote)
-          .foregroundStyle(.secondary)
-      } else {
-        ForEach(events, id: \.sequence) { event in
-          VStack(alignment: .leading, spacing: 2) {
-            Button {
-              model.toggleHistoryEvent(event.sequence)
-            } label: {
-              HStack {
-                Text(verbatim: event.summary)
-                  .font(.footnote)
-                  .foregroundStyle(.primary)
-                  .multilineTextAlignment(.leading)
-                Spacer()
-                Image(
-                  systemName: model.selectedHistorySequence == event.sequence ? "chevron.up" : "chevron.down"
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-              }
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("map.history.\(event.sequence)")
-
-            if model.selectedHistorySequence == event.sequence {
-              Text(verbatim: event.explanation)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.top, 2)
-                .accessibilityIdentifier("map.history.explanation.\(event.sequence)")
-            }
-          }
-        }
+        recentChangesSection(events: server.historyEvents, words: words)
       }
 
       // Access standing (separate from connectivity).
@@ -1570,11 +1568,6 @@ public struct NetworkMapScreen: View {
         .disabled(server.isCheckingConnectivity)
         .accessibilityIdentifier("map.evidence.checkConnectivity")
       }
-      if let checkError = model.checkError {
-        Text(verbatim: checkError)
-          .font(.footnote)
-          .foregroundStyle(.orange)
-      }
 
       if let recovery = server.recoveryNote {
         Text(verbatim: words.recoveryHeading)
@@ -1585,30 +1578,17 @@ public struct NetworkMapScreen: View {
           .foregroundStyle(.orange)
       }
 
-      let limitations = connection?.evidenceLimitations ?? server.evidenceLimitations
-      if !limitations.isEmpty {
-        Text(verbatim: words.evidenceLimitationsHeading)
-          .font(.subheadline.bold())
-          .padding(.top, 2)
-        ForEach(Array(limitations.enumerated()), id: \.offset) { _, note in
-          Text(verbatim: note)
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
+      if let conn = connection {
+        evidenceLimitationsSection(limitations: conn.evidenceLimitations, words: words)
+      } else {
+        evidenceLimitationsSection(limitations: server.evidenceLimitations, words: words)
       }
 
       Divider()
       // On-demand sensitive details reveal + strictly redacted diagnostics copy.
       HStack(spacing: 10) {
         if server.hasSensitiveDetails {
-          Button(model.revealedDetails == nil ? words.showNetworkDetailsLabel : words.hideNetworkDetailsLabel) {
-            withAnimation(motion) {
-              model.toggleDetails()
-            }
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          .accessibilityIdentifier("map.evidence.toggleDetails")
+          sensitiveDetailsToggleButton(words: words)
         }
 
         Button(model.copiedDiagnostics ? words.copiedDiagnosticsLabel : words.copyDiagnosticsLabel) {
@@ -1627,7 +1607,64 @@ public struct NetworkMapScreen: View {
   }
 
   @ViewBuilder
-  private func sensitiveDetailsControls(words: NetworkMapWords) -> some View {
+  private func recentChangesSection(events: [NetworkMapHistoryEvent], words: NetworkMapWords) -> some View {
+    Text(verbatim: words.recentChangesHeading)
+      .font(.subheadline.bold())
+      .padding(.top, 2)
+    if events.isEmpty {
+      Text(verbatim: words.noRecentChangesMessage)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    } else {
+      ForEach(events, id: \.sequence) { event in
+        VStack(alignment: .leading, spacing: 2) {
+          Button {
+            model.toggleHistoryEvent(event.sequence)
+          } label: {
+            HStack {
+              Text(verbatim: event.summary)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.leading)
+              Spacer()
+              Image(
+                systemName: model.selectedHistorySequence == event.sequence ? "chevron.up" : "chevron.down"
+              )
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("map.history.\(event.sequence)")
+
+          if model.selectedHistorySequence == event.sequence {
+            Text(verbatim: event.explanation)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .padding(.top, 2)
+              .accessibilityIdentifier("map.history.explanation.\(event.sequence)")
+          }
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func evidenceLimitationsSection(limitations: [String], words: NetworkMapWords) -> some View {
+    if !limitations.isEmpty {
+      Text(verbatim: words.evidenceLimitationsHeading)
+        .font(.subheadline.bold())
+        .padding(.top, 2)
+      ForEach(Array(limitations.enumerated()), id: \.offset) { _, note in
+        Text(verbatim: note)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  private func sensitiveDetailsToggleButton(words: NetworkMapWords) -> some View {
     Button(model.revealedDetails == nil ? words.showNetworkDetailsLabel : words.hideNetworkDetailsLabel) {
       withAnimation(motion) {
         model.toggleDetails()
@@ -1636,6 +1673,11 @@ public struct NetworkMapScreen: View {
     .buttonStyle(.bordered)
     .controlSize(.small)
     .accessibilityIdentifier("map.evidence.toggleDetails")
+  }
+
+  @ViewBuilder
+  private func sensitiveDetailsControls(words: NetworkMapWords) -> some View {
+    sensitiveDetailsToggleButton(words: words)
 
     if let revealed = model.revealedDetails {
       revealedDetailsBox(revealed, words: words)

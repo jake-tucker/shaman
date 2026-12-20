@@ -346,6 +346,103 @@ struct NetworkMapTests {
     #expect(checkedScratch.checkStandingLabel.contains("does not establish a live path"))
   }
 
+  @Test("Bonjour graph regions never enclose This iPhone or non-member servers even for opposite-corner members")
+  func bonjourRegionGeometryNeverEnclosesNonMembers() throws {
+    let projector = NetworkMapProjectorHandle()
+    let servers = [
+      NetworkMapServerObservation(
+        fingerprint: "fp-0", name: "Studio", accessLabel: "Full", accessPaused: false, unreachable: false,
+        needsUpdateNote: nil, offeredWays: [], attempts: [], isChecking: false, lastCheckOutcome: nil,
+        lastCheckAgeMs: nil, diagnosticNote: nil),
+      NetworkMapServerObservation(
+        fingerprint: "fp-1", name: "laptop", accessLabel: "Full", accessPaused: false, unreachable: false,
+        needsUpdateNote: nil, offeredWays: [], attempts: [], isChecking: false, lastCheckOutcome: nil,
+        lastCheckAgeMs: nil, diagnosticNote: nil),
+      NetworkMapServerObservation(
+        fingerprint: "fp-2", name: "homelab", accessLabel: "Full", accessPaused: false, unreachable: false,
+        needsUpdateNote: nil, offeredWays: [], attempts: [], isChecking: false, lastCheckOutcome: nil,
+        lastCheckAgeMs: nil, diagnosticNote: nil),
+      NetworkMapServerObservation(
+        fingerprint: "fp-3", name: "scratch", accessLabel: "Full", accessPaused: false, unreachable: false,
+        needsUpdateNote: nil, offeredWays: [], attempts: [], isChecking: false, lastCheckOutcome: nil,
+        lastCheckAgeMs: nil, diagnosticNote: nil),
+    ]
+    let discovery = NetworkMapDiscoveryObservation(
+      standing: .active,
+      browseGeneration: 1,
+      groups: [
+        // Opposite corners (indices 0 and 3): must NOT merge across This iPhone or non-members 1 & 2.
+        NetworkMapDiscoveryGroupInput(
+          interfaceIndex: 4,
+          interfaceName: "en0",
+          interfaceDescription: "Wi-Fi",
+          browseGeneration: 1,
+          freshestAgeMs: 2_000,
+          members: [
+            NetworkMapDiscoveryMemberInput(fingerprint: "fp-0", ageMs: 2_000),
+            NetworkMapDiscoveryMemberInput(fingerprint: "fp-3", ageMs: 3_000),
+          ]),
+        // Adjacent bottom pair (indices 0 and 1): cleanly merges into one shared region without enclosing phone/2/3.
+        NetworkMapDiscoveryGroupInput(
+          interfaceIndex: 9,
+          interfaceName: "en5",
+          interfaceDescription: "Ethernet",
+          browseGeneration: 1,
+          freshestAgeMs: 2_000,
+          members: [
+            NetworkMapDiscoveryMemberInput(fingerprint: "fp-0", ageMs: 2_000),
+            NetworkMapDiscoveryMemberInput(fingerprint: "fp-1", ageMs: 2_000),
+          ]),
+      ])
+    let snapshot = projector.project(servers: servers, connections: [], discovery: discovery, freshness: .fresh)
+
+    let phonePoint = CGPoint.zero
+    let pos0 = NetworkMapLayout.serverPosition(index: 0, total: 4)
+    let pos1 = NetworkMapLayout.serverPosition(index: 1, total: 4)
+    let pos2 = NetworkMapLayout.serverPosition(index: 2, total: 4)
+    let pos3 = NetworkMapLayout.serverPosition(index: 3, total: 4)
+
+    let oppositeGroup = try #require(snapshot.discoveryGroups.first(where: { $0.title == "Wi-Fi" }))
+    let oppositeRects = NetworkMapLayout.regionRects(for: oppositeGroup, in: snapshot)
+    #expect(oppositeRects.count == 2)
+    #expect(oppositeRects.contains(where: { $0.contains(pos0) }))
+    #expect(oppositeRects.contains(where: { $0.contains(pos3) }))
+    for rect in oppositeRects {
+      #expect(!rect.contains(phonePoint))
+      #expect(!rect.contains(pos1))
+      #expect(!rect.contains(pos2))
+    }
+
+    let adjacentGroup = try #require(snapshot.discoveryGroups.first(where: { $0.title == "Ethernet" }))
+    let adjacentRects = NetworkMapLayout.regionRects(for: adjacentGroup, in: snapshot)
+    #expect(adjacentRects.count == 1)
+    let merged = try #require(adjacentRects.first)
+    #expect(merged.contains(pos0))
+    #expect(merged.contains(pos1))
+    #expect(!merged.contains(phonePoint))
+    #expect(!merged.contains(pos2))
+    #expect(!merged.contains(pos3))
+  }
+
+  @Test("Card status label is core-resolved and copying diagnostics on This iPhone is non-empty and redacted")
+  func coreResolvedCardStatusAndPhoneDiagnosticsCopy() async throws {
+    let core = FakeCore(.networkMap)
+    let model = NetworkMapModel(device: core, focusRemote: nil)
+    let task = Task { await model.follow() }
+    defer { task.cancel() }
+
+    try await waitUntil { model.snapshot != nil }
+    let studio = try #require(model.snapshot?.servers.first(where: { $0.name == "Studio" }))
+    let connA = try #require(studio.connections.first(where: { $0.badge == "A" }))
+    let connB = try #require(studio.connections.first(where: { $0.badge == "B" }))
+    #expect(connA.cardStatusLabel.contains("14 ms"))
+    #expect(connB.cardStatusLabel == connB.workStateLabel)
+
+    let phoneCopy = model.copyDiagnostics()
+    #expect(!phoneCopy.isEmpty)
+    #expect(phoneCopy.contains("Shaman network diagnostics (redacted)"))
+  }
+
   private func waitUntil(
     timeout: Duration = .seconds(3),
     _ condition: @MainActor () -> Bool
