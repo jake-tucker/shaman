@@ -7,7 +7,7 @@
 //!   hygiene (zero secrets in argv or logs), host-only WSL serving (`serving.listener
 //!   = false`, `serving.relays = []`), and bidirectional pair-back over virtual
 //!   `WslTransport`
-//! - Linux WSL2 `NoHardware` identity hint via `shaman server identity status --json`
+//! - Linux WSL2 `NoHardware` identity hint via `shaman server identity status --json --probe`
 
 use std::{path::Path, process::Stdio, sync::Arc};
 
@@ -1033,7 +1033,7 @@ async fn wsl_enable_serving_keeps_lan_off_when_not_serving_and_preserves_active_
     server.shutdown().await.expect("shutdown Server");
 }
 
-/// On Linux, `shaman server identity status --json` tailors the `NoHardware`
+/// On Linux, `shaman server identity status --json --probe` tailors the `NoHardware`
 /// remediation hint when running inside WSL2 without mutating
 /// `server-identity-policy.json`, while native Linux keeps its firmware hint.
 #[cfg(target_os = "linux")]
@@ -1052,7 +1052,7 @@ async fn linux_identity_status_json_tailors_wsl2_no_hardware_hint_without_mutati
 
     let run_status = |wsl_distro: Option<&str>| {
         let mut cmd = Command::new(shaman_bin());
-        cmd.args(["server", "identity", "status", "--json"])
+        cmd.args(["server", "identity", "status", "--json", "--probe"])
             .env("SHAMAN_STATE_DIR", state_dir.path())
             .env("SHAMAN_DATA_DIR", data_dir.path())
             .env("SHAMAN_CONFIG_DIR", config_dir.path())
@@ -1066,7 +1066,7 @@ async fn linux_identity_status_json_tailors_wsl2_no_hardware_hint_without_mutati
             let output = timeout(PROGRESS_DEADLINE, cmd.output())
                 .await
                 .expect("identity status settles")
-                .expect("run shaman server identity status --json");
+                .expect("run shaman server identity status --json --probe");
             assert!(
                 output.status.success(),
                 "identity status failed: {}",

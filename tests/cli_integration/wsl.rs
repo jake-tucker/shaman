@@ -193,7 +193,7 @@ struct CliFakeWslHost {
     distros: StdMutex<Vec<WslDistroInfo>>,
     /// Executable paths considered present & executable in the distro.
     installed_exes: StdMutex<HashMap<String, BuildInfo>>,
-    /// Optional custom `IdentityStatus` returned by `server identity status --json`
+    /// Optional custom `IdentityStatus` returned by `server identity status --json --probe`
     /// instead of querying the debug simulated server.
     wsl_identity_override: StdMutex<Option<IdentityStatus>>,
     /// Records every `allow-software <tier>` call made inside WSL2.
@@ -433,7 +433,7 @@ impl WslHost for CliFakeWslHost {
             });
         }
 
-        if command.args == ["server", "identity", "status", "--json"] {
+        if command.args == ["server", "identity", "status", "--json", "--probe"] {
             if let Some(status) = self.wsl_identity_override.lock().unwrap().clone() {
                 return Ok(WslCommandOutput {
                     exit_code: Some(0),

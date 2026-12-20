@@ -86,8 +86,8 @@ use super::{
         IdentityUse,
     },
     identity_step::{
-        FirstUseProbeResult, FirstUseTarget, IdentityStep, IdentityStepAction, ProbeRow,
-        RequestingOverlay, default_probe_checklist,
+        FirstUseTarget, IdentityStep, IdentityStepAction, RequestingOverlay,
+        default_probe_checklist,
     },
     keymap::{
         MetricsKeys, command_for_approval_posture_picker_event, command_for_aside_event,
@@ -2447,30 +2447,13 @@ impl TuiState {
             .open_problem(*problem, blast_radius, interrupted);
     }
 
-    /// True when this release-build Server has no local identity record yet
-    /// (`LocalIdentityRecordState::Absent`), so opening `/serve`, `/pair`,
-    /// `/connect`, or `/relay` must run the inline first-use identity step.
     pub(super) fn needs_first_use_identity(&self) -> bool {
         self.model.identity_standing().is_some_and(|standing| {
-            standing.release_build
-                && matches!(
-                    standing.record,
-                    Some(crate::protocol::LocalIdentityRecordState::Absent)
-                )
-                && standing.runtime_permanent_failure.is_none()
+            matches!(
+                standing.record,
+                Some(crate::protocol::LocalIdentityRecordState::Absent)
+            ) && standing.runtime_permanent_failure.is_none()
         })
-    }
-
-    /// Starts the inline first-use identity probe inside `overlay`, clearing
-    /// any previous completion/cancellation notice.
-    pub(super) fn begin_first_use_identity_probe(
-        &mut self,
-        overlay: RequestingOverlay,
-        resume: IdentityUse,
-    ) {
-        self.identity_step_notice = None;
-        self.identity_step
-            .begin_probing(overlay, resume, default_probe_checklist());
     }
 
     /// How this machine's own Server's identity key stands where `/serve`
@@ -4738,30 +4721,8 @@ pub enum ApplicationEvent {
         request: IdentityRequest,
         result: Result<(), String>,
     },
-    /// Opens the inline first-use identity probe inside `overlay` while holding
-    /// `resume` and preserving everything typed or chosen in that overlay.
-    IdentityFirstUseProbing {
-        overlay: RequestingOverlay,
-        resume: IdentityUse,
-        checklist: Vec<ProbeRow>,
-    },
-    /// Updates live probe checklist rows and elapsed wait duration (for 2s/8s notices).
-    IdentityFirstUseProgress {
-        checklist: Vec<ProbeRow>,
-        elapsed: std::time::Duration,
-    },
-    /// Delivers the completed capability probe result to the inline step.
-    IdentityFirstUseProbed(FirstUseProbeResult),
-    /// Reports that the chosen first-use identity has been prepared and installed,
-    /// resuming the held overlay action automatically.
-    IdentityFirstUsePrepared {
-        notice: Option<String>,
-    },
-    /// Reports that first-use identity preparation failed without changing anything.
-    IdentityFirstUseFailed {
-        cause: String,
-        remediation: String,
-    },
+    /// A reply for one local identity setup attempt.
+    IdentityAnswer(shaman_client_model::identity_step::IdentityAnswer),
     /// How the login the follower `request` followed ended.
     RelayLoginSettled {
         request: RelayRequest,
@@ -5458,12 +5419,8 @@ pub enum ApplicationTransition {
     /// Has the Client's own Server persist dismissal of a voluntary post-quantum
     /// upgrade notice keyed by `(fingerprint, best_available)` across restarts.
     DismissIdentityUpgradeNotice(crate::protocol::IdentityNoticeDismissal),
-    /// Starts the inline first-use capability probe (with 2s/8s wait notices)
-    /// when opening `/serve`, `/pair`, `/connect`, or `/relay` with an absent
-    /// identity, optionally running `follow` alongside it to load overlay data.
-    BeginFirstUseIdentity {
-        follow: Option<Box<ApplicationTransition>>,
-    },
+    /// Probe only for an explicit action.
+    BeginFirstUseIdentity,
     /// Asks the Server/custody layer to prepare and install the chosen first-use
     /// identity target (`hardware`, `hybrid`, or confirmed `software`).
     PrepareFirstUseIdentity(FirstUseTarget),
@@ -5897,7 +5854,20 @@ impl Application {
         Ok(application_transition(applied.transition))
     }
 
+    pub fn identity_attempt(&self) -> Option<uuid::Uuid> {
+        self.state.identity_step.id()
+    }
+
     pub fn handle_event(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
+        let winner =
+            if let ApplicationEvent::Managed(ManagedEvent::IdentityStanding(standing)) = &event {
+                standing
+                    .record
+                    .as_ref()
+                    .and_then(shaman_client_model::identity_step::saved_notice)
+            } else {
+                None
+            };
         let carries_settings = matches!(
             &event,
             ApplicationEvent::Managed(ManagedEvent::SettingsSnapshot(_))
@@ -5944,6 +5914,12 @@ impl Application {
         self.present_intervention();
         self.hold_attachment_previews();
         self.state.mark_logins_needed();
+        if let Some(notice) = winner
+            && self.state.identity_step.is_open()
+        {
+            let action = self.state.identity_step.ready(notice);
+            return Ok(self.take_identity_step_action(action));
+        }
         Ok(transition)
     }
 
@@ -7050,7 +7026,7 @@ impl Application {
                     .picture_relays(|overlay| overlay.load(request, listing));
                 Ok(match landed {
                     ListingLanded::Follow(follows) => follow_relay_logins(follows),
-                    ListingLanded::LogIn(act) => relay_login_transition(Some(act)),
+                    ListingLanded::LogIn(act) => self.start_login(Some(act)),
                 })
             }
             ApplicationEvent::RelayListingFailed { request, error } => {
@@ -7161,41 +7137,9 @@ impl Application {
                     Some(_) | None => ApplicationTransition::Continue,
                 })
             }
-            ApplicationEvent::IdentityFirstUseProbing {
-                overlay,
-                resume,
-                checklist,
-            } => {
-                self.state.identity_step_notice = None;
-                self.state
-                    .identity_step
-                    .begin_probing(overlay, resume, checklist);
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::IdentityFirstUseProgress { checklist, elapsed } => {
-                self.state
-                    .identity_step
-                    .update_probe_progress(checklist, elapsed);
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::IdentityFirstUseProbed(result) => {
-                let action = self.state.identity_step.finish_probe(result);
+            ApplicationEvent::IdentityAnswer(answer) => {
+                let action = self.state.identity_step.receive(answer);
                 Ok(self.take_identity_step_action(action))
-            }
-            ApplicationEvent::IdentityFirstUsePrepared { notice } => {
-                if let Some(completed) = self.state.identity_step.preparation_succeeded(notice) {
-                    self.state.identity_step_notice =
-                        Some((completed.overlay, completed.notice, false));
-                    Ok(self.use_identity_again(completed.resume))
-                } else {
-                    Ok(ApplicationTransition::Continue)
-                }
-            }
-            ApplicationEvent::IdentityFirstUseFailed { cause, remediation } => {
-                self.state
-                    .identity_step
-                    .preparation_failed(cause, remediation);
-                Ok(ApplicationTransition::Continue)
             }
             // How the Relay stands once its login has ended is the Server's
             // to picture, so it is asked for afresh. A redemption waiting on
@@ -8126,6 +8070,10 @@ impl Application {
     /// preserving overlay state and explaining cancellation in place.
     fn take_identity_step_action(&mut self, action: IdentityStepAction) -> ApplicationTransition {
         match action {
+            IdentityStepAction::Completed(done) => {
+                self.state.identity_step_notice = Some((done.overlay, done.notice, false));
+                self.use_identity_again(done.resume)
+            }
             IdentityStepAction::Nothing => ApplicationTransition::Continue,
             IdentityStepAction::RetryProbe => ApplicationTransition::RetryFirstUseIdentityProbe,
             IdentityStepAction::Prepare(target) => {
@@ -8139,6 +8087,44 @@ impl Application {
                 ApplicationTransition::Continue
             }
         }
+    }
+
+    fn setup_identity(
+        &mut self,
+        overlay: RequestingOverlay,
+        resume: IdentityUse,
+    ) -> ApplicationTransition {
+        self.state.identity_step_notice = None;
+        let serving = self.state.settings().serving.enabled;
+        let action = self.state.identity_step.start(
+            overlay,
+            resume,
+            serving,
+            self.state
+                .model
+                .identity_standing()
+                .is_some_and(|s| s.release_build),
+        );
+        if action == IdentityStepAction::RetryProbe {
+            ApplicationTransition::BeginFirstUseIdentity
+        } else {
+            self.take_identity_step_action(action)
+        }
+    }
+
+    fn start_login(&mut self, act: Option<RelayLoginAct>) -> ApplicationTransition {
+        if let Some(RelayLoginAct::Begin {
+            address, afresh, ..
+        }) = &act
+            && self.state.needs_first_use_identity()
+        {
+            self.state.relay_overlay.defer_login();
+            return self.setup_identity(
+                RequestingOverlay::Relay,
+                IdentityUse::LoginSelected(address.clone(), *afresh),
+            );
+        }
+        relay_login_transition(act)
     }
 
     /// Settings opens the peer list passively. Both routes check the local
@@ -8155,9 +8141,7 @@ impl Application {
                 .open_identity_problem(Some(Box::new(refused)), action);
             ApplicationTransition::Continue
         } else if self.state.needs_first_use_identity() {
-            self.state
-                .begin_first_use_identity_probe(RequestingOverlay::Serve, action);
-            ApplicationTransition::BeginFirstUseIdentity { follow: None }
+            self.setup_identity(RequestingOverlay::Serve, action)
         } else {
             self.use_identity_again(action)
         }
@@ -8168,7 +8152,61 @@ impl Application {
     fn use_identity_again(&mut self, interrupted: IdentityUse) -> ApplicationTransition {
         match interrupted {
             // The view stands beneath already, and reads nothing of the key.
-            IdentityUse::OpenServe => ApplicationTransition::Continue,
+            IdentityUse::Create => ApplicationTransition::Continue,
+            IdentityUse::EnableServing => {
+                ApplicationTransition::mutate_setting(SettingMutation::ServingEnabled {
+                    value: Some(true),
+                })
+            }
+            IdentityUse::PrepareInvite => self
+                .state
+                .connect_overlay
+                .begin_prepare()
+                .map_or(ApplicationTransition::Continue, |(request, prepare)| {
+                    ApplicationTransition::PrepareInvite { request, prepare }
+                }),
+            IdentityUse::InteractiveDesktop => self
+                .state
+                .serve_overlay
+                .open_interactive(self.state.settings().interactive_pairing)
+                .map_or_else(
+                    |error| {
+                        self.state.serve_overlay.set_view_error(error);
+                        ApplicationTransition::Continue
+                    },
+                    ApplicationTransition::OpenInteractiveDesktop,
+                ),
+            IdentityUse::InteractiveLaptop => {
+                if !self.state.settings().interactive_pairing {
+                    return ApplicationTransition::Continue;
+                }
+                let start = if let Some(session) = self.state.connect_overlay.interactive_mut() {
+                    session.confirm_relay()
+                } else if let InteractiveMachineChoice::Started(start) =
+                    self.state.connect_overlay.choose_machine_interactive()
+                {
+                    start
+                } else {
+                    None
+                };
+                start.map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::StartInteractiveLaptop,
+                )
+            }
+            IdentityUse::LoginSelected(address, afresh) => {
+                relay_login_transition(self.state.relay_overlay.resume_login(address, afresh))
+            }
+            IdentityUse::LoginFromServe(address) => relay_login_transition(
+                self.state
+                    .relay_overlay
+                    .log_in_for(RelaySurface::Serve, &address),
+            ),
+            IdentityUse::LoginFromConnect(address) => relay_login_transition(
+                self.state
+                    .relay_overlay
+                    .log_in_for(RelaySurface::Connect, &address),
+            ),
             IdentityUse::Serve => ApplicationTransition::BeginServing {
                 request: self.state.begin_invite(),
             },
@@ -8274,7 +8312,7 @@ impl Application {
     /// Relay list opens on it, and logs in there.
     fn log_in_at_relay(&mut self, address: String) -> ApplicationTransition {
         match self.state.relay_overlay.log_in_at(address) {
-            RelayLoginLead::Now(act) => relay_login_transition(act),
+            RelayLoginLead::Now(act) => self.start_login(act),
             RelayLoginLead::Listing(request) => {
                 self.state.close_composer_mode();
                 ApplicationTransition::ListRelays(request)
@@ -12198,32 +12236,12 @@ impl Application {
             SemanticCommandId::ConnectOpen => {
                 self.state.connect_overlay.open();
                 self.state.close_composer_mode();
-                if self.state.needs_first_use_identity() {
-                    self.state.begin_first_use_identity_probe(
-                        RequestingOverlay::Connect,
-                        IdentityUse::OpenServe,
-                    );
-                    Ok(ApplicationTransition::BeginFirstUseIdentity {
-                        follow: Some(Box::new(ApplicationTransition::BeginConnecting)),
-                    })
-                } else {
-                    Ok(ApplicationTransition::BeginConnecting)
-                }
+                Ok(ApplicationTransition::BeginConnecting)
             }
             SemanticCommandId::PairOpen => {
                 let machines = self.state.connect_overlay.open_invite_entry();
                 self.state.close_composer_mode();
-                if self.state.needs_first_use_identity() {
-                    self.state.begin_first_use_identity_probe(
-                        RequestingOverlay::Pair,
-                        IdentityUse::OpenServe,
-                    );
-                    Ok(ApplicationTransition::BeginFirstUseIdentity {
-                        follow: Some(Box::new(ApplicationTransition::BeginPairing(machines))),
-                    })
-                } else {
-                    Ok(ApplicationTransition::BeginPairing(machines))
-                }
+                Ok(ApplicationTransition::BeginPairing(machines))
             }
             SemanticCommandId::ConnectConfirm => {
                 if let Some((id, name, network_sharing)) = self.state.connect_overlay.accept_offer()
@@ -12239,6 +12257,24 @@ impl Application {
                 if self.state.connect_overlay.accepting().is_some() {
                     return Ok(ApplicationTransition::Continue);
                 }
+                if self.state.needs_first_use_identity()
+                    && self.state.settings().interactive_pairing
+                    && (self
+                        .state
+                        .connect_overlay
+                        .interactive()
+                        .is_some_and(|session| session.is_choosing_relay())
+                        || matches!(
+                            self.state
+                                .connect_overlay
+                                .clone()
+                                .choose_machine_interactive(),
+                            InteractiveMachineChoice::Started(Some(_))
+                        ))
+                {
+                    return Ok(self
+                        .setup_identity(RequestingOverlay::Pair, IdentityUse::InteractiveLaptop));
+                }
                 if let Some(session) = self.state.connect_overlay.interactive_mut() {
                     if let Some(start_req) = session.confirm_relay() {
                         return Ok(ApplicationTransition::StartInteractiveLaptop(start_req));
@@ -12248,8 +12284,12 @@ impl Application {
                     }
                     return Ok(ApplicationTransition::Continue);
                 }
-                if let Some((request, prepare)) = self.state.connect_overlay.begin_prepare() {
-                    return Ok(ApplicationTransition::PrepareInvite { request, prepare });
+                if self.state.connect_overlay.confirmation().is_some() {
+                    return Ok(if self.state.needs_first_use_identity() {
+                        self.setup_identity(RequestingOverlay::Pair, IdentityUse::PrepareInvite)
+                    } else {
+                        self.use_identity_again(IdentityUse::PrepareInvite)
+                    });
                 }
                 if self.state.settings().interactive_pairing {
                     match self.state.connect_overlay.choose_machine_interactive() {
@@ -12397,11 +12437,7 @@ impl Application {
             SemanticCommandId::ServeOpen => {
                 self.state.close_composer_mode();
                 self.state.serve_overlay.open();
-                // Inspect saved peers from Settings without starting identity setup.
-                if self.state.settings_panel.is_open() {
-                    return Ok(ApplicationTransition::Continue);
-                }
-                Ok(self.start_serve_action(IdentityUse::OpenServe))
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeIssueInvite | SemanticCommandId::ServeRegenerateInvite => {
                 if self.serve_input_mode() != Some(ServeInputMode::Peers) {
@@ -12480,6 +12516,17 @@ impl Application {
                         }
                     }
                 })),
+            SemanticCommandId::ServeCreateIdentity => {
+                if self.state.model.identity_standing().is_some_and(|s| {
+                    matches!(
+                        s.record,
+                        Some(crate::protocol::LocalIdentityRecordState::Absent)
+                    ) && s.blast_radius == Default::default()
+                }) {
+                    return Ok(self.setup_identity(RequestingOverlay::Serve, IdentityUse::Create));
+                }
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ServeToggleFingerprint => {
                 if self.state.local_identity_fingerprint().is_some() {
                     self.state.serve_fingerprint_revealed = !self.state.serve_fingerprint_revealed;
@@ -12618,12 +12665,7 @@ impl Application {
                         ApplicationTransition::SubmitInteractiveDesktopCode,
                     ));
                 }
-                Ok(self
-                    .state
-                    .with_serve_ways(ServeOverlay::issue_request)
-                    .map_or(ApplicationTransition::Continue, |(request, issuance)| {
-                        ApplicationTransition::IssueInvite { request, issuance }
-                    }))
+                Ok(self.start_serve_action(IdentityUse::IssueInvite))
             }
             SemanticCommandId::ServeCopyInvite => {
                 Ok(self.state.serve_overlay.copy_text().map(Into::into).map_or(
@@ -12710,16 +12752,17 @@ impl Application {
                 self.state.serve_overlay.hide_qr_code();
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ServeInteractivePair => {
-                let enabled = self.state.settings().interactive_pairing;
-                match self.state.serve_overlay.open_interactive(enabled) {
-                    Ok(request) => Ok(ApplicationTransition::OpenInteractiveDesktop(request)),
-                    Err(error) => {
-                        self.state.serve_overlay.set_view_error(error);
-                        Ok(ApplicationTransition::Continue)
-                    }
-                }
-            }
+            SemanticCommandId::ServeInteractivePair => Ok(
+                if self
+                    .state
+                    .serve_overlay
+                    .can_open_interactive(self.state.settings().interactive_pairing)
+                {
+                    self.start_serve_action(IdentityUse::InteractiveDesktop)
+                } else {
+                    self.use_identity_again(IdentityUse::InteractiveDesktop)
+                },
+            ),
             SemanticCommandId::ServeInteractiveReplace => Ok(self
                 .state
                 .serve_overlay
@@ -12863,17 +12906,7 @@ impl Application {
             SemanticCommandId::RelayOpen => {
                 let request = self.state.relay_overlay.open();
                 self.state.close_composer_mode();
-                if self.state.needs_first_use_identity() {
-                    self.state.begin_first_use_identity_probe(
-                        RequestingOverlay::Relay,
-                        IdentityUse::OpenServe,
-                    );
-                    Ok(ApplicationTransition::BeginFirstUseIdentity {
-                        follow: Some(Box::new(ApplicationTransition::ListRelays(request))),
-                    })
-                } else {
-                    Ok(ApplicationTransition::ListRelays(request))
-                }
+                Ok(ApplicationTransition::ListRelays(request))
             }
             SemanticCommandId::RelayPrevious => {
                 self.state.relay_overlay.select_previous();
@@ -12904,7 +12937,10 @@ impl Application {
                 // Named, it leads there whatever else is open: the list opens
                 // on it, and logs in there.
                 SemanticSubject::Relay(address) => self.log_in_at_relay(address),
-                _ => relay_login_transition(self.state.relay_overlay.log_in()),
+                _ => {
+                    let act = self.state.relay_overlay.log_in();
+                    self.start_login(act)
+                }
             }),
             // The login on display is copied from whichever surface shows
             // it: the Relay list, drawn over all else, or the pairing that
@@ -14245,6 +14281,13 @@ impl Application {
             }
             _ => None,
         };
+        if matches!(
+            mutation,
+            Some(SettingMutation::ServingEnabled { value: Some(true) })
+        ) && self.state.needs_first_use_identity()
+        {
+            return self.setup_identity(RequestingOverlay::Settings, IdentityUse::EnableServing);
+        }
         mutation.map_or(
             ApplicationTransition::Continue,
             ApplicationTransition::mutate_setting,
@@ -15153,6 +15196,22 @@ impl Application {
         surface: RelaySurface,
         address: Option<String>,
     ) -> ApplicationTransition {
+        if let Some(address) = &address
+            && self.state.needs_first_use_identity()
+            && self.state.relay_overlay.under_way(address).is_none()
+        {
+            let (overlay, resume) = match surface {
+                RelaySurface::Serve => (
+                    RequestingOverlay::Serve,
+                    IdentityUse::LoginFromServe(address.clone()),
+                ),
+                RelaySurface::Connect => (
+                    RequestingOverlay::Connect,
+                    IdentityUse::LoginFromConnect(address.clone()),
+                ),
+            };
+            return self.setup_identity(overlay, resume);
+        }
         relay_login_transition(
             address.and_then(|address| self.state.relay_overlay.log_in_for(surface, &address)),
         )
@@ -15466,6 +15525,13 @@ impl Application {
     }
 
     fn command_for_input_mode(&self, event: InputEvent) -> Option<CommandId> {
+        if self
+            .state
+            .identity_step
+            .is_open_for(RequestingOverlay::Settings)
+        {
+            return command_for_identity_step_event(event);
+        }
         // Every surface that outranks the Intervention panels is asked here,
         // through the one reading self-presentation also consults, so a panel
         // never takes a key from something standing over it.

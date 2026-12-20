@@ -310,6 +310,7 @@ pub enum RuntimeRequest {
     /// removal, answering with [`crate::RuntimeEvent::Wsl`].
     Wsl(shaman_client_model::wsl::WslAsk),
     RelayEntries(shaman_client_model::relays::Request),
+    Identity(shaman_client_model::identity_step::IdentityAsk),
     /// Carry out what the model asks of a Forge: this machine's Server's
     /// administration of its Forge Hosts, or the redacted standing of the
     /// Server an Outlook names, answering with

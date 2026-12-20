@@ -1536,7 +1536,16 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
     super::identity::hear(&mut application, absent);
     assert!(matches!(
         press(&mut application, KeyCode::Char('r')),
-        ApplicationTransition::BeginFirstUseIdentity { follow: None }
+        ApplicationTransition::Continue
+    ));
+    assert!(
+        rendered_application_rows_at(&application, 120, 26)
+            .join(" ")
+            .contains("Serving is enabled")
+    );
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::RetryFirstUseIdentityProbe
     ));
 }
 

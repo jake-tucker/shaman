@@ -142,10 +142,15 @@ async fn ensure_identity(State(state): State<AppState>, request: Request) -> Res
         Ok(store) => store,
         Err(failed) => return failure_response(&state, &failed),
     };
-    let result = state
-        .identity
-        .ensure_identity(strategy, software_store)
-        .await;
+    // An accepted creation outlives a disconnected local client.
+    let admin = state.identity.clone();
+    let result = tokio::spawn(async move {
+        admin
+            .ensure_identity(strategy, software_store, parsed.expected_serving)
+            .await
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
     answered(&state, result)
 }
 

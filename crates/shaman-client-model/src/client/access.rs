@@ -536,6 +536,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeDirectExtraCancel
         | Id::ServeMoveToHardware
         | Id::ServeDismissIdentityNotice
+        | Id::ServeCreateIdentity
         | Id::ServeToggleFingerprint
         | Id::ServeCopyFingerprint
         | Id::ServeTogglePeerDetails

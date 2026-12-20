@@ -3251,6 +3251,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeCreateIdentity,
+        over_issues: OverIssues::Leaves,
+        title: "Create identity",
+        reach: SemanticReach::Client,
+        description: "Create this machine's identity for pairing, serving and relay logins",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeToggleFingerprint,
         over_issues: OverIssues::Leaves,
         title: "Show or hide local fingerprint",

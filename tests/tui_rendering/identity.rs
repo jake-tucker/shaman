@@ -19,8 +19,7 @@ use shaman::{
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CANCELLED_IN_PLACE,
         FirstUseProbeResult, FirstUseTarget, HybridOption, IdentityAct, IdentityRequest,
-        IdentityUse, ProbeRow, ProbeRowStatus, RequestingOverlay, SOFTWARE_QUESTION,
-        SoftwareOption, probe_result_from_status,
+        SOFTWARE_QUESTION, SoftwareOption, probe_result_from_status,
     },
 };
 
@@ -28,6 +27,7 @@ use crate::tui_rendering::support::{
     begin_invite, deliver_listener, deliver_peers, left_click_at, open_at,
     rendered_application_buffer, rendered_application_rows_at, text_position, type_terminal_text,
 };
+use shaman_client_model::identity_step::{IdentityAnswer, IdentityResult};
 
 fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition {
     application
@@ -664,7 +664,7 @@ fn serve_offers_no_move_where_no_hardware_could_keep_the_key_nor_says_anything_o
 }
 
 #[test]
-fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
+fn serve_offers_recovery_only_when_inviting_after_a_permanent_failure() {
     let mut application = super::support::access_application();
     let mut refused = standing(IdentityBacking::Hardware {
         backend: "TPM 2.0".to_owned(),
@@ -677,7 +677,12 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::Continue,
-        "recovery is offered first, over a view that asks the server nothing"
+        "opening the view reads saved state only"
+    );
+    assert!(modal_prose(&application).is_empty());
+    assert_eq!(
+        press(&mut application, KeyCode::Char('i')),
+        ApplicationTransition::Continue
     );
     let modal = modal_prose(&application);
     assert!(
@@ -688,14 +693,7 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
         modal.contains("2 peers, 1 remote, 3 relay logins will end"),
         "what a new identity ends is the standing's count: {modal}"
     );
-    press(&mut application, KeyCode::Right);
-    let (request, act) = acting(press(&mut application, KeyCode::Enter));
-    assert_eq!(act, IdentityAct::Reset);
-    assert_eq!(
-        acted(&mut application, request, Ok(())),
-        ApplicationTransition::Continue,
-        "nothing is turned on that was not asked for"
-    );
+    press(&mut application, KeyCode::Esc);
     assert!(
         shown(&application).contains("No peers paired yet"),
         "and the reader is left in /serve"
@@ -944,50 +942,52 @@ fn inline_first_use_step_in_pair_preserves_typed_invite_across_cancellation_and_
         "invite text is typed in /pair"
     );
 
-    // Probing opens inline inside Connect overlay (no separate Server identity modal).
+    let mut absent = standing(IdentityBacking::None);
+    absent.record = Some(LocalIdentityRecordState::Absent);
+    absent.blast_radius = Default::default();
+    hear(&mut application, absent);
+    let ApplicationTransition::PreviewInvite { request, .. } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("preview before identity setup")
+    };
     application
-        .handle_event(ApplicationEvent::IdentityFirstUseProbing {
-            overlay: RequestingOverlay::Pair,
-            resume: IdentityUse::Redeem,
-            checklist: vec![ProbeRow {
-                label: "Hardware ML-DSA-87".to_owned(),
-                status: ProbeRowStatus::Checking,
-                detail: None,
-            }],
+        .handle_event(ApplicationEvent::InvitePreviewed {
+            request,
+            invite: "shaman-v2-TYPEDINVITE".to_owned().into(),
+            preview: InvitePreview {
+                hostname: "studio".into(),
+                fingerprint: "local-preview".into(),
+                ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+                reaches_here: false,
+            },
         })
         .unwrap();
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::BeginFirstUseIdentity
+    );
+    let id = application.identity_attempt().unwrap();
     assert_eq!(modal_prose(&application), "");
     assert!(prose(&application).contains("This machine's identity"));
 
-    // 2s and 8s progress milestones.
-    application
-        .handle_event(ApplicationEvent::IdentityFirstUseProgress {
-            checklist: vec![ProbeRow {
-                label: "Hardware ML-DSA-87".to_owned(),
-                status: ProbeRowStatus::Checking,
-                detail: None,
-            }],
-            elapsed: std::time::Duration::from_secs(2),
-        })
-        .unwrap();
-    assert!(prose(&application).contains("Still checking this machine's hardware"));
-
-    application
-        .handle_event(ApplicationEvent::IdentityFirstUseProgress {
-            checklist: vec![ProbeRow {
-                label: "Hardware ML-DSA-87".to_owned(),
-                status: ProbeRowStatus::Checking,
-                detail: None,
-            }],
-            elapsed: std::time::Duration::from_secs(8),
-        })
-        .unwrap();
-    assert!(prose(&application).contains("Nothing has been created or changed"));
-
+    for (seconds, message) in [
+        (2, "Still checking this machine's hardware"),
+        (8, "Nothing has been created or changed"),
+    ] {
+        application
+            .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+                id,
+                result: IdentityResult::Progress(std::time::Duration::from_secs(seconds)),
+            }))
+            .unwrap();
+        assert!(prose(&application).contains(message));
+    }
     // Hybrid strongest available -> hybrid preselected with no warning, software guarded on Cancel.
     application
-        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
-            FirstUseProbeResult::HybridStrongest {
+        .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: application.identity_attempt().unwrap(),
+            result: IdentityResult::Probed(FirstUseProbeResult::HybridStrongest {
                 hybrid: HybridOption {
                     title: "Split between the TPM and Windows credential store".to_owned(),
                     hardware_name: "the TPM".to_owned(),
@@ -1000,8 +1000,8 @@ fn inline_first_use_step_in_pair_preserves_typed_invite_across_cancellation_and_
                 }),
                 unavailable_summary: Some("TPM does not support hardware ML-DSA.".to_owned()),
                 folded_summary: "Checked hardware: TPM found · no ML-DSA in hardware".to_owned(),
-            },
-        ))
+            }),
+        }))
         .unwrap();
     let chooser = prose(&application);
     assert!(chooser.contains("Split between the TPM and Windows credential store"));
@@ -1015,35 +1015,52 @@ fn inline_first_use_step_in_pair_preserves_typed_invite_across_cancellation_and_
     );
     let after_cancel = prose(&application);
     assert!(after_cancel.contains(CANCELLED_IN_PLACE), "{after_cancel}");
-    assert!(
-        after_cancel.contains("shaman-v2-TYPEDINVITE"),
-        "typed invite must be preserved after cancelling first-use step: {after_cancel}"
+    assert!(after_cancel.contains("local-preview"), "{after_cancel}");
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::BeginFirstUseIdentity
     );
+    let retry = application.identity_attempt().unwrap();
+    assert_ne!(id, retry);
+    let answer = |id| {
+        ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id,
+            result: IdentityResult::Ready("In hardware".into()),
+        })
+    };
+    assert_eq!(
+        application.handle_event(answer(id)).unwrap(),
+        ApplicationTransition::Continue
+    );
+    let ApplicationTransition::PrepareInvite { prepare, .. } =
+        application.handle_event(answer(retry)).unwrap()
+    else {
+        panic!("resumes verification only")
+    };
+    assert_eq!(prepare.invite, "shaman-v2-TYPEDINVITE");
 }
 
 #[test]
 fn hardware_first_use_in_serve_shows_preparation_only_then_actual_store_and_algorithm() {
     let mut application = super::support::access_application();
     let _ = run_slash_command(&mut application, "/serve");
-    application
-        .handle_event(ApplicationEvent::IdentityFirstUseProbing {
-            overlay: RequestingOverlay::Serve,
-            resume: IdentityUse::OpenServe,
-            checklist: vec![ProbeRow {
-                label: "Hardware ML-DSA-87".to_owned(),
-                status: ProbeRowStatus::Checking,
-                detail: None,
-            }],
-        })
-        .unwrap();
+    let mut absent = standing(IdentityBacking::None);
+    absent.record = Some(LocalIdentityRecordState::Absent);
+    absent.blast_radius = Default::default();
+    hear(&mut application, absent);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('n')),
+        ApplicationTransition::BeginFirstUseIdentity
+    );
     let transition = application
-        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
-            FirstUseProbeResult::HardwareReady {
+        .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: application.identity_attempt().unwrap(),
+            result: IdentityResult::Probed(FirstUseProbeResult::HardwareReady {
                 target: FirstUseTarget::HardwareMlDsa87,
                 storage_label: "the Secure Enclave".to_owned(),
                 folded_summary: "Checked hardware: Secure Enclave supports ML-DSA-87".to_owned(),
-            },
-        ))
+            }),
+        }))
         .unwrap();
     assert_eq!(
         transition,
@@ -1054,7 +1071,10 @@ fn hardware_first_use_in_serve_shows_preparation_only_then_actual_store_and_algo
     assert!(!prep.contains("Use software alone?"));
 
     application
-        .handle_event(ApplicationEvent::IdentityFirstUsePrepared { notice: None })
+        .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: application.identity_attempt().unwrap(),
+            result: IdentityResult::Ready("Identity kept in the Secure Enclave (ML-DSA-87)".into()),
+        }))
         .unwrap();
     let done = prose(&application);
     assert!(
@@ -1292,28 +1312,20 @@ fn serve_ways_mode_reveals_and_copies_full_local_fingerprint_when_serving_is_off
 }
 
 #[test]
-fn opening_overlays_with_absent_identity_triggers_first_use_step_and_maps_ml_dsa_65_and_hybrid() {
+fn opening_overlays_with_absent_identity_is_passive_until_inviting_and_maps_ml_dsa_65_and_hybrid() {
     let mut absent_standing = standing(IdentityBacking::None);
+    absent_standing.blast_radius = Default::default();
     absent_standing.record = Some(LocalIdentityRecordState::Absent);
 
-    // 1. Opening /serve, /pair, /connect, and /relay with Absent identity starts
-    //    inline probing ("This machine's identity") in production.
     for command in ["/serve", "/pair", "/connect", "/relay"] {
         let mut app = super::support::access_application();
         hear(&mut app, absent_standing.clone());
         let transition = run_slash_command(&mut app, command);
         assert!(
-            matches!(
-                transition,
-                ApplicationTransition::BeginFirstUseIdentity { .. }
-            ),
-            "{command} with Absent identity must start first-use probe, got {transition:?}"
+            !matches!(transition, ApplicationTransition::BeginFirstUseIdentity),
+            "{command} must be passive"
         );
-        let screen = prose(&app);
-        assert!(
-            screen.contains("This machine's identity"),
-            "{command} must render inline first-use step: {screen}"
-        );
+        assert!(!prose(&app).contains("Checking what this machine"));
         assert_eq!(
             modal_prose(&app),
             "",
@@ -1343,10 +1355,15 @@ fn opening_overlays_with_absent_identity_triggers_first_use_step_and_maps_ml_dsa
     let mut app65 = super::support::access_application();
     hear(&mut app65, absent_standing.clone());
     let _ = run_slash_command(&mut app65, "/serve");
+    assert!(matches!(
+        press(&mut app65, KeyCode::Char('i')),
+        ApplicationTransition::BeginFirstUseIdentity
+    ));
     let prepare = app65
-        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
-            probe_result_from_status(&status_65),
-        ))
+        .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: app65.identity_attempt().unwrap(),
+            result: IdentityResult::Probed(probe_result_from_status(&status_65)),
+        }))
         .unwrap();
     assert_eq!(
         prepare,
@@ -1373,10 +1390,15 @@ fn opening_overlays_with_absent_identity_triggers_first_use_step_and_maps_ml_dsa
     let mut app_hybrid = super::support::access_application();
     hear(&mut app_hybrid, absent_standing);
     let _ = run_slash_command(&mut app_hybrid, "/serve");
+    assert!(matches!(
+        press(&mut app_hybrid, KeyCode::Char('i')),
+        ApplicationTransition::BeginFirstUseIdentity
+    ));
     let after_probe = app_hybrid
-        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
-            probe_result_from_status(&status_hybrid),
-        ))
+        .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: app_hybrid.identity_attempt().unwrap(),
+            result: IdentityResult::Probed(probe_result_from_status(&status_hybrid)),
+        }))
         .unwrap();
     assert_eq!(after_probe, ApplicationTransition::Continue);
     let chooser = prose(&app_hybrid);
