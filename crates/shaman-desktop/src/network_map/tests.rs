@@ -634,7 +634,7 @@ fn separate_window_keeps_independent_navigation_selection_viewport_and_presentat
     rt.update(|w, tx| {
         let snap = w.network_map.snapshot().clone();
         let in_place = w.network_map.window_mut(&MapTarget::InPlace).unwrap();
-        in_place.fit_all(tx);
+        in_place.fit_all(&snap, tx);
         in_place.select(
             MapSelection::Outgoing {
                 fingerprint: STUDIO_FP.to_owned(),
@@ -7794,4 +7794,863 @@ fn remote_connection_details_invalidate_on_path_handoff_and_match_backups_by_pat
         formatted.contains("Backup 2: Awaiting validation · Direct · TCP · latency 47 ms"),
         "Backup 2 (p-beta) must match 47 ms by path_id:\n{formatted}"
     );
+}
+
+fn assert_no_overlapping_nodes(graph: &rune_kit::NodeGraphState) {
+    let nodes = graph.nodes();
+    for i in 0..nodes.len() {
+        let a = &nodes[i];
+        let ax0 = a.position[0];
+        let ay0 = a.position[1];
+        let ax1 = ax0 + a.size[0];
+        let ay1 = ay0 + a.size[1];
+        for b in &nodes[(i + 1)..] {
+            let bx0 = b.position[0];
+            let by0 = b.position[1];
+            let bx1 = bx0 + b.size[0];
+            let by1 = by0 + b.size[1];
+            let overlaps = ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0;
+            assert!(
+                !overlaps,
+                "nodes '{}' ({ax0},{ay0}..{ax1},{ay1}) and '{}' ({bx0},{by0}..{bx1},{by1}) must not overlap",
+                a.id.as_str(),
+                b.id.as_str()
+            );
+        }
+    }
+}
+
+fn assert_distinct_ports_per_side(graph: &rune_kit::NodeGraphState) {
+    for node in graph.nodes() {
+        let mut seen: Vec<(rune_kit::PortSide, i32)> = Vec::new();
+        for port in &node.ports {
+            let off_key = (port.offset.unwrap_or(0.5) * 1000.0).round() as i32;
+            let entry = (port.side, off_key);
+            assert!(
+                !seen.contains(&entry),
+                "node '{}' has duplicate port position {:?} on side {:?} (port '{}')",
+                node.id.as_str(),
+                port.offset,
+                port.side,
+                port.id.as_str()
+            );
+            seen.push(entry);
+        }
+    }
+}
+
+#[test]
+fn crowded_layouts_5_26_at_1120x780_and_100_fit_locate_studio_follow_a_promotion_drag_reset_and_switch_to_list()
+ {
+    use super::model::{MapPresentation, MapSelection, RELAY_NODE_ID};
+    use super::view::{MAP_FIT_KEY, MAP_LEGEND_KEY, MAP_RESET_KEY};
+    use rune_kit::EdgeStyle;
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+        LocalConnectivitySnapshot, PathInstance, PathLatencyReading, PathLossReading,
+        RelayLegCarrier, ServingPathKind,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    // Exercise 5 machines, 26 machines at 1120 x 780, and 100 machines: zero overlapping
+    // cards and distinct ports/lanes on every node.
+    for count in [5usize, 26, 100] {
+        let mut rt = Opening::new().open().rt;
+        rt.set_viewport((1120.0, 780.0), 2.0);
+        rt.update(|w, _| {
+            crate::scenes::pose_network_map_crowded(w, count, MapPresentation::Graph);
+        });
+        rt.frame(1.0 / 60.0);
+        let map = rt
+            .state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .expect("network map open");
+        assert_eq!(rt.state.network_map.snapshot().machines.len(), count);
+        assert_no_overlapping_nodes(&map.graph);
+        assert_distinct_ports_per_side(&map.graph);
+    }
+
+    // Full interactive workflow at 26 machines on 1120 x 780:
+    // Fit all -> locate Studio -> follow A through promotion -> drag -> reset -> switch to list.
+    let mut rt = Opening::new().open().rt;
+    rt.set_viewport((1120.0, 780.0), 2.0);
+    rt.update(|w, _| {
+        crate::scenes::pose_network_map_crowded(w, 26, MapPresentation::Graph);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 1. Fit all.
+    press(&mut rt, MAP_FIT_KEY);
+    rt.frame(1.0 / 60.0);
+    let fitted_scale = rt
+        .state
+        .network_map
+        .window(&MapTarget::InPlace)
+        .unwrap()
+        .graph
+        .camera()
+        .scale();
+    assert!(
+        fitted_scale.is_finite() && fitted_scale > 0.0,
+        "Fit all must produce a valid positive camera scale, got {fitted_scale}"
+    );
+
+    // 2. Locate Studio via search (keeps Studio and necessary relay node).
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.search = rune::TextEdit::new("Studio");
+            map.rebuild_graph(&snap);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        let node_ids: Vec<&str> = map.graph.nodes().iter().map(|n| n.id.as_str()).collect();
+        assert!(node_ids.contains(&STUDIO_FP), "search must locate Studio");
+        assert!(
+            node_ids.contains(&RELAY_NODE_ID),
+            "search for relayed machine must retain necessary relay node"
+        );
+        assert_eq!(
+            node_ids.len(),
+            3,
+            "search 'Studio' should show This machine, Shaman relay, and Studio only: {node_ids:?}"
+        );
+    }
+
+    // Clear search and record Studio's pre-promotion position.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.clear_filters(&snap);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let studio_pos_before_handoff = rt
+        .state
+        .network_map
+        .window(&MapTarget::InPlace)
+        .unwrap()
+        .graph
+        .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP))
+        .expect("Studio positioned");
+
+    // 3. Follow A through promotion: promote Studio A from Direct QUIC to Shaman relay
+    //    and remove its standby backup atomically while B stays direct and reverse stays idle.
+    let mut updated_conns = rt.state.settings.serving.live_connections().to_vec();
+    for conn in &mut updated_conns {
+        if conn.peer_fingerprint == STUDIO_FP && conn.connection_id == "A" {
+            conn.primary = Some(PathInstance {
+                path_id: "studio-a-relay-promoted".to_owned(),
+                kind: ServingPathKind::RelayQuic,
+                this_device_carrier: Some(RelayLegCarrier::Udp),
+                remote_carrier: Some(RelayLegCarrier::Udp),
+                last_response_age_ms: Some(1_000),
+                latency: PathLatencyReading::Measured {
+                    smoothed_ms: 49,
+                    sample_age_ms: 1_000,
+                },
+                loss: PathLossReading::Unavailable,
+                traffic_counters: None,
+                tailscale_match: None,
+            });
+            conn.backups.clear();
+            conn.backup_evidence = BackupEvidence::Complete;
+            conn.work_state = ConnectionWorkState::CarryingWork;
+        }
+    }
+    let _ = updated_conns
+        .iter()
+        .find(|c: &&LiveConnectionRecord| c.connection_id == "A")
+        .expect("connection A exists");
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 2,
+            connections: updated_conns,
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        assert_eq!(
+            map.selection,
+            MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "A".to_owned(),
+            },
+            "promotion must keep A selected"
+        );
+        let studio_pos_after = map
+            .graph
+            .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP))
+            .expect("Studio still positioned");
+        assert_eq!(
+            studio_pos_before_handoff, studio_pos_after,
+            "path promotion must never rearrange machine positions"
+        );
+        let edges = map.graph.edges();
+        let leg_local = edges
+            .iter()
+            .find(|e| e.id.as_str() == format!("conn-leg:local:out:{STUDIO_FP}:Studio:A"))
+            .expect("local relay leg for A must be traced");
+        let leg_far = edges
+            .iter()
+            .find(|e| e.id.as_str() == format!("conn-leg:far:out:{STUDIO_FP}:Studio:A"))
+            .expect("far relay leg for A must be traced");
+        assert!(
+            leg_local.label.as_deref().unwrap_or("").contains('A')
+                && leg_far.label.as_deref().unwrap_or("").contains('A'),
+            "both relay legs must carry connection A's reference"
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|e| e.id.as_str().contains("backup") && e.id.as_str().contains(":A:")),
+            "promoted A must no longer carry a standby backup edge"
+        );
+        let b_edge = edges
+            .iter()
+            .find(|e| e.id.as_str() == format!("conn:out:{STUDIO_FP}:Studio:B"))
+            .expect("B must remain direct");
+        assert_eq!(b_edge.style, EdgeStyle::Straight);
+        let idle_rev = edges
+            .iter()
+            .find(|e| e.id.as_str() == format!("in:{STUDIO_FP}:peer-studio-idle"))
+            .expect("reverse Studio pairing must remain idle");
+        assert_eq!(
+            idle_rev.style,
+            EdgeStyle::Step,
+            "idle pairing must use distinct stepped line style"
+        );
+    }
+
+    // 4. Drag Studio -> manual position remembered -> Reset layout discards manual position
+    //    while retaining selection on A.
+    let dragged_pos = [420.0, -180.0];
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.record_node_position(STUDIO_FP, dragged_pos);
+            map.rebuild_graph(&snap);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .graph
+            .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP)),
+        Some(dragged_pos),
+        "dragged position must be retained"
+    );
+
+    press(&mut rt, MAP_RESET_KEY);
+    rt.frame(1.0 / 60.0);
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        assert_eq!(
+            map.graph
+                .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP)),
+            Some(studio_pos_before_handoff),
+            "Reset layout must discard manual placement"
+        );
+        assert_eq!(
+            map.selection,
+            MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "A".to_owned(),
+            },
+            "Reset layout must retain selection on A"
+        );
+    }
+
+    // Non-colour legend is rendered in graph view.
+    let legend = element(&rt, MAP_LEGEND_KEY);
+    assert!(
+        legend
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("straight = active")
+            && legend
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("curved = validated backup")
+            && legend
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("stepped = idle"),
+        "graph must expose non-colour line-style legend"
+    );
+
+    // 5. Switch to list without losing selection on A.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.set_presentation(MapPresentation::List, &snap);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::Connection {
+            fingerprint: STUDIO_FP.to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            pairing_key: "Studio".to_owned(),
+            connection_id: "A".to_owned(),
+        },
+        "switching to list must preserve selection on A"
+    );
+    let row_a = element(&rt, &super::view::list_connection_key("A"));
+    let spoken = row_a.label.as_deref().unwrap_or("");
+    assert!(
+        spoken.contains("This machine to Studio. Connection A.")
+            && spoken.contains("49 milliseconds"),
+        "list row must expose structured spoken equivalent for A: {spoken}"
+    );
+}
+
+#[test]
+fn crowded_aggregation_counts_per_direction_excludes_selected_connection_and_traces_both_relay_legs()
+ {
+    use super::model::{MapPresentation, MapSelection, NetworkMapWindow};
+    use shaman_protocol::{
+        ConnectionDirection, LocalConnectivitySnapshot, PathInstance, PathLatencyReading,
+        PathLossReading, RelayLegCarrier, ServingPathKind,
+    };
+
+    let forge_fp = format!("{:064x}", 1usize);
+    let mut rt = Opening::new().open().rt;
+    rt.set_viewport((1120.0, 780.0), 2.0);
+    rt.update(|w, _| {
+        crate::scenes::pose_network_map_crowded(w, 26, MapPresentation::Graph);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Initially Studio A is selected, so unselected Forge (3 connections, 2 ready backups)
+    // is aggregated per direction with known counts.
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        let agg = map
+            .graph
+            .edges()
+            .iter()
+            .find(|e| e.id.as_str() == format!("agg:out:{forge_fp}:Forge"))
+            .expect("unselected Forge in crowded map should aggregate outgoing direction");
+        assert_eq!(
+            agg.label.as_deref(),
+            Some("→ 3 connections · 2 backups"),
+            "aggregate label must report exact known per-direction counts"
+        );
+        // Clicking the aggregate edge maps back to Forge's Outgoing pairing.
+        let decoded = NetworkMapWindow::selection_from_edge_id(
+            agg.id.as_str(),
+            rt.state.network_map.snapshot(),
+        );
+        assert_eq!(
+            decoded,
+            Some(MapSelection::Outgoing {
+                fingerprint: forge_fp.clone(),
+                alias: "Forge".to_owned(),
+            })
+        );
+    }
+
+    // Promote Forge's c-1-0 (which has 1 of the 2 backups) to relay and select it.
+    let mut conns = rt.state.settings.serving.live_connections().to_vec();
+    for c in &mut conns {
+        if c.peer_fingerprint == forge_fp && c.connection_id == "c-1-0" {
+            c.primary = Some(PathInstance {
+                path_id: "forge-c0-relay".to_owned(),
+                kind: ServingPathKind::RelayQuic,
+                this_device_carrier: Some(RelayLegCarrier::Udp),
+                remote_carrier: Some(RelayLegCarrier::Udp),
+                last_response_age_ms: Some(1_000),
+                latency: PathLatencyReading::Measured {
+                    smoothed_ms: 42,
+                    sample_age_ms: 1_000,
+                },
+                loss: PathLossReading::Unavailable,
+                traffic_counters: None,
+                tailscale_match: None,
+            });
+        }
+    }
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 2,
+            connections: conns,
+            ..Default::default()
+        });
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.select(
+                MapSelection::Connection {
+                    fingerprint: forge_fp.clone(),
+                    direction: ConnectionDirection::Outgoing,
+                    pairing_key: "Forge".to_owned(),
+                    connection_id: "c-1-0".to_owned(),
+                },
+                &snap,
+            );
+        }
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Selected c-1-0 is traced across BOTH relay legs AND excluded (along with its backup)
+    // from the remaining aggregate count: 2 other connections · 1 backup.
+    let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+    let edges = map.graph.edges();
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.id.as_str() == format!("conn-leg:local:out:{forge_fp}:Forge:c-1-0"))
+            && edges
+                .iter()
+                .any(|e| e.id.as_str() == format!("conn-leg:far:out:{forge_fp}:Forge:c-1-0")),
+        "selected relayed connection c-1-0 must trace both relay legs"
+    );
+    let remaining_agg = edges
+        .iter()
+        .find(|e| e.id.as_str() == format!("agg:out:{forge_fp}:Forge"))
+        .expect("remaining Forge connections must stay aggregated");
+    assert_eq!(
+        remaining_agg.label.as_deref(),
+        Some("→ 2 other connections · 1 backup"),
+        "aggregate count must exclude the selected connection and its backup"
+    );
+}
+
+#[test]
+fn extended_filters_zoom_back_forward_with_current_evidence_and_separate_windows() {
+    use super::model::{MapFilter, MapPresentation, MapSelection, RELAY_NODE_ID};
+    use super::view::{
+        MAP_ACTIVE_FILTERS_KEY, MAP_BACK_KEY, MAP_CLEAR_FILTERS_KEY, MAP_FORWARD_KEY,
+        MAP_THIS_MACHINE_ONLY_KEY, MAP_ZOOM_IN_KEY, MAP_ZOOM_LABEL_KEY, MAP_ZOOM_OUT_KEY,
+        filter_key,
+    };
+
+    let mut rt = Opening::new().open().rt;
+    rt.set_viewport((1280.0, 820.0), 2.0);
+    crate::testing::pose(&mut rt, "network-map-remote-topology");
+    rt.frame(1.0 / 60.0);
+
+    // "This machine only" filters out reported-only machines in display without altering
+    // the underlying remote topology snapshot or coverage.
+    assert!(
+        !rt.state
+            .network_map
+            .snapshot()
+            .discovered_machines
+            .is_empty(),
+        "remote topology scene must have discovered machines"
+    );
+    let discovered_before = rt.state.network_map.snapshot().discovered_machines.len();
+    press(&mut rt, MAP_THIS_MACHINE_ONLY_KEY);
+    rt.frame(1.0 / 60.0);
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        assert!(map.this_machine_only);
+        for d in &rt.state.network_map.snapshot().discovered_machines {
+            assert!(
+                !map.graph
+                    .nodes()
+                    .iter()
+                    .any(|n| n.id.as_str() == d.fingerprint),
+                "This machine only must hide discovered machines from display"
+            );
+        }
+        assert_eq!(
+            rt.state.network_map.snapshot().discovered_machines.len(),
+            discovered_before,
+            "This machine only must not clear remote topology subscriptions or state"
+        );
+    }
+    let active_filters = element(&rt, MAP_ACTIVE_FILTERS_KEY);
+    assert!(
+        active_filters
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("This machine only")
+    );
+    press(&mut rt, MAP_CLEAR_FILTERS_KEY);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .has_active_filters()
+    );
+
+    // Direct, Relayed, and Backup ready filters on crowded 26-machine map.
+    rt.update(|w, _| {
+        crate::scenes::pose_network_map_crowded(w, 26, MapPresentation::Graph);
+    });
+    rt.frame(1.0 / 60.0);
+
+    press(&mut rt, &filter_key(MapFilter::Relayed));
+    rt.frame(1.0 / 60.0);
+    {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        assert_eq!(map.filter, MapFilter::Relayed);
+        assert!(
+            map.graph
+                .nodes()
+                .iter()
+                .any(|n| n.id.as_str() == RELAY_NODE_ID),
+            "Relayed filter must keep the necessary relay node"
+        );
+        assert!(
+            map.graph.nodes().len() < 26,
+            "Relayed filter must narrow visible machines"
+        );
+    }
+
+    press(&mut rt, &filter_key(MapFilter::BackupReady));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .filter,
+        MapFilter::BackupReady
+    );
+
+    press(&mut rt, &filter_key(MapFilter::Direct));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .filter,
+        MapFilter::Direct
+    );
+
+    press(&mut rt, MAP_CLEAR_FILTERS_KEY);
+    rt.frame(1.0 / 60.0);
+
+    // Zoom in and zoom out controls update scale and zoom readout.
+    let initial_pct = rt
+        .state
+        .network_map
+        .window(&MapTarget::InPlace)
+        .unwrap()
+        .zoom_percent();
+    press(&mut rt, MAP_ZOOM_IN_KEY);
+    rt.frame(1.0 / 60.0);
+    let zoomed_in_pct = rt
+        .state
+        .network_map
+        .window(&MapTarget::InPlace)
+        .unwrap()
+        .zoom_percent();
+    assert!(zoomed_in_pct > initial_pct, "Zoom in must increase zoom %");
+    let zoom_label = element(&rt, MAP_ZOOM_LABEL_KEY);
+    assert_eq!(
+        zoom_label.text.as_deref(),
+        Some(format!("{zoomed_in_pct}%").as_str())
+    );
+    press(&mut rt, MAP_ZOOM_OUT_KEY);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .zoom_percent()
+            < zoomed_in_pct
+    );
+
+    // Back and Forward navigate independently from a detached window and always show current evidence.
+    let mut detached_key = None;
+    rt.update(|w, tx| {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.select(MapSelection::ThisMachine, &snap);
+        }
+        detached_key = w.open_network_map_window(&MapTarget::InPlace, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let detached_key = detached_key.expect("detached window opened");
+    let detached_target = MapTarget::Detached(detached_key);
+
+    press(&mut rt, MAP_BACK_KEY);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::Connection { .. }
+    ));
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&detached_target)
+            .unwrap()
+            .selection,
+        MapSelection::ThisMachine,
+        "detached window must keep independent navigation from in-place Back"
+    );
+
+    press(&mut rt, MAP_FORWARD_KEY);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::ThisMachine
+    );
+}
+
+#[test]
+fn keyboard_navigation_focus_recovery_spoken_labels_polite_announcements_reduced_motion_and_no_colour()
+ {
+    use super::model::{MapPresentation, MapSelection};
+    use super::view::{MAP_ANNOUNCEMENT_KEY, MAP_LEGEND_KEY, MAP_NOTICE_KEY, list_backup_key};
+    use rune::{Key, KeyEvent, Mods};
+    use shaman_protocol::{
+        BackupEvidence, ConnectionWorkState, LocalConnectivitySnapshot, PathInstance,
+        PathLatencyReading, PathLossReading, RelayLegCarrier, ServingPathKind,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    let mut rt = Opening::new().open().rt;
+    rt.set_viewport((1120.0, 780.0), 2.0);
+    rt.set_system_reduced_motion(true);
+    rt.update(|w, _| {
+        crate::scenes::pose_network_map_crowded(w, 5, MapPresentation::Graph);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Reduced motion is reflected in the graph surface without error.
+    let legend = element(&rt, MAP_LEGEND_KEY);
+    assert!(
+        legend
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("reduced motion"),
+        "reduced motion preference must be respected in graph surface"
+    );
+
+    // Routine measurement update (latency 14ms -> 15ms) must NOT trigger a polite announcement.
+    let mut routine_conns = rt.state.settings.serving.live_connections().to_vec();
+    for c in &mut routine_conns {
+        if c.peer_fingerprint == STUDIO_FP
+            && c.connection_id == "A"
+            && let Some(p) = &mut c.primary
+        {
+            p.latency = PathLatencyReading::Measured {
+                smoothed_ms: 15,
+                sample_age_ms: 3_000,
+            };
+        }
+    }
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 2,
+            connections: routine_conns.clone(),
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .announcement
+            .is_none(),
+        "routine latency measurement must not trigger a polite announcement"
+    );
+
+    // Meaningful change (handoff of selected A from Direct QUIC to Relay QUIC) MUST announce politely.
+    for c in &mut routine_conns {
+        if c.peer_fingerprint == STUDIO_FP && c.connection_id == "A" {
+            c.primary = Some(PathInstance {
+                path_id: "studio-a-relay".to_owned(),
+                kind: ServingPathKind::RelayQuic,
+                this_device_carrier: Some(RelayLegCarrier::Udp),
+                remote_carrier: Some(RelayLegCarrier::Udp),
+                last_response_age_ms: Some(1_000),
+                latency: PathLatencyReading::Measured {
+                    smoothed_ms: 50,
+                    sample_age_ms: 1_000,
+                },
+                loss: PathLossReading::Unavailable,
+                traffic_counters: None,
+                tailscale_match: None,
+            });
+            c.work_state = ConnectionWorkState::CarryingWork;
+            c.backup_evidence = BackupEvidence::Complete;
+        }
+    }
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 3,
+            connections: routine_conns,
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let ann_el = element(&rt, MAP_ANNOUNCEMENT_KEY);
+    assert_eq!(ann_el.role, "status");
+    let ann_text = collect_all_text(&rt, MAP_ANNOUNCEMENT_KEY);
+    assert!(
+        ann_text.contains("Connection A moved to"),
+        "meaningful handoff must announce politely: {ann_text}"
+    );
+
+    // Keyboard shortcuts: 'l' switches to List (keeping selection), individually reachable backup row
+    // has structured spoken label, 'g' switches back to Graph, arrow key moves to nearby machine,
+    // '+' zooms in, '0' fits all.
+    let key_ev = |key: Key| KeyEvent {
+        key,
+        mods: Mods::default(),
+    };
+    rt.update(|w, tx| {
+        assert!(w.handle_network_map_key(&key_ev(Key::Text("l".into())), tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .presentation,
+        MapPresentation::List
+    );
+    let backup_row = element(&rt, &list_backup_key("A", "studio-a-relay-backup"));
+    assert_eq!(backup_row.role, "button");
+    assert!(
+        backup_row
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("Validated")
+            && backup_row
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .contains("52 milliseconds"),
+        "validated backup row must be individually reachable with spoken label: {:?}",
+        backup_row.label
+    );
+
+    rt.update(|w, tx| {
+        assert!(w.handle_network_map_key(&key_ev(Key::Text("g".into())), tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .presentation,
+        MapPresentation::Graph
+    );
+
+    // Centre on This machine with 'c', then press Right arrow to move to a nearby machine.
+    rt.update(|w, tx| {
+        assert!(w.handle_network_map_key(&key_ev(Key::Text("c".into())), tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::ThisMachine
+    );
+    rt.update(|w, tx| {
+        assert!(w.handle_network_map_key(&key_ev(Key::Right), tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        matches!(
+            rt.state
+                .network_map
+                .window(&MapTarget::InPlace)
+                .unwrap()
+                .selection,
+            MapSelection::Machine { .. }
+        ),
+        "arrow key must navigate from This machine to a nearby machine"
+    );
+
+    // Focus/selection recovery on machine removal: removing all remotes falls back cleanly
+    // to ThisMachine with a polite status notice instead of stranding selection.
+    rt.update(|w, _| {
+        crate::fixtures::remotes(w, Vec::new());
+        crate::fixtures::peers(w, Vec::new());
+        w.reconcile_network_map();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::ThisMachine,
+        "removing selected machine must recover selection to This machine"
+    );
+    let notice = element(&rt, MAP_NOTICE_KEY);
+    assert_eq!(notice.role, "status");
+}
+
+#[test]
+fn crowded_scenes_render_cleanly_on_mac_windows_and_linux() {
+    for scene_name in [
+        "network-map-crowded-26",
+        "network-map-crowded-26-list",
+        "network-map-crowded-100",
+    ] {
+        for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+            let mut rt = Opening::new().open().rt;
+            rt.set_viewport((1120.0, 780.0), 2.0);
+            crate::testing::pose(&mut rt, scene_name);
+            rt.update(|w, _| w.platform = platform);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find(super::view::MAP_ROOT_KEY).is_some(),
+                "scene {scene_name} must render root on {platform:?}"
+            );
+            assert!(
+                rt.find(MAP_INSPECTOR_KEY).is_some(),
+                "scene {scene_name} must render inspector on {platform:?}"
+            );
+        }
+    }
 }

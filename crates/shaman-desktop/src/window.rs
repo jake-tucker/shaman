@@ -991,7 +991,12 @@ fn panes(
     let main_body = if issues {
         crate::issues::reader::view(window, styles, version, layer)
     } else if network_map {
-        crate::network_map::view::view_main(window, &crate::network_map::MapTarget::InPlace, kit)
+        crate::network_map::view::view_main(
+            window,
+            &crate::network_map::MapTarget::InPlace,
+            kit,
+            reduced_motion,
+        )
     } else if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles)
     } else {

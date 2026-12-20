@@ -12,7 +12,7 @@ pub(crate) mod view;
 
 use std::collections::{BTreeMap, HashMap};
 
-use rune::{Cx, El, Icon, Key, KeyEvent, SharedWindowSpec, Tx, col, el, row};
+use rune::{Cx, El, Icon, Key, KeyEvent, LiveRegion, SharedWindowSpec, Tx, col, el, row};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::keys::KeySurface;
@@ -329,8 +329,20 @@ pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
 }
 
 /// Shared layout for a detached network map window (side-by-side inspector at >= 720pt, bottom
-/// sheet in narrower windows). Used by both `detached_view` and headless tests.
+/// sheet in narrower windows). Used by headless tests.
+#[cfg(test)]
 pub(crate) fn detached_layout(window: &Window, target: &MapTarget, width: f32, kit: &Kit) -> El {
+    detached_layout_with_motion(window, target, width, kit, false)
+}
+
+/// Shared layout for a detached network map window with explicit reduced-motion preference.
+pub(crate) fn detached_layout_with_motion(
+    window: &Window,
+    target: &MapTarget,
+    width: f32,
+    kit: &Kit,
+    reduced_motion: bool,
+) -> El {
     let inspector_open = window
         .network_map
         .window(target)
@@ -348,7 +360,7 @@ pub(crate) fn detached_layout(window: &Window, target: &MapTarget, width: f32, k
                     .h_full()
                     .min_w(0.0)
                     .min_h(0.0)
-                    .child(view::view_main(window, target, kit)),
+                    .child(view::view_main(window, target, kit, reduced_motion)),
             )
             .child(
                 col()
@@ -365,13 +377,12 @@ pub(crate) fn detached_layout(window: &Window, target: &MapTarget, width: f32, k
             .h_full()
             .min_w(0.0)
             .min_h(0.0)
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(view::view_main(window, target, kit)),
-            )
+            .child(col().w_full().grow(1.0).min_h(0.0).child(view::view_main(
+                window,
+                target,
+                kit,
+                reduced_motion,
+            )))
             .child(
                 col()
                     .w_full()
@@ -380,7 +391,7 @@ pub(crate) fn detached_layout(window: &Window, target: &MapTarget, width: f32, k
                     .child(view::view_inspector(window, target, kit)),
             )
     } else {
-        view::view_main(window, target, kit)
+        view::view_main(window, target, kit, reduced_motion)
     }
 }
 
@@ -396,27 +407,22 @@ fn detached_view(window: &Window, cx: &mut Cx<Window>) -> El {
     let kit = &styles.kit;
     let target = MapTarget::Detached(key);
     let width = cx.visible_viewport()[2];
-    detached_layout(window, &target, width, kit)
+    detached_layout_with_motion(window, &target, width, kit, cx.is_reduced_motion())
 }
 
 fn detached_on_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = tx.window_key().map(str::to_owned) else {
         return false;
     };
+    let target = MapTarget::Detached(key);
     if ev.key == Key::Escape {
-        let target = MapTarget::Detached(key.clone());
-        if window
-            .network_map
-            .window_mut(&target)
-            .is_some_and(|m| m.group_rename.take().is_some())
-        {
+        if window.dismiss_network_map_layer(&target, tx) {
             tx.local_only();
             return true;
         }
         tx.close_window();
         return true;
     }
-    let target = MapTarget::Detached(key);
     window.handle_network_map_key_for(&target, ev, tx)
 }
 
@@ -1143,17 +1149,45 @@ impl Window {
         });
     }
 
+    /// Dismisses the innermost active layer inside a network map window on
+    /// Escape (inline group rename -> revealed network details -> search focus),
+    /// returning `true` if a layer was dismissed or `false` if Escape should
+    /// close the map view/window (`#1253`, `#1284`).
+    fn dismiss_network_map_layer(&mut self, target: &MapTarget, tx: &mut Tx) -> bool {
+        let Some(map) = self.network_map.window_mut(target) else {
+            return false;
+        };
+        if map.group_rename.take().is_some() {
+            let focus_key = match map.presentation {
+                model::MapPresentation::Graph => view::MAP_GRAPH_KEY,
+                model::MapPresentation::List => view::MAP_LIST_KEY,
+            };
+            tx.focus(focus_key, false);
+            return true;
+        }
+        if map.network_details_revealed() {
+            map.hide_and_release_network_details();
+            return true;
+        }
+        if map.search.focused {
+            map.search.focused = false;
+            let focus_key = match map.presentation {
+                model::MapPresentation::Graph => view::MAP_GRAPH_KEY,
+                model::MapPresentation::List => view::MAP_LIST_KEY,
+            };
+            tx.focus(focus_key, false);
+            return true;
+        }
+        false
+    }
+
     /// Handles keyboard input for the in-place network map.
     pub(crate) fn handle_network_map_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !self.network_map_open() {
             return false;
         }
         if ev.key == Key::Escape {
-            if self
-                .network_map
-                .window_mut(&MapTarget::InPlace)
-                .is_some_and(|m| m.group_rename.take().is_some())
-            {
+            if self.dismiss_network_map_layer(&MapTarget::InPlace, tx) {
                 return true;
             }
             self.close_network_map(tx);
@@ -1174,10 +1208,116 @@ impl Window {
         match crate::chords::pressed(self.platform, ev) {
             Some(SemanticCommandId::NetworkMapBack) => {
                 self.network_map_step_back(target, tx);
-                true
+                return true;
             }
             Some(SemanticCommandId::NetworkMapForward) => {
                 self.network_map_step_forward(target, tx);
+                return true;
+            }
+            _ => {}
+        }
+
+        // Ctrl+F / Cmd+F focuses search directly.
+        if matches!(ev.key, Key::Command('f' | 'F'))
+            || ((ev.mods.ctrl || ev.mods.cmd)
+                && !ev.mods.alt
+                && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("f")))
+        {
+            tx.focus(view::MAP_SEARCH_KEY, false);
+            return true;
+        }
+
+        // Plain single-key navigation & viewport shortcuts when no modifier is held.
+        if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+
+        match &ev.key {
+            Key::Left => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    if let Some(spoken) = m.navigate_direction(-1.0, 0.0, snap) {
+                        tx.announce(spoken, LiveRegion::Polite);
+                    }
+                });
+                true
+            }
+            Key::Right => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    if let Some(spoken) = m.navigate_direction(1.0, 0.0, snap) {
+                        tx.announce(spoken, LiveRegion::Polite);
+                    }
+                });
+                true
+            }
+            Key::Up => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    if let Some(spoken) = m.navigate_direction(0.0, -1.0, snap) {
+                        tx.announce(spoken, LiveRegion::Polite);
+                    }
+                });
+                true
+            }
+            Key::Down => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    if let Some(spoken) = m.navigate_direction(0.0, 1.0, snap) {
+                        tx.announce(spoken, LiveRegion::Polite);
+                    }
+                });
+                true
+            }
+            Key::Enter => {
+                mutate_target(self, target, tx, |m, _, tx| {
+                    m.set_inspector_open(true);
+                    tx.focus(view::MAP_INSPECTOR_KEY, false);
+                });
+                true
+            }
+            Key::Text(t) if t == "+" || t == "=" => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.zoom_in(snap, tx);
+                });
+                true
+            }
+            Key::Text(t) if t == "-" => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.zoom_out(snap, tx);
+                });
+                true
+            }
+            Key::Text(t) if t == "0" => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.fit_all(snap, tx);
+                });
+                true
+            }
+            Key::Text(t) if t == "/" => {
+                tx.focus(view::MAP_SEARCH_KEY, false);
+                true
+            }
+            Key::Text(t) if t.eq_ignore_ascii_case("c") => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.centre_on_this_machine(snap, tx);
+                });
+                true
+            }
+            Key::Text(t) if t.eq_ignore_ascii_case("f") => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.focus_selection(snap, tx);
+                });
+                true
+            }
+            Key::Text(t) if t.eq_ignore_ascii_case("g") => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.set_presentation(model::MapPresentation::Graph, snap);
+                    tx.focus(view::MAP_GRAPH_KEY, false);
+                });
+                true
+            }
+            Key::Text(t) if t.eq_ignore_ascii_case("l") => {
+                mutate_target(self, target, tx, |m, snap, tx| {
+                    m.set_presentation(model::MapPresentation::List, snap);
+                    tx.focus(view::MAP_LIST_KEY, false);
+                });
                 true
             }
             _ => false,

@@ -27,9 +27,11 @@ use shaman_protocol::{
 
 use super::model::{
     AttributedRelationship, DiscoveredMachineNode, DiscoveryGroupNode, DiscoveryLabelSource,
-    EvidenceStanding, IncomingPairing, MachineDiscoveryAssociation, MachineNode, MapFilter,
-    MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow, OutgoingPairing,
-    RemoteConnectionDetailState, THIS_MACHINE_NODE_ID, connection_edge_label, short_fingerprint,
+    EvidenceStanding, IncomingPairing, MIN_ZOOM_SCALE, MachineDiscoveryAssociation, MachineNode,
+    MapFilter, MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow,
+    OutgoingPairing, RemoteConnectionDetailState, THIS_MACHINE_NODE_ID, connection_edge_label,
+    short_fingerprint, spoken_backup_label, spoken_connection_label, spoken_incoming_label,
+    spoken_machine_label, spoken_outgoing_label,
 };
 use super::{MapTarget, mutate_target};
 use crate::theme;
@@ -42,10 +44,17 @@ pub(crate) const MAP_FORWARD_KEY: &str = "network-map-forward";
 pub(crate) const MAP_MODE_KEY: &str = "network-map-mode";
 pub(crate) const MAP_SEARCH_KEY: &str = "network-map-search";
 pub(crate) const MAP_CLEAR_FILTERS_KEY: &str = "network-map-clear-filters";
+pub(crate) const MAP_THIS_MACHINE_ONLY_KEY: &str = "network-map-this-machine-only";
+pub(crate) const MAP_ACTIVE_FILTERS_KEY: &str = "network-map-active-filters";
+pub(crate) const MAP_ZOOM_OUT_KEY: &str = "network-map-zoom-out";
+pub(crate) const MAP_ZOOM_IN_KEY: &str = "network-map-zoom-in";
+pub(crate) const MAP_ZOOM_LABEL_KEY: &str = "network-map-zoom-level";
 pub(crate) const MAP_CENTRE_KEY: &str = "network-map-centre";
 pub(crate) const MAP_FOCUS_KEY: &str = "network-map-focus-selection";
 pub(crate) const MAP_FIT_KEY: &str = "network-map-fit-all";
 pub(crate) const MAP_RESET_KEY: &str = "network-map-reset-layout";
+pub(crate) const MAP_LEGEND_KEY: &str = "network-map-legend";
+pub(crate) const MAP_ANNOUNCEMENT_KEY: &str = "network-map-announcement";
 pub(crate) const MAP_NEW_WINDOW_KEY: &str = "network-map-open-window";
 pub(crate) const MAP_CLOSE_KEY: &str = "network-map-close";
 pub(crate) const MAP_GRAPH_KEY: &str = "network-map-graph";
@@ -226,6 +235,14 @@ pub(crate) fn list_connection_key(connection_id: &str) -> String {
     format!("network-map-list-conn-{connection_id}")
 }
 
+pub(crate) fn list_backup_key(connection_id: &str, path_id: &str) -> String {
+    format!("network-map-list-backup-{connection_id}-{path_id}")
+}
+
+pub(crate) fn group_filter_key(group_id: &str) -> String {
+    format!("network-map-filter-group-{group_id}")
+}
+
 pub(crate) fn inspector_connection_key(connection_id: &str) -> String {
     format!("network-map-inspect-conn-{connection_id}")
 }
@@ -257,7 +274,12 @@ pub(crate) fn inspector_reported_relationship_key(
 }
 
 /// Draws the main pane of the network map (toolbar + graph or equivalent searchable list).
-pub(crate) fn view_main(window: &Window, target: &MapTarget, kit: &Kit) -> El {
+pub(crate) fn view_main(
+    window: &Window,
+    target: &MapTarget,
+    kit: &Kit,
+    reduced_motion: bool,
+) -> El {
     let snapshot = window.network_map.snapshot();
     let Some(map) = window.network_map.window(target) else {
         return el().w_full().h_full();
@@ -274,6 +296,26 @@ pub(crate) fn view_main(window: &Window, target: &MapTarget, kit: &Kit) -> El {
         .min_h(0.0)
         .fill(c.bg_base)
         .child(toolbar(snapshot, map, target, kit));
+
+    if let Some(announcement) = &map.announcement {
+        root = root.child(
+            row()
+                .key(MAP_ANNOUNCEMENT_KEY)
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .w_full()
+                .px(16.0)
+                .py(4.0)
+                .fill(c.bg_base)
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
+                .child(
+                    text(announcement.clone())
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        );
+    }
 
     if snapshot.evidence != EvidenceStanding::Complete {
         root = root.child(evidence_banner(snapshot.evidence, kit));
@@ -324,7 +366,7 @@ pub(crate) fn view_main(window: &Window, target: &MapTarget, kit: &Kit) -> El {
     }
 
     let body = match map.presentation {
-        MapPresentation::Graph => graph_surface(snapshot, map, target, kit),
+        MapPresentation::Graph => graph_surface(snapshot, map, target, kit, reduced_motion),
         MapPresentation::List => list_surface(snapshot, map, target, kit),
     };
 
@@ -381,8 +423,13 @@ fn toolbar(
             } else {
                 MapPresentation::List
             };
-            mutate_target(w, &mode_target, tx, |m, snap, _| {
+            mutate_target(w, &mode_target, tx, |m, snap, tx| {
                 m.set_presentation(next, snap);
+                let focus_key = match next {
+                    MapPresentation::Graph => MAP_GRAPH_KEY,
+                    MapPresentation::List => MAP_LIST_KEY,
+                };
+                tx.focus(focus_key, false);
             });
         })
         .build(kit)
@@ -474,17 +521,18 @@ fn toolbar(
             });
         });
 
-    let mut controls_row = row()
+    let mut filter_row = row()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
         .center_y()
+        .wrap()
         .child(search_field);
 
     for filter in MapFilter::ALL {
         let active = map.filter == filter;
         let f_target = target.clone();
-        controls_row = controls_row.child(
+        filter_row = filter_row.child(
             Button::new(filter.label())
                 .variant(if active {
                     ButtonVariant::Outline
@@ -502,9 +550,42 @@ fn toolbar(
         );
     }
 
+    let has_remote_sources = !snapshot.coverage.is_empty()
+        || !snapshot.discovered_machines.is_empty()
+        || !snapshot.reported_relationships.is_empty();
+    if has_remote_sources || map.this_machine_only {
+        let local_only_target = target.clone();
+        filter_row = filter_row.child(
+            Button::new("This machine only")
+                .variant(if map.this_machine_only {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    mutate_target(w, &local_only_target, tx, |m, snap, _| {
+                        m.toggle_this_machine_only(snap);
+                    });
+                })
+                .build(kit)
+                .key(MAP_THIS_MACHINE_ONLY_KEY),
+        );
+    }
+
+    if let Some(summary) = map.active_filter_summary(snapshot) {
+        filter_row = filter_row.child(
+            text(summary)
+                .key(MAP_ACTIVE_FILTERS_KEY)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .nowrap(),
+        );
+    }
+
     if map.has_active_filters() {
         let clear_target = target.clone();
-        controls_row = controls_row.child(
+        filter_row = filter_row.child(
             Button::new("Clear filters")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -518,14 +599,62 @@ fn toolbar(
         );
     }
 
-    controls_row = controls_row.child(row().grow(1.0));
+    let mut bar = col()
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(top_row)
+        .child(filter_row);
 
     if map.presentation == MapPresentation::Graph {
+        let zoom_out_target = target.clone();
+        let zoom_in_target = target.clone();
         let centre_target = target.clone();
         let focus_target = target.clone();
         let fit_target = target.clone();
         let reset_target = target.clone();
-        controls_row = controls_row
+        let viewport_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .wrap()
+            .child(
+                Button::new("-")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |w: &mut Window, tx: &mut Tx| {
+                        mutate_target(w, &zoom_out_target, tx, |m, snap, tx| {
+                            m.zoom_out(snap, tx);
+                        });
+                    })
+                    .build(kit)
+                    .key(MAP_ZOOM_OUT_KEY)
+                    .label("Zoom out"),
+            )
+            .child(
+                text(format!("{}%", map.zoom_percent()))
+                    .key(MAP_ZOOM_LABEL_KEY)
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .nowrap(),
+            )
+            .child(
+                Button::new("+")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |w: &mut Window, tx: &mut Tx| {
+                        mutate_target(w, &zoom_in_target, tx, |m, snap, tx| {
+                            m.zoom_in(snap, tx);
+                        });
+                    })
+                    .build(kit)
+                    .key(MAP_ZOOM_IN_KEY)
+                    .label("Zoom in"),
+            )
             .child(
                 Button::new("Centre on this machine")
                     .variant(ButtonVariant::Ghost)
@@ -555,8 +684,8 @@ fn toolbar(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |w: &mut Window, tx: &mut Tx| {
-                        mutate_target(w, &fit_target, tx, |m, _, tx| {
-                            m.fit_all(tx);
+                        mutate_target(w, &fit_target, tx, |m, snap, tx| {
+                            m.fit_all(snap, tx);
                         });
                     })
                     .build(kit)
@@ -574,17 +703,10 @@ fn toolbar(
                     .build(kit)
                     .key(MAP_RESET_KEY),
             );
+        bar = bar.child(viewport_row);
     }
 
-    col()
-        .w_full()
-        .min_w(0.0)
-        .px(16.0)
-        .py(10.0)
-        .gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
-        .child(top_row)
-        .child(controls_row)
+    bar
 }
 
 fn evidence_banner(evidence: EvidenceStanding, kit: &Kit) -> El {
@@ -668,6 +790,7 @@ fn graph_surface(
     map: &NetworkMapWindow,
     target: &MapTarget,
     kit: &Kit,
+    reduced_motion: bool,
 ) -> El {
     let graph_kit = theme::network_map_kit(kit);
     let selected_fp = map.selection.fingerprint().map(str::to_owned);
@@ -726,7 +849,7 @@ fn graph_surface(
         })
         .key(MAP_GRAPH_KEY)
         .label("Network map graph")
-        .min_scale(0.25)
+        .min_scale(MIN_ZOOM_SCALE)
         .padding(28.0)
         .node_view(move |node, _, k| {
             let id = node.id.as_str();
@@ -869,6 +992,30 @@ fn graph_surface(
 
     container = container.child(graph_el);
 
+    // Non-colour line-style legend so every path state is legible without colour (#1284).
+    let legend_text = if reduced_motion {
+        "Line styles: straight = active · curved = validated backup · stepped = idle · reduced motion"
+    } else {
+        "Line styles: straight = active · curved = validated backup · stepped = idle"
+    };
+    container = container.child(
+        row()
+            .key(MAP_LEGEND_KEY)
+            .role("note")
+            .label(legend_text)
+            .w_full()
+            .px(16.0)
+            .py(6.0)
+            .fill(kit.c.layer_01)
+            .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_muted)
+            .child(
+                text(legend_text)
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .wrap(),
+            ),
+    );
+
     if snapshot.is_empty() && snapshot.evidence == EvidenceStanding::Complete {
         container = container.child(empty_pairings_strip(kit));
     }
@@ -932,38 +1079,68 @@ fn discovery_groups_strip(
                 group.member_count_label()
             )
         };
+        let filtered_here = map.group_filter.as_deref() == Some(group.id.as_str());
+        let filter_gid = group.id.clone();
+        let filter_target = target.clone();
         chips = chips.child(
             row()
-                .key(graph_group_key(&group.id))
-                .role("button")
-                .label(format!("Local discovery group {label}"))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(5.0)
-                .radius(kit.radius.md)
-                .fill(if selected { c.layer_03 } else { c.bg_base })
-                .border(
-                    if selected { 1.5 } else { 1.0 },
-                    if selected {
-                        c.border_focus
-                    } else {
-                        c.border_base
-                    },
-                )
-                .on_press(move |w: &mut Window, tx: &mut Tx| {
-                    let sel = MapSelection::DiscoveryGroup {
-                        group_id: gid.clone(),
-                    };
-                    mutate_target(w, &g_target, tx, |m, snap, _| {
-                        m.select(sel, snap);
-                    });
-                })
+                .gap(4.0)
+                .center_y()
                 .child(
-                    text(label)
-                        .font(kit.ty.small_medium)
-                        .color(c.text_base)
-                        .nowrap(),
+                    row()
+                        .key(graph_group_key(&group.id))
+                        .role("button")
+                        .label(format!("Local discovery group {label}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(kit.radius.md)
+                        .fill(if selected { c.layer_03 } else { c.bg_base })
+                        .border(
+                            if selected { 1.5 } else { 1.0 },
+                            if selected {
+                                c.border_focus
+                            } else {
+                                c.border_base
+                            },
+                        )
+                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                            let sel = MapSelection::DiscoveryGroup {
+                                group_id: gid.clone(),
+                            };
+                            mutate_target(w, &g_target, tx, |m, snap, _| {
+                                m.select(sel, snap);
+                            });
+                        })
+                        .child(
+                            text(label)
+                                .font(kit.ty.small_medium)
+                                .color(c.text_base)
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    Button::new(if filtered_here { "Filtered" } else { "Filter" })
+                        .variant(if filtered_here {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                            let next = if filtered_here {
+                                None
+                            } else {
+                                Some(filter_gid.clone())
+                            };
+                            mutate_target(w, &filter_target, tx, |m, snap, _| {
+                                m.set_group_filter(next, snap);
+                            });
+                        })
+                        .build(kit)
+                        .key(group_filter_key(&group.id))
+                        .label(format!("Filter by group {}", group.display_label)),
                 ),
         );
     }
@@ -1166,13 +1343,13 @@ fn list_surface(
     let visible: Vec<&MachineNode> = snapshot
         .machines
         .iter()
-        .filter(|m| m.matches_query(&map.search.text) && m.matches_filter(map.filter))
+        .filter(|m| map.machine_visible(m))
         .collect();
 
     let visible_discovered: Vec<&DiscoveredMachineNode> = snapshot
         .discovered_machines
         .iter()
-        .filter(|m| m.matches_query(&map.search.text) && m.matches_filter(map.filter))
+        .filter(|m| map.discovered_machine_visible(m))
         .collect();
 
     if !snapshot.coverage.is_empty() {
@@ -1237,12 +1414,7 @@ fn list_surface(
     let visible_reported: Vec<&AttributedRelationship> = snapshot
         .reported_relationships
         .iter()
-        .filter(|r| {
-            !r.stale
-                && !r.connections.is_empty()
-                && r.matches_query(&map.search.text)
-                && r.matches_filter(map.filter)
-        })
+        .filter(|r| !r.stale && !r.connections.is_empty() && map.reported_relationship_visible(r))
         .collect();
     let mut reported_rows: Vec<El> = Vec::new();
     let mut unmatched_notes_shown: std::collections::HashSet<(String, String)> =
@@ -1694,7 +1866,7 @@ fn list_machine_card(
     let mut header = row()
         .key(list_machine_key(&machine.fingerprint))
         .role("button")
-        .label(format!("Machine {}", machine.primary_name))
+        .label(spoken_machine_label(machine))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
@@ -1799,6 +1971,7 @@ fn list_machine_card(
         for conn in &out.connections {
             card = card.child(list_connection_row(
                 conn,
+                &machine.primary_name,
                 &out.fingerprint,
                 &out.alias,
                 out.access.is_paused(),
@@ -1807,6 +1980,17 @@ fn list_machine_card(
                 target,
                 kit,
             ));
+            for backup in conn.ready_backups() {
+                card = card.child(list_backup_row(
+                    conn,
+                    backup,
+                    &out.fingerprint,
+                    &out.alias,
+                    map,
+                    target,
+                    kit,
+                ));
+            }
         }
         if let Some(own_fp) = snapshot.this_machine.fingerprint.as_deref()
             && snapshot
@@ -1827,6 +2011,7 @@ fn list_machine_card(
         for conn in &inc.connections {
             card = card.child(list_connection_row(
                 conn,
+                &machine.primary_name,
                 &inc.fingerprint,
                 &inc.peer_id,
                 inc.access.is_paused(),
@@ -1835,6 +2020,17 @@ fn list_machine_card(
                 target,
                 kit,
             ));
+            for backup in conn.ready_backups() {
+                card = card.child(list_backup_row(
+                    conn,
+                    backup,
+                    &inc.fingerprint,
+                    &inc.peer_id,
+                    map,
+                    target,
+                    kit,
+                ));
+            }
         }
         if let Some(own_fp) = snapshot.this_machine.fingerprint.as_deref()
             && snapshot
@@ -1885,7 +2081,7 @@ fn list_outgoing_row(
     row()
         .key(list_outgoing_key(&out.fingerprint, &out.alias))
         .role("button")
-        .label(line.clone())
+        .label(spoken_outgoing_label(out))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
@@ -1939,7 +2135,7 @@ fn list_incoming_row(
     row()
         .key(list_incoming_key(&inc.fingerprint, &inc.peer_id))
         .role("button")
-        .label(line.clone())
+        .label(spoken_incoming_label(inc))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
@@ -1971,6 +2167,7 @@ fn list_incoming_row(
 #[allow(clippy::too_many_arguments)]
 fn list_connection_row(
     conn: &LiveConnectionRecord,
+    peer_name: &str,
     fingerprint: &str,
     pairing_key: &str,
     paused: bool,
@@ -2041,10 +2238,11 @@ fn list_connection_row(
     let cid = conn.connection_id.clone();
     let row_target = target.clone();
 
+    let spoken = spoken_connection_label(peer_name, conn, paused);
     row()
         .key(list_connection_key(&conn.connection_id))
         .role("button")
-        .label(line.clone())
+        .label(spoken)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
@@ -2083,6 +2281,79 @@ fn list_connection_row(
                 })
                 .wrap(),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_backup_row(
+    conn: &LiveConnectionRecord,
+    backup: &shaman_protocol::BackupPathObservation,
+    fingerprint: &str,
+    pairing_key: &str,
+    map: &NetworkMapWindow,
+    target: &MapTarget,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let selected = matches!(
+        &map.selection,
+        MapSelection::Connection {
+            fingerprint: sel_fp,
+            direction,
+            pairing_key: sel_key,
+            connection_id,
+        } if sel_fp == fingerprint
+            && *direction == conn.direction
+            && sel_key == pairing_key
+            && connection_id == &conn.connection_id
+    );
+    let mut line = format!(
+        "Validated backup · {} · {}",
+        backup.label(),
+        conn.connection_id
+    );
+    if let shaman_protocol::PathLatencyReading::Measured { smoothed_ms, .. } = backup.latency {
+        line.push_str(&format!(" · {smoothed_ms} ms"));
+    }
+    let spoken = spoken_backup_label(&conn.connection_id, backup);
+    let fp = fingerprint.to_owned();
+    let dir = conn.direction;
+    let pkey = pairing_key.to_owned();
+    let cid = conn.connection_id.clone();
+    let row_target = target.clone();
+
+    row()
+        .key(list_backup_key(&conn.connection_id, &backup.path_id))
+        .role("button")
+        .label(spoken)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_w(0.0)
+        .pl(34.0)
+        .pr(10.0)
+        .py(5.0)
+        .radius(kit.radius.md)
+        .fill(if selected { c.layer_02 } else { c.bg_base })
+        .border(
+            1.0,
+            if selected {
+                c.border_focus
+            } else {
+                c.border_muted
+            },
+        )
+        .on_press(move |w: &mut Window, tx: &mut Tx| {
+            let sel = MapSelection::Connection {
+                fingerprint: fp.clone(),
+                direction: dir,
+                pairing_key: pkey.clone(),
+                connection_id: cid.clone(),
+            };
+            mutate_target(w, &row_target, tx, |m, snap, _| {
+                m.select(sel, snap);
+            });
+        })
+        .child(text(line).font(kit.ty.small).color(c.text_muted).wrap())
 }
 
 /// Draws the right inspector for the active selection in `target`.

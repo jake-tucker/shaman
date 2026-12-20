@@ -2823,6 +2823,18 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-tailscale-exit-node", |w| {
         pose_network_map_tailscale_exit_node(w);
     }),
+    // Crowded desktop network map scenes exercising 26 machines (graph and list) and 100
+    // machines with concentric ring layout, per-direction aggregation, and selected connection
+    // leg tracing (#1284).
+    ("network-map-crowded-26", |w| {
+        pose_network_map_crowded(w, 26, crate::network_map::model::MapPresentation::Graph);
+    }),
+    ("network-map-crowded-26-list", |w| {
+        pose_network_map_crowded(w, 26, crate::network_map::model::MapPresentation::List);
+    }),
+    ("network-map-crowded-100", |w| {
+        pose_network_map_crowded(w, 100, crate::network_map::model::MapPresentation::Graph);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -8258,5 +8270,240 @@ fn pose_network_map_tailscale_exit_node(w: &mut Window) {
             route_kind: TailscaleRouteKind::ExitNode,
             peer_carrier: TailscalePeerCarrier::PeerRelay,
         },
+
+pub(crate) fn pose_network_map_crowded(
+    w: &mut Window,
+    machine_count: usize,
+    presentation: crate::network_map::model::MapPresentation,
+) {
+    use shaman_protocol::{
+        BackupEvidence, BackupPathObservation, BackupPathState, ConnectionDirection,
+        ConnectionWorkState, LiveConnectionRecord, LocalConnectivitySnapshot, PathInstance,
+        PathLatencyReading, PathLossReading, Peer, PeerGrantPreset, RelayLegCarrier, Remote,
+        RemoteStatus, ServingPathKind, StatedGrant, Way,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    attached(w, Platform::current());
+    w.settings.serving.reset_passive_connectivity();
+    w.network_map.clear_selected_connection_continuity();
+    w.model
+        .know_own_fingerprint("0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff");
+
+    let mut remotes = Vec::with_capacity(machine_count);
+    let mut peers = Vec::new();
+    let mut connections = Vec::new();
+
+    // Machine 0 is always Studio with outgoing connections A (direct + validated relay backup),
+    // B (direct), and C (direct + validated backup) plus an idle reverse pairing so crowded
+    // tests and scenes can locate Studio, follow A through promotion, and verify exclusion of A
+    // from remaining direction aggregate counts (#1284).
+    let mut studio = Remote {
+        name: "Studio".to_owned(),
+        fingerprint: STUDIO_FP.to_owned(),
+        ways: vec![
+            Way::Direct("192.168.1.40:7443".parse().unwrap()),
+            Way::Relay("relay.shaman.example".to_owned()),
+        ],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    studio.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+    remotes.push(studio);
+    peers.push(Peer {
+        id: "peer-studio-idle".to_owned(),
+        fingerprint: STUDIO_FP.to_owned(),
+        name: "Studio".to_owned(),
+        behind: false,
+        connected: false,
+        active_paths: Vec::new(),
+        paired_at: None,
+        last_seen_at: None,
+        grant: StatedGrant::from(PeerGrantPreset::Operate.grant()),
+        identity: None,
+        network_sharing: Default::default(),
+    });
+
+    connections.push(LiveConnectionRecord {
+        connection_id: "A".to_owned(),
+        correlation_id: None,
+        direction: ConnectionDirection::Outgoing,
+        peer_fingerprint: STUDIO_FP.to_owned(),
+        remote_alias: Some("Studio".to_owned()),
+        peer_id: None,
+        primary: Some(PathInstance {
+            path_id: "studio-a-direct".to_owned(),
+            kind: ServingPathKind::DirectQuic,
+            this_device_carrier: None,
+            remote_carrier: None,
+            last_response_age_ms: Some(2_000),
+            latency: PathLatencyReading::Measured {
+                smoothed_ms: 14,
+                sample_age_ms: 2_000,
+            },
+            loss: PathLossReading::Unavailable,
+            traffic_counters: None,
+            tailscale_match: None,
+        }),
+        backups: vec![BackupPathObservation {
+            path_id: "studio-a-relay-backup".to_owned(),
+            kind: ServingPathKind::RelayQuic,
+            this_device_carrier: Some(RelayLegCarrier::Udp),
+            remote_carrier: Some(RelayLegCarrier::Udp),
+            state: BackupPathState::Ready,
+            last_validation_age_ms: Some(5_000),
+            latency: PathLatencyReading::Measured {
+                smoothed_ms: 52,
+                sample_age_ms: 5_000,
+            },
+        }],
+        backup_evidence: BackupEvidence::Complete,
+        work_state: ConnectionWorkState::CarryingWork,
+        subscriptions: Vec::new(),
+        missing_evidence: Vec::new(),
+    });
+    connections.push(LiveConnectionRecord {
+        connection_id: "B".to_owned(),
+        correlation_id: None,
+        direction: ConnectionDirection::Outgoing,
+        peer_fingerprint: STUDIO_FP.to_owned(),
+        remote_alias: Some("Studio".to_owned()),
+        peer_id: None,
+        primary: Some(PathInstance {
+            path_id: "studio-b-direct".to_owned(),
+            kind: ServingPathKind::DirectQuic,
+            this_device_carrier: None,
+            remote_carrier: None,
+            last_response_age_ms: Some(3_000),
+            latency: PathLatencyReading::Measured {
+                smoothed_ms: 16,
+                sample_age_ms: 3_000,
+            },
+            loss: PathLossReading::Unavailable,
+            traffic_counters: None,
+            tailscale_match: None,
+        }),
+        backups: Vec::new(),
+        backup_evidence: BackupEvidence::Complete,
+        work_state: ConnectionWorkState::CarryingWork,
+        subscriptions: Vec::new(),
+        missing_evidence: Vec::new(),
+    });
+
+    for idx in 1..machine_count {
+        let fp = format!("{idx:064x}");
+        let name = match idx {
+            1 => "Forge".to_owned(),
+            2 => "Mini".to_owned(),
+            3 => "Lab".to_owned(),
+            4 => "Workstation".to_owned(),
+            _ => format!("Node-{idx:03}"),
+        };
+        let mut remote = Remote {
+            name: name.clone(),
+            fingerprint: fp.clone(),
+            ways: vec![Way::Direct(
+                format!("192.168.1.{}:7443", (idx % 200) + 20)
+                    .parse()
+                    .unwrap(),
+            )],
+            status: RemoteStatus::Available,
+            icon: None,
+            capabilities: None,
+            posture_ceiling: None,
+            identity: None,
+            network_sharing: Default::default(),
+        };
+        if idx % 7 == 0 {
+            remote.hear_grant(Some(shaman_protocol::PeerGrant::new(
+                [],
+                shaman_protocol::PostureCeiling::Unrestricted,
+            )));
+        } else {
+            remote.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+        }
+        remotes.push(remote);
+
+        if idx % 4 == 0 {
+            // Idle pairing (no live connections).
+            continue;
+        }
+
+        // Give selected machines multiple parallel connections + backups so
+        // per-direction aggregation is exercised at 26 and 100 machines.
+        let parallel = if idx % 3 == 1 { 3 } else { 1 };
+        for c_idx in 0..parallel {
+            let is_relay = idx % 5 == 0 && c_idx == 0;
+            let has_backup = idx % 3 == 1 && c_idx < 2;
+            connections.push(LiveConnectionRecord {
+                connection_id: format!("c-{idx}-{c_idx}"),
+                correlation_id: None,
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: fp.clone(),
+                remote_alias: Some(name.clone()),
+                peer_id: None,
+                primary: Some(PathInstance {
+                    path_id: format!("p-{idx}-{c_idx}"),
+                    kind: if is_relay {
+                        ServingPathKind::RelayQuic
+                    } else {
+                        ServingPathKind::DirectQuic
+                    },
+                    this_device_carrier: is_relay.then_some(RelayLegCarrier::Udp),
+                    remote_carrier: is_relay.then_some(RelayLegCarrier::Udp),
+                    last_response_age_ms: Some(3_000),
+                    latency: PathLatencyReading::Measured {
+                        smoothed_ms: if is_relay { 48 } else { 12 + (idx as u64 % 15) },
+                        sample_age_ms: 3_000,
+                    },
+                    loss: PathLossReading::Unavailable,
+                    traffic_counters: None,
+                    tailscale_match: None,
+                }),
+                backups: if has_backup {
+                    vec![BackupPathObservation {
+                        path_id: format!("b-{idx}-{c_idx}"),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::Udp),
+                        remote_carrier: Some(RelayLegCarrier::Udp),
+                        state: BackupPathState::Ready,
+                        last_validation_age_ms: Some(9_000),
+                        latency: PathLatencyReading::Measured {
+                            smoothed_ms: 54,
+                            sample_age_ms: 9_000,
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                },
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            });
+        }
+    }
+
+    fixtures::remotes(w, remotes);
+    fixtures::peers(w, peers);
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
+        revision: 1,
+        connections,
+        ..Default::default()
+    });
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::Connection {
+            fingerprint: STUDIO_FP.to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            pairing_key: "Studio".to_owned(),
+            connection_id: "A".to_owned(),
+        },
+        presentation,
     );
 }

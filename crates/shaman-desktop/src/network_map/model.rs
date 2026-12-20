@@ -35,12 +35,13 @@ use shaman_client_model::{
     },
 };
 use shaman_protocol::{
-    BackupEvidence, ConnectionDirection, ConnectionWorkState, DEFAULT_TAILSCALE_SAMPLE_TTL,
-    DisclosedConnection, DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection,
-    DisclosedHistoryEvent, LiveConnectionRecord, LocalDiscoveryCorroborationKind,
+    BackupEvidence, BackupPathObservation, ConnectionDirection, ConnectionWorkState,
+    DEFAULT_TAILSCALE_SAMPLE_TTL, DisclosedBackupState, DisclosedConnection,
+    DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedHistoryEvent,
+    DisclosedPathKind, LiveConnectionRecord, LocalDiscoveryCorroborationKind,
     LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerCapability, PeerGrant,
-    RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
+    LocalDiscoveryStanding, Outlook, PathLatencyReading, Peer, PeerActivePath, PeerCapability,
+    PeerGrant, RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
     RemoteDiagnosticReason, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
     ServingPathKind, SessionTimestamp, TailscaleStatusStanding, TrafficRateReading,
     TrafficRateSampler, Way,
@@ -57,12 +58,32 @@ pub(crate) const RELAY_NODE_ID: &str = "shaman-relay";
 pub(crate) const NODE_WIDTH: f32 = 168.0;
 pub(crate) const NODE_HEIGHT: f32 = 88.0;
 
-/// Radius of the default ring around this machine.
+/// Radius of the default ring around this machine for small maps (`<= 8` machines).
 const RING_RADIUS_X: f32 = 310.0;
 const RING_RADIUS_Y: f32 = 210.0;
-/// Outer ring radius for machines discovered through another reporting server.
+/// Maximum number of local machines placed on the compact single inner ring.
+const SMALL_RING_MAX_MACHINES: usize = 8;
+/// Base radii and per-ring radial steps for concentric crowded layouts (`#1284`).
+const CROWDED_RING0_X: f32 = 340.0;
+const CROWDED_RING0_Y: f32 = 240.0;
+const RING_STEP_X: f32 = 240.0;
+const RING_STEP_Y: f32 = 155.0;
+/// Minimum arc spacing along an ellipse per machine card so adjacent cards never overlap.
+const RING_ARC_SPACING: f32 = 225.0;
+/// Default vertical offset for the shared Shaman relay waypoint (sits cleanly between
+/// `This machine` and the top of ring 0 with zero card overlap).
+const RELAY_DEFAULT_Y: f32 = -148.0;
+/// Outer ring radius for machines discovered through another reporting server on small maps.
 const OUTER_RING_RADIUS_X: f32 = 590.0;
 const OUTER_RING_RADIUS_Y: f32 = 370.0;
+/// Minimum zoom scale allowed by the network map camera so 100-machine graphs fit comfortably.
+pub(crate) const MIN_ZOOM_SCALE: f32 = 0.12;
+/// Zoom factor applied per zoom-in / zoom-out step.
+const MAP_ZOOM_STEP: f32 = 1.25;
+/// Machine count at or above which parallel paths per direction aggregate when unselected.
+pub(crate) const CROWDED_MACHINE_THRESHOLD: usize = 12;
+/// Camera scale below which parallel paths per direction aggregate even on smaller maps.
+pub(crate) const CROWDED_SCALE_THRESHOLD: f32 = 0.65;
 
 /// Whether local pairing evidence has arrived from this machine's Server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -665,12 +686,83 @@ impl MachineNode {
         self.discovery_associations.iter().map(|a| a.age_ms).min()
     }
 
+    pub(crate) fn has_direct(&self) -> bool {
+        self.outgoing.iter().any(|p| {
+            matches!(
+                p.connectivity,
+                OutgoingConnectivity::Connected {
+                    is_relay: false,
+                    ..
+                }
+            ) || p
+                .connections
+                .iter()
+                .any(|c| c.primary.as_ref().is_some_and(|path| !path.kind.is_relay()))
+        }) || self.incoming.iter().any(|p| {
+            matches!(
+                &p.connectivity,
+                IncomingConnectivity::Connected { active_paths }
+                    if active_paths
+                        .iter()
+                        .any(|path| !path.to_ascii_lowercase().contains("relay"))
+            ) || p
+                .connections
+                .iter()
+                .any(|c| c.primary.as_ref().is_some_and(|path| !path.kind.is_relay()))
+        })
+    }
+
+    pub(crate) fn has_relayed(&self) -> bool {
+        self.outgoing.iter().any(|p| {
+            matches!(
+                p.connectivity,
+                OutgoingConnectivity::Connected { is_relay: true, .. }
+            ) || p.connections.iter().any(|c| {
+                c.primary.as_ref().is_some_and(|path| path.kind.is_relay())
+                    || c.ready_backups().any(|b| b.kind.is_relay())
+            })
+        }) || self.incoming.iter().any(|p| {
+            matches!(
+                &p.connectivity,
+                IncomingConnectivity::Connected { active_paths }
+                    if active_paths
+                        .iter()
+                        .any(|path| path.to_ascii_lowercase().contains("relay"))
+            ) || p.connections.iter().any(|c| {
+                c.primary.as_ref().is_some_and(|path| path.kind.is_relay())
+                    || c.ready_backups().any(|b| b.kind.is_relay())
+            })
+        })
+    }
+
+    pub(crate) fn has_backup_ready(&self) -> bool {
+        self.outgoing.iter().any(|p| {
+            p.aggregate_backup.is_some()
+                || p.connections
+                    .iter()
+                    .any(|c| c.ready_backups().next().is_some())
+        }) || self.incoming.iter().any(|p| {
+            p.connections
+                .iter()
+                .any(|c| c.ready_backups().next().is_some())
+        })
+    }
+
+    pub(crate) fn in_discovery_group(&self, group_id: &str) -> bool {
+        self.discovery_associations
+            .iter()
+            .any(|a| a.group_id == group_id)
+    }
+
     pub(crate) fn matches_filter(&self, filter: MapFilter) -> bool {
         match filter {
             MapFilter::All => true,
             MapFilter::Active => self.has_active(),
             MapFilter::Idle => self.has_idle(),
             MapFilter::Paused => self.has_paused(),
+            MapFilter::Direct => self.has_direct(),
+            MapFilter::Relayed => self.has_relayed(),
+            MapFilter::BackupReady => self.has_backup_ready(),
         }
     }
 
@@ -806,12 +898,56 @@ impl AttributedRelationship {
             || (self.peer_is_discovered && "discovered".contains(&q))
     }
 
+    pub(crate) fn has_direct(&self) -> bool {
+        !self.stale
+            && self.connections.iter().any(|c| {
+                c.primary.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.kind,
+                        DisclosedPathKind::DirectQuic
+                            | DisclosedPathKind::DirectTcp
+                            | DisclosedPathKind::DirectWsl
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn has_relayed(&self) -> bool {
+        !self.stale
+            && self.connections.iter().any(|c| {
+                c.primary.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.kind,
+                        DisclosedPathKind::RelayQuic | DisclosedPathKind::RelayHttp2WebSocket
+                    )
+                }) || c.backups.iter().any(|b| {
+                    b.state == DisclosedBackupState::Ready
+                        && matches!(
+                            b.kind,
+                            DisclosedPathKind::RelayQuic | DisclosedPathKind::RelayHttp2WebSocket
+                        )
+                })
+            })
+    }
+
+    pub(crate) fn has_backup_ready(&self) -> bool {
+        !self.stale
+            && self.connections.iter().any(|c| {
+                c.backups
+                    .iter()
+                    .any(|b| b.state == DisclosedBackupState::Ready)
+            })
+    }
+
     pub(crate) fn matches_filter(&self, filter: MapFilter) -> bool {
         match filter {
             MapFilter::All => true,
             MapFilter::Active => self.connectivity == DisclosedConnectivity::Connected,
             MapFilter::Idle => self.connectivity == DisclosedConnectivity::Idle,
             MapFilter::Paused => false,
+            MapFilter::Direct => self.has_direct(),
+            MapFilter::Relayed => self.has_relayed(),
+            MapFilter::BackupReady => self.has_backup_ready(),
         }
     }
 }
@@ -871,6 +1007,9 @@ impl DiscoveredMachineNode {
             MapFilter::Active => self.has_active(),
             MapFilter::Idle => self.has_idle(),
             MapFilter::Paused => false,
+            MapFilter::Direct => self.relationships.iter().any(|r| r.has_direct()),
+            MapFilter::Relayed => self.relationships.iter().any(|r| r.has_relayed()),
+            MapFilter::BackupReady => self.relationships.iter().any(|r| r.has_backup_ready()),
         }
     }
 
@@ -2619,10 +2758,21 @@ pub(crate) enum MapFilter {
     Active,
     Idle,
     Paused,
+    Direct,
+    Relayed,
+    BackupReady,
 }
 
 impl MapFilter {
-    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Active, Self::Idle, Self::Paused];
+    pub(crate) const ALL: [Self; 7] = [
+        Self::All,
+        Self::Active,
+        Self::Idle,
+        Self::Paused,
+        Self::Direct,
+        Self::Relayed,
+        Self::BackupReady,
+    ];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -2630,6 +2780,9 @@ impl MapFilter {
             Self::Active => "Connected",
             Self::Idle => "Idle",
             Self::Paused => "Paused",
+            Self::Direct => "Direct",
+            Self::Relayed => "Relayed",
+            Self::BackupReady => "Backup ready",
         }
     }
 
@@ -2639,6 +2792,9 @@ impl MapFilter {
             Self::Active => "active",
             Self::Idle => "idle",
             Self::Paused => "paused",
+            Self::Direct => "direct",
+            Self::Relayed => "relayed",
+            Self::BackupReady => "backup-ready",
         }
     }
 }
@@ -2961,12 +3117,41 @@ impl RevealedNetworkDetails {
     }
 }
 
+/// Meaningful semantic snapshot of the selected connection used to emit polite
+/// screen-reader announcements on real state transitions while ignoring routine
+/// latency and age ticks (`#1253`, `#1284`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SelectedMeaningfulState {
+    connection_id: String,
+    primary_kind: Option<ServingPathKind>,
+    work_state: ConnectionWorkState,
+    ready_backup_kinds: Vec<ServingPathKind>,
+    ended: bool,
+}
+
+impl SelectedMeaningfulState {
+    fn from_live(conn: &LiveConnectionRecord) -> Self {
+        Self {
+            connection_id: conn.connection_id.clone(),
+            primary_kind: conn.primary.as_ref().map(|p| p.kind),
+            work_state: conn.work_state,
+            ready_backup_kinds: conn.ready_backups().map(|b| b.kind).collect(),
+            ended: false,
+        }
+    }
+}
+
 /// Independent per-window state for a network map (in-place or detached window).
 pub(crate) struct NetworkMapWindow {
     pub(crate) presentation: MapPresentation,
     pub(crate) selection: MapSelection,
     pub(crate) search: TextEdit,
     pub(crate) filter: MapFilter,
+    /// Display-only filter hiding reported-only machines and relationships while
+    /// leaving subscriptions and sharing choices unchanged (`#1253`, `#1284`).
+    pub(crate) this_machine_only: bool,
+    /// Optional local discovery group ID filter (`#1253`, `#1284`).
+    pub(crate) group_filter: Option<String>,
     pub(crate) inspector_open: bool,
     pub(crate) history: Vec<NavEntry>,
     pub(crate) history_index: usize,
@@ -2974,6 +3159,11 @@ pub(crate) struct NetworkMapWindow {
     pub(crate) manual_positions: HashMap<String, [f32; 2]>,
     pub(crate) viewport: [f32; 2],
     pub(crate) notice: Option<String>,
+    /// Last polite screen-reader announcement for meaningful selected changes
+    /// (handoff, closure, validated backup, keyboard navigation); routine
+    /// latency/age updates never overwrite this (`#1253`, `#1284`).
+    pub(crate) announcement: Option<String>,
+    selected_meaningful_state: Option<SelectedMeaningfulState>,
     pub(crate) group_rename: Option<GroupRenameDraft>,
     /// Receiving interface indices of the currently selected discovery group,
     /// used to follow selection cleanly across merge and split (`#1287`).
@@ -3030,6 +3220,8 @@ impl Default for NetworkMapWindow {
             selection: MapSelection::ThisMachine,
             search: TextEdit::new(""),
             filter: MapFilter::All,
+            this_machine_only: false,
+            group_filter: None,
             inspector_open: true,
             history: vec![initial],
             history_index: 0,
@@ -3037,6 +3229,8 @@ impl Default for NetworkMapWindow {
             manual_positions: HashMap::new(),
             viewport: [880.0, 560.0],
             notice: None,
+            announcement: None,
+            selected_meaningful_state: None,
             group_rename: None,
             selected_group_interfaces: Vec::new(),
             selected_group_was_inferred: false,
@@ -3091,7 +3285,66 @@ impl NetworkMapWindow {
     }
 
     pub(crate) fn has_active_filters(&self) -> bool {
-        self.filter != MapFilter::All || !self.search.text.trim().is_empty()
+        self.filter != MapFilter::All
+            || self.this_machine_only
+            || self.group_filter.is_some()
+            || !self.search.text.trim().is_empty()
+    }
+
+    /// Human-readable summary of active display filters for the toolbar (`#1253`, `#1284`).
+    pub(crate) fn active_filter_summary(&self, snapshot: &NetworkMapSnapshot) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.filter != MapFilter::All {
+            parts.push(self.filter.label().to_owned());
+        }
+        if self.this_machine_only {
+            parts.push("This machine only".to_owned());
+        }
+        if let Some(gid) = &self.group_filter {
+            let label = snapshot
+                .discovery_group(gid)
+                .map(|g| g.display_label.clone())
+                .unwrap_or_else(|| "Group".to_owned());
+            parts.push(format!("Group: {label}"));
+        }
+        let q = self.search.text.trim();
+        if !q.is_empty() {
+            parts.push(format!("Search: \"{q}\""));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("Active filters: {}", parts.join(" · ")))
+        }
+    }
+
+    pub(crate) fn machine_visible(&self, machine: &MachineNode) -> bool {
+        machine.matches_query(&self.search.text)
+            && machine.matches_filter(self.filter)
+            && self
+                .group_filter
+                .as_deref()
+                .is_none_or(|gid| machine.in_discovery_group(gid))
+    }
+
+    pub(crate) fn discovered_machine_visible(&self, machine: &DiscoveredMachineNode) -> bool {
+        !self.this_machine_only
+            && self.group_filter.is_none()
+            && machine.matches_query(&self.search.text)
+            && machine.matches_filter(self.filter)
+    }
+
+    pub(crate) fn reported_relationship_visible(&self, rel: &AttributedRelationship) -> bool {
+        !self.this_machine_only
+            && self.group_filter.is_none()
+            && rel.matches_query(&self.search.text)
+            && rel.matches_filter(self.filter)
+    }
+
+    /// Whether the current graph is in crowded/zoomed-out aggregation mode (`#1284`).
+    pub(crate) fn is_crowded_graph(&self, visible_machines: usize) -> bool {
+        visible_machines >= CROWDED_MACHINE_THRESHOLD
+            || self.graph.camera().scale() < CROWDED_SCALE_THRESHOLD
     }
 
     fn snapshot_current_viewport(&mut self) {
@@ -3147,6 +3400,10 @@ impl NetworkMapWindow {
                     .map(Box::new),
                 _ => None,
             };
+            self.selected_meaningful_state = self
+                .last_selected_connection
+                .as_deref()
+                .map(SelectedMeaningfulState::from_live);
             self.selection = selection;
             self.notice = None;
             if self
@@ -3280,8 +3537,10 @@ impl NetworkMapWindow {
         self.copied_diagnostics = false;
         self.reconcile(snapshot);
         if let Some(vp) = entry.viewport {
-            self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
+            self.graph
+                .measure_viewport(self.viewport, 28.0, MIN_ZOOM_SCALE, 3.0);
             self.graph.restore_viewport(vp, tx);
+            self.rebuild_graph(snapshot);
         }
         true
     }
@@ -3300,8 +3559,10 @@ impl NetworkMapWindow {
         self.copied_diagnostics = false;
         self.reconcile(snapshot);
         if let Some(vp) = entry.viewport {
-            self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
+            self.graph
+                .measure_viewport(self.viewport, 28.0, MIN_ZOOM_SCALE, 3.0);
             self.graph.restore_viewport(vp, tx);
+            self.rebuild_graph(snapshot);
         }
         true
     }
@@ -3313,8 +3574,26 @@ impl NetworkMapWindow {
         }
     }
 
+    pub(crate) fn toggle_this_machine_only(&mut self, snapshot: &NetworkMapSnapshot) {
+        self.this_machine_only = !self.this_machine_only;
+        self.rebuild_graph(snapshot);
+    }
+
+    pub(crate) fn set_group_filter(
+        &mut self,
+        group_id: Option<String>,
+        snapshot: &NetworkMapSnapshot,
+    ) {
+        if self.group_filter != group_id {
+            self.group_filter = group_id;
+            self.rebuild_graph(snapshot);
+        }
+    }
+
     pub(crate) fn clear_filters(&mut self, snapshot: &NetworkMapSnapshot) {
         self.filter = MapFilter::All;
+        self.this_machine_only = false;
+        self.group_filter = None;
         self.search = TextEdit::new("");
         self.rebuild_graph(snapshot);
     }
@@ -3328,12 +3607,57 @@ impl NetworkMapWindow {
     pub(crate) fn reset_layout(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
         self.manual_positions.clear();
         self.rebuild_graph(snapshot);
-        self.fit_all(tx);
+        self.fit_all(snapshot, tx);
     }
 
-    pub(crate) fn fit_all(&mut self, tx: &mut Tx) {
-        self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
+    pub(crate) fn fit_all(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
+        self.graph
+            .measure_viewport(self.viewport, 28.0, MIN_ZOOM_SCALE, 3.0);
+        let was_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
         self.graph.fit_graph(tx);
+        let now_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
+        if was_crowded != now_crowded {
+            self.rebuild_graph(snapshot);
+        }
+        self.snapshot_current_viewport();
+    }
+
+    pub(crate) fn zoom_in(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
+        self.graph
+            .measure_viewport(self.viewport, 28.0, MIN_ZOOM_SCALE, 3.0);
+        let was_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
+        self.graph.camera_mut().zoom_by(MAP_ZOOM_STEP, tx);
+        self.graph.sync_live_shapes();
+        let now_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
+        if was_crowded != now_crowded {
+            self.rebuild_graph(snapshot);
+        }
+        self.snapshot_current_viewport();
+    }
+
+    pub(crate) fn zoom_out(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
+        self.graph
+            .measure_viewport(self.viewport, 28.0, MIN_ZOOM_SCALE, 3.0);
+        let was_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
+        self.graph.camera_mut().zoom_by(1.0 / MAP_ZOOM_STEP, tx);
+        self.graph.sync_live_shapes();
+        let now_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
+        if was_crowded != now_crowded {
+            self.rebuild_graph(snapshot);
+        }
+        self.snapshot_current_viewport();
+    }
+
+    pub(crate) fn zoom_percent(&self) -> u32 {
+        (self.graph.camera().scale() * 100.0).round().max(1.0) as u32
+    }
+
+    fn visible_machine_count(&self, snapshot: &NetworkMapSnapshot) -> usize {
+        snapshot
+            .machines
+            .iter()
+            .filter(|m| self.machine_visible(m))
+            .count()
     }
 
     pub(crate) fn centre_on_this_machine(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
@@ -3342,13 +3666,88 @@ impl NetworkMapWindow {
     }
 
     pub(crate) fn focus_selection(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
-        self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
+        self.graph
+            .measure_viewport(self.viewport, 28.0, MIN_ZOOM_SCALE, 3.0);
+        let was_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
         if let Some(bounds) = self.selection_world_bounds(snapshot) {
             self.graph.camera_mut().fit_rect(bounds, tx);
         } else {
             self.graph.fit_graph(tx);
         }
+        let now_crowded = self.is_crowded_graph(self.visible_machine_count(snapshot));
+        if was_crowded != now_crowded {
+            self.rebuild_graph(snapshot);
+        }
         self.snapshot_current_viewport();
+    }
+
+    /// Moves selection to the nearest visible machine node in the requested
+    /// direction `(dx, dy)` for arrow-key keyboard navigation (`#1253`, `#1284`).
+    pub(crate) fn navigate_direction(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        snapshot: &NetworkMapSnapshot,
+    ) -> Option<String> {
+        let origin_id = self.selection.fingerprint().unwrap_or(THIS_MACHINE_NODE_ID);
+        let origin_pos = self
+            .graph
+            .world_position(&GraphNodeId::from(origin_id))
+            .or_else(|| {
+                self.graph
+                    .world_position(&GraphNodeId::from(THIS_MACHINE_NODE_ID))
+            })?;
+        let origin_center = [
+            origin_pos[0] + NODE_WIDTH * 0.5,
+            origin_pos[1] + NODE_HEIGHT * 0.5,
+        ];
+
+        let mut best: Option<(f32, String)> = None;
+        for node in self.graph.nodes() {
+            let id = node.id.as_str();
+            if id == origin_id || id == RELAY_NODE_ID {
+                continue;
+            }
+            let Some(pos) = self.graph.world_position(&node.id) else {
+                continue;
+            };
+            let cx = pos[0] + node.size[0] * 0.5;
+            let cy = pos[1] + node.size[1] * 0.5;
+            let vx = cx - origin_center[0];
+            let vy = cy - origin_center[1];
+            let forward = vx * dx + vy * dy;
+            if forward <= 1.0 {
+                continue;
+            }
+            let dist = (vx * vx + vy * vy).sqrt();
+            let lateral = (vx * dy - vy * dx).abs();
+            // Prefer nodes closely aligned with the pressed arrow direction.
+            let score = dist + lateral * 1.5;
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score < *best_score)
+            {
+                best = Some((score, id.to_owned()));
+            }
+        }
+
+        let (_, next_id) = best?;
+        let next_sel = Self::selection_from_node_id(&next_id, snapshot)?;
+        self.select(next_sel.clone(), snapshot);
+        let spoken = match &next_sel {
+            MapSelection::ThisMachine => "This machine.".to_owned(),
+            MapSelection::Machine { fingerprint, .. } => snapshot
+                .machine(fingerprint)
+                .map(spoken_machine_label)
+                .unwrap_or_else(|| "Machine selected.".to_owned()),
+            MapSelection::DiscoveredMachine { fingerprint } => snapshot
+                .discovered_machine(fingerprint)
+                .map(|m| format!("{}. {}.", m.primary_name, m.subtitle()))
+                .unwrap_or_else(|| "Discovered machine selected.".to_owned()),
+            _ => "Selection updated.".to_owned(),
+        };
+        self.announcement = Some(spoken.clone());
+        Some(spoken)
     }
 
     fn selection_world_bounds(&self, snapshot: &NetworkMapSnapshot) -> Option<[f32; 4]> {
@@ -3396,14 +3795,41 @@ impl NetworkMapWindow {
                 }
             }
             MapSelection::Outgoing { fingerprint, .. }
-            | MapSelection::Incoming { fingerprint, .. }
-            | MapSelection::Connection { fingerprint, .. } => {
+            | MapSelection::Incoming { fingerprint, .. } => {
                 let a = node_rect(THIS_MACHINE_NODE_ID)?;
                 let b = node_rect(fingerprint)?;
                 let min_x = a[0].min(b[0]);
                 let min_y = a[1].min(b[1]);
                 let max_x = (a[0] + a[2]).max(b[0] + b[2]);
                 let max_y = (a[1] + a[3]).max(b[1] + b[3]);
+                Some([min_x, min_y, max_x - min_x, max_y - min_y])
+            }
+            MapSelection::Connection {
+                fingerprint,
+                direction,
+                pairing_key,
+                connection_id,
+            } => {
+                let a = node_rect(THIS_MACHINE_NODE_ID)?;
+                let b = node_rect(fingerprint)?;
+                let mut min_x = a[0].min(b[0]);
+                let mut min_y = a[1].min(b[1]);
+                let mut max_x = (a[0] + a[2]).max(b[0] + b[2]);
+                let mut max_y = (a[1] + a[3]).max(b[1] + b[3]);
+                // When the selected connection uses a relay, include the relay
+                // waypoint so Focus selection frames both relay legs (#1284).
+                let uses_relay = snapshot
+                    .connection(fingerprint, *direction, pairing_key, connection_id)
+                    .is_some_and(|c| {
+                        c.primary.as_ref().is_some_and(|p| p.kind.is_relay())
+                            || c.ready_backups().any(|bk| bk.kind.is_relay())
+                    });
+                if uses_relay && let Some(r) = node_rect(RELAY_NODE_ID) {
+                    min_x = min_x.min(r[0]);
+                    min_y = min_y.min(r[1]);
+                    max_x = max_x.max(r[0] + r[2]);
+                    max_y = max_y.max(r[1] + r[3]);
+                }
                 Some([min_x, min_y, max_x - min_x, max_y - min_y])
             }
             MapSelection::DiscoveryGroup { group_id } => {
@@ -3431,6 +3857,13 @@ impl NetworkMapWindow {
                 || snapshot.machine(id).is_some()
                 || snapshot.discovered_machine(id).is_some()
         });
+
+        // Drop group filter if that discovery group is no longer current.
+        if let Some(gid) = &self.group_filter
+            && snapshot.discovery_group(gid).is_none()
+        {
+            self.group_filter = None;
+        }
 
         // Immediately purge withdrawn/unavailable remote observations from
         // Back/Forward navigation history so removed remote identities or
@@ -3571,6 +4004,48 @@ impl NetworkMapWindow {
                 if let Some(live) =
                     snapshot.connection(&fingerprint, direction, &pairing_key, &connection_id)
                 {
+                    let next_meaningful = SelectedMeaningfulState::from_live(live);
+                    if let Some(prev) = &self.selected_meaningful_state
+                        && prev.connection_id == next_meaningful.connection_id
+                        && prev != &next_meaningful
+                    {
+                        if prev.primary_kind != next_meaningful.primary_kind {
+                            let next_label = next_meaningful
+                                .primary_kind
+                                .map(|k| k.label())
+                                .unwrap_or("unknown path");
+                            self.announcement = Some(format!(
+                                "Connection {} moved to {}.",
+                                live.connection_id, next_label
+                            ));
+                        } else if prev.ready_backup_kinds != next_meaningful.ready_backup_kinds {
+                            let count = next_meaningful.ready_backup_kinds.len();
+                            self.announcement = Some(if count == 0 {
+                                format!(
+                                    "Connection {} no longer has a validated backup.",
+                                    live.connection_id
+                                )
+                            } else if count == 1 {
+                                format!(
+                                    "Connection {} validated {} backup ready.",
+                                    live.connection_id,
+                                    next_meaningful.ready_backup_kinds[0].label()
+                                )
+                            } else {
+                                format!(
+                                    "Connection {} has {} validated backups ready.",
+                                    live.connection_id, count
+                                )
+                            });
+                        } else if prev.work_state != next_meaningful.work_state {
+                            self.announcement = Some(format!(
+                                "Connection {} is now {}.",
+                                live.connection_id,
+                                live.work_state.label().to_ascii_lowercase()
+                            ));
+                        }
+                    }
+                    self.selected_meaningful_state = Some(next_meaningful);
                     self.last_selected_connection = Some(Box::new(live.clone()));
                     self.ended_connection = None;
                 } else {
@@ -3614,6 +4089,10 @@ impl NetworkMapWindow {
                                 self.recent_changes_expanded = true;
                             }
                             self.notice = Some("Connection ended.".to_owned());
+                            self.announcement = Some(format!("Connection {connection_id} ended."));
+                            if let Some(prev_state) = &mut self.selected_meaningful_state {
+                                prev_state.ended = true;
+                            }
                         }
                         if self
                             .ended_connection
@@ -3635,6 +4114,10 @@ impl NetworkMapWindow {
                             };
                             self.last_selected_connection = None;
                             self.notice = Some("Connection ended.".to_owned());
+                            self.announcement = Some(format!("Connection {connection_id} ended."));
+                            if let Some(prev_state) = &mut self.selected_meaningful_state {
+                                prev_state.ended = true;
+                            }
                         }
                     } else {
                         self.ended_connection = None;
@@ -3912,7 +4395,7 @@ impl NetworkMapWindow {
             }
         };
 
-        let mut centre_node = GraphNode::new(
+        let centre_node = GraphNode::new(
             THIS_MACHINE_NODE_ID,
             "This machine",
             [-NODE_WIDTH / 2.0, -NODE_HEIGHT / 2.0],
@@ -3923,28 +4406,48 @@ impl NetworkMapWindow {
         let visible: Vec<&MachineNode> = snapshot
             .machines
             .iter()
-            .filter(|m| m.matches_query(&self.search.text) && m.matches_filter(self.filter))
+            .filter(|m| self.machine_visible(m))
             .collect();
 
-        let count = visible.len().max(1);
+        let crowded = self.is_crowded_graph(visible.len());
+        let selected_fp = self.selection.fingerprint();
+        let has_specific_selection = !matches!(
+            self.selection,
+            MapSelection::ThisMachine | MapSelection::DiscoveryGroup { .. }
+        );
+        let selected_conn = match &self.selection {
+            MapSelection::Connection {
+                fingerprint,
+                direction,
+                pairing_key,
+                connection_id,
+            } => Some((
+                fingerprint.as_str(),
+                *direction,
+                pairing_key.as_str(),
+                connection_id.as_str(),
+            )),
+            _ => None,
+        };
+
         let mut machine_nodes = Vec::with_capacity(visible.len());
 
         let any_relay_edge = visible.iter().any(|m| {
             m.outgoing.iter().any(|o| {
                 o.connections.iter().any(|c| {
                     c.primary.as_ref().is_some_and(|p| p.kind.is_relay())
-                        || c.backups.iter().any(|b| b.kind.is_relay())
+                        || c.ready_backups().any(|b| b.kind.is_relay())
                 })
             }) || m.incoming.iter().any(|i| {
                 i.connections.iter().any(|c| {
                     c.primary.as_ref().is_some_and(|p| p.kind.is_relay())
-                        || c.backups.iter().any(|b| b.kind.is_relay())
+                        || c.ready_backups().any(|b| b.kind.is_relay())
                 })
             })
         });
 
-        let mut relay_node = any_relay_edge.then(|| {
-            let default_relay_pos = [-NODE_WIDTH / 2.0, -RING_RADIUS_Y * 0.65 - NODE_HEIGHT / 2.0];
+        let relay_node = any_relay_edge.then(|| {
+            let default_relay_pos = [-NODE_WIDTH / 2.0, RELAY_DEFAULT_Y];
             let relay_pos = self
                 .manual_positions
                 .get(RELAY_NODE_ID)
@@ -3954,63 +4457,46 @@ impl NetworkMapWindow {
                 .size(NODE_WIDTH, NODE_HEIGHT)
                 .subtitle("Relay · legs labelled by connection")
         });
-        let mut relay_lane = 0usize;
+
+        let mut pending_edges: Vec<PendingEdge> = Vec::new();
+        let mut max_local_rx = RING_RADIUS_X;
+        let mut max_local_ry = RING_RADIUS_Y;
 
         for (index, machine) in visible.iter().enumerate() {
-            let angle = (index as f32 / count as f32) * TAU - std::f32::consts::FRAC_PI_2;
-            let default_pos = [
-                angle.cos() * RING_RADIUS_X - NODE_WIDTH / 2.0,
-                angle.sin() * RING_RADIUS_Y - NODE_HEIGHT / 2.0,
-            ];
+            let (default_pos, ring_rx, ring_ry) =
+                local_machine_default_position(index, visible.len());
+            max_local_rx = max_local_rx.max(ring_rx);
+            max_local_ry = max_local_ry.max(ring_ry);
             let pos = self
                 .manual_positions
                 .get(&machine.fingerprint)
                 .copied()
                 .unwrap_or(default_pos);
 
-            let mut node = GraphNode::new(machine.fingerprint.clone(), &machine.primary_name, pos)
+            let node = GraphNode::new(machine.fingerprint.clone(), &machine.primary_name, pos)
                 .size(NODE_WIDTH, NODE_HEIGHT)
                 .subtitle(machine.subtitle());
 
             let (centre_side, peer_side) = sides_for_vector(pos[0], pos[1]);
-            let total_edges: usize = machine
-                .outgoing
-                .iter()
-                .map(|o| {
-                    if o.connections.is_empty() {
-                        1
-                    } else {
-                        o.connections
-                            .iter()
-                            .map(|c| 1 + c.backups.len())
-                            .sum::<usize>()
-                    }
-                })
-                .sum::<usize>()
-                + machine
-                    .incoming
-                    .iter()
-                    .map(|i| {
-                        if i.connections.is_empty() {
-                            1
-                        } else {
-                            i.connections
-                                .iter()
-                                .map(|c| 1 + c.backups.len())
-                                .sum::<usize>()
-                        }
-                    })
-                    .sum::<usize>();
-            let mut lane = 0usize;
+            let machine_is_selected = selected_fp == Some(machine.fingerprint.as_str());
+            let dim_machine = has_specific_selection && !machine_is_selected;
 
             for out in &machine.outgoing {
                 if out.connections.is_empty() {
-                    let offset = lane_offset(lane, total_edges);
-                    lane += 1;
-                    let tone = if out.access.is_paused() && !out.connectivity.is_active() {
+                    let base_tone = if out.access.is_paused() && !out.connectivity.is_active() {
                         PortTone::Warning
                     } else {
                         out.connectivity.tone()
+                    };
+                    let tone = if dim_machine {
+                        PortTone::Neutral
+                    } else {
+                        base_tone
+                    };
+                    let style = if out.connectivity.is_idle() {
+                        EdgeStyle::Step
+                    } else {
+                        EdgeStyle::Straight
                     };
                     let mut label = out.edge_label();
                     if let Some(backup_kind) = out.aggregate_backup {
@@ -4019,176 +4505,115 @@ impl NetworkMapWindow {
                             backup_kind.label()
                         ));
                     }
-                    add_graph_edge(
-                        &mut graph,
-                        &mut centre_node,
-                        &mut node,
-                        out.edge_id(),
-                        (centre_side, offset),
-                        (peer_side, offset),
+                    pending_edges.push(PendingEdge {
+                        from_id: THIS_MACHINE_NODE_ID.to_owned(),
+                        from_side: centre_side,
+                        to_id: machine.fingerprint.clone(),
+                        to_side: peer_side,
+                        edge_id: out.edge_id(),
                         tone,
-                        EdgeStyle::Straight,
+                        style,
                         label,
-                    );
+                    });
                 } else {
-                    for conn in &out.connections {
-                        let offset = lane_offset(lane, total_edges);
-                        lane += 1;
-                        let tone = connection_tone(conn, out.access.is_paused());
-                        if let Some(primary) = &conn.primary
-                            && primary.kind.is_relay()
-                            && let Some(relay) = relay_node.as_mut()
-                        {
-                            let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
-                            relay_lane += 1;
-                            let (local_lbl, far_lbl) = relay_edge_leg_labels(
-                                conn,
-                                primary.kind,
-                                primary.relay_leg_labels(&conn.connection_id),
-                                false,
-                                out.access.is_paused(),
-                            );
-                            add_graph_edge(
-                                &mut graph,
-                                &mut centre_node,
-                                relay,
-                                format!(
-                                    "conn-leg:local:out:{}:{}:{}",
-                                    out.fingerprint, out.alias, conn.connection_id
-                                ),
-                                (centre_side, offset),
-                                (PortSide::Bottom, r_off),
-                                tone,
-                                EdgeStyle::Straight,
-                                local_lbl,
-                            );
-                            add_graph_edge(
-                                &mut graph,
-                                relay,
-                                &mut node,
-                                format!(
-                                    "conn-leg:far:out:{}:{}:{}",
-                                    out.fingerprint, out.alias, conn.connection_id
-                                ),
-                                (PortSide::Right, r_off),
-                                (peer_side, offset),
-                                tone,
-                                EdgeStyle::Straight,
-                                far_lbl,
-                            );
-                        } else {
-                            let mut label = connection_edge_label(conn, out.access.is_paused());
-                            let mut edge_tone = tone;
-                            if let Some(ReconciledConnection::Matched {
-                                primary_account,
-                                secondary_account,
-                                ..
-                            }) = snapshot.reconciled_match_for_local_connection(
-                                ConnectionDirection::Outgoing,
-                                &out.fingerprint,
-                                &conn.connection_id,
-                            ) && snapshot
-                                .reconciled_match_for_local_connection(
-                                    ConnectionDirection::Outgoing,
-                                    &out.fingerprint,
-                                    &conn.connection_id,
-                                )
-                                .is_some_and(ReconciledConnection::reports_differ)
-                            {
-                                label.push_str(&format!(
-                                    " · {}",
-                                    reports_differ_summary(primary_account, secondary_account)
-                                ));
-                                edge_tone = PortTone::Warning;
+                    let sel_cid_here = selected_conn.and_then(|(fp, dir, key, cid)| {
+                        (fp == machine.fingerprint
+                            && dir == ConnectionDirection::Outgoing
+                            && key == out.alias)
+                            .then_some(cid)
+                    });
+                    let should_aggregate_all = crowded
+                        && !machine_is_selected
+                        && (out.connections.len() >= 2
+                            || out
+                                .connections
+                                .iter()
+                                .any(|c| c.ready_backups().next().is_some()));
+
+                    if should_aggregate_all {
+                        let ready_backups: usize = out
+                            .connections
+                            .iter()
+                            .map(|c| c.ready_backups().count())
+                            .sum();
+                        let label = format_direction_aggregate_label(
+                            "→",
+                            false,
+                            out.connections.len(),
+                            ready_backups,
+                            out.aggregate_backup,
+                            out.access.is_paused(),
+                        );
+                        pending_edges.push(PendingEdge {
+                            from_id: THIS_MACHINE_NODE_ID.to_owned(),
+                            from_side: centre_side,
+                            to_id: machine.fingerprint.clone(),
+                            to_side: peer_side,
+                            edge_id: format!("agg:out:{}:{}", out.fingerprint, out.alias),
+                            tone: if dim_machine {
+                                PortTone::Neutral
+                            } else {
+                                PortTone::Success
+                            },
+                            style: EdgeStyle::Straight,
+                            label,
+                        });
+                    } else {
+                        let mut deferred_others: Vec<&LiveConnectionRecord> = Vec::new();
+                        for conn in &out.connections {
+                            let is_sel_conn = sel_cid_here == Some(conn.connection_id.as_str());
+                            if crowded && sel_cid_here.is_some() && !is_sel_conn {
+                                deferred_others.push(conn);
+                                continue;
                             }
-                            add_graph_edge(
-                                &mut graph,
-                                &mut centre_node,
-                                &mut node,
-                                format!(
-                                    "conn:out:{}:{}:{}",
-                                    out.fingerprint, out.alias, conn.connection_id
-                                ),
-                                (centre_side, offset),
-                                (peer_side, offset),
-                                edge_tone,
-                                EdgeStyle::Straight,
-                                label,
+                            let dim_edge = dim_machine || (sel_cid_here.is_some() && !is_sel_conn);
+                            push_outgoing_connection_edges(
+                                &mut pending_edges,
+                                snapshot,
+                                out,
+                                conn,
+                                centre_side,
+                                peer_side,
+                                any_relay_edge,
+                                dim_edge,
                             );
                         }
-
-                        for backup in conn.ready_backups() {
-                            let b_offset = lane_offset(lane, total_edges);
-                            lane += 1;
-                            let b_tone = PortTone::Info;
-                            if backup.kind.is_relay()
-                                && let Some(relay) = relay_node.as_mut()
-                            {
-                                let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
-                                relay_lane += 1;
-                                let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                        if deferred_others.len() >= 2 {
+                            // Strictly exclude the selected connection and its backups from the
+                            // remaining per-direction aggregate count (#1253, #1284).
+                            let other_backups: usize = deferred_others
+                                .iter()
+                                .map(|c| c.ready_backups().count())
+                                .sum();
+                            let label = format_direction_aggregate_label(
+                                "→",
+                                true,
+                                deferred_others.len(),
+                                other_backups,
+                                out.aggregate_backup,
+                                out.access.is_paused(),
+                            );
+                            pending_edges.push(PendingEdge {
+                                from_id: THIS_MACHINE_NODE_ID.to_owned(),
+                                from_side: centre_side,
+                                to_id: machine.fingerprint.clone(),
+                                to_side: peer_side,
+                                edge_id: format!("agg:out:{}:{}", out.fingerprint, out.alias),
+                                tone: PortTone::Neutral,
+                                style: EdgeStyle::Straight,
+                                label,
+                            });
+                        } else {
+                            for conn in deferred_others {
+                                push_outgoing_connection_edges(
+                                    &mut pending_edges,
+                                    snapshot,
+                                    out,
                                     conn,
-                                    backup.kind,
-                                    backup.relay_leg_labels(&conn.connection_id),
+                                    centre_side,
+                                    peer_side,
+                                    any_relay_edge,
                                     true,
-                                    false,
-                                );
-                                add_graph_edge(
-                                    &mut graph,
-                                    &mut centre_node,
-                                    relay,
-                                    format!(
-                                        "backup-leg:local:out:{}:{}:{}:{}",
-                                        out.fingerprint,
-                                        out.alias,
-                                        conn.connection_id,
-                                        backup.path_id
-                                    ),
-                                    (centre_side, b_offset),
-                                    (PortSide::Bottom, r_off),
-                                    b_tone,
-                                    EdgeStyle::Bezier,
-                                    local_lbl,
-                                );
-                                add_graph_edge(
-                                    &mut graph,
-                                    relay,
-                                    &mut node,
-                                    format!(
-                                        "backup-leg:far:out:{}:{}:{}:{}",
-                                        out.fingerprint,
-                                        out.alias,
-                                        conn.connection_id,
-                                        backup.path_id
-                                    ),
-                                    (PortSide::Right, r_off),
-                                    (peer_side, b_offset),
-                                    b_tone,
-                                    EdgeStyle::Bezier,
-                                    far_lbl,
-                                );
-                            } else {
-                                add_graph_edge(
-                                    &mut graph,
-                                    &mut centre_node,
-                                    &mut node,
-                                    format!(
-                                        "backup:out:{}:{}:{}:{}",
-                                        out.fingerprint,
-                                        out.alias,
-                                        conn.connection_id,
-                                        backup.path_id
-                                    ),
-                                    (centre_side, b_offset),
-                                    (peer_side, b_offset),
-                                    b_tone,
-                                    EdgeStyle::Bezier,
-                                    format!(
-                                        "{} Backup ready · {} · {}",
-                                        conn.direction.arrow(),
-                                        backup.label(),
-                                        conn.connection_id
-                                    ),
                                 );
                             }
                         }
@@ -4198,174 +4623,128 @@ impl NetworkMapWindow {
 
             for inc in &machine.incoming {
                 if inc.connections.is_empty() {
-                    let offset = lane_offset(lane, total_edges);
-                    lane += 1;
-                    let tone = if inc.access.is_paused() && !inc.connectivity.is_active() {
+                    let base_tone = if inc.access.is_paused() && !inc.connectivity.is_active() {
                         PortTone::Warning
                     } else {
                         inc.connectivity.tone()
                     };
-                    add_graph_edge(
-                        &mut graph,
-                        &mut node,
-                        &mut centre_node,
-                        inc.edge_id(),
-                        (peer_side, offset),
-                        (centre_side, offset),
+                    let tone = if dim_machine {
+                        PortTone::Neutral
+                    } else {
+                        base_tone
+                    };
+                    let style = if inc.connectivity.is_idle() {
+                        EdgeStyle::Step
+                    } else {
+                        EdgeStyle::Straight
+                    };
+                    pending_edges.push(PendingEdge {
+                        from_id: machine.fingerprint.clone(),
+                        from_side: peer_side,
+                        to_id: THIS_MACHINE_NODE_ID.to_owned(),
+                        to_side: centre_side,
+                        edge_id: inc.edge_id(),
                         tone,
-                        EdgeStyle::Straight,
-                        inc.edge_label(),
-                    );
+                        style,
+                        label: inc.edge_label(),
+                    });
                 } else {
-                    for conn in &inc.connections {
-                        let offset = lane_offset(lane, total_edges);
-                        lane += 1;
-                        let tone = connection_tone(conn, inc.access.is_paused());
-                        if let Some(primary) = &conn.primary
-                            && primary.kind.is_relay()
-                            && let Some(relay) = relay_node.as_mut()
-                        {
-                            let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
-                            relay_lane += 1;
-                            let (local_lbl, far_lbl) = relay_edge_leg_labels(
-                                conn,
-                                primary.kind,
-                                primary.relay_leg_labels(&conn.connection_id),
-                                false,
-                                inc.access.is_paused(),
-                            );
-                            add_graph_edge(
-                                &mut graph,
-                                &mut node,
-                                relay,
-                                format!(
-                                    "conn-leg:far:in:{}:{}:{}",
-                                    inc.fingerprint, inc.peer_id, conn.connection_id
-                                ),
-                                (peer_side, offset),
-                                (PortSide::Right, r_off),
-                                tone,
-                                EdgeStyle::Straight,
-                                far_lbl,
-                            );
-                            add_graph_edge(
-                                &mut graph,
-                                relay,
-                                &mut centre_node,
-                                format!(
-                                    "conn-leg:local:in:{}:{}:{}",
-                                    inc.fingerprint, inc.peer_id, conn.connection_id
-                                ),
-                                (PortSide::Bottom, r_off),
-                                (centre_side, offset),
-                                tone,
-                                EdgeStyle::Straight,
-                                local_lbl,
-                            );
-                        } else {
-                            let mut inc_label = connection_edge_label(conn, inc.access.is_paused());
-                            let mut inc_tone = tone;
-                            if let Some(matched) = snapshot.reconciled_match_for_local_connection(
-                                ConnectionDirection::Incoming,
-                                &inc.fingerprint,
-                                &conn.connection_id,
-                            ) && matched.reports_differ()
-                                && let Some(secondary) = matched.secondary_account()
-                            {
-                                inc_label.push_str(&format!(
-                                    " · {}",
-                                    reports_differ_summary(matched.primary_account(), secondary)
-                                ));
-                                inc_tone = PortTone::Warning;
+                    let sel_cid_here = selected_conn.and_then(|(fp, dir, key, cid)| {
+                        (fp == machine.fingerprint
+                            && dir == ConnectionDirection::Incoming
+                            && key == inc.peer_id)
+                            .then_some(cid)
+                    });
+                    let should_aggregate_all = crowded
+                        && !machine_is_selected
+                        && (inc.connections.len() >= 2
+                            || inc
+                                .connections
+                                .iter()
+                                .any(|c| c.ready_backups().next().is_some()));
+
+                    if should_aggregate_all {
+                        let ready_backups: usize = inc
+                            .connections
+                            .iter()
+                            .map(|c| c.ready_backups().count())
+                            .sum();
+                        let label = format_direction_aggregate_label(
+                            "←",
+                            false,
+                            inc.connections.len(),
+                            ready_backups,
+                            None,
+                            inc.access.is_paused(),
+                        );
+                        pending_edges.push(PendingEdge {
+                            from_id: machine.fingerprint.clone(),
+                            from_side: peer_side,
+                            to_id: THIS_MACHINE_NODE_ID.to_owned(),
+                            to_side: centre_side,
+                            edge_id: format!("agg:in:{}:{}", inc.fingerprint, inc.peer_id),
+                            tone: if dim_machine {
+                                PortTone::Neutral
+                            } else {
+                                PortTone::Success
+                            },
+                            style: EdgeStyle::Straight,
+                            label,
+                        });
+                    } else {
+                        let mut deferred_others: Vec<&LiveConnectionRecord> = Vec::new();
+                        for conn in &inc.connections {
+                            let is_sel_conn = sel_cid_here == Some(conn.connection_id.as_str());
+                            if crowded && sel_cid_here.is_some() && !is_sel_conn {
+                                deferred_others.push(conn);
+                                continue;
                             }
-                            add_graph_edge(
-                                &mut graph,
-                                &mut node,
-                                &mut centre_node,
-                                format!(
-                                    "conn:in:{}:{}:{}",
-                                    inc.fingerprint, inc.peer_id, conn.connection_id
-                                ),
-                                (peer_side, offset),
-                                (centre_side, offset),
-                                inc_tone,
-                                EdgeStyle::Straight,
-                                inc_label,
+                            let dim_edge = dim_machine || (sel_cid_here.is_some() && !is_sel_conn);
+                            push_incoming_connection_edges(
+                                &mut pending_edges,
+                                snapshot,
+                                inc,
+                                conn,
+                                centre_side,
+                                peer_side,
+                                any_relay_edge,
+                                dim_edge,
                             );
                         }
-
-                        for backup in conn.ready_backups() {
-                            let b_offset = lane_offset(lane, total_edges);
-                            lane += 1;
-                            let b_tone = PortTone::Info;
-                            if backup.kind.is_relay()
-                                && let Some(relay) = relay_node.as_mut()
-                            {
-                                let r_off = lane_offset(relay_lane, (relay_lane + 2).max(2));
-                                relay_lane += 1;
-                                let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                        if deferred_others.len() >= 2 {
+                            let other_backups: usize = deferred_others
+                                .iter()
+                                .map(|c| c.ready_backups().count())
+                                .sum();
+                            let label = format_direction_aggregate_label(
+                                "←",
+                                true,
+                                deferred_others.len(),
+                                other_backups,
+                                None,
+                                inc.access.is_paused(),
+                            );
+                            pending_edges.push(PendingEdge {
+                                from_id: machine.fingerprint.clone(),
+                                from_side: peer_side,
+                                to_id: THIS_MACHINE_NODE_ID.to_owned(),
+                                to_side: centre_side,
+                                edge_id: format!("agg:in:{}:{}", inc.fingerprint, inc.peer_id),
+                                tone: PortTone::Neutral,
+                                style: EdgeStyle::Straight,
+                                label,
+                            });
+                        } else {
+                            for conn in deferred_others {
+                                push_incoming_connection_edges(
+                                    &mut pending_edges,
+                                    snapshot,
+                                    inc,
                                     conn,
-                                    backup.kind,
-                                    backup.relay_leg_labels(&conn.connection_id),
+                                    centre_side,
+                                    peer_side,
+                                    any_relay_edge,
                                     true,
-                                    false,
-                                );
-                                add_graph_edge(
-                                    &mut graph,
-                                    &mut node,
-                                    relay,
-                                    format!(
-                                        "backup-leg:far:in:{}:{}:{}:{}",
-                                        inc.fingerprint,
-                                        inc.peer_id,
-                                        conn.connection_id,
-                                        backup.path_id
-                                    ),
-                                    (peer_side, b_offset),
-                                    (PortSide::Right, r_off),
-                                    b_tone,
-                                    EdgeStyle::Bezier,
-                                    far_lbl,
-                                );
-                                add_graph_edge(
-                                    &mut graph,
-                                    relay,
-                                    &mut centre_node,
-                                    format!(
-                                        "backup-leg:local:in:{}:{}:{}:{}",
-                                        inc.fingerprint,
-                                        inc.peer_id,
-                                        conn.connection_id,
-                                        backup.path_id
-                                    ),
-                                    (PortSide::Bottom, r_off),
-                                    (centre_side, b_offset),
-                                    b_tone,
-                                    EdgeStyle::Bezier,
-                                    local_lbl,
-                                );
-                            } else {
-                                add_graph_edge(
-                                    &mut graph,
-                                    &mut node,
-                                    &mut centre_node,
-                                    format!(
-                                        "backup:in:{}:{}:{}:{}",
-                                        inc.fingerprint,
-                                        inc.peer_id,
-                                        conn.connection_id,
-                                        backup.path_id
-                                    ),
-                                    (peer_side, b_offset),
-                                    (centre_side, b_offset),
-                                    b_tone,
-                                    EdgeStyle::Bezier,
-                                    format!(
-                                        "{} Backup ready · {} · {}",
-                                        conn.direction.arrow(),
-                                        backup.label(),
-                                        conn.connection_id
-                                    ),
                                 );
                             }
                         }
@@ -4377,11 +4756,12 @@ impl NetworkMapWindow {
         }
 
         // Add machines discovered through authorised reporting servers on an
-        // outer ring, positioned radially near their primary reporter (`#1295`).
+        // outer ring beyond the outermost local ring, positioned radially near
+        // their primary reporter (`#1295`, `#1284`).
         let visible_discovered: Vec<&DiscoveredMachineNode> = snapshot
             .discovered_machines
             .iter()
-            .filter(|m| m.matches_query(&self.search.text) && m.matches_filter(self.filter))
+            .filter(|m| self.discovered_machine_visible(m))
             .collect();
 
         let mut node_positions: HashMap<String, [f32; 2]> = HashMap::new();
@@ -4389,10 +4769,15 @@ impl NetworkMapWindow {
             THIS_MACHINE_NODE_ID.to_owned(),
             [-NODE_WIDTH / 2.0, -NODE_HEIGHT / 2.0],
         );
+        if let Some(relay) = &relay_node {
+            node_positions.insert(RELAY_NODE_ID.to_owned(), relay.position);
+        }
         for (id, node) in &machine_nodes {
             node_positions.insert(id.clone(), node.position);
         }
 
+        let outer_rx = (max_local_rx + RING_STEP_X).max(OUTER_RING_RADIUS_X);
+        let outer_ry = (max_local_ry + RING_STEP_Y).max(OUTER_RING_RADIUS_Y);
         let discovered_count = visible_discovered.len().max(1);
         let mut discovered_nodes: Vec<(String, GraphNode)> =
             Vec::with_capacity(visible_discovered.len());
@@ -4405,7 +4790,6 @@ impl NetworkMapWindow {
             let base_angle = reporter_angle.unwrap_or_else(|| {
                 (index as f32 / discovered_count as f32) * TAU - std::f32::consts::FRAC_PI_2
             });
-            // Fan multiple discovered machines slightly so they never overlap.
             let spread = if visible_discovered.len() > 1 {
                 let centered = index as f32 - (visible_discovered.len() as f32 - 1.0) / 2.0;
                 centered * 0.32
@@ -4414,8 +4798,8 @@ impl NetworkMapWindow {
             };
             let angle = base_angle + spread;
             let default_pos = [
-                angle.cos() * OUTER_RING_RADIUS_X - NODE_WIDTH / 2.0,
-                angle.sin() * OUTER_RING_RADIUS_Y - NODE_HEIGHT / 2.0,
+                angle.cos() * outer_rx - NODE_WIDTH / 2.0,
+                angle.sin() * outer_ry - NODE_HEIGHT / 2.0,
             ];
             let pos = self
                 .manual_positions
@@ -4435,10 +4819,11 @@ impl NetworkMapWindow {
             ));
         }
 
-        // Wire edges for visible attributed relationships between nodes present
-        // in the graph (e.g. Studio -> NAS, iPhone -> Studio).
         let mut nodes_by_id: HashMap<String, GraphNode> = HashMap::new();
         nodes_by_id.insert(THIS_MACHINE_NODE_ID.to_owned(), centre_node);
+        if let Some(relay) = relay_node {
+            nodes_by_id.insert(RELAY_NODE_ID.to_owned(), relay);
+        }
         for (id, node) in machine_nodes {
             nodes_by_id.insert(id, node);
         }
@@ -4446,10 +4831,12 @@ impl NetworkMapWindow {
             nodes_by_id.insert(id, node);
         }
 
+        // Wire edges for visible attributed relationships between nodes present
+        // in the graph (e.g. Studio -> NAS, iPhone -> Studio).
         let visible_rels: Vec<&AttributedRelationship> = snapshot
             .reported_relationships
             .iter()
-            .filter(|r| r.matches_query(&self.search.text) && r.matches_filter(self.filter))
+            .filter(|r| self.reported_relationship_visible(r))
             .collect();
         for rel in visible_rels {
             let peer_node_id = if snapshot.this_machine.fingerprint.as_deref()
@@ -4488,9 +4875,7 @@ impl NetworkMapWindow {
                         )
                     })
                     .collect();
-                let conn_count = visible_conns.len();
-                for (idx, conn) in visible_conns.into_iter().enumerate() {
-                    let offset = (idx as f32 + 1.0) / (conn_count as f32 + 1.0);
+                for conn in visible_conns {
                     let edge_id = rel.connection_edge_id(&conn.connection_id);
                     let reconciled = snapshot.reconciled_match_for_reported_connection(
                         &rel.reporter_fingerprint,
@@ -4506,22 +4891,6 @@ impl NetworkMapWindow {
                     } else {
                         PortTone::Success
                     };
-                    if let Some(from_node) = nodes_by_id.get_mut(&from_id) {
-                        from_node.ports.push(
-                            PortSpec::output(edge_id.clone(), "")
-                                .side(from_side)
-                                .offset(offset)
-                                .tone(tone),
-                        );
-                    }
-                    if let Some(to_node) = nodes_by_id.get_mut(&to_id) {
-                        to_node.ports.push(
-                            PortSpec::input(edge_id.clone(), "")
-                                .side(to_side)
-                                .offset(offset)
-                                .tone(tone),
-                        );
-                    }
                     let mut label = match reconciled {
                         Some(ReconciledConnection::Matched {
                             primary_account,
@@ -4550,56 +4919,101 @@ impl NetworkMapWindow {
                     if conn.state == DisclosedConnectionState::Draining {
                         label.push_str(" · Draining");
                     }
-                    let edge = GraphEdge::new(
-                        edge_id.clone(),
-                        PortEndpoint::new(from_id.clone(), edge_id.clone()),
-                        PortEndpoint::new(to_id.clone(), edge_id),
-                    )
-                    .tone(tone)
-                    .style(EdgeStyle::Straight)
-                    .label(label);
-                    graph.add_edge(edge);
+                    pending_edges.push(PendingEdge {
+                        from_id: from_id.clone(),
+                        from_side,
+                        to_id: to_id.clone(),
+                        to_side,
+                        edge_id,
+                        tone,
+                        style: EdgeStyle::Straight,
+                        label,
+                    });
                 }
             } else {
                 let edge_id = rel.edge_id();
                 let tone = rel.tone();
-                if let Some(from_node) = nodes_by_id.get_mut(&from_id) {
-                    from_node.ports.push(
-                        PortSpec::output(edge_id.clone(), "")
-                            .side(from_side)
-                            .offset(0.5)
-                            .tone(tone),
-                    );
-                }
-                if let Some(to_node) = nodes_by_id.get_mut(&to_id) {
-                    to_node.ports.push(
-                        PortSpec::input(edge_id.clone(), "")
-                            .side(to_side)
-                            .offset(0.5)
-                            .tone(tone),
-                    );
-                }
+                let style = if !rel.stale && rel.connectivity == DisclosedConnectivity::Idle {
+                    EdgeStyle::Step
+                } else {
+                    EdgeStyle::Straight
+                };
                 let label = if rel.stale {
                     disclosed_stale_edge_label(&rel.reporter_name)
                 } else {
                     disclosed_edge_label(rel.connectivity, &rel.reporter_name)
                 };
-                let edge = GraphEdge::new(
-                    edge_id.clone(),
-                    PortEndpoint::new(from_id, edge_id.clone()),
-                    PortEndpoint::new(to_id, edge_id),
-                )
-                .tone(tone)
-                .style(EdgeStyle::Straight)
-                .label(label);
-                graph.add_edge(edge);
+                pending_edges.push(PendingEdge {
+                    from_id,
+                    from_side,
+                    to_id,
+                    to_side,
+                    edge_id,
+                    tone,
+                    style,
+                    label,
+                });
             }
+        }
+
+        // Two-pass port distribution per `(node_id, PortSide)` so every edge on
+        // `This machine`, `Shaman relay`, and each machine card gets its own
+        // separate port and lane offset with zero overlap (#1284).
+        let mut side_totals: HashMap<(String, PortSide), usize> = HashMap::new();
+        for pe in &pending_edges {
+            *side_totals
+                .entry((pe.from_id.clone(), pe.from_side))
+                .or_insert(0) += 1;
+            *side_totals
+                .entry((pe.to_id.clone(), pe.to_side))
+                .or_insert(0) += 1;
+        }
+        let mut side_cursors: HashMap<(String, PortSide), usize> = HashMap::new();
+        for pe in pending_edges {
+            let from_key = (pe.from_id.clone(), pe.from_side);
+            let from_idx = *side_cursors.entry(from_key.clone()).or_insert(0);
+            *side_cursors.get_mut(&from_key).unwrap() += 1;
+            let from_total = side_totals[&from_key];
+            let from_offset = lane_offset(from_idx, from_total);
+
+            let to_key = (pe.to_id.clone(), pe.to_side);
+            let to_idx = *side_cursors.entry(to_key.clone()).or_insert(0);
+            *side_cursors.get_mut(&to_key).unwrap() += 1;
+            let to_total = side_totals[&to_key];
+            let to_offset = lane_offset(to_idx, to_total);
+
+            if let Some(from_node) = nodes_by_id.get_mut(&pe.from_id) {
+                from_node.ports.push(
+                    PortSpec::output(pe.edge_id.clone(), "")
+                        .side(pe.from_side)
+                        .offset(from_offset)
+                        .tone(pe.tone),
+                );
+            }
+            if let Some(to_node) = nodes_by_id.get_mut(&pe.to_id) {
+                to_node.ports.push(
+                    PortSpec::input(pe.edge_id.clone(), "")
+                        .side(pe.to_side)
+                        .offset(to_offset)
+                        .tone(pe.tone),
+                );
+            }
+            graph.add_edge(
+                GraphEdge::new(
+                    pe.edge_id.clone(),
+                    PortEndpoint::new(pe.from_id, pe.edge_id.clone()),
+                    PortEndpoint::new(pe.to_id, pe.edge_id),
+                )
+                .tone(pe.tone)
+                .style(pe.style)
+                .label(pe.label),
+            );
         }
 
         if let Some(centre) = nodes_by_id.remove(THIS_MACHINE_NODE_ID) {
             graph.add_node(centre);
         }
-        if let Some(relay) = relay_node {
+        if let Some(relay) = nodes_by_id.remove(RELAY_NODE_ID) {
             graph.add_node(relay);
         }
         for machine in &visible {
@@ -4672,6 +5086,26 @@ impl NetworkMapWindow {
                     direction,
                     pairing_key: pairing_key.to_owned(),
                     connection_id: conn_id.to_owned(),
+                });
+            }
+            return None;
+        }
+        if let Some(rest) = edge_id.strip_prefix("agg:out:") {
+            let (fp, alias) = rest.split_once(':')?;
+            if snapshot.outgoing(fp, alias).is_some() {
+                return Some(MapSelection::Outgoing {
+                    fingerprint: fp.to_owned(),
+                    alias: alias.to_owned(),
+                });
+            }
+            return None;
+        }
+        if let Some(rest) = edge_id.strip_prefix("agg:in:") {
+            let (fp, peer_id) = rest.split_once(':')?;
+            if snapshot.incoming(fp, peer_id).is_some() {
+                return Some(MapSelection::Incoming {
+                    fingerprint: fp.to_owned(),
+                    peer_id: peer_id.to_owned(),
                 });
             }
             return None;
@@ -4751,6 +5185,400 @@ impl NetworkMapWindow {
     }
 }
 
+struct PendingEdge {
+    from_id: String,
+    from_side: PortSide,
+    to_id: String,
+    to_side: PortSide,
+    edge_id: String,
+    tone: PortTone,
+    style: EdgeStyle,
+    label: String,
+}
+
+/// Deterministic, non-overlapping default placement for local paired machines.
+///
+/// Small maps (`<= 8` machines) use a compact single ring around `This machine`.
+/// Larger maps (e.g. 26 or 100 machines) use staggered concentric rings whose
+/// radii and per-ring slot capacities guarantee zero card overlap (`#1284`).
+fn local_machine_default_position(index: usize, total: usize) -> ([f32; 2], f32, f32) {
+    let count = total.max(1);
+    if count <= SMALL_RING_MAX_MACHINES {
+        let angle = (index as f32 / count as f32) * TAU - std::f32::consts::FRAC_PI_2;
+        return (
+            [
+                angle.cos() * RING_RADIUS_X - NODE_WIDTH / 2.0,
+                angle.sin() * RING_RADIUS_Y - NODE_HEIGHT / 2.0,
+            ],
+            RING_RADIUS_X,
+            RING_RADIUS_Y,
+        );
+    }
+
+    let mut remaining = index;
+    let mut ring = 0usize;
+    loop {
+        let rx = CROWDED_RING0_X + ring as f32 * RING_STEP_X;
+        let ry = CROWDED_RING0_Y + ring as f32 * RING_STEP_Y;
+        // Ramanujan's ellipse perimeter approximation.
+        let perimeter =
+            std::f32::consts::PI * (3.0 * (rx + ry) - ((3.0 * rx + ry) * (rx + 3.0 * ry)).sqrt());
+        let cap = (perimeter / RING_ARC_SPACING).floor().max(8.0) as usize;
+        if remaining < cap {
+            let phase = if ring % 2 == 1 {
+                std::f32::consts::PI / cap as f32
+            } else {
+                0.0
+            };
+            let angle = (remaining as f32 / cap as f32) * TAU - std::f32::consts::FRAC_PI_2 + phase;
+            return (
+                [
+                    angle.cos() * rx - NODE_WIDTH / 2.0,
+                    angle.sin() * ry - NODE_HEIGHT / 2.0,
+                ],
+                rx,
+                ry,
+            );
+        }
+        remaining -= cap;
+        ring += 1;
+    }
+}
+
+fn format_direction_aggregate_label(
+    arrow: &str,
+    other: bool,
+    conn_count: usize,
+    ready_backup_count: usize,
+    aggregate_backup: Option<ServingPathKind>,
+    paused: bool,
+) -> String {
+    let conn_word = match (other, conn_count) {
+        (true, 1) => "other connection",
+        (true, _) => "other connections",
+        (false, 1) => "connection",
+        (false, _) => "connections",
+    };
+    let mut parts = vec![format!("{arrow} {conn_count} {conn_word}")];
+    if ready_backup_count > 0 {
+        parts.push(if ready_backup_count == 1 {
+            "1 backup".to_owned()
+        } else {
+            format!("{ready_backup_count} backups")
+        });
+    } else if let Some(backup_kind) = aggregate_backup {
+        parts.push(format!(
+            "Backup: {} (ownership unknown)",
+            backup_kind.label()
+        ));
+    }
+    if paused {
+        parts.push("Paused".to_owned());
+    }
+    parts.join(" · ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_outgoing_connection_edges(
+    pending: &mut Vec<PendingEdge>,
+    snapshot: &NetworkMapSnapshot,
+    out: &OutgoingPairing,
+    conn: &LiveConnectionRecord,
+    centre_side: PortSide,
+    peer_side: PortSide,
+    has_relay_node: bool,
+    dim: bool,
+) {
+    let base_tone = connection_tone(conn, out.access.is_paused());
+    let tone = if dim { PortTone::Neutral } else { base_tone };
+    if let Some(primary) = &conn.primary
+        && primary.kind.is_relay()
+        && has_relay_node
+    {
+        let (local_lbl, far_lbl) = relay_edge_leg_labels(
+            conn,
+            primary.kind,
+            primary.relay_leg_labels(&conn.connection_id),
+            false,
+            out.access.is_paused(),
+        );
+        pending.push(PendingEdge {
+            from_id: THIS_MACHINE_NODE_ID.to_owned(),
+            from_side: centre_side,
+            to_id: RELAY_NODE_ID.to_owned(),
+            to_side: PortSide::Bottom,
+            edge_id: format!(
+                "conn-leg:local:out:{}:{}:{}",
+                out.fingerprint, out.alias, conn.connection_id
+            ),
+            tone,
+            style: EdgeStyle::Straight,
+            label: local_lbl,
+        });
+        pending.push(PendingEdge {
+            from_id: RELAY_NODE_ID.to_owned(),
+            from_side: PortSide::Right,
+            to_id: out.fingerprint.clone(),
+            to_side: peer_side,
+            edge_id: format!(
+                "conn-leg:far:out:{}:{}:{}",
+                out.fingerprint, out.alias, conn.connection_id
+            ),
+            tone,
+            style: EdgeStyle::Straight,
+            label: far_lbl,
+        });
+    } else {
+        let mut label = connection_edge_label(conn, out.access.is_paused());
+        let mut edge_tone = tone;
+        if let Some(ReconciledConnection::Matched {
+            primary_account,
+            secondary_account,
+            ..
+        }) = snapshot.reconciled_match_for_local_connection(
+            ConnectionDirection::Outgoing,
+            &out.fingerprint,
+            &conn.connection_id,
+        ) && snapshot
+            .reconciled_match_for_local_connection(
+                ConnectionDirection::Outgoing,
+                &out.fingerprint,
+                &conn.connection_id,
+            )
+            .is_some_and(ReconciledConnection::reports_differ)
+        {
+            label.push_str(&format!(
+                " · {}",
+                reports_differ_summary(primary_account, secondary_account)
+            ));
+            if !dim {
+                edge_tone = PortTone::Warning;
+            }
+        }
+        pending.push(PendingEdge {
+            from_id: THIS_MACHINE_NODE_ID.to_owned(),
+            from_side: centre_side,
+            to_id: out.fingerprint.clone(),
+            to_side: peer_side,
+            edge_id: format!(
+                "conn:out:{}:{}:{}",
+                out.fingerprint, out.alias, conn.connection_id
+            ),
+            tone: edge_tone,
+            style: EdgeStyle::Straight,
+            label,
+        });
+    }
+
+    for backup in conn.ready_backups() {
+        let b_tone = if dim {
+            PortTone::Neutral
+        } else {
+            PortTone::Info
+        };
+        if backup.kind.is_relay() && has_relay_node {
+            let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                conn,
+                backup.kind,
+                backup.relay_leg_labels(&conn.connection_id),
+                true,
+                false,
+            );
+            pending.push(PendingEdge {
+                from_id: THIS_MACHINE_NODE_ID.to_owned(),
+                from_side: centre_side,
+                to_id: RELAY_NODE_ID.to_owned(),
+                to_side: PortSide::Bottom,
+                edge_id: format!(
+                    "backup-leg:local:out:{}:{}:{}:{}",
+                    out.fingerprint, out.alias, conn.connection_id, backup.path_id
+                ),
+                tone: b_tone,
+                style: EdgeStyle::Bezier,
+                label: local_lbl,
+            });
+            pending.push(PendingEdge {
+                from_id: RELAY_NODE_ID.to_owned(),
+                from_side: PortSide::Right,
+                to_id: out.fingerprint.clone(),
+                to_side: peer_side,
+                edge_id: format!(
+                    "backup-leg:far:out:{}:{}:{}:{}",
+                    out.fingerprint, out.alias, conn.connection_id, backup.path_id
+                ),
+                tone: b_tone,
+                style: EdgeStyle::Bezier,
+                label: far_lbl,
+            });
+        } else {
+            pending.push(PendingEdge {
+                from_id: THIS_MACHINE_NODE_ID.to_owned(),
+                from_side: centre_side,
+                to_id: out.fingerprint.clone(),
+                to_side: peer_side,
+                edge_id: format!(
+                    "backup:out:{}:{}:{}:{}",
+                    out.fingerprint, out.alias, conn.connection_id, backup.path_id
+                ),
+                tone: b_tone,
+                style: EdgeStyle::Bezier,
+                label: format!(
+                    "{} Backup ready · {} · {}",
+                    conn.direction.arrow(),
+                    backup.label(),
+                    conn.connection_id
+                ),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_incoming_connection_edges(
+    pending: &mut Vec<PendingEdge>,
+    snapshot: &NetworkMapSnapshot,
+    inc: &IncomingPairing,
+    conn: &LiveConnectionRecord,
+    centre_side: PortSide,
+    peer_side: PortSide,
+    has_relay_node: bool,
+    dim: bool,
+) {
+    let base_tone = connection_tone(conn, inc.access.is_paused());
+    let tone = if dim { PortTone::Neutral } else { base_tone };
+    if let Some(primary) = &conn.primary
+        && primary.kind.is_relay()
+        && has_relay_node
+    {
+        let (local_lbl, far_lbl) = relay_edge_leg_labels(
+            conn,
+            primary.kind,
+            primary.relay_leg_labels(&conn.connection_id),
+            false,
+            inc.access.is_paused(),
+        );
+        pending.push(PendingEdge {
+            from_id: inc.fingerprint.clone(),
+            from_side: peer_side,
+            to_id: RELAY_NODE_ID.to_owned(),
+            to_side: PortSide::Right,
+            edge_id: format!(
+                "conn-leg:far:in:{}:{}:{}",
+                inc.fingerprint, inc.peer_id, conn.connection_id
+            ),
+            tone,
+            style: EdgeStyle::Straight,
+            label: far_lbl,
+        });
+        pending.push(PendingEdge {
+            from_id: RELAY_NODE_ID.to_owned(),
+            from_side: PortSide::Bottom,
+            to_id: THIS_MACHINE_NODE_ID.to_owned(),
+            to_side: centre_side,
+            edge_id: format!(
+                "conn-leg:local:in:{}:{}:{}",
+                inc.fingerprint, inc.peer_id, conn.connection_id
+            ),
+            tone,
+            style: EdgeStyle::Straight,
+            label: local_lbl,
+        });
+    } else {
+        let mut inc_label = connection_edge_label(conn, inc.access.is_paused());
+        let mut inc_tone = tone;
+        if let Some(matched) = snapshot.reconciled_match_for_local_connection(
+            ConnectionDirection::Incoming,
+            &inc.fingerprint,
+            &conn.connection_id,
+        ) && matched.reports_differ()
+            && let Some(secondary) = matched.secondary_account()
+        {
+            inc_label.push_str(&format!(
+                " · {}",
+                reports_differ_summary(matched.primary_account(), secondary)
+            ));
+            if !dim {
+                inc_tone = PortTone::Warning;
+            }
+        }
+        pending.push(PendingEdge {
+            from_id: inc.fingerprint.clone(),
+            from_side: peer_side,
+            to_id: THIS_MACHINE_NODE_ID.to_owned(),
+            to_side: centre_side,
+            edge_id: format!(
+                "conn:in:{}:{}:{}",
+                inc.fingerprint, inc.peer_id, conn.connection_id
+            ),
+            tone: inc_tone,
+            style: EdgeStyle::Straight,
+            label: inc_label,
+        });
+    }
+
+    for backup in conn.ready_backups() {
+        let b_tone = if dim {
+            PortTone::Neutral
+        } else {
+            PortTone::Info
+        };
+        if backup.kind.is_relay() && has_relay_node {
+            let (local_lbl, far_lbl) = relay_edge_leg_labels(
+                conn,
+                backup.kind,
+                backup.relay_leg_labels(&conn.connection_id),
+                true,
+                false,
+            );
+            pending.push(PendingEdge {
+                from_id: inc.fingerprint.clone(),
+                from_side: peer_side,
+                to_id: RELAY_NODE_ID.to_owned(),
+                to_side: PortSide::Right,
+                edge_id: format!(
+                    "backup-leg:far:in:{}:{}:{}:{}",
+                    inc.fingerprint, inc.peer_id, conn.connection_id, backup.path_id
+                ),
+                tone: b_tone,
+                style: EdgeStyle::Bezier,
+                label: far_lbl,
+            });
+            pending.push(PendingEdge {
+                from_id: RELAY_NODE_ID.to_owned(),
+                from_side: PortSide::Bottom,
+                to_id: THIS_MACHINE_NODE_ID.to_owned(),
+                to_side: centre_side,
+                edge_id: format!(
+                    "backup-leg:local:in:{}:{}:{}:{}",
+                    inc.fingerprint, inc.peer_id, conn.connection_id, backup.path_id
+                ),
+                tone: b_tone,
+                style: EdgeStyle::Bezier,
+                label: local_lbl,
+            });
+        } else {
+            pending.push(PendingEdge {
+                from_id: inc.fingerprint.clone(),
+                from_side: peer_side,
+                to_id: THIS_MACHINE_NODE_ID.to_owned(),
+                to_side: centre_side,
+                edge_id: format!(
+                    "backup:in:{}:{}:{}:{}",
+                    inc.fingerprint, inc.peer_id, conn.connection_id, backup.path_id
+                ),
+                tone: b_tone,
+                style: EdgeStyle::Bezier,
+                label: format!(
+                    "{} Backup ready · {} · {}",
+                    conn.direction.arrow(),
+                    backup.label(),
+                    conn.connection_id
+                ),
+            });
+        }
+    }
+}
+
 fn sides_for_vector(dx: f32, dy: f32) -> (PortSide, PortSide) {
     if dx.abs() >= dy.abs() {
         if dx >= 0.0 {
@@ -4774,40 +5602,131 @@ fn lane_offset(lane: usize, total: usize) -> f32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_graph_edge(
-    graph: &mut NodeGraphState,
-    from_node: &mut GraphNode,
-    to_node: &mut GraphNode,
-    edge_id: String,
-    (from_side, from_offset): (PortSide, f32),
-    (to_side, to_offset): (PortSide, f32),
-    tone: PortTone,
-    style: EdgeStyle,
-    label: String,
-) {
-    from_node.ports.push(
-        PortSpec::output(edge_id.clone(), "")
-            .side(from_side)
-            .offset(from_offset)
-            .tone(tone),
+/// Structured screen-reader label for a machine in the synchronised list (`#1253`, `#1284`).
+pub(crate) fn spoken_machine_label(machine: &MachineNode) -> String {
+    let mut sentences = vec![format!("{}.", machine.primary_name)];
+    sentences.push(format!("{}.", machine.subtitle()));
+    if !machine.outgoing.is_empty() {
+        let conn_count: usize = machine.outgoing.iter().map(|o| o.connections.len()).sum();
+        if conn_count > 0 {
+            sentences.push(if conn_count == 1 {
+                "1 outgoing connection.".to_owned()
+            } else {
+                format!("{conn_count} outgoing connections.")
+            });
+        } else {
+            sentences.push(format!("{} outgoing pairing.", machine.outgoing.len()));
+        }
+    }
+    if !machine.incoming.is_empty() {
+        let conn_count: usize = machine.incoming.iter().map(|i| i.connections.len()).sum();
+        if conn_count > 0 {
+            sentences.push(if conn_count == 1 {
+                "1 incoming connection.".to_owned()
+            } else {
+                format!("{conn_count} incoming connections.")
+            });
+        } else {
+            sentences.push(format!("{} incoming pairing.", machine.incoming.len()));
+        }
+    }
+    sentences.join(" ")
+}
+
+/// Structured screen-reader label for an outgoing pairing row (`#1253`, `#1284`).
+pub(crate) fn spoken_outgoing_label(out: &OutgoingPairing) -> String {
+    let mut parts = vec![format!("This machine to {}.", out.alias)];
+    parts.push(format!("{}.", out.connectivity.short_label()));
+    if let Some(backup) = out.aggregate_backup {
+        parts.push(format!(
+            "Validated {} backup, ownership unknown.",
+            backup.label()
+        ));
+    }
+    if out.access.is_paused() {
+        parts.push("Access paused.".to_owned());
+    }
+    parts.join(" ")
+}
+
+/// Structured screen-reader label for an incoming pairing row (`#1253`, `#1284`).
+pub(crate) fn spoken_incoming_label(inc: &IncomingPairing) -> String {
+    let mut parts = vec![format!("{} to this machine.", inc.name)];
+    parts.push(format!("{}.", inc.connectivity.short_label()));
+    if inc.access.is_paused() {
+        parts.push("Access paused.".to_owned());
+    }
+    parts.join(" ")
+}
+
+/// Structured screen-reader label for a live connection row (`#1253`, `#1284`),
+/// e.g. `"This machine to Studio. Connection A. Direct QUIC, 14 milliseconds. Validated Shaman relay backup, 52 milliseconds."`.
+pub(crate) fn spoken_connection_label(
+    peer_name: &str,
+    conn: &LiveConnectionRecord,
+    paused: bool,
+) -> String {
+    let endpoints = match conn.direction {
+        ConnectionDirection::Outgoing => format!("This machine to {peer_name}."),
+        ConnectionDirection::Incoming => format!("{peer_name} to this machine."),
+    };
+    let mut parts = vec![endpoints, format!("Connection {}.", conn.connection_id)];
+    if let Some(primary) = &conn.primary {
+        let mut primary_sentence = primary.kind.label().to_owned();
+        if let PathLatencyReading::Measured { smoothed_ms, .. } = primary.latency {
+            primary_sentence.push_str(&format!(", {smoothed_ms} milliseconds"));
+        }
+        primary_sentence.push('.');
+        parts.push(primary_sentence);
+        if let Some(ts_match) = &primary.tailscale_match {
+            parts.push(format!("{}.", ts_match.tag_label()));
+        }
+        if let Some((local_leg, far_leg)) = primary.relay_leg_labels(&conn.connection_id) {
+            parts.push(format!("{local_leg}. {far_leg}."));
+        }
+    } else {
+        parts.push("Active path unknown.".to_owned());
+    }
+    let mut had_ready_backup = false;
+    for backup in conn.ready_backups() {
+        had_ready_backup = true;
+        let mut bk = format!("Validated {} backup", backup.kind.label());
+        if let PathLatencyReading::Measured { smoothed_ms, .. } = backup.latency {
+            bk.push_str(&format!(", {smoothed_ms} milliseconds"));
+        }
+        bk.push('.');
+        parts.push(bk);
+    }
+    if !had_ready_backup && conn.backup_evidence != BackupEvidence::Complete {
+        parts.push("Backup unknown.".to_owned());
+    }
+    if !conn.missing_evidence.is_empty() {
+        let missing = conn
+            .missing_evidence
+            .iter()
+            .map(|m| m.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("{missing}."));
+    }
+    if paused {
+        parts.push("Access paused.".to_owned());
+    }
+    parts.join(" ")
+}
+
+/// Structured screen-reader label for an individually reachable validated backup row (`#1253`, `#1284`).
+pub(crate) fn spoken_backup_label(conn_id: &str, backup: &BackupPathObservation) -> String {
+    let mut sentence = format!(
+        "Validated {} backup for connection {}. Ready",
+        backup.kind.label(),
+        conn_id
     );
-    to_node.ports.push(
-        PortSpec::input(edge_id.clone(), "")
-            .side(to_side)
-            .offset(to_offset)
-            .tone(tone),
-    );
-    graph.add_edge(
-        GraphEdge::new(
-            edge_id.clone(),
-            PortEndpoint::new(from_node.id.clone(), edge_id.clone()),
-            PortEndpoint::new(to_node.id.clone(), edge_id),
-        )
-        .tone(tone)
-        .style(style)
-        .label(label),
-    );
+    if let PathLatencyReading::Measured { smoothed_ms, .. } = backup.latency {
+        sentence.push_str(&format!(", {smoothed_ms} milliseconds"));
+    }
+    sentence.push('.');
+    sentence
 }
 
 fn relay_edge_leg_labels(
