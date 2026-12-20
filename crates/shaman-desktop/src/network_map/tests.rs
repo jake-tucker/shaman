@@ -377,7 +377,10 @@ fn groups_by_full_identity_keeps_opposite_directions_independent_and_distinguish
     );
     assert_eq!(
         studio.outgoing[0].access,
-        AccessStanding::Allowed(operate_grant().summary())
+        AccessStanding::Allowed {
+            summary: operate_grant().summary(),
+            redacted: shaman_client_model::connectivity::RedactedAccessCategory::Allowed,
+        }
     );
     // Incoming direction is independent: Connected AND Paused simultaneously.
     assert_eq!(
@@ -2021,11 +2024,16 @@ fn inferred_ethernet_wifi_group_explains_evidence_in_graph_list_inspector_and_re
         }
     );
 
-    // Graph strip marks the group as inferred; inspector explains all three tests and uncertainty.
+    // Graph strip marks the group as inferred using safe kinds (raw interface names stay hidden);
+    // inspector explains all three tests and uncertainty.
     let strip_text = collect_all_text(&rt, view::MAP_DISCOVERY_GROUPS_KEY);
     assert!(
-        strip_text.contains("Inferred (en0 + en1)"),
+        strip_text.contains("Inferred (Ethernet + Wi-Fi)"),
         "strip: {strip_text}"
+    );
+    assert!(
+        !strip_text.contains("en0") && !strip_text.contains("en1"),
+        "raw interface names must stay hidden in discovery strip before reveal: {strip_text}"
     );
     press(&mut rt, &view::graph_group_key("lan-inferred:1:4:9"));
     let inspector_text = collect_all_text(&rt, view::MAP_INSPECTOR_KEY);
@@ -2157,15 +2165,17 @@ fn inferred_group_splits_on_expiry_contradiction_and_roam_preserving_selection_a
     });
     rt.frame(1.0 / 60.0);
 
-    // Conflicting "Office" names stay separate and are disambiguated.
+    // Conflicting "Office" names stay separate and are disambiguated without leaking raw OS names.
     let snap = rt.state.network_map.snapshot();
     assert_eq!(snap.discovery_groups.len(), 2);
     let inferred = snap.discovery_group("lan-inferred:1:4:9").unwrap();
     assert!(inferred.has_duplicate_label);
-    assert!(inferred.display_label.contains("en0 + en1"));
+    assert!(inferred.display_label.contains("Ethernet + Wi-Fi"));
+    assert!(!inferred.display_label.contains("en0"));
     let separate = snap.discovery_group("lan:1:12").unwrap();
     assert!(separate.has_duplicate_label);
-    assert!(separate.display_label.contains("en2"));
+    assert!(separate.display_label.contains("Wi-Fi"));
+    assert!(!separate.display_label.contains("en2"));
 
     // Select the inferred group and give it a local custom label.
     press(&mut rt, &view::graph_group_key("lan-inferred:1:4:9"));
@@ -5339,7 +5349,7 @@ fn copy_diagnostics_uses_redacted_allowlist_even_after_reveal() {
     assert!(copied.contains("0.5%"), "{copied}");
     assert!(copied.contains("Local leg: UDP"), "{copied}");
     assert!(copied.contains("Far leg: WebSocket"), "{copied}");
-    assert!(copied.contains("connection-1"), "{copied}");
+    assert!(copied.contains("Connection conn-1 (live)"), "{copied}");
     assert!(copied.contains("Stale check"), "{copied}");
     assert!(copied.contains("UDP didn't answer"), "{copied}");
     assert!(copied.contains("Direct attempt"), "{copied}");
@@ -5363,5 +5373,465 @@ fn copy_diagnostics_uses_redacted_allowlist_even_after_reveal() {
             !copied.contains(forbidden),
             "Copy diagnostics leaked forbidden token {forbidden:?} after reveal:\n{copied}"
         );
+    }
+}
+
+#[test]
+fn discovery_group_hides_raw_interface_name_and_index_until_revealed() {
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    crate::testing::pose(&mut rt, "network-map-discovery");
+
+    // 1. Default unrevealed state: raw OS interface names (`en0`, `en1`) and indexes (`index 4`)
+    //    must NOT appear in the graph strip, list cards, or discovery-group inspector.
+    let strip_text = collect_all_text(&rt, view::MAP_DISCOVERY_GROUPS_KEY);
+    let inspector_text = collect_all_text(&rt, view::MAP_INSPECTOR_KEY);
+    for hidden in ["en0", "en1", "index 4", "index 9"] {
+        assert!(
+            !strip_text.contains(hidden),
+            "raw interface detail {hidden:?} must not appear in graph strip:\n{strip_text}"
+        );
+        assert!(
+            !inspector_text.contains(hidden),
+            "raw interface detail {hidden:?} must not appear in inspector before reveal:\n{inspector_text}"
+        );
+    }
+    assert!(
+        inspector_text.contains("Interface names and indexes are hidden until revealed."),
+        "inspector must explain hidden interface details: {inspector_text}"
+    );
+
+    // 2. Also verify a discovery group with NO description/Wi-Fi falls back to "Local network 1",
+    //    never raw OS interface name `eth0`.
+    let fallback_group = shaman_protocol::LocalDiscoveryInterfaceGroup {
+        interface_index: 17,
+        interface_name: "eth0".to_owned(),
+        interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+        interface_description: None,
+        wifi_name: None,
+        browse_generation: 2,
+        continuity_generation: 1,
+        freshest_age_ms: 2_000,
+        associations: vec![LocalDiscoveryAssociation {
+            fingerprint: STUDIO_FP.to_owned(),
+            remote_name: "Studio".to_owned(),
+            age_ms: 2_000,
+            expires_in_ms: 58_000,
+        }],
+    };
+    rt.update(|w, _| {
+        w.settings
+            .serving
+            .set_local_discovery_for_test(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 2,
+                groups: vec![fallback_group],
+                ..LocalDiscoverySnapshot::default()
+            });
+        w.reconcile_network_map();
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::DiscoveryGroup {
+                    group_id: "lan:1:17".to_owned(),
+                },
+                &snap,
+            );
+    });
+    rt.frame(1.0 / 60.0);
+    let fallback_inspector = collect_all_text(&rt, view::MAP_INSPECTOR_KEY);
+    assert!(
+        fallback_inspector.contains("Local network 1"),
+        "missing description must use safe fallback label: {fallback_inspector}"
+    );
+    assert!(
+        !fallback_inspector.contains("eth0") && !fallback_inspector.contains("index 17"),
+        "raw eth0/index 17 must stay hidden before reveal: {fallback_inspector}"
+    );
+
+    // 3. Press "Show network details": raw interface name and index appear on demand.
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    let revealed_text = collect_all_text(&rt, view::MAP_NETWORK_DETAILS_PANEL_KEY);
+    assert!(
+        revealed_text.contains("eth0") && revealed_text.contains("index 17"),
+        "revealed discovery group must show interface name and index: {revealed_text}"
+    );
+
+    // 4. Leaving inspection (focus lost) hides and releases them again.
+    rt.window_focus(false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(view::MAP_NETWORK_DETAILS_PANEL_KEY).is_none());
+}
+
+#[test]
+fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unavailable() {
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let copied_log = opened.recorded.copied;
+    let _asks = running(&mut rt);
+
+    let remote = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(PeerGrantPreset::Full.grant()),
+    );
+    land(
+        &mut rt,
+        server(ManagedEvent::OwnFingerprint(OWN_FP.to_owned())),
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+    land(&mut rt, server(ManagedEvent::Peers(Vec::new())));
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 1,
+            connections: Vec::new(),
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                last_check_age_ms: None,
+                ..Default::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+        w.pose_network_map(
+            MapSelection::Outgoing {
+                fingerprint: STUDIO_FP.to_owned(),
+                alias: "Studio".to_owned(),
+            },
+            MapPresentation::Graph,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 1. Complete an explicit check -> inspector shows "Reachable".
+    rt.update(|w, _| {
+        w.check_remote_connectivity("Studio");
+        w.land_remote_connectivity_checked(
+            "Studio".to_owned(),
+            Ok(shaman_protocol::RemoteHealth {
+                protocol_version: Some(shaman_protocol::PROTOCOL_VERSION),
+                status: RemoteStatus::Available,
+                unreachable: None,
+                host: None,
+                wrong_pin: false,
+            }),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let fresh_check = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
+    assert!(fresh_check.contains("Reachable"), "{fresh_check}");
+
+    // 2. Server invalidates check age on wake / network roam (`last_check_age_ms: None`):
+    //    cached "Reachable" observation MUST be withdrawn immediately.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 2,
+            connections: Vec::new(),
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                last_check_age_ms: None,
+                ..Default::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let post_roam_check = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
+    assert!(
+        post_roam_check.contains("Not checked") && !post_roam_check.contains("Reachable"),
+        "cached check must be withdrawn when server clears last_check_age_ms on roam/wake: {post_roam_check}"
+    );
+
+    // 3. Stream loss marks evidence stale: inspector and copied diagnostics must report
+    //    Unavailable / Unknown rather than "none" or "No attempts in progress.".
+    rt.update(|w, _| {
+        w.land_local_connectivity_stream_lost();
+    });
+    rt.frame(1.0 / 60.0);
+    let stale_inspector = collect_all_text(&rt, view::MAP_INSPECTOR_KEY);
+    assert!(
+        stale_inspector.contains("Live path evidence unavailable (stale)."),
+        "{stale_inspector}"
+    );
+    assert!(
+        stale_inspector.contains("Attempts unknown (evidence stale)."),
+        "{stale_inspector}"
+    );
+    assert!(
+        stale_inspector.contains("Recovery status unknown (evidence stale)."),
+        "{stale_inspector}"
+    );
+    assert!(
+        !stale_inspector.contains("No attempts in progress."),
+        "{stale_inspector}"
+    );
+
+    press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
+    let stale_copy = copied_log
+        .borrow()
+        .last()
+        .cloned()
+        .expect("stale diagnostics copy written");
+    assert!(
+        stale_copy.contains("Live paths: Unavailable (evidence stale)"),
+        "{stale_copy}"
+    );
+    assert!(
+        stale_copy.contains("Attempts: Unknown (evidence stale)"),
+        "{stale_copy}"
+    );
+    assert!(
+        stale_copy.contains("Recovery: Unknown (evidence stale)"),
+        "{stale_copy}"
+    );
+    assert!(!stale_copy.contains("Live paths: none"), "{stale_copy}");
+    assert!(!stale_copy.contains("Attempts: none"), "{stale_copy}");
+    assert!(!stale_copy.contains("Recovery: none"), "{stale_copy}");
+}
+
+#[test]
+fn copied_diagnostics_aligns_connection_slot_distinguishes_quic_loss_and_classifies_custom_read_only_grant()
+ {
+    use shaman_protocol::{
+        ConnectivityTransitionKind, PathLatencyReading, PathLossReading, PeerCapability,
+        RedactedHistoryEntry,
+    };
+
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let copied_log = opened.recorded.copied;
+    let _asks = running(&mut rt);
+
+    // Custom read-only grant (SessionsRead + NetworkRead): not a preset named "Observe".
+    let custom_ro = PeerGrant::new(
+        [PeerCapability::SessionsRead, PeerCapability::NetworkRead],
+        PostureCeiling::Routine,
+    );
+    let remote = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(custom_ro),
+    );
+    land(
+        &mut rt,
+        server(ManagedEvent::OwnFingerprint(OWN_FP.to_owned())),
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+    land(&mut rt, server(ManagedEvent::Peers(Vec::new())));
+
+    let mut quic_path = PathInstance::new("p-quic-2", ServingPathKind::DirectQuic);
+    quic_path.latency = PathLatencyReading::Measured {
+        smoothed_ms: 19,
+        sample_age_ms: 1_000,
+    };
+    quic_path.loss = PathLossReading::Unavailable;
+
+    let mut h2_path = PathInstance::new("p-h2-1", ServingPathKind::DirectTcp);
+    h2_path.latency = PathLatencyReading::Unavailable;
+    h2_path.loss = PathLossReading::Unavailable;
+
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 1,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-1".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(h2_path),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+                LiveConnectionRecord {
+                    connection_id: "conn-out-2".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(quic_path),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+            ],
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                history: vec![RedactedHistoryEntry {
+                    sequence: 2,
+                    remote_slot: 1,
+                    connection_id: Some("conn-out-2".to_owned()),
+                    connection_slot: Some(2),
+                    direction: Some(ConnectionDirection::Outgoing),
+                    transition: ConnectivityTransitionKind::Connected,
+                    path: Some(ServingPathKind::DirectQuic),
+                    repeat_count: 1,
+                    elapsed_ms: 5_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+        w.pose_network_map(
+            MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "conn-out-2".to_owned(),
+            },
+            MapPresentation::Graph,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 1. Inspecting 2nd QUIC connection: slot aligns as conn-2, custom grant is Read-only,
+    //    and QUIC PathLossReading::Unavailable says "currently unavailable on this QUIC path"
+    //    (NOT "unsupported on this transport").
+    press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
+    let quic_copy = copied_log.borrow().last().cloned().unwrap();
+    assert!(
+        quic_copy.contains("Access: Read-only"),
+        "custom read-only grant must classify as Read-only: {quic_copy}"
+    );
+    assert!(
+        quic_copy.contains("Connection conn-2 (live): Direct · QUIC"),
+        "2nd connection ref must match history slot conn-2: {quic_copy}"
+    );
+    assert!(
+        quic_copy.contains("remote-1 · conn-2 · Connected"),
+        "{quic_copy}"
+    );
+    assert!(
+        quic_copy.contains("Estimated packet loss is currently unavailable on this QUIC path."),
+        "QUIC unavailable loss must not be called unsupported: {quic_copy}"
+    );
+    assert!(
+        !quic_copy.contains("unsupported on this transport"),
+        "QUIC path must not claim loss is unsupported: {quic_copy}"
+    );
+
+    // 2. Inspecting 1st HTTP/2 connection: transport genuinely does not support loss/RTT.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::Connection {
+                    fingerprint: STUDIO_FP.to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    pairing_key: "Studio".to_owned(),
+                    connection_id: "conn-out-1".to_owned(),
+                },
+                &snap,
+            );
+    });
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
+    let h2_copy = copied_log.borrow().last().cloned().unwrap();
+    assert!(
+        h2_copy.contains("Estimated packet loss is unsupported on this transport."),
+        "HTTP/2 path should explain unsupported loss: {h2_copy}"
+    );
+}
+
+#[test]
+fn network_map_logs_history_and_diagnostics_copy_redact_identifiers_credentials_and_raw_errors() {
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Id, Metadata, Subscriber, span};
+
+    #[derive(Clone, Default)]
+    struct CapturingSubscriber {
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct StringVisitor(String);
+    impl Visit for StringVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(&mut self.0, "{}={:?} ", field.name(), value);
+        }
+    }
+
+    impl Subscriber for CapturingSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &span::Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _span: &Id, _values: &span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut visitor = StringVisitor(String::new());
+            event.record(&mut visitor);
+            self.lines.lock().unwrap().push(visitor.0);
+        }
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+    }
+
+    let subscriber = CapturingSubscriber::default();
+    let captured = subscriber.lines.clone();
+
+    let copied = tracing::subscriber::with_default(subscriber, || {
+        let opened = Opening::new().open();
+        let mut rt = opened.rt;
+        let copied_log = opened.recorded.copied;
+        crate::testing::pose(&mut rt, "network-map-evidence-revealed");
+
+        // Trigger an explicit connectivity check failure carrying sensitive tokens/IPs/raw errors.
+        rt.update(|w, _| {
+            w.check_remote_connectivity("Studio");
+            w.land_remote_connectivity_checked(
+                "Studio".to_owned(),
+                Err(crate::run::own::ProviderFailure {
+                    kind: None,
+                    message:
+                        "TLS dial error to studio.secret.lan (192.168.1.40:7443) bearer=sk-log-secret"
+                            .to_owned(),
+                }),
+            );
+        });
+        rt.frame(1.0 / 60.0);
+
+        press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
+        copied_log.borrow().last().cloned().unwrap()
+    });
+
+    let logs = captured.lock().unwrap().join("\n");
+    for (surface, content) in [
+        ("logs", logs.as_str()),
+        ("copied diagnostics", copied.as_str()),
+    ] {
+        for forbidden in [
+            "Studio",
+            "aaaa1111",
+            "192.168.1.40",
+            "studio.secret.lan",
+            "relay.shaman.example",
+            "en0",
+            "sk-log-secret",
+            "TLS dial error",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "{surface} leaked forbidden token {forbidden:?}:\n{content}"
+            );
+        }
     }
 }

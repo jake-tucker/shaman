@@ -34,7 +34,8 @@ use shaman_protocol::{
     BackupEvidence, ConnectionDirection, ConnectionWorkState, DisclosedConnection,
     DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, LiveConnectionRecord,
     LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerCapability,
+    PeerGrant,
     RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
     RemoteDiagnosticReason, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
     ServingPathKind, SessionTimestamp, TrafficRateReading, TrafficRateSampler, Way,
@@ -99,8 +100,12 @@ impl EvidenceStanding {
 pub(crate) enum AccessStanding {
     /// Access is paused; can coexist with an open connection.
     Paused,
-    /// Access is granted with a known preset or custom summary.
-    Allowed(String),
+    /// Access is granted with a known preset or custom summary and a
+    /// capability-derived redacted category (`#1283`).
+    Allowed {
+        summary: String,
+        redacted: RedactedAccessCategory,
+    },
     /// No grant statement is available (e.g. older peer/remote or unknown).
     Unknown,
 }
@@ -113,33 +118,51 @@ impl AccessStanding {
     pub(crate) fn label(&self) -> &str {
         match self {
             Self::Paused => "Access paused",
-            Self::Allowed(words) => words.as_str(),
+            Self::Allowed { summary, .. } => summary.as_str(),
             Self::Unknown => "Access unknown",
         }
     }
 
-    pub(crate) fn redacted_category(&self) -> RedactedAccessCategory {
+    pub(crate) const fn redacted_category(&self) -> RedactedAccessCategory {
         match self {
             Self::Paused => RedactedAccessCategory::Paused,
+            Self::Allowed { redacted, .. } => *redacted,
             Self::Unknown => RedactedAccessCategory::Unknown,
-            Self::Allowed(words) => {
-                if words.to_ascii_lowercase().contains("observe")
-                    || words.to_ascii_lowercase().contains("read")
-                {
-                    RedactedAccessCategory::ReadOnly
-                } else {
-                    RedactedAccessCategory::Allowed
-                }
-            }
         }
     }
+}
+
+fn is_read_only_capability(cap: PeerCapability) -> bool {
+    matches!(
+        cap,
+        PeerCapability::SessionsRead
+            | PeerCapability::FilesystemRead
+            | PeerCapability::UsageRead
+            | PeerCapability::ForgeRead
+            | PeerCapability::NetworkRead
+    )
 }
 
 fn access_from_grant(grant: Option<PeerGrant>) -> AccessStanding {
     match grant {
         None => AccessStanding::Unknown,
         Some(grant) if grant.capabilities().is_empty() => AccessStanding::Paused,
-        Some(grant) => AccessStanding::Allowed(grant.summary()),
+        Some(grant) => {
+            let redacted = if grant
+                .capabilities()
+                .iter()
+                .copied()
+                .all(is_read_only_capability)
+            {
+                RedactedAccessCategory::ReadOnly
+            } else {
+                RedactedAccessCategory::Allowed
+            };
+            AccessStanding::Allowed {
+                summary: grant.summary(),
+                redacted,
+            }
+        }
     }
 }
 
@@ -488,6 +511,30 @@ impl DiscoveryGroupNode {
                 .join(" + ")
         } else {
             self.interface_name.clone()
+        }
+    }
+
+    /// Safe non-identifying interface summary using transport/adapter kinds
+    /// only (never raw OS interface names like `en0` or interface indexes;
+    /// `#1283`).
+    pub(crate) fn redacted_interface_summary(&self) -> String {
+        if let Some(inf) = &self.inference {
+            let mut parts: Vec<&str> = Vec::new();
+            for iface in &inf.interfaces {
+                let kind = iface.interface_kind.label();
+                if !parts.contains(&kind) {
+                    parts.push(kind);
+                }
+            }
+            if parts.is_empty() {
+                "Local interfaces".to_owned()
+            } else {
+                parts.join(" + ")
+            }
+        } else if self.interface_kind != LocalDiscoveryInterfaceKind::Unknown {
+            self.interface_kind.label().to_owned()
+        } else {
+            "Local interface".to_owned()
         }
     }
 
@@ -1346,20 +1393,29 @@ impl NetworkMapSnapshot {
                         notes.push("Backup evidence is incomplete on this connection.".to_owned());
                     }
                     if let Some(primary) = &conn.primary {
+                        let is_quic = matches!(
+                            primary.kind,
+                            ServingPathKind::DirectQuic | ServingPathKind::RelayQuic
+                        );
                         if matches!(
                             primary.latency,
                             shaman_protocol::PathLatencyReading::Unavailable
                         ) {
-                            notes.push(
+                            notes.push(if is_quic {
+                                "Round-trip latency is currently unavailable on this QUIC path."
+                                    .to_owned()
+                            } else {
                                 "End-to-end round-trip latency is unsupported on this transport."
-                                    .to_owned(),
-                            );
+                                    .to_owned()
+                            });
                         }
                         if matches!(primary.loss, shaman_protocol::PathLossReading::Unavailable) {
-                            notes.push(
-                                "Estimated packet loss is unsupported on this transport."
-                                    .to_owned(),
-                            );
+                            notes.push(if is_quic {
+                                "Estimated packet loss is currently unavailable on this QUIC path."
+                                    .to_owned()
+                            } else {
+                                "Estimated packet loss is unsupported on this transport.".to_owned()
+                            });
                         }
                     }
                     for missing in &conn.missing_evidence {
@@ -1382,6 +1438,7 @@ impl NetworkMapSnapshot {
         ended: Option<&EndedConnectionRecord>,
     ) -> Option<String> {
         let evidence_limitations = self.evidence_limitations_for(selection, ended);
+        let evidence_stale = self.connectivity_stream_stale || self.evidence.is_unavailable();
         match selection {
             MapSelection::Outgoing { fingerprint, alias } => {
                 let out = self.outgoing(fingerprint, alias)?;
@@ -1390,7 +1447,11 @@ impl NetworkMapSnapshot {
                     .iter()
                     .enumerate()
                     .map(|(idx, record)| RedactedDiagnosticsConnection {
-                        anonymous_ref: format!("connection-{}", idx + 1),
+                        anonymous_ref: anonymous_connection_ref(
+                            &record.connection_id,
+                            &out.history,
+                            idx,
+                        ),
                         record,
                         ended: false,
                     })
@@ -1398,13 +1459,13 @@ impl NetworkMapSnapshot {
                 Some(format_redacted_diagnostics(&RedactedDiagnosticsInput {
                     scope: RedactedDiagnosticsScope::OutgoingPairing,
                     access: out.access.redacted_category(),
+                    evidence_stale,
                     connections,
                     aggregate_backup: out.aggregate_backup,
                     offered_ways: &out.way_categories,
                     attempts: &out.attempts,
                     check_standing: out.check_standing,
-                    udp_suppressed: out.udp_suppressed,
-                    diagnostic_reason: out.diagnostic_reason,
+                    recovery_note: out.diagnostic_note.as_deref(),
                     discovery_standing: self.discovery_standing,
                     evidence_limitations,
                     history: &out.history,
@@ -1420,7 +1481,11 @@ impl NetworkMapSnapshot {
                     .iter()
                     .enumerate()
                     .map(|(idx, record)| RedactedDiagnosticsConnection {
-                        anonymous_ref: format!("connection-{}", idx + 1),
+                        anonymous_ref: anonymous_connection_ref(
+                            &record.connection_id,
+                            &inc.history,
+                            idx,
+                        ),
                         record,
                         ended: false,
                     })
@@ -1428,13 +1493,13 @@ impl NetworkMapSnapshot {
                 Some(format_redacted_diagnostics(&RedactedDiagnosticsInput {
                     scope: RedactedDiagnosticsScope::IncomingPairing,
                     access: inc.access.redacted_category(),
+                    evidence_stale,
                     connections,
                     aggregate_backup: None,
                     offered_ways: &[],
                     attempts: &[],
                     check_standing: ExplicitCheckStanding::NotRun,
-                    udp_suppressed: false,
-                    diagnostic_reason: None,
+                    recovery_note: None,
                     discovery_standing: self.discovery_standing,
                     evidence_limitations,
                     history: &inc.history,
@@ -1456,14 +1521,26 @@ impl NetworkMapSnapshot {
                     (None, Some(c)) => (c, true),
                     (None, None) => return None,
                 };
-                let conn_entry = RedactedDiagnosticsConnection {
-                    anonymous_ref: "connection-1".to_owned(),
-                    record,
-                    ended: is_ended,
-                };
                 match direction {
                     ConnectionDirection::Outgoing => {
                         let out = self.outgoing(fingerprint, pairing_key);
+                        let fallback_idx = out
+                            .and_then(|o| {
+                                o.connections
+                                    .iter()
+                                    .position(|c| c.connection_id == *connection_id)
+                            })
+                            .unwrap_or(0);
+                        let history_slice = out.map(|o| o.history.as_slice()).unwrap_or(&[]);
+                        let conn_entry = RedactedDiagnosticsConnection {
+                            anonymous_ref: anonymous_connection_ref(
+                                &record.connection_id,
+                                history_slice,
+                                fallback_idx,
+                            ),
+                            record,
+                            ended: is_ended,
+                        };
                         let raw_history: Vec<RedactedHistoryEntry> = out
                             .map(|o| {
                                 o.history
@@ -1481,6 +1558,7 @@ impl NetworkMapSnapshot {
                             access: out
                                 .map(|o| o.access.redacted_category())
                                 .unwrap_or(RedactedAccessCategory::Unknown),
+                            evidence_stale,
                             connections: vec![conn_entry],
                             aggregate_backup: out.and_then(|o| o.aggregate_backup),
                             offered_ways: out.map(|o| o.way_categories.as_slice()).unwrap_or(&[]),
@@ -1488,8 +1566,7 @@ impl NetworkMapSnapshot {
                             check_standing: out
                                 .map(|o| o.check_standing)
                                 .unwrap_or(ExplicitCheckStanding::NotRun),
-                            udp_suppressed: out.is_some_and(|o| o.udp_suppressed),
-                            diagnostic_reason: out.and_then(|o| o.diagnostic_reason),
+                            recovery_note: out.and_then(|o| o.diagnostic_note.as_deref()),
                             discovery_standing: self.discovery_standing,
                             evidence_limitations,
                             history: &raw_history,
@@ -1497,6 +1574,23 @@ impl NetworkMapSnapshot {
                     }
                     ConnectionDirection::Incoming => {
                         let inc = self.incoming(fingerprint, pairing_key);
+                        let fallback_idx = inc
+                            .and_then(|i| {
+                                i.connections
+                                    .iter()
+                                    .position(|c| c.connection_id == *connection_id)
+                            })
+                            .unwrap_or(0);
+                        let history_slice = inc.map(|i| i.history.as_slice()).unwrap_or(&[]);
+                        let conn_entry = RedactedDiagnosticsConnection {
+                            anonymous_ref: anonymous_connection_ref(
+                                &record.connection_id,
+                                history_slice,
+                                fallback_idx,
+                            ),
+                            record,
+                            ended: is_ended,
+                        };
                         let raw_history: Vec<RedactedHistoryEntry> = inc
                             .map(|i| {
                                 i.history
@@ -1514,13 +1608,13 @@ impl NetworkMapSnapshot {
                             access: inc
                                 .map(|i| i.access.redacted_category())
                                 .unwrap_or(RedactedAccessCategory::Unknown),
+                            evidence_stale,
                             connections: vec![conn_entry],
                             aggregate_backup: None,
                             offered_ways: &[],
                             attempts: &[],
                             check_standing: ExplicitCheckStanding::NotRun,
-                            udp_suppressed: false,
-                            diagnostic_reason: None,
+                            recovery_note: None,
                             discovery_standing: self.discovery_standing,
                             evidence_limitations,
                             history: &raw_history,
@@ -2030,30 +2124,16 @@ fn build_discovery_groups(
             .entry(group.base_label.to_ascii_lowercase())
             .or_insert(0) += 1;
     }
+    let mut duplicate_ordinals: HashMap<String, usize> = HashMap::new();
     for group in &mut raw_groups {
-        let count = label_counts
-            .get(&group.base_label.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(0);
+        let key = group.base_label.to_ascii_lowercase();
+        let count = label_counts.get(&key).copied().unwrap_or(0);
         if count > 1 {
             group.has_duplicate_label = true;
-            if group.is_inferred() {
-                group.display_label =
-                    format!("{} ({})", group.base_label, group.interface_summary());
-            } else {
-                let iface = group.interface_name.trim();
-                if !iface.is_empty() && !iface.eq_ignore_ascii_case(&group.base_label) {
-                    group.display_label = format!(
-                        "{} ({}, #{})",
-                        group.base_label, iface, group.interface_index
-                    );
-                } else {
-                    group.display_label = format!(
-                        "{} (interface #{})",
-                        group.base_label, group.interface_index
-                    );
-                }
-            }
+            let ordinal = duplicate_ordinals.entry(key).or_insert(0);
+            *ordinal += 1;
+            let summary = group.redacted_interface_summary();
+            group.display_label = format!("{} ({summary} · #{ordinal})", group.base_label);
         }
     }
 
@@ -2107,8 +2187,11 @@ fn combined_interface_description(interfaces: &[DiscoveryGroupInterface]) -> Opt
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                let name = iface.interface_name.trim();
-                if name.is_empty() { None } else { Some(name) }
+                if iface.interface_kind != LocalDiscoveryInterfaceKind::Unknown {
+                    Some(iface.interface_kind.label())
+                } else {
+                    None
+                }
             });
         if let Some(label) = label
             && !parts
@@ -2125,16 +2208,16 @@ fn combined_interface_description(interfaces: &[DiscoveryGroupInterface]) -> Opt
     }
 }
 
-/// Label precedence (`#1286`, `#1247`):
+/// Label precedence (`#1286`, `#1247`, `#1283`):
 /// 1. Local user label
 /// 2. Already available Wi-Fi name
-/// 3. Interface description (or OS interface name)
+/// 3. Human-readable interface description (never raw OS interface names like `en0`)
 /// 4. Safe fallback (`Local network 1`, `Local network 2`, ...)
 fn resolve_group_label(
     local_label: Option<&str>,
     wifi_name: Option<&str>,
     interface_description: Option<&str>,
-    interface_name: &str,
+    _interface_name: &str,
     fallback_ordinal: &mut usize,
 ) -> (String, DiscoveryLabelSource) {
     if let Some(label) = local_label.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2149,16 +2232,31 @@ fn resolve_group_label(
     {
         return (desc.to_owned(), DiscoveryLabelSource::InterfaceDescription);
     }
-    let iface = interface_name.trim();
-    if !iface.is_empty() {
-        return (iface.to_owned(), DiscoveryLabelSource::InterfaceDescription);
-    }
     let ordinal = *fallback_ordinal;
     *fallback_ordinal += 1;
     (
         format!("Local network {ordinal}"),
         DiscoveryLabelSource::Fallback,
     )
+}
+
+/// Resolves an anonymous connection reference (`conn-{slot}`) aligned with
+/// `RedactedHistoryEntry::connection_slot` when available, falling back to
+/// the connection's 1-based position on the pairing (`#1283`).
+fn anonymous_connection_ref(
+    connection_id: &str,
+    history: &[RedactedHistoryEntry],
+    fallback_index: usize,
+) -> String {
+    if let Some(slot) = history
+        .iter()
+        .find(|e| e.connection_id.as_deref() == Some(connection_id))
+        .and_then(|e| e.connection_slot)
+    {
+        format!("conn-{slot}")
+    } else {
+        format!("conn-{}", fallback_index + 1)
+    }
 }
 
 /// Short readable form of a fingerprint for compact badges.
@@ -2304,11 +2402,13 @@ pub(crate) struct EndedConnectionRecord {
 }
 
 /// One permitted receiving interface revealed on demand for an inspected local
-/// pairing or connection (`#1283`).
+/// pairing, connection, or discovery group (`#1283`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RevealedInterfaceDetail {
     pub(crate) group_label: String,
     pub(crate) interface_name: String,
+    pub(crate) interface_index: Option<u32>,
+    pub(crate) detail: Option<String>,
 }
 
 /// Ephemeral permitted technical details (addresses, technical hostnames,
@@ -2339,6 +2439,8 @@ impl RevealedNetworkDetails {
                             .map(|a| RevealedInterfaceDetail {
                                 group_label: a.group_label.clone(),
                                 interface_name: a.interface_name.clone(),
+                                interface_index: Some(a.interface_index),
+                                detail: None,
                             })
                             .collect()
                     })
@@ -2358,6 +2460,8 @@ impl RevealedNetworkDetails {
                             .map(|a| RevealedInterfaceDetail {
                                 group_label: a.group_label.clone(),
                                 interface_name: a.interface_name.clone(),
+                                interface_index: Some(a.interface_index),
+                                detail: None,
                             })
                             .collect()
                     })
@@ -2389,6 +2493,8 @@ impl RevealedNetworkDetails {
                             .map(|a| RevealedInterfaceDetail {
                                 group_label: a.group_label.clone(),
                                 interface_name: a.interface_name.clone(),
+                                interface_index: Some(a.interface_index),
+                                detail: None,
                             })
                             .collect()
                     })
@@ -2396,6 +2502,65 @@ impl RevealedNetworkDetails {
                 Some(Self {
                     selection: selection.clone(),
                     ways,
+                    interfaces,
+                })
+            }
+            MapSelection::DiscoveryGroup { group_id } => {
+                let group = snapshot.discovery_group(group_id)?;
+                let interfaces = if let Some(inf) = &group.inference {
+                    inf.interfaces
+                        .iter()
+                        .map(|iface| {
+                            let mut extra = vec![iface.interface_kind.label().to_owned()];
+                            if let Some(desc) = &iface.interface_description
+                                && !desc.eq_ignore_ascii_case(&iface.interface_name)
+                                && !desc.eq_ignore_ascii_case(iface.interface_kind.label())
+                            {
+                                extra.push(desc.clone());
+                            }
+                            if let Some(wifi) = &iface.wifi_name {
+                                extra.push(format!("Wi-Fi: {wifi}"));
+                            }
+                            RevealedInterfaceDetail {
+                                group_label: group.display_label.clone(),
+                                interface_name: if iface.interface_name.is_empty() {
+                                    "unknown".to_owned()
+                                } else {
+                                    iface.interface_name.clone()
+                                },
+                                interface_index: Some(iface.interface_index),
+                                detail: Some(extra.join(" · ")),
+                            }
+                        })
+                        .collect()
+                } else {
+                    let mut extra = Vec::new();
+                    if group.interface_kind != LocalDiscoveryInterfaceKind::Unknown {
+                        extra.push(group.interface_kind.label().to_owned());
+                    }
+                    if let Some(desc) = &group.interface_description
+                        && !desc.eq_ignore_ascii_case(&group.interface_name)
+                        && !desc.eq_ignore_ascii_case(group.interface_kind.label())
+                    {
+                        extra.push(desc.clone());
+                    }
+                    if let Some(wifi) = &group.wifi_name {
+                        extra.push(format!("Wi-Fi: {wifi}"));
+                    }
+                    vec![RevealedInterfaceDetail {
+                        group_label: group.display_label.clone(),
+                        interface_name: if group.interface_name.is_empty() {
+                            "unknown".to_owned()
+                        } else {
+                            group.interface_name.clone()
+                        },
+                        interface_index: Some(group.interface_index),
+                        detail: (!extra.is_empty()).then(|| extra.join(" · ")),
+                    }]
+                };
+                Some(Self {
+                    selection: selection.clone(),
+                    ways: Vec::new(),
                     interfaces,
                 })
             }

@@ -440,13 +440,18 @@ pub struct RedactedDiagnosticsConnection<'a> {
 pub struct RedactedDiagnosticsInput<'a> {
     pub scope: RedactedDiagnosticsScope,
     pub access: RedactedAccessCategory,
+    /// `true` when live local connectivity evidence is stale or unavailable,
+    /// so absent live paths, attempts, and recovery are reported honestly as
+    /// unavailable/unknown rather than `"none"` (`#1283`).
+    pub evidence_stale: bool,
     pub connections: Vec<RedactedDiagnosticsConnection<'a>>,
     pub aggregate_backup: Option<ServingPathKind>,
     pub offered_ways: &'a [OfferedWayCategory],
     pub attempts: &'a [RemoteAttemptDetail],
     pub check_standing: ExplicitCheckStanding,
-    pub udp_suppressed: bool,
-    pub diagnostic_reason: Option<RemoteDiagnosticReason>,
+    /// Safe typed recovery/fallback note sourced directly from
+    /// [`RemoteConnectivitySnapshot::diagnostic_note`] (`#1283`).
+    pub recovery_note: Option<&'a str>,
     pub discovery_standing: LocalDiscoveryStanding,
     pub evidence_limitations: Vec<String>,
     pub history: &'a [RedactedHistoryEntry],
@@ -463,7 +468,11 @@ pub fn format_redacted_diagnostics(input: &RedactedDiagnosticsInput<'_>) -> Stri
     lines.push(format!("Access: {}", input.access.label()));
 
     if input.connections.is_empty() {
-        lines.push("Live paths: none".to_owned());
+        if input.evidence_stale {
+            lines.push("Live paths: Unavailable (evidence stale)".to_owned());
+        } else {
+            lines.push("Live paths: none".to_owned());
+        }
     } else {
         for conn in &input.connections {
             let state = if conn.ended { "ended" } else { "live" };
@@ -539,7 +548,11 @@ pub fn format_redacted_diagnostics(input: &RedactedDiagnosticsInput<'_>) -> Stri
             OfferedWayCategory::redacted_summary(input.offered_ways)
         ));
         if input.attempts.is_empty() {
-            lines.push("Attempts: none".to_owned());
+            if input.evidence_stale {
+                lines.push("Attempts: Unknown (evidence stale)".to_owned());
+            } else {
+                lines.push("Attempts: none".to_owned());
+            }
         } else {
             let categories: Vec<&str> = input
                 .attempts
@@ -549,36 +562,45 @@ pub fn format_redacted_diagnostics(input: &RedactedDiagnosticsInput<'_>) -> Stri
             lines.push(format!("Attempts: {}", categories.join(", ")));
         }
         lines.push(format!("Explicit check: {}", input.check_standing.label()));
+
+        if let Some(note) = input.recovery_note {
+            lines.push(format!("Recovery: {note}"));
+        } else if input.evidence_stale {
+            lines.push("Recovery: Unknown (evidence stale)".to_owned());
+        } else {
+            lines.push("Recovery: none".to_owned());
+        }
     } else {
         lines.push("Explicit check: unavailable for incoming pairings".to_owned());
+        lines.push("Recovery: Not tracked on incoming connections".to_owned());
     }
 
-    if input.udp_suppressed {
-        lines.push(format!(
-            "Recovery: {}; preferring TCP for this destination on this network.",
-            shaman_protocol::UDP_DID_NOT_ANSWER
-        ));
-    } else if let Some(note) = input
-        .diagnostic_reason
-        .and_then(RemoteDiagnosticReason::detail_note)
-    {
-        lines.push(format!("Recovery: {note}"));
-    } else {
-        lines.push("Recovery: none".to_owned());
-    }
-
+    let mut emitted_limitations: Vec<String> = Vec::new();
+    let mut push_limitation = |note: &str| {
+        if !emitted_limitations
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(note))
+        {
+            emitted_limitations.push(note.to_owned());
+        }
+    };
     let discovery_note = match input.discovery_standing {
         LocalDiscoveryStanding::Active => None,
         LocalDiscoveryStanding::DeniedOrDisabled => {
-            Some("Local discovery is turned off or local-network permission was denied.")
+            Some("Local network discovery is turned off or permission-limited on this machine.")
         }
-        LocalDiscoveryStanding::Unavailable => Some("Local discovery is unavailable."),
+        LocalDiscoveryStanding::Unavailable => {
+            Some("Local discovery evidence is currently unavailable.")
+        }
     };
     if let Some(note) = discovery_note {
-        lines.push(format!("Evidence limitation: {note}"));
+        push_limitation(note);
     }
     for limitation in &input.evidence_limitations {
-        lines.push(format!("Evidence limitation: {limitation}"));
+        push_limitation(limitation);
+    }
+    for note in emitted_limitations {
+        lines.push(format!("Evidence limitation: {note}"));
     }
 
     lines.push("Recent changes:".to_owned());
@@ -2411,11 +2433,19 @@ mod tests {
         );
         assert_eq!(failed_outcome, ExplicitCheckOutcome::Failed);
 
+        let recovery_snapshot = RemoteConnectivitySnapshot {
+            udp_suppressed: true,
+            diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+            ..Default::default()
+        };
+        let recovery_note = recovery_snapshot.diagnostic_note();
+
         let copy = format_redacted_diagnostics(&RedactedDiagnosticsInput {
             scope: RedactedDiagnosticsScope::OutgoingConnection,
             access: RedactedAccessCategory::Paused,
+            evidence_stale: false,
             connections: vec![RedactedDiagnosticsConnection {
-                anonymous_ref: "connection-1".to_owned(),
+                anonymous_ref: "conn-1".to_owned(),
                 record: &record,
                 ended: false,
             }],
@@ -2423,10 +2453,13 @@ mod tests {
             offered_ways: &ways,
             attempts: &attempts,
             check_standing: ExplicitCheckStanding::completed(failed_outcome, 45_000),
-            udp_suppressed: true,
-            diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+            recovery_note: recovery_note.as_deref(),
             discovery_standing: LocalDiscoveryStanding::DeniedOrDisabled,
-            evidence_limitations: vec!["Local traffic rates are excluded from copies.".to_owned()],
+            evidence_limitations: vec![
+                "Local network discovery is turned off or permission-limited on this machine."
+                    .to_owned(),
+                "Local traffic rates are excluded from copies.".to_owned(),
+            ],
             history: &history,
         });
 
@@ -2438,7 +2471,7 @@ mod tests {
         assert!(copy.contains("Outgoing connection"), "{copy}");
         assert!(copy.contains("Access: Paused"), "{copy}");
         assert!(
-            copy.contains("Connection connection-1 (live): Relay · QUIC"),
+            copy.contains("Connection conn-1 (live): Relay · QUIC"),
             "{copy}"
         );
         assert!(copy.contains("28 ms"), "{copy}");
@@ -2457,9 +2490,13 @@ mod tests {
             "{copy}"
         );
         assert!(copy.contains("UDP didn't answer"), "{copy}");
-        assert!(
-            copy.contains("Local discovery is turned off or local-network permission was denied."),
-            "{copy}"
+        assert_eq!(
+            copy.matches(
+                "Local network discovery is turned off or permission-limited on this machine."
+            )
+            .count(),
+            1,
+            "discovery limitation must be deduplicated:\n{copy}"
         );
         assert!(copy.contains("remote-1 · conn-1 · Path changed"), "{copy}");
 
@@ -2504,5 +2541,58 @@ mod tests {
         assert!(stale.is_stale());
         assert!(stale.label().contains("Stale check"));
         assert!(stale.label().contains("last checked 30s ago"));
+    }
+
+    #[test]
+    fn redacted_diagnostics_reports_stale_and_untracked_incoming_honestly() {
+        let stale_copy = format_redacted_diagnostics(&RedactedDiagnosticsInput {
+            scope: RedactedDiagnosticsScope::OutgoingPairing,
+            access: RedactedAccessCategory::Allowed,
+            evidence_stale: true,
+            connections: Vec::new(),
+            aggregate_backup: None,
+            offered_ways: &[],
+            attempts: &[],
+            check_standing: ExplicitCheckStanding::NotRun,
+            recovery_note: None,
+            discovery_standing: LocalDiscoveryStanding::Active,
+            evidence_limitations: Vec::new(),
+            history: &[],
+        });
+        assert!(
+            stale_copy.contains("Live paths: Unavailable (evidence stale)"),
+            "{stale_copy}"
+        );
+        assert!(
+            stale_copy.contains("Attempts: Unknown (evidence stale)"),
+            "{stale_copy}"
+        );
+        assert!(
+            stale_copy.contains("Recovery: Unknown (evidence stale)"),
+            "{stale_copy}"
+        );
+        assert!(!stale_copy.contains("Live paths: none"), "{stale_copy}");
+        assert!(!stale_copy.contains("Attempts: none"), "{stale_copy}");
+        assert!(!stale_copy.contains("Recovery: none"), "{stale_copy}");
+
+        let incoming_copy = format_redacted_diagnostics(&RedactedDiagnosticsInput {
+            scope: RedactedDiagnosticsScope::IncomingPairing,
+            access: RedactedAccessCategory::ReadOnly,
+            evidence_stale: false,
+            connections: Vec::new(),
+            aggregate_backup: None,
+            offered_ways: &[],
+            attempts: &[],
+            check_standing: ExplicitCheckStanding::NotRun,
+            recovery_note: None,
+            discovery_standing: LocalDiscoveryStanding::Active,
+            evidence_limitations: Vec::new(),
+            history: &[],
+        });
+        assert!(
+            incoming_copy.contains("Recovery: Not tracked on incoming connections"),
+            "{incoming_copy}"
+        );
+        assert!(!incoming_copy.contains("Recovery: none"), "{incoming_copy}");
     }
 }

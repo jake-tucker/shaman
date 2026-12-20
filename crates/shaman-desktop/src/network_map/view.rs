@@ -905,7 +905,7 @@ fn discovery_groups_strip(
             format!(
                 "{} · Inferred ({}) · {} · {age}{relay_suffix}",
                 group.display_label,
-                group.interface_summary(),
+                group.redacted_interface_summary(),
                 group.member_count_label()
             )
         } else {
@@ -1412,7 +1412,7 @@ fn list_discovery_group_card(
         format!(
             "Inferred group · {} · {} · {} · Observed {}",
             inf.corroboration.label(),
-            group.interface_summary(),
+            group.redacted_interface_summary(),
             group.member_count_label(),
             age
         )
@@ -1420,7 +1420,7 @@ fn list_discovery_group_card(
         format!(
             "{} · {} · {} · Observed {}",
             group.label_source.label(),
-            group.interface_name,
+            group.redacted_interface_summary(),
             group.member_count_label(),
             age
         )
@@ -2090,9 +2090,18 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     ));
                 }
 
+                let evidence_stale =
+                    snapshot.connectivity_stream_stale || snapshot.evidence.is_unavailable();
                 panel = panel.child(section_label("Live connections", kit));
                 if out.connections.is_empty() {
-                    panel = panel.child(muted_note("No open connections on this pairing.", kit));
+                    panel = panel.child(muted_note(
+                        if evidence_stale {
+                            "Live path evidence unavailable (stale)."
+                        } else {
+                            "No open connections on this pairing."
+                        },
+                        kit,
+                    ));
                 } else {
                     for conn in &out.connections {
                         let c_fp = out.fingerprint.clone();
@@ -2123,7 +2132,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         );
                     }
                 }
-                for el in view_outgoing_diagnostics_sections(out, target, kit) {
+                for el in view_outgoing_diagnostics_sections(out, evidence_stale, target, kit) {
                     panel = panel.child(el);
                 }
                 if let Some(el) = view_evidence_limitations_section(snapshot, map, kit) {
@@ -2180,9 +2189,18 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     ));
                 }
 
+                let evidence_stale =
+                    snapshot.connectivity_stream_stale || snapshot.evidence.is_unavailable();
                 panel = panel.child(section_label("Live connections", kit));
                 if inc.connections.is_empty() {
-                    panel = panel.child(muted_note("No open connections on this pairing.", kit));
+                    panel = panel.child(muted_note(
+                        if evidence_stale {
+                            "Live path evidence unavailable (stale)."
+                        } else {
+                            "No open connections on this pairing."
+                        },
+                        kit,
+                    ));
                 } else {
                     for conn in &inc.connections {
                         let c_fp = inc.fingerprint.clone();
@@ -2356,32 +2374,6 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     .child(inspector_row("Observer", "This machine", kit));
 
                 if let Some(inf) = &group.inference {
-                    let combined_interfaces: Vec<String> = inf
-                        .interfaces
-                        .iter()
-                        .map(|iface| {
-                            let mut part = format!(
-                                "{} (index {} · {})",
-                                if iface.interface_name.is_empty() {
-                                    "unknown"
-                                } else {
-                                    iface.interface_name.as_str()
-                                },
-                                iface.interface_index,
-                                iface.interface_kind.label()
-                            );
-                            if let Some(desc) = &iface.interface_description
-                                && !desc.eq_ignore_ascii_case(&iface.interface_name)
-                                && !desc.eq_ignore_ascii_case(iface.interface_kind.label())
-                            {
-                                part.push_str(&format!(" · {desc}"));
-                            }
-                            if let Some(wifi) = &iface.wifi_name {
-                                part.push_str(&format!(" · Wi-Fi: {wifi}"));
-                            }
-                            part
-                        })
-                        .collect();
                     let shared_word = if inf.shared_announcement_count == 1 {
                         "1 matching current announcement (same rotating instance, address, and ports)"
                             .to_owned()
@@ -2404,7 +2396,11 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         ))
                         .child(inspector_row(
                             "Combined interfaces",
-                            &combined_interfaces.join("; "),
+                            &group.redacted_interface_summary(),
+                            kit,
+                        ))
+                        .child(muted_note(
+                            "Interface names and indexes are hidden until revealed.",
                             kit,
                         ))
                         .child(inspector_row("Why grouped", &why_grouped, kit))
@@ -2419,28 +2415,6 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                             kit,
                         ));
                 } else {
-                    let mut interface_detail = format!(
-                        "{} (index {})",
-                        if group.interface_name.is_empty() {
-                            "unknown"
-                        } else {
-                            group.interface_name.as_str()
-                        },
-                        group.interface_index
-                    );
-                    if group.interface_kind != LocalDiscoveryInterfaceKind::Unknown {
-                        interface_detail.push_str(&format!(" · {}", group.interface_kind.label()));
-                    }
-                    if let Some(desc) = &group.interface_description
-                        && !desc.eq_ignore_ascii_case(&group.interface_name)
-                        && !desc.eq_ignore_ascii_case(group.interface_kind.label())
-                    {
-                        interface_detail.push_str(&format!(" · {desc}"));
-                    }
-                    if let Some(wifi) = &group.wifi_name {
-                        interface_detail.push_str(&format!(" · Wi-Fi: {wifi}"));
-                    }
-
                     let correlation_status = if !group.interface_kind.is_physical_lan()
                         && group.interface_kind != LocalDiscoveryInterfaceKind::Unknown
                     {
@@ -2460,7 +2434,15 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     };
 
                     panel = panel
-                        .child(inspector_row("Receiving interface", &interface_detail, kit))
+                        .child(inspector_row(
+                            "Receiving interface",
+                            &group.redacted_interface_summary(),
+                            kit,
+                        ))
+                        .child(muted_note(
+                            "Interface names and indexes are hidden until revealed.",
+                            kit,
+                        ))
                         .child(inspector_row(
                             "Evidence",
                             "Accepted current mDNS announcements for paired identities",
@@ -2481,6 +2463,10 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                             DISCOVERY_UNCERTAINTY_DETAIL,
                             kit,
                         ));
+                }
+
+                if let Some(el) = view_revealed_network_details_panel(map, kit) {
+                    panel = panel.child(el);
                 }
 
                 if group.has_duplicate_label {
@@ -2739,7 +2725,9 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 if *direction == ConnectionDirection::Outgoing
                     && let Some(out) = snapshot.outgoing(fingerprint, pairing_key)
                 {
-                    for el in view_outgoing_diagnostics_sections(out, target, kit) {
+                    let evidence_stale =
+                        snapshot.connectivity_stream_stale || snapshot.evidence.is_unavailable();
+                    for el in view_outgoing_diagnostics_sections(out, evidence_stale, target, kit) {
                         panel = panel.child(el);
                     }
                 }
@@ -2937,7 +2925,9 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 if *direction == ConnectionDirection::Outgoing
                     && let Some(out) = snapshot.outgoing(fingerprint, pairing_key)
                 {
-                    for el in view_outgoing_diagnostics_sections(out, target, kit) {
+                    let evidence_stale =
+                        snapshot.connectivity_stream_stale || snapshot.evidence.is_unavailable();
+                    for el in view_outgoing_diagnostics_sections(out, evidence_stale, target, kit) {
                         panel = panel.child(el);
                     }
                 }
@@ -3206,6 +3196,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
         MapSelection::Outgoing { .. }
             | MapSelection::Incoming { .. }
             | MapSelection::Connection { .. }
+            | MapSelection::DiscoveryGroup { .. }
     ) {
         container = container.child(view_inspector_diagnostics_footer(map, target, kit));
     }
@@ -3379,6 +3370,7 @@ fn view_recent_changes_section(
 
 fn view_outgoing_diagnostics_sections(
     out: &OutgoingPairing,
+    evidence_stale: bool,
     target: &MapTarget,
     kit: &Kit,
 ) -> Vec<El> {
@@ -3407,7 +3399,14 @@ fn view_outgoing_diagnostics_sections(
         .key(MAP_ATTEMPTS_KEY)
         .child(section_label("Attempts", kit));
     if out.attempts.is_empty() {
-        attempts_col = attempts_col.child(muted_note("No attempts in progress.", kit));
+        attempts_col = attempts_col.child(muted_note(
+            if evidence_stale {
+                "Attempts unknown (evidence stale)."
+            } else {
+                "No attempts in progress."
+            },
+            kit,
+        ));
     } else {
         for attempt in &out.attempts {
             attempts_col = attempts_col.child(inspector_row("In progress", &attempt.label, kit));
@@ -3457,7 +3456,14 @@ fn view_outgoing_diagnostics_sections(
     if let Some(note) = &out.diagnostic_note {
         recovery_col = recovery_col.child(inspector_row("Status", note, kit));
     } else {
-        recovery_col = recovery_col.child(muted_note("No active recovery issues.", kit));
+        recovery_col = recovery_col.child(muted_note(
+            if evidence_stale {
+                "Recovery status unknown (evidence stale)."
+            } else {
+                "No active recovery issues."
+            },
+            kit,
+        ));
     }
     sections.push(recovery_col);
 
@@ -3506,9 +3512,16 @@ fn view_revealed_network_details_panel(map: &NetworkMapWindow, kit: &Kit) -> Opt
             revealed_panel = revealed_panel.child(inspector_row(way.kind, &way.address, kit));
         }
         for iface in &details.interfaces {
+            let mut value = match iface.interface_index {
+                Some(idx) => format!("{} (index {idx})", iface.interface_name),
+                None => iface.interface_name.clone(),
+            };
+            if let Some(extra) = &iface.detail {
+                value.push_str(&format!(" · {extra}"));
+            }
             revealed_panel = revealed_panel.child(inspector_row(
                 &format!("Interface ({})", iface.group_label),
-                &iface.interface_name,
+                &value,
                 kit,
             ));
         }
@@ -3521,7 +3534,7 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
     let revealed = map.network_details_revealed();
     let toggle_target = target.clone();
     let copy_target = target.clone();
-    row()
+    let mut footer = row()
         .w_full()
         .px(12.0)
         .py(8.0)
@@ -3542,8 +3555,9 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
             })
             .build(kit)
             .key(MAP_NETWORK_DETAILS_TOGGLE_KEY),
-        )
-        .child(
+        );
+    if !matches!(map.selection, MapSelection::DiscoveryGroup { .. }) {
+        footer = footer.child(
             Button::new(if map.copied_diagnostics {
                 COPIED_DIAGNOSTICS_LABEL
             } else {
@@ -3557,7 +3571,9 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
             .build(kit)
             .key(MAP_COPY_DIAGNOSTICS_KEY)
             .help("Copies a redacted summary using the allowlist, even while technical details are revealed."),
-        )
+        );
+    }
+    footer
 }
 
 fn inspector_heading(title: &str, kit: &Kit) -> El {

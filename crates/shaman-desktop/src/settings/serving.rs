@@ -180,6 +180,7 @@ impl ServingView {
     /// connections.
     pub(crate) fn reset_passive_connectivity(&mut self) {
         self.connectivity.clear();
+        self.observations.clear();
         self.local_discovery = LocalDiscoverySnapshot::default();
         self.discovery_received_at_clock = None;
         self.latest_standing_request_id = 0;
@@ -199,6 +200,7 @@ impl ServingView {
     /// floor so delayed older replies from before the drop are always rejected (`#1280`).
     pub(crate) fn withdraw_live_connectivity_preserving_floor(&mut self) {
         self.connectivity.clear();
+        self.observations.clear();
         self.live_connections.clear();
         self.connectivity_received_at_clock = None;
         self.connectivity_stream_progress_at_clock = None;
@@ -243,6 +245,17 @@ impl ServingView {
                 .connectivity
                 .values()
                 .any(|c| c.last_check_age_ms.is_some())
+    }
+
+    /// Withdraws cached explicit check observations whenever the Server clears
+    /// `last_check_age_ms` for that remote (e.g. on wake, roam, or network
+    /// invalidation; `#1283`).
+    fn reconcile_observations_with_connectivity(&mut self) {
+        for (remote, snapshot) in &self.connectivity {
+            if snapshot.last_check_age_ms.is_none() {
+                self.observations.remove(remote);
+            }
+        }
     }
 
     /// Computes typed explicit-check standings for every outgoing remote with
@@ -439,6 +452,9 @@ impl Window {
                     .connectivity
                     .insert(snapshot.remote.clone(), snapshot);
             }
+            self.settings
+                .serving
+                .reconcile_observations_with_connectivity();
             self.settings.serving.passive_diagnostics_loaded = true;
             changed = true;
         }
@@ -476,6 +492,9 @@ impl Window {
                 .connectivity
                 .insert(remote.remote.clone(), remote);
         }
+        self.settings
+            .serving
+            .reconcile_observations_with_connectivity();
         self.settings.serving.incoming_history.clear();
         for peer in snapshot.incoming_history {
             self.settings
@@ -525,6 +544,9 @@ impl Window {
                 .connectivity
                 .insert(remote.remote.clone(), remote);
         }
+        self.settings
+            .serving
+            .reconcile_observations_with_connectivity();
         self.settings.serving.passive_diagnostics_loaded = true;
         self.network_map.sample_traffic_rates(
             self.settings.serving.local_connectivity_epoch,
