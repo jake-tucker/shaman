@@ -2787,6 +2787,9 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-remote-handoff", |w| {
         pose_network_map_remote_handoff(w);
     }),
+    ("network-map-remote-latency-history", |w| {
+        pose_network_map_remote_latency_history(w);
+    }),
     ("network-map-tailscale-match", |w| {
         pose_network_map_tailscale_match(w);
     }),
@@ -7254,6 +7257,8 @@ fn pose_network_map_remote_topology(
                     peer_name: "NAS".to_owned(),
                     connectivity: DisclosedConnectivity::Idle,
                     connections: Vec::new(),
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 },
                 DisclosedRelationship {
                     direction: DisclosedDirection::Incoming,
@@ -7261,8 +7266,11 @@ fn pose_network_map_remote_topology(
                     peer_name: "iPhone".to_owned(),
                     connectivity: DisclosedConnectivity::Connected,
                     connections: Vec::new(),
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 },
             ],
+            history_gap: false,
         }],
     });
     if select_discovered {
@@ -7478,6 +7486,7 @@ fn pose_network_map_remote_handoff(w: &mut Window) {
                         kind: DisclosedPathKind::RelayQuic,
                         reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                         peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                        latency: None,
                     }),
                     backups: vec![DisclosedBackupPath {
                         path_id: "direct-1".to_owned(),
@@ -7485,10 +7494,14 @@ fn pose_network_map_remote_handoff(w: &mut Window) {
                         reporter_leg_carrier: None,
                         peer_leg_carrier: None,
                         state: DisclosedBackupState::AwaitingValidation,
+                        latency: None,
                     }],
                     backup_evidence: DisclosedBackupEvidence::Complete,
                 }],
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     });
     let snap = w.network_map.snapshot().clone();
@@ -7505,6 +7518,113 @@ fn pose_network_map_remote_handoff(w: &mut Window) {
             },
             &snap,
         );
+    }
+}
+
+fn pose_network_map_remote_latency_history(w: &mut Window) {
+    use shaman_protocol::{
+        DisclosedBackupEvidence, DisclosedBackupPath, DisclosedBackupState, DisclosedConnection,
+        DisclosedConnectionState, DisclosedConnectivity, DisclosedDiagnosticReason,
+        DisclosedDirection, DisclosedHistoryEvent, DisclosedLatencyReading, DisclosedPath,
+        DisclosedPathKind, DisclosedRelationship, DisclosedRelayLegCarrier,
+        DisclosedTransitionKind, RemoteNetworkTopologySnapshot, RemoteTopologyReport,
+        ReporterCoverage, ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IPHONE_FP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    pose_network_map_remote_topology(w, crate::network_map::model::MapPresentation::Graph, false);
+    w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 3,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Reporting,
+            disclosed_relationship_count: 1,
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(1_200),
+            expires_in_ms: None,
+        }],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            stale: false,
+            delayed: false,
+            last_progress_age_ms: Some(1_200),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                peer_name: "iPhone".to_owned(),
+                connectivity: DisclosedConnectivity::Connected,
+                connections: vec![DisclosedConnection {
+                    connection_id: "c1".to_owned(),
+                    state: DisclosedConnectionState::Active,
+                    primary: Some(DisclosedPath {
+                        path_id: "p2".to_owned(),
+                        kind: DisclosedPathKind::RelayQuic,
+                        reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                        peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                        latency: Some(DisclosedLatencyReading::measured(24, 42_000)),
+                    }),
+                    backups: vec![DisclosedBackupPath {
+                        path_id: "p1".to_owned(),
+                        kind: DisclosedPathKind::DirectQuic,
+                        reporter_leg_carrier: None,
+                        peer_leg_carrier: None,
+                        state: DisclosedBackupState::Ready,
+                        latency: Some(DisclosedLatencyReading::measured(11, 3_000)),
+                    }],
+                    backup_evidence: DisclosedBackupEvidence::Complete,
+                }],
+                recent_changes: vec![
+                    DisclosedHistoryEvent {
+                        event_id: "evt-handoff".to_owned(),
+                        connection_id: Some("c1".to_owned()),
+                        transition: DisclosedTransitionKind::PathChanged,
+                        previous_path: Some(DisclosedPathKind::DirectQuic),
+                        path: Some(DisclosedPathKind::RelayQuic),
+                        carrier: Some(DisclosedRelayLegCarrier::Udp),
+                        reason: DisclosedDiagnosticReason::StalePath,
+                        replacement_connection_id: None,
+                        repeat_count: 1,
+                        elapsed_ms: 180_000,
+                    },
+                    DisclosedHistoryEvent {
+                        event_id: "evt-backup".to_owned(),
+                        connection_id: Some("c1".to_owned()),
+                        transition: DisclosedTransitionKind::BackupReady,
+                        previous_path: None,
+                        path: Some(DisclosedPathKind::RelayQuic),
+                        carrier: Some(DisclosedRelayLegCarrier::Udp),
+                        reason: DisclosedDiagnosticReason::None,
+                        replacement_connection_id: None,
+                        repeat_count: 1,
+                        elapsed_ms: 300_000,
+                    },
+                ],
+                history_truncated: false,
+            }],
+            history_gap: true,
+        }],
+    });
+    let snap = w.network_map.snapshot().clone();
+    if let Some(map) = w
+        .network_map
+        .window_mut(&crate::network_map::MapTarget::InPlace)
+    {
+        map.select(
+            crate::network_map::model::MapSelection::ReportedConnection {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                connection_id: "c1".to_owned(),
+            },
+            &snap,
+        );
+        map.select_remote_history_event("evt-handoff".to_owned());
     }
 }
 

@@ -3551,7 +3551,10 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
                     peer_name: "NAS".to_owned(),
                     connectivity: DisclosedConnectivity::Idle,
                     connections: Vec::new(),
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 }],
+                history_gap: false,
             },
             RemoteTopologyReport {
                 reporter_fingerprint: LAPTOP_FP.to_owned(),
@@ -3565,7 +3568,10 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
                     peer_name: "NAS".to_owned(),
                     connectivity: DisclosedConnectivity::Connected,
                     connections: Vec::new(),
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 }],
+                history_gap: false,
             },
         ],
     };
@@ -3628,7 +3634,10 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
                 peer_name: "NAS".to_owned(),
                 connectivity: DisclosedConnectivity::Connected,
                 connections: Vec::new(),
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     };
     rt.update(|w, _| {
@@ -3755,7 +3764,10 @@ fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_de
                 peer_name: "NAS".to_owned(),
                 connectivity: DisclosedConnectivity::Idle,
                 connections: Vec::new(),
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     };
     rt.update(|w, tx| {
@@ -3841,7 +3853,10 @@ fn remote_topology_accepts_restarted_server_new_epoch_while_rejecting_stale_same
                 peer_name: "NAS".to_owned(),
                 connectivity: DisclosedConnectivity::Idle,
                 connections: Vec::new(),
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     };
     rt.update(|w, _| w.land_remote_topology_snapshot(epoch1_rev5));
@@ -4800,6 +4815,7 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                         kind: DisclosedPathKind::DirectQuic,
                         reporter_leg_carrier: None,
                         peer_leg_carrier: None,
+                        latency: None,
                     }),
                     backups: vec![DisclosedBackupPath {
                         path_id: "relay-1".to_owned(),
@@ -4807,10 +4823,14 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                         reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                         peer_leg_carrier: None,
                         state: DisclosedBackupState::Ready,
+                        latency: None,
                     }],
                     backup_evidence: DisclosedBackupEvidence::Complete,
                 }],
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     };
     rt.update(|w, _| {
@@ -4863,11 +4883,15 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                         kind: DisclosedPathKind::RelayQuic,
                         reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                         peer_leg_carrier: None,
+                        latency: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: DisclosedBackupEvidence::Complete,
                 }],
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     };
     rt.update(|w, _| w.land_remote_topology_snapshot(rev11));
@@ -4924,11 +4948,15 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                         kind: DisclosedPathKind::RelayHttp2WebSocket,
                         reporter_leg_carrier: None,
                         peer_leg_carrier: None,
+                        latency: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: DisclosedBackupEvidence::Incomplete,
                 }],
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     };
     rt.update(|w, _| w.land_remote_topology_snapshot(rev12));
@@ -4977,7 +5005,10 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                 peer_name: "iPhone".to_owned(),
                 connectivity: DisclosedConnectivity::Connected,
                 connections: Vec::new(),
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
+            history_gap: false,
         }],
     };
     rt.update(|w, _| w.land_remote_topology_snapshot(rev13));
@@ -6126,5 +6157,108 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
     assert!(
         rt_stale.find(view::MAP_CONNECTION_TAILSCALE_KEY).is_none(),
         "absent Tailscale installation must hide enrichment quietly"
+    );
+}
+
+#[test]
+fn remote_latency_history_scene_renders_latency_gap_history_redacted_copy_and_purges_on_withdrawal()
+{
+    use crate::testing::pose;
+    use shaman_protocol::{RemoteNetworkTopologySnapshot, ReporterCoverage, ReporterCoverageState};
+
+    const STUDIO_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "network-map-remote-latency-history");
+
+    let inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        inspector.contains("24 ms · last measured 42s ago"),
+        "primary historical latency reading must appear: {inspector}"
+    );
+    assert!(
+        inspector.contains("11 ms · 3s ago"),
+        "backup independent latency reading must appear: {inspector}"
+    );
+    assert!(
+        inspector.contains("Traffic rates, packet loss, and session activity stay local"),
+        "local-only privacy boundary note must appear: {inspector}"
+    );
+    assert!(
+        inspector.contains("Coverage gap"),
+        "unrecoverable coverage gap notice must appear: {inspector}"
+    );
+    assert!(
+        inspector.contains("3m ago · Path changed · Direct · QUIC → Relay · QUIC"),
+        "permitted remote handoff event with original age must appear: {inspector}"
+    );
+    assert!(
+        inspector.contains("Reason: stale path"),
+        "selected remote history event detail must appear: {inspector}"
+    );
+
+    // Copy diagnostics uses strict redacted allowlist: includes latency, ages,
+    // transport kinds, anonymous conn-1, relative timing, and reason — never
+    // machine names, fingerprints, addresses, packet loss, or traffic rates.
+    let copied = {
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        rt.state
+            .network_map
+            .snapshot()
+            .redacted_diagnostics_for(&map.selection, map.ended_connection.as_deref())
+            .expect("redacted diagnostics available for reported connection")
+    };
+    assert!(copied.contains("Shaman network diagnostics (redacted)"));
+    assert!(copied.contains("conn-1"));
+    assert!(copied.contains("24 ms · last measured 42s ago"));
+    assert!(copied.contains("11 ms · 3s ago"));
+    assert!(copied.contains("3m ago · conn-1 · Path changed"));
+    assert!(copied.contains("stale path"));
+    assert!(
+        !copied.contains("Studio")
+            && !copied.contains("iPhone")
+            && !copied.contains(STUDIO_FP)
+            && !copied.contains("KiB/s")
+            && !copied.contains("B/s"),
+        "redacted remote diagnostics must never leak names, fingerprints, or rates: {copied}"
+    );
+
+    // Lost authority / withdrawal purges history, selection, and derived values immediately.
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+            server_epoch: 1,
+            revision: 4,
+            coverage: vec![ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::AccessRestricted,
+                disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
+            }],
+            reports: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+
+    let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+    assert_eq!(
+        map.selection,
+        MapSelection::ThisMachine,
+        "withdrawn remote connection selection must be purged immediately"
+    );
+    assert_eq!(
+        map.selected_remote_history_event_id, None,
+        "selected remote history event must be purged immediately"
+    );
+    assert!(
+        rt.state
+            .network_map
+            .snapshot()
+            .reported_relationships
+            .is_empty(),
+        "withdrawn remote relationships and history must be cleared"
     );
 }

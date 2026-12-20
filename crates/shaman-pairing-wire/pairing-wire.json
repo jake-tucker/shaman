@@ -1,5 +1,5 @@
 {
-  "protocol_version": 158,
+  "protocol_version": 159,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -5206,6 +5206,16 @@
         "state": {
           "$ref": "#/$defs/DisclosedBackupState",
           "default": "unknown"
+        },
+        "latency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedLatencyReading"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5309,6 +5319,23 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "DisclosedDiagnosticReason": {
+      "type": "string",
+      "enum": [
+        "none",
+        "udp_did_not_answer",
+        "stale_path",
+        "validation_failure",
+        "overload",
+        "cancelled_race",
+        "relay_unreachable",
+        "listener_closed",
+        "network_changed",
+        "no_network",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "DisclosedDirection": {
       "oneOf": [
         {
@@ -5325,6 +5352,124 @@
           "type": "string",
           "const": "incoming"
         }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedHistoryEvent": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string"
+        },
+        "connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transition": {
+          "$ref": "#/$defs/DisclosedTransitionKind",
+          "default": "unknown"
+        },
+        "previous_path": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedPathKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedPathKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/DisclosedDiagnosticReason",
+          "default": "none"
+        },
+        "replacement_connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repeat_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 1
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "event_id"
+      ],
+      "x-always-written": [
+        "event_id",
+        "transition",
+        "reason",
+        "repeat_count",
+        "elapsed_ms"
+      ]
+    },
+    "DisclosedLatencyReading": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/DisclosedLatencyState",
+          "default": "unknown"
+        },
+        "smoothed_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sample_age_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "x-always-written": [
+        "state"
+      ]
+    },
+    "DisclosedLatencyState": {
+      "type": "string",
+      "enum": [
+        "measured",
+        "awaiting_measurement",
+        "unavailable",
+        "unknown"
       ],
       "x-unknown-kinds": "tolerated"
     },
@@ -5352,6 +5497,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedLatencyReading"
             },
             {
               "type": "null"
@@ -5400,6 +5555,15 @@
           "items": {
             "$ref": "#/$defs/DisclosedConnection"
           }
+        },
+        "recent_changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedHistoryEvent"
+          }
+        },
+        "history_truncated": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -5419,6 +5583,24 @@
       "enum": [
         "udp",
         "web_socket",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedTransitionKind": {
+      "type": "string",
+      "enum": [
+        "connected",
+        "path_changed",
+        "backup_ready",
+        "backup_lost",
+        "carrier_changed",
+        "fallback",
+        "udp_suppressed",
+        "interruption",
+        "recovered",
+        "replaced",
+        "disconnected",
         "unknown"
       ],
       "x-unknown-kinds": "tolerated"

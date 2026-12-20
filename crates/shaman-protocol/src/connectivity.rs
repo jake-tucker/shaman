@@ -1408,6 +1408,7 @@ pub struct ConnectivityHistory {
     next_connection_slot: u32,
     remote_slots: HashMap<(ConnectionDirection, String), u32>,
     connection_slots: HashMap<String, u32>,
+    truncated_remotes: std::collections::HashSet<(ConnectionDirection, String)>,
     entries: VecDeque<StoredHistoryEntry>,
 }
 
@@ -1470,6 +1471,7 @@ impl ConnectivityHistory {
             next_connection_slot: 1,
             remote_slots: HashMap::new(),
             connection_slots: HashMap::new(),
+            truncated_remotes: std::collections::HashSet::new(),
             entries: VecDeque::new(),
         }
     }
@@ -1596,6 +1598,8 @@ impl ConnectivityHistory {
                 entry.direction == event.direction && entry.remote_key == remote_key
             }) {
                 self.entries.remove(idx);
+                self.truncated_remotes
+                    .insert((event.direction, remote_key.to_owned()));
                 count_for_remote -= 1;
             } else {
                 break;
@@ -1603,7 +1607,10 @@ impl ConnectivityHistory {
         }
         // Enforce global cap (512) by dropping globally oldest entries.
         while self.entries.len() > self.max_total {
-            self.entries.pop_front();
+            if let Some(popped) = self.entries.pop_front() {
+                self.truncated_remotes
+                    .insert((popped.direction, popped.remote_key));
+            }
         }
     }
 
@@ -1619,6 +1626,13 @@ impl ConnectivityHistory {
         {
             self.remote_slots
                 .insert((ConnectionDirection::Outgoing, to.to_owned()), slot);
+        }
+        if self
+            .truncated_remotes
+            .remove(&(ConnectionDirection::Outgoing, from.to_owned()))
+        {
+            self.truncated_remotes
+                .insert((ConnectionDirection::Outgoing, to.to_owned()));
         }
         for entry in &mut self.entries {
             if entry.direction == ConnectionDirection::Outgoing && entry.remote_key == from {
@@ -1653,6 +1667,8 @@ impl ConnectivityHistory {
         }
         self.remote_slots
             .remove(&(direction, remote_key.to_owned()));
+        self.truncated_remotes
+            .remove(&(direction, remote_key.to_owned()));
     }
 
     /// Clears all retained history across every remote and peer (must be called
@@ -1661,6 +1677,14 @@ impl ConnectivityHistory {
         self.entries.clear();
         self.remote_slots.clear();
         self.connection_slots.clear();
+        self.truncated_remotes.clear();
+    }
+
+    /// Returns whether earlier events for `(direction, remote_key)` were
+    /// evicted by retention limits (`#1252`, `#1299`).
+    pub fn is_remote_truncated(&self, direction: ConnectionDirection, remote_key: &str) -> bool {
+        self.truncated_remotes
+            .contains(&(direction, remote_key.to_owned()))
     }
 
     /// Returns bounded redacted history entries for outgoing `remote_key`

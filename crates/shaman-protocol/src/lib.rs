@@ -131,29 +131,32 @@ pub use direct_hostname::{
 };
 pub use network_sharing::{NETWORK_SHARING_SINCE, NetworkSharingState, SetNetworkSharingRequest};
 pub use network_topology::{
-    DEFAULT_REMOTE_DISPLAY_TARGET, DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER,
-    DEFAULT_REMOTE_TOPOLOGY_HEARTBEAT_INTERVAL, DEFAULT_REMOTE_TOPOLOGY_MAX_STAGGER_DELAY,
-    DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP, DEFAULT_REMOTE_TOPOLOGY_STALE_AFTER,
-    DEFAULT_REPORTER_BUDGET_BYTES_PER_SEC, DEFAULT_REPORTER_BURST_BYTES,
-    DEFAULT_VIEWER_BUDGET_BYTES_PER_SEC, DEFAULT_VIEWER_BURST_BYTES, DisclosedBackupEvidence,
-    DisclosedBackupPath, DisclosedBackupState, DisclosedConnection, DisclosedConnectionState,
-    DisclosedConnectivity, DisclosedDirection, DisclosedPath, DisclosedPathKind,
-    DisclosedRelationship, DisclosedRelayLegCarrier, NETWORK_TOPOLOGY_CHANGED_EVENT,
-    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT,
-    NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE, NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SINCE,
-    NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NETWORK_TOPOLOGY_WITHDRAWN_EVENT, NetworkTopologyEvent,
-    NetworkTopologyHeartbeat, NetworkTopologySnapshot, NetworkTopologyWithdrawalReason,
-    NetworkTopologyWithdrawn, REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT,
-    REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH, REMOTE_NETWORK_TOPOLOGY_PATH,
-    REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT, RemoteNetworkTopologySnapshot, RemoteTopologyReport,
-    ReporterCoverage, ReporterCoverageState, TopologyUpdatePriority, classify_topology_change,
+    DEFAULT_REMOTE_DISPLAY_TARGET, DEFAULT_REMOTE_LATENCY_REFRESH_INTERVAL,
+    DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER, DEFAULT_REMOTE_TOPOLOGY_HEARTBEAT_INTERVAL,
+    DEFAULT_REMOTE_TOPOLOGY_MAX_STAGGER_DELAY, DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP,
+    DEFAULT_REMOTE_TOPOLOGY_STALE_AFTER, DEFAULT_REPORTER_BUDGET_BYTES_PER_SEC,
+    DEFAULT_REPORTER_BURST_BYTES, DEFAULT_VIEWER_BUDGET_BYTES_PER_SEC, DEFAULT_VIEWER_BURST_BYTES,
+    DisclosedBackupEvidence, DisclosedBackupPath, DisclosedBackupState, DisclosedConnection,
+    DisclosedConnectionState, DisclosedConnectivity, DisclosedDiagnosticReason, DisclosedDirection,
+    DisclosedHistoryEvent, DisclosedLatencyReading, DisclosedLatencyState, DisclosedPath,
+    DisclosedPathKind, DisclosedRelationship, DisclosedRelayLegCarrier, DisclosedTransitionKind,
+    NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT,
+    NETWORK_TOPOLOGY_LATENCY_AND_HISTORY_SINCE, NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE,
+    NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SINCE, NETWORK_TOPOLOGY_SNAPSHOT_EVENT,
+    NETWORK_TOPOLOGY_WITHDRAWN_EVENT, NetworkTopologyEvent, NetworkTopologyHeartbeat,
+    NetworkTopologySnapshot, NetworkTopologyWithdrawalReason, NetworkTopologyWithdrawn,
+    REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT, REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH,
+    REMOTE_NETWORK_TOPOLOGY_PATH, REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT,
+    RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage, ReporterCoverageState,
+    TopologyUpdatePriority, classify_topology_change, has_latency_refresh_delta,
+    snapshots_structurally_equal,
 };
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};
 
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 158;
+pub const PROTOCOL_VERSION: u32 = 159;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an

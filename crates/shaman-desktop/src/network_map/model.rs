@@ -33,12 +33,13 @@ use shaman_client_model::{
 use shaman_protocol::{
     BackupEvidence, ConnectionDirection, ConnectionWorkState, DEFAULT_TAILSCALE_SAMPLE_TTL,
     DisclosedConnection, DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection,
-    LiveConnectionRecord, LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind,
-    LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer,
-    PeerActivePath, PeerCapability, PeerGrant, RedactedHistoryEntry, Remote, RemoteAttemptDetail,
-    RemoteConnectivitySnapshot, RemoteDiagnosticReason, RemoteNetworkTopologySnapshot,
-    RemoteStatus, ReporterCoverage, ServingPathKind, SessionTimestamp, TailscaleStatusStanding,
-    TrafficRateReading, TrafficRateSampler, Way,
+    DisclosedHistoryEvent, LiveConnectionRecord, LocalDiscoveryCorroborationKind,
+    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
+    LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerCapability, PeerGrant,
+    RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
+    RemoteDiagnosticReason, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
+    ServingPathKind, SessionTimestamp, TailscaleStatusStanding, TrafficRateReading,
+    TrafficRateSampler, Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -722,6 +723,8 @@ pub(crate) struct AttributedRelationship {
     pub(crate) delayed: bool,
     pub(crate) last_progress_age_ms: Option<u64>,
     pub(crate) peer_is_discovered: bool,
+    pub(crate) recent_changes: Vec<DisclosedHistoryEvent>,
+    pub(crate) history_gap: bool,
 }
 
 impl AttributedRelationship {
@@ -765,6 +768,15 @@ impl AttributedRelationship {
         self.connections
             .iter()
             .find(|c| c.connection_id == connection_id)
+    }
+
+    pub(crate) fn connection_history(&self, connection_id: &str) -> Vec<&DisclosedHistoryEvent> {
+        self.recent_changes
+            .iter()
+            .filter(|ev| {
+                ev.connection_id.as_deref() == Some(connection_id) || ev.connection_id.is_none()
+            })
+            .collect()
     }
 
     pub(crate) fn tone(&self) -> PortTone {
@@ -1670,6 +1682,51 @@ impl NetworkMapSnapshot {
                     }
                 }
             }
+            MapSelection::ReportedRelationship {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+            } => {
+                let rel =
+                    self.reported_relationship(reporter_fingerprint, *direction, peer_fingerprint)?;
+                let conns: Vec<&DisclosedConnection> = rel.connections.iter().collect();
+                Some(
+                    shaman_client_model::network_topology::format_remote_redacted_diagnostics(
+                        false,
+                        rel.stale,
+                        rel.history_gap,
+                        &conns,
+                        &rel.recent_changes,
+                    ),
+                )
+            }
+            MapSelection::ReportedConnection {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+                connection_id,
+            } => {
+                let (rel, conn) = self.reported_connection(
+                    reporter_fingerprint,
+                    *direction,
+                    peer_fingerprint,
+                    connection_id,
+                )?;
+                let history: Vec<DisclosedHistoryEvent> = rel
+                    .connection_history(connection_id)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                Some(
+                    shaman_client_model::network_topology::format_remote_redacted_diagnostics(
+                        true,
+                        rel.stale,
+                        rel.history_gap,
+                        &[conn],
+                        &history,
+                    ),
+                )
+            }
             _ => None,
         }
     }
@@ -1729,6 +1786,8 @@ fn build_remote_topology(
                 delayed: report.delayed,
                 last_progress_age_ms: report.last_progress_age_ms,
                 peer_is_discovered,
+                recent_changes: rel.recent_changes.clone(),
+                history_gap: report.history_gap || rel.history_truncated,
             };
 
             if peer_is_discovered {
@@ -2651,6 +2710,9 @@ pub(crate) struct NetworkMapWindow {
     /// Selected event sequence inside "Recent changes" to explain in detail
     /// while the graph stays live (`#1253`, `#1281`).
     pub(crate) selected_history_sequence: Option<u64>,
+    /// Selected remote history event ID inside "Recent changes" for a reported
+    /// relationship or connection (`#1299`).
+    pub(crate) selected_remote_history_event_id: Option<String>,
     /// Whether expanded local performance details (traffic rates and estimated
     /// QUIC packet loss) are expanded in this window's connection inspector
     /// (`#1252`, `#1282`).
@@ -2694,6 +2756,7 @@ impl Default for NetworkMapWindow {
             ended_connection: None,
             recent_changes_expanded: false,
             selected_history_sequence: None,
+            selected_remote_history_event_id: None,
             performance_details_open: false,
             revealed_details: None,
             copied_diagnostics: false,
@@ -2780,6 +2843,7 @@ impl NetworkMapWindow {
             self.ended_connection = None;
             self.recent_changes_expanded = false;
             self.selected_history_sequence = None;
+            self.selected_remote_history_event_id = None;
             self.hide_and_release_network_details();
             self.copied_diagnostics = false;
             self.last_selected_connection = match &selection {
@@ -2823,6 +2887,7 @@ impl NetworkMapWindow {
         self.recent_changes_expanded = !self.recent_changes_expanded;
         if !self.recent_changes_expanded {
             self.selected_history_sequence = None;
+            self.selected_remote_history_event_id = None;
         }
     }
 
@@ -2831,10 +2896,23 @@ impl NetworkMapWindow {
     /// graph (`#1253`, `#1281`).
     pub(crate) fn select_history_event(&mut self, sequence: u64) {
         self.recent_changes_expanded = true;
+        self.selected_remote_history_event_id = None;
         if self.selected_history_sequence == Some(sequence) {
             self.selected_history_sequence = None;
         } else {
             self.selected_history_sequence = Some(sequence);
+        }
+    }
+
+    /// Selects or toggles one remote history event inside a reported
+    /// relationship or connection's "Recent changes" timeline (`#1299`).
+    pub(crate) fn select_remote_history_event(&mut self, event_id: String) {
+        self.recent_changes_expanded = true;
+        self.selected_history_sequence = None;
+        if self.selected_remote_history_event_id.as_deref() == Some(event_id.as_str()) {
+            self.selected_remote_history_event_id = None;
+        } else {
+            self.selected_remote_history_event_id = Some(event_id);
         }
     }
 
@@ -3346,6 +3424,38 @@ impl NetworkMapWindow {
             };
             if !still_present {
                 self.selected_history_sequence = None;
+            }
+        }
+
+        if let Some(selected_event_id) = self.selected_remote_history_event_id.as_deref() {
+            let still_present = match &self.selection {
+                MapSelection::ReportedRelationship {
+                    reporter_fingerprint,
+                    direction,
+                    peer_fingerprint,
+                } => snapshot
+                    .reported_relationship(reporter_fingerprint, *direction, peer_fingerprint)
+                    .is_some_and(|rel| {
+                        rel.recent_changes
+                            .iter()
+                            .any(|e| e.event_id == selected_event_id)
+                    }),
+                MapSelection::ReportedConnection {
+                    reporter_fingerprint,
+                    direction,
+                    peer_fingerprint,
+                    connection_id,
+                } => snapshot
+                    .reported_relationship(reporter_fingerprint, *direction, peer_fingerprint)
+                    .is_some_and(|rel| {
+                        rel.connection_history(connection_id)
+                            .iter()
+                            .any(|e| e.event_id == selected_event_id)
+                    }),
+                _ => false,
+            };
+            if !still_present {
+                self.selected_remote_history_event_id = None;
             }
         }
 

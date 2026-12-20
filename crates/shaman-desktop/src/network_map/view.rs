@@ -10,14 +10,17 @@ use shaman_client_model::connectivity::{
     HIDE_NETWORK_DETAILS_LABEL, OfferedWayCategory, SHOW_NETWORK_DETAILS_LABEL,
 };
 use shaman_client_model::network_topology::{
-    DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, PARTIAL_COVERAGE_NOTE, REMOTE_STALE_NOTE,
-    coverage_entry_label, coverage_status_role, coverage_summary_label,
-    disclosed_connectivity_label, disclosed_direction_label, reported_by_label,
+    DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, PARTIAL_COVERAGE_NOTE,
+    REMOTE_EMPTY_HISTORY_NOTE, REMOTE_HISTORY_GAP_NOTE, REMOTE_LATENCY_LOCAL_ONLY_NOTE,
+    REMOTE_STALE_NOTE, coverage_entry_label, coverage_status_role, coverage_summary_label,
+    disclosed_connectivity_label, disclosed_direction_label, disclosed_latency_label,
+    reported_by_label,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
-    ConnectionDirection, DisclosedDirection, LiveConnectionRecord, LocalDiscoveryInterfaceKind,
-    LocalDiscoveryPlatformSupport, LocalDiscoveryStanding, ReporterCoverage, format_elapsed_age,
+    ConnectionDirection, DisclosedDiagnosticReason, DisclosedDirection, DisclosedHistoryEvent,
+    LiveConnectionRecord, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
+    LocalDiscoveryStanding, ReporterCoverage, format_elapsed_age,
 };
 
 use super::model::{
@@ -3132,6 +3135,14 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     }
                 }
 
+                panel = panel.child(view_remote_recent_changes_section(
+                    map,
+                    target,
+                    &rel.recent_changes,
+                    rel.history_gap,
+                    kit,
+                ));
+
                 panel = panel.child(muted_note(PARTIAL_COVERAGE_NOTE, kit));
 
                 if rel.peer_is_discovered {
@@ -3156,6 +3167,8 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     disclosed_direction_label(rel.direction, &rel.reporter_name, &rel.peer_name),
                     conn.connection_id
                 );
+                let primary_latency =
+                    disclosed_latency_label(conn.primary.as_ref().and_then(|p| p.latency.as_ref()));
                 panel = panel
                     .child(inspector_heading(&heading, kit))
                     .child(inspector_row(
@@ -3166,15 +3179,39 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     .child(inspector_row("Connection", &conn.connection_id, kit))
                     .child(inspector_row("State", conn.state.label(), kit))
                     .child(inspector_row("Primary path", &conn.primary_label(), kit))
+                    .child(
+                        inspector_row("Latency", &primary_latency, kit)
+                            .key("network-map-inspector-remote-latency"),
+                    )
                     .child(inspector_row("Backups", &conn.backup_summary_label(), kit));
 
                 if !conn.backups.is_empty() {
                     panel = panel.child(section_label("Backup paths", kit));
                     for backup in &conn.backups {
+                        let backup_value = format!(
+                            "{} · Latency {}",
+                            backup.label(),
+                            disclosed_latency_label(backup.latency.as_ref())
+                        );
                         panel =
-                            panel.child(inspector_row(backup.state.label(), &backup.label(), kit));
+                            panel.child(inspector_row(backup.state.label(), &backup_value, kit));
                     }
                 }
+
+                panel = panel.child(muted_note(REMOTE_LATENCY_LOCAL_ONLY_NOTE, kit));
+
+                let conn_history: Vec<DisclosedHistoryEvent> = rel
+                    .connection_history(connection_id)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                panel = panel.child(view_remote_recent_changes_section(
+                    map,
+                    target,
+                    &conn_history,
+                    rel.history_gap,
+                    kit,
+                ));
 
                 let r_fp = rel.reporter_fingerprint.clone();
                 let r_dir = rel.direction;
@@ -3223,6 +3260,8 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
             | MapSelection::Incoming { .. }
             | MapSelection::Connection { .. }
             | MapSelection::DiscoveryGroup { .. }
+            | MapSelection::ReportedRelationship { .. }
+            | MapSelection::ReportedConnection { .. }
     ) {
         container = container.child(view_inspector_diagnostics_footer(map, target, kit));
     }
@@ -3555,18 +3594,137 @@ fn view_revealed_network_details_panel(map: &NetworkMapWindow, kit: &Kit) -> Opt
     Some(revealed_panel)
 }
 
+fn view_remote_recent_changes_section(
+    map: &NetworkMapWindow,
+    target: &MapTarget,
+    events: &[DisclosedHistoryEvent],
+    history_gap: bool,
+    kit: &Kit,
+) -> El {
+    let expanded = map.recent_changes_expanded;
+    let chevron = if expanded { "▾" } else { "▸" };
+    let toggle_label = if events.is_empty() {
+        format!("{chevron} Recent changes")
+    } else {
+        format!("{chevron} Recent changes ({})", events.len())
+    };
+    let toggle_target = target.clone();
+    let mut section = col().w_full().min_w(0.0).gap(6.0).pt(4.0).child(
+        Button::new(toggle_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                mutate_target(w, &toggle_target, tx, |m, _, _| {
+                    m.toggle_recent_changes();
+                });
+            })
+            .build(kit)
+            .key(MAP_RECENT_CHANGES_TOGGLE_KEY),
+    );
+
+    if !expanded {
+        return section;
+    }
+
+    if history_gap {
+        section = section.child(
+            text(REMOTE_HISTORY_GAP_NOTE)
+                .key("network-map-remote-history-gap")
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+
+    if events.is_empty() {
+        section = section.child(muted_note(REMOTE_EMPTY_HISTORY_NOTE, kit));
+        return section;
+    }
+
+    let mut list = col()
+        .key(MAP_RECENT_CHANGES_LIST_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    let mut selected_event: Option<&DisclosedHistoryEvent> = None;
+    for ev in events {
+        let is_selected =
+            map.selected_remote_history_event_id.as_deref() == Some(ev.event_id.as_str());
+        if is_selected {
+            selected_event = Some(ev);
+        }
+        let ev_id = ev.event_id.clone();
+        let row_target = target.clone();
+        let variant = if is_selected {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Ghost
+        };
+        list = list.child(
+            Button::new(ev.summary_line())
+                .variant(variant)
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    mutate_target(w, &row_target, tx, |m, _, _| {
+                        m.select_remote_history_event(ev_id.clone());
+                    });
+                })
+                .build(kit)
+                .key(format!("network-map-remote-history-event-{}", ev.event_id)),
+        );
+    }
+    section = section.child(list);
+
+    if let Some(ev) = selected_event {
+        let age = format_elapsed_age(ev.elapsed_ms);
+        let mut detail = col()
+            .key(MAP_HISTORY_DETAIL_KEY)
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .px(8.0)
+            .py(8.0)
+            .fill(kit.c.bg_base)
+            .border(1.0, kit.c.border_muted)
+            .radius(kit.radius.md)
+            .child(
+                text(format!("{} · {age}", ev.transition.label()))
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_base)
+                    .wrap(),
+            );
+        if ev.reason != DisclosedDiagnosticReason::None {
+            detail = detail.child(muted_note(&format!("Reason: {}", ev.reason.label()), kit));
+        }
+        if ev.repeat_count > 1 {
+            detail = detail.child(muted_note(
+                &format!("Repeated {} times", ev.repeat_count),
+                kit,
+            ));
+        }
+        section = section.child(detail);
+    }
+
+    section
+}
+
 fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget, kit: &Kit) -> El {
     let c = &kit.c;
     let revealed = map.network_details_revealed();
     let toggle_target = target.clone();
     let copy_target = target.clone();
+    let is_remote_selection = matches!(
+        map.selection,
+        MapSelection::ReportedRelationship { .. } | MapSelection::ReportedConnection { .. }
+    );
     let mut footer = row()
         .w_full()
         .px(12.0)
         .py(8.0)
         .gap(6.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-        .child(
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base);
+    if !is_remote_selection {
+        footer = footer.child(
             Button::new(if revealed {
                 HIDE_NETWORK_DETAILS_LABEL
             } else {
@@ -3582,6 +3740,7 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
             .build(kit)
             .key(MAP_NETWORK_DETAILS_TOGGLE_KEY),
         );
+    }
     if !matches!(map.selection, MapSelection::DiscoveryGroup { .. }) {
         footer = footer.child(
             Button::new(if map.copied_diagnostics {

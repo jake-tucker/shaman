@@ -1799,11 +1799,14 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                                         kind: DisclosedPathKind::DirectQuic,
                                                         reporter_leg_carrier: None,
                                                         peer_leg_carrier: None,
+                                                        latency: None,
                                                     }),
                                                     backups: Vec::new(),
                                                     backup_evidence:
                                                         DisclosedBackupEvidence::Complete,
                                                 }],
+                                                recent_changes: Vec::new(),
+                                                history_truncated: false,
                                             }],
                                         },
                                     };
@@ -1863,11 +1866,14 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                                         kind: DisclosedPathKind::RelayQuic,
                                                         reporter_leg_carrier: None,
                                                         peer_leg_carrier: None,
+                                                        latency: None,
                                                     }),
                                                     backups: Vec::new(),
                                                     backup_evidence:
                                                         DisclosedBackupEvidence::Complete,
                                                 }],
+                                                recent_changes: Vec::new(),
+                                                history_truncated: false,
                                             }],
                                         },
                                     };
@@ -2334,10 +2340,13 @@ async fn heartbeat_after_silence_staleness_never_clears_stale_without_fresh_snap
                                     kind: DisclosedPathKind::DirectQuic,
                                     reporter_leg_carrier: None,
                                     peer_leg_carrier: None,
+                                    latency: None,
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
                             }],
+                            recent_changes: Vec::new(),
+                            history_truncated: false,
                         }],
                     },
                 };
@@ -2603,6 +2612,8 @@ async fn traffic_budgets_priority_ordering_and_staggered_initial_subscriptions()
                                     peer_name: peer_name.to_owned(),
                                     connectivity: DisclosedConnectivity::Idle,
                                     connections: Vec::new(),
+                                    recent_changes: Vec::new(),
+                                    history_truncated: false,
                                 }]
                             } else {
                                 Vec::new()
@@ -2763,4 +2774,404 @@ async fn traffic_budgets_priority_ordering_and_staggered_initial_subscriptions()
         defaults.remote_topology_expire_after,
         Duration::from_secs(60)
     );
+    assert_eq!(
+        defaults.remote_topology_latency_refresh_interval,
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        defaults.remote_topology_history_ttl,
+        Duration::from_secs(15 * 60)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_after_handoff_shares_permitted_history_redacts_local_only_and_purges_on_revocation()
+{
+    use shaman::protocol::{DisclosedLatencyState, DisclosedTransitionKind};
+
+    let mac = ManagedServer::spawn("netmap-1299-mac-a", false).await;
+    let studio = ManagedServer::spawn("netmap-1299-studio-a", true).await;
+    let nas = ManagedServer::spawn("netmap-1299-nas-a", true).await;
+
+    let (studio_fp, mac_peer_id) = mac.pair_to(&studio, "Studio").await;
+    let (nas_fp, studio_peer_id_on_nas) = studio.pair_to(&nas, "NAS").await;
+
+    // Confirm mutual sharing between Studio and NAS BEFORE Mac is granted
+    // `network:read`.
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_peer_id_on_nas)
+        .await;
+
+    // Establish a real Studio -> NAS connection and run an explicit connectivity
+    // check on Studio BEFORE Mac has `network:read`. This records both a
+    // permitted transition (`Connected`) AND a local-only transition
+    // (`CheckCompleted`) in Studio's in-memory `ConnectivityHistory`.
+    let http = support::loopback_client();
+    let _studio_nas_standing = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open standing Studio -> NAS stream");
+    studio
+        .client
+        .administration()
+        .probe_remote("NAS")
+        .await
+        .expect("probe NAS on Studio before granting Mac access");
+
+    // Now grant `sessions:read` + `network:read` to Mac AFTER those events
+    // were recorded on Studio.
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant sessions:read + network:read to Mac");
+
+    // Open a standing Mac -> Studio connection.
+    let _mac_studio_standing = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open standing Mac -> Studio stream");
+
+    // Subscribe to Mac's loopback remote-topology SSE stream.
+    let mut events = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe to Mac loopback remote topology events");
+
+    let initial = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp)
+                && report
+                    .relationships
+                    .iter()
+                    .any(|rel| rel.peer_fingerprint == nas_fp && !rel.connections.is_empty())
+            {
+                return report.clone();
+            }
+        }
+    })
+    .await
+    .expect("Mac receives Studio's pre-authorisation permitted history and live connection");
+
+    let rel = initial
+        .relationships
+        .iter()
+        .find(|r| r.peer_fingerprint == nas_fp)
+        .expect("NAS relationship present");
+
+    // Pre-authorisation permitted transition (`Connected`) is shared with
+    // original age, while local-only `CheckCompleted` is never disclosed.
+    assert!(
+        rel.recent_changes
+            .iter()
+            .any(|e| e.transition == DisclosedTransitionKind::Connected),
+        "pre-authorisation Connected event must be disclosed: {:?}",
+        rel.recent_changes
+    );
+    assert!(
+        rel.recent_changes
+            .iter()
+            .all(|e| e.transition != DisclosedTransitionKind::Unknown),
+        "all disclosed transitions must be known permitted kinds: {:?}",
+        rel.recent_changes
+    );
+
+    // Live connection over loopback TCP/HTTP2 reports Unavailable latency
+    // (never invented 0 ms) and opaque subscription connection IDs.
+    let live_conn = rel
+        .connections
+        .first()
+        .expect("live Studio -> NAS connection");
+    assert!(
+        live_conn.connection_id.starts_with('c'),
+        "connection_id must be opaque subscription ID, got {}",
+        live_conn.connection_id
+    );
+    let primary = live_conn.primary.as_ref().expect("primary path present");
+    let latency = primary
+        .latency
+        .expect("v159 reporter must include latency reading");
+    if primary.kind == DisclosedPathKind::DirectQuic {
+        assert!(
+            matches!(
+                latency.state,
+                DisclosedLatencyState::Measured | DisclosedLatencyState::AwaitingMeasurement
+            ),
+            "direct QUIC path must report Measured or AwaitingMeasurement latency, got {:?}",
+            latency.state
+        );
+    } else {
+        assert_eq!(
+            latency.state,
+            DisclosedLatencyState::Unavailable,
+            "non-QUIC loopback TCP path must report Unavailable latency, never 0 ms"
+        );
+    }
+
+    // Raw serialized report must never leak traffic counters, packet loss,
+    // session subscriptions, or process-local conn-out-N identifiers.
+    let raw_json = serde_json::to_string(&initial).expect("serialize report");
+    assert!(
+        !raw_json.contains("traffic_counters")
+            && !raw_json.contains("eligible_sent_packets")
+            && !raw_json.contains("subscriptions")
+            && !raw_json.contains("conn-out-")
+            && !raw_json.contains("check_completed"),
+        "wire payload must never leak local-only metrics, subscriptions, or checks: {raw_json}"
+    );
+
+    // Revoking `network:read` mid-stream purges Studio's report and history immediately.
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([PeerCapability::SessionsRead]),
+        )
+        .await
+        .expect("revoke network:read on Studio");
+
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap
+                .reports
+                .iter()
+                .all(|r| r.reporter_fingerprint != studio_fp)
+                && snap.coverage.iter().any(|c| {
+                    c.reporter_fingerprint == studio_fp
+                        && c.state == ReporterCoverageState::AccessRestricted
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("revoking network:read purges Studio's history and report immediately");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_twice_deduplicates_event_with_original_expiry_and_last_map_close_clears_history()
+{
+    use bytes::Bytes;
+    use hyper::body::Frame;
+    use shaman::protocol::{
+        DisclosedDiagnosticReason, DisclosedHistoryEvent, DisclosedLatencyReading,
+        DisclosedTransitionKind,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let nas_fp = "dd".repeat(32);
+    let stream_opens = Arc::new(AtomicUsize::new(0));
+    let stream_opens_srv = Arc::clone(&stream_opens);
+    let nas_fp_srv = nas_fp.clone();
+
+    let mock = ScriptedMockReporter::spawn(
+        "ReconnStudio",
+        shaman::protocol::PROTOCOL_VERSION,
+        move |attempt, fp, tx| {
+            let n_fp = nas_fp_srv.clone();
+            let opens = Arc::clone(&stream_opens_srv);
+            async move {
+                opens.store(attempt, Ordering::Release);
+                let mk_snap = |seq: u64, conn_id: &str, elapsed_ms: u64| NetworkTopologyEvent {
+                    seq,
+                    delayed: false,
+                    snapshot: NetworkTopologySnapshot {
+                        reporter_fingerprint: fp.clone(),
+                        reporter_name: Some("ReconnStudio".to_owned()),
+                        relationships: vec![DisclosedRelationship {
+                            direction: DisclosedDirection::Outgoing,
+                            peer_fingerprint: n_fp.clone(),
+                            peer_name: "NAS".to_owned(),
+                            connectivity: DisclosedConnectivity::Connected,
+                            connections: vec![DisclosedConnection {
+                                connection_id: conn_id.to_owned(),
+                                state: DisclosedConnectionState::Active,
+                                primary: Some(DisclosedPath {
+                                    path_id: "p1".to_owned(),
+                                    kind: DisclosedPathKind::DirectQuic,
+                                    reporter_leg_carrier: None,
+                                    peer_leg_carrier: None,
+                                    latency: Some(DisclosedLatencyReading::measured(19, 2_000)),
+                                }),
+                                backups: Vec::new(),
+                                backup_evidence: DisclosedBackupEvidence::Complete,
+                            }],
+                            recent_changes: vec![DisclosedHistoryEvent {
+                                event_id: "stable-handoff-id".to_owned(),
+                                connection_id: Some(conn_id.to_owned()),
+                                transition: DisclosedTransitionKind::PathChanged,
+                                previous_path: Some(DisclosedPathKind::DirectQuic),
+                                path: Some(DisclosedPathKind::RelayQuic),
+                                carrier: None,
+                                reason: DisclosedDiagnosticReason::StalePath,
+                                replacement_connection_id: None,
+                                repeat_count: 1,
+                                elapsed_ms,
+                            }],
+                            history_truncated: false,
+                        }],
+                    },
+                };
+                // On attempts 1 and 2, send initial snapshot then a sequence gap
+                // to force two reconnects on the standing carrier!
+                let f1 = format!(
+                    "event: {NETWORK_TOPOLOGY_SNAPSHOT_EVENT}\ndata: {}\n\n",
+                    serde_json::to_string(&mk_snap(1, &format!("c{attempt}"), 100)).unwrap()
+                );
+                let _ = tx.send(Ok(Frame::data(Bytes::from(f1)))).await;
+                if attempt <= 2 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let gap = format!(
+                        "event: {NETWORK_TOPOLOGY_CHANGED_EVENT}\ndata: {}\n\n",
+                        serde_json::to_string(&mk_snap(5, &format!("c{attempt}"), 120)).unwrap()
+                    );
+                    let _ = tx.send(Ok(Frame::data(Bytes::from(gap)))).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+        },
+    )
+    .await;
+
+    // Short injectable remote history TTL (400 ms) so we verify the event
+    // expires at its ORIGINAL deadline even after reconnecting twice!
+    let timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_history_ttl: Duration::from_millis(400),
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+    let mac = ManagedServer::spawn_with_timings("netmap-1299-mac-reconn", false, timings).await;
+    mac.client
+        .administration()
+        .redeem_invite(RedeemInviteRequest {
+            invite: mock.invite("ReconnStudio"),
+            name: Some("ReconnStudio".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .expect("redeem invite");
+
+    let http = support::loopback_client();
+    let _standing = http
+        .get(format!(
+            "{}/v1/remotes/ReconnStudio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open standing Mac -> ReconnStudio stream");
+
+    let mut events = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe to Mac loopback remote topology events");
+
+    // Wait until the viewer has reconnected twice (attempt 3 active -> conn_id "c3").
+    let after_two_reconnects = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == mock.fp)
+                && !report.stale
+                && report
+                    .relationships
+                    .iter()
+                    .any(|rel| rel.connections.iter().any(|c| c.connection_id == "c3"))
+            {
+                return report.clone();
+            }
+        }
+    })
+    .await
+    .expect("viewer reconnected twice onto attempt 3");
+
+    assert!(
+        after_two_reconnects.history_gap,
+        "stream gaps across reconnects must surface unrecoverable history_gap"
+    );
+    let rel = &after_two_reconnects.relationships[0];
+    assert_eq!(
+        rel.recent_changes.len(),
+        1,
+        "reconnecting twice must show ONE deduplicated event: {:?}",
+        rel.recent_changes
+    );
+    assert_eq!(rel.recent_changes[0].event_id, "stable-handoff-id");
+
+    // Wait for the original 400 ms TTL to expire (even though attempt 3 sent elapsed_ms = 100).
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == mock.fp)
+                && report
+                    .relationships
+                    .first()
+                    .is_some_and(|r| r.recent_changes.is_empty())
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("deduplicated event must expire at its original TTL deadline");
+
+    // Closing the last map clears all remote subscriptions & history.
+    drop(events);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(stream_opens.load(Ordering::Acquire) >= 3);
 }

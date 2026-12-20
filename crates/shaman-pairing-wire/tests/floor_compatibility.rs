@@ -1156,4 +1156,108 @@ fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
         wd.reason,
         shaman_protocol::NetworkTopologyWithdrawalReason::Unknown
     );
+
+    // v159 additive latency and permitted recent changes remain mutually
+    // compatible with v158 across the unchanged floor (151).
+    let v158 = shaman_pairing::PairingProtocol {
+        version: shaman_protocol::NETWORK_TOPOLOGY_LATENCY_AND_HISTORY_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(v158.version));
+    assert!(v158.speaks_with(current.version));
+    assert!(current.judge_peer(&v158.stated()).is_ok());
+    assert!(v158.judge_peer(&current.stated()).is_ok());
+
+    // v158 payload without `latency`, `recent_changes`, or `history_truncated`
+    // decodes cleanly on v159 with None / empty / false defaults.
+    assert!(conn.primary.as_ref().unwrap().latency.is_none());
+    assert!(conn.backups[0].latency.is_none());
+    assert!(
+        live_event.snapshot.relationships[0]
+            .recent_changes
+            .is_empty()
+    );
+    assert!(!live_event.snapshot.relationships[0].history_truncated);
+
+    // v159 payload with unknown future latency state, transition, and reason
+    // falls back tolerantly.
+    let v159_event: NetworkTopologyEvent = serde_json::from_value(json!({
+        "seq": 9,
+        "snapshot": {
+            "reporter_fingerprint": "aa".repeat(32),
+            "relationships": [
+                {
+                    "direction": "outgoing",
+                    "peer_fingerprint": "ee".repeat(32),
+                    "peer_name": "NAS",
+                    "connectivity": "connected",
+                    "connections": [
+                        {
+                            "connection_id": "c1",
+                            "state": "active",
+                            "primary": {
+                                "path_id": "p1",
+                                "kind": "direct_quic",
+                                "latency": {
+                                    "state": "future_latency_state",
+                                    "smoothed_ms": 15,
+                                    "sample_age_ms": 2000,
+                                    "future_extra": true
+                                }
+                            },
+                            "backups": [
+                                {
+                                    "path_id": "p2",
+                                    "kind": "relay_quic",
+                                    "state": "ready",
+                                    "latency": {
+                                        "state": "measured",
+                                        "smoothed_ms": 42,
+                                        "sample_age_ms": 5000
+                                    }
+                                }
+                            ]
+                        }
+                    ],
+                    "recent_changes": [
+                        {
+                            "event_id": "abc123",
+                            "connection_id": "c1",
+                            "transition": "future_transition",
+                            "reason": "future_reason",
+                            "elapsed_ms": 120000,
+                            "future_field": "ignored"
+                        }
+                    ],
+                    "history_truncated": true
+                }
+            ]
+        }
+    }))
+    .expect("v159 latency and history payload tolerates unknown kinds");
+    let rel159 = &v159_event.snapshot.relationships[0];
+    assert!(rel159.history_truncated);
+    assert_eq!(
+        rel159.connections[0]
+            .primary
+            .as_ref()
+            .unwrap()
+            .latency
+            .unwrap()
+            .state,
+        shaman_protocol::DisclosedLatencyState::Unknown
+    );
+    assert_eq!(
+        rel159.connections[0].backups[0].latency.unwrap().state,
+        shaman_protocol::DisclosedLatencyState::Measured
+    );
+    assert_eq!(
+        rel159.recent_changes[0].transition,
+        shaman_protocol::DisclosedTransitionKind::Unknown
+    );
+    assert_eq!(
+        rel159.recent_changes[0].reason,
+        shaman_protocol::DisclosedDiagnosticReason::Unknown
+    );
+    assert_eq!(rel159.recent_changes[0].repeat_count, 1);
 }

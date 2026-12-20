@@ -6,7 +6,8 @@
 //! "version" or "floor" (ADR-0078).
 
 use shaman_protocol::{
-    DisclosedConnectivity, DisclosedDirection, ReporterCoverage, ReporterCoverageState,
+    DisclosedConnection, DisclosedConnectivity, DisclosedDirection, DisclosedHistoryEvent,
+    DisclosedLatencyReading, ReporterCoverage, ReporterCoverageState,
 };
 
 use crate::status::StatusRole;
@@ -94,6 +95,113 @@ pub const fn coverage_status_role(state: ReporterCoverageState) -> StatusRole {
 /// Explanation shown when a reporter's retained observation is stale after
 /// confirmed loss, broken continuity, or 30 s silence (`#1250`, `#1296`).
 pub const REMOTE_STALE_NOTE: &str = "Report is stale and live connection claims have been withdrawn. Losing a reporter does not prove remote machines disconnected.";
+
+/// Explanation shown when an unrecoverable coverage gap occurred in remotely
+/// obtained recent changes (`#1252`, `#1299`).
+pub const REMOTE_HISTORY_GAP_NOTE: &str = "Coverage gap — earlier remote changes may be missing. Missing coverage does not mean remote machines disconnected.";
+
+/// Empty state wording for a reported relationship or connection with no
+/// permitted recent changes in the 15-minute window (`#1299`).
+pub const REMOTE_EMPTY_HISTORY_NOTE: &str =
+    "No permitted recent changes recorded in the last 15 minutes.";
+
+/// Privacy boundary explanation shown in remote connection details (`#1299`).
+pub const REMOTE_LATENCY_LOCAL_ONLY_NOTE: &str =
+    "Traffic rates, packet loss, and session activity stay local to each machine.";
+
+/// Formats a reporter's disclosed latency reading in ordinary sentence case,
+/// mapping omitted readings from older peers to `"Unavailable"` (`#1252`,
+/// `#1299`).
+pub fn disclosed_latency_label(latency: Option<&DisclosedLatencyReading>) -> String {
+    match latency {
+        Some(reading) => reading.label(),
+        None => "Unavailable".to_owned(),
+    }
+}
+
+/// Formats a user-initiated redacted diagnostic summary for a reported
+/// relationship or reported connection using the strict `#1252` / `#1299`
+/// allowlist.
+///
+/// Includes only available latency, measurement ages, transport kinds,
+/// anonymous connection references, relative timing, and permitted reason
+/// categories — never names, fingerprints, addresses, interfaces, sessions,
+/// credentials, packet loss, or traffic rates.
+pub fn format_remote_redacted_diagnostics(
+    is_single_connection: bool,
+    stale: bool,
+    history_gap: bool,
+    connections: &[&DisclosedConnection],
+    history: &[DisclosedHistoryEvent],
+) -> String {
+    let mut lines = vec![
+        "Shaman network diagnostics (redacted)".to_owned(),
+        format!(
+            "Scope: {}",
+            if is_single_connection {
+                "reported connection"
+            } else {
+                "reported relationship"
+            }
+        ),
+        format!("Standing: {}", if stale { "stale" } else { "reporting" }),
+    ];
+
+    let mut conn_slots: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for (idx, conn) in connections.iter().enumerate() {
+        let anon = format!("conn-{}", idx + 1);
+        conn_slots.insert(conn.connection_id.as_str(), anon.clone());
+        let primary_latency =
+            disclosed_latency_label(conn.primary.as_ref().and_then(|p| p.latency.as_ref()));
+        lines.push(format!(
+            "{anon} · {} · {} · latency {primary_latency} · {}",
+            conn.state.label(),
+            conn.primary_label(),
+            conn.backup_summary_label(),
+        ));
+        for backup in &conn.backups {
+            let b_lat = disclosed_latency_label(backup.latency.as_ref());
+            lines.push(format!(
+                "  backup · {} · {} · latency {b_lat}",
+                backup.state.label(),
+                backup.label(),
+            ));
+        }
+    }
+
+    if history_gap {
+        lines.push("Coverage gap: earlier remote changes may be missing.".to_owned());
+    }
+
+    if history.is_empty() {
+        lines.push(format!("Recent changes: {REMOTE_EMPTY_HISTORY_NOTE}"));
+    } else {
+        lines.push("Recent changes:".to_owned());
+        let mut next_extra = connections.len() + 1;
+        for ev in history {
+            let anon_ref = ev.connection_id.as_deref().map(|id| {
+                if let Some(existing) = conn_slots.get(id) {
+                    existing.clone()
+                } else {
+                    let slot = format!("conn-{next_extra}");
+                    next_extra += 1;
+                    conn_slots.insert(id, slot.clone());
+                    slot
+                }
+            });
+            lines.push(format!(
+                "  {}",
+                ev.format_redacted_line(anon_ref.as_deref())
+            ));
+        }
+    }
+
+    lines.push(
+        "Excluded: traffic rates, packet loss, session activity, addresses, and machine names."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
 
 /// Concise edge label for a stale disclosed remote relationship in the graph.
 pub fn disclosed_stale_edge_label(reporter_name: &str) -> String {

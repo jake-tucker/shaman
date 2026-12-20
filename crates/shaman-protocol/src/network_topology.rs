@@ -25,11 +25,19 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BackupEvidence, BackupPathState, RelayLegCarrier, ServingPathKind};
+use crate::{
+    BackupEvidence, BackupPathState, ConnectivityTransitionKind, DEFAULT_LATENCY_HISTORICAL_AFTER,
+    PathLatencyReading, RelayLegCarrier, RemoteDiagnosticReason, ServingPathKind,
+    format_elapsed_age,
+};
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+const fn one_repeat() -> u32 {
+    1
 }
 
 /// First pairing protocol version serving authorised filtered network topology
@@ -41,6 +49,16 @@ pub const NETWORK_TOPOLOGY_SINCE: u32 = 157;
 /// reporting heartbeats, and explicit withdrawal events on
 /// `GET /v1/network/topology/events` (ADR-0078, #1296).
 pub const NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE: u32 = 158;
+
+/// First pairing protocol version adding permitted path latency readings and
+/// permitted recent connectivity changes on `DisclosedRelationship`
+/// (ADR-0078, #1299).
+pub const NETWORK_TOPOLOGY_LATENCY_AND_HISTORY_SINCE: u32 = 159;
+
+/// Default periodic refresh interval for authorised remote latency readings
+/// from existing available evidence (`#1250`, `#1252`, `#1299`). Never triggers
+/// probes, wakeups, or viewing demand.
+pub const DEFAULT_REMOTE_LATENCY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Target end-to-end latency from a remote transport transition to display on
 /// the viewer under normal conditions (`#1250`, `#1296`).
@@ -342,6 +360,369 @@ impl From<BackupEvidence> for DisclosedBackupEvidence {
     }
 }
 
+/// Availability state of a reporter's end-to-end latency reading on one path
+/// (crosses the Pairing wire; `#1252`, `#1299`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosedLatencyState {
+    Measured,
+    AwaitingMeasurement,
+    Unavailable,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Measured end-to-end round-trip latency for one disclosed path instance
+/// (crosses the Pairing wire; `#1252`, `#1299`).
+///
+/// Only smoothed end-to-end latency and its measurement age cross the wire —
+/// never packet loss, traffic byte rates, or session/work activity.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedLatencyReading {
+    #[serde(default)]
+    pub state: DisclosedLatencyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoothed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_age_ms: Option<u64>,
+}
+
+impl From<PathLatencyReading> for DisclosedLatencyReading {
+    fn from(reading: PathLatencyReading) -> Self {
+        match reading {
+            PathLatencyReading::Measured {
+                smoothed_ms,
+                sample_age_ms,
+            } => Self {
+                state: DisclosedLatencyState::Measured,
+                smoothed_ms: Some(smoothed_ms),
+                sample_age_ms: Some(sample_age_ms),
+            },
+            PathLatencyReading::AwaitingMeasurement => Self {
+                state: DisclosedLatencyState::AwaitingMeasurement,
+                smoothed_ms: None,
+                sample_age_ms: None,
+            },
+            PathLatencyReading::Unavailable => Self {
+                state: DisclosedLatencyState::Unavailable,
+                smoothed_ms: None,
+                sample_age_ms: None,
+            },
+        }
+    }
+}
+
+impl DisclosedLatencyReading {
+    pub const fn measured(smoothed_ms: u64, sample_age_ms: u64) -> Self {
+        Self {
+            state: DisclosedLatencyState::Measured,
+            smoothed_ms: Some(smoothed_ms),
+            sample_age_ms: Some(sample_age_ms),
+        }
+    }
+
+    pub const fn awaiting_measurement() -> Self {
+        Self {
+            state: DisclosedLatencyState::AwaitingMeasurement,
+            smoothed_ms: None,
+            sample_age_ms: None,
+        }
+    }
+
+    pub const fn unavailable() -> Self {
+        Self {
+            state: DisclosedLatencyState::Unavailable,
+            smoothed_ms: None,
+            sample_age_ms: None,
+        }
+    }
+
+    pub const fn is_historical(&self) -> bool {
+        match (self.state, self.sample_age_ms) {
+            (DisclosedLatencyState::Measured, Some(age_ms)) => {
+                age_ms >= DEFAULT_LATENCY_HISTORICAL_AFTER.as_millis() as u64
+            }
+            _ => false,
+        }
+    }
+
+    pub fn advance_age_ms(&mut self, delta_ms: u64) {
+        if self.state == DisclosedLatencyState::Measured
+            && let Some(age) = self.sample_age_ms.as_mut()
+        {
+            *age = age.saturating_add(delta_ms);
+        }
+    }
+
+    /// Formats this reading in ordinary sentence case (`#1252`, `#1299`).
+    pub fn label(&self) -> String {
+        match (self.state, self.smoothed_ms, self.sample_age_ms) {
+            (DisclosedLatencyState::Measured, Some(smoothed_ms), Some(sample_age_ms)) => {
+                let age = format_elapsed_age(sample_age_ms);
+                if self.is_historical() {
+                    format!("{smoothed_ms} ms · last measured {age}")
+                } else {
+                    format!("{smoothed_ms} ms · {age}")
+                }
+            }
+            (DisclosedLatencyState::AwaitingMeasurement, _, _) => "Awaiting measurement".to_owned(),
+            (DisclosedLatencyState::Unavailable, _, _) => "Unavailable".to_owned(),
+            _ => "Latency unknown".to_owned(),
+        }
+    }
+}
+
+/// Permitted connectivity transition category shared across the Pairing wire
+/// (`#1252`, `#1299`). Excludes local-only check completions, socket bind
+/// failures, access administration, and compatibility changes.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosedTransitionKind {
+    Connected,
+    PathChanged,
+    BackupReady,
+    BackupLost,
+    CarrierChanged,
+    Fallback,
+    UdpSuppressed,
+    Interruption,
+    Recovered,
+    Replaced,
+    Disconnected,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DisclosedTransitionKind {
+    /// Converts a local [`ConnectivityTransitionKind`] into its permitted
+    /// Pairing-wire counterpart, returning `None` for local-only transitions
+    /// (checks, access administration, bind failures, compatibility).
+    pub const fn from_local(kind: ConnectivityTransitionKind) -> Option<Self> {
+        match kind {
+            ConnectivityTransitionKind::Connected => Some(Self::Connected),
+            ConnectivityTransitionKind::PathChanged => Some(Self::PathChanged),
+            ConnectivityTransitionKind::BackupReady => Some(Self::BackupReady),
+            ConnectivityTransitionKind::BackupLost => Some(Self::BackupLost),
+            ConnectivityTransitionKind::CarrierChanged => Some(Self::CarrierChanged),
+            ConnectivityTransitionKind::Fallback => Some(Self::Fallback),
+            ConnectivityTransitionKind::UdpSuppressed => Some(Self::UdpSuppressed),
+            ConnectivityTransitionKind::Interruption => Some(Self::Interruption),
+            ConnectivityTransitionKind::Recovered => Some(Self::Recovered),
+            ConnectivityTransitionKind::Replaced => Some(Self::Replaced),
+            ConnectivityTransitionKind::Disconnected => Some(Self::Disconnected),
+            ConnectivityTransitionKind::CheckCompleted
+            | ConnectivityTransitionKind::BindFailed
+            | ConnectivityTransitionKind::AccessChanged
+            | ConnectivityTransitionKind::Incompatible
+            | ConnectivityTransitionKind::Unknown => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "Connected",
+            Self::PathChanged => "Path changed",
+            Self::BackupReady => "Backup ready",
+            Self::BackupLost => "Backup lost",
+            Self::CarrierChanged => "Carrier changed",
+            Self::Fallback => "Fallback",
+            Self::UdpSuppressed => "Preferring TCP",
+            Self::Interruption => "Interrupted",
+            Self::Recovered => "Recovered",
+            Self::Replaced => "Replaced",
+            Self::Disconnected => "Disconnected",
+            Self::Unknown => "Event",
+        }
+    }
+}
+
+/// Permitted diagnostic reason category shared across the Pairing wire
+/// (`#1252`, `#1299`). Excludes local policy, OS permissions, relay account or
+/// login state, identity mismatches, access administration, compatibility, and
+/// session refreshes.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosedDiagnosticReason {
+    #[default]
+    None,
+    UdpDidNotAnswer,
+    StalePath,
+    ValidationFailure,
+    Overload,
+    CancelledRace,
+    RelayUnreachable,
+    ListenerClosed,
+    NetworkChanged,
+    NoNetwork,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DisclosedDiagnosticReason {
+    /// Converts a local [`RemoteDiagnosticReason`] into its permitted
+    /// Pairing-wire counterpart, redacting local-only, credential, session,
+    /// and access-administration reasons to [`Self::None`].
+    pub const fn from_local(reason: RemoteDiagnosticReason) -> Self {
+        match reason {
+            RemoteDiagnosticReason::None => Self::None,
+            RemoteDiagnosticReason::UdpDidNotAnswer => Self::UdpDidNotAnswer,
+            RemoteDiagnosticReason::StalePath => Self::StalePath,
+            RemoteDiagnosticReason::ValidationFailure => Self::ValidationFailure,
+            RemoteDiagnosticReason::Overload => Self::Overload,
+            RemoteDiagnosticReason::CancelledRace => Self::CancelledRace,
+            RemoteDiagnosticReason::RelayUnreachable => Self::RelayUnreachable,
+            RemoteDiagnosticReason::ListenerClosed => Self::ListenerClosed,
+            RemoteDiagnosticReason::NetworkChanged => Self::NetworkChanged,
+            RemoteDiagnosticReason::NoNetwork => Self::NoNetwork,
+            RemoteDiagnosticReason::Policy
+            | RemoteDiagnosticReason::AbsentSupport
+            | RemoteDiagnosticReason::BindFailure
+            | RemoteDiagnosticReason::WrongIdentity
+            | RemoteDiagnosticReason::LoginNeeded
+            | RemoteDiagnosticReason::OtherAccount
+            | RemoteDiagnosticReason::LocalNetworkDenied
+            | RemoteDiagnosticReason::AccessPaused
+            | RemoteDiagnosticReason::Incompatible
+            | RemoteDiagnosticReason::SessionRefresh
+            | RemoteDiagnosticReason::Unknown => Self::None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::UdpDidNotAnswer => crate::UDP_DID_NOT_ANSWER,
+            Self::StalePath => "stale path",
+            Self::ValidationFailure => "path validation failed",
+            Self::Overload => "server busy",
+            Self::CancelledRace => "cancelled race",
+            Self::RelayUnreachable => "relay unreachable",
+            Self::ListenerClosed => "serving listener closed",
+            Self::NetworkChanged => "network changed",
+            Self::NoNetwork => "no network",
+            Self::Unknown => "connection interrupted",
+        }
+    }
+}
+
+/// One permitted recent connectivity change disclosed by a reporting server
+/// for a mutually shared directed pairing (crosses the Pairing wire; `#1252`,
+/// `#1299`).
+///
+/// Contains only permitted transition categories, path kinds, relay carriers,
+/// elapsed age, repeat counts, and permitted reason categories — never packet
+/// loss, traffic rates, sessions, stream continuity, access administration,
+/// addresses, interfaces, or raw sequence numbers that could leak hidden
+/// pairings.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedHistoryEvent {
+    /// Stable opaque per-event identifier scoped to the reporting server's
+    /// process and pairing lifetime so reconnecting viewers deduplicate events
+    /// without learning hidden-pairing counts.
+    pub event_id: String,
+    /// Subscription-scoped opaque connection identifier (`"c1"`, …) when the
+    /// event belongs to a specific connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub transition: DisclosedTransitionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<DisclosedPathKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<DisclosedPathKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<DisclosedRelayLegCarrier>,
+    #[serde(default)]
+    pub reason: DisclosedDiagnosticReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_connection_id: Option<String>,
+    #[serde(default = "one_repeat")]
+    pub repeat_count: u32,
+    /// Original elapsed age in milliseconds at snapshot time.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+impl DisclosedHistoryEvent {
+    /// Formats a single concise display line for UI timelines.
+    pub fn summary_line(&self) -> String {
+        let mut parts = vec![
+            format_elapsed_age(self.elapsed_ms),
+            self.transition.label().to_owned(),
+        ];
+        match (self.previous_path, self.path) {
+            (Some(prev), Some(next)) if prev != next => {
+                parts.push(format!("{} → {}", prev.label(), next.label()));
+            }
+            (_, Some(path)) => {
+                parts.push(path.label().to_owned());
+            }
+            (Some(prev), None) => {
+                parts.push(prev.label().to_owned());
+            }
+            (None, None) => {}
+        }
+        if let Some(carrier) = self.carrier.and_then(DisclosedRelayLegCarrier::label) {
+            parts.push(carrier.to_owned());
+        }
+        if self.reason != DisclosedDiagnosticReason::None {
+            parts.push(self.reason.label().to_owned());
+        }
+        if self.repeat_count > 1 {
+            parts.push(format!("×{}", self.repeat_count));
+        }
+        parts.join(" · ")
+    }
+
+    /// Formats a strictly anonymous redacted diagnostic line (never includes
+    /// names, fingerprints, addresses, interfaces, or raw IDs).
+    pub fn format_redacted_line(&self, connection_ref: Option<&str>) -> String {
+        let mut parts = vec![format_elapsed_age(self.elapsed_ms)];
+        if let Some(conn_ref) = connection_ref {
+            parts.push(conn_ref.to_owned());
+        }
+        parts.push(self.transition.label().to_owned());
+        match (self.previous_path, self.path) {
+            (Some(prev), Some(next)) if prev != next => {
+                parts.push(format!("{} → {}", prev.label(), next.label()));
+            }
+            (_, Some(path)) => {
+                parts.push(path.label().to_owned());
+            }
+            (Some(prev), None) => {
+                parts.push(prev.label().to_owned());
+            }
+            (None, None) => {}
+        }
+        if let Some(carrier) = self.carrier.and_then(DisclosedRelayLegCarrier::label) {
+            parts.push(carrier.to_owned());
+        }
+        if self.reason != DisclosedDiagnosticReason::None {
+            parts.push(self.reason.label().to_owned());
+        }
+        if self.repeat_count > 1 {
+            parts.push(format!("×{}", self.repeat_count));
+        }
+        parts.join(" · ")
+    }
+}
+
 /// Primary transport path instance disclosed for one live connection by the
 /// reporting server (crosses the Pairing wire; never contains IP addresses,
 /// ports, or interface names).
@@ -359,6 +740,11 @@ pub struct DisclosedPath {
     /// Carrier on the remote peer's relay leg, present only where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_leg_carrier: Option<DisclosedRelayLegCarrier>,
+    /// Reporter's measured smoothed end-to-end latency on this primary path
+    /// (`PROTOCOL_VERSION >= 159`, `#1299`). `None` when omitted by an older
+    /// reporter. Never carries loss, traffic rates, or session activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<DisclosedLatencyReading>,
 }
 
 impl DisclosedPath {
@@ -395,6 +781,11 @@ pub struct DisclosedBackupPath {
     pub peer_leg_carrier: Option<DisclosedRelayLegCarrier>,
     #[serde(default)]
     pub state: DisclosedBackupState,
+    /// Reporter's measured smoothed end-to-end latency on this backup path
+    /// (`PROTOCOL_VERSION >= 159`, `#1299`). `None` when omitted by an older
+    /// reporter. Never carries loss, traffic rates, or session activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<DisclosedLatencyReading>,
 }
 
 impl DisclosedBackupPath {
@@ -497,6 +888,14 @@ pub struct DisclosedRelationship {
     /// primary and validated backup paths (`PROTOCOL_VERSION >= 158`, `#1296`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<DisclosedConnection>,
+    /// Permitted recent connectivity changes within the preceding 15 minutes
+    /// (`PROTOCOL_VERSION >= 159`, `#1299`), newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_changes: Vec<DisclosedHistoryEvent>,
+    /// `true` when earlier events for this relationship were evicted by
+    /// retention limits on the reporter (`PROTOCOL_VERSION >= 159`, `#1299`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_truncated: bool,
 }
 
 /// Filtered topology snapshot reported by one Server to an authorised
@@ -624,8 +1023,12 @@ pub fn classify_topology_change(
                 return TopologyUpdatePriority::Withdrawal;
             };
             // Primary path changed on the same connection (promotion / switch)
-            // or lifecycle transitioned (e.g. Active -> Draining).
-            if prev_conn.primary != next_conn.primary || prev_conn.state != next_conn.state {
+            // or lifecycle transitioned (e.g. Active -> Draining). Ignore
+            // latency-only refreshes so routine latency updates stay `Routine`
+            // and yield to withdrawals and handoffs under budget pressure.
+            if !same_primary_path_identity(prev_conn.primary.as_ref(), next_conn.primary.as_ref())
+                || prev_conn.state != next_conn.state
+            {
                 has_handoff = true;
             }
             // A ready backup lost ready status without being promoted to primary.
@@ -678,6 +1081,130 @@ pub fn classify_topology_change(
     } else {
         TopologyUpdatePriority::Routine
     }
+}
+
+fn same_primary_path_identity(a: Option<&DisclosedPath>, b: Option<&DisclosedPath>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.path_id == b.path_id
+                && a.kind == b.kind
+                && a.reporter_leg_carrier == b.reporter_leg_carrier
+                && a.peer_leg_carrier == b.peer_leg_carrier
+        }
+        _ => false,
+    }
+}
+
+fn same_latency_ignoring_age_drift(
+    a: Option<&DisclosedLatencyReading>,
+    b: Option<&DisclosedLatencyReading>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.state == b.state
+                && a.smoothed_ms == b.smoothed_ms
+                && a.is_historical() == b.is_historical()
+        }
+        _ => false,
+    }
+}
+
+fn same_history_event_ignoring_age(a: &DisclosedHistoryEvent, b: &DisclosedHistoryEvent) -> bool {
+    a.event_id == b.event_id
+        && a.connection_id == b.connection_id
+        && a.transition == b.transition
+        && a.previous_path == b.previous_path
+        && a.path == b.path
+        && a.carrier == b.carrier
+        && a.reason == b.reason
+        && a.replacement_connection_id == b.replacement_connection_id
+        && a.repeat_count == b.repeat_count
+}
+
+/// Compares two filtered topology snapshots while ignoring pure monotonic
+/// clock-tick drift in `sample_age_ms` (when `smoothed_ms` and historical
+/// standing are unchanged) and `elapsed_ms` on already-disclosed history
+/// events.
+///
+/// This guarantees that unrelated local wakes (such as adding or mutating a
+/// private pairing) never advance `seq` or emit spurious SSE events (`#1250`,
+/// `#1299`).
+pub fn snapshots_structurally_equal(
+    a: &NetworkTopologySnapshot,
+    b: &NetworkTopologySnapshot,
+) -> bool {
+    if a.reporter_fingerprint != b.reporter_fingerprint
+        || a.reporter_name != b.reporter_name
+        || a.relationships.len() != b.relationships.len()
+    {
+        return false;
+    }
+    a.relationships
+        .iter()
+        .zip(&b.relationships)
+        .all(|(ra, rb)| {
+            ra.direction == rb.direction
+                && ra.peer_fingerprint == rb.peer_fingerprint
+                && ra.peer_name == rb.peer_name
+                && ra.connectivity == rb.connectivity
+                && ra.history_truncated == rb.history_truncated
+                && ra.connections.len() == rb.connections.len()
+                && ra.connections.iter().zip(&rb.connections).all(|(ca, cb)| {
+                    ca.connection_id == cb.connection_id
+                        && ca.state == cb.state
+                        && ca.backup_evidence == cb.backup_evidence
+                        && same_primary_path_identity(ca.primary.as_ref(), cb.primary.as_ref())
+                        && same_latency_ignoring_age_drift(
+                            ca.primary.as_ref().and_then(|p| p.latency.as_ref()),
+                            cb.primary.as_ref().and_then(|p| p.latency.as_ref()),
+                        )
+                        && ca.backups.len() == cb.backups.len()
+                        && ca.backups.iter().zip(&cb.backups).all(|(ba, bb)| {
+                            ba.path_id == bb.path_id
+                                && ba.kind == bb.kind
+                                && ba.reporter_leg_carrier == bb.reporter_leg_carrier
+                                && ba.peer_leg_carrier == bb.peer_leg_carrier
+                                && ba.state == bb.state
+                                && same_latency_ignoring_age_drift(
+                                    ba.latency.as_ref(),
+                                    bb.latency.as_ref(),
+                                )
+                        })
+                })
+                && ra.recent_changes.len() == rb.recent_changes.len()
+                && ra
+                    .recent_changes
+                    .iter()
+                    .zip(&rb.recent_changes)
+                    .all(|(ea, eb)| same_history_event_ignoring_age(ea, eb))
+        })
+}
+
+/// Returns `true` when `next` carries any measured latency reading (or a
+/// changed latency state/value relative to `prev`) that warrants a 5-second
+/// routine latency refresh (`#1252`, `#1299`).
+pub fn has_latency_refresh_delta(
+    prev: &NetworkTopologySnapshot,
+    next: &NetworkTopologySnapshot,
+) -> bool {
+    if !snapshots_structurally_equal(prev, next) {
+        return true;
+    }
+    next.relationships.iter().any(|rel| {
+        rel.connections.iter().any(|conn| {
+            conn.primary
+                .as_ref()
+                .and_then(|p| p.latency.as_ref())
+                .is_some_and(|l| l.state == DisclosedLatencyState::Measured)
+                || conn.backups.iter().any(|b| {
+                    b.latency
+                        .as_ref()
+                        .is_some_and(|l| l.state == DisclosedLatencyState::Measured)
+                })
+        })
+    })
 }
 
 /// Coverage standing of one distinct outgoing paired server on the viewer
@@ -769,6 +1296,12 @@ pub struct RemoteTopologyReport {
     /// Filtered relationships currently disclosed by this reporter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relationships: Vec<DisclosedRelationship>,
+    /// `true` when an unrecoverable coverage gap occurred for this reporter
+    /// (stream gap, reporter staleness/reconnect, or retention cap eviction;
+    /// `#1252`, `#1299`). Missing coverage never implies remote machines
+    /// disconnected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub history_gap: bool,
 }
 
 /// Coherent, revisioned loopback snapshot of authorised remote topology
@@ -831,6 +1364,18 @@ mod tests {
         let withdraw_reason: NetworkTopologyWithdrawalReason =
             serde_json::from_str("\"future_reason\"").expect("unknown withdraw reason");
         assert_eq!(withdraw_reason, NetworkTopologyWithdrawalReason::Unknown);
+
+        let latency_state: DisclosedLatencyState =
+            serde_json::from_str("\"future_latency\"").expect("unknown latency state");
+        assert_eq!(latency_state, DisclosedLatencyState::Unknown);
+
+        let transition: DisclosedTransitionKind =
+            serde_json::from_str("\"future_transition\"").expect("unknown transition");
+        assert_eq!(transition, DisclosedTransitionKind::Unknown);
+
+        let reason: DisclosedDiagnosticReason =
+            serde_json::from_str("\"future_diagnostic\"").expect("unknown diagnostic reason");
+        assert_eq!(reason, DisclosedDiagnosticReason::Unknown);
     }
 
     #[test]
@@ -873,6 +1418,7 @@ mod tests {
                 kind: DisclosedPathKind::DirectQuic,
                 reporter_leg_carrier: None,
                 peer_leg_carrier: None,
+                latency: Some(DisclosedLatencyReading::measured(18, 2_000)),
             }),
             backups: vec![DisclosedBackupPath {
                 path_id: "p-relay".to_owned(),
@@ -880,6 +1426,7 @@ mod tests {
                 reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                 peer_leg_carrier: None,
                 state: DisclosedBackupState::Ready,
+                latency: Some(DisclosedLatencyReading::measured(42, 4_000)),
             }],
             backup_evidence: DisclosedBackupEvidence::Complete,
         };
@@ -892,6 +1439,8 @@ mod tests {
                 peer_name: "iPhone".to_owned(),
                 connectivity: DisclosedConnectivity::Connected,
                 connections: vec![conn_direct_with_backup],
+                recent_changes: Vec::new(),
+                history_truncated: false,
             }],
         };
 
@@ -902,11 +1451,24 @@ mod tests {
             kind: DisclosedPathKind::RelayQuic,
             reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
             peer_leg_carrier: None,
+            latency: Some(DisclosedLatencyReading::measured(42, 4_000)),
         });
         promoted.relationships[0].connections[0].backups.clear();
         assert_eq!(
             classify_topology_change(&base, &promoted),
             TopologyUpdatePriority::Handoff
+        );
+
+        // 2. Latency-only update on the same primary path is Routine (never Handoff).
+        let mut latency_updated = base.clone();
+        latency_updated.relationships[0].connections[0]
+            .primary
+            .as_mut()
+            .unwrap()
+            .latency = Some(DisclosedLatencyReading::measured(24, 1_000));
+        assert_eq!(
+            classify_topology_change(&base, &latency_updated),
+            TopologyUpdatePriority::Routine
         );
 
         // 2. Relationship removal is Withdrawal (highest priority).

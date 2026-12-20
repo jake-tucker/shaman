@@ -251,6 +251,13 @@ pub struct ServerTimings {
     /// `GET /v1/network/topology/events` (`#1250`, `#1296`). Confirms delivery
     /// continuity only; never refreshes path validation or peer response ages.
     pub remote_topology_heartbeat_interval: Duration,
+    /// Interval between routine authorised remote latency refreshes from
+    /// existing available evidence on `GET /v1/network/topology/events`
+    /// (`#1250`, `#1252`, `#1299`). Never triggers probes or wakeups.
+    pub remote_topology_latency_refresh_interval: Duration,
+    /// Maximum retention window for remotely obtained connectivity history on
+    /// the viewer (`15 min` default; `#1252`, `#1299`).
+    pub remote_topology_history_ttl: Duration,
     /// Silence window before a reporter's retained observation is marked stale
     /// and its live connection claims are withdrawn (`#1250`, `#1296`).
     pub remote_topology_stale_after: Duration,
@@ -679,6 +686,9 @@ impl Default for ServerTimings {
                 crate::protocol::DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL,
             remote_topology_heartbeat_interval:
                 crate::protocol::DEFAULT_REMOTE_TOPOLOGY_HEARTBEAT_INTERVAL,
+            remote_topology_latency_refresh_interval:
+                crate::protocol::DEFAULT_REMOTE_LATENCY_REFRESH_INTERVAL,
+            remote_topology_history_ttl: crate::protocol::CONNECTIVITY_HISTORY_TTL,
             remote_topology_stale_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STALE_AFTER,
             remote_topology_expire_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER,
             remote_topology_stagger_step: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP,
