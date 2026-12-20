@@ -5062,10 +5062,22 @@ impl Redeemer {
         &self,
         name: &str,
     ) -> std::result::Result<RemoteRemoval, PairingFailure> {
+        self.remove_reviewed_remote(name, None).await
+    }
+
+    /// The local name may have been reused since the reader confirmed it.
+    pub async fn remove_reviewed_remote(
+        &self,
+        name: &str,
+        fingerprint: Option<&str>,
+    ) -> std::result::Result<RemoteRemoval, PairingFailure> {
         let remote = self.stored_remote(name)?;
+        if fingerprint.is_some_and(|pin| pin != remote.remote.fingerprint) {
+            return Err(Self::changed_remote());
+        }
         let _withdrawing = Withdrawing::begin(self, &remote);
         let acknowledged = self.ask_remote_to_withdraw(&remote).await;
-        self.delete_remote(name)?;
+        self.delete_pairing(name, Some(PairingKey::of(&remote)))?;
         if acknowledged {
             self.hooked(|hooks| hooks.withdrawn(self, remote.server_pin));
         }
@@ -5472,6 +5484,21 @@ impl Redeemer {
 
     /// Forgets the Remote `name` here, asking nothing of it.
     pub fn delete_remote(&self, name: &str) -> std::result::Result<(), PairingFailure> {
+        self.delete_pairing(name, None)
+    }
+
+    fn changed_remote() -> PairingFailure {
+        PairingFailure::new(
+            SessionErrorCode::RemoteNameConflict,
+            "This pairing changed. Review it again.",
+        )
+    }
+
+    fn delete_pairing(
+        &self,
+        name: &str,
+        reviewed: Option<PairingKey>,
+    ) -> std::result::Result<(), PairingFailure> {
         let removed = self.change_remotes(|remotes| {
             let Some(index) = remotes.iter().position(|stored| stored.remote.name == name) else {
                 return Err(PairingFailure::new(
@@ -5479,6 +5506,9 @@ impl Redeemer {
                     "Remote not found",
                 ));
             };
+            if reviewed.is_some_and(|key| key != PairingKey::of(&remotes[index])) {
+                return Err(Self::changed_remote());
+            }
             Ok(remotes.remove(index))
         })?;
         self.forget_client(name);
@@ -7125,6 +7155,10 @@ impl Redeemer {
                 };
                 self.record_remote_connection(remote, status, way, None, observation);
                 Err(behind.refusal())
+            }
+            // Removal cannot prove an act already sent did not happen.
+            Err(NoAnswer::Uncertain) if policy == DeliveryPolicy::AtMostOnce => {
+                Err(undelivered_or_lost(false))
             }
             Err(NoAnswer::Uncertain) => {
                 if self.is_withdrawing(remote) {
@@ -10809,6 +10843,13 @@ mod tests {
             let refusals = Arc::new(Refusals::default());
             redeemer.attach(refusals.clone());
 
+            assert!(
+                redeemer
+                    .remove_reviewed_remote("workstation", Some("different"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(redeemer.list_remotes().len(), 1);
             let removing = tokio::spawn({
                 let redeemer = redeemer.clone();
                 async move { redeemer.remove_remote("workstation").await }

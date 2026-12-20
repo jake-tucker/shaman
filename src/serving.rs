@@ -3074,7 +3074,16 @@ impl ServingController {
         self.peers.store_seen_every(interval).await;
     }
 
+    #[cfg(test)]
     pub(crate) fn remove_peer(&self, id: &str) -> std::result::Result<(), PairingFailure> {
+        self.remove_reviewed_peer(id, None)
+    }
+
+    pub(crate) fn remove_reviewed_peer(
+        &self,
+        id: &str,
+        paired_at: Option<u64>,
+    ) -> std::result::Result<(), PairingFailure> {
         self.change_peers_removing(InvalidationReason::PeerRemoved, |peers| {
             let Some(index) = peers.iter().position(|peer| peer.id == id) else {
                 return Err(PairingFailure::new(
@@ -3082,6 +3091,12 @@ impl ServingController {
                     "Peer not found",
                 ));
             };
+            if paired_at.is_some_and(|stamp| stamp != peers[index].paired_at.map_or(0, |at| at.0)) {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PeerNotFound,
+                    "This peer paired again. Review its access again.",
+                ));
+            }
             peers.remove(index);
             Ok(())
         })?;
@@ -3089,7 +3104,7 @@ impl ServingController {
         Ok(())
     }
 
-    /// Removes every Peer at once, as [`Self::remove_peer`] removes one, all of
+    /// Removes every Peer at once, as [`Self::remove_reviewed_peer`] removes one, all of
     /// them or, where it fails, none, and discards whatever Invite stands,
     /// where none is enrolled too: nothing paired before this reaches this
     /// Server after it. Serving goes on as it was.
@@ -4368,6 +4383,20 @@ impl ServingController {
                         .ct_eq(self.forwarded_author_proof.as_bytes()),
                 )
             })
+    }
+
+    /// End only the ordinary invite the user saw. Pair-back tokens stand independently.
+    pub(crate) fn end_invite(&self, serial: u64) -> bool {
+        let mut ledger = self
+            .invites
+            .lock()
+            .expect("Invite ledger lock is not poisoned");
+        let current = ledger.standing.borrow().serial;
+        if current != serial || !ledger.ended(InviteState::Discarded) {
+            return false;
+        }
+        ledger.issued.retain(|issued| issued.bound_to.is_some());
+        true
     }
 
     fn discard_invites(&self) {

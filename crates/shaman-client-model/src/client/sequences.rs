@@ -129,7 +129,11 @@ impl ClientModel {
             .and_then(|prompt_id| self.fail_pending_submission(prompt_id, message.to_owned()));
         let left = self.open.route().cloned();
         if let Some(reference) = &left {
-            self.drafts.recover_session_to_landing(reference.clone());
+            // A remote child can disappear while its local parent survives.
+            // Keep the parent's landing in place and salvage the child in history.
+            if self.outlook == *origin {
+                self.drafts.recover_session_to_landing(reference.clone());
+            }
             self.drop_view(reference);
         }
         self.subagent_picker.close();

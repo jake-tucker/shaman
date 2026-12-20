@@ -127,6 +127,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
         ApplicationTransition::Continue
     );
     let ApplicationTransition::Peers(PeerAsk::Remove {
+        paired_at: _,
         request_id,
         peer_id,
     }) = press(&mut application, KeyCode::Char('x'))
@@ -999,6 +1000,7 @@ fn a_peer_removed_after_it_paired_is_no_longer_said_to_have() {
         ApplicationTransition::Continue
     );
     let ApplicationTransition::Peers(PeerAsk::Remove {
+        paired_at: _,
         request_id,
         peer_id,
     }) = press(&mut application, KeyCode::Char('x'))

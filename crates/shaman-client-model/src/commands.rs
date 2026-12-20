@@ -480,6 +480,7 @@ pub enum SemanticCommandId {
     ServeToggleAddress,
     ServeConfirm,
     ServeCopyInvite,
+    ServeEndInvite,
     ServeRemovePeer,
     /// Arms the removal of every Peer, and removes them when it is already
     /// armed.
@@ -1209,6 +1210,7 @@ impl SemanticCommandId {
             Self::ServeToggleAddress => "serve.address.toggle",
             Self::ServeConfirm => "serve.confirm",
             Self::ServeCopyInvite => "serve.invite.copy",
+            Self::ServeEndInvite => "serve.invite.end",
             Self::ServeRemovePeer => "serve.peer.remove",
             Self::ServeRemoveEveryPeer => "serve.peers.remove",
             Self::ServeShowQrCode => "serve.qr-code.show",

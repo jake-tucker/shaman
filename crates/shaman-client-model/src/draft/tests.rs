@@ -294,3 +294,35 @@ fn folded_and_expanded_pastes_use_the_same_server_scope() {
         assert_eq!(prompt.references.len(), 2);
     }
 }
+
+#[test]
+fn removal_recovers_each_clients_background_draft_without_changing_its_landing() {
+    let origin = Outlook::Remote("Studio".into());
+    let session = SessionReference::new(origin.clone(), SessionId::new());
+    for writer in ["desktop", "terminal"] {
+        let mut drafts = Drafts::default();
+        written(&mut drafts, DraftKey::Landing, "local");
+        let key = DraftKey::Session(session.clone());
+        written(&mut drafts, key.clone(), writer);
+        let draft = drafts.draft_mut(key.clone());
+        draft.insert_paste(0..0, "one\ntwo\nthree").unwrap();
+        draft
+            .insert_attachment(0..0, AttachmentId::new("remote"))
+            .unwrap();
+        let expected = draft.text().to_owned();
+        drafts.forget_origin(&origin);
+        assert!(drafts.get(&key).is_none());
+        let landing = drafts.draft_mut(DraftKey::Landing);
+        assert_eq!(landing.text(), "local");
+        landing.recall_previous().unwrap();
+        assert_eq!(landing.text(), expected);
+        assert!(landing.bindings.has_pastes());
+        assert!(landing.expanded_text().contains("one\ntwo\nthree"));
+        assert_eq!(landing.bindings.attachments().count(), 0);
+        assert!(landing.recovery_label().unwrap().contains("Reattach"));
+        assert!(landing.recovery_label().unwrap().contains("Studio"));
+        landing.recall_next().unwrap();
+        assert_eq!(landing.text(), "local");
+        assert!(landing.recovery_label().is_none());
+    }
+}

@@ -1101,12 +1101,20 @@ pub struct RemovalWords {
 }
 
 impl RemovalWords {
+    pub fn invite() -> Self {
+        Self {
+            question: "End invite?".into(),
+            effects: "Existing copies will stop working. Paired machines and offers to pair back are unchanged.",
+            confirm: "End invite",
+        }
+    }
+
     /// What asks before `peer` is removed.
     pub fn of(peer: &Peer) -> Self {
         Self {
             question: format!("Remove “{}”?", peer.name),
-            effects: "Its connection is cut, whatever its agents have running here is stopped, \
-                      and it needs a new invite to pair again.",
+            effects: "Its connection is cut. Its delegated agents and their work here are stopped and deleted. \
+                      Ordinary sessions remain. A standing invite can be used to pair again.",
             confirm: "Remove",
         }
     }

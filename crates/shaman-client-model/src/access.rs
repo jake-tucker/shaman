@@ -1,6 +1,7 @@
 //! Shared access readings and typed local requests. Each UI owns its drafts.
 use crate::connectivity::RemoteConnectionState;
 use crate::events::ManagedEvent;
+use crate::paired_peers::RemovalWords;
 use shaman_protocol::{Peer, Remote, UpdatePeerRequest};
 use shaman_text::shown_text::short_fingerprint;
 
@@ -33,9 +34,23 @@ pub enum PeerAsk<R> {
         share: bool,
     },
     /// `DELETE /v1/pairing/peers/{id}`.
-    Remove { request_id: R, peer_id: String },
+    Remove {
+        request_id: R,
+        paired_at: Option<shaman_protocol::SessionTimestamp>,
+        peer_id: String,
+    },
     /// `DELETE /v1/pairing/peers`, which discards whatever Invite stands too.
-    RemoveEvery { request_id: R },
+    RemoveEvery {
+        request_id: R,
+    },
+    RemoveRemote {
+        request_id: R,
+        target: RemoteTarget,
+    },
+    EndInvite {
+        request_id: R,
+        serial: u64,
+    },
 }
 
 /// Whether what was asked about the Peers was done. What it changed arrives with the Peers the Server tells next.
@@ -50,10 +65,73 @@ pub enum PeerAnswer<R, E> {
         peer_id: String,
         result: Result<(), E>,
     },
+    RemoteRemoved {
+        request_id: R,
+        result: Result<shaman_protocol::RemoteRemoval, E>,
+    },
     Removed {
         request_id: R,
         result: Result<(), E>,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteTarget {
+    pub name: String,
+    pub fingerprint: String,
+    wsl: bool,
+}
+
+impl From<&Remote> for RemoteTarget {
+    fn from(remote: &Remote) -> Self {
+        Self {
+            name: remote.name.clone(),
+            fingerprint: remote.fingerprint.clone(),
+            wsl: remote
+                .ways
+                .iter()
+                .any(|way| matches!(way, shaman_protocol::Way::Wsl { .. })),
+        }
+    }
+}
+
+impl RemoteTarget {
+    pub fn words(&self) -> crate::paired_peers::RemovalWords {
+        crate::paired_peers::RemovalWords {
+            question: format!("Remove “{}” as a remote?", self.name),
+            effects: "If withdrawal is not confirmed, access and delegated work may remain there.",
+            confirm: "Remove remote",
+        }
+    }
+
+    pub fn effects(&self, here: &str, peer: Option<&Peer>, offered: bool) -> String {
+        let mut words = format!(
+            "{here} loses access to {} · {}. Delegated work through it fails. Ordinary sessions remain.",
+            self.name,
+            short_fingerprint(&self.fingerprint)
+        );
+        if let Some(peer) = peer {
+            words.push_str(&format!(" {} keeps access to {here}.", peer.name));
+        }
+        if self.wsl {
+            words.push_str(" Windows stops supervision without waking the distribution. The Linux installation and its data remain.");
+        }
+        if offered {
+            words.push_str(" The offer to pair back ends.");
+        }
+        words
+    }
+}
+
+pub fn removal_outcome(removal: &shaman_protocol::RemoteRemoval) -> String {
+    let name = &removal.name;
+    if removal.acknowledged {
+        format!("Removed {name}. Withdrawal confirmed.")
+    } else {
+        format!(
+            "Removed {name} from this machine. {name} may still allow this machine access. Remove it from {name}’s peers to be sure. An offer or delegated work may remain there."
+        )
+    }
 }
 
 /// Where the reader is when directed to the terminal's pairing controls.
@@ -115,6 +193,7 @@ impl PendingOffer {
 /// to the workflow that requested them.
 #[derive(Clone, Debug, Default)]
 pub struct AccessFlow {
+    pub removal_report: Option<String>,
     pub interactive_busy: bool,
     pub invite: shaman_protocol::InviteStanding,
     pub offers: shaman_protocol::PairBackOffers,
@@ -471,5 +550,105 @@ impl MachineAccess<'_> {
         self.pending_inbound()
             .map_or("Not paired", PendingOffer::summary)
             .into()
+    }
+}
+
+/// What a removal is of.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemovalTarget {
+    /// The Peer of this id.
+    One(String, Option<shaman_protocol::SessionTimestamp>),
+    Remote(RemoteTarget),
+    Invite(u64),
+    Every,
+}
+
+impl RemovalTarget {
+    pub fn ask<R>(&self, request_id: R) -> PeerAsk<R> {
+        match self {
+            Self::Remote(target) => PeerAsk::RemoveRemote {
+                request_id,
+                target: target.clone(),
+            },
+            Self::Invite(serial) => PeerAsk::EndInvite {
+                request_id,
+                serial: *serial,
+            },
+            Self::One(peer_id, paired_at) => PeerAsk::Remove {
+                paired_at: *paired_at,
+                request_id,
+                peer_id: peer_id.clone(),
+            },
+            Self::Every => PeerAsk::RemoveEvery { request_id },
+        }
+    }
+
+    pub fn words(&self, peers: &[Peer]) -> Option<RemovalWords> {
+        match self {
+            Self::Remote(target) => Some(target.words()),
+            Self::Invite(_) => Some(RemovalWords::invite()),
+            Self::One(id, _) => peers
+                .iter()
+                .find(|peer| peer.id == *id)
+                .map(RemovalWords::of),
+            Self::Every => RemovalWords::every(peers.len()),
+        }
+    }
+}
+
+impl crate::client::ClientModel {
+    pub fn removal_current(&self, target: &RemovalTarget) -> bool {
+        let reading = self.access_reading();
+        reading.ready
+            && match target {
+                RemovalTarget::Remote(target) => self
+                    .remotes()
+                    .listed()
+                    .iter()
+                    .any(|r| r.name == target.name && r.fingerprint == target.fingerprint),
+                RemovalTarget::Invite(serial) => {
+                    reading.invite.serial == *serial
+                        && reading.invite.state == shaman_protocol::InviteState::Standing
+                }
+                RemovalTarget::One(id, stamp) => self
+                    .peers()
+                    .iter()
+                    .any(|p| p.id == *id && p.paired_at == *stamp),
+                RemovalTarget::Every => true,
+            }
+    }
+
+    pub fn removal_effects(
+        &self,
+        target: &RemovalTarget,
+        here: &str,
+        words: &RemovalWords,
+    ) -> String {
+        let effects = match target {
+            RemovalTarget::One(id, _) => self
+                .machines()
+                .into_iter()
+                .find(|m| m.peer.is_some_and(|p| p.id == *id))
+                .map(|m| m.removal_effects(here))
+                .unwrap_or_default(),
+            RemovalTarget::Remote(target) => target.effects(
+                here,
+                self.peers()
+                    .iter()
+                    .find(|p| p.fingerprint == target.fingerprint),
+                self.access_reading()
+                    .offers
+                    .made
+                    .iter()
+                    .any(|offer| offer.remote == target.name),
+            ),
+            RemovalTarget::Invite(_) => String::new(),
+            RemovalTarget::Every => MachineAccess::remove_all_effects(here),
+        };
+        if effects.is_empty() {
+            words.effects.to_owned()
+        } else {
+            format!("{effects} {}", words.effects)
+        }
     }
 }

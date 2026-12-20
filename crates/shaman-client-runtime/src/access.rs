@@ -44,11 +44,26 @@ pub async fn answer_peer<R, E>(
                 .map_err(failure),
         },
         PeerAsk::Remove {
+            paired_at,
             request_id,
             peer_id,
         } => PeerAnswer::Removed {
             request_id,
-            result: commands.remove_peer(&peer_id).await.map_err(failure),
+            result: commands
+                .remove_reviewed_peer(&peer_id, paired_at)
+                .await
+                .map_err(failure),
+        },
+        PeerAsk::RemoveRemote { request_id, target } => PeerAnswer::RemoteRemoved {
+            request_id,
+            result: commands
+                .remove_reviewed_remote(&target.name, &target.fingerprint)
+                .await
+                .map_err(failure),
+        },
+        PeerAsk::EndInvite { request_id, serial } => PeerAnswer::Removed {
+            request_id,
+            result: commands.end_invite(serial).await.map_err(failure),
         },
         PeerAsk::RemoveEvery { request_id } => PeerAnswer::Removed {
             request_id,

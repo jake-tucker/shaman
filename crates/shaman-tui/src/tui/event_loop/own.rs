@@ -569,9 +569,6 @@ impl TuiClient {
                     let _ = results.send(PairingResult::Peers(answer));
                 });
             }
-            ApplicationTransition::RemoveRemote(name) => {
-                spawn_remote_removal(context.access_commands(), name, pairing());
-            }
             ApplicationTransition::CheckRemoteConnectivity(name, id) => {
                 spawn_check_connectivity(context.access_commands(), name, id, pairing());
             }
@@ -883,10 +880,6 @@ pub(super) enum PairingResult {
         error: String,
         login_needed_at: Option<String>,
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
-    },
-    RemoteRemoved {
-        name: String,
-        result: Result<crate::protocol::RemoteRemoval, String>,
     },
     RemoteProbed {
         id: u64,
@@ -1304,18 +1297,6 @@ fn spawn_invite_issuance(
             },
         };
         let _ = results.send(result);
-    });
-}
-
-/// Ends the Pairing with one Remote. The local Server forgets it either way;
-/// the answer says whether the Remote itself acknowledged in time.
-fn spawn_remote_removal(commands: Administration, name: String, results: Answers<PairingResult>) {
-    tokio::spawn(async move {
-        let result = commands
-            .remove_remote(&name)
-            .await
-            .map_err(|error| error.to_string());
-        let _ = results.send(PairingResult::RemoteRemoved { name, result });
     });
 }
 

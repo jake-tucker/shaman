@@ -2097,6 +2097,22 @@ mod tests {
             .await
             .unwrap_or_else(|failure| panic!("/serve's Invite stays good: {}", failure.message));
 
+        // Ending the ordinary invite cannot retire the private token or a replacement.
+        let ending = a
+            .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(!a.end_invite(earlier.serial));
+        assert!(a.end_invite(ending.serial));
+        assert!(!a.end_invite(ending.serial));
+        assert!(
+            later_holder
+                .redeemer()
+                .redeem_invite(redeeming(&ending.invite))
+                .await
+                .is_err()
+        );
+
         // A later /serve Invite leaves it good.
         let later = a
             .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))

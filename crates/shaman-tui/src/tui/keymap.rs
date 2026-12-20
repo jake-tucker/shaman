@@ -771,6 +771,10 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
             _ => None,
         },
+        ServeInputMode::EndInviteArmed => match pressed {
+            (KeyCode::Char('d'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeEndInvite),
+            _ => None,
+        },
         ServeInputMode::RemovalArmed { every } => match pressed {
             (KeyCode::Char('x'), KeyModifiers::NONE) if !every => {
                 Some(SemanticCommandId::ServeRemovePeer)
@@ -871,6 +875,7 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Char('c'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeCopyPeerRedactedHistory)
             }
+            (KeyCode::Char('d'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeEndInvite),
             (KeyCode::Char('x'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRemovePeer),
             (KeyCode::Char('X'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeRemoveEveryPeer)

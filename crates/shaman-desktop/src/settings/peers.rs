@@ -11,10 +11,11 @@
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
 use shaman_client_model::access::{MachineAccess, OfferRoute, PendingOffer};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::paired_peers::{
     ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, PAUSED_NETWORK_READ_NOTE,
     POSTURE_LIMIT, PRESET, PeerEdit, PeerEditAnswered, PeerNetworkReadRight, PeerReading,
-    RemovalWords, capability_words, ceiling_words, eligible_relationships_summary,
+    capability_words, ceiling_words, eligible_relationships_summary,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{Peer, PeerCapability, PostureCeiling};
@@ -151,11 +152,24 @@ impl PeersView {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_remote_removal(&mut self, remote: &shaman_protocol::Remote) {
+        self.removal = Some(removal::RemovalDialog::of(removal::Target::Remote(
+            remote.into(),
+        )));
+    }
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_end_invite(&mut self) {
+        self.removal = Some(removal::RemovalDialog::of(removal::Target::Invite(1)));
+    }
+
     /// Stands the confirmation for removing the Peer `id`, or every one, for a scene.
     #[cfg(any(debug_assertions, test))]
-    pub(crate) fn pose_removal(&mut self, id: Option<String>) {
+    pub(crate) fn pose_removal(&mut self, id: Option<&Peer>) {
         self.removal = Some(removal::RemovalDialog::of(
-            id.map_or(removal::Target::Every, removal::Target::One),
+            id.map_or(removal::Target::Every, |p| {
+                removal::Target::One(p.id.clone(), p.paired_at)
+            }),
         ));
     }
 
@@ -581,6 +595,21 @@ impl Window {
                 self.settings.peers.sharing_refusal =
                     result.err().map(|failure| (peer_id, failure.message));
             }
+            PeersAnswer::RemoteRemoved { request_id, result } => {
+                if self
+                    .settings
+                    .peers
+                    .removal
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.awaits(request_id))
+                {
+                    if let Ok(answer) = &result {
+                        self.model
+                            .report_removal(shaman_client_model::access::removal_outcome(answer));
+                    }
+                    self.land_peer_removal(request_id, result.map(drop), tx);
+                }
+            }
             PeersAnswer::Removed { request_id, result } => {
                 self.land_peer_removal(request_id, result, tx);
             }
@@ -665,6 +694,39 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                 .font(kit.ty.small)
                 .color(c.text_base)
                 .wrap(),
+        );
+    }
+    let access = window.model.access_reading();
+    if let Some(report) = &access.removal_report {
+        list = list.child(
+            text(report.clone())
+                .role("status")
+                .label(report.clone())
+                .key("settings-peers-removal-report")
+                .font(kit.ty.small)
+                .color(c.text_base)
+                .wrap(),
+        );
+    }
+    if access.invite.state == shaman_protocol::InviteState::Standing {
+        let serial = access.invite.serial;
+        list = list.child(
+            reached(
+                Button::new("End invite…")
+                    .disabled(!access.ready)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |w: &mut Window, tx: &mut Tx| {
+                        w.review_removal(
+                            SemanticCommandId::ServeEndInvite,
+                            removal::Target::Invite(serial),
+                            tx,
+                        )
+                    })
+                    .build(kit)
+                    .key(removal::END_INVITE_KEY),
+            )
+            .label("End invite…"),
         );
     }
     if machines.is_empty() {
@@ -1016,7 +1078,27 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
             }
             for remote in &machine.remotes {
                 body = body.child(remote_controls(window, remote, kit));
-                body = body.child(super::serving::remote_card(window, remote, kit));
+                let target = shaman_client_model::access::RemoteTarget::from(*remote);
+                body = body
+                    .child(super::serving::remote_card(window, remote, kit))
+                    .child(
+                        reached(
+                            Button::new("Remove remote…")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .disabled(!window.model.access_reading().ready)
+                                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                    w.review_removal(
+                                        SemanticCommandId::ConnectRemoveRemote,
+                                        removal::Target::Remote(target.clone()),
+                                        tx,
+                                    )
+                                })
+                                .build(kit)
+                                .key(super::serving::remote_part_key(&remote.name, "remove")),
+                        )
+                        .label(format!("Remove {} as a remote…", remote.name)),
+                    );
             }
         }
         let inbound = machine.pending_inbound();
@@ -1729,15 +1811,4 @@ fn choices(
                 .color(kit.c.text_faint)
                 .wrap(),
         )
-}
-
-/// What asks before a removal, over the Peers as they stand: none once there is nothing left for it to remove.
-pub(super) fn removal_words(target: &removal::Target, peers: &[Peer]) -> Option<RemovalWords> {
-    match target {
-        removal::Target::One(id) => peers
-            .iter()
-            .find(|peer| peer.id == *id)
-            .map(RemovalWords::of),
-        removal::Target::Every => RemovalWords::every(peers.len()),
-    }
 }

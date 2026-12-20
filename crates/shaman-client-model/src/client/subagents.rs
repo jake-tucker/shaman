@@ -1298,8 +1298,23 @@ mod tests {
         let parent = SessionReference::new(Outlook::Local, p);
         open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
 
+        use crate::draft::DraftKey;
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Landing)
+            .replace(0..0, "local")
+            .unwrap();
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Session(remote.clone()))
+            .replace(0..0, "child")
+            .unwrap();
         let applied = hear_remotes(&mut model, Vec::new());
 
+        let landing = model.drafts_mut().draft_mut(DraftKey::Landing);
+        assert_eq!(landing.text(), "local");
+        landing.recall_previous().unwrap();
+        assert_eq!(landing.text(), "child");
         assert_eq!(applied.ended, Some(remote));
         assert!(
             !applied.left,

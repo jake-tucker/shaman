@@ -3,14 +3,17 @@
 
 use rune::{El, Tx, text};
 use rune_kit::Kit;
-use shaman_client_model::{access::MachineAccess, paired_peers::RemovalWords};
+pub(super) use shaman_client_model::access::RemovalTarget as Target;
+use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::paired_peers::RemovalWords;
 use shaman_protocol::Peer;
 
-use super::{REMOVE_ALL_KEY, part_key, peers_ask, removal_words};
-use crate::run::own::{PeersRequest, ProviderFailure};
+use super::{REMOVE_ALL_KEY, part_key, peers_ask};
+use crate::run::own::ProviderFailure;
 use crate::settings::confirmation::Confirmation;
 use crate::window::Window;
 
+pub(crate) const END_INVITE_KEY: &str = "settings-peers-end-invite";
 pub(crate) const DIALOG_KEY: &str = "peer-removal";
 #[cfg(test)]
 pub(crate) const PROMPT_KEY: &str = "peer-removal-prompt";
@@ -20,14 +23,6 @@ pub(crate) const ERROR_KEY: &str = "peer-removal-error";
 pub(crate) const CANCEL_KEY: &str = "peer-removal-cancel";
 #[cfg(test)]
 pub(crate) const CONFIRM_KEY: &str = "peer-removal-confirm";
-
-/// What a removal is of.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Target {
-    /// The Peer of this id.
-    One(String),
-    Every,
-}
 
 /// The confirmation, while it stands.
 #[derive(Clone, Debug)]
@@ -47,15 +42,23 @@ impl RemovalDialog {
         }
     }
 
+    pub(super) fn awaits(&self, id: u64) -> bool {
+        self.removing == Some(id)
+    }
+
     /// What it asks, over the Peers as they stand.
     pub(super) fn words(&self, peers: &[Peer]) -> Option<RemovalWords> {
-        removal_words(&self.target, peers)
+        self.target.words(peers)
     }
 
     /// The control that opened it.
     fn opener(&self) -> String {
         match &self.target {
-            Target::One(id) => part_key(id, "remove"),
+            Target::Remote(target) => {
+                super::super::serving::remote_part_key(&target.name, "remove")
+            }
+            Target::Invite(_) => END_INVITE_KEY.to_owned(),
+            Target::One(id, _) => part_key(id, "remove"),
             Target::Every => REMOVE_ALL_KEY.to_owned(),
         }
     }
@@ -64,16 +67,53 @@ impl RemovalDialog {
 impl Window {
     /// Asks before removing the Peer `id`.
     pub(crate) fn open_removal_of_peer(&mut self, id: &str, tx: &mut Tx) {
-        self.open_peer_removal(Target::One(id.to_owned()), tx);
+        if let Some(peer) = self.model.peers().iter().find(|peer| peer.id == id) {
+            self.review_removal(
+                SemanticCommandId::ServeRemovePeer,
+                Target::One(id.to_owned(), peer.paired_at),
+                tx,
+            );
+        }
     }
 
     /// Asks before removing every Peer.
     pub(crate) fn open_removal_of_every_peer(&mut self, tx: &mut Tx) {
-        self.open_peer_removal(Target::Every, tx);
+        self.review_removal(SemanticCommandId::ServeRemoveEveryPeer, Target::Every, tx);
+    }
+
+    pub(super) fn review_removal(
+        &mut self,
+        command: SemanticCommandId,
+        target: Target,
+        tx: &mut Tx,
+    ) {
+        if matches!(
+            (command, &target),
+            (SemanticCommandId::ConnectRemoveRemote, Target::Remote(_))
+                | (SemanticCommandId::ServeEndInvite, Target::Invite(_))
+                | (SemanticCommandId::ServeRemovePeer, Target::One(..))
+                | (SemanticCommandId::ServeRemoveEveryPeer, Target::Every)
+        ) {
+            self.open_peer_removal(target, tx);
+        }
+    }
+
+    pub(crate) fn reconcile_removal(&mut self) {
+        let Some(dialog) = &self.settings.peers.removal else {
+            return;
+        };
+        if dialog.removing.is_some() {
+            return;
+        }
+        if !self.model.removal_current(&dialog.target) {
+            self.settings.peers.removal = None;
+            self.model
+                .report_removal("Access changed. Review it again before removing anything.".into());
+        }
     }
 
     fn open_peer_removal(&mut self, target: Target, tx: &mut Tx) {
-        if !self.model.access_reading().ready {
+        if !self.model.removal_current(&target) {
             return;
         }
         self.settings.peers.removal = Some(RemovalDialog::of(target));
@@ -90,6 +130,7 @@ impl Window {
 
     /// Asks the Server for the removal confirmed.
     pub(crate) fn confirm_peer_removal(&mut self) {
+        self.reconcile_removal();
         if !self.model.access_reading().ready {
             return;
         }
@@ -105,13 +146,7 @@ impl Window {
         };
         dialog.removing = Some(request_id);
         dialog.failure = None;
-        let request = match &dialog.target {
-            Target::One(peer_id) => PeersRequest::Remove {
-                request_id,
-                peer_id: peer_id.clone(),
-            },
-            Target::Every => PeersRequest::RemoveEvery { request_id },
-        };
+        let request = dialog.target.ask(request_id);
         self.reply(vec![peers_ask(request)]);
     }
 
@@ -151,21 +186,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let Some(words) = dialog.words(window.model.peers()) else {
         return;
     };
-    let effects = match &dialog.target {
-        Target::One(id) => window
-            .model
-            .machines()
-            .into_iter()
-            .find(|m| m.peer.is_some_and(|p| p.id == *id))
-            .map(|m| m.removal_effects(&window.local_machine))
-            .unwrap_or_default(),
-        Target::Every => MachineAccess::remove_all_effects(&window.local_machine),
-    };
-    let effects = if effects.is_empty() {
-        words.effects.to_owned()
-    } else {
-        format!("{effects} {}", words.effects)
-    };
+    let effects = window
+        .model
+        .removal_effects(&dialog.target, &window.local_machine, &words);
     Confirmation {
         key: DIALOG_KEY,
         label: words.question.clone(),
@@ -173,12 +196,19 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         question: words.question,
         effects: text(effects)
             .key(EFFECTS_KEY)
+            .role("note")
             .font(kit.ty.small)
             .color(kit.c.text_muted)
             .wrap(),
         failure: dialog.failure.clone(),
         confirm: words.confirm,
-        running: dialog.removing.map(|_| "Removing…"),
+        running: dialog.removing.map(|_| {
+            if matches!(dialog.target, Target::Invite(_)) {
+                "Ending…"
+            } else {
+                "Removing…"
+            }
+        }),
         on_confirm: |w, _| w.confirm_peer_removal(),
         on_cancel: Window::cancel_peer_removal,
     }

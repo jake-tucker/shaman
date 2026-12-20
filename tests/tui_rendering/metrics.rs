@@ -3938,15 +3938,11 @@ fn where_too_short_to_list_every_session_the_list_and_its_focus_stop_at_the_last
 /// Removes the Remote `studio`, which turns an Outlook turned toward it
 /// home beneath the view, answering the read the view then needs.
 pub(super) fn remove_studio(application: &mut Application) -> ApplicationTransition {
-    let turned = application
-        .handle_event(ApplicationEvent::RemoteRemoved {
-            name: "studio".to_owned(),
-            result: Ok(shaman::protocol::RemoteRemoval {
-                name: "studio".to_owned(),
-                acknowledged: true,
-            }),
-        })
-        .expect("remove the remote");
+    super::support::deliver_remotes(
+        application,
+        vec![super::support::remote_granting("studio", None)],
+    );
+    let turned = super::support::deliver_remotes(application, vec![]);
     assert!(
         matches!(
             turned,

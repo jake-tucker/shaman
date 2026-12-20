@@ -1351,11 +1351,20 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         "Paired remotes",
         theme.text.primary.add_modifier(Modifier::BOLD),
     )];
-    let note = editor
-        .notice()
-        .map(|text| (text, true))
-        .or_else(|| overlay.picker_note());
-    let note_rows = usize::from(note.is_some());
+    let content_width = area.width.saturating_sub(2);
+    let note = editor.notice().map(|text| (text, true)).or_else(|| overlay.picker_note())
+        .map_or_else(Vec::new, |(note, failed)| {
+            wrapped_lines(
+                note,
+                content_width,
+                if failed {
+                    theme.feedback.error
+                } else {
+                    theme.text.subdued
+                },
+            )
+        });
+    let note_rows = note.len();
     // Why the selected Remote cannot be reached, where it says more than its
     // row has room for, is laid out first, wrapped whole, so the list is given
     // only the Rows it and the keys beneath leave it.
@@ -1598,11 +1607,30 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         }
         (false, _, false) => "↑↓ choose · a pair another · e edit · x remove · Esc close",
     };
-    let footer_lines = wrapped_lines(
+    let review =
+        if let (true, Some(PickerRow::Remote(remote))) = (overlay.removal_armed(), selected_row) {
+            let target = shaman_client_model::access::RemoteTarget::from(remote);
+            let peer = state
+                .model
+                .peers()
+                .iter()
+                .find(|peer| peer.fingerprint == remote.fingerprint);
+            Some(target.effects(
+                "This machine",
+                peer,
+                overlay.offers().made_to(&remote.name).is_some(),
+            ))
+        } else {
+            None
+        };
+    let mut footer_lines = review.map_or_else(Vec::new, |s| {
+        wrapped_lines(&s, content_width, theme.feedback.warning)
+    });
+    footer_lines.extend(wrapped_lines(
         footer_text,
         area.width.saturating_sub(2),
         theme.text.subdued,
-    );
+    ));
     let remote_capacity = usize::from(area.height.saturating_sub(2)).saturating_sub(
         1 + footer_lines.len()
             + note_rows
@@ -1681,16 +1709,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     lines.extend(through);
     lines.extend(offer_detail);
     lines.extend(remote_identity_detail);
-    if let Some((note, failed)) = note {
-        lines.push(Line::styled(
-            note.to_owned(),
-            if failed {
-                theme.feedback.error
-            } else {
-                theme.text.subdued
-            },
-        ));
-    }
+    lines.extend(note);
     // An armed removal says so where the keys are taught, so the second press
     // is the reader's own and every other key is plainly the way out.
     lines.extend(footer_lines);
