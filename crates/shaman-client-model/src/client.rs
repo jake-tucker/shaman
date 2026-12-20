@@ -2060,4 +2060,9 @@ impl ClientModel {
     pub fn access_reading(&self) -> &AccessFlow {
         &self.access_reading
     }
+
+    pub fn machines(&self) -> Vec<crate::access::MachineAccess<'_>> {
+        self.access_reading()
+            .machines(self.peers(), self.remotes().listed())
+    }
 }

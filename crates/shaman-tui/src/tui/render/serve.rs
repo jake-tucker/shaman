@@ -87,6 +87,23 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
             width,
             theme.text.primary,
         ));
+        if let Some(machine) = state
+            .model
+            .machines()
+            .into_iter()
+            .find(|m| m.fingerprint == peer.fingerprint)
+        {
+            said.extend(wrapped_lines(
+                &format!("Outbound · {}: {}", machine.name(), machine.outbound()),
+                width,
+                theme.text.primary,
+            ));
+            said.extend(wrapped_lines(
+                &format!("Inbound · {}: {}", peer.name, machine.inbound()),
+                width,
+                theme.text.primary,
+            ));
+        }
         if let Some(identity) = reading.identity {
             if let Some(failed) = identity.failed_attempt {
                 if let Some(saved_label) = failed.saved_pairing_label {

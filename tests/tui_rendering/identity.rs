@@ -1139,6 +1139,14 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
     press(&mut application, KeyCode::Char('v'));
     let peer_view = prose(&application);
     assert!(peer_view.contains(&peer_fp), "{peer_view}");
+    assert!(
+        peer_view.contains("Outbound · workstation: Not paired"),
+        "{peer_view}"
+    );
+    assert!(
+        peer_view.contains("Inbound · workstation: Operate"),
+        "{peer_view}"
+    );
     assert!(peer_view.contains("Algorithm: ML-DSA-87"), "{peer_view}");
     assert!(
         peer_view.contains("This machine reports keeping its key in hardware."),

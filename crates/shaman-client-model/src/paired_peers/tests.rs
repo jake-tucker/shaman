@@ -700,3 +700,82 @@ fn pairing_preparation_and_pair_back_reviews_name_side_to_update_without_version
     );
     assert!(reviewed.initial_local_share);
 }
+
+#[test]
+fn machine_access_joins_only_full_pins_and_keeps_each_direction_independent() {
+    use shaman_protocol::{Remote, RemoteStatus};
+    let mut peer = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    peer.connected = true;
+    let mut remote = Remote {
+        name: "studio".into(),
+        fingerprint: peer.fingerprint.clone(),
+        status: RemoteStatus::Unavailable,
+        ways: vec![],
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    remote.hear_grant(Some(PeerGrantPreset::Observe.grant()));
+    let mut other = remote.clone();
+    other.name = peer.name.clone();
+    other.fingerprint.replace_range(63.., "1");
+    let remotes = [remote, other];
+    let peers = [peer];
+    let flow = crate::access::AccessFlow::default();
+    let rows = flow.machines(&peers, &remotes);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name(), "studio");
+    assert!(rows[0].outbound().contains("Observe"));
+    assert!(rows[0].outbound().contains("Unreachable"));
+    assert!(rows[0].inbound().contains("Paused"));
+    assert!(rows[0].inbound().contains("Connected"));
+    assert_eq!(rows[1].inbound(), "Not paired");
+    assert!(
+        rows[0]
+            .removal_effects("Desk")
+            .contains("Desk stays paired with studio")
+    );
+    let mut flow = flow;
+    flow.offers.made.push(shaman_protocol::MadeOffer {
+        id: uuid::Uuid::nil(),
+        remote: "studio".into(),
+        made_at: NOW,
+        withdrawn: false,
+        held_up: None,
+        grant: None,
+        network_sharing: None,
+    });
+    assert_eq!(
+        flow.machines(&[], &remotes)[0].inbound(),
+        "Offer sent · no access"
+    );
+    assert!(flow.outstanding()[0].1.contains("Withdraw in /connect"));
+    assert_eq!(flow.machines(&peers, &[])[0].outbound(), "Not paired");
+}
+
+#[test]
+fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
+    let peer = operating();
+    let mut flow = crate::access::AccessFlow::default();
+    flow.offers.held.push(shaman_protocol::HeldOffer {
+        id: uuid::Uuid::nil(),
+        peer: peer.name.clone(),
+        fingerprint: peer.fingerprint.clone(),
+        offered_name: "studio".into(),
+        made_at: NOW,
+        notice: true,
+        answer: None,
+        proposed_network_read: None,
+        peer_network_sharing: None,
+        supports_network_sharing_review: false,
+    });
+    assert!(flow.machines(&[], &[]).is_empty());
+    assert_eq!(
+        flow.machines(&[peer], &[])[0].outbound(),
+        "Offer pending · no access"
+    );
+    assert!(flow.outstanding()[0].1.contains("/connect"));
+    assert!(flow.offers.held[0].notice);
+}
