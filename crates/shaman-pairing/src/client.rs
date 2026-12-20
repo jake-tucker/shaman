@@ -2058,6 +2058,7 @@ impl PairingHttpClient {
             Some(replaced_path),
             shaman_protocol::RemoteDiagnosticReason::None,
         );
+        self.carrier_installed.send_replace(());
         installed
     }
 
@@ -3536,6 +3537,7 @@ impl PairingHttpClient {
             upgrade.evict_lan_candidates();
         }
         let (my_late_id, mut cancel_rx) = self.late_upgrade.begin();
+        let initial_net_gen = self.dialer.direct_quic.current_network_generation();
         let late_upgrade = Arc::clone(&self.late_upgrade);
         let weak_client = Arc::downgrade(self);
         let suppression = Arc::clone(&self.dialer.direct_quic.suppression);
@@ -3585,7 +3587,9 @@ impl PairingHttpClient {
                             client.record_udp_reachability_fallback(suppressed);
                         }
                     }
-                    if let Some(client) = weak_client.upgrade() {
+                    if let Some(client) = weak_client.upgrade()
+                        && client.dialer.direct_quic.current_network_generation() == initial_net_gen
+                    {
                         client.arm_direct_quic_upgrade_after_tcp(quic_upgrade_backoff);
                     }
                     return;
@@ -3608,6 +3612,7 @@ impl PairingHttpClient {
                 winner.carrier.give_up();
                 if cancel_rx.has_changed().is_ok()
                     && let Some(client) = weak_client.upgrade()
+                    && client.dialer.direct_quic.current_network_generation() == initial_net_gen
                 {
                     client.arm_direct_quic_upgrade_after_tcp(quic_upgrade_backoff);
                 }
@@ -3730,9 +3735,14 @@ impl PairingHttpClient {
                 .lock()
                 .expect("direct QUIC upgrade lock is not poisoned");
             guard.store_context(context);
-            can_start
-                .then(|| guard.try_begin_timer(current_network))
-                .flatten()
+            if !has_quic {
+                guard.cancel_in_flight();
+                None
+            } else {
+                can_start
+                    .then(|| guard.try_begin_timer(current_network))
+                    .flatten()
+            }
         };
         if let Some((pass_gen, cancel_rx)) = maybe_timer {
             self.spawn_direct_quic_upgrade_timer(pass_gen, cancel_rx);
@@ -4548,7 +4558,10 @@ impl PairingHttpClient {
             || self.has_standing_direct_for_input(&request.dial_input)
             || !self.has_standing_relay(&request.relayed)
         {
-            if has_any_direct && self.needs_direct_quic_upgrade() {
+            if has_any_direct
+                && has_any_quic_staged_way(&request.dial_input)
+                && self.needs_direct_quic_upgrade()
+            {
                 // Standing direct TCP: cancel only Relay->Direct retries and
                 // refresh the direct QUIC upgrade timer with the latest
                 // advertised ways (preserving any in-flight PendingLateUpgrade).
