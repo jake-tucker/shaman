@@ -481,7 +481,7 @@ impl World {
                 self.relationship_mutations
                     .push(format!("reprioritize:{parent}:{child}:after:{after}"));
             }
-            json!({ "reprioritizeSubIssue": { "issue": { "id": parent }, "subIssue": { "id": child } } })
+            json!({ "reprioritizeSubIssue": { "issue": { "id": parent } } })
         } else if is("mutation AddBlockedBy") {
             let issue_id = variables["issue"].as_str().unwrap();
             let blocker = variables["blocker"].as_str().unwrap();

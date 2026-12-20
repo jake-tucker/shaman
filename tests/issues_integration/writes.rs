@@ -1188,6 +1188,17 @@ async fn child_ordering_reprioritizes_and_validates_siblings() {
             })));
         }
         if is(request, "ReprioritizeSubIssue") {
+            // GitHub accepts subIssueId as input but exposes no subIssue on this payload.
+            if request
+                .query
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == "subIssue")
+            {
+                return Some(FakeResponse::graphql_field_not_found(
+                    "ReprioritizeSubIssuePayload",
+                    "subIssue",
+                ));
+            }
             let parent = request.variables["parent"].as_str().unwrap();
             let child = request.variables["child"].as_str().unwrap();
             if let Some(before) = request.variables["before"].as_str() {
@@ -1206,7 +1217,7 @@ async fn child_ordering_reprioritizes_and_validates_siblings() {
                 st.children.insert(pos + 1, 7);
             }
             return Some(FakeResponse::graphql_data(json!({
-                "reprioritizeSubIssue": { "issue": { "id": parent }, "subIssue": { "id": child } }
+                "reprioritizeSubIssue": { "issue": { "id": parent } }
             })));
         }
         if is(request, "IssueDetail") {
@@ -1417,6 +1428,44 @@ async fn child_ordering_reprioritizes_and_validates_siblings() {
         vec!["reprioritize:I_10:I_7:after:I_1"]
     );
     assert_eq!(state.lock().unwrap().children, vec![1, 7, 2, 3]);
+
+    // A host can reject ordering and still allow changing the parent.
+    fixture.fake.on_graphql_request(|request| {
+        is(request, "ReprioritizeSubIssue")
+            .then(|| FakeResponse::graphql_field_not_found("Mutation", "reprioritizeSubIssue"))
+    });
+    let refused = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::First),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, IssueErrorKind::UnsupportedFeature);
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 20),
+                    replace_parent: true,
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().parent, Some(20));
+    assert!(
+        refused.message.contains("reprioritizeSubIssue"),
+        "{}",
+        refused.message
+    );
 }
 
 #[tokio::test]
@@ -1486,7 +1535,7 @@ async fn create_with_relationships_preflights_and_reports_post_create_failures()
             let c = request.variables["child"].as_str().unwrap();
             st.mutations.push(format!("reprioritize:{c}:before:{before}"));
             return Some(FakeResponse::graphql_data(json!({
-                "reprioritizeSubIssue": { "issue": { "id": "I_10" }, "subIssue": { "id": c } }
+                "reprioritizeSubIssue": { "issue": { "id": "I_10" } }
             })));
         }
         if is(request, "AddBlockedBy") {

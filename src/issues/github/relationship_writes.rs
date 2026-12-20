@@ -39,11 +39,11 @@ const REMOVE_SUB_ISSUE: &str = "mutation RemoveSubIssue($parent: ID!, $child: ID
 
 const REPRIORITIZE_BEFORE: &str = "mutation ReprioritizeSubIssue($parent: ID!, $child: ID!, $before: ID!) { \
      reprioritizeSubIssue(input: { issueId: $parent, subIssueId: $child, beforeId: $before }) { \
-     issue { id } subIssue { id } } }";
+     issue { id } } }";
 
 const REPRIORITIZE_AFTER: &str = "mutation ReprioritizeSubIssue($parent: ID!, $child: ID!, $after: ID!) { \
      reprioritizeSubIssue(input: { issueId: $parent, subIssueId: $child, afterId: $after }) { \
-     issue { id } subIssue { id } } }";
+     issue { id } } }";
 
 const ADD_BLOCKED_BY: &str = "mutation AddBlockedBy($issue: ID!, $blocker: ID!) { \
      addBlockedBy(input: { issueId: $issue, blockingIssueId: $blocker }) { \
@@ -152,15 +152,12 @@ fn is_schema_error_code(code: Option<&str>) -> bool {
 /// Parses a GraphQL mutation answer's `errors` array. GitHub returns
 /// `{"data": {"<field>": null}, "errors": [...]}` for refused mutations, so
 /// mutations must inspect `errors` before trusting a non-null `data` object.
-fn mutation_error(errors: &[Value], unsupported_message: &str) -> IssueError {
+fn mutation_error(errors: &[Value]) -> IssueError {
     let first = errors.first().cloned().unwrap_or(Value::Null);
     let code = first
         .get("extensions")
         .and_then(|ext| ext.get("code"))
         .and_then(Value::as_str);
-    if is_schema_error_code(code) {
-        return IssueError::new(IssueErrorKind::UnsupportedFeature, unsupported_message);
-    }
     let joined = errors
         .iter()
         .filter_map(|error| error.get("message").and_then(Value::as_str))
@@ -175,6 +172,7 @@ fn mutation_error(errors: &[Value], unsupported_message: &str) -> IssueError {
         Some("NOT_FOUND") => IssueErrorKind::NotFound,
         Some("FORBIDDEN") => IssueErrorKind::Forbidden,
         Some("USER_ERROR" | "UNPROCESSABLE") => IssueErrorKind::InvalidInput,
+        _ if is_schema_error_code(code) => IssueErrorKind::UnsupportedFeature,
         _ => IssueErrorKind::UpstreamUnavailable,
     };
     IssueError::new(kind, message)
@@ -273,11 +271,9 @@ impl GitHubIssues {
         if let Some(errors) = payload.get("errors").and_then(Value::as_array)
             && !errors.is_empty()
         {
-            let error = mutation_error(errors, unsupported_message);
-            if error.kind == IssueErrorKind::UnsupportedFeature {
-                rejections.reject(key, self.inner.clock.now());
-            }
-            return Err(error);
+            // A missing mutation or payload field says nothing about other
+            // operations. Only reads populate the shared capability cache.
+            return Err(mutation_error(errors));
         }
         if payload["data"][field].is_null() {
             return Err(IssueError::new(
