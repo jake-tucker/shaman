@@ -118,6 +118,12 @@ enum PacketInterest {
     Phone(PhonePacketDemand),
 }
 
+struct DemandFlags {
+    foreground: bool,
+    paired: bool,
+    upgrades: bool,
+}
+
 /// A Remote this Server is removing, from asking it to withdraw until its
 /// record has gone, however that ends. Keyed by [`PairingKey`] with a
 /// reference count so overlapping removals or a replacement pairing cannot
@@ -847,14 +853,10 @@ impl Redeemer {
         {
             return;
         }
-        if let Some(ways) = self.relays.get() {
-            self.apply_packet_demand(&client, &remote, ways, PacketInterest::Phone(demand));
-        } else {
-            self.apply_direct_quic_upgrade_demand(&client, &remote, PacketInterest::Phone(demand));
-        }
+        self.apply_demand(&client, &remote, PacketInterest::Phone(demand));
     }
 
-    fn demand_flags(&self, remote: &StoredRemote, interest: &PacketInterest) -> (bool, bool, bool) {
+    fn demand_flags(&self, remote: &StoredRemote, interest: &PacketInterest) -> DemandFlags {
         let foreground = !matches!(
             interest,
             PacketInterest::Phone(PhonePacketDemand::Suspended)
@@ -875,35 +877,34 @@ impl Redeemer {
             && paired
             && !self.is_low_data_mode()
             && !self.is_withdrawing(remote);
-        (foreground, paired, upgrades)
+        DemandFlags {
+            foreground,
+            paired,
+            upgrades,
+        }
     }
 
-    fn apply_direct_quic_upgrade_demand(
+    fn direct_quic_upgrade_context(
         &self,
-        client: &StrongClient,
         remote: &StoredRemote,
-        interest: PacketInterest,
-    ) {
-        let (foreground, _paired, upgrades) = self.demand_flags(remote, &interest);
-        client.set_direct_quic_upgrade_demand(foreground, upgrades, || {
-            crate::client::DirectQuicUpgradeContext {
-                input: self.staged_dial_input_for(remote),
-                resolver: Arc::clone(&self.host_resolver),
-                limits: self.direct_dial_limits,
-                on_upgraded: Some(self.connection_upgraded_hook(remote)),
-            }
-        });
+    ) -> crate::client::DirectQuicUpgradeContext {
+        crate::client::DirectQuicUpgradeContext {
+            input: self.staged_dial_input_for(remote),
+            resolver: Arc::clone(&self.host_resolver),
+            limits: self.direct_dial_limits,
+            on_upgraded: Some(self.connection_upgraded_hook(remote)),
+        }
     }
 
-    fn apply_packet_demand(
-        &self,
-        client: &StrongClient,
-        remote: &StoredRemote,
-        ways: &Arc<dyn crate::RelayWays>,
-        interest: PacketInterest,
-    ) {
-        let (foreground, paired, upgrades) = self.demand_flags(remote, &interest);
-        let relay = if !paired {
+    fn apply_demand(&self, client: &StrongClient, remote: &StoredRemote, interest: PacketInterest) {
+        let flags = self.demand_flags(remote, &interest);
+        let Some(ways) = self.relays.get() else {
+            client.set_direct_quic_upgrade_demand(flags.foreground, flags.upgrades, || {
+                self.direct_quic_upgrade_context(remote)
+            });
+            return;
+        };
+        let relay = if !flags.paired {
             None
         } else {
             remote.remote.ways.iter().find_map(|way| match way {
@@ -916,24 +917,19 @@ impl Redeemer {
                 relay,
                 ways: ways.clone(),
                 server: remote.server_pin,
-                standby: if upgrades
+                standby: if flags.upgrades
                     && matches!(interest, PacketInterest::Phone(PhonePacketDemand::Viewing))
                 {
                     crate::RelayStandby::Proactive
                 } else {
                     crate::RelayStandby::Disabled
                 },
-                upgrades,
-                foreground,
+                upgrades: flags.upgrades,
+                foreground: flags.foreground,
                 network: self.network_generation(),
                 changes: self.connectivity_changes.clone(),
             },
-            || crate::client::DirectQuicUpgradeContext {
-                input: self.staged_dial_input_for(remote),
-                resolver: Arc::clone(&self.host_resolver),
-                limits: self.direct_dial_limits,
-                on_upgraded: Some(self.connection_upgraded_hook(remote)),
-            },
+            || self.direct_quic_upgrade_context(remote),
             || self.connection_upgraded_hook(remote),
         );
     }

@@ -712,6 +712,14 @@ pub async fn dial_staged_input_with_upgrade(
     result
 }
 
+/// Returns `true` if `way` advertises a UDP port for direct QUIC/HTTP/3.
+pub(crate) fn direct_way_has_udp(way: &StagedDirectWay) -> bool {
+    match way {
+        StagedDirectWay::Ip(ip) => ip.ports.udp.is_some(),
+        StagedDirectWay::Hostname(host) => host.ports.udp.is_some(),
+    }
+}
+
 /// Dials only direct QUIC/HTTP/3 candidates (saved IPs, hostnames, and LAN)
 /// without launching TCP, WSL, or relay attempts. Used for background upgrades
 /// from a standing direct TCP connection.
@@ -729,12 +737,8 @@ pub(crate) async fn dial_direct_quic_only_with_permits(
 ) {
     input.wsl_ports.clear();
     input.relays.clear();
-    let has_udp = |way: &StagedDirectWay| match way {
-        StagedDirectWay::Ip(ip) => ip.ports.udp.is_some(),
-        StagedDirectWay::Hostname(host) => host.ports.udp.is_some(),
-    };
-    input.recent_direct.retain(has_udp);
-    input.unproven_direct.retain(has_udp);
+    input.recent_direct.retain(direct_way_has_udp);
+    input.unproven_direct.retain(direct_way_has_udp);
     input.lan_candidates.retain(|c| c.ports.udp.is_some());
     limits.allow_late_upgrade = false;
     let (result, failed_udp_keys) = dial_staged_input_inner(

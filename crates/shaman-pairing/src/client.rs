@@ -838,12 +838,14 @@ pub(crate) fn has_any_staged_way(input: &StagedDialInput) -> bool {
 /// Returns `true` if `input` contains at least one direct/LAN candidate that
 /// advertises a UDP port for direct QUIC/HTTP/3.
 pub(crate) fn has_any_quic_staged_way(input: &StagedDialInput) -> bool {
-    let direct_has_udp = |way: &StagedDirectWay| match way {
-        StagedDirectWay::Ip(ip) => ip.ports.udp.is_some(),
-        StagedDirectWay::Hostname(host) => host.ports.udp.is_some(),
-    };
-    input.recent_direct.iter().any(direct_has_udp)
-        || input.unproven_direct.iter().any(direct_has_udp)
+    input
+        .recent_direct
+        .iter()
+        .any(crate::direct_resolver::direct_way_has_udp)
+        || input
+            .unproven_direct
+            .iter()
+            .any(crate::direct_resolver::direct_way_has_udp)
         || input
             .lan_candidates
             .iter()
@@ -1157,10 +1159,10 @@ pub struct PairingHttpClient {
     /// Exponentially backed-off background direct QUIC upgrade state while a
     /// standing direct TCP connection carries work.
     pub(crate) direct_quic_upgrade: Arc<StdMutex<DirectQuicUpgrade>>,
-    /// Tracks whether the latest `PacketDemand` / app demand permits
-    /// speculative upgrades (defaults to `true` for standalone clients that
-    /// never receive demand updates, and drops to `false` when the last app
-    /// leaves or the app is backgrounded).
+    /// Tracks whether the latest `PacketDemand` / window demand permits
+    /// speculative upgrades (defaults to `true` for direct `PairingHttpClient`
+    /// callers that never receive demand updates, and drops to `false` when the
+    /// last window leaves or is backgrounded).
     pub(crate) demand_allows_upgrades: Arc<AtomicBool>,
     /// Wake active readers after a carrier is visible, even if its path
     /// and health were already reported before installation.
@@ -2766,13 +2768,16 @@ impl DirectQuicUpgrade {
     }
 
     /// Cancels any in-flight background pass without wiping backoff (which is
-    /// reset by `network_generation` changes or successful QUIC promotion),
-    /// and evicts memory-only LAN candidates from the cached context so a
-    /// network change or wake never re-dials stale LAN matches.
+    /// reset by `network_generation` changes or successful QUIC promotion).
     fn cancel_in_flight(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.timer_running = false;
         drop(self.cancel_current.take());
+    }
+
+    /// Evicts memory-only LAN candidates from the cached context so a network
+    /// change or wake never re-dials stale LAN matches.
+    fn evict_lan_candidates(&mut self) {
         if let Some(context) = self.latest_context.as_mut() {
             context.input.lan_candidates.clear();
         }
@@ -3522,10 +3527,14 @@ impl PairingHttpClient {
     ) {
         // Never overlap an in-flight bounded late upgrade with a background
         // timer probe in either direction.
-        self.direct_quic_upgrade
-            .lock()
-            .expect("direct QUIC upgrade lock is not poisoned")
-            .cancel_in_flight();
+        {
+            let mut upgrade = self
+                .direct_quic_upgrade
+                .lock()
+                .expect("direct QUIC upgrade lock is not poisoned");
+            upgrade.cancel_in_flight();
+            upgrade.evict_lan_candidates();
+        }
         let (my_late_id, mut cancel_rx) = self.late_upgrade.begin();
         let late_upgrade = Arc::clone(&self.late_upgrade);
         let weak_client = Arc::downgrade(self);
@@ -3838,16 +3847,22 @@ impl PairingHttpClient {
                 let (pass_wanted_tx, pass_wanted_rx) = watch::channel(());
                 let total_deadline = tokio::time::Instant::now() + dialer.handshake_timeout;
                 let dial_and_verify = async {
-                    let (dialed, failed_udp_keys) = dial_direct_quic_only_with_permits(
-                        context.input,
-                        tls.clone(),
-                        dialer.clone(),
-                        context.resolver,
-                        context.limits,
-                        Wanted(pass_wanted_rx),
-                        Some(permits),
+                    let Ok((dialed, failed_udp_keys)) = tokio::time::timeout(
+                        dialer.handshake_timeout,
+                        dial_direct_quic_only_with_permits(
+                            context.input,
+                            tls.clone(),
+                            dialer.clone(),
+                            context.resolver,
+                            context.limits,
+                            Wanted(pass_wanted_rx),
+                            Some(permits),
+                        ),
                     )
-                    .await;
+                    .await
+                    else {
+                        return BgOutcome::Failed(Vec::new());
+                    };
                     match dialed {
                         Ok(mut winner) => {
                             let health_budget = total_deadline
@@ -4386,10 +4401,14 @@ impl PairingHttpClient {
     /// and LAN connections.
     pub fn cancel_direct_retry(&self, clear_standing_hostname: bool) {
         self.cancel_background_direct_retry();
-        self.direct_quic_upgrade
-            .lock()
-            .expect("direct QUIC upgrade lock is not poisoned")
-            .cancel_in_flight();
+        {
+            let mut upgrade = self
+                .direct_quic_upgrade
+                .lock()
+                .expect("direct QUIC upgrade lock is not poisoned");
+            upgrade.cancel_in_flight();
+            upgrade.evict_lan_candidates();
+        }
         self.late_upgrade.cancel();
         self.cancel_changed_offer_retry();
         if clear_standing_hostname {
