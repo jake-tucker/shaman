@@ -2026,6 +2026,16 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-orchestration", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::Orchestration);
     }),
+    ("settings-identity-setup", |w| {
+        use shaman_client_model::identity_step::{IdentityUse, RequestingOverlay};
+        pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
+        w.settings.identity.step.start(
+            RequestingOverlay::Settings,
+            IdentityUse::Create,
+            true,
+            true,
+        );
+    }),
     ("settings-remote-access", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
     }),

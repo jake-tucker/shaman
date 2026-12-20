@@ -177,7 +177,7 @@ impl WslHost for ScriptedWslHost {
                     stderr: Vec::new(),
                 });
             }
-            if command.args == ["server", "identity", "status", "--json"] {
+            if command.args == ["server", "identity", "status", "--json", "--probe"] {
                 return Ok(WslCommandOutput {
                     exit_code: Some(0),
                     stdout: serde_json::to_vec(&identity_status).unwrap(),

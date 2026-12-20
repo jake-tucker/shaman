@@ -125,6 +125,7 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-relays",
         "settings-relay-pinned",
         "settings-relay-removal",
+        "settings-identity-setup",
         "settings-experimental",
         "settings-providers",
         "settings-providers-narrow",

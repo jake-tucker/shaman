@@ -1702,6 +1702,9 @@ impl Window {
         descriptor: &'static SettingDescriptor,
         mutation: SettingMutation,
     ) {
+        if self.defer_for_identity(&mutation) {
+            return;
+        }
         self.send_setting_mutation(
             descriptor.key,
             mutation.clone(),
