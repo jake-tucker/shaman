@@ -585,3 +585,77 @@ fn fleet_sharing_scenes_render_cleanly() {
         );
     }
 }
+
+#[test]
+fn bulk_review_resets_confirmation_when_eligible_pairings_change() {
+    let mac = make_peer(
+        "p-mac",
+        "Mac",
+        "fp-mac",
+        PeerGrantPreset::Observe.grant(),
+        true,
+    );
+    let iphone_paused = make_peer(
+        "p-iphone",
+        "iPhone",
+        "fp-iphone",
+        PeerGrant::new([], PostureCeiling::Routine),
+        false,
+    );
+    let mac_id = mac.id.clone();
+    let iphone_id = iphone_paused.id.clone();
+
+    let (Opened { mut rt, .. }, mut replies) =
+        on_network_sharing(&[mac.clone(), iphone_paused.clone()], &[]);
+
+    press_in_list(&mut rt, SELECT_ALL_KEY);
+    press_in_list(&mut rt, BULK_GRANT_READ_KEY);
+    assert!(text_of(&rt, BULK_REVIEW_CHANGES_KEY).contains("Mac → This machine"));
+    assert!(!text_of(&rt, BULK_REVIEW_CHANGES_KEY).contains("iPhone"));
+
+    // User ticks confirm for Mac alone.
+    press_in_list(&mut rt, BULK_REVIEW_CONFIRM_KEY);
+
+    // Before Apply, iPhone resumes to Observe and becomes newly eligible.
+    let mut iphone_resumed = iphone_paused;
+    iphone_resumed.grant = shaman_protocol::StatedGrant::from(PeerGrantPreset::Observe.grant());
+    land(
+        &mut rt,
+        server(ManagedEvent::Peers(vec![mac, iphone_resumed])),
+    );
+    settled(&mut rt);
+
+    // Review updates to include iPhone and resets the confirmation tick so Apply does nothing.
+    let updated_changes = text_of(&rt, BULK_REVIEW_CHANGES_KEY);
+    assert!(
+        updated_changes.contains("Mac → This machine"),
+        "{updated_changes}"
+    );
+    assert!(
+        updated_changes.contains("iPhone → This machine"),
+        "{updated_changes}"
+    );
+    press_in_list(&mut rt, BULK_REVIEW_APPLY_KEY);
+    assert!(
+        own_requests(&mut replies).is_empty(),
+        "Apply must stay disabled after eligible pairings change until re-confirmed"
+    );
+
+    // Re-confirming now applies to both Mac and iPhone.
+    press_in_list(&mut rt, BULK_REVIEW_CONFIRM_KEY);
+    press_in_list(&mut rt, BULK_REVIEW_APPLY_KEY);
+    let sent = own_requests(&mut replies);
+    assert_eq!(
+        sent.len(),
+        2,
+        "expected 2 updates after re-confirm: {sent:?}"
+    );
+    assert!(sent.iter().any(|r| matches!(
+        r,
+        OwnRequest::Peers(PeersRequest::Update { peer_id, .. }) if peer_id == &mac_id
+    )));
+    assert!(sent.iter().any(|r| matches!(
+        r,
+        OwnRequest::Peers(PeersRequest::Update { peer_id, .. }) if peer_id == &iphone_id
+    )));
+}

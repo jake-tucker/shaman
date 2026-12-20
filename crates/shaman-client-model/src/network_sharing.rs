@@ -66,6 +66,29 @@ pub const SELECT_ALL_LABEL: &str = "Select all";
 /// Toolbar action label to clear the current multi-selection.
 pub const CLEAR_SELECTION_LABEL: &str = "Clear selection";
 
+/// Short badge label shown on a paused directed pairing row.
+pub const PAUSED_BADGE_LABEL: &str = "Paused";
+
+/// Plain-English summary of how many pairings are currently selected in the
+/// Network sharing fleet toolbar.
+pub fn selection_summary(count: usize) -> String {
+    match count {
+        0 => "No pairings selected".to_owned(),
+        1 => "1 pairing selected".to_owned(),
+        n => format!("{n} pairings selected"),
+    }
+}
+
+/// Formats one or more failed pairing updates for the Network sharing batch
+/// refusal banner.
+pub fn format_batch_refusals<'a>(refusals: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    refusals
+        .into_iter()
+        .map(|(label, msg)| format!("{label}: {msg}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Direction of a local pairing relative to this machine.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PairingDirection {
@@ -153,6 +176,10 @@ pub struct FleetPairingEntry {
     pub connectivity_label: &'static str,
     /// Network read access standing for this directed pairing.
     pub network_read: FleetNetworkRead,
+    /// Whether this incoming peer currently stores `network:read` in its Grant
+    /// (checked independently of `paused` so saved read access can always be
+    /// revoked without enabling anything on paused peers).
+    pub stored_network_read: bool,
     /// Plain-English read-access status line.
     pub network_read_label: &'static str,
     /// Local sharing choice, confirmed effective status, and any pending
@@ -171,12 +198,11 @@ impl FleetPairingEntry {
     }
 
     /// Whether this entry is eligible to have `network:read` revoked on this
-    /// machine (incoming only, not paused, currently allowed).
+    /// machine (incoming only, grant known, and stored `network:read` is set —
+    /// allowed even on paused peers so saved read access can be revoked
+    /// individually or in bulk without ever enabling access on paused peers).
     pub const fn can_revoke_network_read(&self) -> bool {
-        matches!(
-            self.network_read,
-            FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Allowed))
-        ) && !self.paused
+        matches!(self.network_read, FleetNetworkRead::Incoming(Some(_))) && self.stored_network_read
     }
 
     /// Whether this entry is eligible for bulk connection-sharing enablement
@@ -192,6 +218,21 @@ impl FleetPairingEntry {
     /// withdrawal (local sharing currently on).
     pub const fn can_withdraw_sharing(&self) -> bool {
         self.sharing.local_share
+    }
+
+    /// Accessible label for the row's multi-select checkbox.
+    pub fn select_a11y_label(&self) -> String {
+        format!("Select {}", self.direction_label)
+    }
+
+    /// Accessible label for the row's individual `Grant read access` button.
+    pub fn grant_read_a11y_label(&self) -> String {
+        format!("{GRANT_READ_ACTION_LABEL} for {}", self.display_name)
+    }
+
+    /// Accessible label for the row's individual `Revoke read access` button.
+    pub fn revoke_read_a11y_label(&self) -> String {
+        format!("{REVOKE_READ_ACTION_LABEL} for {}", self.display_name)
     }
 
     /// Formatted alias summary when multiple local aliases target the same
@@ -286,6 +327,7 @@ pub fn fleet_pairing_entries(peers: &[Peer], remotes: &[Remote]) -> Vec<FleetPai
             online: peer.connected,
             connectivity_label: if peer.connected { "Online" } else { "Offline" },
             network_read: FleetNetworkRead::Incoming(right),
+            stored_network_read: grant.as_ref().is_some_and(PeerGrant::reads_network),
             network_read_label,
             sharing,
         });
@@ -352,6 +394,7 @@ pub fn fleet_pairing_entries(peers: &[Peer], remotes: &[Remote]) -> Vec<FleetPai
             online,
             connectivity_label: if online { "Online" } else { "Offline" },
             network_read: FleetNetworkRead::Outgoing(primary_access.network_read),
+            stored_network_read: false,
             network_read_label: primary_access.network_read_status,
             sharing,
         });
@@ -501,61 +544,56 @@ pub fn plan_bulk_action(
         };
 
         match action {
-            FleetBulkAction::GrantNetworkRead => match entry.network_read {
-                FleetNetworkRead::Outgoing(_) => {
-                    skipped.push(skip(FleetSkippedReason::OutgoingReadOnly))
+            FleetBulkAction::GrantNetworkRead => {
+                if entry.can_grant_network_read() {
+                    eligible.push(target());
+                } else {
+                    let reason = match entry.network_read {
+                        FleetNetworkRead::Outgoing(_) => FleetSkippedReason::OutgoingReadOnly,
+                        FleetNetworkRead::Incoming(None) => FleetSkippedReason::GrantUnknown,
+                        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Paused)) => {
+                            FleetSkippedReason::Paused
+                        }
+                        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Allowed)) => {
+                            FleetSkippedReason::AlreadyAllowed
+                        }
+                        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::NotAllowed)) => {
+                            FleetSkippedReason::Paused
+                        }
+                    };
+                    skipped.push(skip(reason));
                 }
-                FleetNetworkRead::Incoming(None) => {
-                    skipped.push(skip(FleetSkippedReason::GrantUnknown))
+            }
+            FleetBulkAction::RevokeNetworkRead => {
+                if entry.can_revoke_network_read() {
+                    eligible.push(target());
+                } else {
+                    let reason = match entry.network_read {
+                        FleetNetworkRead::Outgoing(_) => FleetSkippedReason::OutgoingReadOnly,
+                        FleetNetworkRead::Incoming(None) => FleetSkippedReason::GrantUnknown,
+                        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Paused)) => {
+                            FleetSkippedReason::Paused
+                        }
+                        FleetNetworkRead::Incoming(Some(
+                            PeerNetworkReadRight::NotAllowed | PeerNetworkReadRight::Allowed,
+                        )) => FleetSkippedReason::AlreadyNotAllowed,
+                    };
+                    skipped.push(skip(reason));
                 }
-                FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Paused)) => {
-                    skipped.push(skip(FleetSkippedReason::Paused));
-                }
-                FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Allowed)) => {
-                    skipped.push(skip(FleetSkippedReason::AlreadyAllowed));
-                }
-                FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::NotAllowed)) => {
-                    if entry.paused {
-                        skipped.push(skip(FleetSkippedReason::Paused));
-                    } else {
-                        eligible.push(target());
-                    }
-                }
-            },
-            FleetBulkAction::RevokeNetworkRead => match entry.network_read {
-                FleetNetworkRead::Outgoing(_) => {
-                    skipped.push(skip(FleetSkippedReason::OutgoingReadOnly))
-                }
-                FleetNetworkRead::Incoming(None) => {
-                    skipped.push(skip(FleetSkippedReason::GrantUnknown))
-                }
-                FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Paused)) => {
-                    skipped.push(skip(FleetSkippedReason::Paused));
-                }
-                FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::NotAllowed)) => {
-                    skipped.push(skip(FleetSkippedReason::AlreadyNotAllowed));
-                }
-                FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Allowed)) => {
-                    if entry.paused {
-                        skipped.push(skip(FleetSkippedReason::Paused));
-                    } else {
-                        eligible.push(target());
-                    }
-                }
-            },
+            }
             FleetBulkAction::EnableSharing => {
-                if entry.paused {
+                if entry.can_enable_sharing_bulk() {
+                    eligible.push(target());
+                } else if entry.paused {
                     skipped.push(skip(FleetSkippedReason::Paused));
                 } else if entry.sharing.effective == EffectiveSharingStatus::OtherNeedsUpdate {
                     skipped.push(skip(FleetSkippedReason::OtherNeedsUpdate));
-                } else if entry.sharing.local_share {
-                    skipped.push(skip(FleetSkippedReason::AlreadySharingLocally));
                 } else {
-                    eligible.push(target());
+                    skipped.push(skip(FleetSkippedReason::AlreadySharingLocally));
                 }
             }
             FleetBulkAction::WithdrawSharing => {
-                if entry.sharing.local_share {
+                if entry.can_withdraw_sharing() {
                     eligible.push(target());
                 } else {
                     skipped.push(skip(FleetSkippedReason::AlreadyPrivateLocally));
@@ -1015,5 +1053,61 @@ mod tests {
             withdrawn.pending_withdrawal_warning.as_deref(),
             Some("Studio may still share this pairing until it receives your change.")
         );
+    }
+
+    #[test]
+    fn paused_peer_with_saved_network_read_can_revoke_without_enabling_anything() {
+        let mut paused_entry = fleet_pairing_entries(
+            &[peer(
+                "p-iphone",
+                "iPhone",
+                "fp-iphone",
+                PeerGrant::new([], PostureCeiling::Routine),
+                false,
+            )],
+            &[],
+        )
+        .remove(0);
+        // Simulate saved network:read on a paused peer.
+        paused_entry.stored_network_read = true;
+
+        assert!(paused_entry.paused);
+        assert!(
+            paused_entry.can_revoke_network_read(),
+            "saved network:read on a paused peer must be revocable"
+        );
+        assert!(
+            !paused_entry.can_grant_network_read(),
+            "paused peer must never be granted network:read"
+        );
+        assert!(
+            !paused_entry.can_enable_sharing_bulk(),
+            "paused peer must remain excluded from bulk sharing enablement"
+        );
+
+        let mut selected = BTreeSet::new();
+        selected.insert(paused_entry.key.clone());
+
+        let revoke_plan = plan_bulk_action(
+            FleetBulkAction::RevokeNetworkRead,
+            &[paused_entry.clone()],
+            &selected,
+        );
+        assert!(!revoke_plan.requires_review());
+        assert_eq!(revoke_plan.eligible.len(), 1);
+        assert_eq!(revoke_plan.eligible[0].display_name, "iPhone");
+
+        let grant_plan = plan_bulk_action(
+            FleetBulkAction::GrantNetworkRead,
+            &[paused_entry.clone()],
+            &selected,
+        );
+        assert!(grant_plan.is_empty());
+        assert_eq!(grant_plan.skipped[0].reason, FleetSkippedReason::Paused);
+
+        let share_plan =
+            plan_bulk_action(FleetBulkAction::EnableSharing, &[paused_entry], &selected);
+        assert!(share_plan.is_empty());
+        assert_eq!(share_plan.skipped[0].reason, FleetSkippedReason::Paused);
     }
 }

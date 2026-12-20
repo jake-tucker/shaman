@@ -15,13 +15,12 @@ use shaman_client_model::network_sharing::{
     CLEAR_SELECTION_LABEL, FLEET_SHARING_EMPTY, FLEET_SHARING_HEADING, FLEET_SHARING_SUBTITLE,
     FleetBulkAction, FleetBulkPlan, FleetBulkReview, FleetBulkTarget, FleetNetworkRead,
     FleetPairingEntry, FleetPairingKey, FleetSelection, GRANT_READ_ACTION_LABEL,
-    INCOMING_GROUP_LABEL, OUTGOING_GROUP_LABEL, PairingDirection, READ_ACCESS_REMOTE_ONLY_NOTE,
-    REVOKE_READ_ACTION_LABEL, SELECT_ALL_LABEL, fleet_pairing_entries,
-    network_read_only_update_request, plan_bulk_action,
+    INCOMING_GROUP_LABEL, OUTGOING_GROUP_LABEL, PAUSED_BADGE_LABEL, PairingDirection,
+    READ_ACCESS_REMOTE_ONLY_NOTE, REVOKE_READ_ACTION_LABEL, SELECT_ALL_LABEL,
+    fleet_pairing_entries, format_batch_refusals, network_read_only_update_request,
+    plan_bulk_action, selection_summary,
 };
-use shaman_client_model::paired_peers::{
-    EffectiveSharingStatus, PAUSED_NETWORK_READ_NOTE, PeerNetworkReadRight,
-};
+use shaman_client_model::paired_peers::{PAUSED_NETWORK_READ_NOTE, PeerNetworkReadRight};
 use shaman_client_model::status::StatusRole;
 
 use super::MAIN_TAB_INDEX;
@@ -72,6 +71,10 @@ pub(crate) fn entry_part_key(key: &FleetPairingKey, part: &str) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BulkReviewState {
     action: FleetBulkAction,
+    /// Eligible pairing keys that were shown when this review opened or was
+    /// last reconciled; any change resets `confirmed` so Apply never acts on
+    /// pairings the user has not explicitly confirmed.
+    eligible_keys: Vec<FleetPairingKey>,
     confirmed: bool,
 }
 
@@ -129,11 +132,16 @@ impl FleetSharingView {
         confirmed: bool,
     ) {
         self.clear();
-        for key in selected {
-            self.selection.toggle(key);
+        let selected_keys: Vec<FleetPairingKey> = selected.into_iter().collect();
+        for key in &selected_keys {
+            self.selection.toggle(key.clone());
         }
         if action.requires_review() {
-            self.bulk_review = Some(BulkReviewState { action, confirmed });
+            self.bulk_review = Some(BulkReviewState {
+                action,
+                eligible_keys: selected_keys,
+                confirmed,
+            });
         }
     }
 
@@ -176,6 +184,13 @@ impl Window {
             let plan = plan_bulk_action(review.action, &entries, view.selection.keys());
             if !plan.requires_review() {
                 view.bulk_review = None;
+            } else {
+                let next_eligible: Vec<FleetPairingKey> =
+                    plan.eligible.iter().map(|t| t.key.clone()).collect();
+                if next_eligible != review.eligible_keys {
+                    review.eligible_keys = next_eligible;
+                    review.confirmed = false;
+                }
             }
         }
         if let Some(review) = &mut view.individual_review {
@@ -236,6 +251,7 @@ impl Window {
         if plan.requires_review() {
             self.settings.fleet_sharing.bulk_review = Some(BulkReviewState {
                 action,
+                eligible_keys: plan.eligible.iter().map(|t| t.key.clone()).collect(),
                 confirmed: false,
             });
         } else {
@@ -496,11 +512,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     let withdraw_share_plan =
         plan_bulk_action(FleetBulkAction::WithdrawSharing, &entries, selected);
 
-    let selection_summary = match view.selection.len() {
-        0 => "No pairings selected".to_owned(),
-        1 => "1 pairing selected".to_owned(),
-        n => format!("{n} pairings selected"),
-    };
+    let selection_text = selection_summary(view.selection.len());
 
     let toolbar = col()
         .key(TOOLBAR_KEY)
@@ -519,7 +531,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                 .center_y()
                 .wrap()
                 .child(
-                    text(selection_summary)
+                    text(selection_text)
                         .key(SELECTION_COUNT_KEY)
                         .font(kit.ty.small_medium)
                         .color(c.text_base),
@@ -620,12 +632,11 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
 
     // Batch refusal summary when one or more requests failed.
     if !view.refusals.is_empty() {
-        let summary = view
-            .refusals
-            .values()
-            .map(|(label, msg)| format!("{label}: {msg}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let summary = format_batch_refusals(
+            view.refusals
+                .values()
+                .map(|(label, msg)| (label.as_str(), msg.as_str())),
+        );
         root = root.child(
             text(summary)
                 .key(BATCH_REFUSALS_KEY)
@@ -793,7 +804,7 @@ fn entry_card(
         .wrap()
         .child(
             Checkbox::new(selected)
-                .label(format!("Select {}", entry.direction_label))
+                .label(entry.select_a11y_label())
                 .hide_label()
                 .on_toggle(move |w: &mut Window| w.toggle_fleet_selection(key_for_select.clone()))
                 .build(kit)
@@ -830,7 +841,7 @@ fn entry_card(
     let mut header_left = header_left;
     if entry.paused {
         header_left = header_left.child(
-            text("Paused")
+            text(PAUSED_BADGE_LABEL)
                 .key(key("paused"))
                 .font(kit.ty.small_medium)
                 .color(theme::role(kit, StatusRole::Warning)),
@@ -852,68 +863,59 @@ fn entry_card(
             .color(read_color),
     );
 
-    match entry.network_read {
-        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::NotAllowed)) if !entry.paused => {
-            let k = entry.key.clone();
-            read_row = read_row.child(
-                reached(
-                    Button::new(GRANT_READ_ACTION_LABEL)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |w: &mut Window, _tx: &mut Tx| {
-                            w.trigger_fleet_individual_action(
-                                k.clone(),
-                                FleetBulkAction::GrantNetworkRead,
-                            );
-                        })
-                        .build(kit)
-                        .key(key("read-toggle")),
-                )
-                .label(format!(
-                    "{GRANT_READ_ACTION_LABEL} for {}",
-                    entry.display_name
-                )),
-            );
-        }
-        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Allowed)) if !entry.paused => {
-            let k = entry.key.clone();
-            read_row = read_row.child(
-                reached(
-                    Button::new(REVOKE_READ_ACTION_LABEL)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |w: &mut Window, _tx: &mut Tx| {
-                            w.trigger_fleet_individual_action(
-                                k.clone(),
-                                FleetBulkAction::RevokeNetworkRead,
-                            );
-                        })
-                        .build(kit)
-                        .key(key("read-toggle")),
-                )
-                .label(format!(
-                    "{REVOKE_READ_ACTION_LABEL} for {}",
-                    entry.display_name
-                )),
-            );
-        }
-        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Paused)) => {
-            read_row = read_row.child(
-                text(PAUSED_NETWORK_READ_NOTE)
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .wrap(),
-            );
-        }
-        FleetNetworkRead::Outgoing(_) => {
-            read_row = read_row.child(
-                text(READ_ACCESS_REMOTE_ONLY_NOTE)
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .wrap(),
-            );
-        }
-        _ => {}
+    if entry.can_grant_network_read() {
+        let k = entry.key.clone();
+        read_row = read_row.child(
+            reached(
+                Button::new(GRANT_READ_ACTION_LABEL)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |w: &mut Window, _tx: &mut Tx| {
+                        w.trigger_fleet_individual_action(
+                            k.clone(),
+                            FleetBulkAction::GrantNetworkRead,
+                        );
+                    })
+                    .build(kit)
+                    .key(key("read-toggle")),
+            )
+            .label(entry.grant_read_a11y_label()),
+        );
+    } else if entry.can_revoke_network_read() {
+        let k = entry.key.clone();
+        read_row = read_row.child(
+            reached(
+                Button::new(REVOKE_READ_ACTION_LABEL)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |w: &mut Window, _tx: &mut Tx| {
+                        w.trigger_fleet_individual_action(
+                            k.clone(),
+                            FleetBulkAction::RevokeNetworkRead,
+                        );
+                    })
+                    .build(kit)
+                    .key(key("read-toggle")),
+            )
+            .label(entry.revoke_read_a11y_label()),
+        );
+    } else if matches!(
+        entry.network_read,
+        FleetNetworkRead::Incoming(Some(PeerNetworkReadRight::Paused))
+    ) {
+        read_row = read_row.child(
+            text(PAUSED_NETWORK_READ_NOTE)
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        );
+    } else if matches!(entry.network_read, FleetNetworkRead::Outgoing(_)) {
+        read_row = read_row.child(
+            text(READ_ACCESS_REMOTE_ONLY_NOTE)
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        );
     }
 
     let status_color = entry
@@ -922,9 +924,8 @@ fn entry_card(
         .status_role()
         .map_or(c.text_faint, |role| theme::role(kit, role));
     let k_share = entry.key.clone();
-    let local_share = entry.sharing.local_share;
-    let disable_individual_enable = !local_share
-        && (entry.paused || entry.sharing.effective == EffectiveSharingStatus::OtherNeedsUpdate);
+    let can_withdraw = entry.can_withdraw_sharing();
+    let disable_sharing_toggle = !can_withdraw && !entry.can_enable_sharing_bulk();
     let sharing_row = row()
         .w_full()
         .min_w(0.0)
@@ -948,9 +949,9 @@ fn entry_card(
                 Button::new(entry.sharing.toggle_action_label())
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .disabled(disable_individual_enable)
+                    .disabled(disable_sharing_toggle)
                     .on_press(move |w: &mut Window, _tx: &mut Tx| {
-                        let action = if local_share {
+                        let action = if can_withdraw {
                             FleetBulkAction::WithdrawSharing
                         } else {
                             FleetBulkAction::EnableSharing
