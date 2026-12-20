@@ -180,4 +180,47 @@ mod performance_tests {
         pair.client_conn.close(0u32.into(), b"done");
         pair.server_conn.close(0u32.into(), b"done");
     }
+
+    #[tokio::test]
+    async fn quic_path_remote_address_reports_live_path_socket_and_none_for_unknown_path() {
+        let server_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x73; 32]);
+        let client_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x74; 32]);
+        let endpoints = MultipathTestEndpoints::bind(
+            &server_signer,
+            &client_signer,
+            &MultipathConfig::default(),
+            H3Limits::default(),
+        )
+        .expect("bind loopback endpoints");
+        let server_addr = endpoints.server_addr().expect("server addr");
+        let pair = endpoints
+            .establish(server_addr, Duration::from_secs(5))
+            .await
+            .expect("establish loopback QUIC pair");
+
+        assert_eq!(
+            pair.client_conn.path_remote_address(noq::PathId::ZERO),
+            Some(server_addr),
+            "client primary path must report the live remote server socket address"
+        );
+        let server_observed_client = pair
+            .server_conn
+            .path_remote_address(noq::PathId::ZERO)
+            .expect("server primary path must report live remote client socket address");
+        assert!(
+            server_observed_client.ip().is_loopback() && server_observed_client.port() != 0,
+            "server primary path should observe the client loopback socket: {server_observed_client}"
+        );
+        assert_eq!(
+            pair.client_conn
+                .path_remote_address(noq::PathId::from(99u32)),
+            None,
+            "unknown path_id must return None"
+        );
+
+        pair.client_conn.close(0u32.into(), b"done");
+        pair.server_conn.close(0u32.into(), b"done");
+    }
 }

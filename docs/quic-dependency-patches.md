@@ -245,8 +245,8 @@ Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crate
 - `direct_udp_loopback_completes_with_3_datagram_target_2_datagram_extra_rtt_and_retry`
 - `locally_reset_streams_do_not_leak_noq_stopped_watchers`
 - All 15 tests in `multipath_coordination.rs`
-- `crates/shaman-quic/src/lib.rs` (`performance_tests::quic_path_stats_exposes_real_smoothed_rtt_and_excludes_probe_only_traffic`)
-- `crates/shaman-quic/src/pairing/direct_adapter.rs` (`DirectH3Carrier::primary_remote_addr`) and `src/serving/peer_activity.rs` (incoming QUIC socket correlation and path-handoff socket update tests, `#1288`)
+- `crates/shaman-quic/src/lib.rs` (`performance_tests::quic_path_stats_exposes_real_smoothed_rtt_and_excludes_probe_only_traffic`, `performance_tests::quic_path_remote_address_reports_live_path_socket_and_none_for_unknown_path`)
+- `src/serving/peer_activity.rs` (`incoming_direct_quic_socket_correlates_and_updates_across_handoff`, `#1288`)
 
 ### Conditions for retiring this patch
 
