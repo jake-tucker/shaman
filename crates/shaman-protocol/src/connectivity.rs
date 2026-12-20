@@ -1173,6 +1173,7 @@ impl ConnectionWorkState {
 #[serde(rename_all = "snake_case")]
 pub enum MissingConnectionEvidence {
     PrimaryPath,
+    Backups,
     ThisDeviceRelayCarrier,
     RemoteRelayCarrier,
     WorkState,
@@ -1185,6 +1186,7 @@ impl MissingConnectionEvidence {
     pub const fn label(self) -> &'static str {
         match self {
             Self::PrimaryPath => "Primary path unknown",
+            Self::Backups => "Backup evidence incomplete",
             Self::ThisDeviceRelayCarrier => "This device relay carrier unknown",
             Self::RemoteRelayCarrier => "Remote relay carrier unknown",
             Self::WorkState => "Work state unknown",
@@ -1192,6 +1194,22 @@ impl MissingConnectionEvidence {
             Self::Unknown => "Some connection evidence unavailable",
         }
     }
+}
+
+/// Whether backup path evidence for a live connection is complete (`#1279`).
+///
+/// Only `Complete` with an empty `backups` list warrants showing `"No backup"`.
+/// When `Incomplete`, an empty `backups` list must be shown as `"Backup unknown"`.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BackupEvidence {
+    Complete,
+    #[default]
+    #[serde(other)]
+    Incomplete,
 }
 
 /// Kind of long-lived subscription bound to a live connection (`#1278`).
@@ -1321,11 +1339,31 @@ impl PathInstance {
         }
         parts.join(" · ")
     }
+
+    /// Labels both relay legs with the same `connection_ref` when this path
+    /// uses a relay. An unknown far leg always stays `"Unknown"` (`#1279`).
+    pub fn relay_leg_labels(&self, connection_ref: &str) -> Option<(String, String)> {
+        if !self.kind.is_relay() {
+            return None;
+        }
+        let local = self
+            .this_device_carrier
+            .and_then(RelayLegCarrier::label)
+            .unwrap_or("Unknown");
+        let remote = self
+            .remote_carrier
+            .and_then(RelayLegCarrier::label)
+            .unwrap_or("Unknown");
+        Some((
+            format!("{connection_ref} · Local leg: {local}"),
+            format!("{connection_ref} · Far leg: {remote}"),
+        ))
+    }
 }
 
 /// One live authenticated connection observed by this process from
 /// establishment until actual closure, scoped to a directed pairing (`#1248`,
-/// `#1278`).
+/// `#1278`, `#1279`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LiveConnectionRecord {
@@ -1346,6 +1384,14 @@ pub struct LiveConnectionRecord {
     /// when primary path evidence is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary: Option<PathInstance>,
+    /// Currently validated, permitted, ready standby backup path instances for
+    /// this connection, published atomically alongside `primary` (`#1279`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<PathInstance>,
+    /// Whether `backups` represents complete backup evidence for this
+    /// connection (`Complete` is required to show `"No backup"`).
+    #[serde(default)]
+    pub backup_evidence: BackupEvidence,
     pub work_state: ConnectionWorkState,
     /// Active subscriptions currently bound to this connection's lifetime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1362,6 +1408,27 @@ impl LiveConnectionRecord {
         match &self.primary {
             Some(primary) if primary.kind != ServingPathKind::Unknown => primary.label(),
             _ => "Path unknown".to_owned(),
+        }
+    }
+
+    /// Whether complete evidence establishes that this connection has no ready
+    /// backup (`#1279`).
+    pub fn has_complete_no_backup(&self) -> bool {
+        self.backups.is_empty() && self.backup_evidence == BackupEvidence::Complete
+    }
+
+    /// Concise backup standing label in ordinary English sentence case:
+    /// shows ready backups when present, `"No backup"` only on complete
+    /// negative evidence, and `"Backup unknown"` when evidence is incomplete.
+    pub fn backup_summary_label(&self) -> String {
+        if self.backups.len() == 1 {
+            format!("Backup ready · {}", self.backups[0].label())
+        } else if self.backups.len() > 1 {
+            format!("{} backups ready", self.backups.len())
+        } else if self.backup_evidence == BackupEvidence::Complete {
+            "No backup".to_owned()
+        } else {
+            "Backup unknown".to_owned()
         }
     }
 }
@@ -1603,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn live_connection_record_labels_missing_primary_explicitly() {
+    fn live_connection_record_labels_missing_primary_and_backup_evidence_explicitly() {
         let rec = LiveConnectionRecord {
             connection_id: "conn-out-1".to_owned(),
             direction: ConnectionDirection::Outgoing,
@@ -1611,13 +1678,40 @@ mod tests {
             remote_alias: Some("Studio".to_owned()),
             peer_id: None,
             primary: None,
+            backups: Vec::new(),
+            backup_evidence: BackupEvidence::Incomplete,
             work_state: ConnectionWorkState::Idle,
             subscriptions: Vec::new(),
-            missing_evidence: vec![MissingConnectionEvidence::PrimaryPath],
+            missing_evidence: vec![
+                MissingConnectionEvidence::PrimaryPath,
+                MissingConnectionEvidence::Backups,
+            ],
         };
         assert_eq!(rec.primary_label(), "Path unknown");
+        assert_eq!(rec.backup_summary_label(), "Backup unknown");
+        assert!(!rec.has_complete_no_backup());
         let json = serde_json::to_string(&rec).unwrap();
         let decoded: LiveConnectionRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, rec);
+
+        // Complete negative evidence warrants "No backup".
+        let complete_none = LiveConnectionRecord {
+            backup_evidence: BackupEvidence::Complete,
+            missing_evidence: Vec::new(),
+            ..rec.clone()
+        };
+        assert_eq!(complete_none.backup_summary_label(), "No backup");
+        assert!(complete_none.has_complete_no_backup());
+
+        // Relay legs share the exact same connection reference and keep unknown far leg unknown.
+        let mut relay = PathInstance::new("path-out-1-r2", ServingPathKind::RelayQuic);
+        relay.this_device_carrier = Some(RelayLegCarrier::Udp);
+        assert_eq!(
+            relay.relay_leg_labels("conn-out-1"),
+            Some((
+                "conn-out-1 · Local leg: UDP".to_owned(),
+                "conn-out-1 · Far leg: Unknown".to_owned()
+            ))
+        );
     }
 }

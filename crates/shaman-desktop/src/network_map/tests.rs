@@ -5,25 +5,28 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::ManagedEvent;
 use shaman_protocol::settings::SettingGroup;
 use shaman_protocol::{
-    ActiveConnectionDetail, ConnectionDirection, ConnectionWorkState, ListenerState,
-    LiveConnectionRecord, LocalConnectivitySnapshot, LocalDiscoveryAssociation,
-    LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup,
-    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, Outlook, PathInstance, Peer, PeerActivePath, PeerGrant,
-    PeerGrantPreset, PostureCeiling, Remote, RemoteConnectivitySnapshot, RemoteStatus,
-    ServingPathKind, ServingStanding, StatedGrant, UdpBindStatus, Way,
+    ActiveConnectionDetail, BackupEvidence, BoundSubscription, ConnectionDirection,
+    ConnectionWorkState, ListenerState, LiveConnectionRecord, LocalConnectivitySnapshot,
+    LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup,
+    LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, MissingConnectionEvidence, Outlook,
+    PathInstance, Peer, PeerActivePath, PeerGrant, PeerGrantPreset, PostureCeiling,
+    RelayLegCarrier, Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind,
+    ServingStanding, StatedGrant, SubscriptionKind, UdpBindStatus, Way,
 };
 
 use super::model::{
     AccessStanding, DiscoveryLabelSource, EvidenceStanding, IncomingConnectivity, MapFilter,
-    MapPresentation, MapSelection, OutgoingConnectivity,
+    MapPresentation, MapSelection, NetworkMapWindow, OutgoingConnectivity,
 };
 use super::{MapTarget, NETWORK_MAP_BUTTON_KEY, detached_layout, view};
+use crate::network_map::view::MAP_INSPECTOR_KEY;
 use crate::platform::Platform;
 use crate::run::{
     Ask,
     own::{OwnRequest, PassiveStandingUpdate},
 };
+use crate::testing::element;
 use crate::testing::{Opening, asked, land, press, running, server};
 use crate::theme::{self, Form};
 
@@ -2302,9 +2305,10 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
     crate::testing::pose(&mut rt, "network-map-connections");
     rt.frame(1.0 / 60.0);
 
-    // 1. Graph has 5 distinct selectable edges (4 outgoing + 1 incoming) for Studio.
+    // 1. Graph has 6 distinct selectable edges (4 direct/unknown outgoing + 2 relay leg edges for
+    //    incoming Relay · QUIC conn-in-1 routed through Shaman relay) for Studio.
     let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
-    assert_eq!(map.graph.edges().len(), 5);
+    assert_eq!(map.graph.edges().len(), 6);
     assert!(
         super::model::NetworkMapWindow::selection_from_edge_id(
             &format!("conn:out:{STUDIO_FP}:Studio:conn-out-1"),
@@ -2314,7 +2318,14 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
     );
     assert!(
         super::model::NetworkMapWindow::selection_from_edge_id(
-            &format!("conn:in:{STUDIO_FP}:{STUDIO_FP}:conn-in-1"),
+            &format!("conn-leg:local:in:{STUDIO_FP}:{STUDIO_FP}:conn-in-1"),
+            rt.state.network_map.snapshot(),
+        )
+        .is_some()
+    );
+    assert!(
+        super::model::NetworkMapWindow::selection_from_edge_id(
+            &format!("conn-leg:far:in:{STUDIO_FP}:{STUDIO_FP}:conn-in-1"),
             rt.state.network_map.snapshot(),
         )
         .is_some()
@@ -2360,7 +2371,8 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
     });
     assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 5);
 
-    // 4. Newer revision (11) where conn-out-1 closes -> selection falls back to parent Outgoing pairing with notice.
+    // 4. Newer revision (11) where conn-out-1 closes -> keeps conn-out-1 selected as ended
+    //    so the inspector shows "Connection ended" rather than silently losing traceability (#1279).
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             revision: 11,
@@ -2368,15 +2380,25 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
             remotes: Vec::new(),
         });
     });
+    rt.frame(1.0 / 60.0);
     let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
     assert_eq!(
         map.selection,
-        MapSelection::Outgoing {
+        MapSelection::Connection {
             fingerprint: STUDIO_FP.to_owned(),
-            alias: "Studio".to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            pairing_key: "Studio".to_owned(),
+            connection_id: "conn-out-1".to_owned(),
         }
     );
-    assert_eq!(map.notice.as_deref(), Some("Selected connection closed."));
+    assert!(map.ended_connection.is_some());
+    assert_eq!(map.notice.as_deref(), Some("Connection ended."));
+    assert_eq!(
+        element(&rt, "network-map-connection-ended-status")
+            .text
+            .as_deref(),
+        Some("Connection ended")
+    );
 }
 
 #[test]
@@ -2429,6 +2451,8 @@ fn loopback_stream_drop_withdraws_live_claims_and_accepts_fresh_snapshot_after_r
                     "path-out-fresh",
                     ServingPathKind::DirectQuic,
                 )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
                 work_state: ConnectionWorkState::Idle,
                 subscriptions: Vec::new(),
                 missing_evidence: Vec::new(),
@@ -2450,4 +2474,372 @@ fn loopback_stream_drop_withdraws_live_claims_and_accepts_fresh_snapshot_after_r
             is_relay: false,
         }
     );
+}
+
+#[test]
+fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_replacement_c_separately()
+ {
+    let mut rt = Opening::new().open().rt;
+    // Start from the handoff scene's pairing setup, then drive the full sequence:
+    // 1. A (Direct QUIC + validated Relay QUIC UDP backup) and B (Direct QUIC, No backup),
+    //    reverse Studio -> Mac idle.
+    crate::testing::pose(&mut rt, "network-map-handoff");
+    rt.frame(1.0 / 60.0);
+
+    let initial_studio_pos = rt
+        .state
+        .network_map
+        .window(&MapTarget::InPlace)
+        .unwrap()
+        .graph
+        .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP))
+        .expect("Studio node positioned");
+
+    // Step 1: Before promotion, A is Direct QUIC with validated Relay QUIC (UDP) backup.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 25,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-A".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance::new(
+                        "path-out-A-r1",
+                        ServingPathKind::DirectQuic,
+                    )),
+                    backups: vec![PathInstance {
+                        path_id: "path-out-A-r2".to_owned(),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::Udp),
+                        remote_carrier: None,
+                    }],
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: vec![BoundSubscription {
+                        subscription_id: "sub-out-A".to_owned(),
+                        kind: SubscriptionKind::SessionEvents,
+                        session_id: Some("sess-handoff".to_owned()),
+                    }],
+                    missing_evidence: Vec::new(),
+                },
+                LiveConnectionRecord {
+                    connection_id: "conn-out-B".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance::new(
+                        "path-out-B-r1",
+                        ServingPathKind::DirectQuic,
+                    )),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: vec![BoundSubscription {
+                        subscription_id: "sub-out-B".to_owned(),
+                        kind: SubscriptionKind::SessionEvents,
+                        session_id: Some("sess-direct".to_owned()),
+                    }],
+                    missing_evidence: Vec::new(),
+                },
+            ],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Graph has relay backup edges for A carrying A's connection_id on BOTH legs, and clicking
+    // either leg resolves to A.
+    {
+        let snap = rt.state.network_map.snapshot();
+        let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+        let local_backup_id =
+            format!("backup-leg:local:out:{STUDIO_FP}:Studio:conn-out-A:path-out-A-r2");
+        let far_backup_id =
+            format!("backup-leg:far:out:{STUDIO_FP}:Studio:conn-out-A:path-out-A-r2");
+        assert_eq!(
+            NetworkMapWindow::selection_from_edge_id(&local_backup_id, snap),
+            Some(MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "conn-out-A".to_owned(),
+            })
+        );
+        assert_eq!(
+            NetworkMapWindow::selection_from_edge_id(&far_backup_id, snap),
+            Some(MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "conn-out-A".to_owned(),
+            })
+        );
+        assert!(
+            map.graph
+                .world_position(&rune_kit::GraphNodeId::from(
+                    crate::network_map::model::RELAY_NODE_ID
+                ))
+                .is_some()
+        );
+    }
+
+    // Step 2: Promote A's relay backup atomically in revision 26 (B stays Direct QUIC,
+    // reverse Studio -> Mac stays idle, old direct primary NOT ready yet).
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 26,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-A".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance {
+                        path_id: "path-out-A-r2".to_owned(),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::Udp),
+                        remote_carrier: None,
+                    }),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: vec![BoundSubscription {
+                        subscription_id: "sub-out-A".to_owned(),
+                        kind: SubscriptionKind::SessionEvents,
+                        session_id: Some("sess-handoff".to_owned()),
+                    }],
+                    missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+                },
+                LiveConnectionRecord {
+                    connection_id: "conn-out-B".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance::new(
+                        "path-out-B-r1",
+                        ServingPathKind::DirectQuic,
+                    )),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: vec![BoundSubscription {
+                        subscription_id: "sub-out-B".to_owned(),
+                        kind: SubscriptionKind::SessionEvents,
+                        session_id: Some("sess-direct".to_owned()),
+                    }],
+                    missing_evidence: Vec::new(),
+                },
+            ],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+
+    // A stays selected, Studio's node position stays stable, B stays direct, reverse stays idle.
+    let map = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+    assert_eq!(
+        map.selection,
+        MapSelection::Connection {
+            fingerprint: STUDIO_FP.to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            pairing_key: "Studio".to_owned(),
+            connection_id: "conn-out-A".to_owned(),
+        }
+    );
+    assert_eq!(
+        map.graph
+            .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP)),
+        Some(initial_studio_pos),
+        "machine node position must stay stable across handoff"
+    );
+    let snap = rt.state.network_map.snapshot();
+    assert!(
+        snap.incoming(STUDIO_FP, STUDIO_FP)
+            .unwrap()
+            .connectivity
+            .is_idle(),
+        "reverse pairing must remain idle"
+    );
+    let conn_b = snap
+        .connection(
+            STUDIO_FP,
+            ConnectionDirection::Outgoing,
+            "Studio",
+            "conn-out-B",
+        )
+        .unwrap();
+    assert_eq!(
+        conn_b.primary.as_ref().unwrap().kind,
+        ServingPathKind::DirectQuic
+    );
+
+    // Inspector shows both relay legs with A's connection_id, far leg Unknown, and No backup.
+    let inspector_text = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        inspector_text.contains("conn-out-A · Local leg: UDP"),
+        "{inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("conn-out-A · Far leg: Unknown"),
+        "{inspector_text}"
+    );
+    assert!(inspector_text.contains("No backup"), "{inspector_text}");
+
+    // Step 3: Change local relay leg carrier UDP -> WebSocket on the same path_id (revision 27).
+    let conn_b_cloned = conn_b.clone();
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 27,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-A".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance {
+                        path_id: "path-out-A-r2".to_owned(),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::WebSocket),
+                        remote_carrier: None,
+                    }),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: vec![BoundSubscription {
+                        subscription_id: "sub-out-A".to_owned(),
+                        kind: SubscriptionKind::SessionEvents,
+                        session_id: Some("sess-handoff".to_owned()),
+                    }],
+                    missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+                },
+                conn_b_cloned,
+            ],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let inspector_after_carrier = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        inspector_after_carrier.contains("conn-out-A · Local leg: WebSocket"),
+        "{inspector_after_carrier}"
+    );
+    assert!(
+        inspector_after_carrier.contains("conn-out-A · Far leg: Unknown"),
+        "{inspector_after_carrier}"
+    );
+    assert!(
+        inspector_after_carrier.contains("path-out-A-r2"),
+        "same path_id preserved across local carrier change: {inspector_after_carrier}"
+    );
+
+    // Delayed update (revision 26 < 27) MUST be rejected and must not revert WebSocket back to UDP.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 26,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-A".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance {
+                    path_id: "path-out-A-r2".to_owned(),
+                    kind: ServingPathKind::RelayQuic,
+                    this_device_carrier: Some(RelayLegCarrier::Udp),
+                    remote_carrier: None,
+                }),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        collect_all_text(&rt, MAP_INSPECTOR_KEY).contains("conn-out-A · Local leg: WebSocket"),
+        "delayed update must be rejected"
+    );
+
+    // Step 4: Pose connection-ended scene (A ends while fresh HTTP/2 replacement C and B are live).
+    crate::testing::pose(&mut rt, "network-map-connection-ended");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element(&rt, "network-map-connection-ended-status")
+            .text
+            .as_deref(),
+        Some("Connection ended")
+    );
+    let ended_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(ended_inspector.contains("conn-out-A"), "{ended_inspector}");
+    assert!(ended_inspector.contains("conn-out-C"), "{ended_inspector}");
+
+    // Clicking replacement C in A's ended inspector selects C separately.
+    press(&mut rt, &view::inspector_connection_key("conn-out-C"));
+    rt.frame(1.0 / 60.0);
+    let map_after_c = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+    assert_eq!(
+        map_after_c.selection,
+        MapSelection::Connection {
+            fingerprint: STUDIO_FP.to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            pairing_key: "Studio".to_owned(),
+            connection_id: "conn-out-C".to_owned(),
+        }
+    );
+    assert!(map_after_c.ended_connection.is_none());
+}
+
+#[test]
+fn aggregate_only_backup_is_shown_once_at_pairing_and_incomplete_connections_never_say_no_backup() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "network-map-aggregate-backup");
+    rt.frame(1.0 / 60.0);
+
+    let snap = rt.state.network_map.snapshot();
+    let out = snap.outgoing(STUDIO_FP, "Studio").unwrap();
+    assert_eq!(out.aggregate_backup, Some(ServingPathKind::RelayQuic));
+
+    // Aggregate backup appears once at the pairing level in the list and inspector.
+    let agg_key = format!("network-map-list-aggregate-backup-{STUDIO_FP}-Studio");
+    let agg_el = element(&rt, &agg_key);
+    assert!(
+        agg_el
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Relay · QUIC") && t.contains("ownership unknown"))
+    );
+    let inspector_text = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        inspector_text.contains("Aggregate backup")
+            && inspector_text.contains("Relay · QUIC · ownership unknown"),
+        "{inspector_text}"
+    );
+
+    // Individual connections with incomplete backup evidence say "Backup unknown", NEVER "No backup".
+    let row_a = element(&rt, &view::list_connection_key("conn-out-A"));
+    let row_b = element(&rt, &view::list_connection_key("conn-out-B"));
+    assert!(row_a.label.as_deref().unwrap().contains("Backup unknown"));
+    assert!(!row_a.label.as_deref().unwrap().contains("No backup"));
+    assert!(row_b.label.as_deref().unwrap().contains("Backup unknown"));
+    assert!(!row_b.label.as_deref().unwrap().contains("No backup"));
+
+    // Selecting connection A shows "Backup unknown" in the inspector, never "No backup".
+    press(&mut rt, &view::list_connection_key("conn-out-A"));
+    rt.frame(1.0 / 60.0);
+    let conn_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        conn_inspector.contains("Backup unknown"),
+        "{conn_inspector}"
+    );
+    assert!(!conn_inspector.contains("No backup"), "{conn_inspector}");
 }

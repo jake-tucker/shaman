@@ -2745,3 +2745,139 @@ async fn slow_relay_confirmation_preserves_the_first_health_request() {
     .await
     .unwrap();
 }
+
+/// Real multipath QUIC handoff test for `#1279`:
+/// - Two concurrent connections A and B start Direct QUIC; A opens and validates
+///   a Relay QUIC standby backup while B has no backup.
+/// - Live sequenced stream markers flow on A before promotion.
+/// - Promoting A's relay backup updates `observed_paths()` atomically (moving
+///   the relay route from `validated_backups` to `primary` in one revision) and
+///   withholds A's demoted old direct primary from `validated_backups` until
+///   fresh validation succeeds, while B stays Direct QUIC untouched.
+/// - Subsequent sequenced stream markers continue uninterrupted on A's exact
+///   same HTTP/3 stream after promotion.
+#[tokio::test]
+async fn observed_paths_promotes_relay_backup_atomically_across_stream_markers_while_b_stays_direct_and_withholds_old_primary()
+ {
+    timeout(TEST_TIMEOUT, async {
+        let relay_a = RouteOwner::Relay {
+            association_id: 91,
+            generation: 1,
+        };
+        let mut rig_a =
+            LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay_a)]).await;
+        let mut rig_b =
+            LiveH3MultipathRig::start(1, fast_config(4), RouteOwner::Direct, &[]).await;
+
+        let mut client_obs_a = rig_a.client_coord.observed_paths();
+        let mut server_obs_a = rig_a.server_coord.observed_paths();
+        let client_obs_b = rig_b.client_coord.observed_paths();
+
+        // 1. Open and validate Relay QUIC standby on A; B has no backups.
+        let (standby_route_a, _standby_path_a) = rig_a
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(
+                relay_a,
+                rig_a.router.addr(1),
+            ))
+            .await
+            .expect("A's relay standby must validate at both ends");
+
+        wait_async_until(Duration::from_secs(2), || {
+            let c = client_obs_a.clone();
+            let s = server_obs_a.clone();
+            async move {
+                let cv = c.borrow().clone();
+                let sv = s.borrow().clone();
+                cv.primary == Some((rig_a.initial_route_id, RouteOwner::Direct))
+                    && cv.validated_backups == vec![(standby_route_a, relay_a)]
+                    && sv.primary.is_some_and(|(_, o)| o == RouteOwner::Direct)
+                    && sv.validated_backups.iter().any(|(_, o)| *o == relay_a)
+            }
+        })
+        .await;
+        let seq_before = client_obs_a.borrow_and_update().seq;
+        let server_seq_before = server_obs_a.borrow_and_update().seq;
+
+        // B stays Direct with zero backups.
+        {
+            let bv = client_obs_b.borrow();
+            assert_eq!(bv.primary, Some((rig_b.initial_route_id, RouteOwner::Direct)));
+            assert!(bv.validated_backups.is_empty());
+        }
+
+        // 2. Receive live stream markers on both A and B BEFORE handoff.
+        rig_a.read_next_revisions(2, Duration::from_secs(2)).await;
+        rig_b.read_next_revisions(2, Duration::from_secs(2)).await;
+
+        // 3. Promote A's validated relay backup atomically.
+        rig_a
+            .client_coord
+            .promote_route(standby_route_a)
+            .await
+            .expect("promote A's validated relay backup");
+
+        // Wait for both client and server observed_paths to reflect the atomic promotion.
+        wait_async_until(Duration::from_secs(2), || {
+            let c = client_obs_a.clone();
+            let s = server_obs_a.clone();
+            async move {
+                let cv = c.borrow().clone();
+                let sv = s.borrow().clone();
+                cv.seq > seq_before
+                    && cv.primary == Some((standby_route_a, relay_a))
+                    && sv.seq > server_seq_before
+                    && sv.primary.is_some_and(|(_, o)| o == relay_a)
+            }
+        })
+        .await;
+
+        // Atomic check: promoted relay is primary AND removed from backups, AND demoted old
+        // direct primary is NOT immediately shown as a ready backup without fresh validation!
+        {
+            let cv = client_obs_a.borrow().clone();
+            assert_eq!(cv.primary, Some((standby_route_a, relay_a)));
+            assert!(
+                cv.validated_backups.is_empty(),
+                "promoted relay must leave backups atomically and demoted direct primary must require fresh validation; got {:?}",
+                cv.validated_backups
+            );
+            let sv = server_obs_a.borrow().clone();
+            assert!(sv.primary.is_some_and(|(_, o)| o == relay_a));
+            assert!(
+                sv.validated_backups.is_empty(),
+                "server demoted primary must also require fresh validation; got {:?}",
+                sv.validated_backups
+            );
+        }
+
+        // B remains Direct QUIC untouched.
+        {
+            let bv = client_obs_b.borrow().clone();
+            assert_eq!(bv.primary, Some((rig_b.initial_route_id, RouteOwner::Direct)));
+            assert!(bv.validated_backups.is_empty());
+        }
+
+        // 4. Subsequent sequenced stream markers continue on A's EXACT same HTTP/3 stream
+        //    over the promoted relay path, and B continues on Direct QUIC.
+        rig_a.read_next_revisions(3, Duration::from_secs(2)).await;
+        rig_b.read_next_revisions(2, Duration::from_secs(2)).await;
+
+        // 5. Explicit fresh on-path revalidation on A's old direct primary succeeds cleanly.
+        assert_eq!(
+            rig_a
+                .client_coord
+                .revalidate_and_switch_back(rig_a.initial_route_id)
+                .await
+                .expect("fresh revalidation of demoted direct primary succeeds"),
+            PathId::ZERO
+        );
+        wait_async_until(Duration::from_secs(2), || {
+            let c = client_obs_a.clone();
+            async move { c.borrow().primary == Some((rig_a.initial_route_id, RouteOwner::Direct)) }
+        })
+        .await;
+    })
+    .await
+    .unwrap();
+}

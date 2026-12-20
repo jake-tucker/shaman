@@ -151,6 +151,17 @@ impl NetworkMapHost {
         self.detached.keys().cloned().collect()
     }
 
+    pub(crate) fn clear_selected_connection_continuity(&mut self) {
+        if let Some(in_place) = &mut self.in_place {
+            in_place.last_selected_connection = None;
+            in_place.ended_connection = None;
+        }
+        for detached in self.detached.values_mut() {
+            detached.last_selected_connection = None;
+            detached.ended_connection = None;
+        }
+    }
+
     fn close_detached(&mut self, key: &str) {
         self.detached.remove(key);
     }

@@ -40,10 +40,11 @@ pub use multipath::{
     DEFAULT_PROBE_INTERVAL, DEFAULT_REVALIDATION_TIMEOUT, DEFAULT_SUSPECT_SILENCE_TIMEOUT,
     DEFAULT_VALIDATION_TIMEOUT, FreshRecoveryNeed, FreshRecoveryReason,
     MIN_CONCURRENT_MULTIPATH_PATHS, ManagedRouteSnapshot, MultipathConfig, MultipathConfigError,
-    MultipathError, MultipathEvent, MultipathSnapshot, MultipathTimings, PathRole, PolicyCut,
-    PolicyCutOutcome, PromotionReason, RESERVED_REPLACEMENT_PATHS, RetireReason, RouteDescriptor,
-    RouteId, RouteOwner, RoutePolicy, RoutePreference, ServerMultipathCoordinator,
-    ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry, StaleRelayGeneration,
+    MultipathError, MultipathEvent, MultipathSnapshot, MultipathTimings, ObservedMultipathPaths,
+    PathRole, PolicyCut, PolicyCutOutcome, PromotionReason, RESERVED_REPLACEMENT_PATHS,
+    RetireReason, RouteDescriptor, RouteId, RouteOwner, RoutePolicy, RoutePreference,
+    ServerMultipathCoordinator, ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry,
+    StaleRelayGeneration,
 };
 pub use pairing::{
     DirectH3Carrier, DirectH3Dialer, H3BoundPeerService, H3CommitOutcome, H3EnrollmentError,

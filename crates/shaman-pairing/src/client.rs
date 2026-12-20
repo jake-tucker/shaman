@@ -4270,6 +4270,9 @@ pub struct CarrierObservation {
     active_bodies: std::sync::atomic::AtomicUsize,
     subscriptions: StdMutex<Vec<shaman_protocol::BoundSubscription>>,
     custom: Option<Weak<dyn CustomCarrier>>,
+    /// Highest accepted `CustomCarrierPaths` observation sequence and cached
+    /// coherent paths, used to reject delayed/out-of-order path updates (`#1279`).
+    last_observed: StdMutex<Option<crate::CustomCarrierPaths>>,
     on_change: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -4284,6 +4287,7 @@ impl CarrierObservation {
             active_bodies: std::sync::atomic::AtomicUsize::new(0),
             subscriptions: StdMutex::new(Vec::new()),
             custom: None,
+            last_observed: StdMutex::new(None),
             on_change: StdMutex::new(None),
         })
     }
@@ -4298,6 +4302,7 @@ impl CarrierObservation {
             active_bodies: std::sync::atomic::AtomicUsize::new(0),
             subscriptions: StdMutex::new(Vec::new()),
             custom: Some(Arc::downgrade(custom)),
+            last_observed: StdMutex::new(None),
             on_change: StdMutex::new(None),
         })
     }
@@ -4386,26 +4391,99 @@ impl CarrierObservation {
         remote_alias: &str,
     ) -> Option<shaman_protocol::LiveConnectionRecord> {
         use shaman_protocol::{
-            ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+            BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
             MissingConnectionEvidence, PathInstance, RelayLegCarrier, ServingPathKind,
         };
         if self.is_closed() {
             return None;
         }
         let custom = self.custom.as_ref().and_then(Weak::upgrade);
-        let kind = custom
-            .as_ref()
-            .map(|c| c.kind())
-            .unwrap_or(self.initial_kind)
-            .to_serving_path_kind();
-        let path_id = match custom.as_ref().and_then(|c| c.primary_path_instance_id()) {
+        let mut missing_evidence = Vec::new();
+        let (kind, primary_route_id, primary_local_udp, backups, backup_evidence) =
+            if let Some(custom) = &custom {
+                if let Some(obs) = custom.observed_paths() {
+                    // Reject delayed/out-of-order path updates with a lower observation_seq.
+                    let effective = {
+                        let mut guard =
+                            self.last_observed.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.as_ref() {
+                            Some(prev) if obs.observation_seq < prev.observation_seq => {
+                                prev.clone()
+                            }
+                            _ => {
+                                *guard = Some(obs.clone());
+                                obs
+                            }
+                        }
+                    };
+                    let mut backups = Vec::with_capacity(effective.validated_backups.len());
+                    for backup in &effective.validated_backups {
+                        // Never report the current primary path as a standby backup.
+                        if Some(backup.route_id) == effective.primary_route_id {
+                            continue;
+                        }
+                        let b_kind = backup.kind.to_serving_path_kind();
+                        let b_local = match b_kind {
+                            ServingPathKind::RelayHttp2WebSocket => {
+                                Some(RelayLegCarrier::WebSocket)
+                            }
+                            ServingPathKind::RelayQuic => backup.local_relay_udp.map(|udp| {
+                                if udp {
+                                    RelayLegCarrier::Udp
+                                } else {
+                                    RelayLegCarrier::WebSocket
+                                }
+                            }),
+                            _ => None,
+                        };
+                        backups.push(PathInstance {
+                            path_id: format!("path-out-{}-r{}", self.base_path_id, backup.route_id),
+                            kind: b_kind,
+                            this_device_carrier: b_local,
+                            remote_carrier: None,
+                        });
+                    }
+                    let evidence = if effective.backup_evidence_complete {
+                        BackupEvidence::Complete
+                    } else {
+                        missing_evidence.push(MissingConnectionEvidence::Backups);
+                        BackupEvidence::Incomplete
+                    };
+                    (
+                        effective.primary_kind.to_serving_path_kind(),
+                        effective.primary_route_id,
+                        effective.primary_local_relay_udp,
+                        backups,
+                        evidence,
+                    )
+                } else {
+                    missing_evidence.push(MissingConnectionEvidence::Backups);
+                    (
+                        custom.kind().to_serving_path_kind(),
+                        custom.primary_path_instance_id(),
+                        custom.local_relay_udp(),
+                        Vec::new(),
+                        BackupEvidence::Incomplete,
+                    )
+                }
+            } else {
+                // HTTP/2 carriers have no multipath standby mechanism; absence
+                // of backups is backed by complete evidence.
+                (
+                    self.initial_kind.to_serving_path_kind(),
+                    None,
+                    None,
+                    Vec::new(),
+                    BackupEvidence::Complete,
+                )
+            };
+        let path_id = match primary_route_id {
             Some(route_id) => format!("path-out-{}-r{route_id}", self.base_path_id),
             None => format!("path-out-{}", self.base_path_id),
         };
-        let mut missing_evidence = Vec::new();
         let this_device_carrier = match kind {
             ServingPathKind::RelayHttp2WebSocket => Some(RelayLegCarrier::WebSocket),
-            ServingPathKind::RelayQuic => match custom.as_ref().and_then(|c| c.local_relay_udp()) {
+            ServingPathKind::RelayQuic => match primary_local_udp {
                 Some(true) => Some(RelayLegCarrier::Udp),
                 Some(false) => Some(RelayLegCarrier::WebSocket),
                 None => {
@@ -4448,6 +4526,8 @@ impl CarrierObservation {
             remote_alias: Some(remote_alias.to_owned()),
             peer_id: None,
             primary,
+            backups,
+            backup_evidence,
             work_state,
             subscriptions,
             missing_evidence,
@@ -9563,5 +9643,160 @@ mod tests {
         task1.abort();
         task2.abort();
         wsl_task.abort();
+    }
+
+    #[test]
+    fn carrier_observation_promotes_backup_atomically_preserves_path_across_carrier_change_and_rejects_delayed_updates()
+     {
+        use crate::{CustomCarrier, CustomCarrierPaths, CustomUnanswered, ObservedBackupPath};
+        use shaman_protocol::{
+            BackupEvidence, MissingConnectionEvidence, RelayLegCarrier, ServingPathKind,
+        };
+
+        struct FakeMultipathCarrier {
+            paths: StdMutex<Option<CustomCarrierPaths>>,
+            closed: AtomicBool,
+        }
+
+        impl CustomCarrier for FakeMultipathCarrier {
+            fn send(
+                &self,
+                _request: Request<RequestBody>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                Result<http::Response<crate::BoxAnswerBody>, CustomUnanswered>,
+            > {
+                Box::pin(async {
+                    Err(CustomUnanswered {
+                        delivered: false,
+                        stale: true,
+                    })
+                })
+            }
+
+            fn is_closed(&self) -> bool {
+                self.closed.load(Ordering::Acquire)
+            }
+
+            fn give_up(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+
+            fn kind(&self) -> CarrierKind {
+                CarrierKind::Http3DirectQuic
+            }
+
+            fn observed_paths(&self) -> Option<CustomCarrierPaths> {
+                self.paths.lock().unwrap().clone()
+            }
+        }
+
+        // 1. Custom carrier with no per-connection backup observation reports Incomplete ("Backup unknown").
+        let incomplete_carrier: Arc<dyn CustomCarrier> = Arc::new(FakeMultipathCarrier {
+            paths: StdMutex::new(None),
+            closed: AtomicBool::new(false),
+        });
+        let incomplete_obs = CarrierObservation::new_custom(&incomplete_carrier);
+        let incomplete_rec = incomplete_obs.snapshot(&"a".repeat(64), "Studio").unwrap();
+        assert_eq!(incomplete_rec.backup_evidence, BackupEvidence::Incomplete);
+        assert_eq!(incomplete_rec.backup_summary_label(), "Backup unknown");
+        assert!(!incomplete_rec.has_complete_no_backup());
+        assert!(
+            incomplete_rec
+                .missing_evidence
+                .contains(&MissingConnectionEvidence::Backups)
+        );
+
+        // 2. Multipath carrier: Direct primary (r1) + validated Relay QUIC UDP backup (r2).
+        let fake = Arc::new(FakeMultipathCarrier {
+            paths: StdMutex::new(Some(CustomCarrierPaths {
+                observation_seq: 1,
+                primary_route_id: Some(1),
+                primary_kind: CarrierKind::Http3DirectQuic,
+                primary_local_relay_udp: None,
+                validated_backups: vec![ObservedBackupPath {
+                    route_id: 2,
+                    kind: CarrierKind::Http3Relay,
+                    local_relay_udp: Some(true),
+                }],
+                backup_evidence_complete: true,
+            })),
+            closed: AtomicBool::new(false),
+        });
+        let carrier_dyn: Arc<dyn CustomCarrier> = fake.clone();
+        let obs = CarrierObservation::new_custom(&carrier_dyn);
+        let before = obs.snapshot(&"a".repeat(64), "Studio").unwrap();
+        let conn_id = before.connection_id.clone();
+        assert_eq!(before.backups.len(), 1);
+        let backup_path_id = before.backups[0].path_id.clone();
+        assert_eq!(before.backups[0].kind, ServingPathKind::RelayQuic);
+        assert_eq!(
+            before.backups[0].this_device_carrier,
+            Some(RelayLegCarrier::Udp)
+        );
+        assert_eq!(before.backups[0].remote_carrier, None);
+
+        // 3. Atomic promotion to r2 (seq 2): backup moves into primary with exact same path_id,
+        //    backups becomes empty (old primary not ready without fresh validation).
+        *fake.paths.lock().unwrap() = Some(CustomCarrierPaths {
+            observation_seq: 2,
+            primary_route_id: Some(2),
+            primary_kind: CarrierKind::Http3Relay,
+            primary_local_relay_udp: Some(true),
+            validated_backups: Vec::new(),
+            backup_evidence_complete: true,
+        });
+        let promoted = obs.snapshot(&"a".repeat(64), "Studio").unwrap();
+        assert_eq!(promoted.connection_id, conn_id);
+        assert_eq!(promoted.primary.as_ref().unwrap().path_id, backup_path_id);
+        assert_eq!(
+            promoted.primary.as_ref().unwrap().kind,
+            ServingPathKind::RelayQuic
+        );
+        assert!(promoted.backups.is_empty());
+        assert!(promoted.has_complete_no_backup());
+
+        // 4. Local relay leg changes UDP -> WebSocket on same route r2 (seq 3):
+        //    preserves connection_id and path_id; far leg stays unknown.
+        *fake.paths.lock().unwrap() = Some(CustomCarrierPaths {
+            observation_seq: 3,
+            primary_route_id: Some(2),
+            primary_kind: CarrierKind::Http3Relay,
+            primary_local_relay_udp: Some(false),
+            validated_backups: Vec::new(),
+            backup_evidence_complete: true,
+        });
+        let ws = obs.snapshot(&"a".repeat(64), "Studio").unwrap();
+        assert_eq!(ws.connection_id, conn_id);
+        assert_eq!(ws.primary.as_ref().unwrap().path_id, backup_path_id);
+        assert_eq!(
+            ws.primary.as_ref().unwrap().this_device_carrier,
+            Some(RelayLegCarrier::WebSocket)
+        );
+        assert_eq!(ws.primary.as_ref().unwrap().remote_carrier, None);
+
+        // 5. Delayed path update (seq 1 < 3) MUST be rejected and cannot revert WebSocket or resurrect backup.
+        *fake.paths.lock().unwrap() = Some(CustomCarrierPaths {
+            observation_seq: 1,
+            primary_route_id: Some(1),
+            primary_kind: CarrierKind::Http3DirectQuic,
+            primary_local_relay_udp: None,
+            validated_backups: vec![ObservedBackupPath {
+                route_id: 2,
+                kind: CarrierKind::Http3Relay,
+                local_relay_udp: Some(true),
+            }],
+            backup_evidence_complete: true,
+        });
+        let after_delayed = obs.snapshot(&"a".repeat(64), "Studio").unwrap();
+        assert_eq!(
+            after_delayed.primary.as_ref().unwrap().kind,
+            ServingPathKind::RelayQuic
+        );
+        assert_eq!(
+            after_delayed.primary.as_ref().unwrap().this_device_carrier,
+            Some(RelayLegCarrier::WebSocket)
+        );
+        assert!(after_delayed.backups.is_empty());
     }
 }

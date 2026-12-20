@@ -15,7 +15,7 @@
 //!   `SupersedeRelayGeneration`, `PeerRemoved`, `ServingShutdown`) immediately.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, RwLock},
     time::Instant,
@@ -29,8 +29,8 @@ use crate::multipath::{
     config::MultipathConfig,
     model::{
         FreshRecoveryNeed, FreshRecoveryReason, MultipathError, MultipathEvent, MultipathSnapshot,
-        PathRole, PolicyCut, PolicyCutOutcome, PromotionReason, RetireReason, RouteDescriptor,
-        RouteId, RouteOwner, RoutePolicy, RoutePreference,
+        ObservedMultipathPaths, PathRole, PolicyCut, PolicyCutOutcome, PromotionReason,
+        RetireReason, RouteDescriptor, RouteId, RouteOwner, RoutePolicy, RoutePreference,
     },
     shared::{PathLiveness, RouteMeta, build_multipath_snapshot, observe_credit_replenished},
 };
@@ -135,6 +135,7 @@ pub struct ServerMultipathHandle {
     pub(crate) probes: Option<Arc<crate::packet::traversal::Responder>>,
     primary: tokio::sync::watch::Receiver<RouteOwner>,
     primary_route: tokio::sync::watch::Receiver<(RouteId, RouteOwner)>,
+    observed_paths: tokio::sync::watch::Receiver<ObservedMultipathPaths>,
     cmd_tx: mpsc::Sender<ServerCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
 }
@@ -149,6 +150,12 @@ impl ServerMultipathHandle {
     /// allowing observers to distinguish moves between paths of the same kind.
     pub fn primary_route(&self) -> tokio::sync::watch::Receiver<(RouteId, RouteOwner)> {
         self.primary_route.clone()
+    }
+
+    /// Atomic watch over this incoming connection's primary path and currently
+    /// validated, permitted, ready standby backups (`#1279`).
+    pub fn observed_paths(&self) -> tokio::sync::watch::Receiver<ObservedMultipathPaths> {
+        self.observed_paths.clone()
     }
 
     /// Explicitly rejects server-side path opening: only the QUIC client opens paths
@@ -255,6 +262,7 @@ impl BoundedPendingRemoteStatus {
 pub struct ServerMultipathDriver {
     primary: tokio::sync::watch::Sender<RouteOwner>,
     primary_route: tokio::sync::watch::Sender<(RouteId, RouteOwner)>,
+    observed_paths: tokio::sync::watch::Sender<ObservedMultipathPaths>,
     conn: Connection,
     pub(crate) initiate_idle_ping: bool,
     path_events: noq::PathEvents,
@@ -266,6 +274,9 @@ pub struct ServerMultipathDriver {
     next_route_id: u64,
     active_primary: Option<PathId>,
     routes: HashMap<PathId, RouteMeta>,
+    /// Paths demoted from `Primary` during promotion; excluded from ready
+    /// backups until fresh post-demotion validation succeeds (`#1279`).
+    demoted_awaiting_revalidation: HashSet<PathId>,
     pending_remote_status: BoundedPendingRemoteStatus,
     last_capacity: Option<MultipathCapacity>,
     fresh_recovery: Option<FreshRecoveryNeed>,
@@ -343,16 +354,24 @@ impl ServerMultipathCoordinator {
         let (primary, observed) = tokio::sync::watch::channel(initial_owner);
         let (primary_route, observed_route) =
             tokio::sync::watch::channel((RouteId(1), initial_owner));
+        let (observed_paths, observed_paths_rx) =
+            tokio::sync::watch::channel(ObservedMultipathPaths {
+                seq: 1,
+                primary: Some((RouteId(1), initial_owner)),
+                validated_backups: Vec::new(),
+            });
         let handle = ServerMultipathHandle {
             probes: None,
             primary: observed,
             primary_route: observed_route,
+            observed_paths: observed_paths_rx,
             cmd_tx,
             event_tx: event_tx.clone(),
         };
         let driver = ServerMultipathDriver {
             primary,
             primary_route,
+            observed_paths,
             initiate_idle_ping: true,
             conn: connection,
             path_events,
@@ -364,6 +383,7 @@ impl ServerMultipathCoordinator {
             next_route_id: 2,
             active_primary: Some(PathId::ZERO),
             routes,
+            demoted_awaiting_revalidation: HashSet::new(),
             pending_remote_status: BoundedPendingRemoteStatus::new(pending_cap),
             last_capacity,
             fresh_recovery: None,
@@ -459,7 +479,52 @@ impl ServerMultipathDriver {
                     self.on_tick();
                 }
             }
+            self.publish_observed_paths();
         }
+    }
+
+    fn publish_observed_paths(&mut self) {
+        // Clear demoted-awaiting-revalidation if a fresh on-path response
+        // arrived after demotion.
+        let demoted: Vec<PathId> = self.demoted_awaiting_revalidation.iter().copied().collect();
+        for pid in demoted {
+            if let Some(entry) = self.routes.get_mut(&pid)
+                && let Some(p) = self.conn.path_progress(pid)
+                && !p.abandoned
+                && p.on_path_responses > entry.liveness.last_on_path_responses
+            {
+                entry.liveness.last_on_path_responses = p.on_path_responses;
+                self.demoted_awaiting_revalidation.remove(&pid);
+            }
+        }
+        let primary = self
+            .active_primary
+            .and_then(|id| self.routes.get(&id))
+            .map(|r| (r.route_id, r.owner));
+        let mut validated_backups: Vec<(RouteId, RouteOwner)> = if self.fresh_recovery.is_some() {
+            Vec::new()
+        } else {
+            self.routes
+                .values()
+                .filter(|e| {
+                    Some(e.path_id) != self.active_primary
+                        && e.role == PathRole::Standby
+                        && e.is_healthy_survivor(false)
+                        && !self.demoted_awaiting_revalidation.contains(&e.path_id)
+                })
+                .map(|e| (e.route_id, e.owner))
+                .collect()
+        };
+        validated_backups.sort_by_key(|(route_id, _)| route_id.0);
+        self.observed_paths.send_if_modified(|old| {
+            if old.primary == primary && old.validated_backups == validated_backups {
+                return false;
+            }
+            old.seq = old.seq.saturating_add(1);
+            old.primary = primary;
+            old.validated_backups = validated_backups;
+            true
+        });
     }
 
     fn alloc_route_id(&mut self) -> RouteId {
@@ -802,6 +867,10 @@ impl ServerMultipathDriver {
                 other_entry.local_status = PathStatus::Backup;
                 if other_entry.role == PathRole::Primary {
                     other_entry.role = PathRole::Standby;
+                    self.demoted_awaiting_revalidation.insert(other_id);
+                    if let Some(progress) = self.conn.path_progress(other_id) {
+                        other_entry.liveness.last_on_path_responses = progress.on_path_responses;
+                    }
                 }
             }
         }
@@ -810,6 +879,7 @@ impl ServerMultipathDriver {
             entry.local_status = PathStatus::Available;
             entry.role = PathRole::Primary;
             entry.dead = false;
+            self.demoted_awaiting_revalidation.remove(&target_id);
             entry
                 .liveness
                 .reset_healthy(now, self.conn.path_progress(target_id));

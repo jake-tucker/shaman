@@ -416,6 +416,24 @@ pub enum MultipathEvent {
     FreshRecoveryRequired(FreshRecoveryNeed),
 }
 
+/// Atomic observation of a multipath QUIC connection's current primary path and
+/// currently validated, permitted, ready standby backups (`#1279`).
+///
+/// Published together in a single `watch` revision so promoting a backup moves
+/// it from `validated_backups` to `primary` atomically, and demoted primaries
+/// are withheld from `validated_backups` until fresh validation succeeds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedMultipathPaths {
+    /// Monotonically increasing observation sequence for this connection.
+    pub seq: u64,
+    /// Current scheduler primary path `(route_id, owner)`.
+    pub primary: Option<(RouteId, RouteOwner)>,
+    /// Currently validated, permitted, ready standby backups `(route_id, owner)`,
+    /// sorted by `route_id` and excluding `primary` and any demoted primary
+    /// awaiting fresh validation.
+    pub validated_backups: Vec<(RouteId, RouteOwner)>,
+}
+
 /// Errors returned by multipath coordinator operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MultipathError {

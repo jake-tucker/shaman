@@ -94,11 +94,12 @@ pub use direct_hostname::{
     StagedOfferInput, StagedWay, StagedWayDisplay, deduplicate_for_dialling,
 };
 pub use direct_quic::{
-    BoxAnswerBody, CarrierKind, CustomCarrier, CustomUnanswered, DEFAULT_LATE_UPGRADE_TIMEOUT,
-    DEFAULT_QUIC_TCP_HEAD_START, DEFAULT_UDP_SUPPRESSION_THRESHOLD, DEFAULT_UDP_SUPPRESSION_WINDOW,
-    DirectQuicConfig, DirectQuicDialRequest, DirectQuicDialSuccess, DirectQuicDialer,
-    MAX_UDP_SUPPRESSION_ENTRIES, PacketDemand, QuicDialError, QuicDialFailureKind, RelayStandby,
-    UdpSuppressionDecision, UdpSuppressionKey, UdpSuppressionTable,
+    BoxAnswerBody, CarrierKind, CustomCarrier, CustomCarrierPaths, CustomUnanswered,
+    DEFAULT_LATE_UPGRADE_TIMEOUT, DEFAULT_QUIC_TCP_HEAD_START, DEFAULT_UDP_SUPPRESSION_THRESHOLD,
+    DEFAULT_UDP_SUPPRESSION_WINDOW, DirectQuicConfig, DirectQuicDialRequest, DirectQuicDialSuccess,
+    DirectQuicDialer, MAX_UDP_SUPPRESSION_ENTRIES, ObservedBackupPath, PacketDemand, QuicDialError,
+    QuicDialFailureKind, RelayStandby, UdpSuppressionDecision, UdpSuppressionKey,
+    UdpSuppressionTable,
 };
 pub use direct_resolver::{
     DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DIRECT_ATTEMPT_TIMEOUT, DEFAULT_DNS_LOOKUP_TIMEOUT,

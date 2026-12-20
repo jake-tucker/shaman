@@ -8,7 +8,7 @@ use rune_kit::{
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
     ConnectionDirection, LiveConnectionRecord, LocalDiscoveryInterfaceKind,
-    LocalDiscoveryPlatformSupport, LocalDiscoveryStanding, RelayLegCarrier, format_elapsed_age,
+    LocalDiscoveryPlatformSupport, LocalDiscoveryStanding, format_elapsed_age,
 };
 
 use super::model::{
@@ -1242,6 +1242,22 @@ fn list_machine_card(
 
     for out in &machine.outgoing {
         card = card.child(list_outgoing_row(out, map, target, kit));
+        if let Some(backup_kind) = out.aggregate_backup {
+            card = card.child(
+                text(format!(
+                    "Validated backup · {} · ownership unknown across connections",
+                    backup_kind.label()
+                ))
+                .key(format!(
+                    "network-map-list-aggregate-backup-{}-{}",
+                    out.fingerprint, out.alias
+                ))
+                .font(kit.ty.small)
+                .color(c.info.fg)
+                .pl(20.0)
+                .wrap(),
+            );
+        }
         for conn in &out.connections {
             card = card.child(list_connection_row(
                 conn,
@@ -1413,6 +1429,11 @@ fn list_connection_row(
         conn.connection_id,
         connection_edge_label(conn, paused)
     );
+    if let Some(primary) = &conn.primary
+        && let Some((local_leg, far_leg)) = primary.relay_leg_labels(&conn.connection_id)
+    {
+        line.push_str(&format!(" · {local_leg} · {far_leg}"));
+    }
     if !conn.missing_evidence.is_empty() {
         let missing = conn
             .missing_evidence
@@ -1724,6 +1745,17 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     ) {
                         panel = panel.child(el);
                     }
+                }
+
+                if let Some(backup_kind) = out.aggregate_backup {
+                    panel = panel.child(inspector_row(
+                        "Aggregate backup",
+                        &format!(
+                            "{} · ownership unknown across connections",
+                            backup_kind.label()
+                        ),
+                        kit,
+                    ));
                 }
 
                 panel = panel.child(section_label("Live connections", kit));
@@ -2188,19 +2220,54 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     .child(inspector_row("Work", conn.work_state.detail_label(), kit));
 
                 if let Some(primary) = &conn.primary
-                    && primary.kind.is_relay()
+                    && let Some((local_leg, far_leg)) =
+                        primary.relay_leg_labels(&conn.connection_id)
                 {
-                    let local_leg = primary
-                        .this_device_carrier
-                        .and_then(RelayLegCarrier::label)
-                        .unwrap_or("Unknown");
-                    let remote_leg = primary
-                        .remote_carrier
-                        .and_then(RelayLegCarrier::label)
-                        .unwrap_or("Unknown");
                     panel = panel
-                        .child(inspector_row("This device relay leg", local_leg, kit))
-                        .child(inspector_row("Remote relay leg", remote_leg, kit));
+                        .child(inspector_row(
+                            &format!("Local relay leg ({})", conn.connection_id),
+                            &local_leg,
+                            kit,
+                        ))
+                        .child(inspector_row(
+                            &format!("Far relay leg ({})", conn.connection_id),
+                            &far_leg,
+                            kit,
+                        ));
+                }
+
+                panel = panel.child(section_label("Validated backups", kit));
+                if !conn.backups.is_empty() {
+                    for backup in &conn.backups {
+                        panel = panel.child(inspector_row(
+                            &format!("Backup ready ({})", backup.path_id),
+                            &backup.label(),
+                            kit,
+                        ));
+                        if let Some((local_leg, far_leg)) =
+                            backup.relay_leg_labels(&conn.connection_id)
+                        {
+                            panel = panel
+                                .child(inspector_row(
+                                    &format!("Backup local leg ({})", conn.connection_id),
+                                    &local_leg,
+                                    kit,
+                                ))
+                                .child(inspector_row(
+                                    &format!("Backup far leg ({})", conn.connection_id),
+                                    &far_leg,
+                                    kit,
+                                ));
+                        }
+                    }
+                } else if conn.has_complete_no_backup() {
+                    panel = panel.child(inspector_row("Backup", "No backup", kit));
+                } else {
+                    panel = panel.child(inspector_row(
+                        "Backup",
+                        "Backup unknown · incomplete backup evidence for this connection",
+                        kit,
+                    ));
                 }
 
                 panel = panel.child(section_label("Active subscriptions", kit));
@@ -2219,6 +2286,137 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     panel = panel.child(section_label("Missing evidence", kit));
                     for item in &conn.missing_evidence {
                         panel = panel.child(muted_note(item.label(), kit));
+                    }
+                }
+
+                let back_fp = fingerprint.clone();
+                let back_key = pairing_key.clone();
+                let back_dir = *direction;
+                let t = target.clone();
+                panel = panel.child(
+                    Button::new("Inspect pairing")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                            let sel = match back_dir {
+                                ConnectionDirection::Outgoing => MapSelection::Outgoing {
+                                    fingerprint: back_fp.clone(),
+                                    alias: back_key.clone(),
+                                },
+                                ConnectionDirection::Incoming => MapSelection::Incoming {
+                                    fingerprint: back_fp.clone(),
+                                    peer_id: back_key.clone(),
+                                },
+                            };
+                            mutate_target(w, &t, tx, |m, snap, _| {
+                                m.select(sel, snap);
+                            });
+                        })
+                        .build(kit)
+                        .key("network-map-inspect-parent-pairing"),
+                );
+            } else if let Some(ended) = map
+                .ended_connection
+                .as_ref()
+                .filter(|e| e.record.connection_id == *connection_id)
+            {
+                let machine_name = snapshot
+                    .machine(fingerprint)
+                    .map(|m| m.primary_name.clone())
+                    .unwrap_or_else(|| short_fingerprint(fingerprint));
+                let heading = match direction {
+                    ConnectionDirection::Outgoing => format!("This machine → {pairing_key}"),
+                    ConnectionDirection::Incoming => format!("{machine_name} → This machine"),
+                };
+                let dir_label = match direction {
+                    ConnectionDirection::Outgoing => "Outgoing connection",
+                    ConnectionDirection::Incoming => "Incoming connection",
+                };
+                panel = panel
+                    .child(inspector_heading(&heading, kit))
+                    .child(
+                        text("Connection ended")
+                            .key("network-map-connection-ended-status")
+                            .font(kit.ty.small_medium)
+                            .color(tone_ink(kit, PortTone::Warning)),
+                    )
+                    .child(inspector_row(
+                        "Connection ID",
+                        &ended.record.connection_id,
+                        kit,
+                    ))
+                    .child(inspector_row("Direction", dir_label, kit))
+                    .child(inspector_row(
+                        "Last primary path",
+                        &ended.record.primary_label(),
+                        kit,
+                    ))
+                    .child(inspector_row(
+                        "Last path instance",
+                        ended
+                            .record
+                            .primary
+                            .as_ref()
+                            .map(|p| p.path_id.as_str())
+                            .unwrap_or("Unavailable"),
+                        kit,
+                    ))
+                    .child(muted_note(
+                        "This connection has ended. Any replacement connection is tracked separately with its own identity.",
+                        kit,
+                    ));
+
+                let live_on_pairing: Vec<(&LiveConnectionRecord, bool)> = match direction {
+                    ConnectionDirection::Outgoing => snapshot
+                        .outgoing(fingerprint, pairing_key)
+                        .map(|o| {
+                            o.connections
+                                .iter()
+                                .map(|c| (c, o.access.is_paused()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    ConnectionDirection::Incoming => snapshot
+                        .incoming(fingerprint, pairing_key)
+                        .map(|i| {
+                            i.connections
+                                .iter()
+                                .map(|c| (c, i.access.is_paused()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                };
+                if !live_on_pairing.is_empty() {
+                    panel =
+                        panel.child(section_label("Other live connections on this pairing", kit));
+                    for (other, paused) in live_on_pairing {
+                        let o_fp = fingerprint.clone();
+                        let o_key = pairing_key.clone();
+                        let o_dir = *direction;
+                        let o_id = other.connection_id.clone();
+                        let o_target = target.clone();
+                        panel = panel.child(
+                            Button::new(format!(
+                                "{} · {}",
+                                other.connection_id,
+                                connection_edge_label(other, paused)
+                            ))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::Connection {
+                                    fingerprint: o_fp.clone(),
+                                    direction: o_dir,
+                                    pairing_key: o_key.clone(),
+                                    connection_id: o_id.clone(),
+                                };
+                                mutate_target(w, &o_target, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key(inspector_connection_key(&other.connection_id)),
+                        );
                     }
                 }
 

@@ -957,7 +957,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             .into_parts();
         let direct = self.listener_cut.lock().unwrap().clone();
         let router = router.layer(axum::Extension(paths.clone()));
-        let mut primary = paths.primary_route();
+        let mut observed_paths = paths.observed_paths();
         let guard = Arc::new(StdMutex::new(activity));
         let observing = guard.clone();
         let draining_guard = guard.clone();
@@ -976,21 +976,53 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                 };
                 let follow_path = async {
                     loop {
-                        let (route_id, owner) = *primary.borrow_and_update();
+                        let snap = observed_paths.borrow_and_update().clone();
+                        let Some((route_id, owner)) = snap.primary else {
+                            if observed_paths.changed().await.is_err() {
+                                return;
+                            }
+                            continue;
+                        };
                         let mut udp = paths.relay_udp(owner);
                         loop {
                             let local = udp.as_mut().map(|rx| *rx.borrow_and_update());
+                            let backups = snap
+                                .validated_backups
+                                .iter()
+                                .map(|&(b_route, b_owner)| {
+                                    let b_kind = path_kind(b_owner);
+                                    let b_carrier = if b_owner.is_relay() {
+                                        paths.relay_udp(b_owner).map(|rx| {
+                                            if *rx.borrow() {
+                                                crate::protocol::RelayLegCarrier::Udp
+                                            } else {
+                                                crate::protocol::RelayLegCarrier::WebSocket
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    peer_activity::IncomingBackupPath {
+                                        route_instance: b_route.0,
+                                        kind: b_kind,
+                                        this_device_carrier: b_carrier,
+                                    }
+                                })
+                                .collect();
                             shaman_pairing::traversal_event!(
                                 "server active client={client} primary={owner:?} route={} relay_udp={local:?}",
                                 route_id.0
                             );
-                            observing.lock().unwrap()._activity.moved_to(
+                            observing.lock().unwrap()._activity.update_paths(
+                                snap.seq,
                                 path_kind(owner),
                                 local,
                                 Some(route_id.0),
+                                backups,
+                                crate::protocol::BackupEvidence::Complete,
                             );
                             tokio::select! {
-                                changed = primary.changed() => if changed.is_err() {return;} else {break;},
+                                changed = observed_paths.changed() => if changed.is_err() {return;} else {break;},
                                 changed = async {udp.as_mut().unwrap().changed().await}, if udp.is_some() => {
                                     if changed.is_err() {udp=None;}
                                 }

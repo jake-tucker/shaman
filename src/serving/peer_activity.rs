@@ -14,9 +14,9 @@ use shaman_identity::Fingerprint;
 
 use super::{Arc, PeerRecords, StdMutex, StoredPeer, watch};
 use crate::protocol::{
-    BoundSubscription, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
-    MissingConnectionEvidence, PathInstance, Peer, PeerActivePath, RelayLegCarrier,
-    ServingPathKind, SessionTimestamp, SubscriptionKind,
+    BackupEvidence, BoundSubscription, ConnectionDirection, ConnectionWorkState,
+    LiveConnectionRecord, MissingConnectionEvidence, PathInstance, Peer, PeerActivePath,
+    RelayLegCarrier, ServingPathKind, SessionTimestamp, SubscriptionKind,
 };
 
 static NEXT_INCOMING_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -25,13 +25,23 @@ static NEXT_INCOMING_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
 type PathKey = (ServingPathKind, Option<RelayLegCarrier>);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct IncomingBackupPath {
+    pub(super) route_instance: u64,
+    pub(super) kind: ServingPathKind,
+    pub(super) this_device_carrier: Option<RelayLegCarrier>,
+}
+
 #[derive(Clone, Debug)]
 struct LiveIncomingConnection {
     connection_id: u64,
     path_id: u64,
+    observation_seq: u64,
     route_instance: Option<u64>,
     kind: ServingPathKind,
     this_device_carrier: Option<RelayLegCarrier>,
+    backups: Vec<IncomingBackupPath>,
+    backup_evidence: BackupEvidence,
     draining: bool,
     subscriptions: Vec<BoundSubscription>,
 }
@@ -44,6 +54,9 @@ impl LiveIncomingConnection {
         }
         if self.kind.is_relay() {
             missing_evidence.push(MissingConnectionEvidence::RemoteRelayCarrier);
+        }
+        if self.backup_evidence == BackupEvidence::Incomplete {
+            missing_evidence.push(MissingConnectionEvidence::Backups);
         }
         let primary = if self.kind == ServingPathKind::Unknown {
             missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
@@ -60,6 +73,17 @@ impl LiveIncomingConnection {
                 remote_carrier: None,
             })
         };
+        let backups = self
+            .backups
+            .iter()
+            .filter(|b| Some(b.route_instance) != self.route_instance)
+            .map(|b| PathInstance {
+                path_id: format!("path-in-{}-r{}", self.path_id, b.route_instance),
+                kind: b.kind,
+                this_device_carrier: b.this_device_carrier,
+                remote_carrier: None,
+            })
+            .collect();
         let work_state = if self.draining {
             ConnectionWorkState::Draining
         } else if !self.subscriptions.is_empty() {
@@ -74,6 +98,8 @@ impl LiveIncomingConnection {
             remote_alias: None,
             peer_id: Some(peer_id.to_owned()),
             primary,
+            backups,
+            backup_evidence: self.backup_evidence,
             work_state,
             subscriptions: self.subscriptions.clone(),
             missing_evidence,
@@ -217,16 +243,18 @@ impl PeerConnection {
         self.handle().mark_draining();
     }
 
-    /// Move exactly one open connection without reporting a disconnect or
-    /// changing the last time the peer made a request. When `route_instance`
-    /// is supplied (e.g. a multipath QUIC `RouteId`), moves between distinct
-    /// paths of the same transport kind produce distinct path instance IDs.
-    pub(super) fn moved_to(
+    /// Atomically updates this incoming connection's primary path and validated
+    /// standby backups (`#1279`). Rejects delayed updates whose `observation_seq`
+    /// is older than the last applied sequence.
+    pub(super) fn update_paths(
         &mut self,
+        observation_seq: u64,
         kind: ServingPathKind,
         udp: Option<bool>,
         route_instance: Option<u64>,
-    ) {
+        backups: Vec<IncomingBackupPath>,
+        backup_evidence: BackupEvidence,
+    ) -> bool {
         let local = udp.map(|used| {
             if used {
                 RelayLegCarrier::Udp
@@ -237,15 +265,22 @@ impl PeerConnection {
         let changed = {
             let mut connections = self.peers.connections();
             let Some(peer_conns) = connections.get_mut(&self.id) else {
-                return;
+                return false;
             };
             let Some(conn) = peer_conns.get_mut(&self.connection_id) else {
-                return;
+                return false;
             };
-            if conn.kind == kind
+            if observation_seq < conn.observation_seq {
+                // Reject delayed/out-of-order path updates.
+                return false;
+            }
+            let same = conn.kind == kind
                 && conn.this_device_carrier == local
                 && conn.route_instance == route_instance
-            {
+                && conn.backups == backups
+                && conn.backup_evidence == backup_evidence;
+            conn.observation_seq = observation_seq;
+            if same {
                 false
             } else {
                 if route_instance.is_none() && conn.kind != kind {
@@ -254,6 +289,8 @@ impl PeerConnection {
                 conn.kind = kind;
                 conn.this_device_carrier = local;
                 conn.route_instance = route_instance;
+                conn.backups = backups;
+                conn.backup_evidence = backup_evidence;
                 true
             }
         };
@@ -261,6 +298,35 @@ impl PeerConnection {
             self.peers.tell_of(&self.id);
             self.peers.tell_connectivity();
         }
+        changed
+    }
+
+    /// Move exactly one open connection without reporting a disconnect or
+    /// changing the last time the peer made a request. When `route_instance`
+    /// is supplied (e.g. a multipath QUIC `RouteId`), moves between distinct
+    /// paths of the same transport kind produce distinct path instance IDs.
+    #[cfg(test)]
+    pub(super) fn moved_to(
+        &mut self,
+        kind: ServingPathKind,
+        udp: Option<bool>,
+        route_instance: Option<u64>,
+    ) {
+        let next_seq = {
+            let connections = self.peers.connections();
+            connections
+                .get(&self.id)
+                .and_then(|peer_conns| peer_conns.get(&self.connection_id))
+                .map_or(1, |c| c.observation_seq.saturating_add(1))
+        };
+        self.update_paths(
+            next_seq,
+            kind,
+            udp,
+            route_instance,
+            Vec::new(),
+            BackupEvidence::Complete,
+        );
     }
 }
 
@@ -319,9 +385,12 @@ impl PeerRecords {
                 LiveIncomingConnection {
                     connection_id,
                     path_id,
+                    observation_seq: 0,
                     route_instance: None,
                     kind: path,
                     this_device_carrier,
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
                     draining: false,
                     subscriptions: Vec::new(),
                 },
@@ -633,5 +702,76 @@ mod tests {
             path_r3,
             "switching to a distinct relay route instance must change path_id"
         );
+    }
+
+    #[test]
+    fn incoming_update_paths_promotes_backup_atomically_and_rejects_delayed_updates() {
+        let pin = Fingerprint::from_bytes([0x88; 32]);
+        let peers = peers_with_one(pin);
+
+        let mut conn = peers.connected_on(pin, ServingPathKind::DirectQuic);
+        // Seq 1: Direct primary (route 1) with validated RelayQuic UDP backup (route 2).
+        assert!(conn.update_paths(
+            1,
+            ServingPathKind::DirectQuic,
+            None,
+            Some(1),
+            vec![IncomingBackupPath {
+                route_instance: 2,
+                kind: ServingPathKind::RelayQuic,
+                this_device_carrier: Some(RelayLegCarrier::Udp),
+            }],
+            BackupEvidence::Complete,
+        ));
+        let before = peers.live_connections();
+        assert_eq!(before.len(), 1);
+        let conn_id = before[0].connection_id.clone();
+        assert_eq!(before[0].backups.len(), 1);
+        let backup_path_id = before[0].backups[0].path_id.clone();
+        assert_eq!(before[0].backups[0].kind, ServingPathKind::RelayQuic);
+        assert_eq!(
+            before[0].backups[0].this_device_carrier,
+            Some(RelayLegCarrier::Udp)
+        );
+        assert_eq!(before[0].backups[0].remote_carrier, None);
+
+        // Seq 2: Promote route 2 atomically; backups become empty (old primary requires fresh validation).
+        assert!(conn.update_paths(
+            2,
+            ServingPathKind::RelayQuic,
+            Some(true),
+            Some(2),
+            Vec::new(),
+            BackupEvidence::Complete,
+        ));
+        let promoted = peers.live_connections();
+        assert_eq!(promoted[0].connection_id, conn_id);
+        assert_eq!(
+            promoted[0].primary.as_ref().unwrap().path_id,
+            backup_path_id,
+            "promoted backup carries its exact path_id into primary"
+        );
+        assert!(promoted[0].backups.is_empty());
+        assert!(promoted[0].has_complete_no_backup());
+
+        // Delayed seq 1 update MUST be rejected and must NOT revert primary or resurrect backup.
+        assert!(!conn.update_paths(
+            1,
+            ServingPathKind::DirectQuic,
+            None,
+            Some(1),
+            vec![IncomingBackupPath {
+                route_instance: 2,
+                kind: ServingPathKind::RelayQuic,
+                this_device_carrier: Some(RelayLegCarrier::Udp),
+            }],
+            BackupEvidence::Complete,
+        ));
+        let after_delayed = peers.live_connections();
+        assert_eq!(
+            after_delayed[0].primary.as_ref().unwrap().kind,
+            ServingPathKind::RelayQuic
+        );
+        assert!(after_delayed[0].backups.is_empty());
     }
 }

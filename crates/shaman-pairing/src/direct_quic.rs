@@ -112,6 +112,33 @@ pub struct PacketDemand {
     pub changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
+/// One validated, permitted, ready standby backup path reported atomically
+/// alongside the primary path of a [`CustomCarrier`] (`#1279`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedBackupPath {
+    pub route_id: u64,
+    pub kind: CarrierKind,
+    /// Known local relay leg carrier (`Some(true)` = UDP, `Some(false)` = WebSocket),
+    /// or `None` for direct paths or when unknown. Never infers the remote leg.
+    pub local_relay_udp: Option<bool>,
+}
+
+/// Atomic per-connection observation of a [`CustomCarrier`]'s current primary
+/// path and validated ready standby backups (`#1279`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomCarrierPaths {
+    /// Monotonically increasing observation sequence for this connection.
+    /// Delayed updates with a lower sequence are rejected.
+    pub observation_seq: u64,
+    pub primary_route_id: Option<u64>,
+    pub primary_kind: CarrierKind,
+    pub primary_local_relay_udp: Option<bool>,
+    pub validated_backups: Vec<ObservedBackupPath>,
+    /// `true` when `validated_backups` reflects complete backup visibility for
+    /// this connection (so an empty list warrants `"No backup"`).
+    pub backup_evidence_complete: bool,
+}
+
 /// Transport-agnostic multiplexed HTTP carrier (e.g. HTTP/3 over `noq` + `h3`
 /// in `crates/shaman-quic`) plugged into [`crate::Carrier`].
 pub trait CustomCarrier: Send + Sync + 'static {
@@ -136,6 +163,12 @@ pub trait CustomCarrier: Send + Sync + 'static {
     /// Process-local identifier for the scheduler's current primary path
     /// instance, when the transport tracks distinct path instances.
     fn primary_path_instance_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Atomic primary and validated standby backup path observation for this
+    /// connection, when the transport tracks per-connection backups (`#1279`).
+    fn observed_paths(&self) -> Option<CustomCarrierPaths> {
         None
     }
     fn set_packet_demand(&self, _demand: PacketDemand) {}

@@ -288,6 +288,56 @@ impl CustomCarrier for DirectH3Carrier {
         self.conn.paths()?.handle.observed.borrow().primary_route_id
     }
 
+    fn observed_paths(&self) -> Option<shaman_pairing::CustomCarrierPaths> {
+        let Some(paths) = self.conn.paths() else {
+            return Some(shaman_pairing::CustomCarrierPaths {
+                observation_seq: 1,
+                primary_route_id: None,
+                primary_kind: CarrierKind::Http3DirectQuic,
+                primary_local_relay_udp: None,
+                validated_backups: Vec::new(),
+                backup_evidence_complete: true,
+            });
+        };
+        let snap = paths.handle.observed_paths.borrow().clone();
+        let (primary_route_id, primary_kind, primary_local_relay_udp) = match snap.primary {
+            Some((route_id, owner)) if owner.is_relay() => (
+                Some(route_id.0),
+                CarrierKind::Http3Relay,
+                paths.local_udp_for(owner).or_else(|| paths.local_udp()),
+            ),
+            Some((route_id, _)) => (Some(route_id.0), CarrierKind::Http3DirectQuic, None),
+            None => (None, self.kind(), None),
+        };
+        let mut validated_backups = Vec::with_capacity(snap.validated_backups.len());
+        for (route_id, owner) in snap.validated_backups {
+            if owner.is_relay() {
+                if !paths.has_live_leg(owner) {
+                    continue;
+                }
+                validated_backups.push(shaman_pairing::ObservedBackupPath {
+                    route_id: route_id.0,
+                    kind: CarrierKind::Http3Relay,
+                    local_relay_udp: paths.local_udp_for(owner),
+                });
+            } else {
+                validated_backups.push(shaman_pairing::ObservedBackupPath {
+                    route_id: route_id.0,
+                    kind: CarrierKind::Http3DirectQuic,
+                    local_relay_udp: None,
+                });
+            }
+        }
+        Some(shaman_pairing::CustomCarrierPaths {
+            observation_seq: snap.seq,
+            primary_route_id,
+            primary_kind,
+            primary_local_relay_udp,
+            validated_backups,
+            backup_evidence_complete: true,
+        })
+    }
+
     fn has_validated_backup(&self) -> bool {
         self.conn.paths().is_some_and(|p| p.has_validated_backup())
     }

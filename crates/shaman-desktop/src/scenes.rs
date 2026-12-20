@@ -2699,6 +2699,21 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-connection-inspector", |w| {
         pose_network_map_connections(w, crate::network_map::model::MapPresentation::List, true);
     }),
+    // Desktop network map showing A promoted atomically to Relay · QUIC (both legs labelled with A's
+    // reference, far leg unknown, old primary not ready) while B stays Direct · QUIC and reverse stays idle (#1279).
+    ("network-map-handoff", |w| {
+        pose_network_map_handoff(w);
+    }),
+    // Desktop network map showing selected ended connection A ("Connection ended") with fresh HTTP/2
+    // replacement C linked separately on the same pairing (#1279).
+    ("network-map-connection-ended", |w| {
+        pose_network_map_connection_ended(w);
+    }),
+    // Desktop network map showing aggregate-only backup evidence preserved once at the pairing when
+    // per-connection backup ownership is unknown across concurrent connections (#1279).
+    ("network-map-aggregate-backup", |w| {
+        pose_network_map_aggregate_backup(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -6544,15 +6559,17 @@ fn pose_network_map_connections(
     select_connection: bool,
 ) {
     use shaman_protocol::{
-        BoundSubscription, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
-        LocalConnectivitySnapshot, MissingConnectionEvidence, PathInstance, Peer, PeerActivePath,
-        PeerGrantPreset, RelayLegCarrier, Remote, RemoteStatus, ServingPathKind, StatedGrant,
-        SubscriptionKind, Way,
+        BackupEvidence, BoundSubscription, ConnectionDirection, ConnectionWorkState,
+        LiveConnectionRecord, LocalConnectivitySnapshot, MissingConnectionEvidence, PathInstance,
+        Peer, PeerActivePath, PeerGrantPreset, RelayLegCarrier, Remote, RemoteStatus,
+        ServingPathKind, StatedGrant, SubscriptionKind, Way,
     };
 
     const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
 
     attached(w, Platform::current());
+    w.settings.serving.reset_passive_connectivity();
+    w.network_map.clear_selected_connection_continuity();
     let mut studio_out = Remote {
         name: "Studio".to_owned(),
         fingerprint: STUDIO_FP.to_owned(),
@@ -6596,6 +6613,8 @@ fn pose_network_map_connections(
                 remote_alias: Some("Studio".to_owned()),
                 peer_id: None,
                 primary: Some(PathInstance::new("path-out-1", ServingPathKind::DirectQuic)),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
                 work_state: ConnectionWorkState::CarryingWork,
                 subscriptions: vec![
                     BoundSubscription {
@@ -6618,6 +6637,8 @@ fn pose_network_map_connections(
                 remote_alias: Some("Studio".to_owned()),
                 peer_id: None,
                 primary: Some(PathInstance::new("path-out-2", ServingPathKind::DirectQuic)),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
                 work_state: ConnectionWorkState::Idle,
                 subscriptions: Vec::new(),
                 missing_evidence: Vec::new(),
@@ -6629,6 +6650,8 @@ fn pose_network_map_connections(
                 remote_alias: Some("Studio".to_owned()),
                 peer_id: None,
                 primary: Some(PathInstance::new("path-out-3", ServingPathKind::DirectTcp)),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
                 work_state: ConnectionWorkState::Draining,
                 subscriptions: vec![BoundSubscription {
                     subscription_id: "sub-out-3".to_owned(),
@@ -6644,10 +6667,13 @@ fn pose_network_map_connections(
                 remote_alias: Some("Studio".to_owned()),
                 peer_id: None,
                 primary: None,
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Incomplete,
                 work_state: ConnectionWorkState::Unknown,
                 subscriptions: Vec::new(),
                 missing_evidence: vec![
                     MissingConnectionEvidence::PrimaryPath,
+                    MissingConnectionEvidence::Backups,
                     MissingConnectionEvidence::WorkState,
                 ],
             },
@@ -6663,6 +6689,8 @@ fn pose_network_map_connections(
                     this_device_carrier: Some(RelayLegCarrier::Udp),
                     remote_carrier: None,
                 }),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
                 work_state: ConnectionWorkState::Idle,
                 subscriptions: Vec::new(),
                 missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
@@ -6685,4 +6713,250 @@ fn pose_network_map_connections(
         }
     };
     w.pose_network_map(selection, presentation);
+}
+
+fn pose_network_map_handoff(w: &mut Window) {
+    use shaman_protocol::{
+        BackupEvidence, BoundSubscription, ConnectionDirection, ConnectionWorkState,
+        LiveConnectionRecord, LocalConnectivitySnapshot, MissingConnectionEvidence, PathInstance,
+        Peer, PeerGrantPreset, RelayLegCarrier, Remote, RemoteStatus, ServingPathKind, StatedGrant,
+        SubscriptionKind, Way,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    attached(w, Platform::current());
+    w.settings.serving.reset_passive_connectivity();
+    w.network_map.clear_selected_connection_continuity();
+    let mut studio_out = Remote {
+        name: "Studio".to_owned(),
+        fingerprint: STUDIO_FP.to_owned(),
+        ways: vec![
+            Way::Direct("192.168.1.40:7443".parse().unwrap()),
+            Way::Relay("relay.shaman.example".to_owned()),
+        ],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+    };
+    studio_out.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+    let studio_in = Peer {
+        id: STUDIO_FP.to_owned(),
+        fingerprint: STUDIO_FP.to_owned(),
+        name: "Studio".to_owned(),
+        behind: false,
+        connected: false,
+        active_paths: Vec::new(),
+        paired_at: None,
+        last_seen_at: None,
+        grant: StatedGrant::from(PeerGrantPreset::Operate.grant()),
+        identity: None,
+    };
+
+    w.model
+        .know_own_fingerprint("0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff");
+    fixtures::remotes(w, vec![studio_out]);
+    fixtures::peers(w, vec![studio_in]);
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        revision: 20,
+        connections: vec![
+            LiveConnectionRecord {
+                connection_id: "conn-out-A".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance {
+                    path_id: "path-out-A-r2".to_owned(),
+                    kind: ServingPathKind::RelayQuic,
+                    this_device_carrier: Some(RelayLegCarrier::Udp),
+                    remote_carrier: None,
+                }),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: vec![BoundSubscription {
+                    subscription_id: "sub-out-A".to_owned(),
+                    kind: SubscriptionKind::SessionEvents,
+                    session_id: Some("sess-handoff".to_owned()),
+                }],
+                missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+            },
+            LiveConnectionRecord {
+                connection_id: "conn-out-B".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-B-r1",
+                    ServingPathKind::DirectQuic,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: vec![BoundSubscription {
+                    subscription_id: "sub-out-B".to_owned(),
+                    kind: SubscriptionKind::SessionEvents,
+                    session_id: Some("sess-direct".to_owned()),
+                }],
+                missing_evidence: Vec::new(),
+            },
+        ],
+        remotes: Vec::new(),
+    });
+    w.panes.lend_aside_whatever_the_room();
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::Connection {
+            fingerprint: STUDIO_FP.to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            pairing_key: "Studio".to_owned(),
+            connection_id: "conn-out-A".to_owned(),
+        },
+        crate::network_map::model::MapPresentation::Graph,
+    );
+}
+
+fn pose_network_map_connection_ended(w: &mut Window) {
+    use shaman_protocol::{
+        BackupEvidence, BoundSubscription, ConnectionDirection, ConnectionWorkState,
+        LiveConnectionRecord, LocalConnectivitySnapshot, PathInstance, ServingPathKind,
+        SubscriptionKind,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    pose_network_map_handoff(w);
+    // A ends while fresh HTTP/2 replacement C and direct B remain live.
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        revision: 21,
+        connections: vec![
+            LiveConnectionRecord {
+                connection_id: "conn-out-B".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-B-r1",
+                    ServingPathKind::DirectQuic,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: vec![BoundSubscription {
+                    subscription_id: "sub-out-B".to_owned(),
+                    kind: SubscriptionKind::SessionEvents,
+                    session_id: Some("sess-direct".to_owned()),
+                }],
+                missing_evidence: Vec::new(),
+            },
+            LiveConnectionRecord {
+                connection_id: "conn-out-C".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-C-h2",
+                    ServingPathKind::DirectTcp,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: vec![BoundSubscription {
+                    subscription_id: "sub-out-C".to_owned(),
+                    kind: SubscriptionKind::SessionEvents,
+                    session_id: Some("sess-handoff".to_owned()),
+                }],
+                missing_evidence: Vec::new(),
+            },
+        ],
+        remotes: Vec::new(),
+    });
+}
+
+fn pose_network_map_aggregate_backup(w: &mut Window) {
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+        LocalConnectivitySnapshot, MissingConnectionEvidence, PathInstance, PeerGrantPreset,
+        Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind, Way,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    attached(w, Platform::current());
+    w.settings.serving.reset_passive_connectivity();
+    w.network_map.clear_selected_connection_continuity();
+    let mut studio_out = Remote {
+        name: "Studio".to_owned(),
+        fingerprint: STUDIO_FP.to_owned(),
+        ways: vec![
+            Way::Direct("192.168.1.40:7443".parse().unwrap()),
+            Way::Relay("relay.shaman.example".to_owned()),
+        ],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+    };
+    studio_out.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+
+    w.model
+        .know_own_fingerprint("0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff");
+    fixtures::remotes(w, vec![studio_out]);
+    fixtures::peers(w, Vec::new());
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        revision: 30,
+        connections: vec![
+            LiveConnectionRecord {
+                connection_id: "conn-out-A".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-A-r1",
+                    ServingPathKind::DirectQuic,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Incomplete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: vec![MissingConnectionEvidence::Backups],
+            },
+            LiveConnectionRecord {
+                connection_id: "conn-out-B".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-B-r1",
+                    ServingPathKind::DirectQuic,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Incomplete,
+                work_state: ConnectionWorkState::Idle,
+                subscriptions: Vec::new(),
+                missing_evidence: vec![MissingConnectionEvidence::Backups],
+            },
+        ],
+        remotes: vec![RemoteConnectivitySnapshot {
+            remote: "Studio".to_owned(),
+            validated_backup: Some(ServingPathKind::RelayQuic),
+            ..RemoteConnectivitySnapshot::default()
+        }],
+    });
+    w.panes.lend_aside_whatever_the_room();
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::Outgoing {
+            fingerprint: STUDIO_FP.to_owned(),
+            alias: "Studio".to_owned(),
+        },
+        crate::network_map::model::MapPresentation::List,
+    );
 }

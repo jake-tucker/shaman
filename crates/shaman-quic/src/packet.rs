@@ -632,7 +632,7 @@ impl ClientPaths {
         response.is_some_and(|(owner, at)| at >= start && self.has_live_leg(owner))
     }
 
-    fn has_live_leg(&self, owner: RouteOwner) -> bool {
+    pub(crate) fn has_live_leg(&self, owner: RouteOwner) -> bool {
         self.live_carrier(owner).is_some()
     }
 

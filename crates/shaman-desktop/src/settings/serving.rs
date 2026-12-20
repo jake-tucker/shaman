@@ -333,6 +333,7 @@ impl Window {
     /// drops or errors, resetting the revision floor so the fresh snapshot on
     /// reconnect is accepted cleanly (`#1278`).
     pub(crate) fn land_local_connectivity_stream_lost(&mut self) {
+        self.network_map.clear_selected_connection_continuity();
         self.settings.serving.reset_passive_connectivity();
         self.reconcile_network_map();
     }
