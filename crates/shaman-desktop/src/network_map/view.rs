@@ -61,6 +61,7 @@ pub(crate) const MAP_LIST_DISCOVERED_KEY: &str = "network-map-list-discovered";
 pub(crate) const MAP_RECENT_CHANGES_TOGGLE_KEY: &str = "network-map-recent-changes-toggle";
 pub(crate) const MAP_RECENT_CHANGES_LIST_KEY: &str = "network-map-recent-changes-list";
 pub(crate) const MAP_HISTORY_DETAIL_KEY: &str = "network-map-history-detail";
+pub(crate) const MAP_ENDED_INSPECT_REPLACEMENT_KEY: &str = "network-map-ended-inspect-replacement";
 
 pub(crate) fn inspector_history_event_key(sequence: u64) -> String {
     format!("network-map-history-event-{sequence}")
@@ -2714,6 +2715,48 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         kit,
                     ));
 
+                // Surface a direct "Inspect replacement" action in the ended summary
+                // whenever history records a known replacement that is currently live (#1253).
+                let known_replacement = snapshot
+                    .connection_history(
+                        fingerprint,
+                        *direction,
+                        pairing_key,
+                        &ended.record.connection_id,
+                    )
+                    .into_iter()
+                    .rev()
+                    .find_map(|event| event.replacement_connection_id)
+                    .filter(|rep_id| {
+                        snapshot
+                            .connection(fingerprint, *direction, pairing_key, rep_id)
+                            .is_some()
+                    });
+                if let Some(rep_id) = known_replacement {
+                    let r_fp = fingerprint.clone();
+                    let r_key = pairing_key.clone();
+                    let r_dir = *direction;
+                    let r_target = target.clone();
+                    panel = panel.child(
+                        Button::new("Inspect replacement")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::Connection {
+                                    fingerprint: r_fp.clone(),
+                                    direction: r_dir,
+                                    pairing_key: r_key.clone(),
+                                    connection_id: rep_id.clone(),
+                                };
+                                mutate_target(w, &r_target, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key(MAP_ENDED_INSPECT_REPLACEMENT_KEY),
+                    );
+                }
+
                 let live_on_pairing: Vec<(&LiveConnectionRecord, bool)> = match direction {
                     ConnectionDirection::Outgoing => snapshot
                         .outgoing(fingerprint, pairing_key)
@@ -3047,7 +3090,7 @@ fn view_recent_changes_section(
             let r_id = rep_id.clone();
             let r_target = target.clone();
             detail = detail.child(
-                Button::new(format!("Inspect replacement {rep_id}"))
+                Button::new("Inspect replacement")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |w: &mut Window, tx: &mut Tx| {

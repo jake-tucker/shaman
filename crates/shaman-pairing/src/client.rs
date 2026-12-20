@@ -1355,19 +1355,6 @@ impl PairingHttpClient {
         }
     }
 
-    fn record_transition(
-        &self,
-        transition: shaman_protocol::ConnectivityTransitionKind,
-        path: Option<shaman_protocol::ServingPathKind>,
-        reason: shaman_protocol::RemoteDiagnosticReason,
-    ) {
-        self.record_event(
-            shaman_protocol::ConnectivityHistoryEvent::outgoing(transition)
-                .with_path(path)
-                .with_reason(reason),
-        );
-    }
-
     fn notify_connection_change(&self) {
         if let Some(notifier) = &self.connection_change_notifier {
             notifier();
@@ -2054,18 +2041,11 @@ impl PairingHttpClient {
         for conn in connections {
             conn.give_up_standing();
         }
-        let previous = self
+        let _ = self
             .active_work_path
             .lock()
             .expect("active_work_path lock is not poisoned")
             .take();
-        if previous.is_some() {
-            self.record_transition(
-                shaman_protocol::ConnectivityTransitionKind::Disconnected,
-                previous,
-                shaman_protocol::RemoteDiagnosticReason::None,
-            );
-        }
     }
 
     /// Installs a freshly proven replacement [`StagedDialWinner`] for new
@@ -2164,12 +2144,76 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
-        self.track_carrier(&winner.carrier);
+        let winner_id = winner.carrier.observation.connection_id();
         let upgraded_path = winner.carrier.kind().to_serving_path_kind();
-        let prev_path = *self
-            .active_work_path
-            .lock()
-            .expect("active_work_path lock is not poisoned");
+        let target_way = if let Some(lan_key) = &winner.lan_candidate {
+            Some(Way::Direct(lan_key.tcp_socket_addr()))
+        } else {
+            match &winner.way {
+                StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                    Some(Way::Direct(ip.tcp_socket_addr()))
+                }
+                StagedWay::Direct(StagedDirectWay::Hostname(_)) => None,
+                StagedWay::Wsl { port } => Some(Way::Wsl { port: *port }),
+                StagedWay::Relay(relay) => Some(Way::Relay(relay.clone())),
+            }
+        };
+        let is_relay_upgrade = matches!(winner.way, StagedWay::Relay(_));
+        let mut superseded: Vec<(String, shaman_protocol::ServingPathKind)> = Vec::new();
+        if !is_relay_upgrade {
+            if let Some((_, _, old)) = self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing hostname direct lock is not poisoned")
+                .as_ref()
+                && !old.is_closed()
+                && old.observation.connection_id() != winner_id
+            {
+                superseded.push((
+                    old.observation.connection_id(),
+                    old.kind().to_serving_path_kind(),
+                ));
+            }
+            if let Some((_, old)) = self
+                .standing_direct_lan
+                .lock()
+                .expect("standing LAN direct lock is not poisoned")
+                .as_ref()
+                && !old.is_closed()
+                && old.observation.connection_id() != winner_id
+            {
+                superseded.push((
+                    old.observation.connection_id(),
+                    old.kind().to_serving_path_kind(),
+                ));
+            }
+            let direct_standing: Vec<Carrier> = self
+                .over_ways
+                .lock()
+                .expect("Pairing client lock is not poisoned")
+                .iter()
+                .filter(|(way, _)| {
+                    matches!(way, Way::Direct(_)) || target_way.as_ref() == Some(*way)
+                })
+                .filter_map(|(_, shared)| shared.peek_standing())
+                .collect();
+            for old in direct_standing {
+                let old_id = old.observation.connection_id();
+                if old_id != winner_id && !superseded.iter().any(|(id, _)| id == &old_id) {
+                    superseded.push((old_id, old.kind().to_serving_path_kind()));
+                }
+            }
+        } else if let Some(way) = &target_way
+            && let Some(old) = self.over(way).peek_standing()
+            && old.observation.connection_id() != winner_id
+        {
+            superseded.push((
+                old.observation.connection_id(),
+                old.kind().to_serving_path_kind(),
+            ));
+        }
+
+        self.track_carrier(&winner.carrier);
         self.note_active_work_carrier(winner.carrier.kind());
         let installed = if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
@@ -2219,11 +2263,15 @@ impl PairingHttpClient {
             }
         };
         self.carrier_installed.send_replace(());
-        if prev_path != Some(upgraded_path) {
-            self.record_transition(
-                shaman_protocol::ConnectivityTransitionKind::PathChanged,
-                Some(upgraded_path),
-                shaman_protocol::RemoteDiagnosticReason::None,
+        for (old_id, old_path) in superseded {
+            self.record_event(
+                shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                    shaman_protocol::ConnectivityTransitionKind::Replaced,
+                )
+                .with_connection_id(old_id)
+                .with_previous_path(Some(old_path))
+                .with_path(Some(upgraded_path))
+                .with_replacement_connection_id(winner_id.clone()),
             );
         }
         installed
@@ -3181,23 +3229,24 @@ impl PairingHttpClient {
             self.note_active_work_carrier(carrier.kind());
             (way, direct_key, carrier, Some(winner))
         };
+        let winner_id = outcome.2.observation.connection_id();
         if result.udp_suppressed {
-            self.record_transition(
-                shaman_protocol::ConnectivityTransitionKind::UdpSuppressed,
-                Some(winner_path),
-                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
+            self.record_event(
+                shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                    shaman_protocol::ConnectivityTransitionKind::UdpSuppressed,
+                )
+                .with_connection_id(winner_id)
+                .with_path(Some(winner_path))
+                .with_reason(shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer),
             );
         } else if result.udp_fallback {
-            self.record_transition(
-                shaman_protocol::ConnectivityTransitionKind::Fallback,
-                Some(winner_path),
-                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
-            );
-        } else {
-            self.record_transition(
-                shaman_protocol::ConnectivityTransitionKind::Connected,
-                Some(winner_path),
-                shaman_protocol::RemoteDiagnosticReason::None,
+            self.record_event(
+                shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                    shaman_protocol::ConnectivityTransitionKind::Fallback,
+                )
+                .with_connection_id(winner_id)
+                .with_path(Some(winner_path))
+                .with_reason(shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer),
             );
         }
         Ok(Some(outcome))
@@ -3437,11 +3486,24 @@ impl PairingHttpClient {
                             } else {
                                 shaman_protocol::ConnectivityTransitionKind::Fallback
                             };
-                            client.record_transition(
-                                kind,
-                                Some(shaman_protocol::ServingPathKind::DirectTcp),
-                                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
-                            );
+                            let tcp_conn_id = client
+                                .live_carriers()
+                                .into_iter()
+                                .find(|c| {
+                                    c.kind().to_serving_path_kind()
+                                        == shaman_protocol::ServingPathKind::DirectTcp
+                                })
+                                .map(|c| c.observation.connection_id());
+                            let mut event =
+                                shaman_protocol::ConnectivityHistoryEvent::outgoing(kind)
+                                    .with_path(Some(shaman_protocol::ServingPathKind::DirectTcp))
+                                    .with_reason(
+                                        shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
+                                    );
+                            if let Some(conn_id) = tcp_conn_id {
+                                event = event.with_connection_id(conn_id);
+                            }
+                            client.record_event(event);
                         }
                     }
                     return;
@@ -11062,5 +11124,151 @@ mod tests {
         // 3. 15-minute TTL prunes all expired entries.
         let after_15m = 100_000 + CONNECTIVITY_HISTORY_TTL.as_millis() as u64 + 1;
         assert!(h.all_entries(after_15m).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upgrade_winner_records_replaced_on_superseded_connection_and_connected_on_new_connection()
+     {
+        use shaman_protocol::{ConnectivityHistory, ConnectivityTransitionKind, ServingPathKind};
+        use std::sync::atomic::AtomicU64;
+
+        struct SimpleQuicCarrier {
+            closed: AtomicBool,
+            kind: CarrierKind,
+        }
+
+        impl CustomCarrier for SimpleQuicCarrier {
+            fn send(
+                &self,
+                _request: Request<RequestBody>,
+            ) -> BoxFuture<
+                'static,
+                std::result::Result<http::Response<BoxAnswerBody>, crate::CustomUnanswered>,
+            > {
+                unreachable!("upgrade replacement history test performs zero network sends")
+            }
+            fn is_closed(&self) -> bool {
+                self.closed.load(Ordering::Acquire)
+            }
+            fn give_up(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+            fn kind(&self) -> CarrierKind {
+                self.kind
+            }
+        }
+
+        let clock_ms = Arc::new(AtomicU64::new(1_000));
+        let history = Arc::new(StdMutex::new(ConnectivityHistory::default()));
+        let history_for_observer = Arc::clone(&history);
+        let clock_for_observer = Arc::clone(&clock_ms);
+        let observer: ConnectivityObserver = Arc::new(move |event| {
+            let now = clock_for_observer.load(Ordering::Acquire);
+            history_for_observer
+                .lock()
+                .unwrap()
+                .record_event("Studio", event, now);
+        });
+
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: bus.windows_transport(),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
+        };
+        let mut client = paired_http_client(pinned.fingerprint(), &peer, None, dialer).unwrap();
+        client.connectivity_observer = Some(observer);
+
+        let addr: std::net::SocketAddr = "127.0.0.1:41055".parse().unwrap();
+        let old_mock = Arc::new(SimpleQuicCarrier {
+            closed: AtomicBool::new(false),
+            kind: CarrierKind::Http2Tcp,
+        });
+        let old_carrier = Carrier::from_custom(
+            old_mock,
+            AuthenticatedServerConnection::for_test(pinned.identity().clone()),
+        );
+        let old_id = old_carrier.observation.connection_id();
+        client.track_carrier(&old_carrier);
+        client
+            .over(&Way::Direct(addr))
+            .install_standing(old_carrier);
+
+        // Install a direct QUIC upgrade winner via `install_upgraded_direct_winner`.
+        clock_ms.store(5_000, Ordering::Release);
+        let new_mock = Arc::new(SimpleQuicCarrier {
+            closed: AtomicBool::new(false),
+            kind: CarrierKind::Http3DirectQuic,
+        });
+        let new_carrier = Carrier::from_custom(
+            new_mock,
+            AuthenticatedServerConnection::for_test(pinned.identity().clone()),
+        );
+        let new_id = new_carrier.observation.connection_id();
+        let ip_way = shaman_protocol::StagedDirectWay::Ip(
+            shaman_protocol::DirectIpEndpoint::new(
+                addr,
+                None,
+                shaman_protocol::IpProvenance::Manual,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap(),
+        );
+        let _ = client.install_upgraded_direct_winner(StagedDialWinner {
+            way: shaman_protocol::StagedWay::Direct(ip_way),
+            carrier: new_carrier,
+            resolved_address: Some(addr),
+            lan_candidate: None,
+        });
+
+        let entries = history.lock().unwrap().entries_for_remote("Studio", 10_000);
+        // Old connection must record Connected -> Replaced (pointing to new_id), NEVER unscoped PathChanged.
+        let replaced = entries
+            .iter()
+            .find(|e| {
+                e.connection_id.as_deref() == Some(old_id.as_str())
+                    && e.transition == ConnectivityTransitionKind::Replaced
+            })
+            .expect("superseded connection records Replaced during upgrade");
+        assert_eq!(
+            replaced.replacement_connection_id.as_deref(),
+            Some(new_id.as_str())
+        );
+        assert_eq!(replaced.previous_path, Some(ServingPathKind::DirectTcp));
+        assert_eq!(replaced.path, Some(ServingPathKind::DirectQuic));
+
+        // New upgraded connection must record exactly one Connected event.
+        let new_connected: Vec<_> = entries
+            .iter()
+            .filter(|e| {
+                e.connection_id.as_deref() == Some(new_id.as_str())
+                    && e.transition == ConnectivityTransitionKind::Connected
+            })
+            .collect();
+        assert_eq!(new_connected.len(), 1);
+        assert_eq!(new_connected[0].path, Some(ServingPathKind::DirectQuic));
+
+        // No unscoped PathChanged or unscoped Connected events should be emitted.
+        assert!(
+            !entries.iter().any(|e| {
+                e.connection_id.is_none()
+                    && matches!(
+                        e.transition,
+                        ConnectivityTransitionKind::PathChanged
+                            | ConnectivityTransitionKind::Connected
+                    )
+            }),
+            "upgrade must not emit unscoped PathChanged or duplicate Connected: {entries:?}"
+        );
     }
 }

@@ -829,14 +829,10 @@ pub struct PresentedHistoryEvent {
 }
 
 impl PresentedHistoryEvent {
-    pub fn from_entry(entry: &RedactedHistoryEntry, fallback_sequence: u64) -> Self {
+    pub fn from_entry(entry: &RedactedHistoryEntry) -> Self {
         use shaman_protocol::{ConnectivityTransitionKind, RelayLegCarrier};
 
-        let sequence = if entry.sequence != 0 {
-            entry.sequence
-        } else {
-            fallback_sequence
-        };
+        let sequence = entry.sequence;
         let age = shaman_protocol::format_elapsed_age(entry.elapsed_ms);
         let title = entry.transition.label().to_owned();
         let reason =
@@ -906,10 +902,9 @@ impl PresentedHistoryEvent {
                 Some(path) => format!("Connection recovered over {path}."),
                 None => "Connection recovered.".to_owned(),
             },
-            ConnectivityTransitionKind::Replaced => match &entry.replacement_connection_id {
-                Some(rep) => format!("Connection was replaced by a separate connection ({rep})."),
-                None => "Connection was replaced by a separate connection.".to_owned(),
-            },
+            ConnectivityTransitionKind::Replaced => {
+                "Connection was replaced by a separate connection.".to_owned()
+            }
             ConnectivityTransitionKind::CheckCompleted => {
                 "An explicit connectivity check completed for this pairing.".to_owned()
             }
@@ -951,10 +946,28 @@ impl PresentedHistoryEvent {
     }
 }
 
+/// Returns whether `kind` is a genuine pairing-level local event (applicable
+/// across the pairing rather than scoped to one connection instance).
+/// Connection-scoped transitions (`Connected`, `Disconnected`, `PathChanged`,
+/// `BackupReady`, `BackupLost`, `CarrierChanged`, `Fallback`, `Interruption`,
+/// `Recovered`, `Replaced`) must NEVER bleed across independent connections.
+const fn is_pairing_level_transition(kind: shaman_protocol::ConnectivityTransitionKind) -> bool {
+    use shaman_protocol::ConnectivityTransitionKind;
+    matches!(
+        kind,
+        ConnectivityTransitionKind::CheckCompleted
+            | ConnectivityTransitionKind::AccessChanged
+            | ConnectivityTransitionKind::Incompatible
+            | ConnectivityTransitionKind::BindFailed
+            | ConnectivityTransitionKind::UdpSuppressed
+    )
+}
+
 /// Filters a pairing's redacted history to the chronological timeline for one
-/// inspected `connection_id` (oldest first), including pairing-level local
-/// access, check, and compatibility events while strictly excluding events from
-/// other independent connections (`#1252`, `#1253`, `#1281`).
+/// inspected `connection_id` (oldest first), including genuine pairing-level
+/// local access, check, and compatibility events while strictly excluding
+/// connection-scoped events from other or unscoped connections (`#1252`,
+/// `#1253`, `#1281`).
 pub fn connection_timeline(
     history: &[RedactedHistoryEntry],
     connection_id: &str,
@@ -962,22 +975,15 @@ pub fn connection_timeline(
     let mut matching: Vec<&RedactedHistoryEntry> = history
         .iter()
         .filter(|entry| {
-            entry.connection_id.is_none() || entry.connection_id.as_deref() == Some(connection_id)
+            entry.connection_id.as_deref() == Some(connection_id)
+                || (entry.connection_id.is_none() && is_pairing_level_transition(entry.transition))
         })
         .collect();
-    // Order chronologically: oldest first (ascending sequence when present,
-    // otherwise descending elapsed age).
-    matching.sort_by(|a, b| {
-        if a.sequence != 0 && b.sequence != 0 {
-            a.sequence.cmp(&b.sequence)
-        } else {
-            b.elapsed_ms.cmp(&a.elapsed_ms)
-        }
-    });
+    // Order chronologically: oldest first by monotonic Server-assigned sequence.
+    matching.sort_by_key(|entry| entry.sequence);
     matching
         .into_iter()
-        .enumerate()
-        .map(|(idx, entry)| PresentedHistoryEvent::from_entry(entry, (idx + 1) as u64))
+        .map(PresentedHistoryEvent::from_entry)
         .collect()
 }
 
@@ -1710,7 +1716,11 @@ mod tests {
             timeline_a[2].replacement_connection_id.as_deref(),
             Some("conn-out-C")
         );
-        assert!(timeline_a[2].explanation.contains("conn-out-C"));
+        assert_eq!(
+            timeline_a[2].explanation,
+            "Connection was replaced by a separate connection."
+        );
+        assert!(!timeline_a[2].explanation.contains("conn-out-C"));
 
         // Connection B must see its own event + pairing-level event, never A's events.
         let timeline_b = connection_timeline(&entries, "conn-out-B");
@@ -1718,5 +1728,85 @@ mod tests {
         assert_eq!(timeline_b[0].sequence, 2);
         assert_eq!(timeline_b[0].title, "Backup lost");
         assert_eq!(timeline_b[1].sequence, 3);
+    }
+
+    #[test]
+    fn connection_timeline_never_bleeds_unscoped_connection_events_across_connections() {
+        use shaman_protocol::ConnectivityTransitionKind;
+
+        let entries = vec![
+            RedactedHistoryEntry {
+                sequence: 6,
+                remote_slot: 1,
+                connection_id: None,
+                transition: ConnectivityTransitionKind::AccessChanged,
+                reason: RemoteDiagnosticReason::AccessPaused,
+                repeat_count: 1,
+                elapsed_ms: 1_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 5,
+                remote_slot: 1,
+                connection_id: None,
+                transition: ConnectivityTransitionKind::PathChanged,
+                path: Some(ServingPathKind::RelayQuic),
+                reason: RemoteDiagnosticReason::NetworkChanged,
+                repeat_count: 1,
+                elapsed_ms: 2_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 4,
+                remote_slot: 1,
+                connection_id: None,
+                transition: ConnectivityTransitionKind::Interruption,
+                reason: RemoteDiagnosticReason::StalePath,
+                repeat_count: 1,
+                elapsed_ms: 3_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 3,
+                remote_slot: 1,
+                connection_id: None,
+                transition: ConnectivityTransitionKind::Fallback,
+                path: Some(ServingPathKind::DirectTcp),
+                reason: RemoteDiagnosticReason::UdpDidNotAnswer,
+                repeat_count: 1,
+                elapsed_ms: 4_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 2,
+                remote_slot: 1,
+                connection_id: Some("conn-out-A".to_owned()),
+                transition: ConnectivityTransitionKind::Fallback,
+                path: Some(ServingPathKind::DirectTcp),
+                reason: RemoteDiagnosticReason::UdpDidNotAnswer,
+                repeat_count: 1,
+                elapsed_ms: 5_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 1,
+                remote_slot: 1,
+                connection_id: Some("conn-out-B".to_owned()),
+                transition: ConnectivityTransitionKind::Connected,
+                path: Some(ServingPathKind::DirectQuic),
+                repeat_count: 1,
+                elapsed_ms: 6_000,
+                ..Default::default()
+            },
+        ];
+
+        // B sees ONLY its own Connected event plus genuine pairing-level AccessChanged.
+        // Neither A's Fallback nor unscoped Fallback/Interruption/PathChanged bleed into B.
+        let timeline_b = connection_timeline(&entries, "conn-out-B");
+        assert_eq!(timeline_b.len(), 2);
+        assert_eq!(timeline_b[0].sequence, 1);
+        assert_eq!(timeline_b[0].title, "Connected");
+        assert_eq!(timeline_b[1].sequence, 6);
+        assert_eq!(timeline_b[1].title, "Access changed");
     }
 }

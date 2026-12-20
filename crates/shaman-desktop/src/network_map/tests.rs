@@ -3121,6 +3121,7 @@ fn heartbeat_revision_gap_marks_stale_and_old_revisions_are_rejected() {
                 missing_evidence: Vec::new(),
             }],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -3299,6 +3300,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
                 revision: 10,
                 connections: Vec::new(),
                 remotes: Vec::new(),
+                incoming_history: Vec::new(),
             });
         });
         rt.frame(1.0 / 60.0);
@@ -3335,6 +3337,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
                 missing_evidence: Vec::new(),
             }],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -3364,6 +3367,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
                 missing_evidence: vec![shaman_protocol::MissingConnectionEvidence::Backups],
             }],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.update(|w, _| {
@@ -3905,6 +3909,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
     let initial_entries = history.entries_for_remote("Studio", 30_000);
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 10,
             connections: vec![
                 LiveConnectionRecord {
@@ -3918,6 +3923,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                         kind: ServingPathKind::RelayQuic,
                         this_device_carrier: Some(RelayLegCarrier::Udp),
                         remote_carrier: None,
+                        last_response_age_ms: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -4015,6 +4021,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
     let after_live_entries = history.entries_for_remote("Studio", 35_000);
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 11,
             connections: vec![
                 LiveConnectionRecord {
@@ -4028,6 +4035,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                         kind: ServingPathKind::RelayQuic,
                         this_device_carrier: Some(RelayLegCarrier::WebSocket),
                         remote_carrier: None,
+                        last_response_age_ms: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -4090,6 +4098,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
     let ended_entries = history.entries_for_remote("Studio", 45_000);
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 12,
             connections: vec![
                 LiveConnectionRecord {
@@ -4144,7 +4153,12 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
     assert!(ended_list.contains("Replaced"), "{ended_list}");
     assert!(ended_list.contains("Disconnected"), "{ended_list}");
 
-    // Selecting the Replaced event shows the explanation and a button to inspect replacement C.
+    // "Inspect replacement" is surfaced directly in the Connection ended summary with a neutral
+    // label (no raw internal connection ID), even before clicking the Replaced row.
+    let direct_rep = element(&rt, view::MAP_ENDED_INSPECT_REPLACEMENT_KEY);
+    assert_eq!(direct_rep.label.as_deref(), Some("Inspect replacement"));
+
+    // Selecting the Replaced event shows the explanation and a neutral "Inspect replacement" link.
     let replaced_seq = rt
         .state
         .network_map
@@ -4161,10 +4175,9 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
         .sequence;
     press(&mut rt, &view::inspector_history_event_key(replaced_seq));
     rt.frame(1.0 / 60.0);
-    press(
-        &mut rt,
-        &view::inspector_history_replacement_key("conn-out-C"),
-    );
+    let detail_rep = element(&rt, &view::inspector_history_replacement_key("conn-out-C"));
+    assert_eq!(detail_rep.label.as_deref(), Some("Inspect replacement"));
+    press(&mut rt, view::MAP_ENDED_INSPECT_REPLACEMENT_KEY);
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.network_map.in_place.as_ref().unwrap().selection,
@@ -4179,6 +4192,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
     // Failure/boundary case: empty timeline shows the canonical empty message when expanded.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
             revision: 13,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-C".to_owned(),

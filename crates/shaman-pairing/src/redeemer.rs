@@ -2298,7 +2298,6 @@ impl Redeemer {
             return None;
         };
         let winner_way = winner.way.clone();
-        let winner_path = winner.carrier.kind.to_serving_path_kind();
         let lan_key = winner.lan_candidate;
         let mut pending_winner = Some(winner);
 
@@ -2343,13 +2342,9 @@ impl Redeemer {
 
         // Notify every attached subscription to fence its old publisher locally
         // and reopen on the freshly proven upgraded connection.
+        // (`install_upgraded_direct_winner` already recorded `Replaced` on the
+        // superseded connection and `Connected` on the new upgraded connection.)
         let _ = self.bump_connection_epoch(fence.key);
-        self.note_connectivity_transition(
-            &current_remote.remote.name,
-            shaman_protocol::ConnectivityTransitionKind::PathChanged,
-            Some(winner_path),
-            shaman_protocol::RemoteDiagnosticReason::None,
-        );
         Some(direct_key)
     }
 
@@ -2773,7 +2768,6 @@ impl Redeemer {
         let health = Box::new((*health_arc).clone());
         let observation = client.next_observation();
         let winner_way = winner.way.clone();
-        let winner_path = winner.carrier.kind.to_serving_path_kind();
         let lan_key = winner.lan_candidate;
         let mut pending_winner = Some(winner);
 
@@ -2814,12 +2808,8 @@ impl Redeemer {
 
         self.keep_up_with(&current_remote, client);
         let epoch = self.bump_connection_epoch(fence.key);
-        self.note_connectivity_transition(
-            &current_remote.remote.name,
-            shaman_protocol::ConnectivityTransitionKind::PathChanged,
-            Some(winner_path),
-            shaman_protocol::RemoteDiagnosticReason::None,
-        );
+        // (`install_replaced_winner` already recorded `Replaced` on the
+        // superseded connection and `Connected` on the replacement connection.)
         Ok(ConnectionCheckOrReplaceOutcome::Replaced {
             epoch,
             way: installed_way,
@@ -5743,14 +5733,23 @@ impl Redeemer {
         }
         if applied && let Some((name, prev_status, direct_suspended, has_relay)) = status_transition
         {
+            let active_conn_id = {
+                let live = self.live_outgoing_connections();
+                let matching: Vec<_> = live
+                    .into_iter()
+                    .filter(|c| c.remote_alias.as_deref() == Some(name.as_str()))
+                    .collect();
+                (matching.len() == 1).then(|| matching[0].connection_id.clone())
+            };
             match (prev_status, status) {
                 (RemoteStatus::Unavailable, RemoteStatus::Available) => {
-                    self.note_connectivity_transition(
-                        &name,
+                    let mut event = shaman_protocol::ConnectivityHistoryEvent::outgoing(
                         shaman_protocol::ConnectivityTransitionKind::Recovered,
-                        None,
-                        shaman_protocol::RemoteDiagnosticReason::None,
                     );
+                    if let Some(conn_id) = active_conn_id {
+                        event = event.with_connection_id(conn_id);
+                    }
+                    self.note_connectivity_event(&name, event);
                 }
                 (_, RemoteStatus::Unavailable) => {
                     let reason = if direct_suspended && !has_relay {
@@ -5758,12 +5757,14 @@ impl Redeemer {
                     } else {
                         shaman_protocol::RemoteDiagnosticReason::StalePath
                     };
-                    self.note_connectivity_transition(
-                        &name,
+                    let mut event = shaman_protocol::ConnectivityHistoryEvent::outgoing(
                         shaman_protocol::ConnectivityTransitionKind::Interruption,
-                        None,
-                        reason,
-                    );
+                    )
+                    .with_reason(reason);
+                    if let Some(conn_id) = active_conn_id {
+                        event = event.with_connection_id(conn_id);
+                    }
+                    self.note_connectivity_event(&name, event);
                 }
                 (_, RemoteStatus::Behind | RemoteStatus::Ahead) => {
                     self.note_connectivity_transition(
@@ -5774,12 +5775,15 @@ impl Redeemer {
                     );
                 }
                 (_, RemoteStatus::Revoked) => {
-                    self.note_connectivity_transition(
-                        &name,
-                        shaman_protocol::ConnectivityTransitionKind::Disconnected,
-                        None,
-                        shaman_protocol::RemoteDiagnosticReason::None,
-                    );
+                    if let Some(conn_id) = active_conn_id {
+                        self.note_connectivity_event(
+                            &name,
+                            shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                                shaman_protocol::ConnectivityTransitionKind::Disconnected,
+                            )
+                            .with_connection_id(conn_id),
+                        );
+                    }
                 }
                 _ => {}
             }

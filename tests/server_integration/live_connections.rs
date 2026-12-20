@@ -958,7 +958,8 @@ async fn loopback_connectivity_history_records_changes_while_map_closed_and_clea
         serving_snap.incoming_history
     );
 
-    // 3. Removing the outgoing remote clears its history immediately.
+    // 3. Removing the outgoing remote clears its history immediately — and re-pairing
+    //    under the exact same remote name must start with clean history (no pre-removal events).
     drop(sub);
     let remove_resp = http
         .delete(format!(
@@ -981,5 +982,128 @@ async fn loopback_connectivity_history_records_changes_while_map_closed_and_clea
             .iter()
             .all(|r| r.remote != "workstation"),
         "removed remote and its history must be cleared immediately"
+    );
+
+    let serving_addr = pair
+        .serving
+        .serving_address()
+        .expect("serving server has serving address");
+    let repair_invite = pair
+        .serving_client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            serving_addr,
+        )]))
+        .await
+        .expect("issue fresh invite for re-pairing");
+    pair.connecting_client
+        .redeem_invite(RedeemInviteRequest {
+            invite: repair_invite.invite,
+            name: Some("workstation".to_owned()),
+            ways: vec![Way::Direct(serving_addr)],
+            pair_back: false,
+        })
+        .await
+        .expect("re-pair workstation under the same name");
+
+    let after_repair = connecting_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch connecting snapshot after re-pairing");
+    let repaired_remote = after_repair
+        .remotes
+        .iter()
+        .find(|r| r.remote == "workstation")
+        .expect("re-paired workstation remote present");
+    assert!(
+        !repaired_remote
+            .history
+            .iter()
+            .any(|e| e.transition == ConnectivityTransitionKind::CheckCompleted),
+        "re-paired remote must not retain pre-removal history: {:?}",
+        repaired_remote.history
+    );
+
+    // 4. Revoking an incoming peer clears its incoming history immediately.
+    let sub2 = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("open paired subscription after re-pair");
+    assert!(sub2.status().is_success());
+
+    let serving_before_revoke = serving_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch serving snapshot before peer revocation");
+    let enrolled_peer_id = serving_before_revoke
+        .incoming_history
+        .first()
+        .map(|p| p.peer_id.clone())
+        .expect("serving recorded incoming history for enrolled peer");
+
+    drop(sub2);
+    let revoke_resp = http
+        .delete(format!(
+            "{}/v1/pairing/peers/{enrolled_peer_id}",
+            pair.serving.descriptor().base_url
+        ))
+        .bearer_auth(&pair.serving.descriptor().token)
+        .send()
+        .await
+        .expect("revoke incoming peer");
+    assert!(revoke_resp.status().is_success());
+
+    let serving_after_revoke = serving_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch serving snapshot after peer revocation");
+    assert!(
+        serving_after_revoke
+            .incoming_history
+            .iter()
+            .all(|p| p.peer_id != enrolled_peer_id),
+        "revoked peer's incoming history must be cleared immediately: {:?}",
+        serving_after_revoke.incoming_history
+    );
+
+    // 5. Replacing a server's local identity clears all retained connectivity history.
+    let check_before_rotate = http
+        .post(format!(
+            "{}/v1/pairing/remotes/workstation/health",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("record check before identity replacement");
+    let _ = check_before_rotate.status();
+
+    let rotate_resp = http
+        .post(format!(
+            "{}/v1/server/identity/rotate",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("rotate connecting server identity");
+    assert!(
+        rotate_resp.status().is_success(),
+        "identity rotation must succeed: {}",
+        rotate_resp.status()
+    );
+
+    let after_rotate = connecting_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch connecting snapshot after identity replacement");
+    assert!(
+        after_rotate.remotes.is_empty() && after_rotate.incoming_history.is_empty(),
+        "identity replacement must clear all pairings and retained history: {after_rotate:?}"
     );
 }

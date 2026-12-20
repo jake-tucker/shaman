@@ -7116,6 +7116,7 @@ fn pose_network_map_remote_topology(
             missing_evidence: Vec::new(),
         }],
         remotes: Vec::new(),
+        incoming_history: Vec::new(),
     });
     w.panes.lend_aside_whatever_the_room();
     w.pose_network_map(
@@ -7192,6 +7193,7 @@ fn pose_network_map_recent_changes(w: &mut Window) {
 
     pose_network_map_handoff(w);
     w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
         revision: 25,
         connections: vec![
             LiveConnectionRecord {
@@ -7205,6 +7207,7 @@ fn pose_network_map_recent_changes(w: &mut Window) {
                     kind: ServingPathKind::RelayQuic,
                     this_device_carrier: Some(RelayLegCarrier::WebSocket),
                     remote_carrier: None,
+                    last_response_age_ms: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
