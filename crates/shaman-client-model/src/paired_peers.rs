@@ -142,6 +142,10 @@ pub struct PresentedNetworkSharing {
     /// Warning shown when this machine withdrew sharing locally and is still
     /// waiting for confirmation that the other endpoint received the change.
     pub pending_withdrawal_warning: Option<String>,
+    /// Note shown when this machine enabled sharing locally while offline and
+    /// is waiting for the next independent connection to send the choice
+    /// (never dials just to synchronise; #1274, #1293).
+    pub pending_sync_note: Option<String>,
 }
 
 impl PresentedNetworkSharing {
@@ -158,6 +162,10 @@ impl PresentedNetworkSharing {
         let pending_withdrawal_warning = state.has_pending_withdrawal().then(|| {
             format!("{other_name} may still share this pairing until it receives your change.")
         });
+        let pending_sync_note = (state.local_share
+            && state.has_pending_local_sync()
+            && !matches!(state.remote_supported, Some(false)))
+        .then(|| format!("Waiting to send your choice to {other_name} on the next connection."));
         Self {
             local_share: state.local_share,
             local_label,
@@ -165,6 +173,7 @@ impl PresentedNetworkSharing {
             effective_label,
             status_line,
             pending_withdrawal_warning,
+            pending_sync_note,
         }
     }
 

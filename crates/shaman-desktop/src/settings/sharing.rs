@@ -50,19 +50,19 @@ pub(super) fn sharing_row(
         Button::new(sharing.toggle_action_label())
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press(move |window: &mut Window, _tx: &mut Tx| match target {
+            .on_press(move |window: &mut Window, tx: &mut Tx| match target {
                 SharingTarget::Peer => {
                     if local_share {
                         window.set_peer_network_sharing(&id_for_toggle, false);
                     } else {
-                        window.open_peer_sharing_review(&id_for_toggle);
+                        window.open_peer_sharing_review(&id_for_toggle, tx);
                     }
                 }
                 SharingTarget::Remote => {
                     if local_share {
                         window.set_remote_network_sharing(&id_for_toggle, false);
                     } else {
-                        window.open_remote_sharing_review(&id_for_toggle);
+                        window.open_remote_sharing_review(&id_for_toggle, tx);
                     }
                 }
             })
@@ -114,6 +114,15 @@ pub(super) fn append_sharing_panels(
                 .key(key_for("sharing-warning"))
                 .font(kit.ty.small)
                 .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+    if let Some(sync_note) = &sharing.pending_sync_note {
+        card = card.child(
+            text(sync_note.clone())
+                .key(key_for("sharing-pending-sync"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
                 .wrap(),
         );
     }

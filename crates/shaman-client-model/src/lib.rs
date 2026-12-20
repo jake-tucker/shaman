@@ -89,6 +89,7 @@ pub mod mermaid;
 pub mod metrics;
 pub mod model_picker;
 pub mod moves;
+pub mod network_sharing;
 pub mod network_topology;
 pub mod notice;
 pub mod notifications;

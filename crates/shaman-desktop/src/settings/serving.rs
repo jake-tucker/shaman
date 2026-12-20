@@ -762,11 +762,12 @@ impl Window {
         {
             self.settings.serving.sharing_review = None;
         }
+        self.reconcile_fleet_sharing();
     }
 
     /// Opens or closes the connection-sharing expansion review panel for
     /// outgoing Remote `name`.
-    pub(crate) fn open_remote_sharing_review(&mut self, name: &str) {
+    pub(crate) fn open_remote_sharing_review(&mut self, name: &str, tx: &mut Tx) {
         let view = &mut self.settings.serving;
         if view
             .sharing_review
@@ -776,6 +777,10 @@ impl Window {
             view.sharing_review = None;
         } else {
             view.sharing_review = Some((name.to_owned(), false));
+            tx.scroll_into_view_in(
+                super::SETTINGS_LIST_KEY,
+                remote_part_key(name, "sharing-review-enable"),
+            );
         }
         view.sharing_refusal = None;
     }
@@ -813,9 +818,14 @@ impl Window {
     /// Applies the answer to [`OwnRequest::SetRemoteNetworkSharing`].
     pub(crate) fn land_remote_network_sharing_set(
         &mut self,
+        request_id: u64,
         remote: String,
         result: Result<(), ProviderFailure>,
     ) {
+        if self.settings.fleet_sharing.owns_request(request_id) {
+            self.land_fleet_sharing_answer(request_id, result.map_err(|failure| failure.message));
+            return;
+        }
         self.settings.serving.sharing_refusal =
             result.err().map(|failure| (remote, failure.message));
     }

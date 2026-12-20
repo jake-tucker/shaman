@@ -239,7 +239,7 @@ impl Window {
 
     /// Opens or closes the connection-sharing expansion review panel for
     /// incoming Peer `id`.
-    pub(crate) fn open_peer_sharing_review(&mut self, id: &str) {
+    pub(crate) fn open_peer_sharing_review(&mut self, id: &str, tx: &mut Tx) {
         let view = &mut self.settings.peers;
         if view
             .sharing_review
@@ -249,6 +249,10 @@ impl Window {
             view.sharing_review = None;
         } else {
             view.sharing_review = Some((id.to_owned(), false));
+            tx.scroll_into_view_in(
+                super::SETTINGS_LIST_KEY,
+                part_key(id, "sharing-review-enable"),
+            );
         }
         view.sharing_refusal = None;
     }
@@ -307,12 +311,20 @@ impl Window {
                 tx.focus_when_shown(REMOVE_ALL_KEY, false);
             }
         }
+        self.reconcile_fleet_sharing();
     }
 
     /// What one of the section's requests came to. What it changed is told with the Peers.
     pub(crate) fn take_peers_answer(&mut self, answer: PeersAnswer, tx: &mut Tx) {
         match answer {
             PeersAnswer::Updated { request_id, result } => {
+                if self.settings.fleet_sharing.owns_request(request_id) {
+                    self.land_fleet_sharing_answer(
+                        request_id,
+                        result.map_err(|failure| failure.message),
+                    );
+                    return;
+                }
                 let view = &mut self.settings.peers;
                 let Some(edit) = view.edit.as_mut() else {
                     return;
@@ -330,10 +342,17 @@ impl Window {
                 }
             }
             PeersAnswer::NetworkSharingSet {
-                request_id: _,
+                request_id,
                 peer_id,
                 result,
             } => {
+                if self.settings.fleet_sharing.owns_request(request_id) {
+                    self.land_fleet_sharing_answer(
+                        request_id,
+                        result.map_err(|failure| failure.message),
+                    );
+                    return;
+                }
                 self.settings.peers.sharing_refusal =
                     result.err().map(|failure| (peer_id, failure.message));
             }
@@ -736,7 +755,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         }
         card = card.child(panel);
     }
-    card.children(editing.map(|edit| editor(edit, stacked, kit)))
+    card.children(editing.map(|edit| editor(window, edit, stacked, kit)))
 }
 
 /// Enough of the fingerprint to tell the Peer by, which a press copies the whole of.
@@ -785,7 +804,7 @@ fn fingerprint(window: &Window, peer: &Peer, short: &str, kit: &Kit) -> El {
 
 /// The editor of what a Peer may do: a choice of the whole, each Capability on its own, how far its work may run by
 /// itself, what saving does at once, and "Save" beside "Cancel".
-fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
+fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let draft = edit.draft();
     let saving = edit.is_saving();
@@ -882,6 +901,14 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         .child(labelled(ALLOWED, allowed))
         .child(labelled(POSTURE_LIMIT, ceilings));
     if let Some(review) = draft.network_read_review() {
+        let disclosable = shaman_client_model::network_sharing::locally_disclosable_relationships(
+            window.model.peers(),
+            window.model.remotes().listed(),
+        );
+        let disclosable_summary =
+            shaman_client_model::network_sharing::format_disclosable_relationships_summary(
+                &disclosable,
+            );
         panel = panel.child(
             col()
                 .key(NETWORK_REVIEW_KEY)
@@ -897,6 +924,13 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
                 .child(
                     text(review.heading)
                         .font(kit.ty.small_medium)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(disclosable_summary)
+                        .key("settings-peer-network-review-relationships")
+                        .font(kit.ty.small)
                         .color(c.text_base)
                         .wrap(),
                 )

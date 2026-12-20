@@ -810,11 +810,11 @@ impl Window {
                 return Vec::new();
             }
             OwnAnswer::RemoteNetworkSharingSet {
-                request_id: _,
+                request_id,
                 remote,
                 result,
             } => {
-                self.land_remote_network_sharing_set(remote, result);
+                self.land_remote_network_sharing_set(request_id, remote, result);
                 return Vec::new();
             }
             OwnAnswer::RemoteConnectionDetailsLoaded {

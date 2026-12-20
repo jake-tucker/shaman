@@ -112,6 +112,94 @@ pub(super) fn pose_peer_sharing_refusal(window: &mut Window) {
         .pose_sharing_refusal(target_id, "Shaman's server isn't answering.".to_owned());
 }
 
+/// "Network sharing" fleet review section showing mixed incoming and outgoing
+/// directed pairings (online, offline, private, shared, paused, unsupported,
+/// pending offline withdrawal warning, and outgoing aliases).
+pub(super) fn pose_network_sharing(window: &mut Window) {
+    pose_peers(window);
+    let mut peers = window.model.peers().to_vec();
+    if let Some(first) = peers.first_mut() {
+        first.network_sharing.set_local_share(true);
+        first.network_sharing.apply_remote_choice(true, 1);
+        first.network_sharing.apply_ack(1);
+    }
+    if let Some(last) = peers.last_mut() {
+        last.network_sharing.mark_remote_supported(false);
+    }
+    fixtures::peers(window, peers);
+
+    let mut studio = fixtures::granting("studio", PeerGrantPreset::Operate.grant());
+    studio.fingerprint = "1122334455667788".to_owned();
+    studio.network_sharing.set_local_share(true);
+    studio.network_sharing.apply_remote_choice(true, 1);
+    studio.network_sharing.apply_ack(1);
+    studio.network_sharing.set_local_share(false);
+
+    let mut studio_alias = fixtures::granting("studio-backup", PeerGrantPreset::Operate.grant());
+    studio_alias.fingerprint = "1122334455667788".to_owned();
+    studio_alias.network_sharing = studio.network_sharing.clone();
+
+    let mut mini = fixtures::granting("mac-mini", PeerGrantPreset::Observe.grant());
+    mini.fingerprint = "9988776655443322".to_owned();
+
+    fixtures::remotes(window, vec![studio, studio_alias, mini]);
+}
+
+/// "Network sharing" with a mixed multi-selection and the bulk
+/// `Grant read access` expansion review open, previewing locally disclosable
+/// relationships and showing skipped paused/outgoing pairings.
+pub(super) fn pose_network_sharing_bulk_read(window: &mut Window) {
+    pose_network_sharing(window);
+    let keys: Vec<_> = shaman_client_model::network_sharing::fleet_pairing_entries(
+        window.model.peers(),
+        window.model.remotes().listed(),
+    )
+    .into_iter()
+    .map(|entry| entry.key)
+    .collect();
+    window.settings.fleet_sharing.pose_bulk_review(
+        keys,
+        shaman_client_model::network_sharing::FleetBulkAction::GrantNetworkRead,
+        false,
+    );
+}
+
+/// "Network sharing" with a mixed multi-selection and the bulk
+/// `Share connection details` expansion review open, naming locally known
+/// authorised readers and excluding paused/unsupported pairings.
+pub(super) fn pose_network_sharing_bulk_share(window: &mut Window) {
+    pose_network_sharing(window);
+    let keys: Vec<_> = shaman_client_model::network_sharing::fleet_pairing_entries(
+        window.model.peers(),
+        window.model.remotes().listed(),
+    )
+    .into_iter()
+    .map(|entry| entry.key)
+    .collect();
+    window.settings.fleet_sharing.pose_bulk_review(
+        keys,
+        shaman_client_model::network_sharing::FleetBulkAction::EnableSharing,
+        false,
+    );
+}
+
+/// "Network sharing" showing a refusal banner after one pairing in a batch
+/// failed to update.
+pub(super) fn pose_network_sharing_refusal(window: &mut Window) {
+    pose_network_sharing(window);
+    let entries = shaman_client_model::network_sharing::fleet_pairing_entries(
+        window.model.peers(),
+        window.model.remotes().listed(),
+    );
+    if let Some(first) = entries.first() {
+        window.settings.fleet_sharing.pose_refusal(
+            first.key.clone(),
+            first.direction_label.clone(),
+            "Shaman's server isn't answering.".to_owned(),
+        );
+    }
+}
+
 /// The Remote every scene below is turned toward or lists.
 fn studio() -> Outlook {
     Outlook::Remote("studio".to_owned())

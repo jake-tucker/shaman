@@ -70,6 +70,7 @@ pub(crate) const MAP_NOTICE_KEY: &str = "network-map-notice";
 pub(crate) const MAP_INSPECTOR_KEY: &str = "network-map-inspector";
 pub(crate) const MAP_INSPECTOR_TITLE_KEY: &str = "network-map-inspector-title";
 pub(crate) const MAP_INSPECTOR_TOGGLE_KEY: &str = "network-map-inspector-toggle";
+pub(crate) const MAP_MANAGE_SHARING_KEY: &str = "network-map-manage-sharing";
 pub(crate) const MAP_DISCOVERY_GROUPS_KEY: &str = "network-map-discovery-groups";
 pub(crate) const MAP_DISCOVERY_DENIED_KEY: &str = "network-map-discovery-denied";
 pub(crate) const MAP_LIST_DISCOVERY_KEY: &str = "network-map-list-discovery-groups";
@@ -2513,6 +2514,20 @@ fn list_backup_row(
         .child(text(line).font(kit.ty.small).color(c.text_muted).wrap())
 }
 
+/// Button offered in the inspector for locally paired machines to jump straight
+/// to Settings → Orchestration → Network sharing without editing permissions
+/// (#1274, #1293). Never shown for discovered-only machines.
+fn manage_sharing_button(kit: &Kit) -> El {
+    Button::new(shaman_client_model::network_sharing::MANAGE_NETWORK_SHARING_LABEL)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|w: &mut Window, tx: &mut Tx| {
+            w.open_network_sharing_settings(tx);
+        })
+        .build(kit)
+        .key(MAP_MANAGE_SHARING_KEY)
+}
+
 /// Draws the right inspector for the active selection in `target`.
 pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> El {
     let snapshot = window.network_map.snapshot();
@@ -2733,6 +2748,9 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         );
                     }
                 }
+                if !machine.outgoing.is_empty() || !machine.incoming.is_empty() {
+                    panel = panel.child(manage_sharing_button(kit));
+                }
             }
         }
         MapSelection::Outgoing { fingerprint, alias } => {
@@ -2835,22 +2853,24 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     panel = panel.child(el);
                 }
 
-                panel = panel.child(
-                    Button::new("Inspect machine identity")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |w: &mut Window, tx: &mut Tx| {
-                            let sel = MapSelection::Machine {
-                                fingerprint: fp.clone(),
-                                alias: Some(name.clone()),
-                            };
-                            mutate_target(w, &t, tx, |m, snap, _| {
-                                m.select(sel, snap);
-                            });
-                        })
-                        .build(kit)
-                        .key("network-map-inspect-machine"),
-                );
+                panel = panel
+                    .child(
+                        Button::new("Inspect machine identity")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::Machine {
+                                    fingerprint: fp.clone(),
+                                    alias: Some(name.clone()),
+                                };
+                                mutate_target(w, &t, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key("network-map-inspect-machine"),
+                    )
+                    .child(manage_sharing_button(kit));
             }
         }
         MapSelection::Incoming {
@@ -2932,22 +2952,24 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     panel = panel.child(el);
                 }
 
-                panel = panel.child(
-                    Button::new("Inspect machine identity")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |w: &mut Window, tx: &mut Tx| {
-                            let sel = MapSelection::Machine {
-                                fingerprint: fp.clone(),
-                                alias: Some(name.clone()),
-                            };
-                            mutate_target(w, &t, tx, |m, snap, _| {
-                                m.select(sel, snap);
-                            });
-                        })
-                        .build(kit)
-                        .key("network-map-inspect-machine"),
-                );
+                panel = panel
+                    .child(
+                        Button::new("Inspect machine identity")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::Machine {
+                                    fingerprint: fp.clone(),
+                                    alias: Some(name.clone()),
+                                };
+                                mutate_target(w, &t, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key("network-map-inspect-machine"),
+                    )
+                    .child(manage_sharing_button(kit));
             }
         }
         MapSelection::DiscoveryGroup { group_id } => {

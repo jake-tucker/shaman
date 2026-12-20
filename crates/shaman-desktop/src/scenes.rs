@@ -2018,6 +2018,19 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-peer-sharing-refusal", |w| {
         access::pose_peer_sharing_refusal(w);
     }),
+    // Fleet-wide Network sharing settings, bulk expansion reviews, and refusal.
+    ("settings-network-sharing", |w| {
+        access::pose_network_sharing(w);
+    }),
+    ("settings-network-sharing-bulk-read", |w| {
+        access::pose_network_sharing_bulk_read(w);
+    }),
+    ("settings-network-sharing-bulk-share", |w| {
+        access::pose_network_sharing_bulk_share(w);
+    }),
+    ("settings-network-sharing-refusal", |w| {
+        access::pose_network_sharing_refusal(w);
+    }),
     // A Remote's Session that may only be read, an Approval waiting in it: the line in the composer's place, no panel.
     ("access-read-only", |w| {
         access::pose_read_only(w);

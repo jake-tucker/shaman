@@ -55,7 +55,14 @@ fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     rt.update(|window, _| {
         window.settings.pose_open();
         window.settings.group = SettingGroup::Orchestration;
-        window.settings.preview_scroll_bottom = true;
+    });
+    settled(rt);
+    let scroll_target = peers
+        .last()
+        .map(|peer| peer_key(&peer.id))
+        .unwrap_or_else(|| SECTION_KEY.to_owned());
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, scroll_target);
     });
     settled(rt);
     let _ = asked(&mut replies);
@@ -574,6 +581,9 @@ fn network_read_access_shows_effective_rights_requires_review_and_never_resumes_
     settled(&mut rt);
 
     // Withdrawing network:read requires no confirmation.
+    let reader_edit = part_key(&reader.id, "edit");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, reader_edit));
+    settled(&mut rt);
     press(&mut rt, &part_key(&reader.id, "edit"));
     settled(&mut rt);
     press(&mut rt, &capability_key(PeerCapability::NetworkRead));
@@ -786,6 +796,9 @@ fn directed_pairing_sharing_review_names_local_readers_and_withdraws_immediately
 
     // 3. Outgoing remote ("Studio"): expansion review names local readers,
     //    and pending offline withdrawal renders the explicit warning.
+    let studio_toggle = remote_part_key("Studio", "sharing-toggle");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, studio_toggle));
+    settled(&mut rt);
     press(&mut rt, &remote_part_key("Studio", "sharing-toggle"));
     settled(&mut rt);
     assert!(find(&rt, &remote_part_key("Studio", "sharing-review")).is_some());
