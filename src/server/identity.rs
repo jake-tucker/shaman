@@ -64,7 +64,13 @@ async fn allow_software(State(state): State<AppState>, request: Request) -> Resp
         Ok(request) => request,
         Err(response) => return response,
     };
-    answered(&state, state.identity.allow_software(request.tier).await)
+    answered(
+        &state,
+        state
+            .identity
+            .allow_software(request.tier, request.resume_serving)
+            .await,
+    )
 }
 
 async fn revoke_software(State(state): State<AppState>, request: Request) -> Response {
@@ -142,15 +148,11 @@ async fn ensure_identity(State(state): State<AppState>, request: Request) -> Res
         Ok(store) => store,
         Err(failed) => return failure_response(&state, &failed),
     };
-    // An accepted creation outlives a disconnected local client.
-    let admin = state.identity.clone();
-    let result = tokio::spawn(async move {
-        admin
-            .ensure_identity(strategy, software_store, parsed.expected_serving)
-            .await
-    })
-    .await
-    .unwrap_or_else(|error| Err(error.into()));
+    let result = state
+        .identity
+        .begin_ensure(strategy, software_store, parsed.expected_serving)
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
     answered(&state, result)
 }
 

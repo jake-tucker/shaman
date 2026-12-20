@@ -607,15 +607,11 @@ impl RunLoop {
                 shaman_client_model::relays::Operation::Remove(address, review),
                 asks,
             ),
-            Transition::BeginFirstUseIdentity
+            Transition::TurnOffServingForIdentity
+            | Transition::BeginFirstUseIdentity
             | Transition::RetryFirstUseIdentityProbe
             | Transition::PrepareFirstUseIdentity(_) => {
-                let target = if let Transition::PrepareFirstUseIdentity(t) = transition {
-                    Some(t)
-                } else {
-                    None
-                };
-                if let Some(ask) = self.application.state.identity_step.ask(target) {
+                if let Some(ask) = self.application.state.identity_step.ask() {
                     asks.push(runtime(RuntimeRequest::Identity(ask)));
                 }
             }

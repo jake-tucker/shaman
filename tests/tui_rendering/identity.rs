@@ -711,7 +711,47 @@ fn serve_offers_recovery_only_when_inviting_after_a_permanent_failure() {
 }
 
 #[test]
-fn an_invite_refused_for_want_of_the_key_is_issued_again_once_put_right() {
+fn first_use_from_invite_review_keeps_the_selected_ways_until_a_fresh_confirmation() {
+    let mut app = super::support::access_application();
+    deliver_listener(&mut app, open_at(7777));
+    let request = begin_invite(&mut app);
+    app.handle_event(ApplicationEvent::ServingPrepared {
+        request,
+        settings: None,
+        candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+        addresses_unavailable: None,
+    })
+    .unwrap();
+    let mut absent = standing(IdentityBacking::None);
+    absent.record = Some(LocalIdentityRecordState::Absent);
+    absent.blast_radius = Default::default();
+    hear(&mut app, absent.clone());
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::BeginFirstUseIdentity
+    );
+    absent.record = Some(LocalIdentityRecordState::Present {
+        kind: IdentityKindId::HardwareMlDsa87,
+        storage: "In hardware".into(),
+        algorithm: "ML-DSA-87".into(),
+        fingerprint: "ab".repeat(32),
+        software_warning: None,
+    });
+    assert_eq!(
+        app.handle_event(ApplicationEvent::Managed(ManagedEvent::IdentityStanding(
+            absent
+        )))
+        .unwrap(),
+        ApplicationTransition::Continue
+    );
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::IssueInvite { .. }
+    ));
+}
+
+#[test]
+fn an_invite_refused_for_want_of_the_key_needs_new_confirmation_after_recovery() {
     let mut application = super::support::access_application();
     deliver_listener(&mut application, open_at(7777));
     let request = begin_invite(&mut application);
@@ -737,11 +777,15 @@ fn an_invite_refused_for_want_of_the_key_is_issued_again_once_put_right() {
         .expect("take the refusal");
     press(&mut application, KeyCode::Right);
     let (request, _) = acting(press(&mut application, KeyCode::Enter));
+    assert_eq!(
+        acted(&mut application, request, Ok(())),
+        ApplicationTransition::Continue
+    );
     let ApplicationTransition::IssueInvite {
         issuance: again, ..
-    } = acted(&mut application, request, Ok(()))
+    } = press(&mut application, KeyCode::Enter)
     else {
-        panic!("the invite is issued again once software is allowed");
+        panic!("a fresh confirmation issues the invite");
     };
     assert_eq!(again, issuance, "of the very ways chosen before");
 }

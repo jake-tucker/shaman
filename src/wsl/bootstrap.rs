@@ -1872,7 +1872,7 @@ impl WslService {
                 };
                 self.inner
                     .identity
-                    .allow_software(tier)
+                    .allow_software(tier, false)
                     .await
                     .map_err(|error| {
                         JobAbort::failed(
@@ -2053,7 +2053,7 @@ impl WslService {
                         };
                         self.inner
                             .identity
-                            .allow_software(tier)
+                            .allow_software(tier, false)
                             .await
                             .map_err(|error| {
                                 JobAbort::failed(

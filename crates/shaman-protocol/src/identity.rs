@@ -553,6 +553,9 @@ pub struct IdentityStatusQuery {
 /// hardware can keep it, on this machine alone.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IdentityFallbackRequest {
+    /// Separately authorised resumption of previously enabled serving.
+    #[serde(default)]
+    pub resume_serving: bool,
     pub tier: SoftwareFallbackTier,
 }
 

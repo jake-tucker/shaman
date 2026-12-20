@@ -3467,6 +3467,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::IdentityStepTurnOffServing,
+        over_issues: OverIssues::Leaves,
+        title: "Turn serving off first",
+        reach: SemanticReach::Client,
+        description: "Keep serving off while setting up this machine's identity",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::IdentityStepRetry,
         over_issues: OverIssues::Leaves,
         title: "Check hardware again",

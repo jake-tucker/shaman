@@ -451,23 +451,31 @@ impl IdentityAdmin {
         })
     }
 
-    /// Allows a new key to be kept in the software `tier` where no hardware
-    /// can keep it, on this machine alone; Serving that could not start as
-    /// the Server started, for want of a key, tries again at once. Nothing
-    /// else makes a key: one is still made only at its next use.
+    /// Allow a tier on this machine. Approval for storage alone cannot
+    /// restart a blocked listener, even if serving changed during consent.
     pub(crate) async fn allow_software(
         &self,
         tier: protocol::SoftwareFallbackTier,
+        resume_serving: bool,
     ) -> Result<IdentityStatus> {
         let tier = SoftwareFallbackTier::try_from(tier)?;
         let changing = self.0.changing.lock().await;
+        if self.0.startup_blocked().is_some() && self.serving_settings().is_some_and(|s| s.enabled)
+        {
+            anyhow::ensure!(
+                resume_serving,
+                "Allowing software can resume serving immediately. Turn serving off first or confirm that it may resume with --resume-serving."
+            );
+        }
         IdentityPolicy::change(&self.0.data_dir, |policy| {
             policy.allow_software = Some(tier);
             update_pq_software_consent(policy, |consent| consent.grant(tier));
         })?;
         drop(changing);
         self.refresh();
-        self.retry_unstarted_serving().await;
+        if resume_serving {
+            self.retry_unstarted_serving().await;
+        }
         self.status(false).await
     }
 
@@ -646,10 +654,26 @@ impl IdentityAdmin {
         })
     }
 
+    /// Once accepted, custody work belongs to the server. Dropping the
+    /// HTTP handler's join handle only discards its reply.
+    pub(crate) fn begin_ensure(
+        &self,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+        expected_serving: Option<bool>,
+    ) -> tokio::task::JoinHandle<Result<IdentityEnsureAnswer>> {
+        let admin = self.clone();
+        tokio::spawn(async move {
+            admin
+                .ensure_identity(strategy, software_store, expected_serving)
+                .await
+        })
+    }
+
     /// Ensures this Server has a working identity key, creating one at first
     /// use with optional explicit `--identity` strategy and software store
     /// overrides if absent, and leaving any existing identity untouched.
-    pub(crate) async fn ensure_identity(
+    async fn ensure_identity(
         &self,
         strategy: Option<StrategyControl>,
         software_store: Option<SoftwareStoreControl>,
@@ -674,7 +698,9 @@ impl IdentityAdmin {
             self.forget_what_the_key_said();
             drop(changing);
             self.refresh();
-            self.retry_unstarted_serving().await;
+            if expected_serving == Some(true) {
+                self.retry_unstarted_serving().await;
+            }
         } else {
             drop(changing);
         }
@@ -2001,8 +2027,16 @@ mod tests {
             "the Server's Clients are told why"
         );
 
+        let refused = admin
+            .allow_software(protocol::SoftwareFallbackTier::File, false)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("resume serving"));
+        assert!(!admin.0.serving.is_serving());
+        assert!(!fixture.path().join(IDENTITY_MARKER_FILE).exists());
+        assert_eq!(admin.status(false).await.unwrap().allow_software, None);
         let status = admin
-            .allow_software(protocol::SoftwareFallbackTier::File)
+            .allow_software(protocol::SoftwareFallbackTier::File, true)
             .await
             .unwrap();
         assert_eq!(
@@ -2085,7 +2119,7 @@ mod tests {
             .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
 
         admin
-            .allow_software(protocol::SoftwareFallbackTier::File)
+            .allow_software(protocol::SoftwareFallbackTier::File, false)
             .await
             .unwrap();
         assert!(!admin.0.serving.is_serving());
@@ -2540,7 +2574,7 @@ mod tests {
         let admin = fixture.admin(true, true);
 
         let allowed = admin
-            .allow_software(protocol::SoftwareFallbackTier::System)
+            .allow_software(protocol::SoftwareFallbackTier::System, false)
             .await
             .unwrap();
         assert_eq!(
@@ -2708,6 +2742,56 @@ mod tests {
         assert!(
             repo.remote_subagents().await.unwrap().is_empty(),
             "unsettled remote delegation rows must be forgotten from shaman.db during offline migration"
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_creation_finishes_after_the_client_disconnects() {
+        let fixture = Fixture::new();
+        let admin = fixture.admin(true, true);
+        let mut standing = admin.standing();
+        let changing = admin.0.changing.lock().await;
+        let reply = admin.begin_ensure(Some(StrategyControl::Hardware), None, Some(false));
+        drop(reply);
+        drop(changing);
+        let installed = tokio::time::timeout(
+            Duration::from_secs(2),
+            standing
+                .wait_for(|s| matches!(s.record, Some(LocalIdentityRecordState::Present { .. }))),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .clone();
+        assert_eq!(admin.status(false).await.unwrap().record, installed);
+        assert!(!admin.0.serving.is_serving());
+    }
+
+    #[tokio::test]
+    async fn concurrent_software_choice_cannot_change_hardware_winner_or_grant_consent() {
+        let fixture = Fixture::new();
+        let admin = fixture.admin(true, true);
+        let (hardware, software) = tokio::join!(biased;
+            admin.ensure_identity(Some(StrategyControl::Hardware), None, Some(false)),
+            admin.ensure_identity(Some(StrategyControl::Software), Some(SoftwareStoreControl::File), Some(false))
+        );
+        let (winner, late) = (hardware.unwrap(), software.unwrap());
+        assert!(winner.created);
+        assert!(!late.created);
+        assert_eq!(winner.status.record, late.status.record);
+        assert!(matches!(
+            late.status.record,
+            Some(LocalIdentityRecordState::Present {
+                kind: IdentityKindId::HardwareMlDsa87,
+                ..
+            })
+        ));
+        assert!(!late.status.software_consent.is_some_and(|c| c.file));
+        assert!(
+            fixture.read(IDENTITY_MARKER_FILE)["storage"]
+                .get("file_name")
+                .is_none()
         );
     }
 

@@ -1333,6 +1333,7 @@ pub(super) fn command_for_identity_step_event(event: InputEvent) -> Option<Comma
         (KeyCode::Down | KeyCode::Right | KeyCode::Tab, KeyModifiers::NONE)
         | (KeyCode::Char('n'), KeyModifiers::CONTROL) => SemanticCommandId::IdentityStepNext,
         (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::IdentityStepConfirm,
+        (KeyCode::Char('o'), KeyModifiers::NONE) => SemanticCommandId::IdentityStepTurnOffServing,
         (KeyCode::Char('r'), KeyModifiers::NONE) => SemanticCommandId::IdentityStepRetry,
         (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::IdentityStepCancel,
         _ => return None,

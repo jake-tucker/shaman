@@ -548,6 +548,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::IdentityStepPrevious
         | Id::IdentityStepNext
         | Id::IdentityStepConfirm
+        | Id::IdentityStepTurnOffServing
         | Id::IdentityStepRetry
         | Id::IdentityStepCancel
         | Id::ServeClose

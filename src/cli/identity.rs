@@ -122,6 +122,9 @@ pub enum IdentityCommand {
     /// (`system`) or an owner-only file in the data directory (`file`). It
     /// changes no key already kept.
     AllowSoftware {
+        /// Allow previously enabled serving to resume immediately on this machine.
+        #[arg(long)]
+        resume_serving: bool,
         #[arg(value_enum)]
         tier: SoftwareTier,
     },
@@ -207,9 +210,10 @@ pub async fn identity(config: ManagedClientConfig, command: Option<IdentityComma
     };
     let finished = match command {
         IdentityCommand::Status { json, probe } => status(&reached, json, probe, &mut out).await,
-        IdentityCommand::AllowSoftware { tier } => {
-            allow_software(&reached, tier.into(), &mut err).await
-        }
+        IdentityCommand::AllowSoftware {
+            tier,
+            resume_serving,
+        } => allow_software(&reached, tier.into(), resume_serving, &mut err).await,
         IdentityCommand::RevokeSoftware { tier } => {
             revoke_software(&reached, tier.into(), &mut err).await
         }
@@ -587,12 +591,20 @@ fn tier_warning(tier: SoftwareFallbackTier) -> String {
 async fn allow_software(
     reached: &Reached,
     tier: SoftwareFallbackTier,
+    resume_serving: bool,
     err: &mut dyn Write,
 ) -> anyhow::Result<u8> {
     say(err, &tier_warning(tier));
+    if resume_serving {
+        say(err, "Previously enabled serving may resume immediately.");
+    }
     let status = match reached {
-        Reached::Online(administration) => administration.allow_identity_software(tier).await?,
-        Reached::AtRest { admin, .. } => admin.allow_software(tier).await?,
+        Reached::Online(administration) => {
+            administration
+                .allow_identity_software(resume_serving, tier)
+                .await?
+        }
+        Reached::AtRest { admin, .. } => admin.allow_software(tier, resume_serving).await?,
     };
     say(
         err,

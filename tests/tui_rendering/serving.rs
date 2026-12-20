@@ -1550,6 +1550,51 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
 }
 
 #[test]
+fn turn_off_first_requires_confirmation_from_the_server_before_probing() {
+    use shaman_client_model::identity_step::{IdentityAnswer, IdentityResult};
+    let mut app = super::support::access_application();
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = true;
+    deliver_settings(&mut app, settings);
+    let mut absent = super::identity::standing(shaman::protocol::IdentityBacking::None);
+    absent.record = Some(shaman::protocol::LocalIdentityRecordState::Absent);
+    absent.blast_radius = Default::default();
+    super::identity::hear(&mut app, absent);
+    type_terminal_text(&mut app, "/serve");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('i')),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Char('o')),
+        ApplicationTransition::TurnOffServingForIdentity
+    );
+    let id = app.identity_attempt().unwrap();
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        app.handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id,
+            result: IdentityResult::ServingOff
+        }))
+        .unwrap(),
+        ApplicationTransition::RetryFirstUseIdentityProbe
+    );
+    let id = app.identity_attempt().unwrap();
+    assert_eq!(
+        app.handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id,
+            result: IdentityResult::Ready("In hardware".into())
+        }))
+        .unwrap(),
+        ApplicationTransition::Continue
+    );
+}
+
+#[test]
 fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_ip() {
     let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();

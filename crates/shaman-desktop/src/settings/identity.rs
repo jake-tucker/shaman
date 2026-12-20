@@ -489,7 +489,7 @@ impl Window {
     }
     pub(crate) fn advance_identity(&mut self, action: IdentityStepAction) {
         let view = &mut self.settings.identity;
-        let target = match action {
+        match action {
             IdentityStepAction::Nothing => return,
             IdentityStepAction::Cancelled { explanation, .. } => {
                 view.notice = Some(explanation.into());
@@ -510,10 +510,11 @@ impl Window {
                 }
                 return;
             }
-            IdentityStepAction::RetryProbe => None,
-            IdentityStepAction::Prepare(target) => Some(target),
-        };
-        if let Some(ask) = view.step.ask(target) {
+            IdentityStepAction::RetryProbe
+            | IdentityStepAction::TurnOffServing
+            | IdentityStepAction::Prepare(_) => {}
+        }
+        if let Some(ask) = view.step.ask() {
             self.reply(vec![Ask::Runtime(RuntimeRequest::Identity(ask))]);
         }
     }
@@ -527,13 +528,10 @@ impl Window {
     fn accept_setup(&mut self) {
         let step = &mut self.settings.identity.step;
         let action = match step.phase() {
-            Some(StepPhase::Blocked { .. }) => step.retry_probe(default_probe_checklist()),
-            Some(StepPhase::ConfirmSoftware {
-                on_accept: false, ..
-            }) => {
-                step.step_selection(1);
-                step.confirm()
+            Some(StepPhase::Blocked { .. }) => {
+                step.retry_probe(self.model.settings().serving.enabled)
             }
+            Some(StepPhase::ConfirmSoftware { .. }) => step.accept_software(),
             _ => step.confirm(),
         };
         self.advance_identity(action);
@@ -542,6 +540,7 @@ impl Window {
 
 fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
     let (detail, accept, focus_accept) = match phase {
+        StepPhase::TurningOffServing => ("Turning serving off…".to_owned(), None, false),
         StepPhase::ReviewServing => (RESUME_WARNING.to_owned(), Some("Continue"), false),
         StepPhase::Probing { elapsed, .. } => {
             let message = if *elapsed >= LONG_WAIT_AT {
@@ -627,6 +626,20 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
                 .color(kit.c.text_base)
                 .wrap(),
         );
+    if matches!(phase, StepPhase::ReviewServing) {
+        panel = panel.child(
+            Button::new("Turn serving off first")
+                .variant(ButtonVariant::Outline)
+                .on_press(|w: &mut Window| {
+                    let action = w.settings.identity.step.turn_off_serving();
+                    w.advance_identity(action);
+                })
+                .build(kit)
+                .key("identity-setup-turn-off")
+                .label("Turn serving off first")
+                .press_on_return(),
+        );
+    }
     if let Some(label) = accept {
         let button = Button::new(label)
             .on_press(Window::accept_setup)
@@ -649,8 +662,8 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
             Button::new(software.title.clone())
                 .variant(ButtonVariant::Outline)
                 .on_press(|w: &mut Window, tx: &mut Tx| {
-                    w.settings.identity.step.step_selection(1);
-                    w.accept_setup();
+                    let action = w.settings.identity.step.choose_software();
+                    w.advance_identity(action);
                     tx.focus_when_shown("identity-setup-cancel", true);
                 })
                 .build(kit)
@@ -660,6 +673,7 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
     }
     let cancel = if busy { "Close" } else { "Cancel" };
     let button = Button::new(cancel)
+        .disabled(matches!(phase, StepPhase::TurningOffServing))
         .variant(ButtonVariant::Outline)
         .on_press(Window::cancel_setup)
         .build(kit)
@@ -750,6 +764,204 @@ mod tests {
         (opened, replies)
     }
 
+    fn fresh_identity() -> (Opened, Replies) {
+        let mut standing = standing_with(LocalIdentityRecordState::Absent, None);
+        standing.blast_radius = Default::default();
+        open_remote_access_with(standing)
+    }
+
+    fn requests(replies: &mut Replies) -> Vec<IdentityAsk> {
+        asked(replies)
+            .into_iter()
+            .filter_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::Identity(request)) => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn only_request(replies: &mut Replies, expected: IdentityOperation) -> IdentityAsk {
+        let [request]: [IdentityAsk; 1] = requests(replies).try_into().unwrap();
+        assert_eq!(request.operation, expected);
+        request
+    }
+
+    fn answer(rt: &mut rune::Runtime<Window>, request: &IdentityAsk, result: IdentityResult) {
+        crate::testing::hand(
+            rt,
+            shaman_client_runtime::RuntimeEvent::Identity(IdentityAnswer {
+                id: request.id,
+                result,
+            }),
+        );
+        settled(rt);
+    }
+
+    fn hybrid_choice() -> IdentityResult {
+        IdentityResult::Probed(FirstUseProbeResult::HybridStrongest {
+            hybrid: HybridOption {
+                title: "Split between the TPM and the credential store".into(),
+                hardware_name: "TPM".into(),
+            },
+            software: Some(SoftwareOption {
+                tier: shaman_protocol::SoftwareFallbackTier::System,
+                title: "In the credential store alone".into(),
+                risk: "Another process could extract this key.".into(),
+            }),
+            unavailable_summary: None,
+            folded_summary: "Hardware checked".into(),
+        })
+    }
+
+    #[test]
+    fn hybrid_is_preselected_and_software_alone_needs_separate_consent() {
+        let (mut opened, mut replies) = fresh_identity();
+        let rt = &mut opened.rt;
+        press(rt, "settings-identity-create");
+        let probe = only_request(&mut replies, IdentityOperation::Probe);
+        answer(rt, &probe, hybrid_choice());
+        let detail = text_of(rt, "identity-setup-detail");
+        assert!(
+            detail.contains("TPM and the credential store")
+                && detail.contains("Both keys must sign")
+        );
+        assert_eq!(text_of(rt, "identity-setup-accept"), "Use hybrid");
+        press(rt, "identity-setup-software");
+        settled(rt);
+        assert!(text_of(rt, "identity-setup-detail").contains("extract this key"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.key.as_deref() == Some("identity-setup-cancel"))
+        );
+        assert!(requests(&mut replies).is_empty());
+        press(rt, "identity-setup-cancel");
+        settled(rt);
+        assert_eq!(text_of(rt, "identity-setup-accept"), "Use hybrid");
+        press(rt, "identity-setup-software");
+        settled(rt);
+        press(rt, "identity-setup-accept");
+        only_request(
+            &mut replies,
+            IdentityOperation::Prepare(FirstUseTarget::Software(
+                shaman_protocol::SoftwareFallbackTier::System,
+            )),
+        );
+    }
+
+    #[test]
+    fn changed_serving_is_reviewed_on_retry_and_turning_it_off_waits_for_confirmation() {
+        let (mut opened, mut replies) = fresh_identity();
+        let rt = &mut opened.rt;
+        press(rt, "settings-identity-create");
+        let probe = only_request(&mut replies, IdentityOperation::Probe);
+        answer(rt, &probe, hybrid_choice());
+        press(rt, "identity-setup-accept");
+        let prepare = only_request(
+            &mut replies,
+            IdentityOperation::Prepare(FirstUseTarget::Hybrid),
+        );
+        assert!(!prepare.serving);
+        land(
+            rt,
+            crate::testing::settings_as(|s| s.serving.enabled = true),
+        );
+        answer(
+            rt,
+            &prepare,
+            IdentityResult::Failed {
+                cause: "Serving preferences changed.".into(),
+                remediation: "Review serving.".into(),
+            },
+        );
+        press(rt, "identity-setup-accept");
+        settled(rt);
+        assert!(text_of(rt, "identity-setup-detail").contains("resume serving"));
+        assert!(requests(&mut replies).is_empty());
+        press(rt, "identity-setup-turn-off");
+        let off = only_request(&mut replies, IdentityOperation::TurnOffServing);
+        answer(rt, &off, IdentityResult::ServingOff);
+        let probe = only_request(&mut replies, IdentityOperation::Probe);
+        assert!(!probe.serving);
+        answer(rt, &probe, hybrid_choice());
+        press(rt, "identity-setup-accept");
+        assert!(
+            !only_request(
+                &mut replies,
+                IdentityOperation::Prepare(FirstUseTarget::Hybrid)
+            )
+            .serving
+        );
+    }
+
+    #[test]
+    fn retry_after_transient_or_permission_failure_never_selects_software() {
+        let (mut opened, mut replies) = fresh_identity();
+        let rt = &mut opened.rt;
+        press(rt, "settings-identity-create");
+        let mut probe = only_request(&mut replies, IdentityOperation::Probe);
+        for cause in ["TPM temporarily unavailable", "Permission denied"] {
+            answer(
+                rt,
+                &probe,
+                IdentityResult::Probed(FirstUseProbeResult::Blocked {
+                    cause: cause.into(),
+                    remediation: "Check access and retry.".into(),
+                    folded_summary: "Hardware blocked".into(),
+                }),
+            );
+            let detail = text_of(rt, "identity-setup-detail");
+            assert!(detail.contains(cause) && detail.contains("Check access"));
+            assert!(find(rt, "identity-setup-software").is_none());
+            assert!(requests(&mut replies).is_empty());
+            press(rt, "identity-setup-accept");
+            let next = only_request(&mut replies, IdentityOperation::Probe);
+            assert_ne!(next.id, probe.id);
+            probe = next;
+        }
+    }
+
+    #[test]
+    fn closing_after_creation_starts_keeps_the_identity_without_reopening_or_enabling_serving() {
+        let (mut opened, mut replies) = fresh_identity();
+        let rt = &mut opened.rt;
+        rt.update(|w, _| w.start_identity(IdentityUse::EnableServing));
+        settled(rt);
+        let probe = only_request(&mut replies, IdentityOperation::Probe);
+        answer(rt, &probe, hybrid_choice());
+        press(rt, "identity-setup-accept");
+        let prepare = only_request(
+            &mut replies,
+            IdentityOperation::Prepare(FirstUseTarget::Hybrid),
+        );
+        settled(rt);
+        assert_eq!(text_of(rt, "identity-setup-cancel"), "Close");
+        press(rt, "identity-setup-cancel");
+        answer(
+            rt,
+            &prepare,
+            IdentityResult::Ready("Split between two stores".into()),
+        );
+        let saved = standing_with(
+            LocalIdentityRecordState::Present {
+                kind: IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
+                storage: "Split between two stores".into(),
+                algorithm: "P-256 with ML-DSA-65".into(),
+                fingerprint: "ab".repeat(32),
+                software_warning: None,
+            },
+            None,
+        );
+        land(rt, server(ManagedEvent::IdentityStanding(saved)));
+        settled(rt);
+        assert!(find(rt, "identity-setup").is_none());
+        assert!(text_of(rt, STATUS_KEY).contains("Split between two stores"));
+        assert!(!asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::MutateSetting { .. } | RuntimeRequest::Identity(_))
+        )));
+    }
+
     #[test]
     fn enabling_serving_waits_for_identity_and_resumes_only_once() {
         let mut standing = standing_with(LocalIdentityRecordState::Absent, None);
@@ -800,7 +1012,7 @@ mod tests {
         press(rt, "settings-identity-create");
         settled(rt);
         let id = rt.state.settings.identity.step.id().unwrap();
-        assert!(asked(&mut replies).iter().any(|ask| matches!(ask,Ask::Runtime(RuntimeRequest::Identity(ask)) if ask.id==id && ask.target.is_none())));
+        assert!(asked(&mut replies).iter().any(|ask| matches!(ask,Ask::Runtime(RuntimeRequest::Identity(ask)) if ask.id==id && ask.operation==IdentityOperation::Probe)));
         press(rt, "identity-setup-cancel");
         crate::testing::hand(
             rt,
