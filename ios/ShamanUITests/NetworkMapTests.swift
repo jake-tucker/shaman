@@ -185,4 +185,73 @@ final class NetworkMapTests: XCTestCase {
     XCTAssertTrue(waitForLabel("map.card.A", containing: "Relay", in: app))
     XCTAssertTrue(waitForLabel("map.title", equals: "Studio · A", in: app))
   }
+
+  @MainActor
+  func testInspectEvidenceRevealDiagnosticsBonjourDenialAndExplicitCheck() {
+    let app = launched()
+
+    let details = app.buttons["server.Studio.details"]
+    XCTAssertTrue(details.waitForExistence(timeout: 20))
+    details.tap()
+    let showOnMap = app.buttons["server.details.networkMap"]
+    XCTAssertTrue(showOnMap.waitForExistence(timeout: 20))
+    showOnMap.tap()
+
+    XCTAssertTrue(waitForLabel("map.title", equals: "Studio · A", in: app))
+
+    // Expand sheet to Large to inspect measurements, redacted offered ways, sensitive reveal, and copy diagnostics.
+    let raise = app.buttons["map.raise"]
+    XCTAssertTrue(raise.waitForExistence(timeout: 20))
+    raise.tap()
+
+    XCTAssertTrue(element("map.evidence.latency", in: app).waitForExistence(timeout: 20))
+    XCTAssertTrue(element("map.evidence.loss", in: app).exists)
+    XCTAssertTrue(element("map.evidence.traffic", in: app).exists)
+    XCTAssertTrue(element("map.evidence.offeredWays", in: app).exists)
+
+    // Sensitive details are hidden until explicitly revealed on demand.
+    XCTAssertFalse(element("map.evidence.revealedDetails", in: app).exists)
+    let sheetScroll = app.scrollViews.firstMatch
+    let toggleDetails = app.scrolled(to: app.buttons["map.evidence.toggleDetails"], over: sheetScroll)
+    toggleDetails.tap()
+    XCTAssertTrue(element("map.evidence.revealedDetails", in: app).waitForExistence(timeout: 20))
+
+    // Copy redacted diagnostics while revealed.
+    let copyButton = app.scrolled(to: app.buttons["map.evidence.copyDiagnostics"], over: sheetScroll)
+    copyButton.tap()
+    XCTAssertTrue(waitForLabel("map.evidence.copyDiagnostics", equals: "Copied diagnostics", in: app))
+
+    // Lowering the sheet automatically releases revealed sensitive details.
+    let lower = app.buttons["map.lower"]
+    lower.tap()
+    raise.tap()
+    XCTAssertFalse(element("map.evidence.revealedDetails", in: app).exists)
+
+    // Lower sheet to half and switch to List to inspect Bonjour discovery sections and denial.
+    lower.tap()
+    let listToggle = app.buttons["map.list"]
+    listToggle.tap()
+    let listView = app.collectionViews["map.list.view"]
+    let wifiGroupRow = app.scrolled(to: app.buttons["map.list.group.Wi-Fi"], over: listView)
+    wifiGroupRow.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "Wi-Fi", in: app))
+    XCTAssertTrue(element("map.group.observer", in: app).waitForExistence(timeout: 20))
+    XCTAssertTrue(element("map.group.age", in: app).exists)
+    XCTAssertTrue(element("map.group.limits", in: app).exists)
+
+    // Trigger confirmed local network denial -> Settings banner appears, Bonjour groups withdraw, Studio remains.
+    notify_post("com.jaketucker.shaman.fake.mapDenyLocalNetwork")
+    XCTAssertTrue(app.buttons["map.discovery.openSettings"].waitForExistence(timeout: 20))
+    XCTAssertTrue(waitForLabel("map.title", equals: "This iPhone", in: app))
+
+    // Restore local network access, select idle `scratch`, and run an explicit connectivity check.
+    notify_post("com.jaketucker.shaman.fake.mapAllowLocalNetwork")
+    let scratchRow = app.scrolled(to: app.buttons["map.list.server.scratch"], over: listView)
+    scratchRow.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "scratch", in: app))
+    raise.tap()
+    let checkButton = app.scrolled(to: app.buttons["map.evidence.checkConnectivity"], over: app.scrollViews.firstMatch)
+    checkButton.tap()
+    XCTAssertTrue(waitForLabel("map.evidence.checkStanding", containing: "Reachable", in: app))
+  }
 }

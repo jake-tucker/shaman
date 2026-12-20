@@ -46,6 +46,14 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// Opening or watching the map never initiates probes, dials, discovery, permission prompts, or viewing demand.
   func networkMap() -> AsyncStream<NetworkMapSnapshot>
 
+  /// Materializes permitted sensitive technical network details strictly on demand for a server fingerprint or
+  /// Bonjour discovery group ID, released by the UI when leaving inspection.
+  func networkMapSensitiveDetails(_ targetId: String) -> NetworkMapSensitiveDetails?
+
+  /// Formats a user-initiated redacted diagnostic copy using the strict allowlist (excluding addresses, hostnames,
+  /// relay URLs, interface names, machine aliases, fingerprints, traffic rates, credentials, and raw errors).
+  func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String
+
   /// Local network diagnostics for all recent connections on this device.
   func traversalDiagnosticsCopy() -> String
 

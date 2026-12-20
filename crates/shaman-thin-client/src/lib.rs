@@ -104,11 +104,14 @@ pub use models::{
     ModelSelector, ModelSheet, ModelTile,
 };
 pub use network_map::{
-    NetworkMapBackupObservation, NetworkMapConnection, NetworkMapConnectionObservation,
-    NetworkMapConnectionState, NetworkMapFreshness, NetworkMapListener, NetworkMapPathKind,
-    NetworkMapPhone, NetworkMapProjectorHandle, NetworkMapRelayCarrier, NetworkMapServer,
-    NetworkMapServerObservation, NetworkMapServerStanding, NetworkMapSnapshot, NetworkMapWords,
-    THIS_IPHONE_NODE_ID, network_map_words,
+    NetworkMapBackupObservation, NetworkMapCheckOutcome, NetworkMapConnection,
+    NetworkMapConnectionObservation, NetworkMapConnectionState, NetworkMapDiscoveryBanner,
+    NetworkMapDiscoveryGroup, NetworkMapDiscoveryGroupInput, NetworkMapDiscoveryMember,
+    NetworkMapDiscoveryMemberInput, NetworkMapDiscoveryObservation, NetworkMapDiscoveryStanding,
+    NetworkMapFreshness, NetworkMapHistoryEvent, NetworkMapListener, NetworkMapPathKind,
+    NetworkMapPhone, NetworkMapProjectorHandle, NetworkMapRelayCarrier, NetworkMapSensitiveDetails,
+    NetworkMapServer, NetworkMapServerObservation, NetworkMapServerStanding, NetworkMapSnapshot,
+    NetworkMapWords, THIS_IPHONE_NODE_ID, network_map_words,
 };
 pub use network_sharing::{
     EffectiveSharingKind, NetworkSharingExpansionReview, NetworkSharingInfo, NetworkSharingWords,
@@ -404,6 +407,31 @@ impl ThinClient {
         })
     }
 
+    /// Materializes permitted sensitive technical network details (raw offered
+    /// addresses, hostnames, relay URLs, and current receiving OS interface
+    /// names) strictly on demand when the reader taps "Show network details"
+    /// (`#1251`, `#1283`, `#1302`).
+    pub fn network_map_sensitive_details(
+        &self,
+        target_id: String,
+    ) -> Option<NetworkMapSensitiveDetails> {
+        self.inner.network_map.sensitive_details(&target_id)
+    }
+
+    /// Formats a user-initiated redacted diagnostic summary for the selected
+    /// paired server or connection using the strict `#1252` / `#1283` allowlist
+    /// (excluding IP addresses, hostnames, relay URLs, interface names, machine
+    /// aliases, fingerprints, traffic rates, credentials, and raw errors).
+    pub fn network_map_redacted_diagnostics(
+        &self,
+        machine_id: String,
+        connection_id: Option<String>,
+    ) -> String {
+        self.inner
+            .network_map
+            .redacted_diagnostics(&machine_id, connection_id.as_deref())
+    }
+
     /// Runs an explicit, bounded, coalesced connectivity check for `remote`
     /// (identified by the fingerprint from [`ServerRow::remote`], or by name),
     /// updating [`Servers`] once its ways answer or time out without
@@ -614,11 +642,13 @@ impl ThinClient {
                     .await;
             });
         });
-        self.inner.lan_discovery.ingest_resolved(
+        let report = self.inner.lan_discovery.ingest_resolved(
             service,
             self.runtime().handle(),
             Some(on_recovered),
-        )
+        );
+        self.inner.refresh_network_map_preserving_freshness();
+        report
     }
 
     /// Handles a Bonjour service removal / goodbye callback, fenced by
@@ -629,9 +659,15 @@ impl ThinClient {
         interface_index: u32,
         browse_generation: u64,
     ) -> u32 {
-        self.inner
-            .lan_discovery
-            .remove_instance(&instance_name, interface_index, browse_generation)
+        let removed = self.inner.lan_discovery.remove_instance(
+            &instance_name,
+            interface_index,
+            browse_generation,
+        );
+        if removed > 0 {
+            self.inner.refresh_network_map_preserving_freshness();
+        }
+        removed
     }
 
     /// Reports iOS local network permission state (`Unknown`, `Allowed`,
@@ -654,6 +690,7 @@ impl ThinClient {
                 .listing
                 .trigger_all(recovery::RecoveryTriggerKind::ConditionChanged);
         }
+        self.inner.refresh_network_map_preserving_freshness();
         directive
     }
 
@@ -1512,26 +1549,38 @@ impl Inner {
             .held()
             .into_iter()
             .map(|stored| {
-                let (access_label, access_paused, access_remedy) =
+                let (access_label, access_category, access_paused, access_remedy) =
                     network_map::remote_access_fields(&stored.remote);
                 let (unreachable, needs_update_note) =
                     self.listing.remote_reach_state(&stored.remote.fingerprint);
-                let offered_ways = stored
+                let offered_way_categories = stored
+                    .remote
+                    .ways
+                    .iter()
+                    .map(shaman_client_model::connectivity::OfferedWayCategory::from_way)
+                    .collect();
+                let raw_offered_ways = stored
                     .remote
                     .ways
                     .iter()
                     .map(network_map::format_offered_way)
                     .collect();
                 let snapshot = self.redeemer.connectivity_snapshot(&stored.remote.name);
+                let check_standing = self
+                    .remotes
+                    .explicit_check_standing(&stored.remote.name, &snapshot);
                 network_map::ServerProjectionInput {
                     fingerprint: stored.remote.fingerprint,
                     remote_name: stored.remote.name,
                     access_label,
+                    access_category,
                     access_paused,
                     access_remedy,
                     unreachable,
                     needs_update_note,
-                    offered_ways,
+                    offered_way_categories,
+                    raw_offered_ways,
+                    check_standing,
                     diagnostic_note_override: None,
                     snapshot,
                 }
@@ -1539,13 +1588,49 @@ impl Inner {
             .collect()
     }
 
+    fn network_map_discovery(
+        &self,
+    ) -> (
+        shaman_protocol::LocalDiscoverySnapshot,
+        NetworkMapDiscoveryStanding,
+    ) {
+        let directive = self.lan_discovery.directive();
+        let standing = match directive.permission {
+            LanDiscoveryPermission::Denied => NetworkMapDiscoveryStanding::Denied,
+            LanDiscoveryPermission::Allowed => {
+                if directive.should_browse {
+                    NetworkMapDiscoveryStanding::Active
+                } else {
+                    NetworkMapDiscoveryStanding::Idle
+                }
+            }
+            LanDiscoveryPermission::Unknown => {
+                if !self.lan_discovery.has_network_path() {
+                    NetworkMapDiscoveryStanding::Unavailable
+                } else if directive.should_browse {
+                    NetworkMapDiscoveryStanding::Active
+                } else {
+                    NetworkMapDiscoveryStanding::Idle
+                }
+            }
+        };
+        let snapshot = self.redeemer.local_discovery_snapshot();
+        (snapshot, standing)
+    }
+
     /// Publishes an initial fresh passive network map snapshot.
     fn refresh_network_map(&self) {
         let seq = *self.redeemer.connectivity_changes().borrow();
         let inputs = self.network_map_inputs();
         let live = self.redeemer.live_outgoing_connections();
-        self.network_map
-            .refresh_on_connectivity_change(seq, &inputs, &live);
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        self.network_map.refresh_on_connectivity_change(
+            seq,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+        );
     }
 
     /// Publishes a network map snapshot after a genuine `Redeemer`
@@ -1553,28 +1638,42 @@ impl Inner {
     fn refresh_network_map_on_connectivity_change(&self, seq: u64) {
         let inputs = self.network_map_inputs();
         let live = self.redeemer.live_outgoing_connections();
-        self.network_map
-            .refresh_on_connectivity_change(seq, &inputs, &live);
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        self.network_map.refresh_on_connectivity_change(
+            seq,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+        );
     }
 
     /// Re-projects the network map while preserving current freshness (e.g.
-    /// when pairings or listing state change without fresh post-wake transport
-    /// evidence).
+    /// when pairings, discovery, explicit checks, or listing state change
+    /// without fresh post-wake transport evidence).
     fn refresh_network_map_preserving_freshness(&self) {
         let inputs = self.network_map_inputs();
         let live = self.redeemer.live_outgoing_connections();
-        self.network_map
-            .refresh_preserving_freshness(&inputs, &live);
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        self.network_map.refresh_preserving_freshness(
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+        );
     }
 
     /// Marks local network map observations stale immediately on wake or
-    /// genuine foreground return, withdrawing backup readiness until genuine
-    /// post-wake transport evidence arrives.
+    /// genuine foreground return, withdrawing backup readiness, discovery
+    /// matches, and measurements until genuine post-wake transport evidence
+    /// arrives.
     fn mark_network_map_refreshing(&self) {
         let seq = *self.redeemer.connectivity_changes().borrow();
         let inputs = self.network_map_inputs();
         let live = self.redeemer.live_outgoing_connections();
-        self.network_map.mark_refreshing(seq, &inputs, &live);
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        self.network_map
+            .mark_refreshing(seq, &inputs, &live, &discovery, discovery_standing);
     }
 
     /// Whether a login may be asked for at the Relay at `address`: one a

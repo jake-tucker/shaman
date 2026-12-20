@@ -65,6 +65,14 @@ public final class LiveCore: DeviceCore {
     listened { send in client.watchNetworkMap(listener: Forwarder(send)) }
   }
 
+  public func networkMapSensitiveDetails(_ targetId: String) -> NetworkMapSensitiveDetails? {
+    client.networkMapSensitiveDetails(targetId: targetId)
+  }
+
+  public func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String {
+    client.networkMapRedactedDiagnostics(machineId: machineId, connectionId: connectionId)
+  }
+
   public func traversalDiagnosticsCopy() -> String {
     traversalDiagnostics()
   }

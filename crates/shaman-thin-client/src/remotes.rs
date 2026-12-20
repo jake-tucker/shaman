@@ -946,6 +946,60 @@ impl Remotes {
         self.refresh();
     }
 
+    /// Returns the explicit bounded check standing for `name`, strictly
+    /// separate from live paths (`#1283`, `#1302`).
+    pub(crate) fn explicit_check_standing(
+        &self,
+        name: &str,
+        snapshot: &shaman_protocol::RemoteConnectivitySnapshot,
+    ) -> shaman_client_model::connectivity::ExplicitCheckStanding {
+        use shaman_client_model::connectivity::{ExplicitCheckOutcome, ExplicitCheckStanding};
+
+        let Some(generation) = self.generation_of(name) else {
+            return ExplicitCheckStanding::NotRun;
+        };
+        let is_checking = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(&(name.to_owned(), generation));
+        if is_checking {
+            return ExplicitCheckStanding::Checking;
+        }
+        let Some(age_ms) = snapshot.last_check_age_ms else {
+            return ExplicitCheckStanding::NotRun;
+        };
+        let outcome = {
+            let shown = self
+                .standings
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match shown
+                .get(name)
+                .filter(|asked| asked.generation == generation)
+                .and_then(|asked| asked.standings.as_ref())
+            {
+                Some(ways) if !ways.is_empty() => {
+                    if ways.iter().any(|(_, s)| *s == WayStanding::Answering) {
+                        ExplicitCheckOutcome::Reachable
+                    } else if ways.iter().any(|(_, s)| *s == WayStanding::WrongPin) {
+                        ExplicitCheckOutcome::Unavailable {
+                            reason: None,
+                            wrong_pin: true,
+                        }
+                    } else {
+                        ExplicitCheckOutcome::Unavailable {
+                            reason: None,
+                            wrong_pin: false,
+                        }
+                    }
+                }
+                _ => ExplicitCheckOutcome::Recorded,
+            }
+        };
+        ExplicitCheckStanding::completed(outcome, age_ms)
+    }
+
     /// Expires cached Check connectivity standings across every Remote (e.g.
     /// after a network path or VPN change).
     pub fn forget_all_ways(&self) {

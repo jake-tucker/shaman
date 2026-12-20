@@ -17,8 +17,9 @@ use std::{
 
 use shaman::protocol::Way;
 use shaman_thin_client::{
-    AppSceneState, NetworkMapFreshness, NetworkMapListener, NetworkMapSnapshot, NetworkPathUpdate,
-    NetworkUnsatisfiedReason, PairingOutcome, RemoteViewingMode,
+    AppSceneState, LanDiscoveryPermission, NetworkMapDiscoveryStanding, NetworkMapFreshness,
+    NetworkMapListener, NetworkMapSnapshot, NetworkPathUpdate, NetworkUnsatisfiedReason,
+    PairingOutcome, RemoteViewingMode,
 };
 use tokio::sync::watch;
 
@@ -124,7 +125,55 @@ async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal()
         .expect("Studio present");
     assert!(!studio.id.is_empty());
     assert_eq!(studio.direction_label, "This iPhone → Studio");
-    assert!(!studio.offered_ways.is_empty());
+    // Default snapshot shows only non-identifying way categories, never raw IP/port.
+    assert_eq!(studio.offered_ways_summary, "1 direct address");
+    let serving_addr = server.serving_address().to_string();
+    assert!(!studio.offered_ways_summary.contains(&serving_addr));
+    assert!(studio.can_check_connectivity);
+    assert!(studio.has_sensitive_details);
+
+    // On-demand sensitive details reveal the permitted direct address.
+    let details = phone
+        .core
+        .network_map_sensitive_details(studio.id.clone())
+        .expect("sensitive details for Studio");
+    assert!(
+        details
+            .offered_ways
+            .iter()
+            .any(|w| w.contains(&serving_addr))
+    );
+
+    // Redacted diagnostics exclude raw IP, machine alias, and fingerprint even after reveal.
+    let diag = phone
+        .core
+        .network_map_redacted_diagnostics(studio.id.clone(), None);
+    assert!(diag.contains("Shaman network diagnostics (redacted)"));
+    assert!(diag.contains("1 direct address"));
+    assert!(!diag.contains(&serving_addr));
+    assert!(!diag.contains("Studio"));
+    assert!(!diag.contains(&studio.id));
+
+    // Confirmed local-network denial shows a Settings banner, withdraws discovery
+    // groups, and retains independently known paired servers.
+    let _ = phone
+        .core
+        .report_lan_discovery_permission(LanDiscoveryPermission::Denied);
+    let denied = wait_for_history("local network denied", &collector_a, &mut rx_a, |s| {
+        s.discovery_standing == NetworkMapDiscoveryStanding::Denied
+    })
+    .await;
+    assert!(denied.discovery_groups.is_empty());
+    let banner = denied
+        .discovery_banner
+        .as_ref()
+        .expect("denial banner present");
+    assert_eq!(banner.title, "Local network access denied");
+    assert_eq!(banner.settings_label, "Open Settings");
+    assert!(denied.servers.iter().any(|srv| srv.name == "Studio"));
+    let _ = phone
+        .core
+        .report_lan_discovery_permission(LanDiscoveryPermission::Allowed);
 
     // Bring a scene foreground without opening any session: watching the
     // network map must NEVER count as ActiveViewing.
@@ -187,10 +236,26 @@ async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal()
         .await
         .expect("check connectivity succeeded");
     let recovered = wait_for_history("fresh after wake", &collector_a, &mut rx_a, |s| {
-        s.revision > stale.revision && s.freshness == NetworkMapFreshness::Fresh
+        s.revision > stale.revision
+            && s.freshness == NetworkMapFreshness::Fresh
+            && s.servers
+                .iter()
+                .any(|srv| srv.name == "Studio" && srv.check_standing_label.contains("Reachable"))
     })
     .await;
     assert_eq!(recovered.freshness_banner, None);
+    let recovered_studio = recovered
+        .servers
+        .iter()
+        .find(|srv| srv.name == "Studio")
+        .expect("Studio present after check");
+    assert!(
+        recovered_studio
+            .check_standing_label
+            .contains("does not establish a live path"),
+        "expected explicit check disclaimer, got: {}",
+        recovered_studio.check_standing_label
+    );
 
     // Revisions strictly increase across updates.
     let revs: Vec<u64> = collector_a.history().iter().map(|s| s.revision).collect();

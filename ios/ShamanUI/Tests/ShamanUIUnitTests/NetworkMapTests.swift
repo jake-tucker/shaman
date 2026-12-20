@@ -212,6 +212,140 @@ struct NetworkMapTests {
     #expect(endedA.accessibilityLabel.contains("ended"))
   }
 
+  @Test("Measurements, on-demand sensitive reveal, auto-release, and strictly redacted diagnostics")
+  func measurementsRevealAutoReleaseAndRedactedDiagnostics() async throws {
+    let core = FakeCore(.networkMap)
+    let model = NetworkMapModel(device: core, focusRemote: "Studio")
+    let task = Task { await model.follow() }
+    defer { task.cancel() }
+
+    try await waitUntil { model.selectedConnection?.badge == "A" }
+    // Passive opening starts zero connectivity checks.
+    #expect(core.connectivityCheckCount.load(ordering: .relaxed) == 0)
+
+    let studio = try #require(model.selectedServer)
+    let connA = try #require(model.selectedConnection)
+    #expect(connA.primaryLatencyLabel.contains("14 ms"))
+    #expect(connA.primaryLossLabel.contains("0.0%"))
+    #expect(connA.trafficRateLabel.contains("KiB/s"))
+
+    // Offered ways are redacted categories by default (no raw IP/hostname/interface).
+    #expect(!studio.offeredWaysSummary.contains("192.168"))
+    #expect(!studio.offeredWaysSummary.contains("en0"))
+    #expect(model.revealedDetails == nil)
+
+    // TCP connection B reports unsupported latency/loss honestly; laptop shows historical age & <100 packets.
+    let connB = try #require(studio.connections.first(where: { $0.badge == "B" }))
+    #expect(connB.primaryLatencyLabel == "Unavailable")
+    #expect(connB.primaryLossLabel == "Unavailable")
+    let laptop = try #require(model.snapshot?.servers.first(where: { $0.name == "laptop" }))
+    #expect(laptop.connections.first?.primaryLatencyLabel.contains("last measured 42s ago") == true)
+    #expect(laptop.connections.first?.primaryLossLabel == "Insufficient traffic")
+    let homelab = try #require(model.snapshot?.servers.first(where: { $0.name == "homelab" }))
+    #expect(homelab.connections.first?.primaryLatencyLabel == "Awaiting measurement")
+
+    // Reveal sensitive details on demand.
+    model.raiseSheet()
+    model.revealDetails()
+    let revealed = try #require(model.revealedDetails)
+    #expect(!revealed.offeredWays.isEmpty)
+    #expect(revealed.discoveryInterfaces.contains(where: { $0.contains("en0") }))
+
+    // Copy diagnostics even while revealed: strictly redacted allowlist only.
+    let diagnostics = model.copyDiagnostics()
+    #expect(model.copiedDiagnostics)
+    #expect(diagnostics.contains("14 ms"))
+    #expect(diagnostics.contains("0.0%"))
+    #expect(diagnostics.contains("connection-1"))
+    #expect(!diagnostics.contains("en0"))
+    #expect(!diagnostics.contains("Studio"))
+    #expect(!diagnostics.contains(studio.id))
+    for rawWay in revealed.offeredWays {
+      #expect(!diagnostics.contains(rawWay))
+    }
+
+    // Auto-release on lowering sheet and on selection change.
+    model.lowerSheet()
+    #expect(model.revealedDetails == nil)
+
+    model.raiseSheet()
+    model.revealDetails()
+    #expect(model.revealedDetails != nil)
+    model.selectMachine(laptop.id)
+    #expect(model.revealedDetails == nil)
+
+    // Auto-release on wake.
+    model.raiseSheet()
+    model.revealDetails()
+    #expect(model.revealedDetails != nil)
+    core.triggerNetworkMapWake()
+    try await waitUntil { model.snapshot?.freshness == .refreshing }
+    #expect(model.revealedDetails == nil)
+  }
+
+  @Test("Bonjour grouping, relay coexistence, confirmed denial with Settings, wake rejection, and outgoing checks")
+  func bonjourGroupingDenialWakeAndExplicitChecks() async throws {
+    let core = FakeCore(.networkMap)
+    let model = NetworkMapModel(device: core, focusRemote: "Studio")
+    let task = Task { await model.follow() }
+    defer { task.cancel() }
+
+    try await waitUntil { model.snapshot?.discoveryGroups.count == 2 }
+    let wifi = try #require(model.snapshot?.discoveryGroups.first(where: { $0.title == "Wi-Fi" }))
+    #expect(wifi.observerLabel == "Observed by this iPhone")
+    #expect(wifi.limitsNote.contains("relay"))
+    #expect(wifi.limitsNote.contains("Tailscale"))
+    #expect(!wifi.title.contains("en0"))
+
+    // After handoff, Studio remains in the Wi-Fi Bonjour group while actively using a relay.
+    core.triggerNetworkMapHandoff()
+    try await waitUntil {
+      model.snapshot?.discoveryGroups
+        .first(where: { $0.title == "Wi-Fi" })?
+        .members.first(where: { $0.serverName == "Studio" })?.usesRelay == true
+    }
+
+    // Select the Wi-Fi discovery group, then deny local network access.
+    model.selectDiscoveryGroup(wifi.id)
+    #expect(model.selectedDiscoveryGroup?.title == "Wi-Fi")
+
+    core.triggerNetworkMapLocalNetworkDenied()
+    try await waitUntil { model.snapshot?.discoveryStanding == .denied }
+    #expect(model.snapshot?.discoveryGroups.isEmpty == true)
+    #expect(model.snapshot?.discoveryBanner?.title == "Local network access denied")
+    #expect(model.snapshot?.discoveryBanner?.settingsLabel == "Open Settings")
+    // Withdrawn group clears selection back to This iPhone and prunes Back history.
+    #expect(model.selectedDiscoveryGroup == nil)
+    #expect(model.selection.machineId == NetworkMapModel.phoneNodeId)
+    #expect(!model.history.contains(where: { $0.discoveryGroupId == wifi.id }))
+    // Independently known relay connection on Studio remains active and intact.
+    let studioAfterDenial = try #require(model.snapshot?.servers.first(where: { $0.name == "Studio" }))
+    #expect(studioAfterDenial.connections.first(where: { $0.badge == "A" })?.state == .active)
+
+    // Restore local network access, then wake rejects old discoveries.
+    core.triggerNetworkMapLocalNetworkAllowed()
+    try await waitUntil { model.snapshot?.discoveryGroups.count == 2 }
+    core.triggerNetworkMapWake()
+    try await waitUntil { model.snapshot?.freshness == .refreshing }
+    #expect(model.snapshot?.discoveryGroups.isEmpty == true)
+
+    // Explicit connectivity check on idle outgoing pairing `scratch` keeps it idle.
+    core.triggerNetworkMapFresh()
+    try await waitUntil { model.snapshot?.freshness == .fresh }
+    let scratch = try #require(model.snapshot?.servers.first(where: { $0.name == "scratch" }))
+    #expect(scratch.canCheckConnectivity)
+    #expect(scratch.standing == .idle)
+    await model.checkConnectivity(scratch)
+    try await waitUntil {
+      model.snapshot?.servers.first(where: { $0.name == "scratch" })?
+        .checkStandingLabel.contains("Reachable") == true
+    }
+    let checkedScratch = try #require(model.snapshot?.servers.first(where: { $0.name == "scratch" }))
+    #expect(checkedScratch.standing == .idle)
+    #expect(checkedScratch.connections.isEmpty)
+    #expect(checkedScratch.checkStandingLabel.contains("does not establish a live path"))
+  }
+
   private func waitUntil(
     timeout: Duration = .seconds(3),
     _ condition: @MainActor () -> Bool

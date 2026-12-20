@@ -1,11 +1,13 @@
 import ShamanCore
 import SwiftUI
+import UIKit
 
-/// Per-window navigation, pan/zoom, selection, history, and sheet state for the phone-centred network map
-/// (Spec #1276 Phase 4, #1251, #1275, #1301).
+/// Per-window navigation, pan/zoom, selection, history, sensitive-detail reveal, and sheet state for the
+/// phone-centred network map (Spec #1276 Phase 4, #1251, #1252, #1275, #1301, #1302).
 ///
 /// Kept strictly in memory per window (never in `UserDefaults` or `KeptScene`), while observations are shared
-/// passively from `DeviceCore.networkMap()`.
+/// passively from `DeviceCore.networkMap()`. Sensitive technical details are materialized only on demand and
+/// released automatically whenever leaving inspection.
 @Observable
 @MainActor
 public final class NetworkMapModel {
@@ -25,17 +27,20 @@ public final class NetworkMapModel {
   public struct Selection: Equatable, Sendable {
     public var machineId: String
     public var connectionId: String?
+    public var discoveryGroupId: String?
     public var pan: CGSize
     public var zoom: CGFloat
 
     public init(
       machineId: String = NetworkMapModel.phoneNodeId,
       connectionId: String? = nil,
+      discoveryGroupId: String? = nil,
       pan: CGSize = .zero,
       zoom: CGFloat = 1.0
     ) {
       self.machineId = machineId
       self.connectionId = connectionId
+      self.discoveryGroupId = discoveryGroupId
       self.pan = pan
       self.zoom = zoom
     }
@@ -53,6 +58,10 @@ public final class NetworkMapModel {
   public private(set) var history: [Selection] = []
   public var presentationMode: PresentationMode = .graph
   public var sheetLevel: SheetLevel
+  public private(set) var revealedDetails: NetworkMapSensitiveDetails?
+  public private(set) var copiedDiagnostics = false
+  public var selectedHistorySequence: UInt64?
+  public private(set) var checkError: String?
   public private(set) var pendingAnnouncement: String?
   public private(set) var focusHeadingTick: Int = 0
 
@@ -76,13 +85,18 @@ public final class NetworkMapModel {
   }
 
   /// Applies a revisioned snapshot, rejecting stale revisions and preserving selection across handoffs and
-  /// replacements.
+  /// replacements while purging vanished discovery groups or servers.
   public func apply(_ next: NetworkMapSnapshot) {
     if let current = snapshot, next.revision < current.revision {
       return
     }
     let previous = snapshot
     snapshot = next
+
+    // Release revealed sensitive details on wake/refreshing so stale addresses or interfaces never linger.
+    if next.freshness == .refreshing {
+      hideDetails()
+    }
 
     // Apply initial paired-server focus once the first snapshot arrives.
     if !appliedInitialFocus, let targetRemote = initialFocusRemote {
@@ -95,12 +109,30 @@ public final class NetworkMapModel {
       }
     }
 
-    // Prune removed machines from Back history.
-    let validIds = Set([next.phone.id] + next.servers.map(\.id))
-    history.removeAll { !validIds.contains($0.machineId) }
+    // Prune removed machines and withdrawn discovery groups from Back history.
+    let validMachineIds = Set([next.phone.id] + next.servers.map(\.id))
+    let validGroupIds = Set(next.discoveryGroups.map(\.id))
+    history.removeAll { entry in
+      if let groupId = entry.discoveryGroupId {
+        return !validGroupIds.contains(groupId)
+      }
+      return !validMachineIds.contains(entry.machineId)
+    }
+
+    // If a selected discovery group was withdrawn (e.g. denial or wake), return cleanly to this iPhone.
+    if let groupId = selection.discoveryGroupId {
+      if !validGroupIds.contains(groupId) {
+        hideDetails()
+        selection = Selection(machineId: next.phone.id)
+        sheetLevel = .half
+        focusHeadingTick &+= 1
+      }
+      return
+    }
 
     // Preserve selection if the machine is still present; otherwise return to this iPhone.
-    if !validIds.contains(selection.machineId) {
+    if !validMachineIds.contains(selection.machineId) {
+      hideDetails()
       selection = Selection(machineId: next.phone.id)
       sheetLevel = .half
       focusHeadingTick &+= 1
@@ -130,8 +162,14 @@ public final class NetworkMapModel {
     return pendingAnnouncement
   }
 
+  public var selectedDiscoveryGroup: NetworkMapDiscoveryGroup? {
+    guard let groupId = selection.discoveryGroupId else { return nil }
+    return snapshot?.discoveryGroups.first(where: { $0.id == groupId })
+  }
+
   public var selectedServer: NetworkMapServer? {
-    snapshot?.servers.first(where: { $0.id == selection.machineId })
+    guard selection.discoveryGroupId == nil else { return nil }
+    return snapshot?.servers.first(where: { $0.id == selection.machineId })
   }
 
   public var selectedConnection: NetworkMapConnection? {
@@ -151,6 +189,9 @@ public final class NetworkMapModel {
 
   public var inspectorTitle: String {
     guard let snapshot else { return networkMapWords().title }
+    if let group = selectedDiscoveryGroup {
+      return group.title
+    }
     if let conn = selectedConnection {
       return conn.inspectorTitle
     }
@@ -161,7 +202,7 @@ public final class NetworkMapModel {
   }
 
   public func selectMachine(_ machineId: String, connectionId: String? = nil) {
-    let sameMachine = machineId == selection.machineId
+    let sameMachine = selection.discoveryGroupId == nil && machineId == selection.machineId
     let resolvedConnection: String?
     if let connectionId {
       resolvedConnection = connectionId
@@ -175,11 +216,17 @@ public final class NetworkMapModel {
       resolvedConnection = nil
     }
 
-    if !sameMachine || resolvedConnection != selection.connectionId {
+    let changed = !sameMachine || resolvedConnection != selection.connectionId
+    if changed {
+      hideDetails()
+      copiedDiagnostics = false
+      selectedHistorySequence = nil
+      checkError = nil
       history.append(selection)
     }
     if !sameMachine {
-      selection = Selection(machineId: machineId, connectionId: resolvedConnection, pan: .zero, zoom: selection.zoom)
+      selection = Selection(
+        machineId: machineId, connectionId: resolvedConnection, discoveryGroupId: nil, pan: .zero, zoom: selection.zoom)
       focusHeadingTick &+= 1
     } else if resolvedConnection != selection.connectionId {
       selection.connectionId = resolvedConnection
@@ -191,19 +238,51 @@ public final class NetworkMapModel {
     }
   }
 
+  public func selectDiscoveryGroup(_ groupId: String) {
+    guard selection.discoveryGroupId != groupId else {
+      if sheetLevel == .collapsed {
+        sheetLevel = .half
+      }
+      return
+    }
+    hideDetails()
+    copiedDiagnostics = false
+    selectedHistorySequence = nil
+    checkError = nil
+    history.append(selection)
+    selection = Selection(
+      machineId: snapshot?.phone.id ?? Self.phoneNodeId,
+      connectionId: nil,
+      discoveryGroupId: groupId,
+      pan: .zero,
+      zoom: selection.zoom)
+    focusHeadingTick &+= 1
+    sheetLevel = .half
+  }
+
   public func goBack() {
     guard let previous = history.popLast() else { return }
+    hideDetails()
+    copiedDiagnostics = false
+    selectedHistorySequence = nil
+    checkError = nil
     selection = previous
     focusHeadingTick &+= 1
   }
 
   public func centreOnThisIPhone() {
     let phoneId = snapshot?.phone.id ?? Self.phoneNodeId
-    if selection.machineId != phoneId || selection.pan != .zero || selection.zoom != 1.0 {
-      if selection.machineId != phoneId {
+    hideDetails()
+    copiedDiagnostics = false
+    selectedHistorySequence = nil
+    checkError = nil
+    if selection.discoveryGroupId != nil || selection.machineId != phoneId || selection.pan != .zero
+      || selection.zoom != 1.0
+    {
+      if selection.discoveryGroupId != nil || selection.machineId != phoneId {
         history.append(selection)
       }
-      selection = Selection(machineId: phoneId, connectionId: nil, pan: .zero, zoom: 1.0)
+      selection = Selection(machineId: phoneId, connectionId: nil, discoveryGroupId: nil, pan: .zero, zoom: 1.0)
       focusHeadingTick &+= 1
     }
     sheetLevel = .collapsed
@@ -232,8 +311,12 @@ public final class NetworkMapModel {
 
   public func lowerSheet() {
     switch sheetLevel {
-    case .expanded: sheetLevel = .half
-    case .half, .collapsed: sheetLevel = .collapsed
+    case .expanded:
+      hideDetails()
+      sheetLevel = .half
+    case .half, .collapsed:
+      hideDetails()
+      sheetLevel = .collapsed
     }
   }
 
@@ -243,14 +326,64 @@ public final class NetworkMapModel {
     case .half, .expanded: sheetLevel = .expanded
     }
   }
+
+  /// Materializes permitted sensitive technical details strictly on demand for the currently selected server or
+  /// Bonjour discovery group.
+  public func revealDetails() {
+    let targetId = selectedDiscoveryGroup?.id ?? selectedServer?.id
+    guard let targetId else { return }
+    revealedDetails = device.networkMapSensitiveDetails(targetId)
+  }
+
+  /// Immediately hides and releases any revealed sensitive technical details.
+  public func hideDetails() {
+    revealedDetails = nil
+  }
+
+  public func toggleDetails() {
+    if revealedDetails != nil {
+      hideDetails()
+    } else {
+      revealDetails()
+    }
+  }
+
+  /// Builds the redacted diagnostic copy for the currently selected server or connection (strictly allowlisted,
+  /// even when sensitive details are revealed).
+  @discardableResult
+  public func copyDiagnostics() -> String {
+    let machineId = selectedServer?.id ?? (snapshot?.phone.id ?? Self.phoneNodeId)
+    let text = device.networkMapRedactedDiagnostics(
+      machineId: machineId, connectionId: selectedConnection?.id)
+    copiedDiagnostics = true
+    return text
+  }
+
+  public func toggleHistoryEvent(_ sequence: UInt64) {
+    selectedHistorySequence = selectedHistorySequence == sequence ? nil : sequence
+  }
+
+  /// Runs an explicit bounded connectivity check strictly for an eligible outgoing pairing on this phone.
+  public func checkConnectivity(_ server: NetworkMapServer) async {
+    guard server.canCheckConnectivity else { return }
+    checkError = nil
+    do {
+      try await device.checkConnectivity(server.remote)
+    } catch {
+      checkError = error.message
+    }
+  }
 }
 
-/// Native phone-centred network map with interactive graph, equivalent accessible list, and 3-detent bottom sheet
-/// with connection cards (Spec #1276 Phase 4, #1251, #1275, #1301).
+/// Native phone-centred network map with interactive graph, labelled Bonjour interface regions, equivalent
+/// accessible list, and 3-detent bottom sheet with connection cards, measurements, history, on-demand sensitive
+/// details, and redacted diagnostics copy (Spec #1276 Phase 4, #1251, #1252, #1275, #1301, #1302).
 public struct NetworkMapScreen: View {
   private static let collapsedDetent = PresentationDetent.height(165)
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var model: NetworkMapModel
   @State private var sheetPresented = true
@@ -284,8 +417,10 @@ public struct NetworkMapScreen: View {
         if newValue == .large {
           model.sheetLevel = .expanded
         } else if newValue == .medium {
+          model.hideDetails()
           model.sheetLevel = .half
         } else {
+          model.hideDetails()
           model.sheetLevel = .collapsed
         }
       })
@@ -296,6 +431,11 @@ public struct NetworkMapScreen: View {
       VStack(spacing: 0) {
         header
         if let snapshot = model.snapshot {
+          if let banner = snapshot.discoveryBanner, model.presentationMode == .graph {
+            denialBanner(banner)
+              .padding(.horizontal, 12)
+              .padding(.bottom, 6)
+          }
           if model.presentationMode == .list {
             machineList(snapshot)
           } else {
@@ -312,6 +452,19 @@ public struct NetworkMapScreen: View {
     .task {
       await model.follow { update in
         withAnimation(motion, update)
+      }
+    }
+    .onDisappear {
+      model.hideDetails()
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase != .active {
+        model.hideDetails()
+      }
+    }
+    .onChange(of: model.sheetLevel) { _, level in
+      if level != .expanded {
+        model.hideDetails()
       }
     }
     .onChange(of: model.focusHeadingTick) {
@@ -338,16 +491,19 @@ public struct NetworkMapScreen: View {
     }
   }
 
-  // MARK: Header
+  // MARK: Header & Denial Banner
 
   private var header: some View {
     let words = model.snapshot?.words ?? networkMapWords()
     return VStack(spacing: 0) {
       HStack {
-        Button("Close", systemImage: "xmark") { dismiss() }
-          .labelStyle(.iconOnly)
-          .frame(width: 44, height: 44)
-          .accessibilityIdentifier("map.close")
+        Button("Close", systemImage: "xmark") {
+          model.hideDetails()
+          dismiss()
+        }
+        .labelStyle(.iconOnly)
+        .frame(width: 44, height: 44)
+        .accessibilityIdentifier("map.close")
         Spacer()
         Text(verbatim: words.title)
           .font(.headline)
@@ -399,11 +555,49 @@ public struct NetworkMapScreen: View {
     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
   }
 
+  private func denialBanner(_ banner: NetworkMapDiscoveryBanner) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .top, spacing: 8) {
+        Image(systemName: "wifi.exclamationmark")
+          .foregroundStyle(.orange)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: banner.title)
+            .font(.subheadline.bold())
+          Text(verbatim: banner.message)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      Button(banner.settingsLabel) {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+          openURL(url)
+        }
+      }
+      .font(.footnote.weight(.semibold))
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .accessibilityIdentifier("map.discovery.openSettings")
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(10)
+    .background(.orange.opacity(0.12), in: .rect(cornerRadius: 12))
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(banner.accessibilityLabel)
+    .accessibilityIdentifier("map.discovery.denied")
+  }
+
   // MARK: Accessible list
 
   private func machineList(_ snapshot: NetworkMapSnapshot) -> some View {
     ScrollViewReader { proxy in
       List {
+        if let banner = snapshot.discoveryBanner {
+          Section {
+            denialBanner(banner)
+              .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+          }
+        }
+
         Button {
           model.selectMachine(snapshot.phone.id)
         } label: {
@@ -413,7 +607,7 @@ public struct NetworkMapScreen: View {
               Text(verbatim: snapshot.phone.summary).font(.subheadline).foregroundStyle(.secondary)
             }
             Spacer()
-            if model.selection.machineId == snapshot.phone.id {
+            if model.selection.discoveryGroupId == nil && model.selection.machineId == snapshot.phone.id {
               Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
             }
           }
@@ -422,7 +616,9 @@ public struct NetworkMapScreen: View {
         .buttonStyle(.plain)
         .id(snapshot.phone.id)
         .accessibilityLabel(snapshot.phone.accessibilityLabel)
-        .accessibilityAddTraits(model.selection.machineId == snapshot.phone.id ? .isSelected : [])
+        .accessibilityAddTraits(
+          model.selection.discoveryGroupId == nil && model.selection.machineId == snapshot.phone.id ? .isSelected : []
+        )
         .accessibilityIdentifier("map.list.phone")
 
         Section(snapshot.words.pairedServersHeading) {
@@ -432,7 +628,7 @@ public struct NetworkMapScreen: View {
               .accessibilityIdentifier("map.list.empty")
           } else {
             ForEach(snapshot.servers, id: \.id) { server in
-              let serverSelected = model.selection.machineId == server.id
+              let serverSelected = model.selection.discoveryGroupId == nil && model.selection.machineId == server.id
               Button {
                 model.selectMachine(server.id)
               } label: {
@@ -471,7 +667,14 @@ public struct NetworkMapScreen: View {
                         connSelected ? Color.indigo : Color.secondary.opacity(0.14),
                         in: .rect(cornerRadius: 6))
                     VStack(alignment: .leading, spacing: 2) {
-                      Text(verbatim: conn.routeLabel).font(.subheadline.weight(.medium))
+                      HStack(spacing: 6) {
+                        Text(verbatim: conn.routeLabel).font(.subheadline.weight(.medium))
+                        if let latency = conn.latencyBadge {
+                          Text(verbatim: latency)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                      }
                       Text(verbatim: conn.backupLabel).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -490,11 +693,66 @@ public struct NetworkMapScreen: View {
             }
           }
         }
+
+        // Matching Bonjour interface sections in List mode (#1275, #1302).
+        ForEach(snapshot.discoveryGroups, id: \.id) { group in
+          let groupSelected = model.selection.discoveryGroupId == group.id
+          Section(group.badge) {
+            Button {
+              model.selectDiscoveryGroup(group.id)
+            } label: {
+              HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(verbatim: group.observerLabel).font(.subheadline.weight(.medium))
+                  Text(verbatim: group.ageLabel).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if groupSelected {
+                  Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                }
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .id(group.id)
+            .accessibilityLabel(group.accessibilityLabel)
+            .accessibilityAddTraits(groupSelected ? .isSelected : [])
+            .accessibilityIdentifier("map.list.group.\(group.title)")
+
+            ForEach(group.members, id: \.serverId) { member in
+              Button {
+                model.selectMachine(member.serverId)
+              } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                  HStack {
+                    Text(verbatim: member.serverName).font(.subheadline)
+                    Spacer()
+                    Text(verbatim: member.ageLabel).font(.caption).foregroundStyle(.secondary)
+                  }
+                  if let pathNote = member.pathNote {
+                    Text(verbatim: pathNote)
+                      .font(.caption)
+                      .foregroundStyle(member.usesRelay ? .orange : .secondary)
+                  }
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel(member.accessibilityLabel)
+              .accessibilityIdentifier("map.list.group.\(group.title).\(member.serverName)")
+            }
+          }
+        }
       }
       .listStyle(.plain)
       .accessibilityIdentifier("map.list.view")
-      .onAppear { proxy.scrollTo(model.selection.machineId, anchor: .center) }
-      .onChange(of: model.selection.machineId) { proxy.scrollTo(model.selection.machineId, anchor: .center) }
+      .onAppear { proxy.scrollTo(model.selection.discoveryGroupId ?? model.selection.machineId, anchor: .center) }
+      .onChange(of: model.selection.machineId) {
+        proxy.scrollTo(model.selection.discoveryGroupId ?? model.selection.machineId, anchor: .center)
+      }
+      .onChange(of: model.selection.discoveryGroupId) {
+        proxy.scrollTo(model.selection.discoveryGroupId ?? model.selection.machineId, anchor: .center)
+      }
     }
   }
 
@@ -531,10 +789,38 @@ public struct NetworkMapScreen: View {
     return .zero
   }
 
+  private func regionRect(for group: NetworkMapDiscoveryGroup, in snapshot: NetworkMapSnapshot) -> CGRect? {
+    let points: [CGPoint] = group.memberIds.compactMap { memberId in
+      guard let index = snapshot.servers.firstIndex(where: { $0.id == memberId }) else { return nil }
+      return serverPosition(index: index, total: snapshot.servers.count)
+    }
+    guard let first = points.first else { return nil }
+    var minX = first.x
+    var maxX = first.x
+    var minY = first.y
+    var maxY = first.y
+    for pt in points.dropFirst() {
+      minX = min(minX, pt.x)
+      maxX = max(maxX, pt.x)
+      minY = min(minY, pt.y)
+      maxY = max(maxY, pt.y)
+    }
+    return CGRect(
+      x: minX - 72,
+      y: minY - 56,
+      width: (maxX - minX) + 144,
+      height: (maxY - minY) + 104)
+  }
+
   private func graph(_ snapshot: NetworkMapSnapshot) -> some View {
     GeometryReader { proxy in
       let center: CGFloat = 500
-      let focus = point(for: model.selection.machineId, in: snapshot)
+      let focus: CGPoint = {
+        if let group = model.selectedDiscoveryGroup, let rect = regionRect(for: group, in: snapshot) {
+          return CGPoint(x: rect.midX, y: rect.midY)
+        }
+        return point(for: model.selection.machineId, in: snapshot)
+      }()
       let origin = CGPoint(
         x: proxy.size.width / 2 + model.selection.pan.width + dragTranslation.width - focus.x * activeScale,
         y: proxy.size.height / 2 + model.selection.pan.height + dragTranslation.height - focus.y * activeScale)
@@ -553,6 +839,50 @@ public struct NetworkMapScreen: View {
         .accessibilityHidden(true)
 
         ZStack(alignment: .topLeading) {
+          // Labelled Bonjour receiving-interface regions (#1275, #1302).
+          ForEach(snapshot.discoveryGroups, id: \.id) { group in
+            if let rect = regionRect(for: group, in: snapshot) {
+              let selected = model.selection.discoveryGroupId == group.id
+              RoundedRectangle(cornerRadius: 22)
+                .fill(selected ? Color.teal.opacity(0.14) : Color.teal.opacity(0.07))
+                .overlay {
+                  RoundedRectangle(cornerRadius: 22)
+                    .stroke(
+                      selected ? Color.teal : Color.teal.opacity(0.45),
+                      style: StrokeStyle(lineWidth: selected ? 2 : 1.5, dash: [6, 4]))
+                }
+                .frame(width: rect.width, height: rect.height)
+                .position(x: center + rect.midX, y: center + rect.midY)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+              Button {
+                withAnimation(motion) {
+                  model.selectDiscoveryGroup(group.id)
+                }
+              } label: {
+                Label(group.badge, systemImage: "bonjour")
+                  .font(.caption.weight(.semibold))
+                  .padding(.horizontal, 10)
+                  .padding(.vertical, 5)
+                  .foregroundStyle(selected ? Color.white : Color.teal)
+                  .background(
+                    selected ? Color.teal : Color(uiColor: .secondarySystemGroupedBackground),
+                    in: Capsule()
+                  )
+                  .overlay {
+                    Capsule().stroke(Color.teal.opacity(0.6), lineWidth: 1)
+                  }
+              }
+              .buttonStyle(.plain)
+              .fixedSize()
+              .accessibilityLabel(group.accessibilityLabel)
+              .accessibilityAddTraits(selected ? .isSelected : [])
+              .accessibilityIdentifier("map.region.\(group.title)")
+              .position(x: center + rect.midX, y: center + rect.minY + 12)
+            }
+          }
+
           wires(snapshot, center: center)
 
           // Tappable connection wire pills for live and retained ended connections.
@@ -561,7 +891,9 @@ public struct NetworkMapScreen: View {
             ForEach(Array(server.connections.enumerated()), id: \.element.id) { connIndex, conn in
               let pillPoint = wireMidpoint(
                 from: .zero, to: target, laneIndex: connIndex, laneCount: server.connections.count)
-              let isSelected = model.selection.machineId == server.id && model.selection.connectionId == conn.id
+              let isSelected =
+                model.selection.discoveryGroupId == nil && model.selection.machineId == server.id
+                && model.selection.connectionId == conn.id
               Button {
                 withAnimation(motion) {
                   model.selectMachine(server.id, connectionId: conn.id)
@@ -715,12 +1047,14 @@ public struct NetworkMapScreen: View {
           let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
           drawWire(
             from: start, via: mid, to: end, dashed: server.edgeDashed, muted: false,
-            highlight: model.selection.machineId == server.id)
+            highlight: model.selection.discoveryGroupId == nil && model.selection.machineId == server.id)
         } else {
           for (connIndex, conn) in server.connections.enumerated() {
             let control = wireMidpoint(
               from: start, to: end, laneIndex: connIndex, laneCount: server.connections.count)
-            let isSelected = model.selection.machineId == server.id && model.selection.connectionId == conn.id
+            let isSelected =
+              model.selection.discoveryGroupId == nil && model.selection.machineId == server.id
+              && model.selection.connectionId == conn.id
             drawWire(
               from: start, via: control, to: end, dashed: conn.edgeDashed, muted: conn.edgeMuted,
               highlight: isSelected)
@@ -741,7 +1075,7 @@ public struct NetworkMapScreen: View {
     accessibilityLabel: String,
     identifier: String
   ) -> some View {
-    let selected = model.selection.machineId == id
+    let selected = model.selection.discoveryGroupId == nil && model.selection.machineId == id
     return Button {
       withAnimation(motion) {
         model.selectMachine(id)
@@ -808,7 +1142,9 @@ public struct NetworkMapScreen: View {
                 .accessibilityIdentifier("map.sheet.freshness")
             }
 
-            if let server = model.selectedServer {
+            if let group = model.selectedDiscoveryGroup {
+              discoveryGroupSheetContent(group, words: snapshot.words)
+            } else if let server = model.selectedServer {
               serverSheetContent(server, snapshot: snapshot)
             } else {
               phoneSheetContent(snapshot)
@@ -819,7 +1155,63 @@ public struct NetworkMapScreen: View {
           .padding(.bottom, 16)
         }
       }
-      .id(model.selection.machineId)
+      .id(model.selection.discoveryGroupId ?? model.selection.machineId)
+    }
+  }
+
+  @ViewBuilder
+  private func discoveryGroupSheetContent(_ group: NetworkMapDiscoveryGroup, words: NetworkMapWords) -> some View {
+    LabeledContent(words.discoveryObserverLabel, value: group.observerLabel)
+      .font(.subheadline)
+      .accessibilityIdentifier("map.group.observer")
+    LabeledContent(words.discoveryAgeLabel, value: group.ageLabel)
+      .font(.subheadline)
+      .accessibilityIdentifier("map.group.age")
+    VStack(alignment: .leading, spacing: 3) {
+      Text(verbatim: words.discoveryLimitsLabel)
+        .font(.subheadline.bold())
+      Text(verbatim: group.limitsNote)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("map.group.limits")
+    }
+
+    Divider()
+    Text(verbatim: words.discoveryMembersHeading)
+      .font(.headline)
+    ForEach(group.members, id: \.serverId) { member in
+      Button {
+        withAnimation(motion) { model.selectMachine(member.serverId) }
+      } label: {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: member.serverName).foregroundStyle(.primary)
+            Text(verbatim: member.ageLabel).font(.caption).foregroundStyle(.secondary)
+            if let pathNote = member.pathNote {
+              Text(verbatim: pathNote)
+                .font(.caption)
+                .foregroundStyle(member.usesRelay ? .orange : .secondary)
+            }
+          }
+          Spacer()
+          Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary)
+        }
+        .frame(minHeight: 38)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(member.accessibilityLabel)
+      .accessibilityIdentifier("map.group.member.\(member.serverName)")
+    }
+
+    if model.sheetLevel == .expanded, group.hasSensitiveDetails {
+      Divider()
+      sensitiveDetailsControls(words: words)
+    } else if model.sheetLevel == .half, group.hasSensitiveDetails {
+      Button(words.showEvidenceLabel) {
+        withAnimation(motion) { model.sheetLevel = .expanded }
+      }
+      .accessibilityIdentifier("map.showEvidence")
     }
   }
 
@@ -828,6 +1220,10 @@ public struct NetworkMapScreen: View {
     Text(verbatim: snapshot.phone.summary)
       .font(.headline)
       .accessibilityIdentifier("map.sheet.summary")
+
+    if let banner = snapshot.discoveryBanner {
+      denialBanner(banner)
+    }
 
     if model.sheetLevel == .expanded {
       Divider()
@@ -958,9 +1354,15 @@ public struct NetworkMapScreen: View {
               .font(.headline)
               .foregroundStyle(.primary)
             Spacer()
-            Text(verbatim: conn.workStateLabel)
-              .font(.caption)
-              .foregroundStyle(.secondary)
+            if let latency = conn.latencyBadge {
+              Text(verbatim: latency)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            } else {
+              Text(verbatim: conn.workStateLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
           }
           Text(verbatim: conn.backupLabel)
             .font(.subheadline)
@@ -1004,7 +1406,7 @@ public struct NetworkMapScreen: View {
     words: NetworkMapWords
   ) -> some View {
     Divider()
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 10) {
       Text(verbatim: words.localObservationsHeading)
         .font(.headline)
         .accessibilityIdentifier("map.evidence.heading")
@@ -1030,26 +1432,28 @@ public struct NetworkMapScreen: View {
           }
         }
 
+        // Permitted local measurements (#1252, #1302).
+        Text(verbatim: words.measurementsHeading)
+          .font(.subheadline.bold())
+          .padding(.top, 2)
+        LabeledContent(words.latencyLabel, value: conn.primaryLatencyLabel)
+          .font(.footnote)
+          .accessibilityIdentifier("map.evidence.latency")
+        LabeledContent(words.packetLossLabel, value: conn.primaryLossLabel)
+          .font(.footnote)
+          .accessibilityIdentifier("map.evidence.loss")
+        LabeledContent(words.trafficLabel, value: conn.trafficRateLabel)
+          .font(.footnote)
+          .accessibilityIdentifier("map.evidence.traffic")
+        Text(verbatim: words.trafficNote)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+
         if !conn.missingEvidence.isEmpty {
           ForEach(Array(conn.missingEvidence.enumerated()), id: \.offset) { _, missing in
             Text(verbatim: missing)
               .font(.footnote)
               .foregroundStyle(.orange)
-          }
-        }
-
-        Text(verbatim: words.recentChangesHeading)
-          .font(.subheadline.bold())
-          .padding(.top, 2)
-        if conn.recentChanges.isEmpty {
-          Text(verbatim: words.noRecentChangesMessage)
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        } else {
-          ForEach(Array(conn.recentChanges.enumerated()), id: \.offset) { _, line in
-            Text(verbatim: line)
-              .font(.footnote)
-              .foregroundStyle(.secondary)
           }
         }
       } else {
@@ -1058,6 +1462,50 @@ public struct NetworkMapScreen: View {
           .foregroundStyle(.secondary)
       }
 
+      // Recent changes timeline (#1252, #1281, #1302).
+      let events = connection?.historyEvents ?? server.historyEvents
+      Text(verbatim: words.recentChangesHeading)
+        .font(.subheadline.bold())
+        .padding(.top, 2)
+      if events.isEmpty {
+        Text(verbatim: words.noRecentChangesMessage)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      } else {
+        ForEach(events, id: \.sequence) { event in
+          VStack(alignment: .leading, spacing: 2) {
+            Button {
+              model.toggleHistoryEvent(event.sequence)
+            } label: {
+              HStack {
+                Text(verbatim: event.summary)
+                  .font(.footnote)
+                  .foregroundStyle(.primary)
+                  .multilineTextAlignment(.leading)
+                Spacer()
+                Image(
+                  systemName: model.selectedHistorySequence == event.sequence ? "chevron.up" : "chevron.down"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("map.history.\(event.sequence)")
+
+            if model.selectedHistorySequence == event.sequence {
+              Text(verbatim: event.explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+                .accessibilityIdentifier("map.history.explanation.\(event.sequence)")
+            }
+          }
+        }
+      }
+
+      // Access standing (separate from connectivity).
       LabeledContent(words.accessLabel, value: server.accessLabel)
         .font(.subheadline)
         .accessibilityIdentifier("map.evidence.access")
@@ -1067,17 +1515,29 @@ public struct NetworkMapScreen: View {
           .foregroundStyle(.orange)
       }
 
-      if !server.offeredWays.isEmpty {
-        Text(verbatim: words.offeredWaysHeading)
+      // Offered ways (redacted categories only by default).
+      Text(verbatim: words.offeredWaysHeading)
+        .font(.subheadline.bold())
+        .padding(.top, 2)
+      Text(verbatim: server.offeredWaysSummary)
+        .font(.footnote)
+        .accessibilityIdentifier("map.evidence.offeredWays")
+      Text(verbatim: words.offeredWaysNote)
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+
+      if !server.discoveryGroupLabels.isEmpty {
+        Text(verbatim: words.discoveryHeading)
           .font(.subheadline.bold())
           .padding(.top, 2)
-        ForEach(Array(server.offeredWays.enumerated()), id: \.offset) { _, way in
-          Text(verbatim: way)
-            .font(.footnote.monospaced())
+        ForEach(Array(server.discoveryGroupLabels.enumerated()), id: \.offset) { _, label in
+          Text(verbatim: label)
+            .font(.footnote)
             .foregroundStyle(.secondary)
         }
       }
 
+      // Attempts (separate from offered ways and explicit checks).
       Text(verbatim: words.attemptsHeading)
         .font(.subheadline.bold())
         .padding(.top, 2)
@@ -1092,16 +1552,130 @@ public struct NetworkMapScreen: View {
             .foregroundStyle(.secondary)
         }
       }
-      Text(verbatim: server.lastCheckSummary)
+
+      // Explicit connectivity check (outgoing pairings only; never turns a check into a live path).
+      Text(verbatim: words.explicitCheckHeading)
+        .font(.subheadline.bold())
+        .padding(.top, 2)
+      Text(verbatim: server.checkStandingLabel)
         .font(.footnote)
         .foregroundStyle(.secondary)
-      if let diagnostic = server.diagnosticNote {
-        Text(verbatim: diagnostic)
+        .accessibilityIdentifier("map.evidence.checkStanding")
+      if server.canCheckConnectivity {
+        Button(words.checkConnectivityLabel) {
+          Task { await model.checkConnectivity(server) }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(server.isCheckingConnectivity)
+        .accessibilityIdentifier("map.evidence.checkConnectivity")
+      }
+      if let checkError = model.checkError {
+        Text(verbatim: checkError)
           .font(.footnote)
           .foregroundStyle(.orange)
       }
+
+      if let recovery = server.recoveryNote {
+        Text(verbatim: words.recoveryHeading)
+          .font(.subheadline.bold())
+          .padding(.top, 2)
+        Text(verbatim: recovery)
+          .font(.footnote)
+          .foregroundStyle(.orange)
+      }
+
+      let limitations = connection?.evidenceLimitations ?? server.evidenceLimitations
+      if !limitations.isEmpty {
+        Text(verbatim: words.evidenceLimitationsHeading)
+          .font(.subheadline.bold())
+          .padding(.top, 2)
+        ForEach(Array(limitations.enumerated()), id: \.offset) { _, note in
+          Text(verbatim: note)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+
+      Divider()
+      // On-demand sensitive details reveal + strictly redacted diagnostics copy.
+      HStack(spacing: 10) {
+        if server.hasSensitiveDetails {
+          Button(model.revealedDetails == nil ? words.showNetworkDetailsLabel : words.hideNetworkDetailsLabel) {
+            withAnimation(motion) {
+              model.toggleDetails()
+            }
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .accessibilityIdentifier("map.evidence.toggleDetails")
+        }
+
+        Button(model.copiedDiagnostics ? words.copiedDiagnosticsLabel : words.copyDiagnosticsLabel) {
+          UIPasteboard.general.string = model.copyDiagnostics()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .accessibilityIdentifier("map.evidence.copyDiagnostics")
+      }
+
+      if let revealed = model.revealedDetails {
+        revealedDetailsBox(revealed, words: words)
+      }
     }
     Divider()
+  }
+
+  @ViewBuilder
+  private func sensitiveDetailsControls(words: NetworkMapWords) -> some View {
+    Button(model.revealedDetails == nil ? words.showNetworkDetailsLabel : words.hideNetworkDetailsLabel) {
+      withAnimation(motion) {
+        model.toggleDetails()
+      }
+    }
+    .buttonStyle(.bordered)
+    .controlSize(.small)
+    .accessibilityIdentifier("map.evidence.toggleDetails")
+
+    if let revealed = model.revealedDetails {
+      revealedDetailsBox(revealed, words: words)
+    }
+  }
+
+  private func revealedDetailsBox(
+    _ revealed: NetworkMapSensitiveDetails,
+    words: NetworkMapWords
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(verbatim: revealed.heading)
+        .font(.subheadline.bold())
+      if !revealed.offeredWays.isEmpty {
+        ForEach(Array(revealed.offeredWays.enumerated()), id: \.offset) { _, way in
+          Text(verbatim: way)
+            .font(.footnote.monospaced())
+            .foregroundStyle(.primary)
+        }
+      }
+      if !revealed.discoveryInterfaces.isEmpty {
+        Text(verbatim: words.discoveryInterfaceLabel)
+          .font(.caption.bold())
+          .foregroundStyle(.secondary)
+        ForEach(Array(revealed.discoveryInterfaces.enumerated()), id: \.offset) { _, iface in
+          Text(verbatim: iface)
+            .font(.footnote.monospaced())
+            .foregroundStyle(.primary)
+        }
+      }
+      if let empty = revealed.emptyMessage {
+        Text(verbatim: empty)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(10)
+    .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
+    .accessibilityIdentifier("map.evidence.revealedDetails")
   }
 
   private func callout(_ text: String, symbol: String) -> some View {

@@ -128,6 +128,8 @@
     public static let mapReplace = "com.jaketucker.shaman.fake.mapReplace"
     public static let mapWake = "com.jaketucker.shaman.fake.mapWake"
     public static let mapFresh = "com.jaketucker.shaman.fake.mapFresh"
+    public static let mapDenyLocalNetwork = "com.jaketucker.shaman.fake.mapDenyLocalNetwork"
+    public static let mapAllowLocalNetwork = "com.jaketucker.shaman.fake.mapAllowLocalNetwork"
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
     public static let relay = "https://relay.example.com"
@@ -153,6 +155,8 @@
     private struct FakeMapState: Sendable {
       var step: FakeMapStep = .start
       var freshness: NetworkMapFreshness = .fresh
+      var discoveryStanding: NetworkMapDiscoveryStanding = .active
+      var browseGeneration: UInt64 = 1
       var latest: NetworkMapSnapshot?
     }
     private let mapState = Mutex(FakeMapState())
@@ -357,6 +361,8 @@
           (Self.mapReplace, { $0.triggerNetworkMapReplacement() }),
           (Self.mapWake, { $0.triggerNetworkMapWake() }),
           (Self.mapFresh, { $0.triggerNetworkMapFresh() }),
+          (Self.mapDenyLocalNetwork, { $0.triggerNetworkMapLocalNetworkDenied() }),
+          (Self.mapAllowLocalNetwork, { $0.triggerNetworkMapLocalNetworkAllowed() }),
         ]
         for (name, action) in mapNotifications {
           var token: Int32 = 0
@@ -1041,11 +1047,19 @@
     public func networkMap() -> AsyncStream<NetworkMapSnapshot> {
       let current = mapState.withLock { state -> NetworkMapSnapshot in
         if let latest = state.latest { return latest }
-        let projected = projectNetworkMapLocked(step: state.step, freshness: state.freshness)
+        let projected = projectNetworkMapLocked(state: state)
         state.latest = projected
         return projected
       }
       return networkMapListeners.stream(now: current)
+    }
+
+    public func networkMapSensitiveDetails(_ targetId: String) -> NetworkMapSensitiveDetails? {
+      mapProjector.sensitiveDetails(targetId: targetId)
+    }
+
+    public func networkMapRedactedDiagnostics(machineId: String, connectionId: String?) -> String {
+      mapProjector.redactedDiagnostics(machineId: machineId, connectionId: connectionId)
     }
 
     public func triggerNetworkMapHandoff() {
@@ -1065,6 +1079,7 @@
     public func triggerNetworkMapWake() {
       updateNetworkMap { state in
         state.freshness = .refreshing
+        state.browseGeneration &+= 1
       }
     }
 
@@ -1074,19 +1089,36 @@
       }
     }
 
+    public func triggerNetworkMapLocalNetworkDenied() {
+      updateNetworkMap { state in
+        state.discoveryStanding = .denied
+        state.browseGeneration &+= 1
+      }
+    }
+
+    public func triggerNetworkMapLocalNetworkAllowed() {
+      updateNetworkMap { state in
+        state.discoveryStanding = .active
+      }
+    }
+
     private func updateNetworkMap(_ mutate: (inout FakeMapState) -> Void) {
       let snapshot = mapState.withLock { state -> NetworkMapSnapshot in
         mutate(&state)
-        let projected = projectNetworkMapLocked(step: state.step, freshness: state.freshness)
+        let projected = projectNetworkMapLocked(state: state)
         state.latest = projected
         return projected
       }
       networkMapListeners.tell(snapshot)
     }
 
-    private func projectNetworkMapLocked(step: FakeMapStep, freshness: NetworkMapFreshness) -> NetworkMapSnapshot {
+    private func projectNetworkMapLocked(state: FakeMapState) -> NetworkMapSnapshot {
+      let step = state.step
+      let freshness = state.freshness
       let rows = currentServers().remotes
       let unreachableMap = unreachable.withLock { $0 }
+      let checking = checkingRemotes.withLock { $0 }
+      let checked = checkedRemotes.withLock { $0 }
       let serverObs: [NetworkMapServerObservation] = rows.map { row in
         let isUnreachable = unreachableMap[row.name] != nil
         let isPaused = row.access?.lowercased().contains("paused") == true
@@ -1096,6 +1128,10 @@
           case .updateServer: "Update Shaman on \(row.name)"
           default: nil
           }
+        let isChecking = checking.contains(row.remote)
+        let wasChecked = checked.contains(row.remote)
+        let checkOutcome: NetworkMapCheckOutcome? =
+          wasChecked ? (isUnreachable ? .unavailable : .reachable) : nil
         return NetworkMapServerObservation(
           fingerprint: row.fingerprint,
           name: row.name,
@@ -1105,14 +1141,20 @@
           needsUpdateNote: needsUpdateNote,
           offeredWays: row.ways.map(\.address),
           attempts: row.connection.attempts,
-          lastCheckAgeMs: nil,
+          isChecking: isChecking,
+          lastCheckOutcome: checkOutcome,
+          lastCheckAgeMs: wasChecked ? 0 : nil,
           diagnosticNote: row.connection.diagnosticNote)
       }
 
       var connections: [NetworkMapConnectionObservation] = []
+      var discoveryGroups: [NetworkMapDiscoveryGroupInput] = []
       if scenario == .networkMap {
+        var wifiMembers: [NetworkMapDiscoveryMemberInput] = []
+        var ethernetMembers: [NetworkMapDiscoveryMemberInput] = []
         for row in rows {
           if row.name == "Studio" {
+            wifiMembers.append(NetworkMapDiscoveryMemberInput(fingerprint: row.fingerprint, ageMs: 4_000))
             switch step {
             case .start:
               connections.append(
@@ -1124,6 +1166,14 @@
                   primaryLocalCarrier: nil,
                   primaryRemoteCarrier: nil,
                   primaryResponseAgeMs: 1_000,
+                  primaryLatencyMs: 14,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  primaryLossSentPackets: 120,
+                  primaryLossLostPackets: 0,
+                  trafficSendBytesPerSec: 2_400,
+                  trafficRecvBytesPerSec: 1_800,
+                  trafficAwaiting: false,
                   backups: [
                     NetworkMapBackupObservation(
                       pathId: "path-relay-a",
@@ -1132,7 +1182,9 @@
                       remoteCarrier: nil,
                       ready: true,
                       awaitingValidation: false,
-                      lastValidationAgeMs: 3_000)
+                      lastValidationAgeMs: 3_000,
+                      latencyMs: 38,
+                      latencyAgeMs: 3_000)
                   ],
                   backupEvidenceComplete: true,
                   carryingWork: true,
@@ -1148,6 +1200,14 @@
                   primaryLocalCarrier: .udp,
                   primaryRemoteCarrier: nil,
                   primaryResponseAgeMs: 1_000,
+                  primaryLatencyMs: 38,
+                  primaryLatencyAgeMs: 2_000,
+                  primaryLatencyAwaiting: false,
+                  primaryLossSentPackets: 140,
+                  primaryLossLostPackets: 1,
+                  trafficSendBytesPerSec: 1_900,
+                  trafficRecvBytesPerSec: 2_100,
+                  trafficAwaiting: false,
                   backups: [],
                   backupEvidenceComplete: true,
                   carryingWork: true,
@@ -1163,6 +1223,14 @@
                   primaryLocalCarrier: .webSocket,
                   primaryRemoteCarrier: nil,
                   primaryResponseAgeMs: 1_000,
+                  primaryLatencyMs: nil,
+                  primaryLatencyAgeMs: nil,
+                  primaryLatencyAwaiting: false,
+                  primaryLossSentPackets: nil,
+                  primaryLossLostPackets: nil,
+                  trafficSendBytesPerSec: 800,
+                  trafficRecvBytesPerSec: 1_100,
+                  trafficAwaiting: false,
                   backups: [],
                   backupEvidenceComplete: true,
                   carryingWork: true,
@@ -1178,12 +1246,21 @@
                 primaryLocalCarrier: nil,
                 primaryRemoteCarrier: nil,
                 primaryResponseAgeMs: 2_000,
+                primaryLatencyMs: nil,
+                primaryLatencyAgeMs: nil,
+                primaryLatencyAwaiting: false,
+                primaryLossSentPackets: nil,
+                primaryLossLostPackets: nil,
+                trafficSendBytesPerSec: 400,
+                trafficRecvBytesPerSec: 900,
+                trafficAwaiting: false,
                 backups: [],
                 backupEvidenceComplete: true,
                 carryingWork: true,
                 draining: false,
                 replacementOf: nil))
-          } else if row.name == "laptop" || row.name == "homelab" {
+          } else if row.name == "laptop" {
+            wifiMembers.append(NetworkMapDiscoveryMemberInput(fingerprint: row.fingerprint, ageMs: 9_000))
             connections.append(
               NetworkMapConnectionObservation(
                 connectionId: "conn-\(row.name)",
@@ -1193,6 +1270,38 @@
                 primaryLocalCarrier: nil,
                 primaryRemoteCarrier: nil,
                 primaryResponseAgeMs: 2_000,
+                primaryLatencyMs: 8,
+                primaryLatencyAgeMs: 42_000,
+                primaryLatencyAwaiting: false,
+                primaryLossSentPackets: 50,
+                primaryLossLostPackets: 0,
+                trafficSendBytesPerSec: 120,
+                trafficRecvBytesPerSec: 80,
+                trafficAwaiting: false,
+                backups: [],
+                backupEvidenceComplete: true,
+                carryingWork: false,
+                draining: false,
+                replacementOf: nil))
+          } else if row.name == "homelab" {
+            ethernetMembers.append(NetworkMapDiscoveryMemberInput(fingerprint: row.fingerprint, ageMs: 6_000))
+            connections.append(
+              NetworkMapConnectionObservation(
+                connectionId: "conn-\(row.name)",
+                peerFingerprint: row.fingerprint,
+                primaryPathId: "path-\(row.name)",
+                primaryKind: .directQuic,
+                primaryLocalCarrier: nil,
+                primaryRemoteCarrier: nil,
+                primaryResponseAgeMs: 2_000,
+                primaryLatencyMs: nil,
+                primaryLatencyAgeMs: nil,
+                primaryLatencyAwaiting: true,
+                primaryLossSentPackets: nil,
+                primaryLossLostPackets: nil,
+                trafficSendBytesPerSec: nil,
+                trafficRecvBytesPerSec: nil,
+                trafficAwaiting: true,
                 backups: [],
                 backupEvidenceComplete: true,
                 carryingWork: false,
@@ -1200,6 +1309,26 @@
                 replacementOf: nil))
           }
           // scratch has no open connection: stays an idle outgoing pairing.
+        }
+        if !wifiMembers.isEmpty {
+          discoveryGroups.append(
+            NetworkMapDiscoveryGroupInput(
+              interfaceIndex: 4,
+              interfaceName: "en0",
+              interfaceDescription: "Wi-Fi",
+              browseGeneration: state.browseGeneration,
+              freshestAgeMs: 4_000,
+              members: wifiMembers))
+        }
+        if !ethernetMembers.isEmpty {
+          discoveryGroups.append(
+            NetworkMapDiscoveryGroupInput(
+              interfaceIndex: 9,
+              interfaceName: "en5",
+              interfaceDescription: "Ethernet",
+              browseGeneration: state.browseGeneration,
+              freshestAgeMs: 6_000,
+              members: ethernetMembers))
         }
       } else {
         for row in rows where unreachableMap[row.name] == nil && behind[row.name] == nil && row.name != "scratch" {
@@ -1212,6 +1341,14 @@
               primaryLocalCarrier: nil,
               primaryRemoteCarrier: nil,
               primaryResponseAgeMs: 2_000,
+              primaryLatencyMs: 12,
+              primaryLatencyAgeMs: 1_000,
+              primaryLatencyAwaiting: false,
+              primaryLossSentPackets: 110,
+              primaryLossLostPackets: 0,
+              trafficSendBytesPerSec: 500,
+              trafficRecvBytesPerSec: 600,
+              trafficAwaiting: false,
               backups: [],
               backupEvidenceComplete: true,
               carryingWork: row.connection.selectedWorkPath != nil,
@@ -1220,7 +1357,13 @@
         }
       }
 
-      return mapProjector.project(servers: serverObs, connections: connections, freshness: freshness)
+      let discovery = NetworkMapDiscoveryObservation(
+        standing: scenario == .networkMap ? state.discoveryStanding : .idle,
+        browseGeneration: state.browseGeneration,
+        groups: discoveryGroups)
+
+      return mapProjector.project(
+        servers: serverObs, connections: connections, discovery: discovery, freshness: freshness)
     }
 
     public func traversalDiagnosticsCopy() -> String {
@@ -1228,24 +1371,29 @@
     }
 
     public func checkConnectivity(_ remote: String) async throws(ActError) {
-      let exists = held.withLock { $0.contains { $0.remote == remote } }
-      guard exists else {
+      let matched = held.withLock {
+        $0.first { $0.remote == remote || $0.fingerprint == remote || $0.name == remote }
+      }
+      guard let matched else {
         throw .Gone(message: "This phone is no longer paired with that server")
       }
-      let started = checkingRemotes.withLock { $0.insert(remote).inserted }
+      let key = matched.remote
+      let started = checkingRemotes.withLock { $0.insert(key).inserted }
       guard started else {
         // Coalesce concurrent checks while one is already running.
-        while checkingRemotes.withLock({ $0.contains(remote) }) {
+        while checkingRemotes.withLock({ $0.contains(key) }) {
           try? await Task.sleep(for: .milliseconds(10))
         }
         return
       }
       _ = connectivityCheckCount.add(1, ordering: .relaxed)
       tellServers()
+      updateNetworkMap { _ in }
       try? await Task.sleep(for: .milliseconds(40))
-      checkingRemotes.withLock { _ = $0.remove(remote) }
-      checkedRemotes.withLock { _ = $0.insert(remote) }
+      checkingRemotes.withLock { _ = $0.remove(key) }
+      checkedRemotes.withLock { _ = $0.insert(key) }
       tellServers()
+      updateNetworkMap { _ in }
     }
 
     /// The Servers and Relays sections as the core would show them: a Remote reached through the relay with that way
