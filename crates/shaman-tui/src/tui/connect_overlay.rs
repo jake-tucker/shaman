@@ -87,7 +87,7 @@ pub(super) struct ConnectOverlay {
     refusal_window: ListWindow,
     /// The login a redemption waited on that the reader left while it was
     /// under way, at the Relay its first names, by its code.
-    left_login: Option<(String, String)>,
+    left_login: Option<(String, uuid::Uuid)>,
     /// The Relay a login the reader left came to stand at since, for Invite
     /// entry and the Remote's details to say the Invite now pairs.
     logged_in_at: Option<String>,
@@ -530,7 +530,7 @@ impl ConnectOverlay {
     /// under way, which goes on at the Server all the same.
     fn leave_login(&mut self) {
         if let Some((relay, login)) = self.awaited_login() {
-            self.left_login = Some((relay.to_owned(), login.user_code.clone()));
+            self.left_login = Some((relay.to_owned(), login.attempt));
         }
     }
 
@@ -1392,7 +1392,7 @@ impl ConnectOverlay {
         }
         if !self
             .awaited_login()
-            .is_some_and(|(relay, shown)| relay == address && shown.user_code == login.user_code)
+            .is_some_and(|(relay, shown)| relay == address && shown.attempt == login.attempt)
         {
             return None;
         }
@@ -1417,8 +1417,8 @@ impl ConnectOverlay {
         let shown = self
             .awaited_login()
             .filter(|(relay, _)| *relay == address)
-            .map(|(_, shown)| shown.user_code.clone())?;
-        let replaced = (shown != login.user_code)
+            .map(|(_, shown)| shown.attempt)?;
+        let replaced = (shown != login.attempt)
             .then(|| format!("Another login begun at {address} replaced this one. "));
         self.login_over(address, login, replaced)
     }
@@ -1451,7 +1451,7 @@ impl ConnectOverlay {
         let left = self
             .left_login
             .as_ref()
-            .is_some_and(|(relay, code)| relay == address && *code == login.user_code);
+            .is_some_and(|(relay, code)| relay == address && *code == login.attempt);
         if !left {
             return false;
         }
@@ -1554,14 +1554,18 @@ impl ConnectOverlay {
 
     /// The address the login a redemption waits on has its reader visit.
     pub(super) fn copy_login_address(&self) -> Option<String> {
-        self.awaited_login()
-            .map(|(_, login)| login.verification_uri.clone())
+        self.awaited_login().and_then(|(_, login)| {
+            login
+                .instructions
+                .as_ref()
+                .map(|i| i.verification_uri.clone())
+        })
     }
 
     /// The code the login a redemption waits on has its reader enter.
     pub(super) fn copy_login_code(&self) -> Option<String> {
         self.awaited_login()
-            .map(|(_, login)| login.user_code.clone())
+            .and_then(|(_, login)| login.instructions.as_ref().map(|i| i.user_code.clone()))
     }
 
     /// The Relay a redemption waits on a login at, and where that login

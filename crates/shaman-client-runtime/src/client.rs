@@ -34,12 +34,6 @@ pub trait Client: Send + 'static {
     /// What the Client turns an image's bytes into to draw.
     type Drawable: Send + 'static;
 
-    /// Local access effects use a fresh reply channel per attachment.
-    /// A detached client cannot dispatch them.
-    fn access_request(_request: &Self::Request) -> bool {
-        false
-    }
-
     /// Stop private followers tied to the departing attachment.
     fn access_detached(&mut self) {}
 
@@ -79,6 +73,8 @@ pub struct OwnRequestContext<'a, A> {
     pub whereabouts: &'a Whereabouts,
     refusals: &'a Refusals,
     answers: &'a UnboundedSender<A>,
+    access_answers: &'a UnboundedSender<A>,
+    server_run: Option<uuid::Uuid>,
 }
 
 impl<'a, A> OwnRequestContext<'a, A> {
@@ -87,18 +83,34 @@ impl<'a, A> OwnRequestContext<'a, A> {
         whereabouts: &'a Whereabouts,
         refusals: &'a Refusals,
         answers: &'a UnboundedSender<A>,
+        access_answers: &'a UnboundedSender<A>,
+        server_run: Option<uuid::Uuid>,
     ) -> Self {
         Self {
             managed,
             whereabouts,
             refusals,
             answers,
+            access_answers,
+            server_run,
         }
     }
 
     /// How what a Remote refuses of the request is said, whenever it answers.
     pub fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    /// Commands cannot cross to a newer run while the lifecycle stream catches up.
+    pub fn access_commands(&self) -> shaman_managed_client::Administration {
+        self.managed.attached_administration(self.server_run)
+    }
+
+    /// A private reply path for this client run and server attachment.
+    /// Its receiver is retired on disconnect, even for a reconnect to
+    /// the same run. Within it the typed answer identifies workflow and request.
+    pub fn access_answers(&self) -> UnboundedSender<A> {
+        self.access_answers.clone()
     }
 
     /// Where an answer to the request is sent, to be handed out as

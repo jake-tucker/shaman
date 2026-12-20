@@ -62,7 +62,7 @@ fn row<'a>(rows: &'a [String], needle: &str) -> &'a str {
 /// beneath the field, which still comes first: pasting is how that reader pairs.
 #[test]
 fn pair_with_no_relay_points_to_one_beneath_the_invite_field() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[]);
     let rows = rendered_application_rows_at(&application, 100, 30);
@@ -73,7 +73,7 @@ fn pair_with_no_relay_points_to_one_beneath_the_invite_field() {
     assert!(rows[pointer].contains("short code"), "{rows:#?}");
 
     // Holding one, the list says what there is to say.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &["https://relay.example.com"]);
     let shown = rendered_application_rows_at(&application, 100, 30).join("\n");
@@ -155,7 +155,7 @@ fn the_three() -> Vec<RelayMachine> {
 }
 
 fn showing_the_three() -> (Application, ConnectRequest) {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     answered(&mut application, asked, RELAY, listed(the_three()));
@@ -194,7 +194,7 @@ fn pair_opens_on_the_machines_found_each_saying_how_it_stands() {
 
 #[test]
 fn a_relays_machines_land_while_another_is_still_asked() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY, OTHER]);
     let rows = shown(&application);
@@ -224,7 +224,7 @@ fn a_relays_machines_land_while_another_is_still_asked() {
 
 #[test]
 fn where_nothing_is_found_pasting_an_invite_is_the_first_thing_shown_and_each_relay_says_why() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(
         &mut application,
@@ -279,7 +279,7 @@ fn where_nothing_is_found_pasting_an_invite_is_the_first_thing_shown_and_each_re
 
 #[test]
 fn with_no_relay_held_pair_is_invite_entry_as_it_ever_was() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[]);
     let rows = shown(&application);
@@ -290,7 +290,7 @@ fn with_no_relay_held_pair_is_invite_entry_as_it_ever_was() {
 
 #[test]
 fn a_relay_listing_no_other_machine_says_so() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     answered(&mut application, asked, RELAY, listed(Vec::new()));
@@ -304,7 +304,7 @@ fn a_relay_listing_no_other_machine_says_so() {
 
 #[test]
 fn a_relay_cutting_its_list_short_says_so_in_its_group() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     answered(
@@ -327,7 +327,7 @@ fn a_relay_cutting_its_list_short_says_so_in_its_group() {
 /// answer moves it or the keys.
 #[test]
 fn an_invite_pasted_before_the_machines_land_stays_and_the_keys_stay_with_it() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     paste(&mut application, INVITE);
 
@@ -358,7 +358,7 @@ fn an_invite_pasted_before_the_machines_land_stays_and_the_keys_stay_with_it() {
 
 #[test]
 fn an_invite_typed_before_the_machines_land_stays_as_well() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     type_terminal_text(&mut application, "shaman-v2");
     relays_known(&mut application, asked, &[RELAY]);
@@ -412,7 +412,7 @@ fn tab_moves_to_the_invite_and_back() {
 
 #[test]
 fn an_answer_landing_keeps_focus_on_the_machine_the_reader_chose() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY, OTHER]);
     answered(&mut application, asked, OTHER, listed(the_three()));
@@ -436,7 +436,7 @@ fn an_answer_landing_keeps_focus_on_the_machine_the_reader_chose() {
 
 #[test]
 fn answers_from_before_closing_and_opening_again_land_nowhere() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let first = open_pair(&mut application);
     relays_known(&mut application, first, &[RELAY]);
     press(&mut application, KeyCode::Esc);
@@ -491,7 +491,7 @@ fn looking_again_asks_afresh_and_answers_to_the_asking_before_land_nowhere() {
 /// asked has yet to be answered, each Relay would only be asked over it.
 #[test]
 fn looking_again_is_ignored_while_answers_are_awaited() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let look_again = |application: &mut Application| {
         press_with(application, KeyCode::Char('r'), KeyModifiers::CONTROL)
     };
@@ -574,7 +574,7 @@ fn choosing_a_machine_forms_no_pairing_and_says_what_to_do_there() {
 /// choosing it still reaches nothing.
 #[test]
 fn a_row_whose_listed_key_is_not_the_machines_is_only_a_mislabelled_row() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     answered(
@@ -601,7 +601,7 @@ fn a_row_whose_listed_key_is_not_the_machines_is_only_a_mislabelled_row() {
 
 #[test]
 fn a_key_two_relays_list_is_one_row_naming_both() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY, OTHER]);
     answered(
@@ -652,7 +652,7 @@ fn a_key_two_relays_list_is_one_row_naming_both() {
 
 #[test]
 fn rows_sharing_a_hostname_show_the_first_characters_of_each_fingerprint() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     answered(
@@ -679,7 +679,7 @@ fn rows_sharing_a_hostname_show_the_first_characters_of_each_fingerprint() {
 
 #[test]
 fn names_too_long_or_too_wide_for_the_box_are_cut_within_it_and_stay_told_apart() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     let wide = "語".repeat(64);
@@ -705,7 +705,7 @@ fn names_too_long_or_too_wide_for_the_box_are_cut_within_it_and_stay_told_apart(
 
 #[test]
 fn more_machines_than_the_box_holds_are_walked_with_focus_in_view() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     let fingerprints: Vec<String> = (0..40)
@@ -743,7 +743,7 @@ fn more_machines_than_the_box_holds_are_walked_with_focus_in_view() {
 /// the reader already put there.
 #[test]
 fn a_remote_listing_that_fails_late_keeps_an_invite_already_pasted() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/pair");
     press(&mut application, KeyCode::Enter);
     paste(&mut application, INVITE);
@@ -791,7 +791,7 @@ fn a_refused_preview_returns_to_the_invite_with_the_machines_beside_it() {
 /// answer landing behind them moves nothing.
 #[test]
 fn an_answer_landing_behind_an_invites_preview_moves_nothing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let asked = open_pair(&mut application);
     paste(&mut application, INVITE);
     let request = match press(&mut application, KeyCode::Enter) {
@@ -819,7 +819,7 @@ fn an_answer_landing_behind_an_invites_preview_moves_nothing() {
 
 #[test]
 fn pairing_another_from_the_picker_looks_for_machines_as_pair_does() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application

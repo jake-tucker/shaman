@@ -46,11 +46,26 @@ use crate::provider_refusal::{decode_empty_provider_response, decode_provider_re
 #[derive(Clone)]
 pub struct Administration {
     http: reqwest::Client,
-    descriptor: watch::Receiver<RuntimeDescriptor>,
+    descriptor: Option<watch::Receiver<RuntimeDescriptor>>,
 }
 
 impl Administration {
     pub fn new(http: reqwest::Client, descriptor: watch::Receiver<RuntimeDescriptor>) -> Self {
+        Self {
+            http,
+            descriptor: Some(descriptor),
+        }
+    }
+
+    /// Access operations must fail locally if the descriptor already belongs
+    /// to a different run. An ordinary failure also releases the caller's UI.
+    pub(crate) fn for_run(
+        http: reqwest::Client,
+        descriptor: RuntimeDescriptor,
+        run: Option<uuid::Uuid>,
+    ) -> Self {
+        let descriptor =
+            (Some(descriptor.identity.instance_id) == run).then(|| watch::channel(descriptor).1);
         Self { http, descriptor }
     }
 
@@ -1174,7 +1189,12 @@ impl Administration {
         query: Option<&(impl Serialize + ?Sized)>,
         body: Option<&(impl Serialize + ?Sized)>,
     ) -> Result<TransportResponse> {
-        let descriptor = self.descriptor.borrow().clone();
+        let descriptor = self
+            .descriptor
+            .as_ref()
+            .context("The local server connection changed")?
+            .borrow()
+            .clone();
         let url = local_url(&descriptor.base_url, segments)?;
         let request = self
             .http

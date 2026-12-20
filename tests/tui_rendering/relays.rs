@@ -39,7 +39,7 @@ const SERVER: uuid::Uuid = uuid::Uuid::from_u128(7);
 
 #[test]
 fn relay_opens_the_list_of_the_servers_relays_with_each_ones_state() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
 
     type_terminal_text(&mut application, "/relay");
     let completion = rendered_application_rows(&application).join("\n");
@@ -113,7 +113,7 @@ fn relay_opens_the_list_of_the_servers_relays_with_each_ones_state() {
 
 #[test]
 fn a_listing_that_fails_says_why_in_place_of_the_relays() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let listing = open(&mut application);
     application
         .handle_event(ApplicationEvent::RelayListingFailed {
@@ -136,7 +136,7 @@ fn a_listing_that_fails_says_why_in_place_of_the_relays() {
 
 #[test]
 fn a_relay_added_after_a_failed_listing_is_listed_afresh() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let listing = open(&mut application);
     application
         .handle_event(ApplicationEvent::RelayListingFailed {
@@ -289,7 +289,7 @@ fn a_listing_asked_for_before_a_relay_was_added_or_removed_does_not_undo_it() {
 
 #[test]
 fn a_listing_asked_for_earlier_lands_nowhere() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let earlier = open(&mut application);
     press(&mut application, KeyCode::Esc);
     let later = open(&mut application);
@@ -740,7 +740,7 @@ fn a_late_beginning_lands_nowhere() {
 #[test]
 fn a_login_outlives_the_client_and_reopening_shows_where_it_stands() {
     // A fresh Client, as after closing the one that began these logins.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let listing = open(&mut application);
     let follower = followed_at(
         list(
@@ -904,7 +904,7 @@ fn a_follower_left_behind_by_a_later_login_is_replaced_and_its_late_answer_disca
 
 #[test]
 fn a_login_begun_elsewhere_replaces_the_follower_of_the_one_it_supersedes() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let listing = open(&mut application);
     let earlier = followed_at(
         list(
@@ -1285,7 +1285,7 @@ fn opening_adding_logging_in_and_removing_are_each_a_semantic_command() {
     }
 
     // Invoked by no key at all, as a plugin or the pointer would.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let ApplicationTransition::ListRelays(listing) =
         invoke(&mut application, SemanticCommandId::RelayOpen)
     else {
@@ -1354,7 +1354,7 @@ fn open(application: &mut Application) -> RelayRequest {
 
 /// Opens `/relay` and lists `relays` there.
 fn open_on(relays: Vec<Relay>) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let request = open(&mut application);
     list(&mut application, request, relays);
     application
@@ -1573,8 +1573,11 @@ fn octocat() -> RelayAccount {
 
 fn pending() -> RelayLogin {
     RelayLogin {
-        verification_uri: VISIT.to_owned(),
-        user_code: CODE.to_owned(),
+        attempt: uuid::Uuid::from_u128(1),
+        instructions: Some(shaman_protocol::RelayLoginInstructions {
+            verification_uri: VISIT.to_owned(),
+            user_code: CODE.to_owned(),
+        }),
         outcome: RelayLoginOutcome::Pending,
     }
 }
@@ -1582,7 +1585,11 @@ fn pending() -> RelayLogin {
 /// A login begun after [`pending`]'s, with a code of its own.
 fn later_login() -> RelayLogin {
     RelayLogin {
-        user_code: LATER_CODE.to_owned(),
+        attempt: uuid::Uuid::from_u128(2),
+        instructions: Some(shaman_protocol::RelayLoginInstructions {
+            verification_uri: VISIT.to_owned(),
+            user_code: LATER_CODE.to_owned(),
+        }),
         ..pending()
     }
 }
@@ -1598,5 +1605,69 @@ fn not_admitted() -> RelayLoginOutcome {
     RelayLoginOutcome::Refused {
         reason: RelayLoginRefusal::NotAdmitted,
         message: "the relay does not admit this account".to_owned(),
+    }
+}
+
+#[test]
+fn public_progress_closes_the_private_login_and_retires_its_follower() {
+    let mut application = open_on(vec![relay(COMPANY)]);
+    let follower = log_in(&mut application, COMPANY, pending());
+    assert!(prose(&application).contains(CODE));
+    let progress = RelayListing {
+        instance: SERVER,
+        revision: LISTED + 1,
+        relays: vec![logged_in_by(COMPANY, done(pending()))],
+    }
+    .public_progress();
+    let json = serde_json::to_string(&progress).unwrap();
+    assert!(!json.contains(CODE) && !json.contains(VISIT));
+    application
+        .handle_event(ApplicationEvent::Managed(
+            shaman::managed_client::ManagedEvent::Relays(progress),
+        ))
+        .unwrap();
+    let screen = prose(&application);
+    assert!(
+        !screen.contains(CODE) && !screen.contains(VISIT),
+        "{screen}"
+    );
+    assert!(matches!(
+        settle(&mut application, follower, done(pending())),
+        ApplicationTransition::Continue
+    ));
+}
+
+#[test]
+fn losing_local_access_hides_the_login_and_blocks_reopening() {
+    use shaman::managed_client::{ManagedEvent, RecoveryStatus};
+    for event in [
+        ManagedEvent::Recovering(RecoveryStatus {
+            attempt: 1,
+            retry_in: Duration::from_millis(1),
+            unreachable: None,
+        }),
+        ManagedEvent::ServerShutdown(shaman_protocol::ServerShutdown {
+            instance_id: SERVER,
+            reason: shaman_protocol::ShutdownReason::Replacement,
+        }),
+    ] {
+        let mut application = open_on(vec![relay(COMPANY)]);
+        log_in(&mut application, COMPANY, pending());
+        assert!(prose(&application).contains(CODE));
+        application
+            .handle_event(ApplicationEvent::Managed(event))
+            .unwrap();
+        assert!(!prose(&application).contains(CODE));
+        for command in [
+            SemanticCommandId::RelayOpen,
+            SemanticCommandId::ServeOpen,
+            SemanticCommandId::ConnectOpen,
+            SemanticCommandId::PairOpen,
+        ] {
+            assert!(matches!(
+                invoke(&mut application, command),
+                ApplicationTransition::Continue
+            ));
+        }
     }
 }

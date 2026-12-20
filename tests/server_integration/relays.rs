@@ -464,7 +464,11 @@ impl TestServer {
             .begin_relay_login(&address)
             .await
             .expect("begin a login at the Relay");
-        relay.approve(&login.user_code, subject, username);
+        relay.approve(
+            &login.instructions.as_ref().unwrap().user_code,
+            subject,
+            username,
+        );
         self.client
             .follow_relay_login(&address)
             .await
@@ -587,14 +591,17 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
         .begin_relay_login(&address)
         .await
         .expect("begin a login at the Relay");
-    assert_eq!(login.verification_uri, SCRIPTED_VERIFICATION_URI);
-    assert!(!login.user_code.is_empty());
+    assert_eq!(
+        login.instructions.as_ref().unwrap().verification_uri,
+        SCRIPTED_VERIFICATION_URI
+    );
+    assert!(!login.instructions.as_ref().unwrap().user_code.is_empty());
     assert_eq!(login.outcome, RelayLoginOutcome::Pending);
     assert_eq!(
         server.relay(&address).await.unwrap().login,
         Some(shaman::protocol::RelayLogin {
-            user_code: String::new(),
-            verification_uri: String::new(),
+            attempt: login.attempt,
+            instructions: None,
             outcome: RelayLoginOutcome::Pending,
         }),
         "a listing shares progress without the login instructions"
@@ -604,7 +611,11 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
         "nothing is recorded before the user logs in"
     );
 
-    relay.approve(&login.user_code, "583231", "octocat");
+    relay.approve(
+        &login.instructions.as_ref().unwrap().user_code,
+        "583231",
+        "octocat",
+    );
     let done = server
         .client
         .follow_relay_login(&address)
@@ -621,8 +632,7 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
     assert_eq!(listed.account, Some(account("octocat")));
     let progress = listed.login.unwrap();
     assert_eq!(progress.outcome, done.outcome);
-    assert!(progress.user_code.is_empty());
-    assert!(progress.verification_uri.is_empty());
+    assert!(progress.instructions.is_none());
 
     let accounts = relay.running().store().accounts().await.unwrap();
     assert_eq!(accounts.len(), 1);
@@ -656,7 +666,11 @@ async fn a_login_the_identity_provider_refuses_forms_no_login_and_says_why() {
     server.client.add_relay(address.clone()).await.unwrap();
 
     let login = server.client.begin_relay_login(&address).await.unwrap();
-    assert!(relay.provider.deny(&login.user_code));
+    assert!(
+        relay
+            .provider
+            .deny(&login.instructions.as_ref().unwrap().user_code)
+    );
     let refused = server.client.follow_relay_login(&address).await.unwrap();
     let RelayLoginOutcome::Refused { reason, message } = refused.outcome else {
         panic!("a denied login is refused, not {:?}", refused.outcome);
@@ -1656,7 +1670,11 @@ async fn a_login_the_server_cannot_record_is_not_reported_done_and_a_later_one_r
     std::fs::create_dir(&records).unwrap();
 
     let login = server.client.begin_relay_login(&address).await.unwrap();
-    relay.approve(&login.user_code, "583231", "octocat");
+    relay.approve(
+        &login.instructions.as_ref().unwrap().user_code,
+        "583231",
+        "octocat",
+    );
     let unrecorded = server.client.follow_relay_login(&address).await.unwrap();
     let RelayLoginOutcome::Refused { reason, message } = unrecorded.outcome else {
         panic!(
@@ -1832,7 +1850,10 @@ async fn a_relay_repeating_that_the_login_needs_renewing_is_heard_once_while_it_
     .await;
     server.client.add_relay(address.clone()).await.unwrap();
     let login = server.client.begin_relay_login(&address).await.unwrap();
-    assert_eq!(login.user_code, "CODE-ONCE");
+    assert_eq!(
+        login.instructions.as_ref().unwrap().user_code.clone(),
+        "CODE-ONCE"
+    );
     let done = server.client.follow_relay_login(&address).await.unwrap();
     assert_eq!(
         done.outcome,
@@ -2266,8 +2287,8 @@ async fn a_relay_saying_its_login_lasts_forever_upsets_none_of_the_servers_relay
     assert_eq!(
         server.relay(&address).await.unwrap().login,
         Some(shaman::protocol::RelayLogin {
-            user_code: String::new(),
-            verification_uri: String::new(),
+            attempt: login.attempt,
+            instructions: None,
             outcome: RelayLoginOutcome::Pending,
         }),
         "a listing shares progress without the login instructions"

@@ -25,7 +25,7 @@ use shaman::{
 
 #[test]
 fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session_header() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -213,7 +213,8 @@ fn a_revoked_remote_returns_to_the_local_landing_with_the_session_composer_recov
 #[test]
 fn choosing_local_again_restores_the_local_outlook_and_workspace() {
     let local_workspace = std::env::current_dir().expect("read local workspace");
-    let mut application = Application::new(&local_workspace, Default::default());
+    let mut application =
+        super::support::access_ready(Application::new(&local_workspace, Default::default()));
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -308,13 +309,14 @@ fn a_pushed_catalog_names_the_landing_model_without_opening_the_picker() {
         model: ModelId::new("native-model-id"),
         options: Vec::new(),
     };
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
             ready_health(fixture_instance_id(), 42_424)
                 .with_landing_agent_selection(Some(selection)),
         )))
         .expect("restore the local landing selection");
+    application = super::support::access_ready(application);
     let before = rendered_application_rows_at(&application, 100, 16).join("\n");
     assert!(
         before.contains("native-model-id"),
@@ -358,13 +360,14 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
         model: ModelId::new("native-model-id"),
         options: Vec::new(),
     };
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
             ready_health(fixture_instance_id(), 42_424)
                 .with_landing_agent_selection(Some(selection)),
         )))
         .expect("restore the local landing selection");
+    application = super::support::access_ready(application);
     let ApplicationTransition::ListModels(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::ModelList,
@@ -433,7 +436,7 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
 
 #[test]
 fn choosing_the_current_outlook_only_closes_the_picker() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -465,7 +468,7 @@ fn choosing_the_current_outlook_only_closes_the_picker() {
 #[test]
 fn equal_session_ids_in_different_outlooks_keep_separate_drafts() {
     let session_id = SessionId::new();
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     application
         .handle_event(ApplicationEvent::SessionAttached(
             navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
@@ -515,7 +518,7 @@ fn equal_session_ids_in_different_outlooks_keep_separate_drafts() {
 
 #[test]
 fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     turn_to_studio(&mut application);
     let ApplicationTransition::ListSessions(initial) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -552,7 +555,7 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
 /// moves nothing.
 #[test]
 fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     turn_to_studio(&mut application);
     let ApplicationTransition::ListWorkspaces(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -618,7 +621,7 @@ fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
 
 #[test]
 fn a_remote_session_row_carries_its_origin_into_its_attach() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -707,7 +710,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
 
 #[test]
 fn a_remote_workspace_pick_is_validated_by_that_remote() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -780,7 +783,7 @@ fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition 
 }
 
 fn application_looking_at_studio() -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -832,6 +835,9 @@ fn open_connect(application: &mut Application) {
 }
 
 pub(super) fn turn_to_studio(application: &mut Application) {
+    if !application.client_model().access_reading().ready {
+        crate::support::drawn::access_snapshot(application);
+    }
     open_connect(application);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
@@ -860,7 +866,7 @@ pub(super) fn turn_to_studio(application: &mut Application) {
 
 #[test]
 fn paired_remote_picker_shows_each_pairing_status() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     let remote = |name: &str| Remote {
@@ -991,7 +997,7 @@ fn prose_at(application: &Application, width: u16) -> String {
 #[test]
 fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_why_beneath() {
     for width in [80, 64, 48] {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         open_connect(&mut application);
         application
             .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
@@ -1056,7 +1062,7 @@ fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_w
 #[test]
 fn a_remote_its_relay_joins_under_another_account_says_so_on_its_row_and_why_beneath() {
     for width in [80, 64, 48] {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         open_connect(&mut application);
         application
             .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
@@ -1144,7 +1150,7 @@ fn the_selected_remote_lists_its_relays_whole_saying_which_this_server_uses() {
         pinned_in: None,
     };
     for width in [80, 48] {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         application
             .handle_event(ApplicationEvent::Managed(ManagedEvent::Relays(
                 RelayListing {
@@ -1253,7 +1259,7 @@ fn a_redemption_refused_says_all_of_why_however_narrow_the_overlay() {
 
 #[test]
 fn pairing_another_remote_refuses_a_duplicate_prefilled_name_in_the_draft() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -1361,7 +1367,7 @@ fn press_with(
 /// Invite entry as `/pair` opens it, with the Remote listing it asks for in
 /// the background already answered.
 fn invite_entry() -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/pair");
     press(&mut application, KeyCode::Enter);
     application
@@ -1373,7 +1379,7 @@ fn invite_entry() -> Application {
 /// The paired-Remote picker `/connect` opens, holding `studio` alone and
 /// already probed.
 fn studio_picker() -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     open_connect(&mut application);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
@@ -1537,7 +1543,7 @@ fn successful_redemption_opens_the_paired_remote_picker() {
 
 #[test]
 fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -1641,7 +1647,7 @@ fn pasted_invite_shows_its_fingerprint_before_pairing_can_advance() {
 
 #[test]
 fn remote_name_is_editable_and_ways_are_redeemed_in_the_visible_priority_order() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -1701,7 +1707,7 @@ fn remote_name_is_editable_and_ways_are_redeemed_in_the_visible_priority_order()
 
 #[test]
 fn connect_is_semantic_and_an_empty_remote_listing_still_opens_the_picker() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
 
     type_terminal_text(&mut application, "/connect");
     let completion = rendered_application_rows(&application).join("\n");
@@ -1726,7 +1732,7 @@ fn connect_is_semantic_and_an_empty_remote_listing_still_opens_the_picker() {
 
 #[test]
 fn an_empty_slash_lists_pairing_straight_after_choosing_a_remote() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/");
 
     let palette = rendered_application_rows_at(&application, 100, 40);
@@ -1742,7 +1748,7 @@ fn an_empty_slash_lists_pairing_straight_after_choosing_a_remote() {
 
 #[test]
 fn pair_opens_invite_entry_without_waiting_for_the_remote_listing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
 
     type_terminal_text(&mut application, "/pair");
     let completion = rendered_application_rows(&application).join("\n");
@@ -2426,7 +2432,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
 /// Outlook and a newly paired Remote appears immediately.
 #[test]
 fn an_open_connect_overlay_refreshes_when_remotes_change() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear_remotes(&mut application, vec![studio_remote()]);
     open_connect(&mut application);
     application
@@ -2499,7 +2505,7 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
 /// A Remote the Outlook is not turned toward goes with nothing said.
 #[test]
 fn a_remote_removed_by_another_hand_elsewhere_says_nothing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear_remotes(&mut application, vec![studio_remote()]);
 
     assert_eq!(
@@ -2535,7 +2541,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
 
     // Case 1: Outlook on `laptop` (fp-2) with an open hydrated Session + draft.
     {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         let studio = remote("studio", "fp-1");
         let laptop = remote("laptop", "fp-2");
         hear_remotes(&mut application, vec![studio.clone(), laptop.clone()]);
@@ -2606,7 +2612,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
     // Case 2: Outlook on `studio` (fp-1) while `studio` (fp-1) is removed and
     // `laptop` (fp-2) takes the name `studio`.
     {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         let studio = remote("studio", "fp-1");
         let laptop = remote("laptop", "fp-2");
         hear_remotes(&mut application, vec![studio.clone(), laptop.clone()]);
@@ -2664,7 +2670,7 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
         NEWER_INVITE_VERSION_MESSAGE, OLD_INVITE_MESSAGE, preview_invite_v2,
     };
 
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/pair");
     press(&mut application, KeyCode::Enter);
 
@@ -2682,7 +2688,7 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
     assert_eq!(invite.0, SYNTHETIC_V2_LAN_RELAY);
 
     // Verify interior whitespace in a v2 paste is NOT silently stripped.
-    let mut interior_ws_app = Application::default();
+    let mut interior_ws_app = super::support::access_application();
     type_terminal_text(&mut interior_ws_app, "/pair");
     press(&mut interior_ws_app, KeyCode::Enter);
     let with_interior_space = format!(
@@ -2718,7 +2724,7 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
     assert!(rendered.contains("https://relay.example.com"), "{rendered}");
 
     // Oversize paste (>32 KiB) is rejected locally without silent truncation.
-    let mut oversize_app = Application::default();
+    let mut oversize_app = super::support::access_application();
     type_terminal_text(&mut oversize_app, "/pair");
     press(&mut oversize_app, KeyCode::Enter);
     oversize_app
@@ -2742,7 +2748,7 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
         ("shaman-v1-eyJ3IjpbXX0", OLD_INVITE_MESSAGE),
         ("shaman-v3-AAAA", NEWER_INVITE_VERSION_MESSAGE),
     ] {
-        let mut app = Application::default();
+        let mut app = super::support::access_application();
         type_terminal_text(&mut app, "/pair");
         press(&mut app, KeyCode::Enter);
         app.handle_terminal_event(InputEvent::Paste(sample.to_owned()))
@@ -2771,7 +2777,7 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
 
 #[test]
 fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     open_connect(&mut application);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {

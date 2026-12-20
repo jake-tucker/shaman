@@ -65,16 +65,16 @@ async fn interactive_status(State(state): State<AppState>, headers: HeaderMap) -
 
 // The owning response stream drops its guard on completion or loss.
 // Neither the owner ID nor any verification material enters the broadcast.
-struct Activity(watch::Sender<u32>);
+struct InteractiveStreamGuard(watch::Sender<u32>);
 
-impl Activity {
+impl InteractiveStreamGuard {
     fn begin(sender: watch::Sender<u32>) -> Self {
         sender.send_modify(|n| *n += 1);
         Self(sender)
     }
 }
 
-impl Drop for Activity {
+impl Drop for InteractiveStreamGuard {
     fn drop(&mut self) {
         self.0.send_modify(|n| *n -= 1);
     }
@@ -95,7 +95,7 @@ async fn open_desktop(State(state): State<AppState>, request: Request) -> Respon
         Ok(handle) => Sse::new(desktop_events(
             handle,
             state.shutdown.subscribe_to_intent(),
-            Activity::begin(state.interactive_activity.clone()),
+            InteractiveStreamGuard::begin(state.interactive_activity.clone()),
         ))
         .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
         .into_response(),
@@ -148,7 +148,7 @@ async fn start_laptop(State(state): State<AppState>, request: Request) -> Respon
         Ok(handle) => Sse::new(laptop_events(
             handle,
             state.shutdown.subscribe_to_intent(),
-            Activity::begin(state.interactive_activity.clone()),
+            InteractiveStreamGuard::begin(state.interactive_activity.clone()),
         ))
         .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
         .into_response(),
@@ -204,7 +204,7 @@ fn open_failure_response(failure: InteractiveOpenFailure) -> Response {
 fn desktop_events(
     handle: DesktopAttemptHandle,
     shutdown: watch::Receiver<Option<ServerShutdown>>,
-    activity: Activity,
+    activity: InteractiveStreamGuard,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let state_rx = handle.subscribe_state();
     stream::unfold(
@@ -249,7 +249,7 @@ fn desktop_events(
 fn laptop_events(
     handle: ActiveLaptopStreamHandle,
     shutdown: watch::Receiver<Option<ServerShutdown>>,
-    activity: Activity,
+    activity: InteractiveStreamGuard,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let state_rx = handle.subscribe_state();
     stream::unfold(

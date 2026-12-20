@@ -504,6 +504,10 @@ impl Relays {
             }
             LoginStanding::Begun(login) | LoginStanding::UnderWay(login) => login,
         };
+        let Some(login) = login.instructions else {
+            tell(failed("Login instructions are unavailable".to_owned()));
+            return false;
+        };
         let opens = login
             .verification_uri
             .split("://")

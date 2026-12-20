@@ -622,7 +622,7 @@ impl RelayOverlay {
             !relays.iter().any(|relay| {
                 &relay.address == address
                     && relay.login.as_ref().is_some_and(|login| {
-                        login.user_code == follower.login.user_code && login.outcome.is_settled()
+                        login.attempt == follower.login.attempt && login.outcome.is_settled()
                     })
             })
         });
@@ -937,12 +937,12 @@ impl RelayOverlay {
     /// Follows `login`, at the Relay at `address`, unless it has ended or is
     /// already followed. A follower of an earlier login there is replaced.
     fn follow(&mut self, address: &str, login: &RelayLogin) -> Option<RelayLoginFollow> {
-        if login.user_code.is_empty()
+        if login.instructions.is_none()
             || !is_pending(Some(login))
             || self
                 .followers
                 .get(address)
-                .is_some_and(|follower| follower.login.user_code == login.user_code)
+                .is_some_and(|follower| follower.login.attempt == login.attempt)
         {
             return None;
         }
@@ -983,7 +983,7 @@ impl RelayOverlay {
             .iter()
             .find(|relay| &relay.address == address)
             .and_then(|relay| relay.login.clone())
-            .filter(|held| held.user_code == login.user_code)
+            .filter(|held| held.attempt == login.attempt)
         else {
             return;
         };
@@ -1000,7 +1000,7 @@ impl RelayOverlay {
             &self.state,
             RelayOverlayState::LoginDisplay { address: shown_at, login: shown }
                 if shown_at == address
-                    && shown.user_code == login.user_code
+                    && shown.attempt == login.attempt
                     && !is_pending(Some(login))
         )
     }
@@ -1011,14 +1011,18 @@ impl RelayOverlay {
 
     /// The address the login on display has its user visit.
     pub(super) fn copy_address(&self) -> Option<String> {
-        self.login_display()
-            .map(|(_, login)| login.verification_uri.clone())
+        self.login_display().and_then(|(_, login)| {
+            login
+                .instructions
+                .as_ref()
+                .map(|i| i.verification_uri.clone())
+        })
     }
 
     /// The code the login on display has its user enter.
     pub(super) fn copy_code(&self) -> Option<String> {
         self.login_display()
-            .map(|(_, login)| login.user_code.clone())
+            .and_then(|(_, login)| login.instructions.as_ref().map(|i| i.user_code.clone()))
     }
 
     /// Removing a Relay is asked for twice, as ending a Pairing is: the first
@@ -1265,7 +1269,7 @@ impl RelayOverlay {
     pub(super) fn under_way(&self, address: &str) -> Option<RelayLogin> {
         self.held(address)
             .and_then(|relay| relay.login.clone())
-            .filter(|login| !login.user_code.is_empty() && is_pending(Some(login)))
+            .filter(|login| login.instructions.is_some() && is_pending(Some(login)))
             .or_else(|| {
                 self.followers
                     .get(address)

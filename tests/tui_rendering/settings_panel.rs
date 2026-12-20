@@ -47,6 +47,7 @@ const SPINNER: char = '⠋';
 /// is the only place the panel reads a value from.
 fn client_showing(workspace: &Path, settings: EffectiveSettings, pinned: &[&str]) -> Application {
     let mut application = connected_application(workspace);
+    crate::support::drawn::access_snapshot(&mut application);
     let sidebar_is_shown = settings.sidebar.initial_visibility == SidebarVisibility::Shown;
     deliver_snapshot(&mut application, settings, pinned);
     if sidebar_is_shown {
@@ -1708,6 +1709,7 @@ fn remote_access_reads_peers_passively_and_resumes_inviting_after_identity_setup
     use shaman::protocol::{IdentityBacking, LocalIdentityRecordState};
     use shaman::tui::{FirstUseProbeResult, FirstUseTarget};
     let mut app = Application::default();
+    crate::support::drawn::access_snapshot(&mut app);
     let mut absent = standing(IdentityBacking::None);
     absent.record = Some(LocalIdentityRecordState::Absent);
     hear(&mut app, absent);
@@ -1746,6 +1748,7 @@ fn remote_access_offers_recovery_only_when_inviting_with_a_refused_key() {
     use super::identity::{hear, modal_prose, problem, standing};
     use shaman::protocol::{IdentityBacking, IdentityProblemDisposition};
     let mut app = Application::default();
+    crate::support::drawn::access_snapshot(&mut app);
     let mut refused = standing(IdentityBacking::Hardware {
         backend: "TPM".into(),
         fingerprint: "sha256:hard".into(),

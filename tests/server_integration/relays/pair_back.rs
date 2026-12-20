@@ -903,13 +903,13 @@ async fn the_notice_of_an_offer_is_given_once_to_one_client_across_restarts() {
     let offer = workstation.held_offer().await;
     let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
 
-    assert!(
-        workstation
-            .client
-            .claim_offer_notice(offer.id, first)
-            .await
-            .unwrap()
+    let (a, b) = tokio::join!(
+        workstation.client.claim_offer_notice(offer.id, first),
+        workstation.client.claim_offer_notice(offer.id, second),
     );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a, b, "exactly one concurrent claimant wins");
+    let (first, second) = if a { (first, second) } else { (second, first) };
     assert!(
         workstation
             .client

@@ -107,7 +107,7 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
 #[test]
 fn opt_in_alone_opens_no_attempt_and_full_invites_stay_independent_when_disabled() {
     // 1. Disabled: full invite + QR work cleanly, interactive pairing not offered.
-    let mut app = Application::default();
+    let mut app = super::support::access_application();
     open_serve_with_relay_invite(&mut app, false);
     let screen = shown(&app);
     assert!(screen.contains("shaman-v2-SYNTHETICTESTINVITE"), "{screen}");
@@ -146,7 +146,7 @@ fn opt_in_alone_opens_no_attempt_and_full_invites_stay_independent_when_disabled
 fn serve_interactive_pairing_guides_desktop_screen_keeps_malformed_local_and_clears_on_wrong_code()
 {
     let now = Instant::now();
-    let mut app = Application::default();
+    let mut app = super::support::access_application();
     app.set_interactive_now_for_tests(now);
     open_serve_with_relay_invite(&mut app, true);
 
@@ -236,7 +236,7 @@ fn serve_interactive_pairing_guides_desktop_screen_keeps_malformed_local_and_cle
 #[test]
 fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
     let now = Instant::now();
-    let mut app = Application::default();
+    let mut app = super::support::access_application();
     app.set_interactive_now_for_tests(now);
     open_serve_with_relay_invite(&mut app, true);
 
@@ -310,7 +310,7 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
 #[test]
 fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_without_enrolling() {
     let now = Instant::now();
-    let mut app = Application::default();
+    let mut app = super::support::access_application();
     app.set_interactive_now_for_tests(now);
 
     let settings = EffectiveSettings {
@@ -479,7 +479,7 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
 #[test]
 fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
     let now = Instant::now();
-    let mut app = Application::default();
+    let mut app = super::support::access_application();
     app.set_interactive_now_for_tests(now);
 
     let settings = EffectiveSettings {
@@ -625,7 +625,7 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
 
 #[test]
 fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note() {
-    let mut app = Application::default();
+    let mut app = super::support::access_application();
     deliver_settings(
         &mut app,
         EffectiveSettings {

@@ -725,7 +725,7 @@ fn a_late_invite_lands_nowhere() {
 
 #[test]
 fn the_invite_preview_shows_the_relay_it_travels_through_beside_the_fingerprint() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![logged_in(COMPANY)]);
     begin_pairing(&mut application);
     preview(
@@ -803,7 +803,7 @@ fn the_invite_preview_shows_the_relay_it_travels_through_beside_the_fingerprint(
 #[test]
 fn redeeming_through_a_relay_this_server_is_not_logged_in_at_logs_in_there_and_carries_on_pairing()
 {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, redemption) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     assert_eq!(
@@ -876,7 +876,7 @@ fn redeeming_through_a_relay_this_server_is_not_logged_in_at_logs_in_there_and_c
 
 #[test]
 fn a_relay_this_server_holds_no_entry_for_is_added_before_its_login_begins() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, Vec::new());
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
 
@@ -925,7 +925,7 @@ fn a_relay_this_server_holds_no_entry_for_is_added_before_its_login_begins() {
 
 #[test]
 fn an_addition_the_server_refuses_stops_the_redemption_there() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, Vec::new());
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let ApplicationTransition::AddRelay { request, .. } =
@@ -979,7 +979,7 @@ fn a_login_that_ends_without_a_login_stops_the_redemption_on_that_step_saying_wh
             format!("The login at {COMPANY} ended: nobody finished the login before it expired"),
         ),
     ] {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         push(&mut application, 1, vec![relay(COMPANY)]);
         let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
         let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1007,7 +1007,7 @@ fn a_login_that_ends_without_a_login_stops_the_redemption_on_that_step_saying_wh
 
 #[test]
 fn a_login_followed_no_further_stops_the_redemption_and_trying_again_follows_it_afresh() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1044,7 +1044,7 @@ fn a_login_followed_no_further_stops_the_redemption_and_trying_again_follows_it_
 #[test]
 fn esc_steps_back_from_the_login_and_pairing_again_shows_the_same_login_rather_than_begin_another()
 {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1089,7 +1089,7 @@ fn esc_steps_back_from_the_login_and_pairing_again_shows_the_same_login_rather_t
 
 #[test]
 fn a_login_under_way_that_this_client_did_not_begin_is_followed_rather_than_begun_again() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(
         &mut application,
         1,
@@ -1127,7 +1127,11 @@ fn a_login_under_way_that_this_client_did_not_begin_is_followed_rather_than_begu
         vec![with_login(
             relay(COMPANY),
             RelayLogin {
-                user_code: LATER_CODE.to_owned(),
+                attempt: uuid::Uuid::from_u128(2),
+                instructions: Some(shaman_protocol::RelayLoginInstructions {
+                    verification_uri: VISIT.to_owned(),
+                    user_code: LATER_CODE.to_owned(),
+                }),
                 ..pending()
             },
         )],
@@ -1143,7 +1147,7 @@ fn a_login_under_way_that_this_client_did_not_begin_is_followed_rather_than_begu
 
 #[test]
 fn a_login_restored_from_another_server_of_the_account_carries_the_redemption_on() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1155,7 +1159,7 @@ fn a_login_restored_from_another_server_of_the_account_carries_the_redemption_on
 
 #[test]
 fn a_direct_way_is_tried_first_and_no_login_begins_where_one_carried_the_redemption() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (request, redemption) = pair(
         &mut application,
@@ -1174,7 +1178,7 @@ fn a_direct_way_is_tried_first_and_no_login_begins_where_one_carried_the_redempt
     );
 
     // Refused for any other reason, nothing is logged in at.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (request, _) = pair(
         &mut application,
@@ -1202,7 +1206,7 @@ fn a_direct_way_is_tried_first_and_no_login_begins_where_one_carried_the_redempt
 #[test]
 fn a_refusal_under_different_accounts_is_said_on_the_step_that_failed_in_words_to_act_on() {
     for width in [80, 48] {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         push(&mut application, 1, vec![relay(COMPANY)]);
         let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
         let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1235,7 +1239,7 @@ fn a_refusal_under_different_accounts_is_said_on_the_step_that_failed_in_words_t
 
 #[test]
 fn late_answers_to_a_redemption_or_a_login_left_behind_move_nothing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1275,7 +1279,7 @@ fn late_answers_to_a_redemption_or_a_login_left_behind_move_nothing() {
 
 #[test]
 fn the_login_a_redemption_waits_on_is_copied_by_the_relay_logins_own_commands() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1308,7 +1312,7 @@ const LONG: &str =
 #[test]
 fn the_invite_preview_shows_each_relays_whole_address_however_narrow() {
     for width in [80, 48, 40] {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         push(&mut application, 1, Vec::new());
         begin_pairing(&mut application);
         preview(
@@ -1355,7 +1359,7 @@ fn every_way_an_invite_offers_can_be_read_before_it_is_trusted() {
         .map(|last| Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, last), 7777))))
         .collect::<Vec<_>>();
     ways.push(Way::Relay(COMPANY.to_owned()));
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, Vec::new());
     begin_pairing(&mut application);
     preview(&mut application, ways);
@@ -1402,7 +1406,7 @@ fn every_way_an_invite_offers_can_be_read_before_it_is_trusted() {
 
 #[test]
 fn the_relay_being_added_and_logged_in_at_is_shown_by_its_whole_address() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, Vec::new());
     begin_pairing(&mut application);
     preview(&mut application, vec![Way::Relay(LONG.to_owned())]);
@@ -1461,7 +1465,7 @@ fn the_relay_list_shows_each_relays_whole_address_however_narrow() {
 
 #[test]
 fn a_login_restored_while_its_login_is_being_begun_carries_the_redemption_on_and_shows_no_code() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1489,7 +1493,7 @@ fn a_login_restored_while_its_login_is_being_begun_carries_the_redemption_on_and
 /// the Login the redemption waited on: it carries on, and no code is shown.
 #[test]
 fn a_login_the_server_finds_standing_as_it_is_asked_carries_the_redemption_on() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let request = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1542,7 +1546,7 @@ fn a_rows_login_shows_one_found_under_way_and_says_of_one_found_standing() {
 
 #[test]
 fn a_login_restored_while_its_relay_is_being_added_carries_the_redemption_on() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, Vec::new());
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let ApplicationTransition::AddRelay { request, .. } =
@@ -1569,7 +1573,7 @@ fn a_login_restored_while_its_relay_is_being_added_carries_the_redemption_on() {
 
 #[test]
 fn a_login_the_client_already_hears_stands_carries_the_redemption_on_at_once() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, redemption_asked) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     // The Login was restored between the Server refusing and this Client
@@ -1587,24 +1591,31 @@ fn a_follower_that_ends_on_a_later_login_never_leaves_the_redemption_waiting() {
     for (later, carried_on) in [
         (
             RelayLogin {
-                user_code: LATER_CODE.to_owned(),
+                attempt: uuid::Uuid::from_u128(2),
+                instructions: Some(shaman_protocol::RelayLoginInstructions {
+                    verification_uri: VISIT.to_owned(),
+                    user_code: LATER_CODE.to_owned(),
+                }),
                 outcome: RelayLoginOutcome::Refused {
                     reason: RelayLoginRefusal::Expired,
                     message: "nobody finished the login before it expired".to_owned(),
                 },
-                ..pending()
             },
             false,
         ),
         (
             done(RelayLogin {
-                user_code: LATER_CODE.to_owned(),
+                attempt: uuid::Uuid::from_u128(2),
+                instructions: Some(shaman_protocol::RelayLoginInstructions {
+                    verification_uri: VISIT.to_owned(),
+                    user_code: LATER_CODE.to_owned(),
+                }),
                 ..pending()
             }),
             true,
         ),
     ] {
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         push(&mut application, 1, vec![relay(COMPANY)]);
         let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
         let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1682,7 +1693,7 @@ fn a_relay_a_push_removes_above_the_keys_leaves_them_on_the_way_they_were_on() {
 
 #[test]
 fn a_late_preview_lands_nowhere() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     begin_pairing_with(&mut application, "shaman-v1-first");
     let first = inspecting(press(&mut application, KeyCode::Enter), "shaman-v1-first");
@@ -1759,7 +1770,7 @@ fn a_long_refusal_on_the_remotes_details_reads_whole_with_the_keys_in_view() {
          under the same one, so log this server in there as the user that server is logged in \
          as, or pair the two directly"
     );
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![logged_in(LONG)]);
     begin_pairing(&mut application);
     preview(&mut application, vec![Way::Relay(LONG.to_owned())]);
@@ -1807,7 +1818,7 @@ fn a_long_refusal_on_the_remotes_details_reads_whole_with_the_keys_in_view() {
 
 #[test]
 fn a_redemption_carried_on_and_refused_for_a_login_again_stops_rather_than_log_in_again() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1835,7 +1846,7 @@ fn a_redemption_carried_on_and_refused_for_a_login_again_stops_rather_than_log_i
 #[test]
 fn a_login_done_once_the_reader_left_it_says_the_invite_now_pairs() {
     // The reader stepped back to the Remote's details.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let begin = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -1856,7 +1867,7 @@ fn a_login_done_once_the_reader_left_it_says_the_invite_now_pairs() {
     );
 
     // The reader closed the overlay altogether.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let begin = beginning(refused_for_login(&mut application, first), COMPANY);
@@ -3496,7 +3507,7 @@ fn invoke(application: &mut Application, command: SemanticCommandId) -> Applicat
 /// where it is, at port 7777 of every address — with the Sidebar off the
 /// frame so the overlays have it to themselves.
 fn serving_application(serving: bool) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = serving;
     settings.serving.port = 7777;
@@ -3522,7 +3533,7 @@ fn listening(listener: bool) -> EffectiveSettings {
 /// A Client whose Server is Serving with its listener standing as `state`,
 /// the listener Setting on wherever the listener is not off.
 fn listening_application(state: ListenerState) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     deliver_settings(
         &mut application,
         listening(!matches!(state, ListenerState::Off)),
@@ -3952,8 +3963,11 @@ fn octocat() -> RelayAccount {
 
 fn pending() -> RelayLogin {
     RelayLogin {
-        verification_uri: VISIT.to_owned(),
-        user_code: CODE.to_owned(),
+        attempt: uuid::Uuid::from_u128(1),
+        instructions: Some(shaman_protocol::RelayLoginInstructions {
+            verification_uri: VISIT.to_owned(),
+            user_code: CODE.to_owned(),
+        }),
         outcome: RelayLoginOutcome::Pending,
     }
 }

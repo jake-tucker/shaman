@@ -632,6 +632,9 @@ fn a_paste_still_uploading_when_the_outlook_turns_is_not_labelled_into_the_landi
 /// Turns the Outlook toward the Remote `studio` through the Connect overlay,
 /// which leaves the Landing's draft where it is.
 fn turn_toward_studio(application: &mut Application) {
+    if !application.client_model().access_reading().ready {
+        crate::support::drawn::access_snapshot(application);
+    }
     assert_eq!(
         invoke(application, SemanticCommandId::ConnectOpen),
         ApplicationTransition::BeginConnecting

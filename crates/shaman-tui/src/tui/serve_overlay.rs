@@ -267,7 +267,7 @@ struct PeersView {
     /// performs it.
     armed: Option<Removal>,
     /// Whether a removal asked of the Server is still to be answered.
-    removing: bool,
+    removing: Option<ServeRequest>,
     error: Option<String>,
     editing: Option<(PeerEdit, GrantFocus)>,
 }
@@ -1892,7 +1892,7 @@ impl ServeOverlay {
 
     /// Opens the editor of what the Peer the keys are on may do here.
     pub(super) fn edit_peer(&mut self, peers: &[Peer]) {
-        let Some(view) = self.view_mut().filter(|view| !view.removing) else {
+        let Some(view) = self.view_mut().filter(|view| view.removing.is_none()) else {
             return;
         };
         let Some(peer) = view.focused(peers).map(|index| &peers[index]) else {
@@ -2462,37 +2462,38 @@ impl ServeOverlay {
     /// Ending a Pairing is asked for twice, as it is for a Remote: the first
     /// press arms the removal of the Peer among `peers` the keys are on, and
     /// only the second performs it.
-    pub(super) fn remove_selected(&mut self, peers: &[Peer]) -> Option<String> {
+    pub(super) fn remove_selected(&mut self, peers: &[Peer]) -> Option<(ServeRequest, String)> {
         let view = self.view_mut()?;
         let peer_id = peers[view.focused(peers)?].id.clone();
         // The keys stay on it however the Peers move before the second press.
         view.focus = Some(peer_id.clone());
         self.press_removal(Removal::One(peer_id.clone()))
-            .then_some(peer_id)
+            .map(|request| (request, peer_id))
     }
 
     /// The same for every one of `peers`, answering whether to.
-    pub(super) fn remove_every(&mut self, peers: &[Peer]) -> bool {
+    pub(super) fn remove_every(&mut self, peers: &[Peer]) -> Option<ServeRequest> {
         let every = peers.iter().map(|peer| peer.id.clone()).collect::<Vec<_>>();
-        !every.is_empty() && self.press_removal(Removal::Every(every))
+        if every.is_empty() {
+            return None;
+        }
+        self.press_removal(Removal::Every(every))
     }
 
     /// Arms `removal`, or answers to perform it where it is armed already.
-    fn press_removal(&mut self, removal: Removal) -> bool {
-        let Some(view) = self
+    fn press_removal(&mut self, removal: Removal) -> Option<ServeRequest> {
+        let view = self
             .view_mut()
-            .filter(|view| !view.removing && view.editing.is_none())
-        else {
-            return false;
-        };
+            .filter(|view| view.removing.is_none() && view.editing.is_none())?;
         view.error = None;
         if view.armed.as_ref() != Some(&removal) {
             view.armed = Some(removal);
-            return false;
+            return None;
         }
         view.armed = None;
-        view.removing = true;
-        true
+        let request = self.issue();
+        self.view_mut()?.removing = Some(request);
+        Some(request)
     }
 
     /// Puts down an armed removal, which every key but the one that arms it
@@ -2521,7 +2522,7 @@ impl ServeOverlay {
 
     /// Whether a removal asked of the Server is still to be answered.
     pub(super) fn is_removing(&self) -> bool {
-        self.view().is_some_and(|view| view.removing)
+        self.view().is_some_and(|view| view.removing.is_some())
     }
 
     /// Takes `peers` as the Server now lists them: an edit of one follows it,
@@ -2557,19 +2558,14 @@ impl ServeOverlay {
         }
     }
 
-    /// Takes that the removal asked for is done: the Peers are heard listed
-    /// without those it ended.
-    pub(super) fn removal_done(&mut self) {
-        if let Some(view) = self.view_mut() {
-            view.removing = false;
-        }
-    }
-
-    /// Says why a removal failed, beside the Peers.
-    pub(super) fn removal_failed(&mut self, error: String) {
-        if let Some(view) = self.view_mut() {
-            view.removing = false;
-            view.error = Some(error);
+    /// An answer belongs only to the confirmation that issued it.
+    pub(super) fn removal_answered(&mut self, request: ServeRequest, result: Result<(), String>) {
+        if let Some(view) = self
+            .view_mut()
+            .filter(|view| view.removing == Some(request))
+        {
+            view.removing = None;
+            view.error = result.err();
         }
     }
 }

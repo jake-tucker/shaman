@@ -153,6 +153,9 @@ fn a_client_of_an_onboarded_server_offers_nothing() {
 /// Opens `/connect`, as a reader does, listing the Local row first and the
 /// Remote `studio` beneath it.
 fn open_connect(application: &mut Application) {
+    if !application.client_model().access_reading().ready {
+        crate::support::drawn::access_snapshot(application);
+    }
     type_terminal_text(application, "/connect");
     press(application, KeyCode::Enter);
     application

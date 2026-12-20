@@ -103,6 +103,9 @@ impl Window {
 
     /// Opens the guarded confirmation dialog for the strongest available upgrade.
     pub(crate) fn open_identity_upgrade_confirmation(&mut self, tx: &mut Tx) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let Some(target_label) = self
             .model
             .identity_standing()
@@ -153,6 +156,9 @@ impl Window {
 
     /// Confirms replacing the server's identity with the strongest available option.
     pub(crate) fn confirm_identity_upgrade(&mut self) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let request_id = self.settings.identity.take_request_id();
         let Some(dialog) = self
             .settings
@@ -307,6 +313,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     {
         let mut actions = row().gap(8.0).center_y().child(
             Button::new("Upgrade identity…")
+                .disabled(!window.model.access_reading().ready)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(|window: &mut Window, tx: &mut Tx| {
@@ -464,6 +471,7 @@ mod tests {
     fn open_remote_access_with(standing: IdentityStanding) -> (Opened, Replies) {
         let mut opened = opened();
         let mut replies = running(&mut opened.rt);
+        crate::testing::access_snapshot(&mut opened.rt);
         land(
             &mut opened.rt,
             server(ManagedEvent::IdentityStanding(standing)),

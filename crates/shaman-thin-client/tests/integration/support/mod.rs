@@ -800,7 +800,7 @@ impl ServingServer {
             .begin_relay_login(&address)
             .await
             .expect("begin a login at the Relay");
-        assert!(relay.approve(&login.user_code, username));
+        assert!(relay.approve(&login.instructions.as_ref().unwrap().user_code, username));
         let done = self
             .client
             .follow_relay_login(&address)

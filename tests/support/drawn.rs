@@ -44,3 +44,27 @@ pub fn type_terminal_text(application: &mut Application, text: &str) {
         );
     }
 }
+
+/// The last records of a local attachment before access actions become available.
+pub fn access_snapshot(application: &mut Application) {
+    use shaman::{managed_client::ManagedEvent, tui::ApplicationEvent};
+    for event in [
+        ManagedEvent::Peers(vec![]),
+        ManagedEvent::Remotes(vec![]),
+        ManagedEvent::IdentityStanding(shaman_protocol::IdentityStanding {
+            backing: shaman_protocol::IdentityBacking::None,
+            allow_software: None,
+            release_build: false,
+            blast_radius: Default::default(),
+            startup_serving_blocked: None,
+            runtime_permanent_failure: None,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
+        }),
+    ] {
+        application
+            .handle_event(ApplicationEvent::Managed(event))
+            .unwrap();
+    }
+}

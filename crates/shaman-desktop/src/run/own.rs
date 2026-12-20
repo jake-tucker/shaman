@@ -8,18 +8,15 @@
 //! anything else. Whatever the Server answered, refusal or error, is shown as the plain sentence it said; only a
 //! request that never had an answer from the Server says it isn't answering.
 
-use shaman_client_model::{
-    connectivity::CHECK_TOTAL_DEADLINE, provider_management::refusal_sentence,
-};
-use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
+use shaman_client_model::provider_management::refusal_sentence;
+use shaman_managed_client::{ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
     AcpChannel, LocalConnectivityHeartbeat, LocalConnectivitySnapshot, ManualAcpProvider,
     ManualAcpProviderSaved, ProviderId, ProviderInventory, RegistryCatalog, RegistryInstall,
     RegistryInstallRequest, RegistryUpdate, RemoteConnectionDetailRequest,
     RemoteConnectionDetailResponse, RemoteConnectionDetailStatus, RemoteConnectivitySnapshot,
-    RemoteHealth, RemoteNetworkTopologySnapshot, ServingStanding, SessionError, UpdatePeerRequest,
+    RemoteHealth, RemoteNetworkTopologySnapshot, ServingStanding, SessionError,
 };
-use tokio::sync::mpsc::UnboundedSender;
 
 /// What a failed request says when the Server never answered it.
 pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
@@ -153,46 +150,8 @@ pub enum OwnAnswer {
     },
 }
 
-/// What the settings view asks of this machine's Server about its Peers, each under the request number its answer names.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PeersRequest {
-    /// `PATCH /v1/pairing/peers/{id}`: what the Peer may do here, changed whole or not at all.
-    Update {
-        request_id: u64,
-        peer_id: String,
-        request: UpdatePeerRequest,
-    },
-    /// `PUT /v1/pairing/peers/{id}/network-sharing`: sets this machine's local
-    /// sharing choice for an incoming directed pairing without touching its
-    /// Grant or resuming a paused Peer (#1291).
-    SetNetworkSharing {
-        request_id: u64,
-        peer_id: String,
-        share: bool,
-    },
-    /// `DELETE /v1/pairing/peers/{id}`.
-    Remove { request_id: u64, peer_id: String },
-    /// `DELETE /v1/pairing/peers`, which discards whatever Invite stands too.
-    RemoveEvery { request_id: u64 },
-}
-
-/// Whether what was asked about the Peers was done. What it changed arrives with the Peers the Server tells next.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PeersAnswer {
-    Updated {
-        request_id: u64,
-        result: Result<(), ProviderFailure>,
-    },
-    NetworkSharingSet {
-        request_id: u64,
-        peer_id: String,
-        result: Result<(), ProviderFailure>,
-    },
-    Removed {
-        request_id: u64,
-        result: Result<(), ProviderFailure>,
-    },
-}
+pub type PeersRequest = shaman_client_model::access::PeerAsk<u64>;
+pub type PeersAnswer = shaman_client_model::access::PeerAnswer<u64, ProviderFailure>;
 
 /// What the Providers tab asks of its own Server, each under the request number its answer names.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -324,17 +283,19 @@ pub enum ProvidersAnswer {
 /// Carries `request` out on a task of its own, answering through `answers`.
 pub(crate) fn carry_out(
     request: OwnRequest,
-    managed: &ManagedClient,
-    answers: UnboundedSender<OwnAnswer>,
+    context: shaman_client_runtime::OwnRequestContext<'_, OwnAnswer>,
 ) {
-    let administration = managed.attached_administration();
-    let commands = managed.session_commands();
+    let administration = context.access_commands();
+    let commands = context.managed.session_commands();
+    let answers = context.access_answers();
+    let other = context.answers();
+    let general = context.managed.administration();
     tokio::spawn(async move {
         let failure = |error: anyhow::Error| ProviderFailure::of(&error);
         match request {
             OwnRequest::MarkOnboarded { request_id } => {
-                let result = administration.mark_onboarded().await.map_err(failure);
-                let _ = answers.send(OwnAnswer::MarkedOnboarded { request_id, result });
+                let result = general.mark_onboarded().await.map_err(failure);
+                let _ = other.send(OwnAnswer::MarkedOnboarded { request_id, result });
             }
             OwnRequest::RotateIdentity { request_id } => {
                 let result = administration
@@ -345,18 +306,10 @@ pub(crate) fn carry_out(
                 let _ = answers.send(OwnAnswer::IdentityRotated { request_id, result });
             }
             OwnRequest::CheckRemoteConnectivity { request_id, remote } => {
-                let result = match tokio::time::timeout(
-                    CHECK_TOTAL_DEADLINE,
-                    administration.probe_remote(&remote),
-                )
-                .await
-                {
-                    Ok(answer) => answer.map_err(failure),
-                    Err(_) => Err(ProviderFailure {
-                        kind: None,
-                        message: "Connectivity check timed out.".to_owned(),
-                    }),
-                };
+                let result =
+                    shaman_client_runtime::access::check_connectivity(&administration, &remote)
+                        .await
+                        .map_err(failure);
                 let _ = answers.send(OwnAnswer::RemoteConnectivityChecked {
                     request_id,
                     remote,
@@ -439,61 +392,21 @@ pub(crate) fn carry_out(
                 });
             }
             OwnRequest::Peers(request) => {
-                use shaman_client_model::client::PeerChange;
-                use shaman_client_runtime::access::change_peer;
-                let answer = match request {
-                    PeersRequest::Update {
-                        request_id,
-                        peer_id,
-                        request,
-                    } => PeersAnswer::Updated {
-                        request_id,
-                        result: change_peer(&administration, PeerChange::Update(peer_id, request))
-                            .await
-                            .map_err(failure),
-                    },
-                    PeersRequest::SetNetworkSharing {
-                        request_id,
-                        peer_id,
-                        share,
-                    } => PeersAnswer::NetworkSharingSet {
-                        request_id,
-                        result: change_peer(
-                            &administration,
-                            PeerChange::Share(peer_id.clone(), share),
-                        )
-                        .await
-                        .map_err(failure),
-                        peer_id,
-                    },
-                    PeersRequest::Remove {
-                        request_id,
-                        peer_id,
-                    } => PeersAnswer::Removed {
-                        request_id,
-                        result: change_peer(&administration, PeerChange::Remove(peer_id))
-                            .await
-                            .map_err(failure),
-                    },
-                    PeersRequest::RemoveEvery { request_id } => PeersAnswer::Removed {
-                        request_id,
-                        result: change_peer(&administration, PeerChange::RemoveEvery)
-                            .await
-                            .map_err(failure),
-                    },
-                };
+                let answer =
+                    shaman_client_runtime::access::answer_peer(&administration, request, failure)
+                        .await;
                 let _ = answers.send(OwnAnswer::Peers(answer));
             }
             OwnRequest::Providers(request) => {
                 let answer = match request {
                     ProvidersRequest::Read { request_id } => ProvidersAnswer::Read {
                         request_id,
-                        result: administration.provider_inventory().await.map_err(failure),
+                        result: general.provider_inventory().await.map_err(failure),
                     },
                     ProvidersRequest::CheckForUpdates { request_id } => {
                         ProvidersAnswer::UpdatesChecked {
                             request_id,
-                            result: administration
+                            result: general
                                 .acp_registry_catalog(true)
                                 .await
                                 .map(|catalog| {
@@ -517,10 +430,7 @@ pub(crate) fn carry_out(
                         refresh,
                     } => ProvidersAnswer::RegistryRead {
                         request_id,
-                        result: administration
-                            .acp_registry_catalog(refresh)
-                            .await
-                            .map_err(failure),
+                        result: general.acp_registry_catalog(refresh).await.map_err(failure),
                     },
                     ProvidersRequest::Install {
                         request_id,
@@ -528,7 +438,7 @@ pub(crate) fn carry_out(
                         channel,
                     } => ProvidersAnswer::Installed {
                         request_id,
-                        result: administration
+                        result: general
                             .install_registry_provider(
                                 &provider,
                                 &RegistryInstallRequest { channel },
@@ -543,7 +453,7 @@ pub(crate) fn carry_out(
                         channel,
                     } => ProvidersAnswer::Updated {
                         request_id,
-                        result: administration
+                        result: general
                             .update_registry_provider(
                                 &provider,
                                 &RegistryInstallRequest { channel },
@@ -558,7 +468,7 @@ pub(crate) fn carry_out(
                         definition,
                     } => ProvidersAnswer::ManualDefined {
                         request_id,
-                        result: administration
+                        result: general
                             .define_manual_provider(&provider, &definition)
                             .await
                             .map(Box::new)
@@ -569,7 +479,7 @@ pub(crate) fn carry_out(
                         provider,
                     } => ProvidersAnswer::Removed {
                         request_id,
-                        result: administration
+                        result: general
                             .uninstall_registry_provider(&provider)
                             .await
                             .map_err(failure),
@@ -580,14 +490,14 @@ pub(crate) fn carry_out(
                         provider,
                     } => ProvidersAnswer::Removed {
                         request_id,
-                        result: administration
+                        result: general
                             .remove_manual_provider(&provider)
                             .await
                             .map_err(failure),
                         provider,
                     },
                 };
-                let _ = answers.send(OwnAnswer::Providers(answer));
+                let _ = other.send(OwnAnswer::Providers(answer));
             }
         }
     });

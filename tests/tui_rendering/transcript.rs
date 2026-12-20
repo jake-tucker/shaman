@@ -2447,6 +2447,7 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
     snapshot.activities.push(calls);
     let remote = Outlook::Remote("studio".to_owned());
     let mut application = connected_application(workspace.path());
+    crate::support::drawn::access_snapshot(&mut application);
     deliver_auto_catalog(&mut application, "Local Model", "Local Second");
     application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(

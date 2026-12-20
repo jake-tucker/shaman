@@ -1193,7 +1193,7 @@ pub fn listed_session(
 /// An Application whose Outlook the reader has turned toward the Remote named
 /// `studio`, reached the way they reach it: through the Connect picker.
 pub fn application_looking_at_studio() -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     key(&mut application, KeyCode::Enter);
     application
@@ -1331,4 +1331,13 @@ pub fn left_click_at(
         },
     )
     .expect("deliver a click")
+}
+
+pub fn access_ready(mut application: Application) -> Application {
+    crate::support::drawn::access_snapshot(&mut application);
+    application
+}
+
+pub fn access_application() -> Application {
+    access_ready(Application::default())
 }

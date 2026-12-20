@@ -384,6 +384,7 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
     .expect("write unrelated theme");
     let mut application = Application::new(workspace.path(), TerminalFacts::unprobed(true))
         .with_config_root(config_root.path());
+    crate::support::drawn::access_snapshot(&mut application);
     deliver_settings(&mut application, EffectiveSettings::default());
 
     type_terminal_text(&mut application, "/connect");

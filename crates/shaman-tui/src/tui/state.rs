@@ -1,6 +1,7 @@
 //! Application and view state: the Session projection the TUI renders, the
 //! events it accepts, and the transitions it asks the runtime to perform.
 
+use shaman_client_model::access::{PeerAnswer, PeerAsk};
 mod palette;
 pub use palette::PaletteInput;
 
@@ -2791,7 +2792,9 @@ impl TuiState {
             }
             // The local Server refuses its own Clients nothing so; a Remote's
             // refusal is taken in `apply_origin_catalog`.
-            ManagedEvent::Recovering(_) => {
+            ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_) => {
+                self.identity_step = Default::default();
+                self.identity_step_notice = None;
                 self.serve_overlay.disconnect();
                 self.connect_overlay.close();
                 self.relay_overlay = Default::default();
@@ -2841,8 +2844,6 @@ impl TuiState {
             ManagedEvent::UpdateStatus(_) => self.after_update_standing(),
             // Live WSL snapshot updates from the local Windows Server.
             ManagedEvent::WslStatus(_) | ManagedEvent::InteractiveBusy(_) => {}
-            // What a shutdown stops of an opening is the model's.
-            ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there
             // is nothing to take in place: the catch-up above is the whole of
             // the Sidebar's answer to it.
@@ -4569,16 +4570,7 @@ pub enum ApplicationEvent {
         /// Why the Server's identity key could not be got, where that is why.
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    /// What came of the change `request` asked of what a Peer may do: saved, or
-    /// nothing of it, in words the reader can be shown.
-    PeerUpdateAnswered {
-        request: ServeRequest,
-        result: std::result::Result<(), String>,
-    },
-    /// The Server removed the Peer, or every Peer, it was asked to.
-    PeersRemoved,
-    /// Removing one Peer or every one failed, in words the reader can be shown.
-    ServingOperationFailed(String),
+    Peers(PeerAnswer<ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
     /// The Client's own Server has kept the Icon a reader chose for the
@@ -5404,16 +5396,7 @@ pub enum ApplicationTransition {
         attachments: Vec<AttachmentId>,
     },
     OpenHyperlink(String),
-    RemovePeer(String),
-    /// End the Pairing with every Peer at once, and answer the same way.
-    RemoveEveryPeer,
-    /// Change what the Peer `peer_id` may do here, whole or not at all, and
-    /// answer with [`ApplicationEvent::PeerUpdateAnswered`] under `request`.
-    UpdatePeer {
-        request: ServeRequest,
-        peer_id: String,
-        update: crate::protocol::UpdatePeerRequest,
-    },
+    Peers(PeerAsk<ServeRequest>),
     /// End the Pairing with the named Remote, which the reader confirmed by
     /// pressing the removal key a second time.
     RemoveRemote(String),
@@ -6815,16 +6798,17 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::PeerUpdateAnswered { request, result } => {
-                self.state.serve_overlay.grant_answered(request, result);
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::PeersRemoved => {
-                self.state.serve_overlay.removal_done();
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::ServingOperationFailed(error) => {
-                self.state.serve_overlay.removal_failed(error);
+            ApplicationEvent::Peers(answer) => {
+                match answer {
+                    PeerAnswer::Updated { request_id, result } => {
+                        self.state.serve_overlay.grant_answered(request_id, result)
+                    }
+                    PeerAnswer::Removed { request_id, result } => self
+                        .state
+                        .serve_overlay
+                        .removal_answered(request_id, result),
+                    PeerAnswer::NetworkSharingSet { .. } => {} // Only desktop issues this request.
+                }
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RemotesListed(remotes) => {
@@ -11853,6 +11837,17 @@ impl Application {
     ) -> Result<ApplicationTransition> {
         self.refresh_text_selection();
         let command = invocation.id;
+        if !self.state.model.access_reading().ready
+            && matches!(
+                command,
+                SemanticCommandId::ServeOpen
+                    | SemanticCommandId::ConnectOpen
+                    | SemanticCommandId::PairOpen
+                    | SemanticCommandId::RelayOpen
+            )
+        {
+            return Ok(ApplicationTransition::Continue);
+        }
         // A surface that names its own subject — a Sidebar row, a picker row,
         // a menu item — reaches a semantic command without passing the
         // CommandId choke point, so the same one question is asked of the
@@ -12432,11 +12427,11 @@ impl Application {
                 let Some(saved) = self.state.serve_overlay.save_grant() else {
                     return Ok(ApplicationTransition::Continue);
                 };
-                Ok(ApplicationTransition::UpdatePeer {
-                    request: saved.request,
+                Ok(ApplicationTransition::Peers(PeerAsk::Update {
+                    request_id: saved.request,
                     peer_id: saved.peer_id,
-                    update: saved.update,
-                })
+                    request: saved.update,
+                }))
             }
             SemanticCommandId::ServeGrantCancel => {
                 self.state.serve_overlay.cancel_grant();
@@ -12629,21 +12624,25 @@ impl Application {
                     .state
                     .serve_overlay
                     .remove_selected(self.state.model.peers());
-                Ok(removed.map_or(
-                    ApplicationTransition::Continue,
-                    ApplicationTransition::RemovePeer,
-                ))
+                Ok(
+                    removed.map_or(ApplicationTransition::Continue, |(request_id, peer_id)| {
+                        ApplicationTransition::Peers(PeerAsk::Remove {
+                            request_id,
+                            peer_id,
+                        })
+                    }),
+                )
             }
             SemanticCommandId::ServeRemoveEveryPeer => {
                 let remove = self
                     .state
                     .serve_overlay
                     .remove_every(self.state.model.peers());
-                Ok(if remove {
-                    ApplicationTransition::RemoveEveryPeer
-                } else {
-                    ApplicationTransition::Continue
-                })
+                Ok(
+                    remove.map_or(ApplicationTransition::Continue, |request_id| {
+                        ApplicationTransition::Peers(PeerAsk::RemoveEvery { request_id })
+                    }),
+                )
             }
             SemanticCommandId::ServeRelayLogin => {
                 let address = self.state.with_serve_ways(ServeOverlay::relay_to_log_in);

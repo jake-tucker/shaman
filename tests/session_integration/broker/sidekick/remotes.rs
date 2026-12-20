@@ -821,7 +821,7 @@ impl TestRelay {
             panic!("no Login stands there, and none is under way: {lead:?}");
         };
         assert!(self.provider.approve(
-            &login.user_code,
+            &login.instructions.as_ref().unwrap().user_code,
             shaman_relay::Identity {
                 subject: "583231".to_owned(),
                 username: "octocat".to_owned(),

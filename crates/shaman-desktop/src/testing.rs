@@ -430,3 +430,24 @@ pub(crate) fn hand_own(rt: &mut Runtime<Window>, answer: crate::run::OwnAnswer) 
         shaman_client_runtime::Handed::for_tests(handed, shaman_client_runtime::Event::Own(answer));
     land(rt, StartEvent::Handed(Box::new(handed)));
 }
+
+/// Complete the ordered access snapshot in headless settings journeys.
+pub(crate) fn access_snapshot(rt: &mut Runtime<Window>) {
+    for event in [
+        ManagedEvent::Peers(vec![]),
+        ManagedEvent::Remotes(vec![]),
+        ManagedEvent::IdentityStanding(shaman_protocol::IdentityStanding {
+            backing: shaman_protocol::IdentityBacking::None,
+            allow_software: None,
+            release_build: false,
+            blast_radius: Default::default(),
+            startup_serving_blocked: None,
+            runtime_permanent_failure: None,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
+        }),
+    ] {
+        land(rt, server(event));
+    }
+}

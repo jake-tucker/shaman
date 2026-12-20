@@ -1423,9 +1423,8 @@ impl ManagedClient {
 
     /// Pin an access effect to the local server that was reviewed. A task
     /// first polled after recovery must never follow a replacement descriptor.
-    pub fn attached_administration(&self) -> Administration {
-        let (_, descriptor) = tokio::sync::watch::channel(self.descriptor.borrow().clone());
-        Administration::new(self.http.clone(), descriptor)
+    pub fn attached_administration(&self, run: Option<uuid::Uuid>) -> Administration {
+        Administration::for_run(self.http.clone(), self.descriptor.borrow().clone(), run)
     }
 }
 

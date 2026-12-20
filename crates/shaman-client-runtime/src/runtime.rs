@@ -115,9 +115,10 @@ pub struct Runtime<C: Client> {
     thumbnailed: UnboundedReceiver<ThumbnailArrival<C>>,
     answers: UnboundedSender<C::Answer>,
     answered: UnboundedReceiver<C::Answer>,
+    server_run: Option<uuid::Uuid>,
     access_answers: UnboundedSender<C::Answer>,
     access_answered: UnboundedReceiver<C::Answer>,
-    access_ready: bool,
+
     /// One 1-second `"Reconnecting"` timer per recovering Remote Origin.
     reconnecting: Vec<(Outlook, Pin<Box<Sleep>>)>,
     /// One grace period per Origin presently recovering (1 s for Local, 3 s
@@ -271,9 +272,10 @@ impl<C: Client> Runtime<C> {
             thumbnailed,
             answers,
             answered,
+            server_run: None,
             access_answers,
             access_answered,
-            access_ready: false,
+
             reconnecting: Vec::new(),
             grace: Vec::new(),
             opening_loading: None,
@@ -779,11 +781,14 @@ impl<C: Client> Runtime<C> {
             | ManagedEvent::Recovering(_)
             | ManagedEvent::ServerShutdown(_)
             | ManagedEvent::Fatal(_) => {
+                self.server_run = match &event {
+                    ManagedEvent::Connected(health) => Some(health.instance_id),
+                    _ => None,
+                };
                 self.client.access_detached();
                 (self.access_answers, self.access_answered) = unbounded_channel();
-                self.access_ready = false;
             }
-            ManagedEvent::IdentityStanding(_) => self.access_ready = true,
+
             _ => {}
         }
         if matches!(&event, ManagedEvent::Connecting) {
@@ -1258,25 +1263,17 @@ impl<C: Client> Runtime<C> {
                 );
                 self.tasks.fetch_thumbnail(request, task);
             }
-            Ask::Own(request) => {
-                let answers = if C::access_request(&request) {
-                    if !self.access_ready {
-                        return ControlFlow::Continue(());
-                    }
-                    &self.access_answers
-                } else {
-                    &self.answers
-                };
-                self.client.carry_out(
-                    request,
-                    OwnRequestContext::new(
-                        &self.managed,
-                        &self.whereabouts,
-                        self.arrivals.refusals(),
-                        answers,
-                    ),
-                )
-            }
+            Ask::Own(request) => self.client.carry_out(
+                request,
+                OwnRequestContext::new(
+                    &self.managed,
+                    &self.whereabouts,
+                    self.arrivals.refusals(),
+                    &self.answers,
+                    &self.access_answers,
+                    self.server_run,
+                ),
+            ),
         }
         ControlFlow::Continue(())
     }

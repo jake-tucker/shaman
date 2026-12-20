@@ -7,9 +7,9 @@
 //! deleting. Each travels through the runtime as an own request, is carried
 //! out here with what the runtime reaches, and comes back as an own answer.
 
-use shaman_client_model::client::PeerChange;
+use shaman_client_model::access::PeerAnswer;
 use shaman_client_runtime::access::{
-    change_peer, spawn_offer_notice_claim, spawn_relay_notice_claim,
+    answer_peer, spawn_offer_notice_claim, spawn_relay_notice_claim,
 };
 use std::{collections::HashMap, future::Future};
 
@@ -208,6 +208,13 @@ impl<T> Clone for Answers<T> {
 }
 
 impl<T> Answers<T> {
+    fn access(context: &OwnRequestContext<'_, TuiAnswer>, answer: fn(T) -> TuiAnswer) -> Self {
+        Self {
+            sender: context.access_answers(),
+            answer,
+        }
+    }
+
     fn to(context: &OwnRequestContext<'_, TuiAnswer>, answer: fn(T) -> TuiAnswer) -> Self {
         Self {
             sender: context.answers(),
@@ -227,67 +234,24 @@ impl Client for TuiClient {
     type DrawnAt = ThumbnailAsk;
     type Drawable = crate::tui::Thumbnail;
 
-    fn access_request(request: &TuiRequest) -> bool {
-        use ApplicationTransition::*;
-        matches!(
-            request,
-            TuiRequest::ClaimOfferNotice(_)
-                | TuiRequest::ClaimRelayNotice { .. }
-                | TuiRequest::ReadServingStanding
-                | TuiRequest::Transition(
-                    BeginServing { .. }
-                        | IssueInvite { .. }
-                        | UpdatePeer { .. }
-                        | RemovePeer(_)
-                        | RemoveEveryPeer
-                        | RemoveRemote(_)
-                        | CheckRemoteConnectivity(_)
-                        | AnswerOffer { .. }
-                        | WithdrawOffer(_)
-                        | ListRelays(_)
-                        | AddRelay { .. }
-                        | BeginRelayLogin { .. }
-                        | FollowRelayLogins(_)
-                        | ActOnIdentity { .. }
-                        | BeginFirstUseIdentity { .. }
-                        | PrepareFirstUseIdentity(_)
-                        | RetryFirstUseIdentityProbe
-                        | RemoveRelay { .. }
-                        | SetRelayServeThrough { .. }
-                        | BeginConnecting
-                        | BeginPairing(_)
-                        | FindMachines(_)
-                        | OpenInteractiveDesktop(_)
-                        | SubmitInteractiveDesktopCode(_)
-                        | CancelInteractiveDesktop { .. }
-                        | StartInteractiveLaptop(_)
-                        | SubmitInteractiveLaptopCode(_)
-                        | CancelInteractiveLaptop { .. }
-                        | PreviewInvite { .. }
-                        | PrepareInvite { .. }
-                        | RedeemInvite { .. }
-                )
-        )
-    }
-
     fn carry_out(&mut self, request: TuiRequest, context: OwnRequestContext<'_, TuiAnswer>) {
         match request {
             TuiRequest::Transition(transition) => self.transition(transition, &context),
             TuiRequest::ClaimOfferNotice(id) => spawn_offer_notice_claim(
-                context.managed.attached_administration(),
+                context.access_commands(),
                 id,
                 self.notice_claimant,
-                context.answers(),
+                context.access_answers(),
                 |id, claimed| {
                     TuiAnswer::Relay(ApplicationEvent::OfferNoticeClaimed { id, claimed })
                 },
             ),
             TuiRequest::ClaimRelayNotice { address, lapse } => spawn_relay_notice_claim(
-                context.managed.attached_administration(),
+                context.access_commands(),
                 address,
                 lapse,
                 self.notice_claimant,
-                context.answers(),
+                context.access_answers(),
                 |address, lapse, claimed| {
                     TuiAnswer::Relay(ApplicationEvent::RelayLoginNeededNoticeClaimed {
                         address,
@@ -320,8 +284,8 @@ impl Client for TuiClient {
             }
             TuiRequest::ReadServingStanding => {
                 spawn_serving_standing(
-                    context.managed.attached_administration(),
-                    Answers::to(&context, TuiAnswer::Pairing),
+                    context.access_commands(),
+                    Answers::access(&context, TuiAnswer::Pairing),
                 );
             }
             TuiRequest::DecodeVisualStill {
@@ -425,6 +389,9 @@ impl Client for TuiClient {
     }
 
     fn access_detached(&mut self) {
+        if let Some(task) = self.first_use_probe.take() {
+            task.abort();
+        }
         for (_, (_, task)) in self.relay_followers.drain() {
             task.abort();
         }
@@ -455,8 +422,8 @@ impl TuiClient {
     ) {
         let managed = context.managed;
         let submissions = || Answers::to(context, TuiAnswer::Submission);
-        let pairing = || Answers::to(context, TuiAnswer::Pairing);
-        let relays = || Answers::to(context, TuiAnswer::Relay);
+        let pairing = || Answers::access(context, TuiAnswer::Pairing);
+        let relays = || Answers::access(context, TuiAnswer::Relay);
         let renames = || Answers::to(context, TuiAnswer::Renamed);
         let operation = |session: SessionReference, operation: OwnSessionOperation| {
             spawn_own_session_operation(
@@ -640,44 +607,28 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::BeginServing { request } => {
-                spawn_serving_standing(managed.attached_administration(), pairing());
-                spawn_serving_preparation(managed.attached_administration(), request, pairing());
+                spawn_serving_standing(context.access_commands(), pairing());
+                spawn_serving_preparation(context.access_commands(), request, pairing());
             }
             ApplicationTransition::IssueInvite { request, issuance } => {
-                spawn_invite_issuance(
-                    managed.attached_administration(),
-                    request,
-                    issuance,
-                    pairing(),
-                );
+                spawn_invite_issuance(context.access_commands(), request, issuance, pairing());
             }
-            ApplicationTransition::UpdatePeer {
-                request,
-                peer_id,
-                update,
-            } => {
-                spawn_peer_update(
-                    managed.attached_administration(),
-                    request,
-                    peer_id,
-                    update,
-                    pairing(),
-                );
-            }
-            ApplicationTransition::RemovePeer(peer_id) => {
-                spawn_peer_removal(managed.attached_administration(), Some(peer_id), pairing());
-            }
-            ApplicationTransition::RemoveEveryPeer => {
-                spawn_peer_removal(managed.attached_administration(), None, pairing());
+            ApplicationTransition::Peers(request) => {
+                let commands = context.access_commands();
+                let results = pairing();
+                tokio::spawn(async move {
+                    let answer = answer_peer(&commands, request, |error| error.to_string()).await;
+                    let _ = results.send(PairingResult::Peers(answer));
+                });
             }
             ApplicationTransition::RemoveRemote(name) => {
-                spawn_remote_removal(managed.attached_administration(), name, pairing());
+                spawn_remote_removal(context.access_commands(), name, pairing());
             }
             ApplicationTransition::CheckRemoteConnectivity(name) => {
-                spawn_check_connectivity(managed.attached_administration(), name, pairing());
+                spawn_check_connectivity(context.access_commands(), name, pairing());
             }
             ApplicationTransition::AnswerOffer { id, answer } => {
-                let commands = managed.attached_administration();
+                let commands = context.access_commands();
                 spawn_offer_act(
                     async move { commands.answer_offer(id, answer).await },
                     move |error| ApplicationEvent::OfferAnswered { id, error },
@@ -685,7 +636,7 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::WithdrawOffer(id) => {
-                let commands = managed.attached_administration();
+                let commands = context.access_commands();
                 spawn_offer_act(
                     async move { commands.withdraw_offer(id).await },
                     |error| ApplicationEvent::OfferWithdrawn { error },
@@ -693,15 +644,10 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::ListRelays(request) => {
-                spawn_relay_listing(managed.attached_administration(), request, relays());
+                spawn_relay_listing(context.access_commands(), request, relays());
             }
             ApplicationTransition::AddRelay { request, address } => {
-                spawn_relay_addition(
-                    managed.attached_administration(),
-                    request,
-                    address,
-                    relays(),
-                );
+                spawn_relay_addition(context.access_commands(), request, address, relays());
             }
             ApplicationTransition::BeginRelayLogin {
                 request,
@@ -709,7 +655,7 @@ impl TuiClient {
                 afresh,
             } => {
                 spawn_relay_login(
-                    managed.attached_administration(),
+                    context.access_commands(),
                     request,
                     address,
                     afresh,
@@ -719,7 +665,7 @@ impl TuiClient {
             ApplicationTransition::FollowRelayLogins(follows) => {
                 for follow in follows {
                     let follower = spawn_relay_login_follower(
-                        managed.attached_administration(),
+                        context.access_commands(),
                         follow.request,
                         follow.address.clone(),
                         relays(),
@@ -733,8 +679,8 @@ impl TuiClient {
                 }
             }
             ApplicationTransition::ActOnIdentity { request, act } => {
-                let commands = managed.attached_administration();
-                let answers = Answers::to(context, TuiAnswer::Identity);
+                let commands = context.access_commands();
+                let answers = Answers::access(context, TuiAnswer::Identity);
                 tokio::spawn(async move {
                     let result = match act {
                         crate::tui::IdentityAct::AllowSoftware(tier) => {
@@ -753,51 +699,38 @@ impl TuiClient {
                 if let Some(next) = follow {
                     match *next {
                         ApplicationTransition::BeginConnecting => {
-                            spawn_remote_listing(managed.attached_administration(), pairing());
+                            spawn_remote_listing(context.access_commands(), pairing());
                         }
                         ApplicationTransition::BeginPairing(request) => {
-                            spawn_remote_listing(managed.attached_administration(), pairing());
-                            spawn_machine_finding(
-                                managed.attached_administration(),
-                                request,
-                                pairing(),
-                            );
+                            spawn_remote_listing(context.access_commands(), pairing());
+                            spawn_machine_finding(context.access_commands(), request, pairing());
                         }
                         ApplicationTransition::ListRelays(request) => {
-                            spawn_relay_listing(
-                                managed.attached_administration(),
-                                request,
-                                relays(),
-                            );
+                            spawn_relay_listing(context.access_commands(), request, relays());
                         }
                         _ => {}
                     }
                 }
-                let answers = Answers::to(context, TuiAnswer::Identity);
-                self.spawn_first_use_identity_probe(managed.attached_administration(), answers);
+                let answers = Answers::access(context, TuiAnswer::Identity);
+                self.spawn_first_use_identity_probe(context.access_commands(), answers);
             }
             ApplicationTransition::PrepareFirstUseIdentity(target) => {
                 if let Some(probe) = self.first_use_probe.take() {
                     probe.abort();
                 }
-                let commands = managed.attached_administration();
-                let answers = Answers::to(context, TuiAnswer::Identity);
+                let commands = context.access_commands();
+                let answers = Answers::access(context, TuiAnswer::Identity);
                 tokio::spawn(async move {
                     let event = prepare_first_use_identity(&commands, target).await;
                     let _ = answers.send(event);
                 });
             }
             ApplicationTransition::RetryFirstUseIdentityProbe => {
-                let answers = Answers::to(context, TuiAnswer::Identity);
-                self.spawn_first_use_identity_probe(managed.attached_administration(), answers);
+                let answers = Answers::access(context, TuiAnswer::Identity);
+                self.spawn_first_use_identity_probe(context.access_commands(), answers);
             }
             ApplicationTransition::RemoveRelay { request, address } => {
-                spawn_relay_removal(
-                    managed.attached_administration(),
-                    request,
-                    address,
-                    relays(),
-                );
+                spawn_relay_removal(context.access_commands(), request, address, relays());
             }
             ApplicationTransition::SetRelayServeThrough {
                 request,
@@ -805,7 +738,7 @@ impl TuiClient {
                 serve_through,
             } => {
                 spawn_relay_serve_through(
-                    managed.attached_administration(),
+                    context.access_commands(),
                     request,
                     address,
                     serve_through,
@@ -813,43 +746,32 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::BeginConnecting => {
-                spawn_remote_listing(managed.attached_administration(), pairing());
+                spawn_remote_listing(context.access_commands(), pairing());
             }
             ApplicationTransition::BeginPairing(request) => {
-                spawn_remote_listing(managed.attached_administration(), pairing());
-                spawn_machine_finding(managed.attached_administration(), request, pairing());
+                spawn_remote_listing(context.access_commands(), pairing());
+                spawn_machine_finding(context.access_commands(), request, pairing());
             }
             ApplicationTransition::FindMachines(request) => {
-                spawn_machine_finding(managed.attached_administration(), request, pairing());
+                spawn_machine_finding(context.access_commands(), request, pairing());
             }
             ApplicationTransition::ListEverywhereRemotes(request_id) => {
-                spawn_everywhere_remote_listing(
-                    managed.attached_administration(),
-                    request_id,
-                    pairing(),
-                );
+                spawn_everywhere_remote_listing(context.access_commands(), request_id, pairing());
             }
             ApplicationTransition::OpenInteractiveDesktop(request) => {
                 if let Some((_, previous)) = self.interactive_desktop.take() {
                     previous.abort();
                 }
                 let owner_id = request.owner_id;
-                let task = spawn_interactive_desktop_stream(
-                    managed.attached_administration(),
-                    request,
-                    pairing(),
-                );
+                let task =
+                    spawn_interactive_desktop_stream(context.access_commands(), request, pairing());
                 self.interactive_desktop = Some((owner_id, task));
             }
             ApplicationTransition::SubmitInteractiveDesktopCode(request) => {
-                spawn_interactive_desktop_code(
-                    managed.attached_administration(),
-                    request,
-                    pairing(),
-                );
+                spawn_interactive_desktop_code(context.access_commands(), request, pairing());
             }
             ApplicationTransition::CancelInteractiveDesktop { owner_id } => {
-                let commands = managed.attached_administration();
+                let commands = context.access_commands();
                 let results = pairing();
                 let stream_task = self
                     .interactive_desktop
@@ -885,22 +807,15 @@ impl TuiClient {
                     previous.abort();
                 }
                 let owner_id = request.owner_id;
-                let task = spawn_interactive_laptop_stream(
-                    managed.attached_administration(),
-                    request,
-                    pairing(),
-                );
+                let task =
+                    spawn_interactive_laptop_stream(context.access_commands(), request, pairing());
                 self.interactive_laptop = Some((owner_id, task));
             }
             ApplicationTransition::SubmitInteractiveLaptopCode(request) => {
-                spawn_interactive_laptop_code(
-                    managed.attached_administration(),
-                    request,
-                    pairing(),
-                );
+                spawn_interactive_laptop_code(context.access_commands(), request, pairing());
             }
             ApplicationTransition::CancelInteractiveLaptop { owner_id } => {
-                let commands = managed.attached_administration();
+                let commands = context.access_commands();
                 let stream_task = self
                     .interactive_laptop
                     .take_if(|(active, _)| *active == owner_id)
@@ -919,31 +834,16 @@ impl TuiClient {
                 });
             }
             ApplicationTransition::PreviewInvite { request, invite } => {
-                spawn_invite_preview(
-                    managed.attached_administration(),
-                    request,
-                    invite,
-                    pairing(),
-                );
+                spawn_invite_preview(context.access_commands(), request, invite, pairing());
             }
             ApplicationTransition::PrepareInvite { request, prepare } => {
-                spawn_invite_prepare(
-                    managed.attached_administration(),
-                    request,
-                    prepare,
-                    pairing(),
-                );
+                spawn_invite_prepare(context.access_commands(), request, prepare, pairing());
             }
             ApplicationTransition::RedeemInvite {
                 request,
                 redemption,
             } => {
-                spawn_invite_redemption(
-                    managed.attached_administration(),
-                    request,
-                    redemption,
-                    pairing(),
-                );
+                spawn_invite_redemption(context.access_commands(), request, redemption, pairing());
             }
             // The loop's `asks_for` hands every other transition to the
             // runtime as its own or the model's, so none reaches here.
@@ -1032,11 +932,7 @@ pub(super) enum PairingResult {
         error: String,
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    PeerUpdateAnswered {
-        request: crate::tui::ServeRequest,
-        result: Result<(), String>,
-    },
-    PeersRemoved,
+    Peers(PeerAnswer<crate::tui::ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
     MachineRelaysKnown {
@@ -1121,7 +1017,6 @@ pub(super) enum PairingResult {
     },
     RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
     ServingStandingRead(crate::protocol::ServingStanding),
-    OperationFailed(String),
 }
 
 fn spawn_invite_redemption(
@@ -1586,11 +1481,9 @@ fn spawn_check_connectivity(
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let deadline = shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE;
-        let result = match tokio::time::timeout(deadline, commands.probe_remote(&name)).await {
-            Ok(outcome) => outcome.map_err(|error| error.to_string()),
-            Err(_) => Err("connectivity check timed out".to_owned()),
-        };
+        let result = shaman_client_runtime::access::check_connectivity(&commands, &name)
+            .await
+            .map_err(|error| error.to_string());
         let _ = results.send(PairingResult::RemoteProbed { name, result });
         if let Ok(snapshots) = commands.remote_connectivity().await {
             let _ = results.send(PairingResult::RemoteConnectivityUpdated(snapshots));
@@ -1672,42 +1565,6 @@ fn spawn_remote_removal(commands: Administration, name: String, results: Answers
             .await
             .map_err(|error| error.to_string());
         let _ = results.send(PairingResult::RemoteRemoved { name, result });
-    });
-}
-
-/// Asks for one change of what the Peer `peer_id` may do here.
-fn spawn_peer_update(
-    commands: Administration,
-    request: crate::tui::ServeRequest,
-    peer_id: String,
-    update: crate::protocol::UpdatePeerRequest,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = change_peer(&commands, PeerChange::Update(peer_id, update))
-            .await
-            .map_err(|error| error.to_string());
-        let _ = results.send(PairingResult::PeerUpdateAnswered { request, result });
-    });
-}
-
-/// Ends the Pairing with the Peer `peer_id`, or with every one where it names
-/// none.
-fn spawn_peer_removal(
-    commands: Administration,
-    peer_id: Option<String>,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let removed = change_peer(
-            &commands,
-            peer_id.map_or(PeerChange::RemoveEvery, PeerChange::Remove),
-        )
-        .await;
-        let _ = results.send(match removed {
-            Ok(()) => PairingResult::PeersRemoved,
-            Err(error) => PairingResult::OperationFailed(error.to_string()),
-        });
     });
 }
 
