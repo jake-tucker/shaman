@@ -571,38 +571,62 @@ fn a_turn_folds_marker_counts_the_work_it_stands_for_open_or_shut() {
 
 #[test]
 fn compact_progress_keeps_failed_work_in_the_fold_and_standalone_errors_in_view() {
-    let snapshot = session(
+    let mut snapshot = session(
         TurnStatus::Active,
         vec![
+            Entry::Reasoning("How to fix it"),
+            Entry::ToolCall("read_file"),
+            Entry::Edit(&["src/main.rs"]),
             Entry::Command("cargo test", ActivityStatus::Failed),
             Entry::Error("Retrying the connection"),
         ],
     );
-    let mut view = View::opening_at(GroupPosture::Expanded);
+    for activity in &mut snapshot.activities {
+        match activity {
+            Activity::Reasoning { status, .. }
+            | Activity::ToolCall { status, .. }
+            | Activity::FileChange { status, .. } => *status = ActivityStatus::Failed,
+            _ => {}
+        }
+    }
+    let mut view = View::opening_at(GroupPosture::Collapsed);
     view.settings.compact_progress = true;
+    view.settings.reasoning_visibility = ReasoningVisibility::Shown;
     let planner = TranscriptPlanner::default();
     let turn = snapshot.turns[0].id;
-    let activities = activity_ids(&snapshot);
-    let error = UnitKey::Activity(activities[1]);
+    let [reasoning, tool, edit, command, error] = &snapshot.activities[..] else {
+        unreachable!("the turn holds four failed activities and a standalone error")
+    };
+    let error = UnitKey::Activity(error.id());
 
     let units = planner.units(0, &snapshot, &[], view.disclosure());
     assert_eq!(keys(&units), vec![UnitKey::TurnFold(turn), error]);
     let TranscriptUnit::TurnFold(marker) = &units[0] else {
         unreachable!("the first unit is the live marker")
     };
-    assert_eq!(marker.counted(), "Failed cargo test · 1 failed · 1 command");
+    assert_eq!(
+        marker.counted(),
+        "Failed cargo test · 4 failed · 1 tool · 1 command · 1 edit"
+    );
 
     view.turns.toggle(turn);
+    view.groups.expand(tool.id());
     let opened = planner.units(0, &snapshot, &[], view.disclosure());
     assert_eq!(
         keys(&opened),
         vec![
             UnitKey::TurnFold(turn),
-            UnitKey::Group(activities[0]),
-            UnitKey::Activity(activities[0]),
+            UnitKey::Activity(reasoning.id()),
+            UnitKey::Group(tool.id()),
+            UnitKey::Activity(tool.id()),
+            UnitKey::Activity(edit.id()),
+            UnitKey::Activity(command.id()),
             error,
         ]
     );
+    for member in [tool, command] {
+        assert_eq!(resolved_fold_step(&view.folds, member), FoldStep::Peek);
+    }
 }
 
 #[test]
