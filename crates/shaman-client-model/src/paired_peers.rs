@@ -503,6 +503,7 @@ pub struct PeerReading<'a> {
     pub fingerprint: &'a str,
     /// Whether [`Self::seen`] says it is connected, for a Client to mark.
     pub connected: bool,
+    pub paused: bool,
     /// Current serving path(s) this Peer is connected over (e.g.
     /// `"Direct · QUIC"`, `"Direct · TCP"`, or overlapping paths), shown in
     /// serving details across CLI, TUI, and desktop (ADR-0124, #1190).
@@ -535,6 +536,7 @@ impl<'a> PeerReading<'a> {
             name: &peer.name,
             fingerprint: short_fingerprint(&peer.fingerprint),
             connected: peer.connected,
+            paused,
             active_paths: peer
                 .active_paths
                 .iter()
@@ -839,7 +841,8 @@ pub enum PeerEditAnswered {
 pub struct PeerEdit {
     revision: u64,
     confirming: bool,
-    restoring: bool,
+    restoring: Option<PeerGrant>,
+    needs_review: bool,
     peer_id: String,
     draft: GrantDraft,
     /// Whether the owner has explicitly confirmed the deliberate review for
@@ -867,7 +870,8 @@ impl PeerEdit {
             peer_id: peer.id.clone(),
             revision: peer.grant_revision,
             confirming: false,
-            restoring,
+            restoring: restoring.then(|| draft.grant()),
+            needs_review: false,
             draft,
             network_read_reviewed: false,
             saving: None,
@@ -932,6 +936,10 @@ impl PeerEdit {
         self.saving.is_none() && self.draft.request().is_some() && !self.needs_network_read_review()
     }
 
+    pub const fn needs_review(&self) -> bool {
+        self.needs_review
+    }
+
     pub fn confirming(&self) -> bool {
         self.confirming && !self.is_saving()
     }
@@ -948,7 +956,7 @@ impl PeerEdit {
         }
         let mut changes = Vec::new();
         if held.is_paused() {
-            changes.push(if self.restoring {
+            changes.push(if self.restoring.is_some() {
                 "Review saved access before resuming".to_owned()
             } else {
                 "Resume access".to_owned()
@@ -992,10 +1000,41 @@ impl PeerEdit {
         let Some(peer) = peers.iter().find(|peer| peer.id == self.peer_id) else {
             return false;
         };
-        if self.revision != peer.grant_revision {
-            return self.is_saving();
-        }
         if let Some(held) = peer.grant.grant() {
+            if self.revision != peer.grant_revision {
+                // Rebase explicit edits, never a previous pairing's suggested resume terms.
+                if let Some(saved) = self.restoring.take() {
+                    let proposed = self.draft.grant();
+                    self.draft.capabilities = PeerCapability::ALL
+                        .into_iter()
+                        .filter(|&c| proposed.allows(c) != saved.allows(c))
+                        .map(|c| (c, proposed.allows(c)))
+                        .collect();
+                    self.draft.posture_ceiling = (proposed.posture_ceiling()
+                        != saved.posture_ceiling())
+                    .then_some(proposed.posture_ceiling());
+                }
+                self.revision = peer.grant_revision;
+                self.confirming = false;
+                self.network_read_reviewed = false;
+                self.needs_review = true;
+                let current = held
+                    .capabilities()
+                    .iter()
+                    .map(|&c| capability_words(c).label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.refusal = Some(format!(
+                    "Access changed. Review your edits. Now {} ({}) with a {} limit.",
+                    held.summary(),
+                    if current.is_empty() {
+                        "no permissions"
+                    } else {
+                        &current
+                    },
+                    ceiling_words(held.posture_ceiling()).label
+                ));
+            }
             self.draft.held = held;
             if !self.draft.expands_network_read() {
                 self.network_read_reviewed = false;
@@ -1011,6 +1050,11 @@ impl PeerEdit {
     /// been deliberately reviewed.
     pub fn save(&mut self, request_id: u64) -> Option<UpdatePeerRequest> {
         if !self.can_save() {
+            return None;
+        }
+        if std::mem::take(&mut self.needs_review) {
+            self.refusal = None;
+            self.confirming = self.draft.warning().is_some();
             return None;
         }
         if self.draft.warning().is_some() && !self.confirming {
@@ -1035,7 +1079,10 @@ impl PeerEdit {
         match result {
             Ok(()) => PeerEditAnswered::Saved,
             Err(why) => {
-                self.refusal = Some(why);
+                self.confirming = false;
+                if !self.needs_review {
+                    self.refusal = Some(why);
+                }
                 PeerEditAnswered::Refused
             }
         }

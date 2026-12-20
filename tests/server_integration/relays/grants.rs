@@ -1168,7 +1168,8 @@ async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_
     ));
 
     for round in ["once", "and again"] {
-        servers.hold(&[PeerCapability::SessionsOperate]).await;
+        let before = servers.peer().await.grant.grant().unwrap();
+        servers.hold(&[]).await;
         let forbidden = loop {
             match next_catalog_event(&mut catalog).await {
                 // The stream ending is a drop until the workstation says why.
@@ -1189,10 +1190,10 @@ async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_
         assert_eq!(required, Some(PeerCapability::SessionsRead));
         assert_eq!(message, PeerCapability::SessionsRead.refusal());
 
-        // An edit that still withholds them wakes nothing.
-        servers
-            .hold(&[PeerCapability::SessionsOperate, PeerCapability::UsageRead])
-            .await;
+        let paused = servers.peer().await;
+        assert!(paused.connected);
+        assert_eq!(paused.saved_grant.as_ref(), Some(&before));
+        assert!(paused.grant.grant().unwrap().is_paused());
         assert!(
             timeout(Duration::from_millis(250), catalog.next())
                 .await
@@ -1209,7 +1210,8 @@ async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_
         assert_eq!(remote.status, RemoteStatus::Available);
         assert!(!remote.allows(PeerCapability::SessionsRead));
 
-        servers.hold(full().capabilities()).await;
+        servers.hold(before.capabilities()).await;
+        assert!(servers.peer().await.saved_grant.is_none());
         let resumed = next_catalog_event(&mut catalog).await;
         assert!(
             matches!(resumed, Some(ManagedEvent::SessionCatalogReconciled(_))),
@@ -2926,4 +2928,61 @@ async fn pairing_review_unreviewed_v162_legacy_offer_upgrade_and_one_sided_retai
         mac.shutdown().await;
         studio.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn paused_terms_belong_only_to_one_enrolment_and_revision_alone_is_not_an_edit() {
+    let servers = Granted::holding("grant-replacement", &paused()).await;
+    let legacy = servers.peer().await;
+    assert!(legacy.saved_grant.is_none());
+    let empty = UpdatePeerRequest {
+        expected_revision: Some(legacy.grant_revision),
+        ..Default::default()
+    };
+    assert_eq!(
+        error_code(&servers.update(empty).await.unwrap_err()),
+        SessionErrorCode::InvalidCommand
+    );
+    assert!(servers.peer().await.grant.grant().unwrap().is_paused());
+    for remove in [false, true] {
+        servers.hold(&[PeerCapability::UsageRead]).await;
+        servers.hold(&[]).await;
+        let prior = servers.peer().await;
+        assert!(prior.saved_grant.is_some());
+        if remove {
+            servers
+                .workstation
+                .client
+                .remove_peer(&prior.id)
+                .await
+                .unwrap();
+            assert!(
+                servers
+                    .workstation
+                    .client
+                    .list_peers()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let invite = servers
+            .workstation
+            .client
+            .issue_invite(
+                IssueInviteRequest::offering(vec![servers.workstation.way()]).granting(paused()),
+            )
+            .await
+            .unwrap()
+            .invite;
+        servers
+            .laptop
+            .redeem_as(invite, if remove { "fresh" } else { "replacement" })
+            .await
+            .unwrap();
+        let current = servers.peer().await;
+        assert!(current.saved_grant.is_none());
+        assert_ne!(current.grant_revision, prior.grant_revision);
+    }
+    servers.shutdown().await;
 }

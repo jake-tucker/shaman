@@ -270,6 +270,7 @@ struct PeersView {
     removing: Option<ServeRequest>,
     error: Option<String>,
     editing: Option<(PeerEdit, GrantFocus)>,
+    confirm_selected: bool,
 }
 
 /// Which Peers a removal ends the Pairings of.
@@ -339,6 +340,7 @@ struct PairedPeer {
 /// The editor of a Grant, as a frame draws it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GrantEditorView<'a> {
+    pub(super) confirm_selected: bool,
     pub(super) edit: Option<&'a PeerEdit>,
     /// The Peer whose Grant it is; none for an Invite's.
     pub(super) peer_id: Option<&'a str>,
@@ -1921,8 +1923,10 @@ impl ServeOverlay {
         match &self.state {
             ServeOverlayState::Viewing(PeersView {
                 editing: Some((edit, focus)),
+                confirm_selected,
                 ..
             }) => Some(GrantEditorView {
+                confirm_selected: *confirm_selected,
                 peer_id: Some(edit.peer_id()),
                 draft: edit.draft(),
                 focus: *focus,
@@ -1936,6 +1940,7 @@ impl ServeOverlay {
                 granting: Some((draft, focus, reviewed)),
                 ..
             }) => Some(GrantEditorView {
+                confirm_selected: false,
                 peer_id: None,
                 draft,
                 focus: *focus,
@@ -1962,8 +1967,13 @@ impl ServeOverlay {
         match &mut self.state {
             ServeOverlayState::Viewing(PeersView {
                 editing: Some((edit, focus)),
+                confirm_selected,
                 ..
             }) => {
+                if edit.confirming() {
+                    *confirm_selected = !*confirm_selected;
+                    return;
+                }
                 edit.change_draft(|draft| focus.change(draft, step));
             }
             ServeOverlayState::Choosing(Choice {
@@ -2003,8 +2013,14 @@ impl ServeOverlay {
             }
             ServeOverlayState::Viewing(PeersView {
                 editing: Some((edit, _)),
+                confirm_selected,
                 ..
             }) => {
+                if edit.confirming() && !*confirm_selected {
+                    self.cancel_grant();
+                    return None;
+                }
+                *confirm_selected = false;
                 if edit.needs_network_read_review() {
                     edit.confirm_network_read_review();
                     return None;
@@ -2016,7 +2032,7 @@ impl ServeOverlay {
                         update,
                     });
                 }
-                if !edit.is_saving() && !edit.confirming() {
+                if !edit.is_saving() && !edit.confirming() && !edit.can_save() {
                     self.cancel_grant();
                 }
                 None
@@ -2556,14 +2572,7 @@ impl ServeOverlay {
         if let Some((edit, _)) = &mut view.editing
             && !edit.follow(peers)
         {
-            view.error = Some(
-                if peers.iter().any(|peer| peer.id == edit.peer_id()) {
-                    "Access changed. Reopen the editor to review the current permissions."
-                } else {
-                    "That peer is no longer paired with this machine"
-                }
-                .to_owned(),
-            );
+            view.error = Some("That peer is no longer paired with this machine".to_owned());
             self.cancel_grant();
         }
     }

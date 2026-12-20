@@ -531,18 +531,40 @@ pub(super) fn grant_editor_lines(
     let about = GrantRow::ALL[editor.focus.index()]
         .words(editor.draft)
         .about;
-    let enter_hint =
-        if editor.edit.is_some_and(|edit| edit.confirming()) || editor.network_read_review_armed {
-            "Enter confirm"
-        } else if editor.network_read_review.is_some() {
-            "Enter review"
-        } else if whose.is_some() {
-            "Enter save"
-        } else {
-            "Enter keep"
-        };
+    let enter_hint = if editor.edit.is_some_and(|edit| edit.needs_review()) {
+        "Enter review"
+    } else if editor.network_read_review_armed {
+        "Enter confirm"
+    } else if editor.network_read_review.is_some() {
+        "Enter review"
+    } else if whose.is_some() {
+        "Enter save"
+    } else {
+        "Enter keep"
+    };
     let keys = if editor.saving {
         vec![Line::styled("Saving…", theme.text.subdued)]
+    } else if editor.edit.is_some_and(|edit| edit.confirming()) {
+        let choices = if editor.confirm_selected {
+            "Cancel   › Confirm changes"
+        } else {
+            "› Cancel   Confirm changes"
+        };
+        key_lines(
+            &[
+                choices,
+                "←→ choose",
+                if editor.confirm_selected {
+                    "Enter confirm"
+                } else {
+                    "Enter cancel"
+                },
+            ],
+            width,
+            theme.text.primary,
+        )
+    } else if editor.network_read_review_armed {
+        key_lines(&[enter_hint, "Esc cancel"], width, theme.text.subdued)
     } else {
         key_lines(
             &["↑↓ move", "←→ or Space change", enter_hint, "Esc cancel"],
@@ -551,6 +573,18 @@ pub(super) fn grant_editor_lines(
         )
     };
     let mut said = Vec::new();
+    if let Some(warning) = editor.draft.warning() {
+        said.extend(wrapped_lines(warning, width, theme.feedback.warning));
+    }
+    if let Some(refusal) = editor.refusal {
+        said.extend(wrapped_lines(refusal, width, theme.feedback.error));
+    }
+    let review_lines = editor
+        .edit
+        .map(|edit| edit.review())
+        .filter(|text| !text.is_empty())
+        .map(|text| wrapped_lines(&text, width, theme.text.subdued))
+        .unwrap_or_default();
     if let Some(review) = editor.network_read_review {
         said.extend(wrapped_lines(
             review.heading,
@@ -574,6 +608,7 @@ pub(super) fn grant_editor_lines(
             Vec::new()
         };
         if said.len()
+            + review_lines.len()
             + eligible_lines.len()
             + disclosure_lines.len()
             + armed_lines.len()
@@ -585,19 +620,13 @@ pub(super) fn grant_editor_lines(
         said.extend(disclosure_lines);
         said.extend(armed_lines);
     }
-    if let Some(warning) = editor.draft.warning() {
-        said.extend(wrapped_lines(warning, width, theme.feedback.warning));
-    }
-    if let Some(refusal) = editor.refusal {
-        said.extend(wrapped_lines(refusal, width, theme.feedback.error));
-    }
-    // Keep the confirmation keys and the focused permission visible on short terminals.
-    if let Some(edit) = editor.edit {
-        let review = wrapped_lines(&edit.review(), width, theme.text.subdued);
-        if review.len() + said.len() + keys.len() < height {
-            said.extend(review);
-        }
-    }
+    // Keep at least the start of the change summary and the keys on short terminals.
+    let room = height.saturating_sub(keys.len());
+    let summary = review_lines
+        .len()
+        .min(room.saturating_sub(said.len()).max(1));
+    said.truncate(room.saturating_sub(summary));
+    said.extend(review_lines.into_iter().take(summary));
     let mut around = [
         Part {
             gives_way: 1,

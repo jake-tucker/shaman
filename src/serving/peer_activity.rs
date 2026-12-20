@@ -1014,7 +1014,7 @@ mod tests {
             last_seen_at: None,
             identity: None,
             saved_grant: None,
-            grant_revision: uuid::Uuid::new_v4().as_u64_pair().0,
+            grant_revision: crate::serving::new_grant_revision(),
             grant_edits: 0,
             network_sharing: Default::default(),
         };

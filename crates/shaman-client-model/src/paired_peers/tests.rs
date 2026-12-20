@@ -808,7 +808,9 @@ fn resume_reviews_exact_saved_terms_and_stale_reviews_expire() {
     assert_eq!(edit.draft().grant(), saved);
     assert!(edit.can_save());
     peer.grant_revision += 1;
-    assert!(!edit.follow(&[peer]));
+    assert!(edit.follow(&[peer]));
+    assert!(edit.needs_review());
+    assert!(!edit.confirming());
 
     let mut peer = laptop(PeerGrantPreset::Full.grant());
     let mut edit = editing(&peer);
@@ -818,5 +820,40 @@ fn resume_reviews_exact_saved_terms_and_stale_reviews_expire() {
     edit.change_draft(|d| d.choose(GrantChoice::Paused));
     assert!(!edit.confirming());
     peer.grant_revision += 1;
-    assert!(!edit.follow(&[peer]));
+    assert!(edit.follow(&[peer]));
+    assert!(edit.needs_review());
+    assert!(!edit.confirming());
+}
+
+#[test]
+fn conflicting_save_rebases_in_either_event_order_and_requires_review() {
+    for answer_first in [true, false] {
+        let mut peer = laptop(PeerGrantPreset::Full.grant());
+        let mut edit = editing(&peer);
+        edit.change_draft(|d| d.toggle(PeerCapability::AgentsRemote));
+        assert!(edit.save(1).is_none());
+        assert_eq!(edit.save(2).unwrap().expected_revision, Some(0));
+        peer.grant_revision = 1;
+        peer.grant = PeerGrant::new(PeerCapability::ALL, PostureCeiling::Routine).into();
+        let refuse = |edit: &mut PeerEdit| {
+            assert_eq!(
+                edit.answered(2, Err("Access changed".into())),
+                PeerEditAnswered::Refused
+            );
+            assert!(!edit.confirming());
+        };
+        if answer_first {
+            refuse(&mut edit);
+        }
+        assert!(edit.follow(&[peer]));
+        if !answer_first {
+            refuse(&mut edit);
+        }
+        assert!(edit.refusal().unwrap().contains("Access changed"));
+        assert_eq!(edit.draft().posture_ceiling(), PostureCeiling::Routine);
+        assert!(!edit.draft().allows(PeerCapability::AgentsRemote));
+        assert!(edit.save(3).is_none());
+        assert!(edit.confirming());
+        assert_eq!(edit.save(4).unwrap().expected_revision, Some(1));
+    }
 }
