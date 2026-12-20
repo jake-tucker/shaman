@@ -108,10 +108,11 @@ pub(crate) fn parse_pq_software_store_env(
 /// This Server's identity key.
 #[derive(Debug, Subcommand)]
 pub enum IdentityCommand {
-    /// Says where this server's identity key is kept, what this machine
-    /// allows of keeping one in software, whether its hardware could keep
-    /// one now, and what replacing it would end. This is the default.
+    /// Shows saved identity and trust information without checking hardware.
     Status {
+        /// Explicitly check hardware and key stores for first use or an upgrade.
+        #[arg(long)]
+        probe: bool,
         /// Prints it as JSON on standard output.
         #[arg(long)]
         json: bool,
@@ -177,7 +178,10 @@ impl From<SoftwareTier> for SoftwareFallbackTier {
 /// exit with.
 pub async fn identity(config: ManagedClientConfig, command: Option<IdentityCommand>) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    let command = command.unwrap_or(IdentityCommand::Status { json: false });
+    let command = command.unwrap_or(IdentityCommand::Status {
+        json: false,
+        probe: false,
+    });
     if let IdentityCommand::Rotate {
         identity: Some(strategy),
         ..
@@ -202,7 +206,7 @@ pub async fn identity(config: ManagedClientConfig, command: Option<IdentityComma
         }
     };
     let finished = match command {
-        IdentityCommand::Status { json } => status(&reached, json, &mut out).await,
+        IdentityCommand::Status { json, probe } => status(&reached, json, probe, &mut out).await,
         IdentityCommand::AllowSoftware { tier } => {
             allow_software(&reached, tier.into(), &mut err).await
         }
@@ -311,6 +315,7 @@ pub(crate) async fn ensure_cli_identity_strategy(
         }
     };
     let request = IdentityEnsureRequest {
+        expected_serving: None,
         strategy: Some(strategy.into()),
         software_store: software_store.map(software_store_to_protocol),
     };
@@ -401,8 +406,13 @@ impl Reached {
     }
 }
 
-async fn status(reached: &Reached, json: bool, out: &mut dyn Write) -> anyhow::Result<u8> {
-    let status = reached.status(true).await?;
+async fn status(
+    reached: &Reached,
+    json: bool,
+    probe: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<u8> {
+    let status = reached.status(probe).await?;
     let mut printed = if json {
         serde_json::to_string(&status)?
     } else {

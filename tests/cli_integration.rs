@@ -1443,6 +1443,7 @@ async fn server_identity_works_on_the_data_directory_where_no_server_runs() {
     );
     let json = identity_status_json(&servers, channel).await;
     assert_eq!(json["backing"]["kind"], "none");
+    assert!(json["hardware_probe"].is_null() && json["pq_probe"].is_null());
     assert_eq!(json["allow_software"], serde_json::Value::Null);
 
     let allowed = settled(identity_cli(&servers, channel, &["allow-software", "file"])).await;

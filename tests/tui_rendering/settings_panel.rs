@@ -1708,6 +1708,7 @@ fn remote_access_reads_peers_passively_and_resumes_inviting_after_identity_setup
     use super::identity::{hear, standing};
     use shaman::protocol::{IdentityBacking, LocalIdentityRecordState};
     use shaman::tui::{FirstUseProbeResult, FirstUseTarget};
+    use shaman_client_model::identity_step::{IdentityAnswer, IdentityResult};
     let mut app = Application::default();
     crate::support::drawn::access_snapshot(&mut app);
     let mut absent = standing(IdentityBacking::None);
@@ -1721,24 +1722,28 @@ fn remote_access_reads_peers_passively_and_resumes_inviting_after_identity_setup
     assert!(!screen(&app).contains("This machine's identity"));
     assert!(matches!(
         press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE),
-        ApplicationTransition::BeginFirstUseIdentity { follow: None }
+        ApplicationTransition::BeginFirstUseIdentity
     ));
     assert!(screen(&app).contains("This machine's identity"));
     let target = FirstUseTarget::HardwareMlDsa87;
     assert_eq!(
-        app.handle_event(ApplicationEvent::IdentityFirstUseProbed(
-            FirstUseProbeResult::HardwareReady {
+        app.handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: app.identity_attempt().unwrap(),
+            result: IdentityResult::Probed(FirstUseProbeResult::HardwareReady {
                 target,
                 storage_label: "hardware".into(),
                 folded_summary: "Checked hardware".into()
-            }
-        ))
+            })
+        }))
         .unwrap(),
         ApplicationTransition::PrepareFirstUseIdentity(target)
     );
     assert!(matches!(
-        app.handle_event(ApplicationEvent::IdentityFirstUsePrepared { notice: None })
-            .unwrap(),
+        app.handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: app.identity_attempt().unwrap(),
+            result: IdentityResult::Ready("In hardware".into())
+        }))
+        .unwrap(),
         ApplicationTransition::BeginServing { .. }
     ));
 }

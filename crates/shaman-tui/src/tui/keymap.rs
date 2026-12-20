@@ -843,6 +843,9 @@ pub(super) fn command_for_serve_overlay_event(
             _ => None,
         },
         ServeInputMode::Peers => moved.or_else(of_the_key).or(match pressed {
+            (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeCreateIdentity)
+            }
             (KeyCode::Enter | KeyCode::Char('e'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeEditPeer)
             }

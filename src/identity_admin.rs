@@ -308,27 +308,9 @@ impl IdentityAdmin {
         ))
     }
 
-    /// Follows what changes how the identity stands for as long as the
-    /// Server runs, telling its Clients; and, where a release build keeps
-    /// its key in software already, asks the hardware once, off the async
-    /// workers, whether it could keep one instead. Nothing else asks the
-    /// hardware anything until a use of the key does. Answers the probe it
-    /// began, where it began one.
-    pub(crate) fn start(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// Follow saved state without asking hardware or opening credential stores.
+    pub(crate) fn start(&self) {
         let inner = &self.0;
-        let probe = (inner.run.release_build
-            && self.replaces_in_hardware()
-            && matches!(
-                inner.identity.inspect().map(|inspected| inspected.backing),
-                Ok(IdentityBacking::Software { .. })
-            ))
-        .then(|| {
-            let admin = self.clone();
-            tokio::spawn(async move {
-                admin.probe().await;
-                admin.refresh();
-            })
-        });
         let followed = Arc::downgrade(&self.0);
         let mut peers = inner.serving.peer_changes();
         let mut remotes = inner.serving.redeemer().listing_changes();
@@ -358,7 +340,6 @@ impl IdentityAdmin {
                 IdentityAdmin(inner).refresh();
             }
         });
-        probe
     }
 
     /// How the identity stands, as the Server's Clients are told, moving on
@@ -672,9 +653,22 @@ impl IdentityAdmin {
         &self,
         strategy: Option<StrategyControl>,
         software_store: Option<SoftwareStoreControl>,
+        expected_serving: Option<bool>,
     ) -> Result<IdentityEnsureAnswer> {
         let inner = &self.0;
         let changing = inner.changing.lock().await;
+        if let Some(expected) = expected_serving {
+            anyhow::ensure!(
+                expected == self.serving_settings().is_some_and(|s| s.enabled),
+                "Serving preferences changed. Review serving before trying again."
+            );
+        }
+        if !inner.data_dir.join(IDENTITY_MARKER_FILE).try_exists()? {
+            anyhow::ensure!(
+                self.blast_radius() == IdentityBlastRadius::default(),
+                "The identity is missing but pairings or logins remain. Restore the identity before continuing."
+            );
+        }
         let ensured = inner.identity.ensure_with(strategy, software_store).await?;
         if ensured.created {
             self.forget_what_the_key_said();
@@ -964,6 +958,11 @@ impl IdentityAdmin {
                         detail,
                     };
                 }
+                if self.blast_radius() != IdentityBlastRadius::default() {
+                    return LocalIdentityRecordState::Unreadable {
+                        detail: "This machine still has pairings or relay logins. Restore the missing identity before continuing.".into(),
+                    };
+                }
                 LocalIdentityRecordState::Absent
             }
         }
@@ -1158,6 +1157,37 @@ pub(crate) fn software_store_from_protocol(
 
 fn pq_probe_status_from_report(report: &ProbeReport) -> PqCapabilityProbeStatus {
     let caps = &report.capabilities;
+    for result in [&caps.hardware_87, &caps.hardware_65, &caps.hybrid] {
+        let Some(result) = result else {
+            return PqCapabilityProbeStatus::Blocked {
+                cause: "Could not establish hardware support.".into(),
+                remediation: "Check access to hardware and retry.".into(),
+                folded_summary: report.folded_summary.clone(),
+            };
+        };
+        match result {
+            CapabilityProbeResult::Blocked {
+                detail,
+                remediation,
+                ..
+            } => {
+                return PqCapabilityProbeStatus::Blocked {
+                    cause: detail.clone(),
+                    remediation: remediation.clone(),
+                    folded_summary: report.folded_summary.clone(),
+                };
+            }
+            CapabilityProbeResult::TimedOut { detail } => {
+                return PqCapabilityProbeStatus::Blocked {
+                    cause: detail.clone(),
+                    remediation: "Press r to check again.".to_owned(),
+                    folded_summary: report.folded_summary.clone(),
+                };
+            }
+            CapabilityProbeResult::Available { .. } => break,
+            CapabilityProbeResult::ConfirmedUnsupported { .. } => {}
+        }
+    }
     if let Some(CapabilityProbeResult::Available { storage_label }) = &caps.hardware_87 {
         return PqCapabilityProbeStatus::HardwareMlDsa87 {
             storage_label: storage_label.clone(),
@@ -1191,39 +1221,16 @@ fn pq_probe_status_from_report(report: &ProbeReport) -> PqCapabilityProbeStatus 
             folded_summary: report.folded_summary.clone(),
         };
     }
-    for result in [
-        &caps.hardware_87,
-        &caps.hardware_65,
-        &caps.hybrid,
-        &caps.software_system,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match result {
-            CapabilityProbeResult::Blocked {
-                detail,
-                remediation,
-                ..
-            } => {
-                return PqCapabilityProbeStatus::Blocked {
-                    cause: detail.clone(),
-                    remediation: remediation.clone(),
-                    folded_summary: report.folded_summary.clone(),
-                };
-            }
-            CapabilityProbeResult::TimedOut { detail } => {
-                return PqCapabilityProbeStatus::Blocked {
-                    cause: detail.clone(),
-                    remediation: "Press r to check again.".to_owned(),
-                    folded_summary: report.folded_summary.clone(),
-                };
-            }
-            CapabilityProbeResult::Available { .. }
-            | CapabilityProbeResult::ConfirmedUnsupported { .. } => {}
-        }
-    }
     match &caps.software_system {
+        Some(CapabilityProbeResult::Blocked {
+            detail,
+            remediation,
+            ..
+        }) => PqCapabilityProbeStatus::Blocked {
+            cause: detail.clone(),
+            remediation: remediation.clone(),
+            folded_summary: report.folded_summary.clone(),
+        },
         Some(CapabilityProbeResult::Available { storage_label }) => {
             PqCapabilityProbeStatus::SoftwareOnly {
                 tier: protocol::SoftwareFallbackTier::System,
@@ -1875,48 +1882,16 @@ mod tests {
         assert_ne!(admin.0.identity.fingerprint_pin().await.unwrap(), key);
     }
 
-    /// Following how the identity stands asks the hardware nothing where no
-    /// key has been made, or where hardware keeps it; where a release build
-    /// keeps its key in software, it asks once, off the async workers,
-    /// whether hardware could keep it instead, and says so.
     #[tokio::test]
-    async fn following_the_identity_asks_the_hardware_once_and_only_of_a_software_key() {
-        let fixture = Fixture::new();
-        assert!(
-            fixture.admin(true, true).start().is_none(),
-            "no key, no probe"
-        );
-        fixture.identity().fingerprint_pin().await.unwrap();
-        let probes = fixture.hardware.calls().probes;
-        assert!(
-            fixture.admin(true, true).start().is_none(),
-            "a hardware key, no probe"
-        );
-        assert_eq!(fixture.hardware.calls().probes, probes);
-
+    async fn following_a_saved_software_identity_is_passive_until_explicit_probe() {
         let fixture = Fixture::new();
         fixture.key_in_file().await;
         let probes = fixture.hardware.calls().probes;
-        assert!(
-            fixture.admin(true, false).start().is_none(),
-            "a build that does not ship asks nothing"
-        );
-        assert_eq!(fixture.hardware.calls().probes, probes);
-
         let admin = fixture.admin(true, true);
-        admin
-            .start()
-            .expect("a release build keeping its key in software asks once")
-            .await
-            .unwrap();
-        assert_eq!(fixture.hardware.calls().probes, probes + 1);
-        assert!(matches!(
-            admin.standing().borrow().backing,
-            protocol::IdentityBacking::Software {
-                hardware_available: true,
-                ..
-            }
-        ));
+        admin.start();
+        assert!(admin.status(false).await.unwrap().hardware_probe.is_none());
+        assert_eq!(fixture.hardware.calls().probes, probes);
+        admin.status(true).await.unwrap();
         // What it found is told unasked, without asking again.
         let status = admin.status(false).await.unwrap();
         assert_eq!(
@@ -1967,7 +1942,7 @@ mod tests {
             };
             let probes = fixture.hardware.calls().probes;
             let admin = fixture.admin(true, true);
-            assert!(admin.start().is_none(), "{store}: no probe");
+            admin.start();
             assert_eq!(fixture.hardware.calls().probes, probes);
 
             let status = admin.status(true).await.unwrap();
@@ -2737,6 +2712,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_use_rechecks_serving_and_only_one_concurrent_choice_installs() {
+        let fixture = Fixture::new();
+        let admin = fixture.admin(true, true);
+        assert!(admin.ensure_identity(None, None, Some(true)).await.is_err());
+        assert!(matches!(
+            admin.status(false).await.unwrap().record,
+            Some(LocalIdentityRecordState::Absent)
+        ));
+        let create = || admin.ensure_identity(Some(StrategyControl::Hardware), None, Some(false));
+        let (left, right) = tokio::join!(create(), create());
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert_ne!(left.created, right.created);
+        assert_eq!(left.status.record, right.status.record);
+    }
+
+    #[tokio::test]
     async fn rotate_and_ensure_with_explicit_strategy_create_exact_target_warn_and_preserve_software_consent()
      {
         let fixture = Fixture::new();
@@ -2751,7 +2742,7 @@ mod tests {
         // 1. First-use ensure with `--identity hybrid` on a hardware-capable machine
         //    actually creates a Hybrid identity and emits a weaker-choice warning.
         let ensured = admin
-            .ensure_identity(Some(StrategyControl::Hybrid), None)
+            .ensure_identity(Some(StrategyControl::Hybrid), None, None)
             .await
             .unwrap();
         assert!(ensured.created);
@@ -2778,6 +2769,7 @@ mod tests {
             .ensure_identity(
                 Some(StrategyControl::Software),
                 Some(SoftwareStoreControl::File),
+                None,
             )
             .await
             .unwrap();

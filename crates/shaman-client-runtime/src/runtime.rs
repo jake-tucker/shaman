@@ -1585,6 +1585,11 @@ impl<C: Client> Runtime<C> {
                     let _ = arrivals.send(Arrival::Answer(RuntimeEvent::RelayEntries(answer)));
                 });
             }
+            RuntimeRequest::Identity(ask) => crate::spawn::identity::spawn(
+                self.managed.administration(),
+                ask,
+                self.arrivals.clone(),
+            ),
             RuntimeRequest::Wsl(ask) => crate::spawn::spawn_wsl_ask(
                 self.managed.administration(),
                 ask,

@@ -783,6 +783,13 @@ impl RelayOverlay {
     /// shown again rather than begun anew, since its code still stands. On a row
     /// whose Login stands, the reader asks for one regardless, to stand under
     /// another Account, as a Relay joining no two Accounts tells them to.
+    pub(super) fn defer_login(&mut self) {
+        self.state = Self::listing(None);
+    }
+    pub(super) fn resume_login(&mut self, address: String, afresh: bool) -> Option<RelayLoginAct> {
+        self.position(&address)?;
+        self.log_in_to(address, afresh)
+    }
     pub(super) fn log_in(&mut self) -> Option<RelayLoginAct> {
         if !matches!(self.state, RelayOverlayState::Listing { .. }) {
             return None;

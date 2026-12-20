@@ -507,6 +507,7 @@ pub enum SemanticCommandId {
     /// software-backed identity key dismissed for good, for that key.
     ServeDismissIdentityNotice,
     /// Reveals or hides this machine's full 64-hex fingerprint in `/serve`.
+    ServeCreateIdentity,
     ServeToggleFingerprint,
     /// Copies the revealed full fingerprint (local or peer) in `/serve`.
     ServeCopyFingerprint,
@@ -1201,6 +1202,7 @@ impl SemanticCommandId {
             Self::ServeDirectExtraCancel => "serve.direct.extra.cancel",
             Self::ServeMoveToHardware => "serve.identity.move-to-hardware",
             Self::ServeDismissIdentityNotice => "serve.identity.dismiss-notice",
+            Self::ServeCreateIdentity => "serve.identity.create",
             Self::ServeToggleFingerprint => "serve.identity.toggle-fingerprint",
             Self::ServeCopyFingerprint => "serve.identity.copy-fingerprint",
             Self::ServeTogglePeerDetails => "serve.peer.toggle-details",

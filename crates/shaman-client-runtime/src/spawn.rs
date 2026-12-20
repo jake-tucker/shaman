@@ -2643,3 +2643,5 @@ mod update_tests {
         assert!(!reading.helper_running, "a journal holds no lock");
     }
 }
+
+pub(crate) mod identity;

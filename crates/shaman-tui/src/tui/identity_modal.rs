@@ -57,22 +57,7 @@ const UNINTERRUPTED: &str = "Sessions and turns running on this machine carry on
 /// What the button that puts the modal away says.
 pub(super) const CANCEL: &str = "Cancel";
 
-/// The use of the identity key a problem interrupted, tried again once it is
-/// put right.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum IdentityUse {
-    /// `/serve` opening where the key was refused while Serving ran, to
-    /// recover from that first.
-    OpenServe,
-    /// `/serve` preparing Serving.
-    Serve,
-    /// `/serve` issuing an Invite of the ways chosen.
-    IssueInvite,
-    /// `/pair` or `/connect` redeeming an Invite.
-    Redeem,
-    /// `/relay` logging in at the Relay at this address.
-    RelayLogin(String),
-}
+pub use shaman_client_model::identity_step::IdentityUse;
 
 /// What the Client's own Server is asked to do of its identity, confirmed
 /// in the modal.

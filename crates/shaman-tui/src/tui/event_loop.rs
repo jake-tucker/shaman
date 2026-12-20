@@ -590,14 +590,6 @@ impl RunLoop {
         let runtime = |request| Ask::Runtime(request);
         match transition {
             Transition::Continue => {}
-            Transition::BeginFirstUseIdentity {
-                follow: Some(follow),
-            } if matches!(*follow, Transition::ListRelays(_)) => {
-                self.asks_for(*follow, asks);
-                asks.push(Ask::Own(TuiRequest::Transition(
-                    Transition::BeginFirstUseIdentity { follow: None },
-                )));
-            }
             Transition::ListRelays(request) => {
                 self.relay_request(request, shaman_client_model::relays::Operation::List, asks)
             }
@@ -615,6 +607,18 @@ impl RunLoop {
                 shaman_client_model::relays::Operation::Remove(address, review),
                 asks,
             ),
+            Transition::BeginFirstUseIdentity
+            | Transition::RetryFirstUseIdentityProbe
+            | Transition::PrepareFirstUseIdentity(_) => {
+                let target = if let Transition::PrepareFirstUseIdentity(t) = transition {
+                    Some(t)
+                } else {
+                    None
+                };
+                if let Some(ask) = self.application.state.identity_step.ask(target) {
+                    asks.push(runtime(RuntimeRequest::Identity(ask)));
+                }
+            }
             Transition::Exit => asks.push(Ask::Exit),
             Transition::SessionEnded => asks.push(runtime(RuntimeRequest::EndSubscription)),
             Transition::DetachSession => asks.push(runtime(RuntimeRequest::LeaveSession)),
@@ -1684,6 +1688,10 @@ impl RunLoop {
                     self.apply(event, asks)?;
                     self.retries_waiting_on_relays(asks);
                 }
+            }
+            RuntimeEvent::Identity(answer) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::IdentityAnswer(answer), asks)?;
             }
             RuntimeEvent::Wsl(answer) => {
                 self.needs_redraw = true;

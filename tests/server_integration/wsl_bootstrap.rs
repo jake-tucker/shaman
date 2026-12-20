@@ -382,8 +382,8 @@ impl WslHost for PairedBootstrapHost {
             });
         }
 
-        // 3. `server identity status --json` against the REAL simulated WSL2 Server
-        if command.args == ["server", "identity", "status", "--json"] {
+        // 3. `server identity status --json --probe` against the REAL simulated WSL2 Server
+        if command.args == ["server", "identity", "status", "--json", "--probe"] {
             self.distro_server.ensure_running().await;
             let wsl_client = self.distro_server.dirs.connect_client().await;
             let status = wsl_client

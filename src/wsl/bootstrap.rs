@@ -1697,7 +1697,7 @@ impl WslService {
             .run_command(WslCommand::exec(
                 distro,
                 linux_executable,
-                ["server", "identity", "status", "--json"],
+                ["server", "identity", "status", "--json", "--probe"],
             ))
             .await
             .map_err(|error| JobAbort::failed("awaiting_identity_consent", error.to_string()))?;
@@ -1966,7 +1966,7 @@ impl WslService {
                     .run_command(WslCommand::exec(
                         distro,
                         linux_executable,
-                        ["server", "identity", "status", "--json"],
+                        ["server", "identity", "status", "--json", "--probe"],
                     ))
                     .await
                     .ok()
@@ -3016,7 +3016,7 @@ mod tests {
                         stderr: Vec::new(),
                     });
                 }
-                if command.args == ["server", "identity", "status", "--json"] {
+                if command.args == ["server", "identity", "status", "--json", "--probe"] {
                     return match self.wsl_identity_status.lock().unwrap().clone() {
                         Ok(status) => Ok(WslCommandOutput {
                             exit_code: Some(0),

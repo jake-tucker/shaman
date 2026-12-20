@@ -520,6 +520,9 @@ pub struct IdentityRotateRequest {
 /// Local administration only — outside the held Pairing wire.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IdentityEnsureRequest {
+    /// Local interactive clients confirm before creation may resume serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_serving: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<IdentityStrategyChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

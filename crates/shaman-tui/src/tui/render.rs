@@ -57,7 +57,7 @@ use super::{
     found_machines::{FoundMachine, FoundMachines, GroupState, MachineGroup, MachineState},
     icon_picker,
     identity_modal::{CANCEL, IdentityButtons},
-    identity_step::RequestingOverlay,
+    identity_step::{RenderStep, RequestingOverlay},
     keymap::binding_label,
     list_editor::ListEditorView,
     list_window::WindowEntry,
@@ -797,7 +797,17 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 },
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if state.needs_first_use_identity() {
+                wrapped_lines(
+                    shaman_client_model::identity_copy::NO_IDENTITY_CREATED_YET,
+                    area.width.saturating_sub(2),
+                    theme.text.subdued,
+                )
+            } else {
+                vec![]
+            }
+        });
     if let Some(label) = overlay.loading_label() {
         let mut lines = step_notice;
         lines.extend(wrapped_lines(
@@ -880,7 +890,8 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             Some(RelayState::Unreachable) => "Unreachable",
             Some(RelayState::LoginNeeded) | None => "login needed",
         };
-        let mut body = vec![Line::styled("Fingerprint", theme.text.subdued)];
+        let mut body = step_notice;
+        body.push(Line::styled("Fingerprint", theme.text.subdued));
         body.extend(wrapped_lines(
             &preview.fingerprint,
             content_width,
@@ -2017,6 +2028,12 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
     let heading =
         |text: String| Line::styled(text, theme.text.primary.add_modifier(Modifier::BOLD));
     let mut lines = Vec::new();
+    if state.needs_first_use_identity() && state.identity_step_notice.is_none() {
+        lines.push(Line::styled(
+            shaman_client_model::identity_copy::NO_IDENTITY_CREATED_YET,
+            theme.text.subdued,
+        ));
+    }
     if let Some((RequestingOverlay::Relay, text, warning)) = &state.identity_step_notice {
         lines.extend(wrapped_lines(
             text,
@@ -2569,6 +2586,15 @@ fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line
                 }
             };
             let mut summary_line = format!("{prefix}{}", shown.summary);
+            if matches!(record, crate::protocol::LocalIdentityRecordState::Absent)
+                && standing.blast_radius == Default::default()
+                && matches!(
+                    state.serve_overlay.input_mode(state.serve_ways()),
+                    super::serve_overlay::ServeInputMode::Peers
+                )
+            {
+                summary_line.push_str(" · n create identity");
+            }
             if let Some(detail) = &shown.detail {
                 summary_line.push_str(&format!(" ({detail})"));
             }
@@ -5456,6 +5482,27 @@ const SETTINGS_PANEL_SPLIT_LIST: u16 = 10;
 /// decided here. A pointer is resolved against that record, so the reader can
 /// only ever click something this frame actually drew.
 fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
+    if state.identity_step.is_open_for(RequestingOverlay::Settings) {
+        let area = centered_rect(
+            main,
+            main.width.saturating_sub(4).min(80),
+            main.height.min(22),
+        );
+        if let Some(lines) = state
+            .identity_step
+            .render_lines(area.width.saturating_sub(2), theme)
+        {
+            return render_overlay_box(
+                frame,
+                state,
+                SelectionSurface::Settings,
+                area,
+                lines,
+                " Remote access ",
+                theme,
+            );
+        }
+    }
     if state.settings_panel.shows_integrations() {
         integrations::render_integrations_panel(frame, state, main, theme);
         return;
@@ -5520,17 +5567,23 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
     let tabs = (content_height >= 4)
         .then(|| settings_tab_bar(state, content_left, content_top, content_width, theme));
     let footer_rows = usize::from(content_height >= 3);
-    let footer = Line::styled(
-        settings_footer(
-            &rows,
-            provider,
-            panel.lists_providers(),
-            panel.keys() == PanelKeys::RemoteAccess,
-            panel.software_update_focused(inventory),
-            content_width,
-        ),
-        theme.text.subdued,
-    );
+    let footer = if panel.keys() == PanelKeys::RemoteAccess
+        && let Some((RequestingOverlay::Settings, notice, _)) = &state.identity_step_notice
+    {
+        Line::styled(notice.clone(), theme.text.subdued)
+    } else {
+        Line::styled(
+            settings_footer(
+                &rows,
+                provider,
+                panel.lists_providers(),
+                panel.keys() == PanelKeys::RemoteAccess,
+                panel.software_update_focused(inventory),
+                content_width,
+            ),
+            theme.text.subdued,
+        )
+    };
     if split {
         render_split_settings_panel(
             frame,
