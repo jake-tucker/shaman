@@ -906,7 +906,12 @@ impl Redeemer {
                 network: self.network_generation(),
                 changes: self.connectivity_changes.clone(),
             },
-            || self.staged_dial_input_for(remote),
+            || crate::client::DirectQuicUpgradeContext {
+                input: self.staged_dial_input_for(remote),
+                resolver: Arc::clone(&self.host_resolver),
+                limits: self.direct_dial_limits,
+                on_upgraded: Some(self.connection_upgraded_hook(remote)),
+            },
             || self.connection_upgraded_hook(remote),
         );
     }

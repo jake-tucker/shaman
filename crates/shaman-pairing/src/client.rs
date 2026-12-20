@@ -1436,7 +1436,7 @@ impl PairingHttpClient {
     pub(crate) fn set_packet_demand(
         self: &Arc<Self>,
         demand: crate::PacketDemand,
-        direct_input: impl FnOnce() -> StagedDialInput,
+        direct_context: impl FnOnce() -> DirectQuicUpgradeContext,
         upgrade_hook: impl FnOnce() -> ConnectionUpgradedHook,
     ) {
         let live = self.live_carriers();
@@ -1449,14 +1449,14 @@ impl PairingHttpClient {
         // If a standing direct TCP carrier (with no standing WSL or direct QUIC
         // carrier ahead of it) survived a network change, wake, or foreground /
         // Low Data Mode transition with no new HTTP requests, resume its
-        // timer-driven background QUIC upgrade with fresh ways and hook.
+        // timer-driven background QUIC upgrade with fresh ways, limits, and hook.
         if demand.foreground
             && demand.upgrades
             && self.speculative_upgrades_allowed()
             && self.tls.enrollment_token().is_none()
             && self.needs_direct_quic_upgrade()
         {
-            self.resume_direct_quic_upgrade_if_standing(direct_input(), upgrade_hook());
+            self.ensure_direct_quic_upgrade_timer(direct_context());
             self.cancel_relay_upgrade();
             return;
         }
@@ -2544,6 +2544,7 @@ pub struct DirectRetry {
 #[derive(Default)]
 pub(crate) struct LateUpgradeSlot {
     cancel: StdMutex<Option<watch::Sender<()>>>,
+    next_id: AtomicU64,
     active_id: AtomicU64,
     done: tokio::sync::Notify,
 }
@@ -2557,8 +2558,11 @@ impl LateUpgradeSlot {
             .expect("late upgrade cancel lock is not poisoned");
         // Cancel any superseded late upgrade before installing this one.
         drop(slot.replace(cancel_tx));
-        let prev = self.active_id.load(Ordering::Acquire);
-        let next = prev.wrapping_add(1).max(1);
+        let next = self
+            .next_id
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+            .max(1);
         self.active_id.store(next, Ordering::Release);
         (next, cancel_rx)
     }
@@ -2576,6 +2580,8 @@ impl LateUpgradeSlot {
             .lock()
             .expect("late upgrade cancel lock is not poisoned");
         drop(slot.take());
+        self.active_id.store(0, Ordering::Release);
+        self.done.notify_waiters();
     }
 
     fn is_in_flight(&self) -> bool {
@@ -2588,11 +2594,11 @@ impl LateUpgradeSlot {
 }
 
 #[derive(Clone)]
-struct DirectQuicUpgradeContext {
-    input: StagedDialInput,
-    resolver: Arc<dyn HostResolver>,
-    limits: DirectDialLimits,
-    on_upgraded: Option<ConnectionUpgradedHook>,
+pub(crate) struct DirectQuicUpgradeContext {
+    pub(crate) input: StagedDialInput,
+    pub(crate) resolver: Arc<dyn HostResolver>,
+    pub(crate) limits: DirectDialLimits,
+    pub(crate) on_upgraded: Option<ConnectionUpgradedHook>,
 }
 
 enum NextRetryAction {
@@ -2603,7 +2609,7 @@ enum NextRetryAction {
 
 pub(crate) struct DirectQuicUpgrade {
     network_generation: u64,
-    failures: usize,
+    backoff_step: usize,
     next_retry_at: Option<tokio::time::Instant>,
     backoff: [std::time::Duration; 4],
     timer_running: bool,
@@ -2616,7 +2622,7 @@ impl Default for DirectQuicUpgrade {
     fn default() -> Self {
         Self {
             network_generation: 0,
-            failures: 0,
+            backoff_step: 0,
             next_retry_at: None,
             backoff: crate::DEFAULT_QUIC_UPGRADE_BACKOFF,
             timer_running: false,
@@ -2639,7 +2645,7 @@ impl DirectQuicUpgrade {
     ) {
         self.network_generation = network_generation;
         self.backoff = backoff;
-        self.failures = 1;
+        self.backoff_step = 1;
         self.next_retry_at = Some(tokio::time::Instant::now() + backoff[0]);
     }
 
@@ -2664,7 +2670,7 @@ impl DirectQuicUpgrade {
         let new_backoff = context.limits.quic_upgrade_backoff;
         if let Some(deadline) = self.next_retry_at {
             let max_initial = tokio::time::Instant::now() + new_backoff[0];
-            if self.failures <= 1 && deadline > max_initial {
+            if self.backoff_step <= 1 && deadline > max_initial {
                 self.next_retry_at = Some(max_initial);
             }
         }
@@ -2672,30 +2678,11 @@ impl DirectQuicUpgrade {
         self.latest_context = Some(context);
     }
 
-    /// Refreshes the live `StagedDialInput` and `on_upgraded` promotion hook in
-    /// the stored context (e.g. after a network change, wake, or foreground
-    /// transition) and starts the timer task if a context was previously
-    /// recorded and contains at least one QUIC-capable direct/LAN candidate.
-    fn refresh_and_try_begin_timer(
-        &mut self,
-        network_generation: u64,
-        input: StagedDialInput,
-        on_upgraded: ConnectionUpgradedHook,
-    ) -> Option<(u64, watch::Receiver<()>)> {
-        let context = self.latest_context.as_mut()?;
-        context.input = input;
-        context.on_upgraded = Some(on_upgraded);
-        if !has_any_quic_staged_way(&context.input) {
-            return None;
-        }
-        self.try_begin_timer(network_generation)
-    }
-
     fn try_begin_timer(&mut self, network_generation: u64) -> Option<(u64, watch::Receiver<()>)> {
         if self.network_generation != network_generation {
             self.cancel_in_flight();
             self.network_generation = network_generation;
-            self.failures = 0;
+            self.backoff_step = 0;
             self.next_retry_at = None;
         }
         if self.timer_running {
@@ -2725,7 +2712,7 @@ impl DirectQuicUpgrade {
         }
         if self.network_generation != network_generation {
             self.network_generation = network_generation;
-            self.failures = 0;
+            self.backoff_step = 0;
             self.next_retry_at = None;
         }
         match self.next_retry_at {
@@ -2747,14 +2734,14 @@ impl DirectQuicUpgrade {
     }
 
     fn record_success(&mut self) {
-        self.failures = 0;
+        self.backoff_step = 0;
         self.next_retry_at = None;
     }
 
     fn record_failure(&mut self, backoff: [std::time::Duration; 4]) {
         self.backoff = backoff;
-        let delay = backoff[self.failures.min(backoff.len() - 1)];
-        self.failures = self.failures.saturating_add(1);
+        let delay = backoff[self.backoff_step.min(backoff.len() - 1)];
+        self.backoff_step = self.backoff_step.saturating_add(1);
         self.next_retry_at = Some(tokio::time::Instant::now() + delay);
     }
 
@@ -3148,6 +3135,17 @@ impl PairingHttpClient {
             }
         }
 
+        let ensure_tcp_quic_upgrade = |kind: CarrierKind| {
+            if kind == CarrierKind::Http2Tcp {
+                self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
+                    input: input.clone(),
+                    resolver: Arc::clone(resolver),
+                    limits,
+                    on_upgraded: on_upgraded.cloned(),
+                });
+            }
+        };
+
         // 2. Standing saved direct IP connection (recent successes first).
         for direct in input
             .recent_direct
@@ -3161,14 +3159,7 @@ impl PairingHttpClient {
                     && let Some(standing) = self.over(&way).standing()
                 {
                     self.note_active_work_carrier(standing.kind());
-                    if standing.kind() == CarrierKind::Http2Tcp {
-                        self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
-                            input: input.clone(),
-                            resolver: Arc::clone(resolver),
-                            limits,
-                            on_upgraded: on_upgraded.cloned(),
-                        });
-                    }
+                    ensure_tcp_quic_upgrade(standing.kind());
                     return Ok(Some((way, Some(ip.direct_key()), standing, None)));
                 }
             }
@@ -3192,14 +3183,7 @@ impl PairingHttpClient {
                 };
                 if !asked.failed.contains(&way) {
                     self.note_active_work_carrier(standing.kind());
-                    if standing.kind() == CarrierKind::Http2Tcp {
-                        self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
-                            input: input.clone(),
-                            resolver: Arc::clone(resolver),
-                            limits,
-                            on_upgraded: on_upgraded.cloned(),
-                        });
-                    }
+                    ensure_tcp_quic_upgrade(standing.kind());
                     return Ok(Some((
                         way,
                         Some(DirectEndpointKey::Hostname(host_key)),
@@ -3215,14 +3199,7 @@ impl PairingHttpClient {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             if !asked.failed.contains(&way) {
                 self.note_active_work_carrier(standing.kind());
-                if standing.kind() == CarrierKind::Http2Tcp {
-                    self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
-                        input: input.clone(),
-                        resolver: Arc::clone(resolver),
-                        limits,
-                        on_upgraded: on_upgraded.cloned(),
-                    });
-                }
+                ensure_tcp_quic_upgrade(standing.kind());
                 return Ok(Some((way, None, standing, None)));
             }
         }
@@ -3300,14 +3277,7 @@ impl PairingHttpClient {
         }
         let outcome = if require_health || self.health_protocol.is_none() {
             let (way, direct_key, carrier) = self.install_staged_winner(winner);
-            if winner_kind == CarrierKind::Http2Tcp {
-                self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
-                    input: input.clone(),
-                    resolver: Arc::clone(resolver),
-                    limits,
-                    on_upgraded: on_upgraded.cloned(),
-                });
-            }
+            ensure_tcp_quic_upgrade(winner_kind);
             (way, direct_key, carrier, None)
         } else {
             let (way, direct_key) = staged_winner_identity(&winner);
@@ -3587,9 +3557,23 @@ impl PairingHttpClient {
                 }
             };
             suppression.record_quic_success(suppression_key);
-            if !verify_staged_winner_health(&mut winner, verify_health, health_budget).await {
+            let health_ok = tokio::select! {
+                biased;
+                () = async { while client_interest.changed().await.is_ok() {} } => {
+                    winner.carrier.give_up();
+                    return;
+                }
+                () = async { while cancel_rx.changed().await.is_ok() {} } => {
+                    winner.carrier.give_up();
+                    return;
+                }
+                ok = verify_staged_winner_health(&mut winner, verify_health, health_budget) => ok,
+            };
+            if !health_ok {
                 winner.carrier.give_up();
-                if let Some(client) = weak_client.upgrade() {
+                if cancel_rx.has_changed().is_ok()
+                    && let Some(client) = weak_client.upgrade()
+                {
                     client.arm_direct_quic_upgrade_after_tcp(quic_upgrade_backoff);
                 }
                 return;
@@ -3684,37 +3668,14 @@ impl PairingHttpClient {
             })
     }
 
-    /// Resumes the timer-driven background QUIC upgrade task when a standing
-    /// direct TCP connection survives a network change, wake, or foreground
-    /// transition without requiring a new `carrier_staged` request.
-    fn resume_direct_quic_upgrade_if_standing(
-        self: &Arc<Self>,
-        input: StagedDialInput,
-        on_upgraded: ConnectionUpgradedHook,
-    ) {
-        if !self.speculative_upgrades_allowed()
-            || self.dialer.direct_quic.dialer().is_none()
-            || !self.needs_direct_quic_upgrade()
-        {
-            return;
-        }
-        let current_network = self.dialer.direct_quic.current_network_generation();
-        let Some((pass_gen, cancel_rx)) = self
-            .direct_quic_upgrade
-            .lock()
-            .expect("direct QUIC upgrade lock is not poisoned")
-            .refresh_and_try_begin_timer(current_network, input, on_upgraded)
-        else {
-            return;
-        };
-        self.spawn_direct_quic_upgrade_timer(pass_gen, cancel_rx);
-    }
-
     /// Updates the latest direct QUIC upgrade context and ensures the
     /// timer-driven, exponentially backed-off background QUIC-only upgrade
     /// loop is running while a standing direct TCP connection (`Http2Tcp`)
     /// carries work.
-    fn ensure_direct_quic_upgrade_timer(self: &Arc<Self>, context: DirectQuicUpgradeContext) {
+    pub(crate) fn ensure_direct_quic_upgrade_timer(
+        self: &Arc<Self>,
+        context: DirectQuicUpgradeContext,
+    ) {
         let has_quic = has_any_quic_staged_way(&context.input);
         let current_network = self.dialer.direct_quic.current_network_generation();
         let can_start = self.speculative_upgrades_allowed()
@@ -4543,6 +4504,28 @@ impl PairingHttpClient {
             || self.has_standing_direct_for_input(&request.dial_input)
             || !self.has_standing_relay(&request.relayed)
         {
+            if has_any_direct && self.needs_direct_quic_upgrade() {
+                // Standing direct TCP: cancel only Relay->Direct retries and
+                // refresh the direct QUIC upgrade timer with the latest
+                // advertised ways (preserving any in-flight PendingLateUpgrade).
+                self.cancel_background_direct_retry();
+                {
+                    let mut retry = self
+                        .changed_offer_retry
+                        .lock()
+                        .expect("changed-offer direct retry lock is not poisoned");
+                    retry.generation = retry.generation.wrapping_add(1);
+                    retry.pending_offer = None;
+                    drop(retry.cancel_current.take());
+                }
+                self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
+                    input: request.dial_input,
+                    resolver: request.resolver,
+                    limits: request.limits,
+                    on_upgraded: request.on_upgraded,
+                });
+                return false;
+            }
             // Supersede and cancel any older in-flight retry pass (and clear
             // any queued offer) BEFORE returning so a previously mid-dial way
             // (e.g. a hostname that was just withdrawn) can never finish and
