@@ -147,24 +147,25 @@ async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal()
     .await;
     assert_eq!(shared.servers.len(), 1);
 
-    // 4. Genuine wake while the network path is not yet restored marks
-    //    observations stale (`Refreshing`) immediately and withdraws any
-    //    ready-backup claim; restoring the network path recovers to `Fresh`.
+    // 4. Genuine wake WHILE the phone is online (`has_path == true`) immediately
+    //    marks observations stale (`Refreshing`) and holds `Refreshing` across
+    //    listing re-renders with zero ready backups until genuine fresh post-wake
+    //    connectivity evidence arrives (e.g. an explicit check or transport event).
     phone.core.network_path_updated(NetworkPathUpdate {
         generation: 1,
-        has_path: false,
-        interface_signature: String::new(),
+        has_path: true,
+        interface_signature: "en0".to_owned(),
         interfaces: Vec::new(),
         gateways: Vec::new(),
-        supports_ipv4: false,
-        supports_ipv6: false,
+        supports_ipv4: true,
+        supports_ipv6: true,
         has_vpn: false,
         is_expensive: false,
         is_constrained: false,
-        unsatisfied_reason: NetworkUnsatisfiedReason::NotAvailable,
+        unsatisfied_reason: NetworkUnsatisfiedReason::None,
     });
     let _ = phone.core.note_system_wake();
-    let stale = wait_for_history("stale", &collector_a, &mut rx_a, |s| {
+    let stale = wait_for_history("stale while online", &collector_a, &mut rx_a, |s| {
         s.freshness == NetworkMapFreshness::Refreshing
     })
     .await;
@@ -178,20 +179,13 @@ async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal()
         }
     }
 
-    // Restore the network path and verify the map returns to `Fresh`.
-    phone.core.network_path_updated(NetworkPathUpdate {
-        generation: 2,
-        has_path: true,
-        interface_signature: "en0".to_owned(),
-        interfaces: Vec::new(),
-        gateways: Vec::new(),
-        supports_ipv4: true,
-        supports_ipv6: true,
-        has_vpn: false,
-        is_expensive: false,
-        is_constrained: false,
-        unsatisfied_reason: NetworkUnsatisfiedReason::None,
-    });
+    // Trigger genuine post-wake connectivity observation (explicit check) and
+    // verify the map returns to `Fresh`.
+    phone
+        .core
+        .check_connectivity(studio.id.clone())
+        .await
+        .expect("check connectivity succeeded");
     let recovered = wait_for_history("fresh after wake", &collector_a, &mut rx_a, |s| {
         s.revision > stale.revision && s.freshness == NetworkMapFreshness::Fresh
     })

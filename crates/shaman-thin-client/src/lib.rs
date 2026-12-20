@@ -1241,8 +1241,9 @@ impl ThinClient {
                 let Some(inner) = shown.upgrade() else {
                     return;
                 };
+                let seq = *connectivity_changed.borrow();
                 inner.remotes.refresh();
-                inner.refresh_network_map();
+                inner.refresh_network_map_on_connectivity_change(seq);
             }
         });
         // Refresh the passive network map whenever the paired Servers list
@@ -1258,9 +1259,9 @@ impl ThinClient {
             }
         });
         // Refresh the passive network map whenever reachability or server
-        // listings change (e.g. a server becomes unreachable, answers after
-        // wake, or needs an update). Never clear `Refreshing` back to `Fresh`
-        // while the device has no network path.
+        // listings change (e.g. a server becomes unreachable or needs an
+        // update). Never clear `Refreshing` back to `Fresh` on a listing
+        // re-render alone; wait for fresh post-wake transport evidence.
         let mut listing_moved = inner.listing.moved();
         let shown = Arc::downgrade(&inner);
         runtime.spawn(async move {
@@ -1268,11 +1269,7 @@ impl ThinClient {
                 let Some(inner) = shown.upgrade() else {
                     return;
                 };
-                if inner.lan_discovery.has_network_path() {
-                    inner.refresh_network_map();
-                } else {
-                    inner.refresh_network_map_preserving_freshness();
-                }
+                inner.refresh_network_map_preserving_freshness();
             }
         });
         // Keep passive LAN discovery status and permission remedy in `Servers`
@@ -1535,21 +1532,34 @@ impl Inner {
                     unreachable,
                     needs_update_note,
                     offered_ways,
+                    diagnostic_note_override: None,
                     snapshot,
                 }
             })
             .collect()
     }
 
-    /// Publishes a fresh passive network map snapshot.
+    /// Publishes an initial fresh passive network map snapshot.
     fn refresh_network_map(&self) {
+        let seq = *self.redeemer.connectivity_changes().borrow();
         let inputs = self.network_map_inputs();
         let live = self.redeemer.live_outgoing_connections();
-        self.network_map.refresh_fresh(&inputs, &live);
+        self.network_map
+            .refresh_on_connectivity_change(seq, &inputs, &live);
+    }
+
+    /// Publishes a network map snapshot after a genuine `Redeemer`
+    /// connectivity/transport observation update.
+    fn refresh_network_map_on_connectivity_change(&self, seq: u64) {
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        self.network_map
+            .refresh_on_connectivity_change(seq, &inputs, &live);
     }
 
     /// Re-projects the network map while preserving current freshness (e.g.
-    /// when a pairing changes while still refreshing after wake).
+    /// when pairings or listing state change without fresh post-wake transport
+    /// evidence).
     fn refresh_network_map_preserving_freshness(&self) {
         let inputs = self.network_map_inputs();
         let live = self.redeemer.live_outgoing_connections();
@@ -1558,12 +1568,13 @@ impl Inner {
     }
 
     /// Marks local network map observations stale immediately on wake or
-    /// genuine foreground return, withdrawing backup readiness until fresh
-    /// observations arrive.
+    /// genuine foreground return, withdrawing backup readiness until genuine
+    /// post-wake transport evidence arrives.
     fn mark_network_map_refreshing(&self) {
+        let seq = *self.redeemer.connectivity_changes().borrow();
         let inputs = self.network_map_inputs();
         let live = self.redeemer.live_outgoing_connections();
-        self.network_map.mark_refreshing(&inputs, &live);
+        self.network_map.mark_refreshing(seq, &inputs, &live);
     }
 
     /// Whether a login may be asked for at the Relay at `address`: one a

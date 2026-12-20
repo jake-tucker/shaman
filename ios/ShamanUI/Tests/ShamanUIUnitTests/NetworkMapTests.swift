@@ -171,6 +171,47 @@ struct NetworkMapTests {
     #expect(!model.history.contains(where: { $0.machineId == scratch.id }))
   }
 
+  @Test("Core owns symbols, titles, edge styles, VoiceOver labels, and Reduce Motion animation")
+  func coreOwnedMetadataAndReduceMotion() async throws {
+    let core = FakeCore(.networkMap)
+    var animatedUpdates = 0
+    let model = NetworkMapModel(device: core, focusRemote: "Studio")
+    let task = Task {
+      await model.follow { update in
+        animatedUpdates += 1
+        update()
+      }
+    }
+    defer { task.cancel() }
+
+    try await waitUntil { model.selectedConnection?.badge == "A" }
+    #expect(animatedUpdates >= 1)
+    #expect(NetworkMapScreen.transitionAnimation(reduceMotion: true) == nil)
+    #expect(NetworkMapScreen.transitionAnimation(reduceMotion: false) != nil)
+
+    let snapshot = try #require(model.snapshot)
+    #expect(snapshot.phone.accessibilityLabel.contains("This iPhone"))
+    let laptop = try #require(snapshot.servers.first(where: { $0.name == "laptop" }))
+    #expect(laptop.symbolName == "laptopcomputer")
+    let studio = try #require(snapshot.servers.first(where: { $0.name == "Studio" }))
+    #expect(studio.symbolName == "desktopcomputer")
+    #expect(studio.defaultConnectionId == "conn-studio-a")
+
+    let connA = try #require(model.selectedConnection)
+    #expect(connA.inspectorTitle == "Studio · A")
+    #expect(connA.accessibilityLabel.contains("Studio"))
+    #expect(connA.accessibilityLabel.contains("connection A"))
+    #expect(!connA.edgeDashed)
+    #expect(!connA.edgeMuted)
+
+    core.triggerNetworkMapReplacement()
+    try await waitUntil { model.selectedConnection?.state == .ended }
+    let endedA = try #require(model.selectedConnection)
+    #expect(endedA.edgeDashed)
+    #expect(endedA.edgeMuted)
+    #expect(endedA.accessibilityLabel.contains("ended"))
+  }
+
   private func waitUntil(
     timeout: Duration = .seconds(3),
     _ condition: @MainActor () -> Bool

@@ -145,8 +145,15 @@ pub struct NetworkMapConnection {
     /// Stable short connection tag (`"A"`, `"B"`, `"C"`, ...) scoped to this
     /// paired server within the current process lifetime.
     pub badge: String,
+    /// Core-owned sheet heading when this connection is selected (e.g. `"Studio · A"`).
+    pub inspector_title: String,
     pub state: NetworkMapConnectionState,
-    pub is_relay: bool,
+    /// Whether this connection's graph wire should be drawn dashed (e.g. stale,
+    /// draining, or ended).
+    pub edge_dashed: bool,
+    /// Whether this connection's graph pill and wire should be drawn muted
+    /// (ended connection kept visibly distinct beside any replacement).
+    pub edge_muted: bool,
     /// True only when fresh evidence confirms at least one validated backup.
     /// Always false when `state == Stale` or `state == Ended`.
     pub has_ready_backup: bool,
@@ -176,6 +183,13 @@ pub struct NetworkMapServer {
     /// Current remote alias (used to match `ServerRow.remote`).
     pub remote: String,
     pub name: String,
+    /// Core-owned SF Symbol name for this machine node (never guessed by Swift).
+    pub symbol_name: String,
+    /// Core-owned default connection ID to select when focusing this server
+    /// (first non-ended connection, or first ended connection if none are live).
+    pub default_connection_id: Option<String>,
+    /// Whether the server's idle/unconnected wire should be drawn dashed.
+    pub edge_dashed: bool,
     pub direction_label: String,
     pub standing: NetworkMapServerStanding,
     pub node_detail: String,
@@ -221,6 +235,7 @@ pub(crate) struct ServerProjectionInput {
     pub unreachable: bool,
     pub needs_update_note: Option<String>,
     pub offered_ways: Vec<String>,
+    pub diagnostic_note_override: Option<String>,
     pub snapshot: RemoteConnectivitySnapshot,
 }
 
@@ -307,6 +322,9 @@ pub struct NetworkMapConnectionObservation {
     pub backup_evidence_complete: bool,
     pub carrying_work: bool,
     pub draining: bool,
+    /// Explicit connection ID that this new connection replaced, where
+    /// replacement evidence exists (never inferred from timing alone).
+    pub replacement_of: Option<String>,
 }
 
 /// Stateful neutral projector exposed over UniFFI so callers can project
@@ -335,7 +353,7 @@ impl NetworkMapProjectorHandle {
         let server_inputs: Vec<ServerProjectionInput> = servers
             .into_iter()
             .map(|server| {
-                let mut snapshot = RemoteConnectivitySnapshot {
+                let snapshot = RemoteConnectivitySnapshot {
                     remote: server.name.clone(),
                     last_check_age_ms: server.last_check_age_ms,
                     attempts: server
@@ -345,10 +363,6 @@ impl NetworkMapProjectorHandle {
                         .collect(),
                     ..RemoteConnectivitySnapshot::default()
                 };
-                if let Some(note) = server.diagnostic_note {
-                    let _ = note;
-                }
-                snapshot.remote = server.name.clone();
                 let access_remedy = server
                     .access_paused
                     .then(|| PAUSED_ACCESS_REMEDY.to_owned());
@@ -361,14 +375,19 @@ impl NetworkMapProjectorHandle {
                     unreachable: server.unreachable,
                     needs_update_note: server.needs_update_note,
                     offered_ways: server.offered_ways,
+                    diagnostic_note_override: server.diagnostic_note,
                     snapshot,
                 }
             })
             .collect();
 
+        let mut explicit_replacements: HashMap<String, String> = HashMap::new();
         let live_records: Vec<LiveConnectionRecord> = connections
             .into_iter()
             .map(|conn| {
+                if let Some(ended_id) = conn.replacement_of {
+                    explicit_replacements.insert(ended_id, conn.connection_id.clone());
+                }
                 let primary = conn.primary_kind.map(|kind| PathInstance {
                     path_id: conn
                         .primary_path_id
@@ -426,7 +445,12 @@ impl NetworkMapProjectorHandle {
         self.projector
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .project(&server_inputs, &live_records, freshness)
+            .project_with_replacements(
+                &server_inputs,
+                &live_records,
+                freshness,
+                &explicit_replacements,
+            )
     }
 }
 
@@ -437,7 +461,6 @@ struct RetainedEndedConnection {
     id: String,
     badge: String,
     last_primary_label: String,
-    is_relay: bool,
     replacement_connection_id: Option<String>,
     recent_event: String,
     recent_changes: Vec<String>,
@@ -508,6 +531,16 @@ impl NetworkMapProjector {
         live_connections: &[LiveConnectionRecord],
         freshness: NetworkMapFreshness,
     ) -> NetworkMapSnapshot {
+        self.project_with_replacements(servers, live_connections, freshness, &HashMap::new())
+    }
+
+    pub(crate) fn project_with_replacements(
+        &mut self,
+        servers: &[ServerProjectionInput],
+        live_connections: &[LiveConnectionRecord],
+        freshness: NetworkMapFreshness,
+        explicit_replacements: &HashMap<String, String>,
+    ) -> NetworkMapSnapshot {
         self.revision = self.revision.saturating_add(1);
 
         // Purge tracking state for any remote that was removed or replaced by a
@@ -548,74 +581,71 @@ impl NetworkMapProjector {
                 .collect();
 
             // Assign badges to current live connections in deterministic order.
-            let mut newly_opened_ids: Vec<String> = Vec::new();
             for conn in current_live {
                 let is_new = !tracker.last_live.contains_key(&conn.connection_id);
                 let badge = tracker.badge_for(&conn.connection_id);
                 if is_new {
-                    newly_opened_ids.push(conn.connection_id.clone());
                     let route = conn.primary_label();
                     tracker.note(&conn.connection_id, format!("{badge} opened on {route}."));
                 }
             }
 
-            // Detect handoffs (backup promoted to primary on the same connection_id)
-            // and other path changes on surviving connections.
+            // Detect handoffs (backup promoted to primary on the same connection_id,
+            // matched strictly by actual path_id) and other path changes on surviving
+            // connections, including transitions that land during Refreshing.
             let mut announcements: HashMap<String, String> = HashMap::new();
-            if freshness == NetworkMapFreshness::Fresh {
-                for conn in current_live {
-                    let badge = tracker.badge_for(&conn.connection_id);
-                    if let Some(prev) = tracker.last_live.get(&conn.connection_id).cloned() {
-                        let prev_primary =
-                            prev.primary.as_ref().map(|p| (p.path_id.as_str(), p.kind));
-                        let curr_primary =
-                            conn.primary.as_ref().map(|p| (p.path_id.as_str(), p.kind));
-                        if prev_primary != curr_primary {
-                            let prev_label = prev.primary_label();
-                            let curr_label = conn.primary_label();
-                            let promoted_backup = prev.ready_backups().any(|b| {
-                                conn.primary
-                                    .as_ref()
-                                    .is_some_and(|p| p.path_id == b.path_id || p.kind == b.kind)
-                            });
-                            let note = if promoted_backup {
-                                format!(
-                                    "{badge} moved from {prev_label} to its {curr_label} backup. Same connection."
-                                )
-                            } else {
-                                format!(
-                                    "{badge} changed from {prev_label} to {curr_label}. Same connection."
-                                )
-                            };
-                            tracker.note(&conn.connection_id, note.clone());
-                            announcements.insert(conn.connection_id.clone(), note);
+            for conn in current_live {
+                let badge = tracker.badge_for(&conn.connection_id);
+                if let Some(prev) = tracker.last_live.get(&conn.connection_id).cloned() {
+                    let prev_primary = prev.primary.as_ref().map(|p| (p.path_id.as_str(), p.kind));
+                    let curr_primary = conn.primary.as_ref().map(|p| (p.path_id.as_str(), p.kind));
+                    if prev_primary != curr_primary {
+                        let prev_label = prev.primary_label();
+                        let curr_label = conn.primary_label();
+                        let promoted_backup = prev.ready_backups().any(|b| {
+                            conn.primary
+                                .as_ref()
+                                .is_some_and(|p| p.path_id == b.path_id)
+                        });
+                        let note = if promoted_backup {
+                            format!(
+                                "{badge} moved from {prev_label} to its {curr_label} backup. Same connection."
+                            )
                         } else {
-                            let prev_ready = prev.ready_backups().count();
-                            let curr_ready = conn.ready_backups().count();
-                            if prev_ready == 0 && curr_ready > 0 {
-                                if let Some(b) = conn.ready_backups().next() {
-                                    tracker.note(
-                                        &conn.connection_id,
-                                        format!(
-                                            "{badge} validated its {} backup. {} still carries {badge}.",
-                                            b.label(),
-                                            conn.primary_label()
-                                        ),
-                                    );
-                                }
-                            } else if prev_ready > 0 && curr_ready == 0 {
+                            format!(
+                                "{badge} changed from {prev_label} to {curr_label}. Same connection."
+                            )
+                        };
+                        tracker.note(&conn.connection_id, note.clone());
+                        announcements.insert(conn.connection_id.clone(), note);
+                    } else if freshness == NetworkMapFreshness::Fresh {
+                        let prev_ready = prev.ready_backups().count();
+                        let curr_ready = conn.ready_backups().count();
+                        if prev_ready == 0 && curr_ready > 0 {
+                            if let Some(b) = conn.ready_backups().next() {
                                 tracker.note(
                                     &conn.connection_id,
-                                    format!("{badge} no longer has a validated backup."),
+                                    format!(
+                                        "{badge} validated its {} backup. {} still carries {badge}.",
+                                        b.label(),
+                                        conn.primary_label()
+                                    ),
                                 );
                             }
+                        } else if prev_ready > 0 && curr_ready == 0 {
+                            tracker.note(
+                                &conn.connection_id,
+                                format!("{badge} no longer has a validated backup."),
+                            );
                         }
                     }
                 }
             }
 
             // Detect connections that ended since the previous snapshot and keep
-            // them separate from any replacement connection.
+            // them separate from any replacement connection. Only link ended A to
+            // replacement C when explicit replacement evidence exists; never
+            // fabricate links from unrelated new connections.
             let ended_ids: Vec<String> = tracker
                 .last_live
                 .keys()
@@ -626,8 +656,6 @@ impl NetworkMapProjector {
             for ended_id in ended_ids {
                 if let Some(prev) = tracker.last_live.remove(&ended_id) {
                     let badge = tracker.badge_for(&ended_id);
-                    // Find replacement connection from redacted history first, or
-                    // fall back to a newly opened connection on this same server.
                     let history_replacement = server
                         .snapshot
                         .history
@@ -635,8 +663,8 @@ impl NetworkMapProjector {
                         .rev()
                         .find(|entry| entry.connection_id.as_deref() == Some(ended_id.as_str()))
                         .and_then(|entry| entry.replacement_connection_id.clone());
-                    let replacement_id =
-                        history_replacement.or_else(|| newly_opened_ids.first().cloned());
+                    let replacement_id = history_replacement
+                        .or_else(|| explicit_replacements.get(&ended_id).cloned());
                     let replacement_badge = replacement_id
                         .as_deref()
                         .map(|rep_id| tracker.badge_for(rep_id));
@@ -683,7 +711,6 @@ impl NetworkMapProjector {
                             id: ended_id,
                             badge,
                             last_primary_label: prev.primary_label(),
-                            is_relay: prev.primary.as_ref().is_some_and(|p| p.kind.is_relay()),
                             replacement_connection_id: replacement_id,
                             recent_event: event_line,
                             recent_changes: changes,
@@ -717,6 +744,7 @@ impl NetworkMapProjector {
                 let announcement = announcements.get(&conn.connection_id).cloned();
                 projected_connections.push(project_live_connection(
                     conn,
+                    &server.remote_name,
                     &badge,
                     &direction_label,
                     freshness,
@@ -741,6 +769,7 @@ impl NetworkMapProjector {
                 let announcement = announcements.get(&ended.id).cloned();
                 projected_connections.push(project_ended_connection(
                     ended,
+                    &server.remote_name,
                     rep_badge.as_deref(),
                     &direction_label,
                     announcement,
@@ -814,7 +843,16 @@ impl NetworkMapProjector {
                 .iter()
                 .map(|a| a.label.clone())
                 .collect();
-            let diagnostic_note = server.snapshot.diagnostic_note();
+            let diagnostic_note = server
+                .diagnostic_note_override
+                .clone()
+                .or_else(|| server.snapshot.diagnostic_note());
+
+            let default_connection_id = projected_connections
+                .iter()
+                .find(|c| c.state != NetworkMapConnectionState::Ended)
+                .or_else(|| projected_connections.first())
+                .map(|c| c.id.clone());
 
             let accessibility_label = format!(
                 "{}, {}, {}, access {}",
@@ -825,6 +863,9 @@ impl NetworkMapProjector {
                 id: server.fingerprint.clone(),
                 remote: server.remote_name.clone(),
                 name: server.remote_name.clone(),
+                symbol_name: server_symbol_name(&server.remote_name).to_owned(),
+                default_connection_id,
+                edge_dashed: true,
                 direction_label,
                 standing,
                 node_detail,
@@ -942,8 +983,18 @@ fn build_collapsed_summary(
     parts.join("   ")
 }
 
+fn server_symbol_name(name: &str) -> &'static str {
+    if name.to_ascii_lowercase().contains("laptop") {
+        "laptopcomputer"
+    } else {
+        "desktopcomputer"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn project_live_connection(
     conn: &LiveConnectionRecord,
+    server_name: &str,
     badge: &str,
     direction_label: &str,
     freshness: NetworkMapFreshness,
@@ -952,7 +1003,6 @@ fn project_live_connection(
     announcement: Option<String>,
 ) -> NetworkMapConnection {
     let stale = freshness == NetworkMapFreshness::Refreshing;
-    let is_relay = conn.primary.as_ref().is_some_and(|p| p.kind.is_relay());
     let state = if stale {
         NetworkMapConnectionState::Stale
     } else if conn.work_state == ConnectionWorkState::Draining {
@@ -960,6 +1010,7 @@ fn project_live_connection(
     } else {
         NetworkMapConnectionState::Active
     };
+    let edge_dashed = state != NetworkMapConnectionState::Active;
 
     let route_label = if stale {
         "Stale".to_owned()
@@ -1060,14 +1111,17 @@ fn project_live_connection(
         .map(|evidence| evidence.label().to_owned())
         .collect();
 
-    let accessibility_label =
-        format!("Connection {badge}, {route_label}, {backup_label}, {work_state_label}");
+    let accessibility_label = format!(
+        "{server_name}, connection {badge}, {route_label}, {backup_label}, {work_state_label}"
+    );
 
     NetworkMapConnection {
         id: conn.connection_id.clone(),
         badge: badge.to_owned(),
+        inspector_title: format!("{server_name} · {badge}"),
         state,
-        is_relay,
+        edge_dashed,
+        edge_muted: false,
         has_ready_backup,
         route_label,
         wire_title,
@@ -1090,6 +1144,7 @@ fn project_live_connection(
 
 fn project_ended_connection(
     ended: &RetainedEndedConnection,
+    server_name: &str,
     replacement_badge: Option<&str>,
     direction_label: &str,
     announcement: Option<String>,
@@ -1106,13 +1161,18 @@ fn project_ended_connection(
         ),
         None => format!("Ended after using {}.", ended.last_primary_label),
     };
-    let accessibility_label = format!("Connection {}, ended, {}", ended.badge, backup_label);
+    let accessibility_label = format!(
+        "{server_name}, connection {}, ended, {backup_label}",
+        ended.badge
+    );
 
     NetworkMapConnection {
         id: ended.id.clone(),
         badge: ended.badge.clone(),
+        inspector_title: format!("{server_name} · {}", ended.badge),
         state: NetworkMapConnectionState::Ended,
-        is_relay: ended.is_relay,
+        edge_dashed: true,
+        edge_muted: true,
         has_ready_backup: false,
         route_label: "Ended".to_owned(),
         wire_title: format!("{} · Ended", ended.badge),
@@ -1150,10 +1210,10 @@ pub(crate) fn remote_access_fields(remote: &Remote) -> (String, bool, Option<Str
     let paused = access.barred() == Some(Barred::Paused);
     let label = if paused {
         "Access paused".to_owned()
-    } else if let Some(grant) = remote.grant() {
-        grant.summary()
     } else {
-        "Access unknown".to_owned()
+        access
+            .summary()
+            .unwrap_or_else(|| "Access unknown".to_owned())
     };
     let remedy = paused.then(|| PAUSED_ACCESS_REMEDY.to_owned());
     (label, paused, remedy)
@@ -1172,6 +1232,9 @@ pub(crate) struct NetworkMapTracker {
 struct TrackerInner {
     projector: NetworkMapProjector,
     freshness: NetworkMapFreshness,
+    /// Minimum `Redeemer::connectivity_changes()` sequence required to clear
+    /// `Refreshing` back to `Fresh` after a wake or genuine foreground return.
+    awaiting_connectivity_seq_after: Option<u64>,
 }
 
 impl NetworkMapTracker {
@@ -1183,6 +1246,7 @@ impl NetworkMapTracker {
             state: Mutex::new(TrackerInner {
                 projector,
                 freshness: NetworkMapFreshness::Fresh,
+                awaiting_connectivity_seq_after: None,
             }),
             shown,
         }
@@ -1194,9 +1258,11 @@ impl NetworkMapTracker {
 
     /// Marks local observations stale (e.g. on wake or genuine foreground
     /// return) and publishes immediately so no old backup reads as ready while
-    /// awaiting fresh validation.
+    /// awaiting fresh post-wake transport evidence (`connectivity_seq` >
+    /// `pre_wake_connectivity_seq`).
     pub(crate) fn mark_refreshing(
         &self,
+        pre_wake_connectivity_seq: u64,
         servers: &[ServerProjectionInput],
         live_connections: &[LiveConnectionRecord],
     ) {
@@ -1206,6 +1272,7 @@ impl NetworkMapTracker {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             inner.freshness = NetworkMapFreshness::Refreshing;
+            inner.awaiting_connectivity_seq_after = Some(pre_wake_connectivity_seq);
             inner
                 .projector
                 .project(servers, live_connections, NetworkMapFreshness::Refreshing)
@@ -1213,10 +1280,12 @@ impl NetworkMapTracker {
         self.shown.send_replace(snapshot);
     }
 
-    /// Projects fresh passive observations and publishes whenever anything
-    /// meaningful changed (or when transitioning from `Refreshing` to `Fresh`).
-    pub(crate) fn refresh_fresh(
+    /// Projects fresh passive observations on initial open or after genuine
+    /// post-wake transport observation evidence arrives (`connectivity_seq`
+    /// strictly newer than the pre-wake sequence).
+    pub(crate) fn refresh_on_connectivity_change(
         &self,
+        connectivity_seq: u64,
         servers: &[ServerProjectionInput],
         live_connections: &[LiveConnectionRecord],
     ) {
@@ -1225,16 +1294,25 @@ impl NetworkMapTracker {
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            inner.freshness = NetworkMapFreshness::Fresh;
+            if let Some(pre_wake) = inner.awaiting_connectivity_seq_after {
+                if connectivity_seq > pre_wake {
+                    inner.freshness = NetworkMapFreshness::Fresh;
+                    inner.awaiting_connectivity_seq_after = None;
+                }
+            } else {
+                inner.freshness = NetworkMapFreshness::Fresh;
+            }
+            let freshness = inner.freshness;
             inner
                 .projector
-                .project(servers, live_connections, NetworkMapFreshness::Fresh)
+                .project(servers, live_connections, freshness)
         };
         self.shown.send_replace(snapshot);
     }
 
     /// Re-projects using the current freshness standing (used when pairings
-    /// change while still refreshing or while fresh).
+    /// or listing re-renders change without fresh post-wake transport
+    /// evidence). Never clears `Refreshing` back to `Fresh`.
     pub(crate) fn refresh_preserving_freshness(
         &self,
         servers: &[ServerProjectionInput],
@@ -1275,6 +1353,7 @@ mod tests {
                 "192.168.1.20:7791".to_owned(),
                 "Relay · west.example".to_owned(),
             ],
+            diagnostic_note_override: None,
             snapshot,
         }
     }
@@ -1419,9 +1498,11 @@ mod tests {
             NetworkMapFreshness::Fresh,
         );
 
-        // A ends and C opens as a replacement; B stays untouched.
-        let replaced = projector.project(
-            &[studio],
+        // A ends and C opens with explicit replacement evidence; B stays untouched.
+        let mut replacements = HashMap::new();
+        replacements.insert("conn-a".to_owned(), "conn-c".to_owned());
+        let replaced = projector.project_with_replacements(
+            std::slice::from_ref(&studio),
             &[
                 live_conn(
                     "conn-c",
@@ -1439,6 +1520,7 @@ mod tests {
                 ),
             ],
             NetworkMapFreshness::Fresh,
+            &replacements,
         );
 
         let conns = &replaced.servers[0].connections;
@@ -1455,11 +1537,157 @@ mod tests {
 
         assert_eq!(conn_a.badge, "A");
         assert_eq!(conn_a.state, NetworkMapConnectionState::Ended);
+        assert!(conn_a.edge_dashed);
+        assert!(conn_a.edge_muted);
         assert_eq!(conn_a.backup_label, "Replaced by C");
         assert_eq!(conn_a.replacement_connection_id.as_deref(), Some("conn-c"));
         assert_eq!(
             conn_a.replacement_action_label.as_deref(),
             Some("Inspect C")
+        );
+        assert_eq!(conn_a.inspector_title, "Studio · A");
+    }
+
+    #[test]
+    fn unrelated_new_connection_never_fabricates_replacement_link() {
+        let mut projector = NetworkMapProjector::new();
+        let studio = server_input("fp-studio", "Studio");
+
+        let _ = projector.project(
+            std::slice::from_ref(&studio),
+            &[live_conn(
+                "conn-a",
+                "fp-studio",
+                "path-wifi",
+                ServingPathKind::DirectQuic,
+                vec![],
+            )],
+            NetworkMapFreshness::Fresh,
+        );
+
+        let next = projector.project(
+            std::slice::from_ref(&studio),
+            &[live_conn(
+                "conn-d",
+                "fp-studio",
+                "path-tcp",
+                ServingPathKind::DirectTcp,
+                vec![],
+            )],
+            NetworkMapFreshness::Fresh,
+        );
+
+        let conn_a = next.servers[0]
+            .connections
+            .iter()
+            .find(|c| c.id == "conn-a")
+            .unwrap();
+        assert_eq!(conn_a.state, NetworkMapConnectionState::Ended);
+        assert_eq!(conn_a.replacement_connection_id, None);
+        assert_eq!(conn_a.backup_label, "Connection ended");
+    }
+
+    #[test]
+    fn backup_promotion_matches_by_path_id_and_records_during_refreshing() {
+        let mut projector = NetworkMapProjector::new();
+        let studio = server_input("fp-studio", "Studio");
+
+        let _ = projector.project(
+            std::slice::from_ref(&studio),
+            &[live_conn(
+                "conn-a",
+                "fp-studio",
+                "path-wifi",
+                ServingPathKind::DirectQuic,
+                vec![BackupPathObservation::ready(
+                    "path-relay-backup",
+                    ServingPathKind::RelayQuic,
+                )],
+            )],
+            NetworkMapFreshness::Fresh,
+        );
+
+        let during_refresh = projector.project(
+            std::slice::from_ref(&studio),
+            &[live_conn(
+                "conn-a",
+                "fp-studio",
+                "path-relay-other",
+                ServingPathKind::RelayQuic,
+                vec![],
+            )],
+            NetworkMapFreshness::Refreshing,
+        );
+        let conn_a = &during_refresh.servers[0].connections[0];
+        assert!(
+            conn_a
+                .recent_changes
+                .iter()
+                .any(|line| line.contains("changed from") && !line.contains("backup"))
+        );
+    }
+
+    #[test]
+    fn tracker_holds_refreshing_across_listing_rerenders_until_fresh_connectivity_seq() {
+        let tracker = NetworkMapTracker::new();
+        let studio = server_input("fp-studio", "Studio");
+        let conn = live_conn(
+            "conn-a",
+            "fp-studio",
+            "path-wifi",
+            ServingPathKind::DirectQuic,
+            vec![BackupPathObservation::ready(
+                "path-relay",
+                ServingPathKind::RelayQuic,
+            )],
+        );
+
+        tracker.refresh_on_connectivity_change(
+            10,
+            std::slice::from_ref(&studio),
+            std::slice::from_ref(&conn),
+        );
+        assert_eq!(
+            tracker.subscribe().borrow().freshness,
+            NetworkMapFreshness::Fresh
+        );
+
+        tracker.mark_refreshing(
+            10,
+            std::slice::from_ref(&studio),
+            std::slice::from_ref(&conn),
+        );
+        assert_eq!(
+            tracker.subscribe().borrow().freshness,
+            NetworkMapFreshness::Refreshing
+        );
+
+        tracker.refresh_preserving_freshness(
+            std::slice::from_ref(&studio),
+            std::slice::from_ref(&conn),
+        );
+        assert_eq!(
+            tracker.subscribe().borrow().freshness,
+            NetworkMapFreshness::Refreshing
+        );
+        tracker.refresh_on_connectivity_change(
+            10,
+            std::slice::from_ref(&studio),
+            std::slice::from_ref(&conn),
+        );
+        assert_eq!(
+            tracker.subscribe().borrow().freshness,
+            NetworkMapFreshness::Refreshing
+        );
+
+        tracker.refresh_on_connectivity_change(
+            11,
+            std::slice::from_ref(&studio),
+            std::slice::from_ref(&conn),
+        );
+        assert_eq!(
+            tracker.subscribe().borrow().freshness,
+            NetworkMapFreshness::Fresh
         );
     }
 

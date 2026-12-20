@@ -1136,7 +1136,8 @@
                   ],
                   backupEvidenceComplete: true,
                   carryingWork: true,
-                  draining: false))
+                  draining: false,
+                  replacementOf: nil))
             case .handoff:
               connections.append(
                 NetworkMapConnectionObservation(
@@ -1150,7 +1151,8 @@
                   backups: [],
                   backupEvidenceComplete: true,
                   carryingWork: true,
-                  draining: false))
+                  draining: false,
+                  replacementOf: nil))
             case .replace:
               connections.append(
                 NetworkMapConnectionObservation(
@@ -1164,7 +1166,8 @@
                   backups: [],
                   backupEvidenceComplete: true,
                   carryingWork: true,
-                  draining: false))
+                  draining: false,
+                  replacementOf: "conn-studio-a"))
             }
             connections.append(
               NetworkMapConnectionObservation(
@@ -1178,7 +1181,8 @@
                 backups: [],
                 backupEvidenceComplete: true,
                 carryingWork: true,
-                draining: false))
+                draining: false,
+                replacementOf: nil))
           } else if row.name == "laptop" || row.name == "homelab" {
             connections.append(
               NetworkMapConnectionObservation(
@@ -1192,7 +1196,8 @@
                 backups: [],
                 backupEvidenceComplete: true,
                 carryingWork: false,
-                draining: false))
+                draining: false,
+                replacementOf: nil))
           }
           // scratch has no open connection: stays an idle outgoing pairing.
         }
@@ -1210,7 +1215,8 @@
               backups: [],
               backupEvidenceComplete: true,
               carryingWork: row.connection.selectedWorkPath != nil,
-              draining: false))
+              draining: false,
+              replacementOf: nil))
         }
       }
 

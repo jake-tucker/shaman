@@ -63,10 +63,15 @@ public final class NetworkMapModel {
     self.sheetLevel = focusRemote == nil ? .collapsed : .half
   }
 
-  /// Passively follows the device's shared network map observations.
-  public func follow() async {
+  /// Passively follows the device's shared network map observations, optionally wrapping each incoming snapshot
+  /// transition in `animate` (so UI handoffs animate while respecting Reduce Motion).
+  public func follow(animate: ((() -> Void) -> Void)? = nil) async {
     for await next in device.networkMap() {
-      apply(next)
+      if let animate {
+        animate { apply(next) }
+      } else {
+        apply(next)
+      }
     }
   }
 
@@ -85,8 +90,7 @@ public final class NetworkMapModel {
       if let server = next.servers.first(where: {
         $0.remote == targetRemote || $0.id == targetRemote || $0.name == targetRemote
       }) {
-        let defaultConn = server.connections.first(where: { $0.state != .ended })?.id ?? server.connections.first?.id
-        selection = Selection(machineId: server.id, connectionId: defaultConn, pan: .zero, zoom: 1.0)
+        selection = Selection(machineId: server.id, connectionId: server.defaultConnectionId, pan: .zero, zoom: 1.0)
         sheetLevel = .half
       }
     }
@@ -106,16 +110,15 @@ public final class NetworkMapModel {
     if let server = next.servers.first(where: { $0.id == selection.machineId }) {
       if let selectedConnId = selection.connectionId {
         if let updatedConn = server.connections.first(where: { $0.id == selectedConnId }) {
-          // Keep A selected through handoff promotion and even when A ends!
+          // Keep A selected through handoff promotion and even when A ends.
           if previous != nil, let announcement = updatedConn.accessibilityAnnouncement {
             pendingAnnouncement = announcement
           }
         } else {
-          selection.connectionId =
-            server.connections.first(where: { $0.state != .ended })?.id ?? server.connections.first?.id
+          selection.connectionId = server.defaultConnectionId
         }
-      } else if let firstLive = server.connections.first(where: { $0.state != .ended }) {
-        selection.connectionId = firstLive.id
+      } else {
+        selection.connectionId = server.defaultConnectionId
       }
     } else {
       selection.connectionId = nil
@@ -136,7 +139,10 @@ public final class NetworkMapModel {
     if let connId = selection.connectionId, let match = server.connections.first(where: { $0.id == connId }) {
       return match
     }
-    return server.connections.first(where: { $0.state != .ended }) ?? server.connections.first
+    if let defaultId = server.defaultConnectionId {
+      return server.connections.first(where: { $0.id == defaultId })
+    }
+    return nil
   }
 
   public var canGoBack: Bool {
@@ -145,10 +151,10 @@ public final class NetworkMapModel {
 
   public var inspectorTitle: String {
     guard let snapshot else { return networkMapWords().title }
+    if let conn = selectedConnection {
+      return conn.inspectorTitle
+    }
     if let server = selectedServer {
-      if let conn = selectedConnection {
-        return "\(server.name) · \(conn.badge)"
-      }
       return server.name
     }
     return snapshot.phone.name
@@ -163,7 +169,7 @@ public final class NetworkMapModel {
       if sameMachine, let existing = selection.connectionId, server.connections.contains(where: { $0.id == existing }) {
         resolvedConnection = existing
       } else {
-        resolvedConnection = server.connections.first(where: { $0.state != .ended })?.id ?? server.connections.first?.id
+        resolvedConnection = server.defaultConnectionId
       }
     } else {
       resolvedConnection = nil
@@ -257,8 +263,12 @@ public struct NetworkMapScreen: View {
     _model = State(initialValue: NetworkMapModel(device: device, focusRemote: focusRemote))
   }
 
-  private var motion: Animation? {
+  public static func transitionAnimation(reduceMotion: Bool) -> Animation? {
     reduceMotion ? nil : .easeInOut(duration: 0.25)
+  }
+
+  private var motion: Animation? {
+    Self.transitionAnimation(reduceMotion: reduceMotion)
   }
 
   private var detentBinding: Binding<PresentationDetent> {
@@ -299,7 +309,11 @@ public struct NetworkMapScreen: View {
       .padding(.bottom, max(0, min(bounds.size.height - 115, sheetHeight - bounds.safeAreaInsets.bottom)))
     }
     .background(Color(uiColor: .systemGroupedBackground))
-    .task { await model.follow() }
+    .task {
+      await model.follow { update in
+        withAnimation(motion, update)
+      }
+    }
     .onChange(of: model.focusHeadingTick) {
       headingFocused = true
     }
@@ -469,7 +483,7 @@ public struct NetworkMapScreen: View {
                   .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(server.name), \(conn.accessibilityLabel)")
+                .accessibilityLabel(conn.accessibilityLabel)
                 .accessibilityAddTraits(connSelected ? .isSelected : [])
                 .accessibilityIdentifier("map.list.conn.\(server.name).\(conn.badge)")
               }
@@ -478,6 +492,7 @@ public struct NetworkMapScreen: View {
         }
       }
       .listStyle(.plain)
+      .accessibilityIdentifier("map.list.view")
       .onAppear { proxy.scrollTo(model.selection.machineId, anchor: .center) }
       .onChange(of: model.selection.machineId) { proxy.scrollTo(model.selection.machineId, anchor: .center) }
     }
@@ -540,13 +555,12 @@ public struct NetworkMapScreen: View {
         ZStack(alignment: .topLeading) {
           wires(snapshot, center: center)
 
-          // Tappable connection wire pills for live connections.
+          // Tappable connection wire pills for live and retained ended connections.
           ForEach(Array(snapshot.servers.enumerated()), id: \.element.id) { serverIndex, server in
             let target = serverPosition(index: serverIndex, total: snapshot.servers.count)
-            let liveConns = server.connections.filter { $0.state != .ended }
-            ForEach(Array(liveConns.enumerated()), id: \.element.id) { connIndex, conn in
+            ForEach(Array(server.connections.enumerated()), id: \.element.id) { connIndex, conn in
               let pillPoint = wireMidpoint(
-                from: .zero, to: target, laneIndex: connIndex, laneCount: liveConns.count)
+                from: .zero, to: target, laneIndex: connIndex, laneCount: server.connections.count)
               let isSelected = model.selection.machineId == server.id && model.selection.connectionId == conn.id
               Button {
                 withAnimation(motion) {
@@ -557,18 +571,22 @@ public struct NetworkMapScreen: View {
                   Text(verbatim: conn.wireTitle).font(.caption.bold())
                   Text(verbatim: conn.wireSubtitle).font(.caption2).foregroundStyle(.secondary)
                 }
-                .foregroundStyle(.primary)
+                .foregroundStyle(conn.edgeMuted && !isSelected ? .secondary : .primary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(.background, in: .rect(cornerRadius: 12))
                 .overlay {
                   RoundedRectangle(cornerRadius: 12)
-                    .stroke(isSelected ? Color.accentColor : .secondary.opacity(0.55), lineWidth: isSelected ? 2 : 1.5)
+                    .stroke(
+                      isSelected ? Color.accentColor : .secondary.opacity(conn.edgeMuted ? 0.35 : 0.55),
+                      style: StrokeStyle(
+                        lineWidth: isSelected ? 2 : 1.5,
+                        dash: conn.edgeDashed ? [4, 3] : []))
                 }
               }
               .buttonStyle(.plain)
               .fixedSize()
-              .accessibilityLabel("\(server.name), \(conn.accessibilityLabel)")
+              .accessibilityLabel(conn.accessibilityLabel)
               .accessibilityAddTraits(isSelected ? .isSelected : [])
               .accessibilityIdentifier("map.wire.\(server.name).\(conn.badge)")
               .position(x: center + pillPoint.x, y: center + pillPoint.y)
@@ -589,12 +607,11 @@ public struct NetworkMapScreen: View {
           // Paired outgoing server nodes.
           ForEach(Array(snapshot.servers.enumerated()), id: \.element.id) { index, server in
             let pos = serverPosition(index: index, total: snapshot.servers.count)
-            let symbol = server.name.lowercased().contains("laptop") ? "laptopcomputer" : "desktopcomputer"
             machineNode(
               id: server.id,
               title: server.name,
               detail: server.nodeDetail,
-              symbol: symbol,
+              symbol: server.symbolName,
               accessibilityLabel: server.accessibilityLabel,
               identifier: "map.node.\(server.name)"
             )
@@ -663,12 +680,14 @@ public struct NetworkMapScreen: View {
     Canvas { context, _ in
       context.translateBy(x: center, y: center)
 
-      func drawWire(from start: CGPoint, via control: CGPoint, to end: CGPoint, dashed: Bool, highlight: Bool) {
+      func drawWire(
+        from start: CGPoint, via control: CGPoint, to end: CGPoint, dashed: Bool, muted: Bool, highlight: Bool
+      ) {
         var path = Path()
         path.move(to: start)
         path.addQuadCurve(to: end, control: control)
-        let color: Color = dashed ? .secondary : highlight ? .blue : .teal
-        let shading: GraphicsContext.Shading = .color(color)
+        let color: Color = highlight ? .blue : (dashed || muted) ? .secondary : .teal
+        let shading: GraphicsContext.Shading = .color(muted && !highlight ? color.opacity(0.55) : color)
         context.stroke(
           path,
           with: shading,
@@ -691,19 +710,20 @@ public struct NetworkMapScreen: View {
         let angle = atan2(target.y, target.x)
         let start = CGPoint(x: cos(angle) * 34, y: sin(angle) * 28)
         let end = CGPoint(x: target.x - cos(angle) * 38, y: target.y - sin(angle) * 30)
-        let liveConns = server.connections.filter { $0.state != .ended }
 
-        if liveConns.isEmpty {
+        if server.connections.isEmpty {
           let mid = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
           drawWire(
-            from: start, via: mid, to: end, dashed: true,
+            from: start, via: mid, to: end, dashed: server.edgeDashed, muted: false,
             highlight: model.selection.machineId == server.id)
         } else {
-          for (connIndex, conn) in liveConns.enumerated() {
-            let control = wireMidpoint(from: start, to: end, laneIndex: connIndex, laneCount: liveConns.count)
+          for (connIndex, conn) in server.connections.enumerated() {
+            let control = wireMidpoint(
+              from: start, to: end, laneIndex: connIndex, laneCount: server.connections.count)
             let isSelected = model.selection.machineId == server.id && model.selection.connectionId == conn.id
-            let dashed = conn.state == .stale || conn.state == .draining
-            drawWire(from: start, via: control, to: end, dashed: dashed, highlight: isSelected)
+            drawWire(
+              from: start, via: control, to: end, dashed: conn.edgeDashed, muted: conn.edgeMuted,
+              highlight: isSelected)
           }
         }
       }
