@@ -487,6 +487,8 @@ pub enum SemanticCommandId {
     ServePrevious,
     ServeNext,
     ServeToggleAddress,
+    /// Expand the local and external ports in the network group.
+    ServeNetworkDetails,
     ServeConfirm,
     ServeRevealInvite,
     ServeCopyInvite,
@@ -510,7 +512,9 @@ pub enum SemanticCommandId {
     ServeRelayAdd,
     /// Opens the inline invite-only hostname prompt in `/serve`.
     ServeAddHostname,
+    /// Edit one address in the current invitation.
     ServeEditAddress,
+    /// Review sharing an invitation hostname with all paired devices.
     ServeShareHostname,
     /// Opens the inline manual IP endpoint prompt in `/serve`.
     ServeAddManualIp,
@@ -1226,6 +1230,7 @@ impl SemanticCommandId {
             Self::ServeGrantCancel => "serve.grant.cancel",
             Self::ServePrevious => "serve.previous",
             Self::ServeNext => "serve.next",
+            Self::ServeNetworkDetails => "serve.network.details",
             Self::ServeToggleAddress => "serve.address.toggle",
             Self::ServeConfirm => "serve.confirm",
             Self::ServeRevealInvite => "serve.invite.reveal",

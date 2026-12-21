@@ -3541,6 +3541,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeNetworkDetails,
+        over_issues: OverIssues::Leaves,
+        title: "Show network ports",
+        reach: SemanticReach::Client,
+        description: "Expand or collapse forwarding details in /serve",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeShareHostname,
         over_issues: OverIssues::Leaves,
         title: "Share hostname with all paired devices",

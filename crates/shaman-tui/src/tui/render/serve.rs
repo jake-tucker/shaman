@@ -466,6 +466,14 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
     {
         lines.extend(wrapped_lines(note, width, theme.text.primary));
     }
+    if ended.is_none()
+        && state.model.issuance().revealed
+        && let Some(invite) = invite
+    {
+        for entry in shaman_client_model::invite_ways::issued_details(invite).lines() {
+            lines.extend(wrapped_lines(entry, width, theme.text.subdued));
+        }
+    }
     lines.extend(wrapped_lines(
         ended.map_or(
             if state.model.issuance().revealed {

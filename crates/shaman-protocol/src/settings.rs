@@ -799,8 +799,8 @@ pub const SERVING_RELAYS_LIST: TextListSettingChoice = TextListSettingChoice::ne
 /// The configured direct hostnames list (`serving.hostnames`, ADR-0119, #506, #1176).
 pub const SERVING_HOSTNAMES_LIST: TextListSettingChoice = TextListSettingChoice::new(
     "Hostnames offered to paired peers",
-    "add a hostname or host:port",
-    "a valid hostname (HOST or HOST:PORT), not an IP address or URL",
+    "host or host:443 (udp 8443)",
+    "a hostname, HOST:PORT or HOST:PORT (udp PORT)",
     |entry| holdable_serving_hostname(entry).is_some(),
     |settings| settings.serving.hostnames.clone(),
     |entries| SettingMutation::ServingHostnames {
@@ -2970,7 +2970,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
             named: &[],
-            accepts: "a list of up to 16 hostnames (HOST or HOST:PORT), without IP addresses or URLs",
+            accepts: "up to 16 hostnames as HOST, HOST:PORT or HOST:PORT (udp PORT)",
             spell: |settings| match settings.serving.hostnames.as_slice() {
                 [] => "none".to_owned(),
                 hostnames => hostnames.join(", "),

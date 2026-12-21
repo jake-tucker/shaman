@@ -79,8 +79,8 @@ struct ExpandedRemote {
 pub(crate) struct ServingView {
     invite_second: Option<u64>,
     dismissed_pairing: Option<(u64, String)>,
-    editing_address: Option<String>,
-    address_error: Option<String>,
+    pub(crate) editing_address: Option<String>,
+    pub(crate) address_error: Option<String>,
     /// Remote whose passive details drawer is expanded.
     expanded_remote: Option<ExpandedRemote>,
     /// Latest Check connectivity result per remote, expired automatically
@@ -160,9 +160,11 @@ pub(crate) struct ServingView {
 
 impl ServingView {
     pub(super) fn has_input(&self) -> bool {
-        matches!(self.sharing_review, Some((_, true)))
+        self.editing_address.is_some() || matches!(self.sharing_review, Some((_, true)))
     }
     pub(super) fn cancel_review(&mut self) {
+        self.editing_address = None;
+        self.address_error = None;
         self.sharing_review = None;
     }
     pub(super) fn back_in_remote(&mut self) -> Option<String> {
@@ -478,6 +480,7 @@ impl Window {
             match standing {
                 PassiveStandingUpdate::Unchanged => {}
                 PassiveStandingUpdate::Loaded(standing) => {
+                    self.model.hear_invite_udp(standing.udp_listener.clone());
                     self.settings.serving.udp_listener = standing.udp_listener;
                     self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
                     let incoming_gen = standing.local_discovery.browse_generation;
@@ -1118,6 +1121,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
             {
                 let key = match &source {
                     Source::Network => "invite-network".into(),
+                    Source::Added(a) => format!("invite-added-{a}"),
                     Source::Wsl => "invite-wsl".into(),
                     Source::Relay(a) => format!("invite-relay-{a}"),
                 };
@@ -1176,7 +1180,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                             .variant(ButtonVariant::Outline)
                             .on_press(|w: &mut Window, _: &mut Tx| {
                                 w.model.invite_way_command(
-                                    SemanticCommandId::SettingsRowOpen,
+                                    SemanticCommandId::ServeNetworkDetails,
                                     Some(Source::Network),
                                 )
                             })
@@ -2024,10 +2028,10 @@ fn invite_button(
         .label(label)
         .press_on_return()
 }
-fn invite_note(key: &'static str, note: impl Into<String>, kit: &Kit) -> El {
+fn invite_note(key: impl Into<String>, note: impl Into<String>, kit: &Kit) -> El {
     let note = note.into();
     text(note.clone())
-        .key(key)
+        .key(key.into())
         .role("status")
         .label(note)
         .font(kit.ty.small)
@@ -2165,6 +2169,13 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
                 false,
             ));
         if shown {
+            if !invite.direct.is_empty() {
+                card = card.child(invite_note(
+                    "invite-issued-details",
+                    shaman_client_model::invite_ways::issued_details(invite),
+                    kit,
+                ));
+            }
             card = card.child(
                 text(invite.invite.0.clone())
                     .key("invite-secret")
@@ -2242,77 +2253,92 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
     card
 }
 
-const ADDRESS: &str = "invite-address";
+pub(super) const ADDRESS: &str = "invite-address";
 impl Window {
+    fn focus_shared_hostname(&mut self, entry: &str, tx: &mut Tx) {
+        let key = shaman_protocol::settings::keys::SERVING_HOSTNAMES;
+        if let Some(index) = super::group_rows(self.settings.schema, self.settings.group)
+            .iter()
+            .position(|r| r.key == key)
+        {
+            if !self.settings.list_input(key).text.is_empty()
+                && self.settings.list_input(key).text != entry
+            {
+                self.settings.serving.address_error =
+                    Some("Finish the pending hostname in settings before sharing another.".into());
+                return;
+            }
+            if self.settings.list_input(key).text.is_empty() {
+                *self.settings.list_input_mut(key) = super::TextEdit::new(entry);
+            }
+            self.settings.serving.address_error = None;
+            self.focus_text_list_input(index, key, true, tx);
+        }
+    }
     fn clear_invite_address(&mut self) {
         self.settings.list_inputs.remove(ADDRESS);
         self.settings.serving.editing_address = None;
         self.settings.serving.address_error = None;
     }
-    fn address_action(&mut self, command: super::SemanticCommandId, entry: &str, tx: &mut Tx) {
+    // Only the field, focus and navigation live in the window. Both clients
+    // review, replace and remove entries through the same invite choices.
+    fn address_editor_command(
+        &mut self,
+        command: super::SemanticCommandId,
+        entry: &str,
+        tx: &mut Tx,
+    ) {
         use super::SemanticCommandId as Id;
         if self.model.issuance().pending() {
             return;
         }
         match command {
-            Id::ServeEditAddress => {
-                self.settings.serving.editing_address = Some(entry.into());
-                self.settings.serving.address_error = None;
-                *self.settings.list_input_mut(ADDRESS) = super::TextEdit::new(entry);
+            Id::ServeEditAddress | Id::ServeShareHostname => {
+                let Some(choices) = self.model.invite_choices() else {
+                    return;
+                };
+                match choices.extras.review(command, entry) {
+                    Ok(prompt) if prompt.sharing => {
+                        self.focus_shared_hostname(&prompt.buffer, tx);
+                        return;
+                    }
+                    Ok(prompt) => {
+                        self.settings.serving.editing_address = prompt.original;
+                        self.settings.serving.address_error = None;
+                        *self.settings.list_input_mut(ADDRESS) =
+                            super::TextEdit::new(&prompt.buffer);
+                    }
+                    Err(error) => self.settings.serving.address_error = Some(error),
+                }
             }
             Id::ServeToggleAddress => {
-                self.model.edit_issuance(|i| i.extras.remove(entry));
+                self.model.invite_way_command(
+                    command,
+                    Some(shaman_client_model::invite_ways::Source::Added(
+                        entry.into(),
+                    )),
+                );
                 if self.settings.serving.editing_address.as_deref() == Some(entry) {
                     self.clear_invite_address();
                 }
-            }
-            Id::ServeShareHostname => {
-                let key = shaman_protocol::settings::keys::SERVING_HOSTNAMES;
-                if let Some(index) = super::group_rows(self.settings.schema, self.settings.group)
-                    .iter()
-                    .position(|r| r.key == key)
-                {
-                    if !self.settings.list_input(key).text.is_empty()
-                        && self.settings.list_input(key).text != entry
-                    {
-                        self.settings.serving.address_error = Some(
-                            "Finish the pending hostname in settings before sharing another."
-                                .into(),
-                        );
-                        return;
-                    }
-                    if self.settings.list_input(key).text.is_empty() {
-                        *self.settings.list_input_mut(key) = super::TextEdit::new(entry);
-                    }
-                    self.focus_text_list_input(index, key, true, tx);
-                }
-                return;
             }
             Id::ServeDirectExtraCancel => self.clear_invite_address(),
             Id::ServeDirectExtraConfirm => {
                 let raw = &self.settings.list_input(ADDRESS).text;
                 let original = self.settings.serving.editing_address.as_deref();
-                let hostname = matches!(
-                    shaman_protocol::ManualEndpoint::parse(
-                        raw,
-                        shaman_protocol::DirectAddressPolicy::STANDARD
-                    ),
-                    Ok(shaman_protocol::ManualEndpoint::Hostname(_))
-                );
-                let mut error = None;
-                self.model
-                    .edit_issuance(|i| error = i.extras.save(original, raw, hostname).err());
-                self.clear_invite_address_if_valid(error);
+                match self
+                    .model
+                    .invite_extras_mut()
+                    .and_then(|extras| extras.save_endpoint(original, raw))
+                {
+                    Ok(()) => self.clear_invite_address(),
+                    Err(error) => self.settings.serving.address_error = Some(error),
+                }
             }
             _ => unreachable!(),
         }
         tx.focus_when_shown(ADDRESS, true);
-    }
-    fn clear_invite_address_if_valid(&mut self, error: Option<String>) {
-        if error.is_none() {
-            self.clear_invite_address();
-        }
-        self.settings.serving.address_error = error;
+        tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, ADDRESS);
     }
 }
 
@@ -2323,25 +2349,67 @@ fn invite_addresses(mut card: El, window: &Window, kit: &Kit) -> El {
     let button = |key: String, label: String, id, entry: String| {
         Button::new(label.clone())
             .disabled(issuance.pending())
-            .on_press(move |w: &mut Window, tx: &mut Tx| w.address_action(id, &entry, tx))
+            .on_press(move |w: &mut Window, tx: &mut Tx| w.address_editor_command(id, &entry, tx))
             .build(kit)
             .key(key)
             .label(label)
             .tab_index(super::MAIN_TAB_INDEX)
             .press_on_return()
     };
-    let note = |key: &str, value: &str| {
-        text(value.to_owned())
-            .key(key.to_owned())
-            .font(kit.ty.small)
-            .color(kit.c.text_base)
-            .wrap()
-    };
+    let note = |key: &str, value: &str| invite_note(key.to_owned(), value, kit);
     card = card.child(note(
         "invite-forwarding",
         shaman_client_model::invite_ways::FORWARDING,
     ));
-    let extras = &issuance.extras;
+    card = card
+        .child(
+            rune_kit::TextInput::new(window.settings.list_input(ADDRESS))
+                .label("Address for this invite")
+                .disabled(issuance.pending())
+                .invalid(window.settings.serving.address_error.is_some())
+                .placeholder("host.example:443 (udp 8443)")
+                .width(None)
+                .on_edit(|w: &mut Window| w.settings.list_input_mut(ADDRESS))
+                .build(kit)
+                .key(ADDRESS)
+                .role("textbox")
+                .label("Address for this invite"),
+        )
+        .child(button(
+            "invite-address-save".into(),
+            if editing {
+                "Save address"
+            } else {
+                "Add address"
+            }
+            .into(),
+            Id::ServeDirectExtraConfirm,
+            String::new(),
+        ));
+    if editing {
+        card = card.child(button(
+            "invite-address-cancel".into(),
+            "Cancel address edit".into(),
+            Id::ServeDirectExtraCancel,
+            String::new(),
+        ));
+    }
+    if let Some(error) = &window.settings.serving.address_error {
+        card = card.child(
+            text(error.clone())
+                .key("invite-address-error")
+                .role("alert")
+                .label(error.clone())
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+    let extras = &window
+        .model
+        .invite_choices()
+        .expect("open invitation")
+        .extras;
     let names = extras
         .names
         .iter()
@@ -2367,48 +2435,23 @@ fn invite_addresses(mut card: El, window: &Window, kit: &Kit) -> El {
             ("Remove", Id::ServeToggleAddress),
         ] {
             card = card.child(button(
-                format!("invite-{action}-{entry}"),
+                format!("invite-{}-{entry}", action.to_ascii_lowercase()),
                 format!("{action} {entry}"),
                 id,
                 entry.clone(),
             ));
         }
         if hostname {
-            card=card.child(note(&format!("invite-persist-{entry}"),"Saving in hostname settings shares this name with all paired devices, including paused devices, while the listener is open. Review it there and choose Add to confirm."))
-            .child(button(format!("invite-share-{entry}"),format!("Share {entry} with all paired devices"),Id::ServeShareHostname,entry));
+            let explanation = "Saving in hostname settings shares this name with all paired devices, including paused devices, while the listener is open. Review it there and choose Add to confirm.";
+            card = card
+                .child(note(&format!("invite-persist-{entry}"), explanation))
+                .child(button(
+                    format!("invite-share-{entry}"),
+                    format!("Share {entry} with all paired devices"),
+                    Id::ServeShareHostname,
+                    entry,
+                ));
         }
-    }
-    card = card
-        .child(
-            rune_kit::TextInput::new(window.settings.list_input(ADDRESS))
-                .label("Address for this invite")
-                .placeholder("host.example:443 (udp 8443)")
-                .width(None)
-                .on_edit(|w: &mut Window| w.settings.list_input_mut(ADDRESS))
-                .build(kit)
-                .key(ADDRESS),
-        )
-        .child(button(
-            "invite-address-save".into(),
-            if editing {
-                "Save address"
-            } else {
-                "Add address"
-            }
-            .into(),
-            Id::ServeDirectExtraConfirm,
-            String::new(),
-        ));
-    if editing {
-        card = card.child(button(
-            "invite-address-cancel".into(),
-            "Cancel address edit".into(),
-            Id::ServeDirectExtraCancel,
-            String::new(),
-        ));
-    }
-    if let Some(error) = &window.settings.serving.address_error {
-        card = card.child(note("invite-address-error", error));
     }
     card
 }

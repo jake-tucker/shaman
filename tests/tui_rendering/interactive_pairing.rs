@@ -95,6 +95,7 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: InviteText("shaman-v2-SYNTHETICTESTINVITE".to_owned()),
                 ways: vec![Way::Relay(RELAY_A.to_owned())],
@@ -296,6 +297,7 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
     app.handle_event(ApplicationEvent::InviteIssued {
         request,
         invite: IssuedInvite {
+            direct: vec![],
             expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
             invite: InviteText("shaman-v2-REPLACEMENTINVITE".to_owned()),
             ways: vec![Way::Relay(RELAY_A.to_owned())],

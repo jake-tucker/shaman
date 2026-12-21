@@ -118,6 +118,7 @@ impl HostnamePortMode {
 /// Provenance of a hostname direct way (Spec #1168, ADR-0119).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum HostnameProvenance {
     /// Configured persistently on the Serving Server (`serving.hostnames` /
     /// `/serve`), refreshed over live updates (v2 invite types `6` / `12`).
@@ -137,6 +138,7 @@ impl HostnameProvenance {
 /// Provenance of an IP direct way (Spec #1168, ADR-0119).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IpProvenance {
     /// Discovered automatically from the Serving Server's open listener and
     /// host interfaces, refreshed over live updates (types `1` / `2` / `10` / `11`).
@@ -674,6 +676,7 @@ impl ManualEndpoint {
 /// provenance, ready for invites, live updates, stored Remotes, previews, and
 /// dialling.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DirectHostnameEndpoint {
     pub host: DirectHostname,
     pub ports: DirectPorts,
@@ -712,6 +715,7 @@ impl fmt::Display for DirectHostnameEndpoint {
 
 /// A materialized IP direct way with concrete ports and provenance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DirectIpEndpoint {
     pub ip: IpAddr,
     pub ports: DirectPorts,
@@ -905,6 +909,7 @@ pub const MAX_WSL_WAYS: usize = 1;
 /// carrying provenance and dual-port readiness.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum StagedDirectWay {
     Ip(DirectIpEndpoint),
     Hostname(DirectHostnameEndpoint),

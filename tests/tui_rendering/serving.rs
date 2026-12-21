@@ -69,6 +69,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: invite.clone().into(),
                 serial: 1,
@@ -359,6 +360,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: long_invite.clone().into(),
                 serial: 1,
@@ -428,6 +430,7 @@ fn showing_an_invite_beside(invite: &str, peers: Vec<Peer>) -> Application {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: invite.into(),
                 serial: 1,
@@ -466,6 +469,7 @@ fn showing_a_direct_invite(serial: u64) -> Application {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v2-direct-string".into(),
                 serial,
@@ -589,6 +593,7 @@ fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v2-direct-string".into(),
                 serial: 8,
@@ -724,6 +729,7 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: invite_text.into(),
                 serial: 7,
@@ -1470,6 +1476,7 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: SYNTHETIC_V2_LAN_RELAY.to_owned().into(),
                 serial: 1,
@@ -1570,6 +1577,7 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: SYNTHETIC_V2_LAN_RELAY.to_owned().into(),
                 serial: 1,
@@ -1697,6 +1705,14 @@ fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_i
     assert!(initial.contains("n hostname"), "{initial}");
     assert!(initial.contains("m manual IP"), "{initial}");
 
+    press(&mut application, KeyCode::Char('d'));
+    let expanded = rendered_application_rows_at(&application, 160, 44).join("\n");
+    assert!(
+        expanded.contains("workstation.home.arpa · TCP 7443 only")
+            && expanded.contains("Local TCP"),
+        "{expanded}"
+    );
+    press(&mut application, KeyCode::Char('d'));
     // Press `n`, enter an invite-only hostname, confirm with Enter.
     assert_eq!(
         press(&mut application, KeyCode::Char('n')),
@@ -1712,6 +1728,38 @@ fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_i
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::Continue
     );
+
+    press(&mut application, KeyCode::Down);
+    let review = rendered_application_rows_at(&application, 160, 44).join("\n");
+    assert!(
+        review.contains("p share hostname") && review.contains("Local TCP"),
+        "{review}"
+    );
+    press(&mut application, KeyCode::Char('e'));
+    let edit = rendered_application_rows_at(&application, 160, 44).join("\n");
+    assert!(
+        edit.contains("Edit invite-only hostname") && edit.contains("Enter save"),
+        "{edit}"
+    );
+    type_terminal_text(&mut application, " (udp 8444)");
+    press(&mut application, KeyCode::Enter);
+    press(&mut application, KeyCode::Char('p'));
+    let sharing = rendered_application_rows_at(&application, 160, 44).join("\n");
+    assert!(
+        sharing.contains("Share with all paired devices?") && sharing.contains("Enter share"),
+        "{sharing}"
+    );
+    assert!(
+        matches!(press(&mut application,KeyCode::Enter),ApplicationTransition::MutateSetting{mutation:shaman::protocol::SettingMutation::ServingHostnames{value:Some(names)},..} if names.last().unwrap()=="edge.example:8443 (udp 8444)")
+    );
+    deliver_listener(&mut application, open_at(8443));
+    let rebound = rendered_application_rows_at(&application, 160, 44).join("\n");
+    assert!(
+        rebound.contains("Local listener ports changed"),
+        "{rebound}"
+    );
+    deliver_listener(&mut application, open_at(7443));
+    press(&mut application, KeyCode::Up);
 
     // Press `m`, try an invalid manual IP -> stays in prompt with error, then
     // replace with a valid IP:PORT and confirm.
@@ -1764,7 +1812,7 @@ fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_i
     );
     assert_eq!(
         issuance.invite_only_hostnames,
-        vec!["edge.example:8443".to_owned()]
+        vec!["edge.example:8443 (udp 8444)".to_owned()]
     );
     assert_eq!(
         issuance.manual_addresses,

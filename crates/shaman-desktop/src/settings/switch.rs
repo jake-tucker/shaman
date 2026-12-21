@@ -36,6 +36,7 @@ impl SettingsView {
         remote_input
             || self.peers.has_input()
             || self.serving.has_input()
+            || !self.list_input(super::serving::ADDRESS).text.is_empty()
             || self.fleet_sharing.has_input()
             || !self.relay_input.text.is_empty()
             || group_rows(self.schema, SettingGroup::RemoteAccess)
@@ -61,6 +62,7 @@ impl SettingsView {
     fn discard_access_input(&mut self) {
         self.peers.discard_input();
         self.serving.cancel_review();
+        self.list_inputs.remove(super::serving::ADDRESS);
         self.fleet_sharing.discard_input();
         self.remote_name = TextEdit::new("");
         self.remote_icon_query = TextEdit::new("");

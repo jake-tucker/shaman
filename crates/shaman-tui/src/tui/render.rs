@@ -1652,7 +1652,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "↑↓ choose · Enter name & accept · x decline · Esc close"
         }
         (false, _, true) => {
-            "↑↓ choose · c check · a pair another · w withdraw offer · e edit · x remove · p share hostname · Esc close"
+            "↑↓ choose · c check · a pair another · w withdraw offer · e edit · x remove · Esc close"
         }
         (false, Some(PickerRow::Remote(_)), false) => {
             "↑↓ choose · c check · v details · a pair another · e edit · x remove · Esc close"
@@ -3150,7 +3150,10 @@ fn serve_picker_lines(
         .iter()
         .flat_map(|note| wrapped_lines(&note.text, content_width, note_style(note, theme)))
         .collect::<Vec<_>>();
-    if ways.selected.mapping_changed {
+    if let Some(reason) = state.model.invite_udp_failure() {
+        said.extend(wrapped_lines(&reason, content_width, theme.feedback.error));
+    }
+    if ways.selected.mapping_changed && ways.selected.includes_direct() {
         said.extend(wrapped_lines(
             shaman_client_model::invite_ways::MAPPING_CHANGED,
             content_width,
@@ -3166,6 +3169,12 @@ fn serve_picker_lines(
         let heading = match prompt.kind {
             _ if prompt.sharing => {
                 "Share with all paired devices? Enter saves this hostname in settings for existing and future devices, including paused devices. Esc cancels."
+            }
+            super::serve_overlay::DirectExtraKind::Hostname if prompt.original.is_some() => {
+                "Edit invite-only hostname · HOST or HOST:PORT (udp PORT)"
+            }
+            super::serve_overlay::DirectExtraKind::ManualIp if prompt.original.is_some() => {
+                "Edit manual IP · IP:PORT or [IPv6]:PORT (udp PORT)"
             }
             super::serve_overlay::DirectExtraKind::Hostname => {
                 "Add invite-only hostname (HOST or HOST:PORT):"
@@ -3203,14 +3212,25 @@ fn serve_picker_lines(
     };
     // The keys are taught for the way the reader is on, and not offered where
     // what would make them safe to press cannot be shown.
-    let direct_extras_keys = if ways.listener.reachable_by_others() {
-        " · n hostname · m manual IP · e edit · x remove"
-    } else {
-        ""
+    let direct_extras_keys = match (
+        ways.listener.reachable_by_others(),
+        ways.selected.extras.is_empty(),
+    ) {
+        (true, true) => " · n hostname · m manual IP",
+        (true, false) => " · n hostname · m manual IP · e edit · x remove · p share hostname",
+        (false, false) => " · e edit · x remove · p share hostname",
+        (false, true) => "",
     };
     let build_keys = |extras: &str| {
-        if overlay.direct_extra_prompt().is_some() {
-            "Enter add · Esc cancel".to_owned()
+        if let Some(prompt) = overlay.direct_extra_prompt() {
+            if prompt.sharing {
+                "Enter share · Esc cancel"
+            } else if prompt.original.is_some() {
+                "Enter save · Esc cancel"
+            } else {
+                "Enter add · Esc cancel"
+            }
+            .to_owned()
         } else {
             match candidates.get(selected) {
                 None => format!("a add relay{extras} · g change access · Esc back"),
@@ -3255,7 +3275,15 @@ fn serve_picker_lines(
         && overlay.direct_extra_prompt().is_none()
         && layout.ways < focused_way + statement + focused_notes
     {
-        let compact = wrapped_lines(&build_keys(""), content_width, theme.text.subdued);
+        let compact = wrapped_lines(
+            &build_keys(if ways.selected.extras.is_empty() {
+                ""
+            } else {
+                " · e edit · x remove · p share hostname"
+            }),
+            content_width,
+            theme.text.subdued,
+        );
         if compact.len() < keys.len() {
             keys = compact;
             layout = ServePickerLayout::of(needs_with_keys(keys.len()));

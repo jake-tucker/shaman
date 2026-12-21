@@ -2091,6 +2091,7 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.finish_issuance(
             id,
             Ok(shaman_protocol::IssuedInvite {
+                direct: vec![],
                 serial: 1,
                 invite: "example-invite".into(),
                 ways: request.ways,
@@ -2101,6 +2102,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-invite-permissions", |w| {
         pose_invite_ways(w, "ways");
         w.model.edit_issuance(|draft| draft.expanded = true);
+    }),
+    ("settings-invite-addresses", |w| {
+        pose_invite_addresses(w, false)
+    }),
+    ("settings-invite-address-error", |w| {
+        pose_invite_addresses(w, true)
     }),
     ("settings-invite-ways", |w| pose_invite_ways(w, "ways")),
     ("settings-invite-empty", |w| pose_invite_ways(w, "empty")),
@@ -9115,6 +9122,34 @@ fn invite_verification(w: &mut Window, result: InvitePose) {
     }
 }
 
+fn pose_invite_addresses(w: &mut Window, editing: bool) {
+    use shaman_client_model::events::ManagedEvent;
+    pose_invite_ways(w, "ways");
+    let name = "edge.example:443 (udp 444)";
+    let extras = w.model.invite_extras_mut().unwrap();
+    for entry in [name, "198.51.100.10:8443", "[2001:db8::1]:443 (udp 443)"] {
+        extras.save_endpoint(None, entry).unwrap();
+    }
+    if editing {
+        let _ = w.model.apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::ServingListener(
+                shaman_protocol::ListenerState::Open {
+                    address: "192.168.1.5:9443".parse().unwrap(),
+                },
+                true,
+            )),
+            moment: std::time::Instant::now(),
+        });
+        w.settings.serving.editing_address = Some(name.into());
+        *w.settings.list_input_mut("invite-address") = rune::TextEdit::new("host:0");
+        w.settings.serving.address_error = w
+            .model
+            .invite_extras_mut()
+            .unwrap()
+            .save_endpoint(Some(name), "host:0")
+            .err();
+    }
+}
 fn pose_invite_ways(w: &mut Window, scene: &str) {
     use shaman_client_model::{
         commands::SemanticCommandId, events::ManagedEvent, invite_ways::Source,

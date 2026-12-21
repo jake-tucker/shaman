@@ -5758,13 +5758,19 @@ impl Application {
     /// Adds a validated invite-only hostname (`HOST` or `HOST:PORT`) to the
     /// active staged `/serve` draft.
     pub fn add_staged_serve_hostname(&mut self, raw: &str) -> std::result::Result<(), String> {
-        self.state.serve_overlay.add_staged_invite_hostname(raw)
+        self.state
+            .model
+            .invite_extras_mut()?
+            .save_as(None, raw, DirectExtraKind::Hostname)
     }
 
     /// Adds a validated manual IP endpoint (`IP:PORT` or `[IPV6]:PORT`) to the
     /// active staged `/serve` draft.
     pub fn add_staged_serve_manual_ip(&mut self, raw: &str) -> std::result::Result<(), String> {
-        self.state.serve_overlay.add_staged_manual_ip(raw)
+        self.state
+            .model
+            .invite_extras_mut()?
+            .save_as(None, raw, DirectExtraKind::ManualIp)
     }
 
     /// Returns the active [`shaman_client_model::connectivity::StagedInviteDraft`]
@@ -7053,6 +7059,9 @@ impl Application {
             }
             ApplicationEvent::ServingStandingRead(standing) => {
                 // Listener changes arrive in order over the lifecycle stream.
+                self.state
+                    .model
+                    .hear_invite_udp(standing.udp_listener.clone());
                 self.state.serving_udp_listener = standing.udp_listener;
                 self.state.serving_forwarding_warnings = standing.forwarding_warnings;
                 Ok(ApplicationTransition::Continue)
@@ -12849,6 +12858,13 @@ impl Application {
                 self.state.step_serve(1);
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ServeNetworkDetails => {
+                self.state.model.invite_way_command(
+                    SemanticCommandId::ServeNetworkDetails,
+                    Some(shaman_client_model::invite_ways::Source::Network),
+                );
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ServeToggleAddress => {
                 if let Some(source) = self.state.with_serve_ways(ServeOverlay::toggle_selected) {
                     self.state
@@ -12942,10 +12958,8 @@ impl Application {
             }
             command @ (SemanticCommandId::ServeEditAddress
             | SemanticCommandId::ServeShareHostname) => {
-                self.state.with_serve_ways(|overlay, ways| {
-                    overlay
-                        .edit_direct_extra(ways, command == SemanticCommandId::ServeShareHostname)
-                });
+                self.state
+                    .with_serve_ways(|overlay, ways| overlay.edit_direct_extra(ways, command));
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeAddHostname => {
@@ -12971,10 +12985,12 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeDirectExtraConfirm => {
-                if let Some(mutation) = self
-                    .state
-                    .serve_overlay
-                    .confirm_direct_extra(&self.state.model.settings().serving.hostnames)
+                let names = self.state.model.settings().serving.hostnames.clone();
+                if let Ok(extras) = self.state.model.invite_extras_mut()
+                    && let Some(mutation) = self
+                        .state
+                        .serve_overlay
+                        .confirm_direct_extra(&names, extras)
                 {
                     return Ok(ApplicationTransition::mutate_setting(mutation));
                 }

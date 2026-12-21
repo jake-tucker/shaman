@@ -107,6 +107,7 @@ impl ClientModel {
             self.replacement_review = None;
             self.replacement_request = None;
             self.invite_sources = Default::default();
+            self.invite_udp = Default::default();
             self.invite_choices = None;
             self.issuance.detach(previous_run, event);
             self.serving_listener = Default::default();

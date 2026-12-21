@@ -2950,7 +2950,7 @@ impl ServingController {
             advertised_udp.is_some(),
             self.direct_address_policy,
         )?;
-        self.commit_invite(&request, token, invite, ways, grant, sharing)
+        self.commit_invite(&request, token, invite, &staged_invite.ways, grant, sharing)
             .await
     }
 
@@ -2993,8 +2993,7 @@ impl ServingController {
             self.advertised_udp_listener().is_some(),
             self.direct_address_policy,
         )?;
-        let ways = shaman_pairing::invite_v2::project_staged_ways(&offer.ways);
-        self.commit_invite(request, token, invite, ways, grant, sharing)
+        self.commit_invite(request, token, invite, &offer.ways, grant, sharing)
             .await
     }
 
@@ -3003,7 +3002,7 @@ impl ServingController {
         request: &IssueInviteRequest,
         token: InviteToken,
         invite: crate::protocol::InviteText,
-        ways: Vec<Way>,
+        ways: &[shaman_pairing::StagedWay],
         grant: PeerGrant,
         sharing: InviteSharingPolicy,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
@@ -3023,6 +3022,7 @@ impl ServingController {
         };
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
         let expiry = std::time::SystemTime::now() + self.invite_ttl;
+        let projected = shaman_pairing::invite_v2::project_staged_ways(ways);
         let serial = {
             let mut invites = self
                 .invites
@@ -3063,7 +3063,7 @@ impl ServingController {
                 crate::protocol::LiveInvite {
                     expires_at: expiry,
                     grant: grant.clone(),
-                    ways: ways.clone(),
+                    ways: projected.clone(),
                     network: request.reviewed_network.clone(),
                     configured_hostnames: request.configured_hostnames.clone(),
                     automatic_addresses: request
@@ -3082,7 +3082,14 @@ impl ServingController {
                 expires_at: expiry,
                 invite,
                 serial,
-                ways,
+                ways: projected,
+                direct: ways
+                    .iter()
+                    .filter_map(|way| match way {
+                        shaman_pairing::StagedWay::Direct(endpoint) => Some(endpoint.clone()),
+                        _ => None,
+                    })
+                    .collect(),
             },
             grant,
         ))
@@ -12540,9 +12547,16 @@ mod tests {
                 reviewed_invite: None,
                 reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(active_ip, port))],
-                configured_hostnames: vec!["home.example".to_owned()],
+                configured_hostnames: vec![
+                    "home.example".to_owned(),
+                    "dual.example:444 (udp 445)".into(),
+                ],
                 invite_only_hostnames: vec!["edge.example:8443 (udp 8444)".to_owned()],
-                manual_addresses: vec!["198.51.100.77:9443".to_owned()],
+                manual_addresses: vec![
+                    "198.51.100.77:9443".to_owned(),
+                    "198.51.100.78:443 (udp 443)".into(),
+                    "[2001:db8::1]:443 (udp 444)".into(),
+                ],
                 grant: Default::default(),
                 network_sharing_reviewed: false,
                 network_sharing: None,
@@ -12551,6 +12565,36 @@ mod tests {
             })
             .await
             .unwrap_or_else(|e| panic!("structured invite issuance succeeds: {}", e.message));
+        let decoded_direct = parse_staged_user_invite_v2(&issued.invite.0)
+            .unwrap()
+            .ways
+            .into_iter()
+            .filter_map(|way| match way {
+                StagedWay::Direct(d) => Some(d),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // The invite carries origins and effective ports. Only local review
+        // knows which hostname followed the listener.
+        assert_eq!(issued.direct.len(), decoded_direct.len());
+        for (local, encoded) in issued.direct.iter().zip(decoded_direct) {
+            assert_eq!(local.key(), encoded.key());
+            assert_eq!(local.is_manual(), encoded.is_manual());
+        }
+        assert!(issued.direct.iter().any(|d|matches!(d,StagedDirectWay::Hostname(h) if h.host.display()=="home.example" && h.follows_listener)));
+        for (label, manual) in [
+            ("dual.example:444 (udp 445)", false),
+            ("198.51.100.78:443 (udp 443)", true),
+            ("[2001:db8::1]:443 (udp 444)", true),
+        ] {
+            assert!(
+                issued
+                    .direct
+                    .iter()
+                    .any(|d| d.to_string() == label && d.is_manual() == manual),
+                "{label}"
+            );
+        }
         let mut reviewed =
             IssueInviteRequest::offering(vec![Way::Direct(SocketAddr::new(vanished_ip, port))]);
         reviewed.reviewed_network = Some(crate::protocol::ReviewedNetwork {
@@ -12639,7 +12683,7 @@ mod tests {
                 StagedWay::Direct(StagedDirectWay::Hostname(ep))
                     if ep.host.display() == "edge.example"
                         && ep.ports.tcp.get() == 8443
-                        && ep.ports.udp.map(std::num::NonZeroU16::get)==Some(8444)
+                        && ep.ports.udp.map(std::num::NonZeroU16::get) == Some(8444)
                         && ep.provenance == HostnameProvenance::InviteOnly
                         && !ep.follows_listener
             )),

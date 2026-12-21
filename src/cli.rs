@@ -1439,6 +1439,7 @@ mod tests {
     fn offered() -> OfferedInvite {
         OfferedInvite {
             issued: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: qr_code::SYNTHETIC_V2_LAN_RELAY.into(),
                 serial: 1,
@@ -1846,6 +1847,7 @@ mod tests {
         let offered_relay_opened = OfferedInvite {
             serving: Some(ServingChange::TurnedOn),
             issued: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v2-RELAYONLY".to_owned().into(),
                 serial: 1,
