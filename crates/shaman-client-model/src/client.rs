@@ -220,7 +220,6 @@ pub struct ClientModel {
     pub(crate) pairing: crate::invite::PairingProgress,
     pub(crate) verification: Option<crate::invite::Verification>,
     pub discovery: crate::discovery::FoundMachines,
-    pub(crate) discovery_serial: u64,
     pub(crate) invite_review: Option<crate::invite::Review>,
     /// Shared pure Windows WSL2 management and bootstrap flow state, whichever
     /// way the Outlook is turned.
@@ -363,7 +362,6 @@ impl ClientModel {
             pairing: Default::default(),
             verification: None,
             discovery: Default::default(),
-            discovery_serial: 0,
             invite_review: None,
             wsl: crate::wsl::WslFlow::default(),
             integrations: crate::integrations::IntegrationsSettings::default(),

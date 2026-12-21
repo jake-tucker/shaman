@@ -6620,6 +6620,7 @@ dependencies = [
  "shaman-managed-client",
  "shaman-pairing",
  "shaman-protocol",
+ "shaman-relay",
  "shaman-release-manifest",
  "tar",
  "tempfile",

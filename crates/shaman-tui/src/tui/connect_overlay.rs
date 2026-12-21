@@ -358,38 +358,21 @@ impl ConnectOverlay {
         self.state = ConnectOverlayState::Loading;
     }
 
-    /// Opens straight on Invite entry, as `/pair` asks, answering the request
-    /// the machines at the Server's Relays are looked for under. The Remote
-    /// listing is still asked for behind it, so a duplicate name is refused
-    /// and a successful redemption has a picker to land on.
-    pub(super) fn open_invite_entry(&mut self, machines: &mut FoundMachines) -> ConnectRequest {
+    /// The field can also open for an offline paste error, without a search.
+    pub(super) fn open_invite_entry(&mut self) {
         self.leave_login();
         self.state = ConnectOverlayState::InviteEntry {
             invite: InviteText::default(),
             oversize: false,
             error: None,
         };
-        let asked = self.issue();
         self.machines_window.open();
-        machines.begin(asked);
-        asked
     }
 
     pub(super) fn close(&mut self, machines: &mut FoundMachines) {
         self.leave_login();
         machines.end();
         self.state = ConnectOverlayState::Closed;
-    }
-
-    /// Asks the Server's Relays again where the machines are shown and all they
-    /// were last asked is answered, answering the request it is asked under.
-    pub(super) fn look_again(&mut self, machines: &mut FoundMachines) -> Option<ConnectRequest> {
-        if !matches!(self.state, ConnectOverlayState::InviteEntry { .. }) || machines.is_looking() {
-            return None;
-        }
-        let asked = self.issue();
-        machines.look_again(asked);
-        Some(asked)
     }
 
     /// Chooses the machine Row Focus stands on at Invite entry when
@@ -721,15 +704,6 @@ impl ConnectOverlay {
             | ConnectOverlayState::Accepting(_)
             | ConnectOverlayState::Removing { .. } => ConnectInputMode::Waiting,
         }
-    }
-
-    /// Opens Invite entry from the picker, as `/pair` opens it, answering the
-    /// request the machines are looked for under.
-    pub(super) fn pair_another(&mut self, machines: &mut FoundMachines) -> Option<ConnectRequest> {
-        if !matches!(self.state, ConnectOverlayState::RemotePicker { .. }) {
-            return None;
-        }
-        Some(self.open_invite_entry(machines))
     }
 
     /// Says why the Remotes could not be listed on Invite entry, keeping
@@ -2096,7 +2070,7 @@ mod tests {
     fn invite_entry_flags_oversize_at_multibyte_utf8_boundaries() {
         // 32,767 ASCII bytes + 2-byte UTF-8 char ('é') = 32,769 > 32,768.
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry(&mut Default::default());
+        overlay.open_invite_entry();
         let almost_full = format!(
             "shaman-v2-{}",
             "A".repeat(MAX_INVITE_ENCODED_BYTES - "shaman-v2-".len() - 1)
@@ -2110,7 +2084,7 @@ mod tests {
 
         // 32,766 ASCII bytes + 3-byte UTF-8 char ('€') = 32,769 > 32,768.
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry(&mut Default::default());
+        overlay.open_invite_entry();
         let two_short = format!(
             "shaman-v2-{}",
             "A".repeat(MAX_INVITE_ENCODED_BYTES - "shaman-v2-".len() - 2)
@@ -2124,7 +2098,7 @@ mod tests {
 
         // 32,766 ASCII bytes + 2-byte UTF-8 char ('é') = exact 32,768 fits.
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry(&mut Default::default());
+        overlay.open_invite_entry();
         overlay.insert(&mut Default::default(), &two_short);
         overlay.insert(&mut Default::default(), "é");
         assert!(overlay.begin_preview(&mut Default::default(),).is_some());
@@ -2133,7 +2107,7 @@ mod tests {
     #[test]
     fn v2_paste_preserves_interior_whitespace_and_trims_only_surrounding() {
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry(&mut Default::default());
+        overlay.open_invite_entry();
         overlay.insert(&mut Default::default(), "  shaman-v2-AAA BBB\r\n ");
         let (_, invite) = overlay
             .begin_preview(&mut Default::default())

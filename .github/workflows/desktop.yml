@@ -49,6 +49,7 @@ on:
       - crates/shaman-private-files/**
       - crates/shaman-protocol/**
       - crates/shaman-quic/**
+      - crates/shaman-relay/**
       - crates/shaman-relay-address/**
       - crates/shaman-relay-protocol/**
       # The signed release manifest, which names the desktop archives each release carries for its updater.

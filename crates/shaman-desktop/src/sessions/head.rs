@@ -79,7 +79,7 @@ pub(crate) const THIS_MACHINE: &str = "This machine";
 pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
 
 /// The dimmed closing line of the "Look into" group.
-pub(crate) const PAIR_HINT: &str = "Pair with another machine from shaman in a terminal";
+pub(crate) const PAIR_HINT: &str = "Pair with a machine using /pair or the command palette";
 
 /// Element key of the Windows-only WSL item in the "Look into" group.
 pub(crate) const OUTLOOK_WSL_KEY: &str = "outlook-wsl";

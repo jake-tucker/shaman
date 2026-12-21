@@ -1,5 +1,5 @@
 //! Unverified relay reports, grouped and selected by full fingerprint.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use shaman_protocol::{RelayMachine, RelayMachines, RelayMachinesAnswer};
 use shaman_text::shown_text::{fingerprint_prefixes, folded};
@@ -21,7 +21,10 @@ pub struct FoundMachines {
     /// Whether the Relays the asking in hand goes to have yet to be known.
     relays_awaited: bool,
     /// The Relays yet to answer the asking in hand.
-    awaited: HashSet<String>,
+    awaited: HashMap<String, ConnectRequest>,
+    pending: Vec<(ConnectRequest, String)>,
+    serial: u64,
+    last_seen: Option<FoundMachine>,
     /// All of that as it is shown.
     groups: Vec<MachineGroup>,
     /// The machine Row Focus stands on, by its fingerprint; on the Invite field
@@ -68,10 +71,9 @@ pub struct FoundMachine {
     /// that name however it is cased or composed.
     pub told_apart: Option<String>,
     pub state: MachineState,
-    /// The Relays it waits at now, which are the ways a short Invite could
-    /// reach it by.
+    /// Relays reporting this machine as waiting. Only current reports qualify.
     pub waiting_at: Vec<String>,
-    /// The other Relays that list it, not waiting there.
+    /// Relays reporting this machine as not waiting.
     pub also_at: Vec<String>,
     /// What else it was named, as another Relay was told.
     pub also_named: Vec<String>,
@@ -101,6 +103,7 @@ impl FoundMachines {
     /// shown before goes, and only answers to `asked` are taken.
     pub fn begin(&mut self, asked: ConnectRequest) {
         *self = Self {
+            serial: self.serial.max(asked.0),
             asked: Some(asked),
             relays_awaited: true,
             ..Self::default()
@@ -109,7 +112,10 @@ impl FoundMachines {
 
     /// Stops taking answers and shows nothing, as the overlay leaves `/pair`.
     pub fn end(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            serial: self.serial,
+            ..Self::default()
+        };
     }
 
     /// Asks every Relay again as `asked`, what each said last standing until
@@ -117,6 +123,8 @@ impl FoundMachines {
     pub fn look_again(&mut self, asked: ConnectRequest) {
         self.offline = false;
         self.asked = Some(asked);
+        self.serial = self.serial.max(asked.0);
+        self.pending.clear();
         self.awaited.clear();
         self.relays_awaited = true;
         self.note = None;
@@ -131,13 +139,14 @@ impl FoundMachines {
 
     /// The Relays to be asked as `asked` are `relays`, where that is the asking
     /// in hand.
-    pub fn relays_known(&mut self, asked: ConnectRequest, relays: Vec<String>) {
+    #[cfg(test)]
+    fn relays_known(&mut self, asked: ConnectRequest, relays: Vec<String>) {
         if self.asked != Some(asked) || !self.relays_awaited {
             return;
         }
         self.relays_awaited = false;
         self.answers.retain(|address, _| relays.contains(address));
-        self.awaited = relays.iter().cloned().collect();
+        self.awaited = relays.iter().map(|a| (a.clone(), asked)).collect();
         self.relays = relays;
         self.settle();
     }
@@ -145,12 +154,10 @@ impl FoundMachines {
     /// Takes what a Relay answered `asked`, where that is the asking in hand:
     /// any other is from before this one and says nothing of it.
     pub fn answered(&mut self, asked: ConnectRequest, machines: RelayMachines) {
-        if self.asked != Some(asked)
-            || self.relays_awaited
-            || !self.awaited.remove(&machines.address)
-        {
+        if self.awaited.get(&machines.address) != Some(&asked) {
             return;
         }
+        self.awaited.remove(&machines.address);
         self.answers.insert(machines.address, machines.answer);
         self.settle();
     }
@@ -158,6 +165,9 @@ impl FoundMachines {
     /// Works out what is shown from what has been answered, keeping Row Focus
     /// on its machine wherever that has come to stand.
     fn settle(&mut self) {
+        if let Some(selected) = self.selected().cloned() {
+            self.last_seen = Some(selected);
+        }
         self.groups = groups(&self.relays, &self.answers);
         if self.missing().is_some() {
             self.note = None;
@@ -179,7 +189,7 @@ impl FoundMachines {
     }
     pub fn refreshing(&self, address: &str) -> bool {
         self.answers.contains_key(address)
-            && (self.relays_awaited || self.awaited.contains(address))
+            && (self.relays_awaited || self.awaited.contains_key(address))
     }
 
     pub fn groups(&self) -> &[MachineGroup] {
@@ -188,9 +198,37 @@ impl FoundMachines {
 
     /// Every machine shown, in the order its rows are drawn.
     pub fn machines(&self) -> impl Iterator<Item = &FoundMachine> {
-        self.groups.iter().flat_map(|group| &group.machines)
+        [true, false]
+            .into_iter()
+            .flat_map(|waiting| self.section(waiting))
     }
 
+    pub fn section(&self, waiting: bool) -> impl Iterator<Item = &FoundMachine> {
+        self.groups
+            .iter()
+            .flat_map(|g| &g.machines)
+            .filter(move |m| m.waiting_at.is_empty() != waiting)
+    }
+    pub fn details(&self) -> Option<&FoundMachine> {
+        self.selected().or_else(|| {
+            self.last_seen
+                .as_ref()
+                .filter(|m| Some(m.fingerprint.as_str()) == self.selected_fingerprint())
+        })
+    }
+    pub fn stale(&self, m: &FoundMachine) -> bool {
+        m.waiting_at
+            .iter()
+            .chain(&m.also_at)
+            .any(|r| self.refreshing(r))
+    }
+    pub fn take_searches(&mut self) -> Vec<(ConnectRequest, String)> {
+        std::mem::take(&mut self.pending)
+    }
+    fn issue(&mut self) -> ConnectRequest {
+        self.serial += 1;
+        ConnectRequest(self.serial)
+    }
     /// Whether any machine is shown.
     pub fn any(&self) -> bool {
         self.machines().next().is_some()
@@ -221,6 +259,7 @@ impl FoundMachines {
     /// The reader did something on the Invite field: Row Focus stands there.
     pub fn focus_invite(&mut self) {
         self.selected = None;
+        self.last_seen = None;
         self.note = None;
     }
 
@@ -264,6 +303,9 @@ impl FoundMachines {
     /// there. No machine listed is trusted, or asked anything, on the strength
     /// of being chosen.
     pub fn choose(&mut self) -> MachineChoice {
+        if self.missing().is_some() {
+            return MachineChoice::Told;
+        }
         let Some(machine) = self.selected() else {
             return MachineChoice::Nothing;
         };
@@ -449,6 +491,16 @@ pub struct LoginSnapshot {
     revision: u64,
     accounts: Vec<(String, Option<shaman_protocol::RelayAccount>, bool)>,
 }
+impl LoginSnapshot {
+    /// A listing in which all the relays have standing logins.
+    pub fn logged_in(addresses: Vec<String>) -> Self {
+        Self {
+            instance: uuid::Uuid::nil(),
+            revision: 0,
+            accounts: addresses.into_iter().map(|a| (a, None, false)).collect(),
+        }
+    }
+}
 impl From<&shaman_protocol::RelayListing> for LoginSnapshot {
     fn from(list: &shaman_protocol::RelayListing) -> Self {
         Self {
@@ -477,85 +529,122 @@ pub enum Answer {
 
 impl FoundMachines {
     pub fn receive(&mut self, request: ConnectRequest, answer: Answer) {
-        if self.asked != Some(request) {
-            return;
-        }
         match answer {
-            Answer::Offline if self.relays_awaited => {
-                self.relays_known(request, vec![]);
-                self.offline = true;
-            }
-            Answer::Listing(list) if self.relays_awaited => {
-                if self.listing.as_ref().is_some_and(|old| {
-                    old.instance != list.instance
-                        || old.revision > list.revision && old.accounts != list.accounts
-                }) {
+            Answer::Report(report) => self.answered(request, report),
+            _ if self.asked != Some(request) || !self.relays_awaited => {}
+            Answer::Offline => self.invalidate(),
+            Answer::Listing(list) => {
+                if self
+                    .listing
+                    .as_ref()
+                    .is_some_and(|old| old.instance != list.instance)
+                {
                     self.invalidate();
                     return;
                 }
-                self.observe_snapshot(&list);
-                self.relays_known(
-                    request,
-                    list.accounts
-                        .iter()
-                        .map(|(address, ..)| address.clone())
-                        .collect(),
-                );
-                for (address, _, needed) in list.accounts {
-                    if needed {
-                        self.answered(
-                            request,
-                            RelayMachines {
-                                address,
-                                answer: RelayMachinesAnswer::LoginNeeded,
-                            },
-                        );
-                    }
-                }
+                // A lifecycle update may already have overtaken the list request.
+                let request = if self.listing.as_ref().is_some_and(|old| {
+                    old.revision > list.revision && old.accounts != list.accounts
+                }) {
+                    self.issue()
+                } else {
+                    request
+                };
+                self.observe_snapshot(list);
+                self.relays_awaited = false;
+                let Some(current) = self.listing.clone() else {
+                    return;
+                };
+                self.install(&current, None, request);
             }
-            Answer::Offline | Answer::Listing(_) => {}
-            Answer::Report(report) => self.answered(request, report),
         }
     }
     pub fn observe(&mut self, list: &shaman_protocol::RelayListing) {
         if self.asked.is_some() {
-            self.observe_snapshot(&list.into());
+            self.observe_snapshot(list.into());
         }
     }
-    fn observe_snapshot(&mut self, list: &LoginSnapshot) {
+    fn observe_snapshot(&mut self, list: LoginSnapshot) {
         if let Some(old) = &self.listing {
-            if old.instance == list.instance && old.revision > list.revision {
+            if old.instance != list.instance {
+                self.invalidate();
                 return;
             }
-            if old.instance != list.instance || old.accounts != list.accounts {
-                if !self.relays_awaited || old.instance != list.instance {
-                    self.invalidate();
-                } else {
-                    self.answers.clear();
-                }
+            if old.revision > list.revision {
+                return;
+            }
+            if old.accounts == list.accounts {
+                self.listing = Some(list);
+                return;
             }
         }
-        self.listing = Some(list.clone());
+        let old = self.listing.replace(list.clone());
+        if self.relays_awaited {
+            // Remove obsolete rows immediately, before the local listing returns.
+            self.answers.retain(|address, _| {
+                list.accounts.iter().any(|entry| {
+                    &entry.0 == address
+                        && old.as_ref().is_some_and(|old| old.accounts.contains(entry))
+                })
+            });
+            self.settle();
+        } else if !self.offline {
+            let request = self.issue();
+            self.install(&list, old.as_ref(), request);
+        }
+    }
+    /// On a live update only the changed logins get a fresh ticket. The
+    /// other reports and outstanding tickets remain valid.
+    fn install(
+        &mut self,
+        list: &LoginSnapshot,
+        previous: Option<&LoginSnapshot>,
+        request: ConnectRequest,
+    ) {
+        self.relays = list.accounts.iter().map(|a| a.0.clone()).collect();
+        self.answers.retain(|a, _| self.relays.contains(a));
+        self.awaited.retain(|a, _| self.relays.contains(a));
+        for entry in &list.accounts {
+            if previous.is_some_and(|old| old.accounts.contains(entry)) {
+                continue;
+            }
+            let (address, _, needs_login) = entry;
+            if previous.is_some() {
+                self.answers.remove(address);
+            }
+            if *needs_login {
+                self.answers
+                    .insert(address.clone(), RelayMachinesAnswer::LoginNeeded);
+                self.awaited.remove(address);
+            } else {
+                self.awaited.insert(address.clone(), request);
+                self.pending.push((request, address.clone()));
+            }
+        }
+        self.pending
+            .retain(|(ticket, address)| self.awaited.get(address) == Some(ticket));
+        self.settle();
     }
     pub(crate) fn invalidate(&mut self) {
         if self.asked.is_none() {
             return;
         }
+        self.pending.clear();
         self.answers.clear();
         self.awaited.clear();
-        self.groups.clear();
         self.relays.clear();
         self.relays_awaited = false;
         self.listing = None;
         self.note = None;
         self.offline = true;
+        self.settle();
     }
     pub fn can_refresh(&self) -> bool {
         !self.is_looking() && (self.any_relays() || self.offline || self.missing().is_some())
     }
     pub fn status(&self) -> Option<&'static str> {
         if self.offline {
-            Some("Search unavailable · Refresh")
+            Some("Search unavailable · Try refreshing")
         } else if self.is_looking() {
             Some(if self.relays.iter().any(|r| self.refreshing(r)) {
                 "Refreshing…"
@@ -571,8 +660,7 @@ impl FoundMachines {
 }
 impl crate::client::ClientModel {
     pub fn start_discovery(&mut self, refresh: bool) -> ConnectRequest {
-        self.discovery_serial += 1;
-        let request = ConnectRequest(self.discovery_serial);
+        let request = self.discovery.issue();
         if refresh {
             self.discovery.look_again(request)
         } else {
@@ -582,27 +670,39 @@ impl crate::client::ClientModel {
     }
 }
 impl FoundMachine {
+    pub fn saved_remote<'a>(
+        &self,
+        saved: &'a [crate::access::MachineAccess<'_>],
+    ) -> Option<&'a str> {
+        saved
+            .iter()
+            .find(|s| s.fingerprint == self.fingerprint)?
+            .remotes
+            .first()
+            .map(|r| r.name.as_str())
+    }
     pub fn access(&self, saved: &[crate::access::MachineAccess<'_>]) -> String {
-        let mut labels = vec![];
-        if let Some(saved) = saved.iter().find(|s| s.fingerprint == self.fingerprint) {
-            if !saved.remotes.is_empty() {
-                labels.push(format!(
-                    "Already a remote · Outbound · {}",
-                    saved.outbound()
-                ));
+        let record = saved.iter().find(|s| s.fingerprint == self.fingerprint);
+        let remote = record.map_or(matches!(self.state, MachineState::RemoteAlready(_)), |s| {
+            !s.remotes.is_empty()
+        });
+        let peer = record.is_some_and(|s| s.peer.is_some());
+        let direction = match (remote, peer) {
+            (true, true) => "Already a remote · Access in both directions",
+            (true, false) => "Already a remote · You can access this machine",
+            (false, true) => "This machine can access yours",
+            _ => return String::new(),
+        };
+        let mut lines = vec![format!("Possible match · {direction}")];
+        if let Some(record) = record {
+            if remote {
+                lines.push(format!("Outbound · {}", record.outbound()));
             }
-            if saved.peer.is_some() {
-                labels.push(format!("Inbound · {}", saved.inbound()));
+            if peer {
+                lines.push(format!("Inbound · {}", record.inbound()));
             }
         }
-        if labels.is_empty() && matches!(self.state, MachineState::RemoteAlready(_)) {
-            labels.push("Already a remote".into());
-        }
-        if labels.is_empty() {
-            String::new()
-        } else {
-            format!("Possible match · {}", labels.join(" · "))
-        }
+        lines.join("\n")
     }
 }
 
@@ -614,37 +714,66 @@ pub fn waiting_label(waiting: bool) -> &'static str {
     }
 }
 impl MachineGroup {
-    pub fn status(&self) -> &'static str {
+    pub fn status(&self, found: &FoundMachines) -> &'static str {
+        if found.refreshing(&self.address) {
+            return "Refreshing…";
+        }
         match self.state {
             GroupState::Asking => "Looking for machines…",
-            GroupState::Listed { .. } if self.cut_short => "Some devices aren’t shown",
+            GroupState::Listed { .. } if self.cut_short => "Some machines aren’t shown",
             GroupState::Listed { elsewhere: 0 } if self.machines.is_empty() => {
-                "No other devices found"
+                "No other machines found"
             }
             GroupState::Listed { .. } => "Unverified",
             GroupState::NotListed => "This relay doesn’t support discovery · Paste an invite",
             GroupState::LoginNeeded => "Log in to search this relay",
-            GroupState::Unreachable(_) => "Couldn’t search this relay · Retry with Refresh",
+            GroupState::Unreachable(_) => "Couldn’t search this relay · Try refreshing",
         }
     }
 }
 impl FoundMachine {
-    pub fn details(&self) -> String {
-        let mut lines = vec![format!("Unverified · Fingerprint {}", self.fingerprint)];
+    pub fn details(
+        &self,
+        found: &FoundMachines,
+        saved: &[crate::access::MachineAccess<'_>],
+    ) -> String {
+        let mut lines = vec![
+            format!("{} · Unverified", self.shown_name()),
+            format!("Fingerprint {}", self.fingerprint),
+        ];
         for (waiting, relays) in [(true, &self.waiting_at), (false, &self.also_at)] {
             for relay in relays {
-                lines.push(format!("{} · {relay}", waiting_label(waiting)));
+                let status = if found.missing().is_some() {
+                    "Last report · "
+                } else if found.refreshing(relay) {
+                    "Refreshing… · "
+                } else {
+                    ""
+                };
+                lines.push(format!("{status}{} · {relay}", waiting_label(waiting)));
             }
         }
         if !self.also_named.is_empty() {
             lines.push(format!("Also named {}", self.also_named.join(", ")));
         }
-        let instruction = if self.waiting_at.is_empty() {
-            "This device isn’t waiting for connections through these relays. It may be offline or only connect to other machines."
-        } else {
-            "On the other machine, create an invite and paste it here."
-        };
-        lines.push(instruction.into());
+        let access = self.access(saved);
+        if !access.is_empty() {
+            lines.push(access);
+        }
+        if found.missing().is_none() {
+            if self.saved_remote(saved).is_some()
+                || matches!(self.state, MachineState::RemoteAlready(_))
+            {
+                lines.push("Pair again · Paste a new invite to review it before replacing the saved remote.".into());
+            }
+            if self.waiting_at.is_empty() {
+                lines.push("This machine isn’t waiting for connections through these relays. It may be offline or only connect to other machines.".into());
+            } else {
+                lines.push("On the other machine, create an invite and paste it here.".into());
+                lines
+                    .push("Interactive pairing is also available in Experimental settings.".into());
+            }
+        }
         lines.join("\n")
     }
 }
@@ -684,13 +813,156 @@ mod tests {
         found.walk(true);
         found.look_again(asking(2));
         assert_eq!(found.choose(), MachineChoice::Told);
-        found.observe_snapshot(&snapshot(2, "b"));
+        found.observe_snapshot(snapshot(2, "b"));
+        assert!(found.selected().is_none());
+        assert_eq!(found.choose(), MachineChoice::Told);
         found.receive(asking(2), Answer::Listing(snapshot(1, "a")));
         found.receive(
             asking(2),
             Answer::Report(listed(ONE, vec![machine("pin", "desk", true)])),
         );
         assert_eq!(found.missing(), Some("pin"));
+        assert!(!found.offline);
+    }
+    #[test]
+    fn one_account_changes_without_invalidating_another_relays_result() {
+        use shaman_protocol::{Relay, RelayAccount, RelayListing, RelayState};
+        let mut model = crate::fixtures::model();
+        let request = model.start_discovery(false);
+        let mut list = RelayListing {
+            instance: uuid::Uuid::nil(),
+            revision: 1,
+            relays: [ONE, TWO]
+                .into_iter()
+                .map(|a| Relay {
+                    address: a.into(),
+                    state: RelayState::LoggedIn,
+                    account: None,
+                    login: None,
+                    serve_through: false,
+                    unreachable: None,
+                    pinned_in: None,
+                    login_needed_notice: None,
+                })
+                .collect(),
+        };
+        model
+            .discovery
+            .receive(request, Answer::Listing((&list).into()));
+        assert_eq!(model.discovery.take_searches().len(), 2);
+        for address in [ONE, TWO] {
+            model.discovery.receive(
+                request,
+                Answer::Report(listed(address, vec![machine("pin", "desk", true)])),
+            );
+        }
+        model.discovery.select("pin");
+        list.revision += 1;
+        list.relays[0].account = Some(RelayAccount {
+            provider: "git".into(),
+            username: "other".into(),
+        });
+        model.take_lifecycle_event(
+            &crate::events::ManagedEvent::Relays(list.clone()),
+            std::time::Instant::now(),
+        );
+        let searches = model.discovery.take_searches();
+        assert_eq!(searches.len(), 1);
+        assert_eq!(searches[0].1, ONE);
+        assert_ne!(searches[0].0, request);
+        assert_eq!(model.discovery.selected().unwrap().waiting_at, [TWO]);
+        model.discovery.receive(
+            request,
+            Answer::Report(listed(ONE, vec![machine("bad", "old", true)])),
+        );
+        assert_eq!(model.discovery.machines().count(), 1);
+        model.discovery.receive(
+            searches[0].0,
+            Answer::Report(listed(ONE, vec![machine("new", "work", false)])),
+        );
+        assert_eq!(model.discovery.status(), None);
+        assert_eq!(model.discovery.machines().count(), 2);
+        list.instance = uuid::Uuid::new_v4();
+        model.discovery.observe(&list);
+        assert!(!model.discovery.any());
+        assert!(model.discovery.status().unwrap().contains("unavailable"));
+        model.discovery.end();
+        let next = model.start_discovery(false);
+        assert_ne!(next, request);
+        model.discovery.receive(request, Answer::Offline);
+        assert!(model.discovery.is_looking());
+    }
+
+    #[test]
+    fn status_and_details_distinguish_current_historical_and_saved_access() {
+        let mut found = found(&[ONE]);
+        assert_eq!(found.status(), Some("Looking for machines…"));
+        let mut group = found.groups()[0].clone();
+        for (state, expected) in [
+            (GroupState::Asking, "Looking"),
+            (GroupState::Listed { elsewhere: 0 }, "No other"),
+            (GroupState::LoginNeeded, "Log in"),
+            (GroupState::NotListed, "doesn’t support"),
+            (GroupState::Unreachable("timeout".into()), "Couldn’t search"),
+        ] {
+            group.state = state;
+            assert!(group.status(&found).contains(expected));
+        }
+        group.state = GroupState::Listed { elsewhere: 0 };
+        group.cut_short = true;
+        assert!(group.status(&found).contains("aren’t shown"));
+        found.answered(asking(1), listed(ONE, vec![machine("pin", "desk", true)]));
+        found.select("pin");
+        let row = found.selected().unwrap();
+        assert!(row.access(&[]).is_empty());
+        assert!(row.details(&found, &[]).contains("Experimental settings"));
+        let remote = crate::fixtures::paired("saved", "pin");
+        let peer = shaman_protocol::Peer {
+            id: "p".into(),
+            fingerprint: "pin".into(),
+            name: "peer".into(),
+            behind: false,
+            connected: false,
+            saved_grant: None,
+            grant_revision: 0,
+            active_paths: vec![],
+            paired_at: None,
+            last_seen_at: None,
+            grant: shaman_protocol::StatedGrant {
+                capabilities: Some(vec![]),
+                posture_ceiling: None,
+            },
+            identity: None,
+            network_sharing: Default::default(),
+        };
+        let flow = crate::access::AccessFlow::default();
+        let remotes = [remote];
+        let peers = [peer];
+        let outbound = flow.machines(&[], &remotes);
+        assert!(
+            row.access(&outbound)
+                .contains("You can access this machine")
+        );
+        assert!(row.details(&found, &outbound).contains("Pair again"));
+        assert!(
+            row.access(&flow.machines(&peers, &[]))
+                .contains("This machine can access yours")
+        );
+        assert!(
+            row.access(&flow.machines(&peers, &remotes))
+                .contains("Access in both directions")
+        );
+        found.look_again(asking(2));
+        assert_eq!(found.groups()[0].status(&found), "Refreshing…");
+        assert!(found.stale(found.selected().unwrap()));
+        found.relays_known(asking(2), vec![]);
+        assert!(
+            found
+                .details()
+                .unwrap()
+                .details(&found, &outbound)
+                .contains("Last report")
+        );
         assert!(found.can_refresh());
     }
     fn asking(number: u64) -> ConnectRequest {

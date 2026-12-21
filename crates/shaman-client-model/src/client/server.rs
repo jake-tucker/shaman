@@ -762,3 +762,23 @@ impl ClientModel {
         self.say(message);
     }
 }
+
+#[cfg(test)]
+mod discovery_tests {
+    use crate::discovery::{Answer, LoginSnapshot};
+    #[test]
+    fn replacement_retires_even_the_current_listing_ticket() {
+        let mut model = crate::fixtures::model();
+        let ticket = model.start_discovery(false);
+        model.server_replaced();
+        let listing = || Answer::Listing(LoginSnapshot::logged_in(vec!["relay".into()]));
+        model.discovery.receive(ticket, listing());
+        assert!(model.discovery.take_searches().is_empty());
+        let next = model.start_discovery(false);
+        assert_ne!(ticket, next);
+        model.discovery.receive(ticket, listing());
+        assert!(model.discovery.take_searches().is_empty());
+        model.discovery.receive(next, listing());
+        assert_eq!(model.discovery.take_searches(), [(next, "relay".into())]);
+    }
+}

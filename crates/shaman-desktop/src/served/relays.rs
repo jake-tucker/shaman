@@ -207,5 +207,173 @@ fn explicit_pairing_leaves_a_configured_relay_without_login_untouched() {
     let listing = tokio.block_on(server.user.list_relays()).unwrap();
     assert!(listing.relays[0].login.is_none());
     assert!(!listing.relays[0].serve_through);
+    assert_eq!(
+        tokio
+            .block_on(server.user.administration().identity_status(false))
+            .unwrap()
+            .backing,
+        shaman_protocol::IdentityBacking::None
+    );
     window.close();
+}
+
+/// Reserve the public address before starting the relay, so the address it
+/// authenticates is also the one both servers actually dial.
+struct DiscoveryRelay {
+    address: String,
+    provider: Arc<shaman_relay::ScriptedProvider>,
+    relay: shaman_relay::RunningRelay,
+    route: tokio::task::JoinHandle<()>,
+    _db: tempfile::TempDir,
+}
+
+impl DiscoveryRelay {
+    async fn start() -> Self {
+        use shaman_relay::{Admission, AdmissionRule, RelayConfig, ScriptedProvider};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let db = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new());
+        let config = RelayConfig::new(
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            db.path().join("relay.db"),
+            &address,
+        )
+        .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>]));
+        let relay = shaman_relay::start(config, provider.clone()).await.unwrap();
+        let dest = relay.address();
+        let route = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(dest).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        });
+        Self {
+            address,
+            provider,
+            relay,
+            route,
+            _db: db,
+        }
+    }
+    async fn login(&self, user: &ManagedClient) {
+        user.add_relay(&self.address).await.unwrap();
+        let login = user.begin_relay_login(&self.address).await.unwrap();
+        assert!(self.provider.approve(
+            &login.instructions.unwrap().user_code,
+            shaman_relay::Identity {
+                subject: "a".into(),
+                username: "desk".into()
+            }
+        ));
+        user.follow_relay_login(&self.address).await.unwrap();
+    }
+    async fn stop(self) {
+        self.route.abort();
+        self.relay.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn remote_outlook_and_terminal_search_only_the_local_servers_logins() {
+    use shaman_client_model::discovery::{Answer, GroupState};
+    use shaman_protocol::Outlook;
+    let rt = runtime();
+    let local = rt.block_on(TestServer::start_with_provider(
+        (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ),
+        "search-local",
+        Arc::new(Scripted::default()),
+        true,
+        |_, timings| {
+            *timings = timings
+                .clone()
+                .with_relay_answer_timeout(Duration::from_millis(800))
+        },
+        None,
+    ));
+    let studio = rt.block_on(TestServer::start("search-studio"));
+    let phone = rt.block_on(TestServer::start("search-phone"));
+    let address = rt.block_on(studio.enable_serving());
+    rt.block_on(local.pair_with("studio", &studio, address));
+    let good = rt.block_on(DiscoveryRelay::start());
+    let broken = rt.block_on(DiscoveryRelay::start());
+    rt.block_on(good.login(&local.user));
+    rt.block_on(good.login(&phone.user));
+    rt.block_on(broken.login(&local.user));
+    rt.block_on(broken.stop());
+    let remotes = rt.block_on(local.user.list_remotes()).unwrap();
+    let (mut window, _holder) = on_its_landing(&local);
+    window.until("saved remote", |rt| {
+        rt.state.model.remotes().named("studio").map(|_| ())
+    });
+    window.rt.update(|w, tx| {
+        w.turn_outlook(Outlook::Remote("studio".into()));
+        assert!(w.run_command(SemanticCommandId::PairOpen, tx));
+    });
+    let mut stream = rt
+        .block_on(ManagedClient::connect(local.client_config()))
+        .unwrap();
+    let mut tui = Application::default();
+    rt.block_on(async {
+        tokio::time::timeout(PROGRESS_DEADLINE, async {
+            while !tui.client_model().access_reading().ready {
+                tui.handle_event(ApplicationEvent::Managed(stream.next().await.unwrap()))
+                    .unwrap();
+            }
+        })
+        .await
+    })
+    .unwrap();
+    let ApplicationTransition::BeginPairing(id) = tui
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::PairOpen,
+        )))
+        .unwrap()
+    else {
+        panic!("open pairing")
+    };
+    let listing = rt.block_on(stream.list_relays()).unwrap();
+    tui.handle_event(ApplicationEvent::Discovery(
+        id,
+        Answer::Listing((&listing).into()),
+    ))
+    .unwrap();
+    for relay in &listing.relays {
+        let report = rt
+            .block_on(stream.list_relay_machines(&relay.address))
+            .unwrap();
+        tui.handle_event(ApplicationEvent::Discovery(id, Answer::Report(report)))
+            .unwrap();
+    }
+    window.until("desktop received both independent replies", |rt| {
+        let found = &rt.state.model.discovery;
+        (!found.is_looking() && found.groups().len() == 2).then_some(())
+    });
+    let found = &window.rt.state.model.discovery;
+    assert_eq!(found.machines().count(), 1, "only the other login");
+    assert_eq!(
+        found.machines().next().unwrap().also_at,
+        std::slice::from_ref(&good.address)
+    );
+    assert!(
+        found
+            .groups()
+            .iter()
+            .any(|g| matches!(g.state, GroupState::Unreachable(_)))
+    );
+    assert!(found.machines().eq(tui.client_model().discovery.machines()));
+    assert_eq!(
+        rt.block_on(local.user.list_remotes()).unwrap().len(),
+        remotes.len()
+    );
+    assert!(rt.block_on(phone.user.list_peers()).unwrap().is_empty());
+    window.close();
+    rt.block_on(good.stop());
 }

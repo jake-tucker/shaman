@@ -899,3 +899,14 @@ fn look_into_returns_to_composer_on_escape_and_current_machine() {
         assert!(rt.state.composer.focused);
     }
 }
+
+#[test]
+fn pairing_from_the_palette_focuses_paste_while_searching() {
+    let (mut rt, _) = attached_window(Platform::Mac);
+    send_chord(&mut rt, Platform::Mac, 'p', true);
+    type_query(&mut rt, "pair with a remote");
+    send_key(&mut rt, RuneKey::Enter, BARE);
+    assert!(!rt.state.model.command_palette().is_open());
+    assert!(rt.state.model.discovery.is_looking());
+    assert!(element(&rt, "invite-retry").focused);
+}

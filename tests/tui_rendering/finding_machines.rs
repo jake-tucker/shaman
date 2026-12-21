@@ -1,4 +1,4 @@
-//! `/pair`: the machines found at the Server's Relays, grouped by Relay, beside
+//! `/pair`: the machines found at the Server's Relays, grouped by waiting status, beside
 //! the Invite field an Invite goes into whatever they answer and however late.
 //! Nothing listed is believed (ADR-0064), so choosing a row only says what to
 //! do next.
@@ -102,10 +102,14 @@ fn open_pair(application: &mut Application) -> ConnectRequest {
 
 fn relays_known(application: &mut Application, asked: ConnectRequest, relays: &[&str]) {
     application
-        .handle_event(ApplicationEvent::MachineRelaysKnown {
-            request: asked,
-            relays: relays.iter().map(|relay| (*relay).to_owned()).collect(),
-        })
+        .handle_event(ApplicationEvent::Discovery(
+            asked,
+            shaman_client_model::discovery::Answer::Listing(
+                shaman_client_model::discovery::LoginSnapshot::logged_in(
+                    relays.iter().map(|relay| (*relay).to_owned()).collect(),
+                ),
+            ),
+        ))
         .expect("take the relays");
 }
 
@@ -116,13 +120,13 @@ fn answered(
     answer: RelayMachinesAnswer,
 ) {
     application
-        .handle_event(ApplicationEvent::RelayMachinesAnswered {
-            request: asked,
-            machines: RelayMachines {
+        .handle_event(ApplicationEvent::Discovery(
+            asked,
+            shaman_client_model::discovery::Answer::Report(RelayMachines {
                 address: address.to_owned(),
                 answer,
-            },
-        })
+            }),
+        ))
         .expect("take the answer");
 }
 
@@ -204,11 +208,11 @@ fn a_relays_machines_land_while_another_is_still_asked() {
     let rows = shown(&application);
     assert!(rows[line_of(&rows, "Paste invite")..].len() > 1);
     assert!(
-        row(&rows, "On relay.example.com").contains("looking…"),
+        row(&rows, "On relay.example.com").contains("Looking for machines…"),
         "{rows:#?}"
     );
     assert!(
-        row(&rows, "On other.example.org").contains("looking…"),
+        row(&rows, "On other.example.org").contains("Looking for machines…"),
         "{rows:#?}"
     );
 
@@ -220,7 +224,7 @@ fn a_relays_machines_land_while_another_is_still_asked() {
     );
     let rows = shown(&application);
     assert!(
-        row(&rows, "On relay.example.com").contains("looking…"),
+        row(&rows, "On relay.example.com").contains("Looking for machines…"),
         "{rows:#?}"
     );
     assert!(
@@ -262,15 +266,15 @@ fn where_nothing_is_found_pasting_an_invite_is_the_first_thing_shown_and_each_re
     let field = line_of(&rows, "Paste invite");
     assert!(field < line_of(&rows, "On relay.example.com"), "{rows:#?}");
     assert!(
-        row(&rows, "On relay.example.com").contains("cannot list machines; paste an invite"),
+        row(&rows, "On relay.example.com").contains("doesn’t support discovery"),
         "an old relay leaves pasting alone: {rows:#?}"
     );
     assert!(
-        row(&rows, "On other.example.org").contains("login needed"),
+        row(&rows, "On other.example.org").contains("Log in to search"),
         "{rows:#?}"
     );
     assert!(
-        row(&rows, "On http://[::1]:8080").contains("Unreachable · could not reach the relay"),
+        row(&rows, "On http://[::1]:8080").contains("Couldn’t search this relay"),
         "{rows:#?}"
     );
 
@@ -303,7 +307,7 @@ fn a_relay_listing_no_other_machine_says_so() {
     answered(&mut application, asked, RELAY, listed(Vec::new()));
     let rows = shown(&application);
     assert!(
-        row(&rows, "On relay.example.com").contains("no other machines"),
+        row(&rows, "On relay.example.com").contains("No other machines"),
         "{rows:#?}"
     );
     assert!(line_of(&rows, "Paste invite") < line_of(&rows, "On relay.example.com"));
@@ -324,7 +328,7 @@ fn a_relay_cutting_its_list_short_says_so_in_its_group() {
         },
     );
     assert!(
-        shown_text(&application).contains("and more this relay did not list"),
+        shown_text(&application).contains("Some machines aren’t shown"),
         "{:#?}",
         shown(&application)
     );
@@ -537,7 +541,7 @@ fn looking_again_is_ignored_while_answers_are_awaited() {
         OTHER,
         RelayMachinesAnswer::LoginNeeded,
     );
-    assert!(shown_text(&application).contains("Ctrl+R look again"));
+    assert!(shown_text(&application).contains("Ctrl+R Refresh"));
     let again = match look_again(&mut application) {
         ApplicationTransition::FindMachines(again) => again,
         other => panic!("every relay having answered, it asks again, not {other:?}"),
@@ -551,9 +555,9 @@ fn looking_again_is_ignored_while_answers_are_awaited() {
     assert!(
         matches!(
             look_again(&mut application),
-            ApplicationTransition::FindMachines(_)
+            ApplicationTransition::Continue
         ),
-        "no relay left to wait on"
+        "no relay left to refresh"
     );
 }
 
@@ -632,13 +636,13 @@ fn a_key_two_relays_list_is_one_row_naming_both() {
     let rows = shown(&application);
     assert_eq!(
         rows.iter()
-            .filter(|row| row.contains("Waiting for connections"))
+            .filter(|row| row.contains("› renamed-since"))
             .count(),
         1,
         "{rows:#?}"
     );
     assert!(
-        row(&rows, "renamed-since").contains("Waiting for connections · also on relay.example.com"),
+        row(&rows, "renamed-since").contains("Waiting for connections"),
         "it sits where it can be reached, and names the other: {rows:#?}"
     );
     assert!(
@@ -650,17 +654,16 @@ fn a_key_two_relays_list_is_one_row_naming_both() {
         "{rows:#?}"
     );
     assert!(
-        row(&rows, "On relay.example.com").contains("none but those under another relay"),
+        row(&rows, "On relay.example.com").contains("Unverified"),
         "{rows:#?}"
     );
     let text = shown_text(&application);
     assert!(
-        text.contains(
-            "Waiting at other.example.org; logged in and not waiting at relay.example.com"
-        ),
+        text.contains("Waiting for connections · https://other.example.org")
+            && text.contains("Not waiting for connections · https://relay.example.com"),
         "{text}"
     );
-    assert!(text.contains("It also calls itself workstation"), "{text}");
+    assert!(text.contains("Also named workstation"), "{text}");
 }
 
 #[test]
@@ -859,4 +862,182 @@ fn pairing_another_from_the_picker_looks_for_machines_as_pair_does() {
     answered(&mut application, asked, RELAY, listed(the_three()));
     assert!(shown_text(&application).contains("workstation"));
     assert!(!shown_text(&application).contains("› workstation"));
+}
+
+fn refresh(app: &mut Application) -> ConnectRequest {
+    let ApplicationTransition::FindMachines(id) =
+        press_with(app, KeyCode::Char('r'), KeyModifiers::CONTROL)
+    else {
+        panic!("refresh")
+    };
+    id
+}
+
+#[test]
+fn missing_selection_keeps_details_and_enter_cannot_choose_a_namesake() {
+    let (mut app, _) = showing_the_three();
+    let id = refresh(&mut app);
+    let text = shown_text(&app);
+    assert!(text.contains("Refreshing… · Waiting"), "{text}");
+    relays_known(&mut app, id, &[RELAY]);
+    answered(
+        &mut app,
+        id,
+        RELAY,
+        listed(vec![machine(BUILD_BOX, "workstation", true)]),
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let text = shown_text(&app);
+    for expected in [
+        "No longer listed",
+        WORKSTATION,
+        "Last report",
+        "Ctrl+R Refresh",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("Enter choose"));
+    let id = refresh(&mut app);
+    relays_known(&mut app, id, &[RELAY]);
+    answered(
+        &mut app,
+        id,
+        RELAY,
+        listed(vec![machine(WORKSTATION, "studio", true)]),
+    );
+    let text = shown_text(&app);
+    assert!(
+        text.contains("› studio") && !text.contains("No longer listed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn waiting_rows_come_first_and_a_timeout_does_not_take_a_paste() {
+    let mut app = super::support::access_application();
+    let id = open_pair(&mut app);
+    relays_known(&mut app, id, &[RELAY, OTHER, "slow"]);
+    answered(
+        &mut app,
+        id,
+        OTHER,
+        listed(vec![machine(WORKSTATION, "studio", true)]),
+    );
+    answered(
+        &mut app,
+        id,
+        RELAY,
+        listed(vec![machine(BUILD_BOX, "phone", false)]),
+    );
+    let rows = shown(&app);
+    assert!(line_of(&rows, "studio") < line_of(&rows, "phone"));
+    paste(&mut app, INVITE);
+    answered(
+        &mut app,
+        id,
+        "slow",
+        RelayMachinesAnswer::Unreachable {
+            message: "timeout".into(),
+        },
+    );
+    assert!(
+        matches!(press(&mut app,KeyCode::Enter),ApplicationTransition::PreviewInvite{invite,..} if invite==INVITE)
+    );
+}
+
+#[test]
+fn saved_directions_are_independent_and_manage_never_redeems() {
+    let mut app = super::support::access_application();
+    let id = open_pair(&mut app);
+    relays_known(&mut app, id, &[RELAY]);
+    answered(
+        &mut app,
+        id,
+        RELAY,
+        listed(vec![machine(WORKSTATION, "studio", true)]),
+    );
+    press(&mut app, KeyCode::Down);
+    super::support::deliver_peers(
+        &mut app,
+        vec![shaman::protocol::Peer {
+            id: "id".into(),
+            name: "desk".into(),
+            fingerprint: WORKSTATION.into(),
+            grant: Default::default(),
+            connected: false,
+            behind: false,
+            saved_grant: None,
+            grant_revision: 0,
+            active_paths: vec![],
+            identity: None,
+            paired_at: None,
+            last_seen_at: None,
+            network_sharing: Default::default(),
+        }],
+    );
+    assert!(shown_text(&app).contains("This machine can access yours"));
+    let mut remote = super::support::remote_granting("saved", None);
+    remote.fingerprint = WORKSTATION.into();
+    super::support::deliver_remotes(&mut app, vec![remote.clone()]);
+    let text = shown_text(&app);
+    for expected in ["Access in both directions", "Manage remote", "Pair again"] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::BeginConnecting
+    );
+    app.handle_event(ApplicationEvent::RemotesListed(vec![remote]))
+        .unwrap();
+    assert!(shown_text(&app).contains("saved"));
+}
+
+#[test]
+fn changing_the_login_retires_the_selected_report() {
+    let mut app = super::support::access_application();
+    let id = open_pair(&mut app);
+    relays_known(&mut app, id, &[RELAY]);
+    answered(
+        &mut app,
+        id,
+        RELAY,
+        listed(vec![machine(WORKSTATION, "studio", true)]),
+    );
+    press(&mut app, KeyCode::Down);
+    let list = shaman::protocol::RelayListing {
+        instance: Default::default(),
+        revision: 1,
+        relays: vec![shaman::protocol::Relay {
+            address: RELAY.into(),
+            state: shaman::protocol::RelayState::LoggedIn,
+            account: Some(shaman::protocol::RelayAccount {
+                provider: "git".into(),
+                username: "new".into(),
+            }),
+            login: None,
+            serve_through: false,
+            unreachable: None,
+            pinned_in: None,
+            login_needed_notice: None,
+        }],
+    };
+    app.handle_event(ApplicationEvent::Managed(
+        shaman::managed_client::ManagedEvent::Relays(list),
+    ))
+    .unwrap();
+    answered(
+        &mut app,
+        id,
+        RELAY,
+        listed(vec![machine(WORKSTATION, "studio", true)]),
+    );
+    let text = shown_text(&app);
+    assert!(
+        text.contains("No longer listed") && text.contains("studio"),
+        "{text}"
+    );
+    assert!(app.client_model().discovery.is_looking());
 }
