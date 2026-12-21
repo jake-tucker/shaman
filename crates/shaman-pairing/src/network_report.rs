@@ -171,13 +171,27 @@ pub struct NetworkRecorder {
 }
 
 impl NetworkRecorder {
+    fn replay(&self, pending: impl Iterator<Item = RelayCheck>) {
+        // Checks buffered before the port knew its generation must be
+        // strictly newer than the change. A shared clock tick is ambiguous.
+        let changed_at = {
+            let network = self.observations.0.lock().unwrap();
+            if network.generation != self.generation {
+                return;
+            }
+            network.changed_at
+        };
+        for check in pending {
+            if changed_at.is_none_or(|change| check.at > change) {
+                self.relay_check(check);
+            }
+        }
+    }
+
     fn relay_check(&self, check: RelayCheck) {
         let mut network = self.observations.0.lock().unwrap();
         let now = Instant::now();
         if self.generation != network.generation
-            // Early checks can be buffered before a carrier receives its
-            // first demand and learns which generation it belongs to.
-            || network.changed_at.is_some_and(|change| check.at < change)
             || now.saturating_duration_since(check.at) >= PROBE_WINDOW
         {
             return;
@@ -268,9 +282,7 @@ enum RelayOutcome {
 impl RelayChecks {
     pub fn attach(&mut self, recorder: NetworkRecorder) {
         if self.recorder.is_none() {
-            for check in self.pending.drain(..) {
-                recorder.relay_check(check);
-            }
+            recorder.replay(self.pending.drain(..));
             self.recorder = Some(recorder);
         }
     }
@@ -376,11 +388,18 @@ mod tests {
         let relay = "192.0.2.2:443".parse().unwrap();
         let mapping = "192.0.2.3:456".parse().unwrap();
         checks.reflected(None, relay, mapping, true);
-        tokio::time::advance(Duration::from_millis(1)).await;
+        // A change and the previous reply can share the same clock tick.
         observations.network_changed(1);
         checks.attach(observations.recorder(1));
         assert_eq!(observations.snapshot(peer), NetworkReport::default());
         checks.reflected(None, relay, mapping, true);
+        assert!(observations.snapshot(peer).ipv4.full_size);
+
+        observations.network_changed(2);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let mut fresh = RelayChecks::default();
+        fresh.reflected(None, relay, mapping, true);
+        fresh.attach(observations.recorder(2));
         assert!(observations.snapshot(peer).ipv4.full_size);
     }
 
