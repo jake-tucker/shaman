@@ -7,6 +7,59 @@ use shaman_quic::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_relay_transmit_queue_does_not_block_direct_setup_on_the_same_endpoint() {
+    let harness = RealPairingHarness::start("packet-backpressure").await;
+    let signer = harness.seam.identity_signer().await.unwrap();
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [63; 32]);
+    let fixture = PacketFixture::start(signer.identity(), peer.identity()).await;
+    let dialer = PqDialer::new();
+    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
+    let mut wait = packets.wait(&signer).await.unwrap();
+    let (mut caller, server) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
+        packets.accept(&signer, wait.reach().await.unwrap()).await
+    })
+    .unwrap();
+    let (endpoint, routes) = PacketRoutes::bind(
+        std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+        None,
+        MultipathConfig::default(),
+    )
+    .unwrap();
+    harness
+        .enroll_peer_over_h3(&endpoint, &peer, PeerGrantPreset::Full.grant(), "fixture")
+        .await;
+
+    // Occupy every slot on a live leg. Wait for an actual rejected QUIC
+    // datagram before starting the direct handshake on this same socket.
+    let queue = caller.hold_transmit_queue();
+    let path = routes.install(caller).unwrap();
+    let direct = H3PairingDialTarget::new(&endpoint, harness.server_pin, &peer, harness.h3_addr)
+        .with_config(H3PairingClientConfig::default().with_packet_routes(routes));
+    let mut relayed = direct.clone();
+    relayed.addr = path.route().tuple.remote();
+    let setup = async {
+        queue.rejected().await;
+        let (conn, health) = H3PairingClient::connect_authenticated(&direct)
+            .await
+            .unwrap();
+        assert_eq!(health.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(
+            conn.quic_connection()
+                .path_remote_address(noq::PathId::ZERO),
+            Some(direct.addr)
+        );
+    };
+    tokio::select! {
+        _ = H3PairingClient::connect_authenticated(&relayed) => panic!("blocked relay dial finished first"),
+        result = timeout(Duration::from_millis(900), setup) => result.expect("direct setup stalled behind relay sends"),
+    }
+    drop((queue, path, server, wait));
+    fixture.listener.abort();
+    fixture.relay.shutdown().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn packet_recovery_uses_the_reserved_pair_on_the_original_connection() {
     timeout(TEST_TIMEOUT, exercise(true)).await.unwrap();
 }
