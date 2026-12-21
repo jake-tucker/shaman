@@ -6732,6 +6732,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
                     ..Default::default()
                 }],
                 redacted_history_copy: String::new(),
+                ..Default::default()
             });
     });
     rt.frame(0.0);
