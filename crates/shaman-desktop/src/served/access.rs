@@ -699,3 +699,70 @@ fn attached_clients_review_pastes_independently_without_contacting_the_issuer() 
     assert!(window.rt.state.model.remotes().listed().is_empty());
     window.close();
 }
+
+#[test]
+fn serving_requires_confirmation_and_can_be_stopped_from_the_keyboard() {
+    use shaman_protocol::SettingMutation;
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-serving-review"));
+    tokio.block_on(async {
+        server
+            .user
+            .mutate_setting(SettingMutation::ServingListener { value: Some(false) })
+            .await
+            .unwrap();
+        server
+            .user
+            .administration()
+            .ensure_identity(Default::default())
+            .await
+            .unwrap();
+    });
+    let (mut served, _holder) = on_its_landing(&server);
+    served.until("identity and access snapshot", |rt| {
+        (rt.state.model.access_reading().ready
+            && rt.state.model.serving_review().fingerprint.is_some())
+        .then_some(())
+    });
+    press(&mut served.rt, crate::settings::GEAR_BUTTON_KEY);
+    served
+        .rt
+        .update(|w, _| w.settings.group = SettingGroup::RemoteAccess);
+    let on = crate::settings::row_switch_key("serving.enabled");
+    served.until("serving switch", |rt| find(rt, &on));
+    press(&mut served.rt, &on);
+    served.until("review before serving", |rt| {
+        find(rt, "identity-setup-accept")
+    });
+    assert!(
+        !tokio
+            .block_on(server.user.serving_standing())
+            .unwrap()
+            .enabled
+    );
+    press(&mut served.rt, "identity-setup-accept");
+    served.until("serving was saved and started", |rt| {
+        (rt.state.model.settings().serving.enabled
+            && rt.state.model.access_reading().running == Some(true)
+            && find(rt, "identity-setup").is_none())
+        .then_some(())
+    });
+    for key in [Key::Tab, Key::Enter] {
+        served.rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        served.pump();
+    }
+    served.until("serving was stopped", |rt| {
+        (!rt.state.model.settings().serving.enabled
+            && rt.state.model.access_reading().running == Some(false))
+        .then_some(())
+    });
+    assert!(
+        !tokio
+            .block_on(server.user.serving_standing())
+            .unwrap()
+            .enabled
+    );
+}

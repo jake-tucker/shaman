@@ -36,6 +36,7 @@ use crate::theme;
 use crate::window::Window;
 
 /// Element keys for the passive Serving status section.
+pub(super) const RETRY_KEY: &str = "settings-serving-retry";
 pub(super) const STOP_KEY: &str = "settings-serving-stop";
 pub(crate) const SUMMARY_SECTION_KEY: &str = "settings-serving-summary";
 pub(crate) const SUMMARY_HEADING_KEY: &str = "settings-serving-summary-heading";
@@ -957,7 +958,11 @@ impl Window {
         command: shaman_client_model::commands::SemanticCommandId,
         tx: &mut Tx,
     ) {
-        if command == shaman_client_model::commands::SemanticCommandId::ServeTurnOff
+        if command == super::SemanticCommandId::ServeRetry && self.model.serving_needs_retry() {
+            self.defer_for_identity(&shaman_protocol::SettingMutation::ServingEnabled {
+                value: Some(true),
+            });
+        } else if command == super::SemanticCommandId::ServeTurnOff
             && let Some(mutation) = self.model.stop_serving()
         {
             self.send_setting_mutation(
@@ -1045,7 +1050,26 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 })
                 .build(kit)
                 .key(STOP_KEY)
+                .tab_index(super::MAIN_TAB_INDEX)
                 .label(TURN_OFF)
+                .press_on_return(),
+        );
+    }
+    if window.model.serving_needs_retry() {
+        card = card.child(
+            Button::new("Retry serving")
+                .variant(ButtonVariant::Outline)
+                .disabled(
+                    !window.model.access_reading().ready
+                        || window.settings.pending.contains_key("serving.enabled"),
+                )
+                .on_press(|w: &mut Window, tx: &mut Tx| {
+                    w.serving_command(SemanticCommandId::ServeRetry, tx)
+                })
+                .build(kit)
+                .key(RETRY_KEY)
+                .tab_index(super::MAIN_TAB_INDEX)
+                .label("Retry serving")
                 .press_on_return(),
         );
     }

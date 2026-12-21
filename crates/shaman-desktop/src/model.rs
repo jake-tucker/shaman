@@ -591,6 +591,12 @@ impl Window {
             }
             RuntimeEvent::Identity(answer) => {
                 let action = self.model.identity_step.receive(answer);
+                if matches!(
+                    action,
+                    shaman_client_model::identity_step::IdentityStepAction::ServingChanged { .. }
+                ) {
+                    tx.focus_when_shown(crate::settings::row_key("serving.enabled"), true);
+                }
                 self.advance_identity(action);
                 return Vec::new();
             }
@@ -1856,8 +1862,7 @@ impl Window {
             self.reply(vec![ask]);
         }
         self.close_work_quietly();
-        self.model.identity_step = Default::default();
-        self.settings.close();
+        self.dismiss_settings();
         self.onboarding.close();
         self.close_wsl_quietly();
         self.close_palette_quietly();

@@ -461,6 +461,7 @@ impl Window {
             SettingMutation::ServingEnabled { value: Some(true) }
         ) {
             if self.model.access_reading().ready {
+                self.settings.errors.remove("serving.enabled");
                 if self.model.needs_first_use_identity() {
                     self.start_identity(IdentityUse::EnableServing);
                 } else {
@@ -516,6 +517,12 @@ impl Window {
                 self.model.hide_relay_login();
                 return;
             }
+            IdentityStepAction::ServingChanged { result, .. } => {
+                if let Err(message) = result {
+                    self.settings.errors.insert("serving.enabled", message);
+                }
+                return;
+            }
             IdentityStepAction::Completed(done) => {
                 view.notice = Some(done.notice);
                 if let IdentityUse::RelayLogin(address) = &done.resume
@@ -525,7 +532,7 @@ impl Window {
                     self.ask_relays(operation);
                 } else if done.resume == IdentityUse::EnableServing
                     && self.model.access_reading().ready
-                    && !self.model.settings().serving.enabled
+                    && (!self.model.settings().serving.enabled || self.model.serving_needs_retry())
                 {
                     self.model.review_serving(RequestingOverlay::Settings);
                 }
@@ -656,8 +663,9 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
                 .label(heading)
                 .font(kit.ty.ui_medium)
                 .color(kit.c.text_base),
-        )
-        .child(
+        );
+    if heading != TURN_ON {
+        panel = panel.child(
             text(PURPOSE)
                 .key("identity-setup-purpose")
                 .role("text")
@@ -665,17 +673,18 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
-        )
-        .child(
-            text(detail.clone())
-                .key("identity-setup-detail")
-                .role("status")
-                .label(detail)
-                .live_region(rune::LiveRegion::Polite)
-                .font(kit.ty.body_medium)
-                .color(kit.c.text_base)
-                .wrap(),
         );
+    }
+    panel = panel.child(
+        text(detail.clone())
+            .key("identity-setup-detail")
+            .role("status")
+            .label(detail)
+            .live_region(rune::LiveRegion::Polite)
+            .font(kit.ty.body_medium)
+            .color(kit.c.text_base)
+            .wrap(),
+    );
     if matches!(phase, StepPhase::ReviewServing) {
         panel = panel.child(
             Button::new("Turn serving off first")

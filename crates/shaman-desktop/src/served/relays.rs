@@ -54,6 +54,9 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
             .unwrap()
     };
     follow(&mut terminal, None);
+    window.until("desktop receives its access snapshot", |rt| {
+        rt.state.model.access_reading().ready.then_some(())
+    });
     window.rt.update(|w, tx| {
         w.open_relays(tx);
     });
