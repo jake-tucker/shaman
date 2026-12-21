@@ -86,12 +86,69 @@ impl SocketOwner {
 }
 
 #[derive(Default)]
+struct Reflections {
+    v4: Option<Reflection>,
+    v6: Option<Reflection>,
+}
+
+impl Reflections {
+    fn clear(&mut self) {
+        self.v4 = None;
+        self.v6 = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.v4.is_none() && self.v6.is_none()
+    }
+
+    fn record(&mut self, reflection: Reflection) {
+        if reflection.is_ipv4() {
+            self.v4 = Some(reflection);
+        } else {
+            self.v6 = Some(reflection);
+        }
+    }
+
+    fn accepts(&self, offer: &ProbeOffer) -> bool {
+        self.v6.as_ref().is_some_and(|r| r.accepts(offer))
+            || self.v4.as_ref().is_some_and(|r| r.accepts(offer))
+    }
+
+    fn take_for(&mut self, offer: Option<&ProbeOffer>) -> Vec<Reflection> {
+        let mut out = Vec::with_capacity(2);
+        match offer {
+            Some(offer) => {
+                if self.v6.as_ref().is_some_and(|r| r.accepts(offer))
+                    && let Some(r) = self.v6.take()
+                {
+                    out.push(r);
+                }
+                if self.v4.as_ref().is_some_and(|r| r.accepts(offer))
+                    && let Some(r) = self.v4.take()
+                {
+                    out.push(r);
+                }
+            }
+            None => {
+                if let Some(r) = self.v6.take() {
+                    out.push(r);
+                }
+                if let Some(r) = self.v4.take() {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Observation {
     invalidated: AtomicBool,
     retired: AtomicBool,
     streams: std::sync::atomic::AtomicU64,
     udp: tokio::sync::watch::Sender<bool>,
-    reflection: Mutex<Option<Reflection>>,
+    reflections: Mutex<Reflections>,
     ready: watch::Sender<bool>,
 }
 
@@ -103,13 +160,13 @@ impl Observation {
 
     fn clear(&self) {
         self.udp.send_replace(false);
-        self.reflection.lock().unwrap().take();
+        self.reflections.lock().unwrap().clear();
         self.ready.send_replace(false);
     }
 
     fn record(&self, reflection: Reflection) {
-        let mut staged = self.reflection.lock().unwrap();
-        *staged = Some(reflection);
+        let mut staged = self.reflections.lock().unwrap();
+        staged.record(reflection);
         // Each echo advances the watch version even if the previous
         // reflection was never consumed.
         self.ready.send_replace(true);
@@ -241,7 +298,9 @@ impl PacketPort for Negotiated {
             && !self.observation.invalidated.load(Ordering::Acquire)
         {
             let source = match &self.transport {
-                Some(Transport::Shared(port)) => port.source(),
+                Some(Transport::Shared(port)) => {
+                    port.source().filter(|s| s.is_ipv4() == observed.is_ipv4())
+                }
                 _ => None,
             };
             if source.is_some_and(|s| !s.remember()) {
@@ -271,6 +330,10 @@ impl PacketPort for Negotiated {
             }
         }
     }
+    fn supports_family(&self, addr: SocketAddr) -> bool {
+        matches!(&self.transport, Some(Transport::Shared(port)) if port.supports(addr))
+    }
+
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
         if self.observation.invalidated.load(Ordering::Acquire) {
             return false;
@@ -451,9 +514,9 @@ impl PacketRoutes {
         let listener = self.0.listener.as_ref()?.lock().unwrap();
         let shared = listener.shared.as_ref()?;
         let mut probes = shared.probes(&observation, client, server)?;
-        let mut staged = observation.reflection.lock().unwrap();
+        let mut staged = observation.reflections.lock().unwrap();
         if let Some(offer) = offer
-            && !staged.as_ref()?.accepts(offer)
+            && !staged.accepts(offer)
         {
             traversal_event!(
                 "server candidate family or policy mismatch listener={} peer_v4={:?} peer_v6={:?}",
@@ -463,9 +526,19 @@ impl PacketRoutes {
             );
             return None;
         }
-        let reflection = staged.take()?;
-        observation.ready.send_replace(false);
-        if !probes.stage(reflection, Instant::now().into_std()) {
+        let reflections = staged.take_for(offer);
+        if reflections.is_empty() {
+            return None;
+        }
+        observation.ready.send_replace(!staged.is_empty());
+        let now = Instant::now().into_std();
+        let mut staged_any = false;
+        for reflection in reflections {
+            if probes.stage(reflection, now) {
+                staged_any = true;
+            }
+        }
+        if !staged_any {
             return None;
         }
         Some(dispatch(probes))
@@ -664,9 +737,9 @@ impl ServerMultipathHandle {
     pub fn fail_test_source_sends(&self) -> Option<()> {
         let routes = PacketRoutes(self.probes.as_ref()?.routes.upgrade()?);
         let observation = routes.observation(*self.primary().borrow())?;
-        let reflection = observation.reflection.lock().unwrap();
+        let reflections = observation.reflections.lock().unwrap();
+        let reflection = reflections.v6.as_ref().or(reflections.v4.as_ref())?;
         reflection
-            .as_ref()?
             .source
             .as_ref()?
             .fail_send
@@ -750,11 +823,118 @@ async fn missed_echo_withdraws_unused_reflection_until_the_same_port_answers() {
     assert!(*observation.ready.borrow());
     relay.suspend_reflection();
     assert!(!*observation.ready.borrow(), "view opened during recheck");
-    assert!(observation.reflection.lock().unwrap().is_none());
+    assert!(observation.reflections.lock().unwrap().is_empty());
     assert!(!observation.retired.load(Ordering::Acquire));
     relay.reflected(observed);
     assert!(*observation.ready.borrow());
-    assert!(observation.reflection.lock().unwrap().is_some());
+    assert!(!observation.reflections.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dual_stack_socket_reflects_both_families_and_probes_ipv4_peer() {
+    let domain = socket2::Domain::IPV6;
+    let raw =
+        socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP)).unwrap();
+    if raw.set_only_v6(false).is_err() || raw.only_v6().unwrap_or(true) {
+        return;
+    }
+    raw.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let server_socket: UdpSocket = raw.into();
+    let server_port = server_socket.local_addr().unwrap().port();
+    let (_server_ep, server_routes) = PacketRoutes::direct_client(server_socket).unwrap();
+    let server_obs = Arc::new(Observation::default());
+    server_obs.udp.send_replace(true);
+    let server_relay = {
+        let listener = server_routes.0.listener.as_ref().unwrap().lock().unwrap();
+        let owner = listener.shared.as_ref().unwrap();
+        Negotiated {
+            routes: Arc::downgrade(&server_routes.0),
+            observation: server_obs.clone(),
+            transport: Some(Transport::Shared(owner.port.relay_port().unwrap())),
+        }
+    };
+    assert!(server_relay.supports_family("198.51.100.1:443".parse().unwrap()));
+    assert!(server_relay.supports_family("[2001:db8::1]:443".parse().unwrap()));
+
+    let v6_obs: SocketAddr = "[2001:db8::10]:7777".parse().unwrap();
+    let v4_obs: SocketAddr = "198.51.100.10:7777".parse().unwrap();
+    server_relay.reflected(v6_obs);
+    server_relay.reflected(v4_obs);
+    assert!(*server_obs.ready.borrow());
+
+    let v4_only_offer = ProbeOffer {
+        attempt: [7; 16],
+        ready: true,
+        lifetime_ms: 3000,
+        ipv4: Some("203.0.113.9:50000".parse().unwrap()),
+        ipv6: None,
+    };
+    {
+        let mut staged = server_obs.reflections.lock().unwrap();
+        assert!(staged.accepts(&v4_only_offer));
+        let matched = staged.take_for(Some(&v4_only_offer));
+        assert_eq!(matched.len(), 1);
+        assert!(matched[0].is_ipv4());
+        // The IPv6 reflection remains available for IPv6 peers.
+        assert!(!staged.is_empty());
+    }
+
+    // End-to-end probe exchange between an IPv4-only client and the dual-stack `[::]` server.
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_addr = client_socket.local_addr().unwrap();
+    let (_client_ep, client_routes) = PacketRoutes::direct_client(client_socket).unwrap();
+    let client_obs = Arc::new(Observation::default());
+    client_obs.udp.send_replace(true);
+
+    let now = Instant::now().into_std();
+    let client_id = Fingerprint::from_bytes([1; 32]);
+    let server_id = Fingerprint::from_bytes([2; 32]);
+    let (mut client_probes, mut client_rx) = {
+        let listener = client_routes.0.listener.as_ref().unwrap().lock().unwrap();
+        let owner = listener.shared.as_ref().unwrap();
+        let mut probes = owner.probes(&client_obs, client_id, server_id).unwrap();
+        assert!(probes.stage_test_loopback(&owner.port, now));
+        dispatch(probes)
+    };
+    let (mut server_probes, mut server_rx) = {
+        let listener = server_routes.0.listener.as_ref().unwrap().lock().unwrap();
+        let owner = listener.shared.as_ref().unwrap();
+        let mut probes = owner.probes(&server_obs, client_id, server_id).unwrap();
+        probes.loopback = true;
+        let v4_loopback: SocketAddr = SocketAddr::from(([127, 0, 0, 1], server_port));
+        let reflection = owner.port.reflected(v4_loopback, now).unwrap();
+        assert!(probes.stage(reflection, now));
+        dispatch(probes)
+    };
+    server_probes.bind_responder(&server_routes).unwrap();
+    let offer = client_probes.begin(now).unwrap();
+    assert_eq!(
+        offer.ipv4,
+        Some(match client_addr {
+            SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        })
+    );
+    assert_eq!(offer.ipv6, None);
+    let answer = server_probes.accept(offer, now, || true).unwrap();
+    assert!(client_probes.finish(answer, now).is_ok());
+    server_probes.tick(now).unwrap();
+    client_probes.tick(now).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            tokio::select! {
+                Some(packet) = server_rx.recv() => { server_probes.receive(&packet, now); }
+                Some(packet) = client_rx.recv() => {
+                    if client_probes.candidate(&client_routes, &packet, now).is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

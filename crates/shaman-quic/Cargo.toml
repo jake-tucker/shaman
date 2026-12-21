@@ -31,6 +31,7 @@ shaman-pairing = { path = "../shaman-pairing" }
 shaman-relay-protocol = { path = "../shaman-relay-protocol" }
 shaman-protocol = { path = "../shaman-protocol" }
 shaman-tls = { path = "../shaman-tls" }
+socket2 = "0.6.5"
 tokio = { version = "1.47.1", default-features = false, features = ["rt", "sync", "time"] }
 tower-service = "0.3.3"
 

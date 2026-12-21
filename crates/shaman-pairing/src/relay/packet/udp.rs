@@ -39,6 +39,11 @@ pub trait PacketPort: Send + Sync {
     }
     /// Only called after the authenticated round trip on this specific port.
     fn reflected(&self, _observed: SocketAddr) {}
+    /// True when this port can also send and receive UDP on another IP family
+    /// (for example a dual-stack `[::]` socket) for secondary-family reflection.
+    fn supports_family(&self, _addr: SocketAddr) -> bool {
+        false
+    }
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>>;
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool;
 }
@@ -458,6 +463,7 @@ impl Path {
                 *pending = true;
                 if sized.elapsed() < timings.size_recheck && control.data_path(now) == Some(addr) {
                     control.begin_echo(addr, self.echo_network, now, |wire| port.send(addr, wire));
+                    self.begin_secondary_reflect(control, now);
                     return Ok(());
                 }
             }
@@ -465,7 +471,29 @@ impl Path {
             Phase::Unbound | Phase::Cooling | Phase::Idle => return Ok(()),
         }
         control.begin_size_check(addr, self.echo_network, now, |wire| port.send(addr, wire));
+        if self.verified() {
+            self.begin_secondary_reflect(control, now);
+        }
         Ok(())
+    }
+
+    fn secondary_relay(&self) -> Option<SocketAddr> {
+        let primary = self.relay?;
+        self.destinations
+            .iter()
+            .copied()
+            .find(|addr| addr.is_ipv4() != primary.is_ipv4())
+    }
+
+    fn begin_secondary_reflect(&self, control: &mut Control, now: u64) {
+        let (Some(secondary), Some(port)) = (self.secondary_relay(), &self.port) else {
+            return;
+        };
+        if port.supports_family(secondary) {
+            control.begin_reflect_echo(secondary, self.echo_network, now, |wire| {
+                port.send(secondary, wire)
+            });
+        }
     }
 
     pub(super) async fn recv(&mut self) -> Option<Event> {
@@ -494,11 +522,21 @@ impl Path {
         control: &mut Control,
         (source, wire): (SocketAddr, Vec<u8>),
     ) -> Option<Bytes> {
-        if source != self.relay? {
-            return None;
-        }
+        let primary = self.relay?;
         let now = now();
         let port = self.port.as_ref()?;
+        if source != primary {
+            if self.secondary_relay() == Some(source)
+                && wire.first() != Some(&UDP_DATA)
+                && let Some(observed) =
+                    control.receive_echo(source, self.echo_network, &wire, now, |proof| {
+                        port.send(source, proof);
+                    })
+            {
+                port.reflected(observed);
+            }
+            return None;
+        }
         if wire.first() == Some(&UDP_DATA) {
             if !self.verified() || control.data_path(now)? != source {
                 return None;
@@ -512,8 +550,9 @@ impl Path {
             port.send(source, proof);
         })?;
         if control.data_path(now) == Some(source) {
+            let was_verified = self.verified();
             let sized = if wire.len() == FULL_UDP_LEN {
-                if !self.verified() {
+                if !was_verified {
                     crate::traversal_event!(
                         "relay UDP size check passed relay={source} observed={observed} bytes={}",
                         wire.len()
@@ -533,6 +572,9 @@ impl Path {
             };
             self.last_observed = Some(observed);
             port.reflected(observed);
+            if !was_verified {
+                self.begin_secondary_reflect(control, now);
+            }
             self.acknowledge();
         }
         None

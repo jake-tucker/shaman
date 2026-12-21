@@ -597,3 +597,67 @@ fn full_size_path_requires_both_directions_and_expires_on_silence() {
     assert_eq!(relay.data_path(NOW + 5), None);
     assert_eq!(endpoint.data_path(NOW + 5), None);
 }
+
+#[test]
+fn reflect_echo_observes_secondary_family_without_disturbing_active_data_path() {
+    let [a, ..] = all_deterministic_signers([22; 32]);
+    let v6_server = "[2001:db8::1]:443".parse().unwrap();
+    let v6_source = "[2001:db8::2]:7777".parse().unwrap();
+    let v4_server = "198.51.100.1:443".parse().unwrap();
+    let v4_source = "203.0.113.5:7777".parse().unwrap();
+    let (mut endpoint, mut relay, _) = joined(&a);
+    let routes = UdpRoutes::default();
+    negotiate(&mut endpoint, &mut relay);
+    rotate(&routes, &mut endpoint, &mut relay);
+
+    // Establish an active IPv6 UDP data path.
+    let request = endpoint
+        .begin_size_check(v6_server, 1, NOW, <[u8]>::to_vec)
+        .unwrap();
+    let challenge = relay
+        .relay_echo(v6_source, &request, NOW, <[u8]>::to_vec)
+        .unwrap();
+    let mut proof = vec![];
+    endpoint.receive_echo(v6_server, 1, &challenge, NOW, |w| proof = w.to_vec());
+    let reply = relay
+        .relay_echo(v6_source, &proof, NOW, <[u8]>::to_vec)
+        .unwrap();
+    assert_eq!(
+        endpoint.receive_echo(v6_server, 1, &reply, NOW, |_| panic!()),
+        Some(v6_source)
+    );
+    assert_eq!(endpoint.data_path(NOW), Some(v6_server));
+    assert_eq!(relay.data_path(NOW), Some(v6_source));
+
+    // Run a reflection-only echo on IPv4 while IPv6 remains the active data path.
+    let reflect_req = endpoint
+        .begin_reflect_echo(v4_server, 1, NOW, <[u8]>::to_vec)
+        .unwrap();
+    let reflect_chal = relay
+        .relay_echo(v4_source, &reflect_req, NOW, <[u8]>::to_vec)
+        .unwrap();
+    let mut reflect_proof = vec![];
+    assert_eq!(
+        endpoint.receive_echo(v4_server, 1, &reflect_chal, NOW, |w| {
+            reflect_proof = w.to_vec()
+        }),
+        None
+    );
+    let reflect_obs = relay
+        .relay_echo(v4_source, &reflect_proof, NOW, <[u8]>::to_vec)
+        .unwrap();
+    assert_eq!(
+        endpoint.receive_echo(v4_server, 1, &reflect_obs, NOW, |_| panic!()),
+        Some(v4_source)
+    );
+
+    // Primary IPv6 data path is untouched on both endpoint and relay.
+    assert_eq!(endpoint.data_path(NOW), Some(v6_server));
+    assert_eq!(relay.data_path(NOW), Some(v6_source));
+    let pending = endpoint.queue_udp(b"hello", NOW).unwrap();
+    let datagram = endpoint.send_udp(pending, NOW, <[u8]>::to_vec).unwrap();
+    assert_eq!(
+        relay.open_validated_udp(v6_source, &datagram, NOW),
+        Some(b"hello".to_vec())
+    );
+}

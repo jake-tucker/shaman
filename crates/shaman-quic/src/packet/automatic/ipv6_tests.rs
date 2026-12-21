@@ -134,10 +134,18 @@ async fn ipv6_shared_server_claim_requires_the_verified_local_destination() {
                 Fingerprint::from_bytes([2; 32]),
             )
             .unwrap();
-        assert!(probes.stage(
-            observation.reflection.lock().unwrap().take().unwrap(),
-            Instant::now().into_std()
-        ));
+        assert!(
+            probes.stage(
+                observation
+                    .reflections
+                    .lock()
+                    .unwrap()
+                    .take_for(None)
+                    .pop()
+                    .unwrap(),
+                Instant::now().into_std()
+            )
+        );
         (endpoint, routes, leg, local, dispatch(probes))
     };
     let (_client, calling, _left, remote, (mut client, mut replies)) = open();

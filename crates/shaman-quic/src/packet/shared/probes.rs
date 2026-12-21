@@ -103,7 +103,7 @@ impl Port {
     ) -> Option<Reflection> {
         let access = self.binding.access.lock().unwrap();
         let admission = access.as_ref()?.direct.as_ref()?;
-        (observed.is_ipv4() == self.binding.local.is_ipv4()).then(|| Reflection {
+        (self.binding.supports_addr(observed)).then(|| Reflection {
             source: None,
             observed,
             recorded_at: now,
@@ -126,6 +126,10 @@ pub(crate) enum ProbeError {
 }
 
 impl Reflection {
+    pub(in crate::packet) fn is_ipv4(&self) -> bool {
+        self.observed.is_ipv4()
+    }
+
     pub(in crate::packet) fn accepts(&self, offer: &ProbeOffer) -> bool {
         let target = if self.observed.is_ipv4() {
             offer.ipv4.map(SocketAddr::V4)
@@ -152,7 +156,10 @@ impl Reflection {
             return Err(Unavailable);
         }
         let access = access.as_ref().ok_or(Unavailable)?;
-        if access.direct.is_none() || binding.local.is_ipv4() != target.is_ipv4() {
+        if access.direct.is_none()
+            || self.observed.is_ipv4() != target.is_ipv4()
+            || !binding.supports_addr(target)
+        {
             return Err(Unavailable);
         }
         if !binding.permitted(access, Kind::Probe, target)

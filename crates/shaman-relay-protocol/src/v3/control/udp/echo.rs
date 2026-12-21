@@ -13,6 +13,20 @@ const LARGE: u8 = 4;
 pub(super) const LARGE_REQUEST: u8 = REQUEST + LARGE;
 pub(super) const LARGE_OBSERVATION: u8 = OBSERVATION + LARGE;
 
+const REFLECT: u8 = 8;
+pub(super) const REFLECT_REQUEST: u8 = REQUEST + REFLECT;
+pub(super) const REFLECT_OBSERVATION: u8 = OBSERVATION + REFLECT;
+
+fn echo_offset(first: u8) -> u8 {
+    if first >= REFLECT_REQUEST {
+        REFLECT
+    } else if first >= LARGE_REQUEST {
+        LARGE
+    } else {
+        0
+    }
+}
+
 struct Attempt {
     offset: u8,
     remote: SocketAddr,
@@ -33,6 +47,7 @@ impl Attempt {
 #[derive(Default)]
 pub(super) struct State {
     attempt: Option<Attempt>,
+    reflect_attempt: Option<Attempt>,
     validated: Option<SocketAddr>,
     sized: Option<(SocketAddr, u64)>,
     network: Option<u64>,
@@ -42,6 +57,21 @@ pub(super) struct State {
 }
 
 impl State {
+    fn attempt_ref(&self, offset: u8) -> Option<&Attempt> {
+        if offset == REFLECT {
+            self.reflect_attempt.as_ref()
+        } else {
+            self.attempt.as_ref()
+        }
+    }
+
+    fn attempt_slot(&mut self, offset: u8) -> &mut Option<Attempt> {
+        if offset == REFLECT {
+            &mut self.reflect_attempt
+        } else {
+            &mut self.attempt
+        }
+    }
     fn allow(&mut self, now: u64) -> Option<()> {
         if now > self.second {
             self.second = now;
@@ -88,6 +118,18 @@ impl Control {
         self.begin_check(relay, network, now, LARGE, write)
     }
 
+    /// Reflection-only echo for a secondary address family on a dual-stack
+    /// socket. Never disturbs the active UDP data path or its size check.
+    pub fn begin_reflect_echo<T>(
+        &mut self,
+        relay: SocketAddr,
+        network: u64,
+        now: u64,
+        write: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
+        self.begin_check(relay, network, now, REFLECT, write)
+    }
+
     pub fn data_path(&mut self, now: u64) -> Option<SocketAddr> {
         let state = &mut self.active()?.live(now)?.echo;
         let (addr, checked) = state.sized?;
@@ -114,15 +156,16 @@ impl Control {
             return None;
         }
         traffic.echo.allow(now)?;
-        if traffic.echo.network != Some(network)
-            || traffic.echo.sized.is_some_and(|(addr, _)| addr != relay)
+        if offset != REFLECT
+            && (traffic.echo.network != Some(network)
+                || traffic.echo.sized.is_some_and(|(addr, _)| addr != relay))
         {
             traffic.echo.sized = None;
             traffic.echo.observed = None;
             traffic.echo.network = Some(network);
         }
         let id = random_bytes().ok()?;
-        traffic.echo.attempt = Some(Attempt {
+        *traffic.echo.attempt_slot(offset) = Some(Attempt {
             offset,
             remote: relay,
             network,
@@ -130,7 +173,14 @@ impl Control {
             id,
             challenge: None,
         });
-        let mut body = vec![0; if offset == 0 { SIZE } else { MAX_PACKET_LEN }];
+        let mut body = vec![
+            0;
+            if offset == LARGE {
+                MAX_PACKET_LEN
+            } else {
+                SIZE
+            }
+        ];
         body[..16].copy_from_slice(&id);
         self.send_frame(REQUEST + offset, &body, now, write)
     }
@@ -148,11 +198,11 @@ impl Control {
         if self.side != Side::Server {
             return None;
         }
-        let attempt = self.active()?.live(now)?.echo.attempt.as_ref()?;
-        if !attempt.current(relay, network, now) {
+        let offset = echo_offset(*wire.first()?);
+        let attempt = self.active()?.live(now)?.echo.attempt_ref(offset)?;
+        if attempt.offset != offset || !attempt.current(relay, network, now) {
             return None;
         }
-        let offset = attempt.offset;
         let kind = wire.first()?.checked_sub(offset)?;
         match (kind, attempt.challenge) {
             (CHALLENGE, None) | (OBSERVATION, Some(_)) => (),
@@ -160,7 +210,7 @@ impl Control {
         }
         let data = self.open_frame(wire, now)?;
         let state = &mut self.active()?.live(now)?.echo;
-        let attempt = state.attempt.as_mut()?;
+        let attempt = state.attempt_slot(offset).as_mut()?;
         if data[..16] != attempt.id || data[SIZE..].iter().any(|&b| b != 0) {
             return None;
         }
@@ -180,16 +230,18 @@ impl Control {
             _ => return None,
         };
         let observed = SocketAddr::new(ip.to_canonical(), port);
-        state.attempt = None;
+        *state.attempt_slot(offset) = None;
         if !usable(observed) {
             return None;
         }
-        if state.observed != Some(observed) {
-            state.sized = None;
-            state.observed = Some(observed);
-        }
-        if offset == LARGE {
-            state.sized = Some((relay, now));
+        if offset != REFLECT {
+            if state.observed != Some(observed) {
+                state.sized = None;
+                state.observed = Some(observed);
+            }
+            if offset == LARGE {
+                state.sized = Some((relay, now));
+            }
         }
         Some(observed)
     }
@@ -203,11 +255,7 @@ impl Control {
         now: u64,
         write: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
-        let offset = if *wire.first()? >= LARGE_REQUEST {
-            LARGE
-        } else {
-            0
-        };
+        let offset = echo_offset(*wire.first()?);
         let kind = wire[0].checked_sub(offset)?;
         if self.side != Side::Relay || !usable(source) || !matches!(kind, REQUEST | PROOF) {
             return None;
@@ -227,7 +275,7 @@ impl Control {
                 return None;
             }
             let challenge = random_bytes().ok()?;
-            state.attempt = Some(Attempt {
+            *state.attempt_slot(offset) = Some(Attempt {
                 offset,
                 remote: source,
                 network: 0,
@@ -238,7 +286,7 @@ impl Control {
             body[16..32].copy_from_slice(&challenge);
             return self.send_frame(CHALLENGE + offset, &body, now, write);
         }
-        let attempt = state.attempt.as_ref()?;
+        let attempt = state.attempt_ref(offset)?;
         if attempt.offset != offset
             || !attempt.current(source, 0, now)
             || attempt.id != id
@@ -247,13 +295,15 @@ impl Control {
         {
             return None;
         }
-        state.attempt = None;
-        if state.validated != Some(source) {
-            state.sized = None;
-        }
-        state.validated = Some(source);
-        if offset == LARGE {
-            state.sized = Some((source, now));
+        *state.attempt_slot(offset) = None;
+        if offset != REFLECT {
+            if state.validated != Some(source) {
+                state.sized = None;
+            }
+            state.validated = Some(source);
+            if offset == LARGE {
+                state.sized = Some((source, now));
+            }
         }
         body[17..19].copy_from_slice(&source.port().to_be_bytes());
         match source.ip().to_canonical() {

@@ -6808,6 +6808,7 @@ dependencies = [
  "shaman-relay-protocol",
  "shaman-thin-client",
  "shaman-tls",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",

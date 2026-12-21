@@ -79,6 +79,10 @@ impl PinnedSource {
         }
     }
 
+    pub(in crate::packet) fn is_ipv4(&self) -> bool {
+        self.ip.is_ipv4()
+    }
+
     pub(in crate::packet) fn is_live(&self) -> bool {
         self.address.strong_count() != 0 && !self.lost.load(Ordering::Acquire)
     }

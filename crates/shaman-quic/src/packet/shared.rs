@@ -72,6 +72,7 @@ struct Access {
 pub(super) struct Binding {
     epoch: u64,
     local: IpAddr,
+    dual_stack: bool,
     interface: Option<u32>,
     sender: Option<udp::UdpSocketState>,
     policy: Box<dyn Fn(Kind, SocketAddr) -> bool + Send + Sync>,
@@ -149,10 +150,15 @@ impl SharedSockets {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| io::Error::other("socket identities exhausted"))?;
         let local = socket.local_addr()?.ip();
+        let dual_stack = local == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            && socket2::SockRef::from(&socket)
+                .only_v6()
+                .is_ok_and(|only_v6| !only_v6);
         let (tx, inbox) = mpsc::channel(32);
         let binding = Arc::new(Binding {
             epoch,
             local,
+            dual_stack,
             interface,
             sender: if local == std::net::Ipv6Addr::UNSPECIFIED {
                 Some(udp::UdpSocketState::new((&socket).into())?)
@@ -191,6 +197,23 @@ impl Drop for SharedSockets {
 }
 
 impl Binding {
+    pub(super) fn supports_addr(&self, addr: SocketAddr) -> bool {
+        self.dual_stack || self.local.is_ipv4() == addr.ip().to_canonical().is_ipv4()
+    }
+
+    fn wire_destination(&self, destination: SocketAddr) -> SocketAddr {
+        if let (true, SocketAddr::V4(v4)) = (self.dual_stack, destination) {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                v4.ip().to_ipv6_mapped(),
+                v4.port(),
+                0,
+                0,
+            ))
+        } else {
+            destination
+        }
+    }
+
     fn send_from(
         &self,
         socket: &UdpSocket,
@@ -198,6 +221,7 @@ impl Binding {
         destination: SocketAddr,
         contents: &[u8],
     ) -> io::Result<()> {
+        let source = source.filter(|s| s.ip.is_ipv4() == destination.is_ipv4());
         if let Some(source) = source {
             let sender = self
                 .sender
@@ -225,21 +249,23 @@ impl Binding {
                 }
             })
         } else {
-            socket.send_to(contents, destination).map(|_| ())
+            socket
+                .send_to(contents, self.wire_destination(destination))
+                .map(|_| ())
         }
     }
 
     fn permitted(&self, access: &Access, kind: Kind, addr: SocketAddr) -> bool {
         (access.direct.is_some() || kind == Kind::Relay)
             && !virtual_remote(addr)
-            && self.local.is_ipv4() == addr.is_ipv4()
+            && self.supports_addr(addr)
             && (self.policy)(kind, addr)
     }
 
     pub(super) fn receive(&self, buf: &mut [u8], meta: &mut udp::RecvMeta) {
         let access = self.access.lock().unwrap();
-        let source = meta.addr;
-        let destination = meta.dst_ip;
+        let source = SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port());
+        let destination = meta.dst_ip.map(|ip| ip.to_canonical());
         if (!self.local.is_unspecified() && meta.dst_ip.is_some_and(|ip| ip != self.local))
             || self
                 .interface
@@ -347,7 +373,8 @@ impl Port {
             return Some(Err(io::ErrorKind::PermissionDenied.into()));
         }
         control.begin_echo(relay, self.binding.epoch, now, |wire| {
-            self.socket.send_to(wire, relay)
+            self.socket
+                .send_to(wire, self.binding.wire_destination(relay))
         })
     }
 
@@ -372,7 +399,9 @@ impl Port {
             &packet.bytes,
             now,
             |proof| {
-                let _ = self.socket.send_to(proof, packet.source);
+                let _ = self
+                    .socket
+                    .send_to(proof, self.binding.wire_destination(packet.source));
             },
         )
     }
@@ -389,7 +418,8 @@ impl Port {
         {
             return Err(denied());
         }
-        self.socket.send_to(bytes, to)
+        self.socket
+            .send_to(bytes, self.binding.wire_destination(to))
     }
 
     pub async fn recv(&mut self) -> Option<Received> {
@@ -430,7 +460,7 @@ impl Port {
     }
 
     pub(super) fn supports(&self, addr: SocketAddr) -> bool {
-        self.binding.local.is_ipv4() == addr.is_ipv4()
+        self.binding.supports_addr(addr)
     }
 
     pub fn relay_port(&self) -> io::Result<RelayPort> {
@@ -442,6 +472,12 @@ impl Port {
             sources: Default::default(),
             observation: None,
         })
+    }
+}
+
+impl RelayPort {
+    pub(super) fn supports(&self, addr: SocketAddr) -> bool {
+        self.binding.supports_addr(addr)
     }
 }
 
@@ -489,6 +525,7 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
             if packet.kind == Kind::Relay
                 && self
                     .source()
+                    .filter(|s| s.ip.is_ipv4() == packet.source.is_ipv4())
                     .is_none_or(|s| s.matches_destination(packet.destination))
                 && access
                     .as_ref()
@@ -500,7 +537,9 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
         let access = self.binding.access.lock().unwrap();
-        self.source().is_none_or(PinnedSource::is_live)
+        self.source()
+            .filter(|s| s.ip.is_ipv4() == to.is_ipv4())
+            .is_none_or(PinnedSource::is_live)
             && self
                 .route
                 .is_some_and(|route| wire.get(1..12) == Some(&route[..]))
@@ -604,6 +643,7 @@ mod tests {
         let binding = Binding {
             epoch: 1,
             local: "192.0.2.1".parse().unwrap(),
+            dual_stack: false,
             interface: Some(7),
             sender: None,
             policy: Box::new(|kind, _| kind != Kind::Probe),
