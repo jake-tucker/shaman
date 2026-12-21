@@ -744,6 +744,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         peer: peer.clone(),
         packets: Mutex::new(Some(left)),
         attempts: AtomicUsize::new(0),
+        login_checked: Default::default(),
     });
     let tcp = fresh_dial(
         &harness,
@@ -1529,6 +1530,7 @@ pub(super) fn test_joins(peer: &IdentitySigner) -> Arc<TestJoins> {
         packets: Mutex::new(None),
         peer: peer.clone(),
         attempts: AtomicUsize::new(0),
+        login_checked: Default::default(),
     })
 }
 
@@ -1537,8 +1539,14 @@ pub(super) struct TestJoins {
     packets: Mutex<Option<shaman_pairing::relay::PacketLeg>>,
     peer: IdentitySigner,
     attempts: AtomicUsize,
+    login_checked: tokio::sync::Notify,
 }
 impl shaman_pairing::RelayWays for TestJoins {
+    fn packet_login(&self, relay: &str) -> bool {
+        self.login_checked.notify_one();
+        self.chosen(relay)
+    }
+
     fn served_through(&self, _: &str) -> Option<String> {
         None
     }

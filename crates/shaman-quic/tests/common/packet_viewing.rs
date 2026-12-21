@@ -176,6 +176,7 @@ async fn with_phone(config: MultipathConfig, check: impl AsyncFnOnce(Phone<'_>))
         packets: Mutex::new(None),
         peer: peer.clone(),
         attempts: AtomicUsize::new(0),
+        login_checked: Default::default(),
     });
     check(Phone {
         harness: &harness,
@@ -321,25 +322,23 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
         ..
     } = phone;
     let destination = fixture.saved.local_addr().unwrap();
-    let (pause, paused) = tokio::sync::oneshot::channel();
-    let (held, holding) = tokio::sync::oneshot::channel();
+    let (pause_original, pause_requested) = tokio::sync::oneshot::channel();
+    let (original_paused, wait_for_pause) = tokio::sync::oneshot::channel();
     let (disconnect, cut) = tokio::sync::oneshot::channel();
     let (reconnecting, mut reproof) = tokio::sync::oneshot::channel();
     let paths = conn.paths().unwrap();
-    let mut held_replacement = None;
-    let hold = recovery.retires_during_validation().then(|| {
-        let (pause, paused) = tokio::sync::oneshot::channel();
-        held_replacement = Some(paused);
-        (paths.handle.subscribe_events(), pause)
-    });
+    let (replacement_paused, wait_for_replacement) = tokio::sync::oneshot::channel();
+    let hold = recovery
+        .retires_during_validation()
+        .then(|| paths.handle.subscribe_events());
     let tunnel = tokio::spawn(async move {
         let (mut phone, _) = proxy.accept().await.unwrap();
         let mut upstream = TcpStream::connect(destination).await.unwrap();
         tokio::select! {
-            _ = paused => {},
+            _ = pause_requested => {},
             _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => panic!("standby closed early"),
         }
-        held.send(()).unwrap();
+        original_paused.send(()).unwrap();
         cut.await.unwrap();
         drop((upstream, phone));
         let (mut phone, _) = proxy.accept().await.unwrap();
@@ -347,7 +346,7 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
         let mut upstream = TcpStream::connect(destination).await.unwrap();
         let forward = tokio::io::copy_bidirectional(&mut phone, &mut upstream);
         tokio::pin!(forward);
-        if let Some((mut events, pause)) = hold {
+        if let Some(mut events) = hold {
             // Pause the new tunnel once the association is proven and
             // before the replacement can validate at both ends.
             let opened = async {
@@ -366,7 +365,7 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
                 _ = &mut forward => panic!("tunnel closed before replacement"),
             }
             let (resume, resumed) = tokio::sync::oneshot::channel();
-            pause.send(resume).unwrap();
+            replacement_paused.send(resume).unwrap();
             resumed.await.unwrap();
         }
         let _ = forward.await;
@@ -469,17 +468,16 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
     // Delay any new path IDs on both legs until we observe whether
     // the caller tries to spend its credential at the reserve.
     replies.send_replace(false);
-    pause.send(()).unwrap();
-    holding.await.unwrap();
+    pause_original.send(()).unwrap();
+    wait_for_pause.await.unwrap();
     if let Some(cut) = revoke {
         paths.handle.update_network(true, Some(2));
         paths.handle.apply_policy_cut(cut).await.unwrap();
         assert_eq!(paths.handle.snapshot().await.unwrap().active_primary, None);
     }
-    let changes = demand.changes.clone();
     if recovery.disables_standby() {
         demand.standby = shaman_pairing::RelayStandby::Disabled;
-        carrier.set_packet_demand(demand);
+        carrier.set_packet_demand(demand.clone());
     }
     assert_eq!(capacity(), recovery.reserve());
     if recovery == Recovery::LowDataDirect {
@@ -517,9 +515,8 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
     if revoke.is_some() {
         paths.handle.resume_network(2, None).await.unwrap();
     }
-    if let Some(held) = held_replacement {
-        let resume = held.await.unwrap();
-        let mut viewed = changes.subscribe();
+    if recovery.retires_during_validation() {
+        let resume = wait_for_replacement.await.unwrap();
         conn.quic_connection()
             .path(standby.path_id)
             .unwrap()
@@ -531,8 +528,18 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
                 .any(|r| r.path_id == standby.path_id && r.is_validated_permitted_survivor())
         })
         .await;
-        // Let the viewer reconsider its lease while the new tunnel is held.
-        viewed.changed().await.unwrap();
+        // Force a new report only after the old path is gone. This fixture has
+        // no automatic probes. With standby disabled, only a viewer keeping
+        // the replacement checks the new report's relay login. A generic
+        // change notification can also come from opening the replacement.
+        let recheck = test_joins(&joins.peer);
+        demand.ways = recheck.clone();
+        demand.upgrades = true;
+        carrier.set_packet_demand(demand);
+        timeout(Duration::from_millis(350), recheck.login_checked.notified())
+            .await
+            .expect("viewer did not retain the replacement after retirement");
+        assert_eq!(recheck.attempts.load(Ordering::Relaxed), 0);
         let snapshot = paths.handle.snapshot().await.unwrap();
         if recovery == Recovery::RetiringPrimary {
             assert!(snapshot.active_primary.is_none());
