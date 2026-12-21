@@ -35,9 +35,9 @@ impl PacketPort for RotatingPort {
         serial == 1 && self.rotation.held.lock().unwrap().is_some()
     }
 
-    fn reflected(&self, observed: SocketAddr) {
-        self.port.reflected(observed);
-        if self.rotation.serial.load(Ordering::Relaxed) == 2 {
+    fn checked_echo(&self, relay: SocketAddr, observed: SocketAddr, full_size: bool) {
+        self.port.checked_echo(relay, observed, full_size);
+        if full_size && self.rotation.serial.load(Ordering::Relaxed) == 2 {
             self.rotation.validated.notify_one();
         }
     }
@@ -63,6 +63,36 @@ impl PacketPort for RotatingPort {
         }
         packet
     }
+}
+
+#[tokio::test]
+async fn rotation_waits_for_a_full_size_echo_under_the_new_grant() {
+    use futures_util::FutureExt;
+    let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
+    let (_endpoint, _routes, port) = sockets
+        .open(
+            std::net::UdpSocket::bind(LOCAL).unwrap(),
+            None,
+            None,
+            |_, _| false,
+        )
+        .unwrap();
+    let rotation = Arc::new(Rotation::default());
+    let rotating = RotatingPort {
+        port: port.relay_port().unwrap(),
+        rotation: rotation.clone(),
+    };
+    let validated = || rotation.validated.notified().now_or_never().is_some();
+    let relay = "127.0.0.1:4000".parse().unwrap();
+    let observed = "127.0.0.1:6000".parse().unwrap();
+    rotating.poll_before_expiry(1);
+    rotating.checked_echo(relay, observed, true);
+    assert!(!validated());
+    rotating.poll_before_expiry(2);
+    rotating.checked_echo(relay, observed, false);
+    assert!(!validated());
+    rotating.checked_echo(relay, observed, true);
+    assert!(validated());
 }
 
 impl Rotation {
