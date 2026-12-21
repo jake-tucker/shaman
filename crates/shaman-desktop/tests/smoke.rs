@@ -187,6 +187,8 @@ fn the_smoke_pictures_the_private_invite_review_and_retry() {
         "invite-verifying",
         "invite-verified",
         "invite-replacement",
+        "invite-uncertain",
+        "invite-retry-saving",
         "invite-refused",
         "invite-error",
     ] {

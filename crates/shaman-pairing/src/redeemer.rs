@@ -557,6 +557,11 @@ pub struct Redeemer {
     /// Moves on each time every Remote is forgotten, as a Server giving up
     /// its identity key forgets them: a redemption begun before then, under
     /// the key given up, keeps nothing of what it made.
+    #[cfg(any(test, feature = "test-support"))]
+    fail_confirmed_writes: Arc<std::sync::atomic::AtomicBool>,
+    records_dirty: Arc<std::sync::atomic::AtomicBool>,
+    // Reverse enrolments may be overtaken by an explicit manual pairing.
+    reverse_commits: Arc<StdMutex<HashSet<Uuid>>>,
     reviews: Arc<StdMutex<HashMap<Uuid, PrivateReview>>>,
     identity_epoch: Arc<AtomicU64>,
     /// Moves on with each meaningful network change (interface switch, VPN,
@@ -727,6 +732,10 @@ impl Redeemer {
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
             reviews: Arc::default(),
+            reverse_commits: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_confirmed_writes: Arc::default(),
+            records_dirty: Arc::default(),
             identity_epoch: Arc::default(),
             network_generation: Arc::default(),
             network_change: Arc::default(),
@@ -4263,11 +4272,14 @@ impl Redeemer {
     }
 
     /// Consume a review exactly once, including on a stale or refused request.
-    pub async fn redeem_review(
+    pub fn accept_review(
         &self,
         reference: Uuid,
         request: RedeemInviteRequest,
-    ) -> Result<Remote, PairingFailure> {
+    ) -> Result<
+        impl std::future::Future<Output = Result<Remote, PairingFailure>> + Send + 'static + use<>,
+        PairingFailure,
+    > {
         let review = self
             .reviews
             .lock()
@@ -4277,16 +4289,37 @@ impl Redeemer {
         if review.request.invite != request.invite
             || review.request.ways != request.ways
             || review.expires <= tokio::time::Instant::now()
-            || !review.verified.previous.is_empty()
+            || request.name.is_none()
         {
             return Err(Self::changed_remote());
         }
         let invite = parse_invite(&request.invite)?;
-        let remote = self
-            .redeem_checked(invite, request, Redemption::default(), Some(review))
-            .await?;
-        self.hooked(|hooks| hooks.redeemed(self, &remote));
-        Ok(remote)
+        let redeemer = self.clone();
+        Ok(async move {
+            let remote = redeemer
+                .redeem_checked(
+                    invite,
+                    request,
+                    Redemption {
+                        replacing: !review.verified.previous.is_empty(),
+                        ..Default::default()
+                    },
+                    Some(review),
+                    false,
+                )
+                .await?;
+            redeemer.hooked(|hooks| hooks.redeemed(&redeemer, &remote));
+            Ok(remote)
+        })
+    }
+
+    #[cfg(test)]
+    async fn redeem_review(
+        &self,
+        reference: Uuid,
+        request: RedeemInviteRequest,
+    ) -> Result<Remote, PairingFailure> {
+        self.accept_review(reference, request)?.await
     }
 
     pub async fn redeem_invite(
@@ -4294,6 +4327,25 @@ impl Redeemer {
         request: RedeemInviteRequest,
     ) -> std::result::Result<Remote, PairingFailure> {
         let invite = parse_invite(&request.invite)?;
+        // An explicit command-line redemption may replace the same machine.
+        // Hold it to the same checked snapshot as an interactive replacement.
+        if self.holds_remote_of(invite.server_pin) {
+            let review = self
+                .verify_invite(PrepareInviteRequest {
+                    invite: request.invite.clone(),
+                    ways: request.ways.clone(),
+                })
+                .await?;
+            let mut request = request;
+            if request.name.is_none() {
+                if let Err(e) = self.ensure_remote_name_free(&review.terms.hostname, None) {
+                    self.release_invite(review.reference);
+                    return Err(e);
+                }
+                request.name = Some(review.terms.hostname);
+            }
+            return self.accept_review(review.reference, request)?.await;
+        }
         let remote = self.redeem(invite, request).await?;
         self.hooked(|hooks| hooks.redeemed(self, &remote));
         Ok(remote)
@@ -4320,7 +4372,17 @@ impl Redeemer {
         request: RedeemInviteRequest,
         redemption: Redemption,
     ) -> std::result::Result<Remote, PairingFailure> {
-        self.redeem_checked(invite, request, redemption, None).await
+        self.redeem_checked(invite, request, redemption, None, false)
+            .await
+    }
+    pub async fn redeem_for_offer(
+        &self,
+        invite: ParsedInvite,
+        request: RedeemInviteRequest,
+        redemption: Redemption,
+    ) -> Result<Remote, PairingFailure> {
+        self.redeem_checked(invite, request, redemption, None, true)
+            .await
     }
     async fn redeem_checked(
         &self,
@@ -4328,6 +4390,7 @@ impl Redeemer {
         request: RedeemInviteRequest,
         redemption: Redemption,
         review: Option<PrivateReview>,
+        for_offer: bool,
     ) -> Result<Remote, PairingFailure> {
         let policy = self.timings.direct_address_policy;
         let offered = policy.sanitize_ways(&invite.ways);
@@ -4441,12 +4504,13 @@ impl Redeemer {
             made_offer.reviewed = false;
         }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
-        if let Some(review) = review {
-            let terms = review.verified.terms;
+        if let Some(review) = &review {
+            let terms = &review.verified.terms;
             if review.expires <= tokio::time::Instant::now()
                 || review.epoch != epoch
                 || epoch != self.identity_epoch()
-                || self.holds_remote_of(invite.server_pin)
+                || terms.hostname != enrolled.hostname
+                || terms.existing_local_share != existing_sharing.as_ref().map(|ns| ns.local_share)
                 || self.offers_made_to(invite.server_pin) != review.offers
                 || terms.grant.grant() != grant
                 || terms.supports_network_sharing_review != supports_review
@@ -4495,11 +4559,13 @@ impl Redeemer {
             fingerprint: invite.server_pin.to_hex(),
             ways,
             status: RemoteStatus::Available,
-            icon: None,
+            icon: review
+                .as_ref()
+                .and_then(|v| v.verified.previous.first()?.icon.clone()),
             capabilities: None,
             posture_ceiling: None,
             identity: Some(saved_identity_details(&prepared_identity)),
-            network_sharing: network_sharing.clone(),
+            network_sharing,
         };
         remote.hear_grant(grant);
         // Stored ahead of the commit, marked uncommitted, so in-flight
@@ -4510,6 +4576,19 @@ impl Redeemer {
         // startup `drop_uncommitted` discards it cleanly (ADR-0066 as amended
         // by #1171).
         let offer_id = offer.as_ref().map(|offer| offer.id);
+        struct ReverseCommit<'a>(&'a StdMutex<HashSet<Uuid>>, Uuid);
+        impl Drop for ReverseCommit<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _reverse = for_offer.then(|| {
+            self.reverse_commits
+                .lock()
+                .unwrap()
+                .insert(remote.edit_revision);
+            ReverseCommit(&self.reverse_commits, remote.edit_revision)
+        });
         let generation = self.persist_remote(
             &remote,
             invite.server_pin,
@@ -4517,6 +4596,7 @@ impl Redeemer {
             replaced,
             epoch,
             initial_direct_ways,
+            review.as_ref(),
         )?;
 
         let send_share = redeemer_reviewed || reviewed_sharing == Some(false);
@@ -4549,49 +4629,32 @@ impl Redeemer {
             Ok(enrolled) => enrolled,
             Err(error) => {
                 self.rollback_remote(generation);
+                if error.code == SessionErrorCode::PairingOutcomeUnknown
+                    && let Some(old) = review.as_ref().and_then(|v| v.verified.previous.first())
+                {
+                    // Standing is useful, but cannot establish this attempt's outcome.
+                    let redeemer = self.clone();
+                    let name = old.name.clone();
+                    tokio::spawn(async move {
+                        let _ = redeemer.probe_remote(&name).await;
+                    });
+                }
                 return Err(error);
             }
         };
-        let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
-        remote.hear_grant(grant.clone());
-        let saved_identity = Some(saved_identity_details(&committed_identity));
-        remote.identity = saved_identity;
-        // The Pairing is made: whatever its records say from here on, it
-        // stands, and is answered as made — unless the key it was made under
-        // was given up meanwhile, which took its record with it.
-        let replaced = self.committed(generation, replaced, epoch, grant, saved_identity)?;
-        let committed_ns = (enrolled.protocol_version >= NETWORK_SHARING_SINCE)
-            .then_some(enrolled.network_sharing)
-            .flatten();
-        let _ = self.change_remotes(|remotes| {
-            for stored in remotes.iter_mut().filter(|stored| {
-                !stored.uncommitted
-                    && stored.server_pin == invite.server_pin
-                    && stored.remote.status != RemoteStatus::Revoked
-            }) {
-                let mut updated = if stored.generation == generation {
-                    network_sharing.clone()
-                } else {
-                    apply_redemption_sharing(
-                        Some(stored.remote.network_sharing.clone()),
-                        reviewed_sharing,
-                        enrolled.protocol_version,
-                    )
-                };
-                if let Some(ns) = committed_ns {
-                    updated.apply_remote_choice(ns.serving_share, ns.serving_seq);
-                    updated.apply_ack(ns.ack_peer_seq);
-                }
-                stored.remote.network_sharing = updated;
-            }
-            Ok(())
-        });
-        if let Some(ns) = committed_ns {
+        // Install the exact confirmed grant, identity and sharing agreement
+        // together. A failed write must leave all three available for retry.
+        remote.hear_grant(enrolled.grant.grant_spoken_at(enrolled.protocol_version));
+        remote.identity = Some(saved_identity_details(&committed_identity));
+        if enrolled.protocol_version >= NETWORK_SHARING_SINCE
+            && let Some(ns) = enrolled.network_sharing
+        {
             remote
                 .network_sharing
                 .apply_remote_choice(ns.serving_share, ns.serving_seq);
             remote.network_sharing.apply_ack(ns.ack_peer_seq);
         }
+        let replaced = self.committed(generation, invite.server_pin, epoch, &remote, for_offer)?;
         let committed_stored = self
             .remotes
             .read()
@@ -4605,7 +4668,9 @@ impl Redeemer {
             let seq = self.next_discovery_update_seq();
             let _ = self.apply_staged_commit_discovery(&committed_stored, epoch, seq, &enrolled);
         }
-        self.keep_only_offer(invite.server_pin, offer_id);
+        if !for_offer {
+            self.keep_only_offer(invite.server_pin, offer_id);
+        }
         for replaced in &replaced {
             self.forget_client(&replaced.remote.name);
             self.forget_pairing_epochs(replaced);
@@ -5204,7 +5269,17 @@ impl Redeemer {
         if fingerprint.is_some_and(|pin| pin != remote.remote.fingerprint) {
             return Err(Self::changed_remote());
         }
-        let _withdrawing = Withdrawing::begin(self, &remote);
+        let _withdrawing = {
+            let _guard = self.changing();
+            if self
+                .records()
+                .iter()
+                .any(|r| r.uncommitted && r.server_pin == remote.server_pin)
+            {
+                return Err(Self::changed_remote());
+            }
+            Withdrawing::begin(self, &remote)
+        };
         let acknowledged = self.ask_remote_to_withdraw(&remote).await;
         self.delete_pairing(name, Some(PairingKey::of(&remote)))?;
         if acknowledged {
@@ -5561,6 +5636,15 @@ impl Redeemer {
             return self.stored_remote(name).map(|_| ());
         }
         let ((), changed) = self.persist_remotes(|remotes| {
+            if remotes.iter().any(|r| {
+                r.uncommitted
+                    && (r.remote.name == name
+                        || remotes
+                            .iter()
+                            .any(|old| old.remote.name == name && old.server_pin == r.server_pin))
+            }) {
+                return Err(Self::changed_remote());
+            }
             if name != new_name && remotes.iter().any(|stored| stored.remote.name == new_name) {
                 return Err(remote_name_conflict(new_name));
             }
@@ -5815,7 +5899,7 @@ impl Redeemer {
         if changed == before {
             return Ok((answer, false));
         }
-        write_private_json(&self.data_dir.join(REMOTES_FILE), &changed)
+        self.write_records(&changed)
             .map_err(internal_pairing_failure)?;
         *self
             .remotes
@@ -5840,7 +5924,8 @@ impl Redeemer {
             .write()
             .expect("Remote record lock is not poisoned")
             .clone_from(&changed);
-        if let Err(error) = write_private_json(&self.data_dir.join(REMOTES_FILE), &changed) {
+        if let Err(error) = self.write_records(&changed) {
+            self.records_dirty.store(true, Ordering::Release);
             tracing::warn!(
                 "the Remotes' records changed but could not be stored; the next change stores \
                  them: {error:#}"
@@ -6990,9 +7075,44 @@ impl Redeemer {
         Ok(http::Response::from_parts(parts, RemoteBody::whole(body)))
     }
 
-    /// Stores `remote`, paired under `server_pin`, as uncommitted, beside
-    /// any Remote of the pin `replaced`, which may hold its name until the
-    /// commit lands: the generation it is stored under.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_confirmed_writes(&self, fail: bool) {
+        self.fail_confirmed_writes.store(fail, Ordering::Release);
+    }
+
+    pub fn records_dirty(&self) -> bool {
+        self.records_dirty.load(Ordering::Acquire)
+    }
+
+    fn write_records(&self, records: &[StoredRemote]) -> anyhow::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.fail_confirmed_writes.load(Ordering::Acquire)
+            && records.iter().all(|r| !r.uncommitted)
+        {
+            anyhow::bail!("Injected confirmed record failure");
+        }
+        write_private_json(&self.data_dir.join(REMOTES_FILE), &records)?;
+        self.records_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Flush the current records under the writer lock. Never restore a
+    /// removed or superseded pairing from an operation result.
+    pub fn save_confirmed_remote(&self, remote: &Remote) -> Result<(), PairingFailure> {
+        let _guard = self.changing();
+        let records = self.records();
+        if !records.iter().any(|r| {
+            !r.uncommitted
+                && r.remote.edit_revision == remote.edit_revision
+                && r.remote.fingerprint == remote.fingerprint
+        }) {
+            return Err(Self::changed_remote());
+        }
+        self.write_records(&records)
+            .map_err(internal_pairing_failure)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn persist_remote(
         &self,
         remote: &Remote,
@@ -7001,10 +7121,29 @@ impl Redeemer {
         replaced: Option<Fingerprint>,
         epoch: u64,
         direct_ways: StoredDirectWays,
+        review: Option<&PrivateReview>,
     ) -> std::result::Result<u64, PairingFailure> {
         let generation = self.change_remotes(|remotes| {
             if self.identity_epoch.load(Ordering::Acquire) != epoch {
                 return Err(identity_given_up());
+            }
+            let reverse = self.reverse_commits.lock().unwrap();
+            let matching = || {
+                remotes.iter().filter(|r| {
+                    r.server_pin == server_pin
+                        && !(r.uncommitted
+                            && !reverse.contains(&remote.edit_revision)
+                            && reverse.contains(&r.remote.edit_revision))
+                })
+            };
+            if matching().any(|r| r.uncommitted || replaced.is_none() || self.is_withdrawing(r))
+                || review.is_some_and(|v| {
+                    v.expires <= tokio::time::Instant::now()
+                        || !matching().map(|r| &r.remote).eq(&v.verified.previous)
+                        || !matching().filter_map(|r| r.offer.as_ref()).eq(&v.offers)
+                })
+            {
+                return Err(Self::changed_remote());
             }
             if remotes
                 .iter()
@@ -7028,16 +7167,15 @@ impl Redeemer {
         Ok(generation)
     }
 
-    /// Marks the Remote stored under `generation` committed, this Server
-    /// holding `grant` there, and drops every other Remote of the pin
-    /// `replaced`, where it is given: what was dropped.
+    /// Publish a single confirmed remote. A manual pairing takes precedence
+    /// over an in-flight offer for the same identity.
     fn committed(
         &self,
         generation: u64,
-        replaced: Option<Fingerprint>,
+        pin: Fingerprint,
         epoch: u64,
-        grant: Option<PeerGrant>,
-        saved_identity: Option<SavedIdentityDetails>,
+        confirmed: &Remote,
+        for_offer: bool,
     ) -> std::result::Result<Vec<StoredRemote>, PairingFailure> {
         let mut dropped = Vec::new();
         let mut given_up = false;
@@ -7048,9 +7186,14 @@ impl Redeemer {
                 given_up = true;
                 return;
             }
+            // A manual commit that already won removed our provisional
+            // record. Never remove its replacement on a delayed reply.
+            if !remotes.iter().any(|r| r.generation == generation) {
+                return;
+            }
             remotes.retain(|known| {
-                let kept = known.generation == generation || Some(known.server_pin) != replaced;
-                if !kept {
+                let kept = for_offer || known.generation == generation || known.server_pin != pin;
+                if !kept && !known.uncommitted {
                     dropped.push(known.clone());
                 }
                 kept
@@ -7060,10 +7203,7 @@ impl Redeemer {
                 .find(|known| known.generation == generation)
             {
                 made.uncommitted = false;
-                made.remote.hear_grant(grant);
-                if saved_identity.is_some() {
-                    made.remote.identity = saved_identity;
-                }
+                made.remote.clone_from(confirmed);
             }
         });
         if given_up {

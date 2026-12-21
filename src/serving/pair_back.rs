@@ -1577,7 +1577,7 @@ impl PairBack {
         self.start_afresh(id);
         let redeemed = tokio::time::timeout(
             self.invite_ttl,
-            redeemer.redeem_as(
+            redeemer.redeem_for_offer(
                 parsed,
                 RedeemInviteRequest {
                     invite,

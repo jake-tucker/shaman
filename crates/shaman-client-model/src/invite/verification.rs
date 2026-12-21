@@ -277,3 +277,126 @@ pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
     }
     lines
 }
+
+#[derive(Clone, Debug, Default)]
+pub struct PairingProgress {
+    pending: Option<Uuid>,
+    retry: Option<Uuid>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairCommand {
+    Confirm(Box<(Verified, shaman_protocol::RedeemInviteRequest)>),
+    Save(Uuid),
+}
+impl PartialEq for Verified {
+    fn eq(&self, other: &Self) -> bool {
+        self.review.reference == other.review.reference
+    }
+}
+impl Eq for Verified {}
+impl PairCommand {
+    pub fn reference(&self) -> Uuid {
+        match self {
+            Self::Confirm(input) => input.0.review.reference,
+            Self::Save(id) => *id,
+        }
+    }
+}
+pub const UNSAVED: &str = "Paired, but couldn't save this remote. Retry saving before restarting the local server or you may lose this remote.";
+pub const UNCERTAIN: &str = "Access may have changed. A working earlier pairing cannot confirm this attempt. Check access and use a fresh invite.";
+impl PairingProgress {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn needs_save(&self) -> bool {
+        self.retry.is_some()
+    }
+    pub fn retry(&mut self) -> Option<PairCommand> {
+        let id = self.retry.take()?;
+        self.pending = Some(id);
+        Some(PairCommand::Save(id))
+    }
+}
+impl ClientModel {
+    pub fn pair_label(&self) -> Option<&'static str> {
+        Some(if self.verified_invite()?.review.previous.is_empty() {
+            "Pair"
+        } else {
+            "Pair again"
+        })
+    }
+    pub fn confirm_pairing(
+        &mut self,
+        request: shaman_protocol::RedeemInviteRequest,
+    ) -> Option<PairCommand> {
+        if self.pairing.busy() || self.pairing.needs_save() {
+            return None;
+        }
+        let verified = self.verified_invite()?.clone();
+        self.pairing.pending = Some(verified.review.reference);
+        self.leave_verification();
+        Some(PairCommand::Confirm(Box::new((verified, request))))
+    }
+    pub fn show_pairing_progress(&mut self) {
+        self.close_invite();
+        self.invite_review = Some(Review::Completion(
+            "Closing lets accepted work finish.".into(),
+        ));
+    }
+    pub fn pair_draft(&mut self) -> Option<PairCommand> {
+        if self.invite_name_error().is_some() {
+            return None;
+        }
+        let Review::Ready {
+            invite,
+            preview,
+            name,
+            ..
+        } = self.invite_review()?
+        else {
+            return None;
+        };
+        let terms = &self.verified_invite()?.review.terms;
+        let mut request = shaman_protocol::RedeemInviteRequest::unreviewed(
+            invite.0.clone(),
+            Some(name.clone()),
+            preview.ways.clone(),
+            false,
+        );
+        request.network_sharing_reviewed = terms.supports_network_sharing_review;
+        request.network_sharing = Some(terms.initial_local_share);
+        request.acked_serving_share = terms.serving_share;
+        self.confirm_pairing(request)
+    }
+    pub fn finish_pairing(
+        &mut self,
+        id: Uuid,
+        outcome: Result<&shaman_protocol::InviteCompletion, impl std::fmt::Display>,
+    ) -> bool {
+        if self.pairing.pending != Some(id) {
+            return false;
+        }
+        self.pairing.pending = None;
+        let message = match outcome {
+            Ok(shaman_protocol::InviteCompletion::Saved(remote)) => format!(
+                "Paired with {}. Access: {}. Use another invite for access in the other direction.",
+                remote.name,
+                remote
+                    .grant()
+                    .as_ref()
+                    .map(rights)
+                    .unwrap_or_else(|| "unknown".into())
+            ),
+            Ok(shaman_protocol::InviteCompletion::RetrySaving(_)) => {
+                self.pairing.retry = Some(id);
+                UNSAVED.into()
+            }
+            Err(e) => e.to_string(),
+        };
+        if let Some(Review::Completion(text)) = &mut self.invite_review {
+            text.clone_from(&message);
+        }
+        self.say(message);
+        true
+    }
+}

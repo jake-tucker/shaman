@@ -289,6 +289,10 @@ pub enum RuntimeEvent {
     Wsl(shaman_client_model::wsl::WslAnswer),
     RemoteEdit(shaman_client_model::remote_edit::Answer),
     RelayEntries(shaman_client_model::relays::Answer),
+    PairingFinished(
+        uuid::Uuid,
+        Box<anyhow::Result<shaman_protocol::InviteCompletion>>,
+    ),
     InviteVerification(shaman_client_model::invite::VerificationAnswer),
     Identity(shaman_client_model::identity_step::IdentityAnswer),
     /// What one of the model's asks of a Forge came to.

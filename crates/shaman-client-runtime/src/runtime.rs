@@ -1596,6 +1596,52 @@ impl<C: Client> Runtime<C> {
                     let _ = arrivals.send(Arrival::Answer(RuntimeEvent::RelayEntries(answer)));
                 });
             }
+            RuntimeRequest::Pair(command) => {
+                let commands = self.managed.attached_administration(self.server_run);
+                let arrivals = self.arrivals.clone();
+                tokio::spawn(async move {
+                    use shaman_client_model::invite::{PairCommand, UNCERTAIN};
+                    let id = command.reference();
+                    let save = matches!(command, PairCommand::Save(_));
+                    let mut refusal = None;
+                    if let PairCommand::Confirm(input) = command {
+                        let (_lease, request) = *input;
+                        // A missing acceptance reply never authorises another POST to confirm.
+                        refusal = commands
+                            .accept_review(id, request)
+                            .await
+                            .err()
+                            .filter(|error| {
+                                error
+                                    .downcast_ref::<shaman_protocol::SessionError>()
+                                    .is_some()
+                            });
+                    }
+                    let result = if let Some(error) = refusal {
+                        Err(error)
+                    } else {
+                        commands.confirmation(id, save).await
+                    }
+                    .map_err(|e| {
+                        match e.downcast_ref::<shaman_protocol::SessionError>() {
+                            Some(err)
+                                if err.code
+                                    != shaman_protocol::SessionErrorCode::PairingOutcomeUnknown =>
+                            {
+                                e
+                            }
+                            _ => anyhow::Error::new(shaman_protocol::SessionError::new(
+                                shaman_protocol::SessionErrorCode::PairingOutcomeUnknown,
+                                UNCERTAIN,
+                            )),
+                        }
+                    });
+                    let _ = arrivals.send(Arrival::Answer(RuntimeEvent::PairingFinished(
+                        id,
+                        Box::new(result),
+                    )));
+                });
+            }
             RuntimeRequest::VerifyInvite(ask) => {
                 let ttl = self.timings.invite_review_ttl;
                 let commands = self.managed.attached_administration(self.server_run);

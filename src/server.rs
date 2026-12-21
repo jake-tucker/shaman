@@ -2186,6 +2186,7 @@ struct CachedConnectivityRevision {
 
 /// The parts of a running Server its routes reach.
 struct ServerParts {
+    confirmations: std::sync::Mutex<std::collections::HashMap<Uuid, Confirmation>>,
     remote_edits: std::sync::Mutex<
         std::collections::VecDeque<(crate::protocol::RemoteEdit, Result<(), String>)>,
     >,
@@ -3386,6 +3387,7 @@ async fn started(
         )),
         outlines_served: Arc::default(),
         invite_requests: Arc::default(),
+        confirmations: Default::default(),
         cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
         updates,
         forge,
@@ -4587,13 +4589,74 @@ async fn redeem_review(State(state): State<AppState>, request: Request) -> Respo
             Ok(v) => v,
             Err(e) => return e,
         };
-    match state
-        .serving
-        .redeemer()
-        .redeem_review(reference, request)
-        .await
+    // Claim synchronously so dropping the client's review lease can no
+    // longer release work we have accepted.
+    let work = match state.serving.redeemer().accept_review(reference, request) {
+        Ok(work) => work,
+        Err(error) => return own_pairing_error_response(&state, error),
+    };
+    // No await between recording acceptance and detaching the worker.
+    let (tx, rx) = tokio::sync::watch::channel(None);
     {
-        Ok(remote) => Json(remote).into_response(),
+        let mut operations = state.confirmations.lock().unwrap();
+        if operations.contains_key(&reference) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        operations.insert(reference, rx);
+    }
+    tokio::spawn(async move {
+        use crate::protocol::InviteCompletion;
+        let redeemer = state.serving.redeemer();
+        let outcome = work.await.map(|remote| {
+            if !redeemer.records_dirty() {
+                InviteCompletion::Saved(remote)
+            } else {
+                InviteCompletion::RetrySaving(remote)
+            }
+        });
+        tx.send_replace(Some(outcome));
+    });
+    Json(true).into_response()
+}
+
+type Confirmation = tokio::sync::watch::Receiver<
+    Option<Result<crate::protocol::InviteCompletion, crate::pairing::PairingFailure>>,
+>;
+
+async fn confirmation_status(State(state): State<AppState>, request: Request) -> Response {
+    read_confirmation(state, request, false).await
+}
+async fn save_confirmation(State(state): State<AppState>, request: Request) -> Response {
+    read_confirmation(state, request, true).await
+}
+async fn read_confirmation(state: AppState, request: Request, save: bool) -> Response {
+    use crate::protocol::InviteCompletion;
+    let id = match decode_session_command::<Uuid>(&state, request, "Pairing result").await {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let Some(mut result) = state.confirmations.lock().unwrap().get(&id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(answer) = result.wait_for(Option::is_some).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match answer.clone().unwrap() {
+        Ok(InviteCompletion::RetrySaving(remote)) if save => {
+            if state
+                .serving
+                .redeemer()
+                .save_confirmed_remote(&remote)
+                .is_err()
+            {
+                return Json(InviteCompletion::RetrySaving(remote)).into_response();
+            }
+            let saved = InviteCompletion::Saved(remote);
+            let (_, rx) = tokio::sync::watch::channel(Some(Ok(saved.clone())));
+            state.confirmations.lock().unwrap().insert(id, rx);
+            Json(saved).into_response()
+        }
+        Ok(done) => Json(done).into_response(),
         Err(e) => own_pairing_error_response(&state, e),
     }
 }
@@ -5419,6 +5482,8 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/pairing/invites/preview", preview_invite)
         .post("/v1/pairing/invites/verify", verify_invite)
         .post("/v1/pairing/invites/confirm", redeem_review)
+        .post("/v1/pairing/invites/status", confirmation_status)
+        .post("/v1/pairing/invites/save", save_confirmation)
         .post("/v1/pairing/invites/release", release_invite)
         .get("/v1/pairing/remotes", list_remotes)
         .post("/v1/pairing/remotes", redeem_invite)

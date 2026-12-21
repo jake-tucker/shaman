@@ -1210,7 +1210,13 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         };
         let option = state.pair_back_option();
         let keys = wrapped_lines(
-            &pair_back_keys(&details, &option),
+            &if state.model.pairing.needs_save() {
+                "Enter Retry saving / Esc close".into()
+            } else if state.model.pair_label() == Some("Pair again") {
+                pair_back_keys(&details, &option).replace("Enter pair", "Enter pair again")
+            } else {
+                pair_back_keys(&details, &option)
+            },
             content_width,
             theme.text.subdued,
         );

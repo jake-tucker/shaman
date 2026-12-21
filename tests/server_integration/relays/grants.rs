@@ -2254,15 +2254,42 @@ async fn pairing_review_prepare_cancel_and_commit_with_mutual_sharing() {
     abandoned.ways = preview.ways;
     assert!(
         admin
-            .redeem_review(first.reference, abandoned)
+            .accept_review(first.reference, abandoned)
             .await
             .is_err()
     );
+    assert!(admin.confirmation(first.reference, false).await.is_err());
     assert!(workstation.client.list_peers().await.unwrap().is_empty());
-    let remote = admin
-        .redeem_review(fresh.reference, confirmation)
-        .await
-        .expect("commit reviewed pairing");
+    let descriptor = laptop.server.as_ref().unwrap().descriptor();
+    // Discard the local reply without decoding even the acceptance bit.
+    drop(
+        crate::support::loopback_client()
+            .post(format!(
+                "{}/v1/pairing/invites/confirm",
+                descriptor.base_url
+            ))
+            .bearer_auth(&descriptor.token)
+            .json(&shaman::protocol::ConfirmInviteReview {
+                reference: fresh.reference,
+                request: confirmation.clone(),
+            })
+            .send()
+            .await
+            .unwrap(),
+    );
+    // Recover from the private ID alone, through another HTTP request.
+    let shaman::protocol::InviteCompletion::Saved(remote) =
+        admin.confirmation(fresh.reference, false).await.unwrap()
+    else {
+        panic!("expected durable pairing")
+    };
+    assert!(
+        admin
+            .accept_review(fresh.reference, confirmation)
+            .await
+            .is_err()
+    );
+    assert!(admin.confirmation(fresh.reference, false).await.is_ok());
     assert!(!admin.release_invite(fresh.reference).await.unwrap());
     assert!(remote.grant().unwrap().reads_network());
     assert!(remote.network_sharing.is_confirmed_shared(false));
@@ -3020,4 +3047,63 @@ async fn paused_terms_belong_only_to_one_enrolment_and_revision_alone_is_not_an_
         assert_ne!(current.grant_revision, prior.grant_revision);
     }
     servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn pairing_review_retry_saving_after_confirmation_is_local_and_survives_restart() {
+    use shaman::protocol::{InviteCompletion, PrepareInviteRequest, RedeemInviteRequest, Way};
+    let studio = start_serving_server("save-studio").await;
+    let mut desk = TestServer::start("save-desk").await;
+    let issued = studio
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            studio.serving_address(),
+        )]))
+        .await
+        .unwrap();
+    let admin = desk.client.administration();
+    let review = admin
+        .verify_invite(PrepareInviteRequest {
+            invite: issued.invite.clone(),
+            ways: vec![],
+        })
+        .await
+        .unwrap();
+    let id = review.reference;
+    let redeemer = desk
+        .server
+        .as_ref()
+        .unwrap()
+        .serving_transport_seam()
+        .redeemer();
+    redeemer.fail_confirmed_writes(true);
+    admin
+        .accept_review(
+            id,
+            RedeemInviteRequest::unreviewed(issued.invite, Some("studio".into()), vec![], false),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin.confirmation(id, false).await.unwrap(),
+        InviteCompletion::RetrySaving(_)
+    ));
+    assert_eq!(studio.client.list_peers().await.unwrap().len(), 1);
+    studio.shutdown().await;
+    redeemer.fail_confirmed_writes(false);
+    assert!(matches!(
+        admin.confirmation(id, true).await.unwrap(),
+        InviteCompletion::Saved(_)
+    ));
+    drop(redeemer);
+    desk.restart().await;
+    assert!(
+        desk.client
+            .administration()
+            .confirmation(id, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(desk.client.list_remotes().await.unwrap().len(), 1);
+    desk.shutdown().await;
 }

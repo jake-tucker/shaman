@@ -11030,35 +11030,33 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{}", e.message))
             .invite;
-        let parsed_replace = crate::pairing::parse_invite(&replace_invite)
+        let reviewed = peer_a
+            .redeemer()
+            .verify_invite(crate::protocol::PrepareInviteRequest {
+                invite: replace_invite.clone(),
+                ways: vec![],
+            })
+            .await
             .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(reviewed.previous.len(), 1);
         let replace_err = peer_a
             .redeemer()
-            .redeem_as(
-                parsed_replace,
-                RedeemInviteRequest {
-                    invite: String::new().into(),
-                    name: Some("studio".to_owned()),
-                    ways: Vec::new(),
-                    pair_back: true,
-                    network_sharing: None,
-                    network_sharing_reviewed: false,
-                    acked_serving_share: None,
-                    pair_back_grant: None,
-                    pair_back_network_sharing: None,
-                    pair_back_reviewed: false,
-                },
-                crate::pairing::Redemption {
-                    peer_name: Some("laptop".to_owned()),
-                    replacing: true,
-                    ..Default::default()
-                },
+            .accept_review(
+                reviewed.reference,
+                RedeemInviteRequest::unreviewed(
+                    replace_invite,
+                    Some("studio".into()),
+                    vec![],
+                    true,
+                ),
             )
+            .unwrap_or_else(|e| panic!("{}", e.message))
             .await
             .expect_err("lost replacement reply surfaces uncertainty");
         assert_eq!(replace_err.code, SessionErrorCode::PairingOutcomeUnknown);
         assert_eq!(commit_count.load(Ordering::Acquire), 1);
-        assert_eq!(health_count.load(Ordering::Acquire), 0);
+        // A standing check may now run, but even a healthy previous
+        // connection cannot turn this outcome into success.
         assert_eq!(
             peer_a
                 .redeemer()

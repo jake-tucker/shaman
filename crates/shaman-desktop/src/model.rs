@@ -589,6 +589,10 @@ impl Window {
                 self.relay_answer(answer, tx);
                 return Vec::new();
             }
+            RuntimeEvent::PairingFinished(id, result) => {
+                self.model.finish_pairing(id, result.as_ref().as_ref());
+                return Vec::new();
+            }
             RuntimeEvent::InviteVerification(answer) => {
                 self.model.receive_verification(answer);
                 return Vec::new();
