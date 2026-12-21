@@ -206,6 +206,7 @@ pub(crate) struct Window {
     /// pill was laid out, and whether Shaman was updated under the window.
     pub(crate) update: crate::update::UpdateView,
     /// What the window holds of the Windows WSL2 modal dialog beside the shared model's `WslFlow`.
+    pub(crate) invite_field: rune::TextEdit,
     pub(crate) wsl: crate::wsl::WslView,
     /// The surface Rune's focus was last synchronized to from the model's [`KeySurface`].
     pub(crate) synced_surface: Option<KeySurface>,
@@ -428,6 +429,7 @@ impl Window {
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
             update: crate::update::UpdateView::default(),
+            invite_field: rune::TextEdit::new(""),
             wsl: crate::wsl::WslView::default(),
             synced_surface: None,
             menu_bar: None,
@@ -472,6 +474,7 @@ impl Window {
             || self.dialogs.is_open()
             || self.settings.is_open()
             || self.onboarding.is_open()
+            || self.model.invite_review.is_some()
             || self.model.wsl().is_open()
             || self.viewer_open()
             || self.forge_media.lightbox_open()
@@ -720,6 +723,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.dialogs.is_open()
         || window.settings.is_open()
         || window.onboarding.is_open()
+        || window.model.invite_review.is_some()
         || window.model.wsl().is_open()
         || window.viewer_open()
         || window.forge_media.lightbox_open()
@@ -962,6 +966,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::update::sheet_view(window, &styles, version, &mut layer);
             crate::update::confirm_view(window, kit, &mut layer);
             crate::wsl::view(window, kit, &mut layer);
+            crate::invite::view(window, kit, &mut layer);
             restart::view(window, kit, &mut layer);
             reconnect::view(window, kit, &mut layer);
             // An apply stands over everything, the reconnect overlay its own recovery would stand among it.

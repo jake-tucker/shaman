@@ -193,6 +193,8 @@ impl Window {
     /// again of the next run's Server. An instance the start asked for and no Server
     /// answered is asked for no longer.
     pub(crate) fn end_run(&mut self) {
+        self.model.invite_review = None;
+        self.invite_field = rune::TextEdit::new("");
         self.replier = None;
         self.restart.clear();
         self.update.surface = crate::update::Surface::Closed;
@@ -1781,6 +1783,10 @@ impl Window {
     /// Sends the draft in view as a Prompt, or executes a Slash Command (such as `/models`, `/options`, `/posture`,
     /// `/compact`, or a TUI-only command answered on the composer line), as Return or Alt+Return asks.
     pub(crate) fn submit_tx(&mut self, delivery: PromptDelivery, tx: &mut Tx) {
+        if self.model.intercept_invite(self.model.draft_in_view()) {
+            self.present_invite();
+            return;
+        }
         let key = self.model.draft_in_view();
         let written = self.model.drafts().text(&key).to_owned();
         let platform = crate::chords::chord_platform(self.platform);

@@ -698,6 +698,13 @@ impl Window {
             return true;
         }
         if !content.text().is_empty() {
+            if self
+                .model
+                .review_paste(self.model.draft_in_view(), content.text())
+            {
+                self.present_invite();
+                return true;
+            }
             let normalized = normalize_pasted_text(content.text());
             if self.model.settings().composer.collapse_pastes && collapses(&normalized) {
                 self.insert_collapsed_paste(normalized);

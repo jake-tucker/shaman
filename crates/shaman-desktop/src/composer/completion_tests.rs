@@ -1607,7 +1607,9 @@ fn inline_invites_are_discarded_before_dispatch_and_recall() {
     typed(&mut rt, "/pair malformed-private-value");
     tap(&mut rt, Key::Enter);
     assert!(draft(&rt).is_empty());
-    assert!(text_of(&rt, "composer-line").contains("Open /pair"));
+    assert!(text_of(&rt, "invite-error").contains("Paste again"));
+    tap(&mut rt, Key::Escape);
+    assert!(rt.state.model.invite_review.is_none());
     tap(&mut rt, Key::Up);
     assert!(!draft(&rt).contains("malformed-private-value"));
     assert!(asked(&mut replies).is_empty());
@@ -1646,5 +1648,54 @@ fn managing_access_keeps_the_selected_draft_and_its_private_bindings() {
         assert_eq!(after.bindings(), &bindings);
         assert_eq!(after.expanded_text(), expanded);
         assert_eq!(rt.state.composer.selected(), "unsent");
+    }
+}
+
+#[test]
+fn offline_invite_scenes_copy_only_the_pin_and_dismiss() {
+    let (mut rt, _, recorded) = open_session(&session("Studio", 1, false), Platform::Windows);
+    let memory = rune::clipboard::memory();
+    rt.use_clipboard(&memory);
+    crate::testing::pose(&mut rt, "invite-error");
+    assert!(text_of(&rt, "invite-error").contains("Paste again"));
+    crate::testing::press(&mut rt, "invite-retry");
+    rt.paste(crate::invite::example());
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, "invite-pin"), "42".repeat(32));
+    tap(&mut rt, Key::Escape);
+    crate::testing::pose(&mut rt, "invite-review");
+    assert_eq!(text_of(&rt, "invite-pin"), "42".repeat(32));
+    crate::testing::press(&mut rt, "invite-connect.fingerprint.copy-0");
+    assert_eq!(recorded.copied.borrow().last(), Some(&"42".repeat(32)));
+    crate::testing::press(&mut rt, "invite-connect.address.move-down-0");
+    assert!(text_of(&rt, "invite-way-0").contains("relay.example.org"));
+    tap(&mut rt, Key::Escape);
+    assert!(rt.state.model.invite_review.is_none());
+}
+#[test]
+fn invite_pastes_preserve_work_and_make_no_requests() {
+    for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+        let memory = rune::clipboard::memory();
+        rt.use_clipboard(&memory);
+        typed(&mut rt, "unsent");
+        for input in [
+            crate::invite::example(),
+            format!("/pair {}{}", crate::invite::example(), " ".repeat(32768)),
+            "/pair shaman-v3-secret".into(),
+        ] {
+            rt.paste(&input);
+            settle(&mut rt);
+            if input.len() > 32768 {
+                assert!(text_of(&rt, "invite-error").contains("32 KiB"))
+            } else if input.ends_with("secret") {
+                assert!(text_of(&rt, "invite-error").contains("Update Shaman"))
+            } else {
+                assert_eq!(text_of(&rt, "invite-pin"), "42".repeat(32));
+            }
+            tap(&mut rt, Key::Escape);
+            assert_eq!(draft(&rt), "unsent");
+            assert!(asked(&mut replies).is_empty());
+        }
     }
 }
