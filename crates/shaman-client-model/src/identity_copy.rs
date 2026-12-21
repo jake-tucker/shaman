@@ -34,7 +34,7 @@ pub fn replacement_target(standing: &IdentityStanding) -> Option<String> {
     ) {
         return Some(
             if standing.release_build {
-                "using the strongest available hardware protection"
+                "using the strongest available protection (software only with your consent)"
             } else {
                 "in an owner-only software file"
             }

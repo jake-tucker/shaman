@@ -1553,3 +1553,116 @@ fn opening_overlays_with_absent_identity_is_passive_until_inviting_and_maps_ml_d
         ApplicationTransition::PrepareFirstUseIdentity(FirstUseTarget::Hybrid)
     );
 }
+
+fn saved_identity(key: &str) -> IdentityStanding {
+    let mut current = standing(software(SoftwareFallbackTier::System, true));
+    current.record = Some(LocalIdentityRecordState::Present {
+        kind: IdentityKindId::SoftwareMlDsa87,
+        storage: "In the login keychain".into(),
+        algorithm: "ML-DSA-87".into(),
+        fingerprint: key.repeat(64),
+        software_warning: None,
+    });
+    current.upgrade_offer = Some(shaman_protocol::IdentityUpgradeOffer {
+        current_fingerprint: key.repeat(64),
+        best_available: IdentityKindId::HardwareMlDsa87,
+        target_label: "in hardware".into(),
+        cli_command: String::new(),
+        dismissed: false,
+    });
+    current
+}
+
+fn unreadable() -> IdentityStanding {
+    let mut temporary = standing(IdentityBacking::None);
+    temporary.record = Some(LocalIdentityRecordState::Unreadable {
+        detail: "Store locked".into(),
+    });
+    temporary.review = None;
+    temporary
+}
+
+#[test]
+fn replacement_review_closes_on_equal_count_changes_and_ignores_the_old_reply() {
+    let mut current = saved_identity("a");
+    let mut app = serving_with(current.clone());
+    press(&mut app, KeyCode::Char('h'));
+    assert!(modal_prose(&app).contains("Upgrade identity"));
+    press(&mut app, KeyCode::Tab);
+    let (id, _) = acting(press(&mut app, KeyCode::Enter));
+    current.review = Some([9; 32]);
+    hear(&mut app, current);
+    assert!(!shown(&app).contains("Upgrade identity"));
+    press(&mut app, KeyCode::Char('h'));
+    assert_eq!(
+        acted(&mut app, id, Err("obsolete answer".into())),
+        ApplicationTransition::Continue
+    );
+    let fresh = modal_prose(&app);
+    assert!(
+        fresh.contains("Upgrade identity") && !fresh.contains("obsolete answer"),
+        "{fresh}"
+    );
+}
+
+#[test]
+fn only_a_replacement_discards_a_live_invite_and_offer() {
+    let mut app = super::support::access_application();
+    hear(&mut app, saved_identity("a"));
+    deliver_listener(&mut app, open_at(7777));
+    let request = begin_invite(&mut app);
+    app.handle_event(ApplicationEvent::ServingPrepared {
+        request,
+        settings: None,
+        candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+        addresses_unavailable: None,
+    })
+    .unwrap();
+    let ApplicationTransition::IssueInvite { request, .. } = press(&mut app, KeyCode::Enter) else {
+        panic!("issue invite")
+    };
+    app.handle_event(ApplicationEvent::InviteIssued {
+        request,
+        invite: IssuedInvite {
+            invite: "shaman-v1-example".to_owned().into(),
+            serial: 1,
+            ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+        },
+    })
+    .unwrap();
+    let mut offer = super::pairing_back::held("desk", None);
+    offer.notice = true;
+    super::pairing_back::offers(&mut app, vec![offer], vec![]);
+    hear(&mut app, unreadable());
+    assert!(shown(&app).contains("shaman-v1-example"), "{}", shown(&app));
+    hear(&mut app, saved_identity("b"));
+    assert!(!shown(&app).contains("shaman-v1-example"));
+    assert!(app.take_offer_notice_claims().is_empty());
+}
+
+#[test]
+fn only_a_replacement_drops_pending_login_instructions() {
+    let mut app = super::relays::login_for_identity_test();
+    hear(&mut app, saved_identity("a"));
+    hear(&mut app, unreadable());
+    assert!(shown(&app).contains("WDJB-MJHT"));
+    hear(&mut app, saved_identity("b"));
+    assert!(!shown(&app).contains("WDJB-MJHT"));
+}
+
+#[test]
+fn temporary_reads_preserve_peer_and_relay_removal_confirmations_but_replacement_ends_them() {
+    for mut app in [
+        super::paired_peers::opened(true, super::paired_peers::two_peers()),
+        super::relays::relay_for_identity_test(),
+    ] {
+        let mut current = saved_identity("a");
+        current.release_build = false;
+        hear(&mut app, current);
+        press(&mut app, KeyCode::Char('x'));
+        hear(&mut app, unreadable());
+        assert!(prose(&app).contains("x confirm removal"), "{}", prose(&app));
+        hear(&mut app, saved_identity("b"));
+        assert!(!prose(&app).contains("x confirm removal"));
+    }
+}

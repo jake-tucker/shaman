@@ -82,8 +82,7 @@ fn a_software_key_hardware_could_keep_raises_one_warning_pointing_at_serve() {
     assert_eq!(notice.severity, NoticeSeverity::Warning);
     assert_eq!(
         notice.text,
-        "This server's identity key is software-backed, and hardware security is available — \
-         run `shaman` and open /serve to move to hardware."
+        "This server's identity key is software-backed, and hardware security is available."
     );
 }
 
@@ -141,8 +140,7 @@ fn serving_blocked_at_startup_warns_until_it_clears() {
     assert_eq!(notice.severity, NoticeSeverity::Warning);
     assert_eq!(
         notice.text,
-        "Serving could not start because hardware identity is unavailable — run `shaman` and \
-         open /serve to resolve."
+        "Serving could not start because hardware identity is unavailable."
     );
 
     hear(&mut model, standing(IdentityBacking::None));
@@ -168,8 +166,7 @@ fn serving_blocked_at_startup_by_a_software_key_lost_for_good_says_it_is_lost() 
     assert_eq!(notice.kind, NoticeKind::IdentityStartupBlocked);
     assert_eq!(
         notice.text,
-        "Serving could not start because this server's identity key is lost — run `shaman` and \
-         open /serve to resolve."
+        "Serving could not start because this server's identity key is lost."
     );
     assert!(
         !notice.text.contains("hardware"),
@@ -194,8 +191,7 @@ fn a_key_refused_for_good_while_running_is_an_error_until_the_identity_is_replac
     assert_eq!(notice.severity, NoticeSeverity::Error);
     assert_eq!(
         notice.text,
-        "This server's hardware identity key can no longer sign — run `shaman` and open /serve \
-         to recover."
+        "This server's hardware identity key can no longer sign."
     );
 
     hear(&mut model, standing(IdentityBacking::None));

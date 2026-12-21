@@ -990,6 +990,12 @@ impl SettingsView {
         self.fleet_sharing.clear();
     }
 
+    pub(crate) fn clear_identity_confirmations(&mut self) {
+        self.peers.clear_transient();
+        self.fleet_sharing.clear();
+        self.identity.invalidate_review();
+    }
+
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
     pub(crate) fn clear_transient(&mut self) {
         self.switch = None;

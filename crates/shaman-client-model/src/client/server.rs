@@ -88,6 +88,7 @@ impl ClientModel {
             self.remotes.forget_own_fingerprint();
             self.peers_heard = false;
             self.identity_standing = None;
+            self.last_identity = None;
             self.replacement_review = None;
             self.replacement_request = None;
             self.serving_direct_addresses.clear();

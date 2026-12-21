@@ -885,6 +885,203 @@ mod tests {
         assert!(find(rt, DIALOG_KEY).is_none());
     }
 
+    fn working_identity(digit: &str) -> IdentityStanding {
+        standing_with(
+            LocalIdentityRecordState::Present {
+                kind: IdentityKindId::SoftwareMlDsa87,
+                storage: "In the login keychain".into(),
+                algorithm: "ML-DSA-87".into(),
+                fingerprint: digit.repeat(64),
+                software_warning: None,
+            },
+            None,
+        )
+    }
+    fn temporary_failure() -> IdentityStanding {
+        let mut reading = standing_with(
+            LocalIdentityRecordState::Unreadable {
+                detail: "Locked".into(),
+            },
+            None,
+        );
+        reading.review = None;
+        reading
+    }
+
+    #[test]
+    fn identity_change_ends_even_submitted_peer_and_relay_reviews_but_a_failed_read_keeps_them() {
+        use shaman_client_model::network_sharing::{FleetBulkAction, FleetPairingKey};
+        use shaman_protocol::{
+            InviteStanding, MadeOffer, PairBackOffers, PeerGrantPreset, SessionTimestamp,
+        };
+        let mut opened = opened();
+        let rt = &mut opened.rt;
+        let _replies = running(rt);
+        crate::testing::access_snapshot(rt);
+        crate::testing::pose(rt, "settings-relay-serving");
+        let route = rt.state.model.open().route().unwrap().clone();
+        land(
+            rt,
+            server(ManagedEvent::IdentityStanding(working_identity("a"))),
+        );
+        let peer = crate::fixtures::peer("Studio", "ab", PeerGrantPreset::Operate.grant());
+        land(rt, server(ManagedEvent::Peers(vec![peer.clone()])));
+        land(
+            rt,
+            server(ManagedEvent::InviteStanding(InviteStanding {
+                serial: 8,
+                ..Default::default()
+            })),
+        );
+        land(
+            rt,
+            server(ManagedEvent::PairBack(PairBackOffers {
+                made: vec![MadeOffer {
+                    id: uuid::Uuid::new_v4(),
+                    remote: "Studio".into(),
+                    made_at: SessionTimestamp::now(),
+                    withdrawn: false,
+                    held_up: None,
+                    grant: None,
+                    network_sharing: None,
+                }],
+                ..Default::default()
+            })),
+        );
+        rt.update(|w, tx| {
+            w.open_removal_of_peer(&peer.id, tx);
+            w.confirm_peer_removal(tx);
+            w.settings.peers.pose_edit(&peer, |_| {});
+            w.settings.peers.pose_sharing_review(peer.id.clone(), true);
+            w.settings.fleet_sharing.pose_bulk_review(
+                [FleetPairingKey::incoming(&peer.fingerprint)],
+                FleetBulkAction::EnableSharing,
+                true,
+            );
+        });
+        let check = |w: &Window, active: bool| {
+            let access = w.model.access_reading();
+            assert_eq!(access.invite.serial == 8, active);
+            assert_eq!(!access.offers.made.is_empty(), active);
+            assert_eq!(access.entries.serving_review.is_some(), active);
+            assert_eq!(w.settings.peers.removal.is_some(), active);
+            assert_eq!(w.settings.peers.edit().is_some(), active);
+            assert_eq!(w.settings.peers.has_input(), active);
+            assert_eq!(w.settings.fleet_sharing.has_input(), active);
+            assert_eq!(w.model.open().route(), Some(&route));
+        };
+        check(&rt.state, true);
+        land(
+            rt,
+            server(ManagedEvent::IdentityStanding(temporary_failure())),
+        );
+        check(&rt.state, true);
+        land(
+            rt,
+            server(ManagedEvent::IdentityStanding(working_identity("b"))),
+        );
+        check(&rt.state, false);
+    }
+
+    #[test]
+    fn replacement_clears_login_instructions_and_rejects_their_late_reply() {
+        use shaman_client_model::relays::{Answer, LoginAnswer, Outcome};
+        use shaman_protocol::{
+            RelayLogin, RelayLoginInstructions, RelayLoginOutcome, RelayLoginStanding,
+        };
+        let mut opened = opened();
+        let rt = &mut opened.rt;
+        let mut replies = running(rt);
+        crate::testing::access_snapshot(rt);
+        crate::testing::pose(rt, "settings-relays");
+        land(
+            rt,
+            server(ManagedEvent::IdentityStanding(working_identity("a"))),
+        );
+        let mut listing = rt.state.model.access_reading().relays.clone().unwrap();
+        let login = RelayLogin {
+            attempt: uuid::Uuid::new_v4(),
+            outcome: RelayLoginOutcome::Pending,
+            instructions: Some(RelayLoginInstructions {
+                verification_uri: "https://example.org/device".into(),
+                user_code: "SAMP-LE42".into(),
+            }),
+        };
+        listing.revision += 1;
+        let address = listing.relays[0].address.clone();
+        listing.relays[0].login = Some(login.clone());
+        land(rt, server(ManagedEvent::Relays(listing.public_progress())));
+        settled(rt);
+        let key = "relay-login-https://relay.example";
+        super::super::tests::scroll_list_to(rt, key);
+        press(rt, key);
+        let ticket = asked(&mut replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::RelayEntries(request)) => Some(request.ticket),
+                _ => None,
+            })
+            .unwrap();
+        let reply = Answer {
+            ticket,
+            outcome: Outcome::Login(Box::new(LoginAnswer {
+                address,
+                problem: None,
+                refreshed: Some(listing.public_progress()),
+                result: Ok(RelayLoginStanding::UnderWay { login }),
+            })),
+        };
+        crate::testing::hand(
+            rt,
+            shaman_client_runtime::RuntimeEvent::RelayEntries(reply.clone()),
+        );
+        land(
+            rt,
+            server(ManagedEvent::IdentityStanding(temporary_failure())),
+        );
+        settled(rt);
+        assert_eq!(text_of(rt, "relay-login-code"), "SAMP-LE42");
+        land(
+            rt,
+            server(ManagedEvent::IdentityStanding(working_identity("b"))),
+        );
+        crate::testing::hand(rt, shaman_client_runtime::RuntimeEvent::RelayEntries(reply));
+        settled(rt);
+        assert!(find(rt, "relay-login-code").is_none());
+        assert!(rt.state.model.access_reading().entries.display().is_none());
+    }
+
+    #[test]
+    fn late_rotation_cannot_finish_the_next_review() {
+        let mut opened = opened();
+        let rt = &mut opened.rt;
+        let mut replies = running(rt);
+        crate::testing::pose(rt, "settings-identity-recovery");
+        settled(rt);
+        press(rt, DIALOG_CONFIRM_KEY);
+        let request_id = asked(&mut replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Own(OwnRequest::RotateIdentity { request_id, .. }) => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        let mut changed = rt.state.model.identity_standing().unwrap().clone();
+        changed.review = Some([7; 32]);
+        land(rt, server(ManagedEvent::IdentityStanding(changed)));
+        rt.update(|w, tx| w.open_identity_upgrade_confirmation(tx));
+        hand_own(
+            rt,
+            OwnAnswer::IdentityRotated {
+                request_id,
+                result: Ok(()),
+            },
+        );
+        settled(rt);
+        assert!(find(rt, DIALOG_KEY).is_some());
+        assert!(!rt.state.model.replacement_pending());
+    }
+
     fn fresh_identity() -> (Opened, Replies) {
         let mut standing = standing_with(LocalIdentityRecordState::Absent, None);
         standing.blast_radius = Default::default();

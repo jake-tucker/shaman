@@ -608,7 +608,14 @@ impl IdentityAdmin {
         }
         let replacement = inner
             .identity
-            .make_replacement_with(strategy, software_store)
+            .make_replacement_with(
+                strategy,
+                software_store,
+                matches!(
+                    before.record,
+                    Some(LocalIdentityRecordState::Unusable { .. })
+                ),
+            )
             .await?;
         let warning = replacement.warning().map(str::to_owned);
         let live_rotation = usable
@@ -1558,7 +1565,15 @@ mod tests {
         /// administration run as a running Server's is where `running`, and
         /// as a data directory's no Server runs over otherwise.
         fn admin(&self, running: bool, release_build: bool) -> IdentityAdmin {
-            let identity = self.identity();
+            self.admin_with_identity(self.identity(), running, release_build)
+        }
+
+        fn admin_with_identity(
+            &self,
+            identity: IdentityKey,
+            running: bool,
+            release_build: bool,
+        ) -> IdentityAdmin {
             let serving = ServingController::for_tests(
                 self.path(),
                 identity.clone(),
@@ -1681,6 +1696,77 @@ mod tests {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         (listener, address)
+    }
+
+    #[tokio::test]
+    async fn reviewed_recovery_respects_release_software_consent_and_survives_a_dropped_reply() {
+        let fixture = Fixture::new();
+        let identity = IdentityKey::kept_in(
+            fixture.path(),
+            IdentityKeeping {
+                store: fixture.store.clone(),
+                backend: Arc::new(crate::serving::SoftwareOnlyIdentityBackend::new(
+                    fixture.store.clone(),
+                )),
+                selection: Selection::ReleaseBuild,
+                strategy: None,
+                channel: "test".into(),
+            },
+        );
+        let (_listener, way) = hanging();
+        let relay = "https://relay.example.com";
+        fixture.pair(way, relay);
+        fixture.settings.send_modify(|snapshot| {
+            snapshot.settings.serving.relays = vec![relay.to_owned()];
+            snapshot.settings.serving.port = 8787;
+            snapshot.pinned.insert(
+                protocol::settings::keys::SERVING_RELAYS.into(),
+                fixture.path().join("settings.jsonc"),
+            );
+        });
+        let saved = fixture.settings.borrow().clone();
+        let admin = fixture.admin_with_identity(identity, true, true);
+        let mut standing = admin.standing();
+        let initial = standing.borrow().clone();
+        assert!(initial.review.is_some());
+        assert!(
+            admin
+                .rotate_reviewed(initial.review, None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(admin.blast_radius(), initial.blast_radius);
+        admin
+            .allow_software(protocol::SoftwareFallbackTier::System, false)
+            .await
+            .unwrap();
+        let review = standing.borrow_and_update().review;
+        // The server owns accepted work, the waiting HTTP client owns only the reply.
+        let gate = admin.0.changing.lock().await;
+        let owner = admin.clone();
+        let (send, reply) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let answer = owner.rotate_reviewed(review, None, None).await.unwrap();
+            assert!(send.send(answer).is_err());
+        });
+        drop(reply);
+        drop(gate);
+        worker.await.unwrap();
+        assert!(matches!(
+            standing.borrow().record,
+            Some(LocalIdentityRecordState::Present {
+                kind: IdentityKindId::SoftwareMlDsa87,
+                ..
+            })
+        ));
+        assert_eq!(admin.blast_radius(), IdentityBlastRadius::default());
+        assert_eq!(fixture.read(RELAYS_FILE)[0]["address"], relay);
+        assert_eq!(fixture.read(RELAYS_FILE)[0]["serve_through"], true);
+        assert_eq!(
+            fixture.settings.borrow().settings.serving,
+            saved.settings.serving
+        );
+        assert_eq!(fixture.settings.borrow().pinned, saved.pinned);
     }
 
     #[tokio::test]

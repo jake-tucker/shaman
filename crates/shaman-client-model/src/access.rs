@@ -222,6 +222,15 @@ struct Check {
 }
 
 impl AccessFlow {
+    pub(crate) fn clear_on_identity_change(&mut self) {
+        self.entries.reset();
+        self.entries.notice = "Identity changed. Start a fresh login.".into();
+        self.editor.close();
+        self.offers = Default::default();
+        self.invite = Default::default();
+        self.interactive_busy = false;
+    }
+
     pub fn is_checking(&self, name: &str) -> bool {
         self.checking().any(|n| n == name)
     }

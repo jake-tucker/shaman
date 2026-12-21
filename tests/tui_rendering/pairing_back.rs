@@ -288,7 +288,7 @@ fn a_machine_that_reaches_this_one_already_is_not_offered_it() {
     assert!(!redeemed_offering(press(&mut application, KeyCode::Enter)));
 }
 
-fn held(peer: &str, answer: Option<OfferAcceptance>) -> HeldOffer {
+pub(super) fn held(peer: &str, answer: Option<OfferAcceptance>) -> HeldOffer {
     HeldOffer {
         id: OFFER,
         peer: peer.to_owned(),
@@ -303,7 +303,7 @@ fn held(peer: &str, answer: Option<OfferAcceptance>) -> HeldOffer {
     }
 }
 
-fn offers(application: &mut Application, held: Vec<HeldOffer>, made: Vec<MadeOffer>) {
+pub(super) fn offers(application: &mut Application, held: Vec<HeldOffer>, made: Vec<MadeOffer>) {
     pushed(
         application,
         ManagedEvent::PairBack(PairBackOffers {
