@@ -562,6 +562,7 @@ impl Application {
     fn switch_outlook_to_wsl_remote(&mut self, remote_name: String) -> ApplicationTransition {
         let outlook = Outlook::Remote(remote_name);
         self.state.close_wsl();
+        self.state.settings_panel.close();
         if *self.state.model.outlook() == outlook {
             return ApplicationTransition::Continue;
         }

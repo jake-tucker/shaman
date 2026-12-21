@@ -19,7 +19,7 @@ pub(crate) enum Destination {
         revision: uuid::Uuid,
     },
     Map(MapSelection),
-    Wsl,
+    Wsl(Option<String>),
 }
 
 impl SettingsView {
@@ -139,8 +139,8 @@ impl Window {
             Destination::Peer { id, .. } => self.edit_peer(&id, tx),
             Destination::Remote { name, .. } => self.open_remote_edit(&name, tx),
             Destination::Map(selection) => self.open_network_map_with(selection, true, tx),
-            Destination::Wsl => {
-                self.open_wsl_dialog(tx);
+            Destination::Wsl(opener) => {
+                self.open_wsl_from(opener, tx);
             }
         }
     }

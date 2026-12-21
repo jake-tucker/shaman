@@ -5689,7 +5689,7 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
                 &rows,
                 provider,
                 panel.lists_providers(),
-                panel.keys() == PanelKeys::RemoteAccess,
+                (panel.keys() == PanelKeys::RemoteAccess).then_some(state.platform),
                 panel.software_update_focused(inventory),
                 content_width,
             ),
@@ -5828,7 +5828,7 @@ fn settings_footer(
     rows: &[SettingRow],
     provider: Option<&ProviderFocus>,
     lists_providers: bool,
-    remote_access: bool,
+    remote_access: Option<shaman_client_model::chord::Platform>,
     software_update: bool,
     width: usize,
 ) -> String {
@@ -5896,8 +5896,11 @@ fn settings_footer(
             "Esc close"
         }
     };
-    if remote_access {
+    if let Some(platform) = remote_access {
         hints.insert(0, Cow::Borrowed("p peers and identity"));
+        if platform == shaman_client_model::chord::Platform::Windows {
+            hints.insert(1, Cow::Borrowed("w WSL"));
+        }
     }
     hints.push(Cow::Borrowed(way_out));
     while hints.len() > 1 && hints.join(SETTINGS_HINT_GAP).width() > width {

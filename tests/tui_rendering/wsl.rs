@@ -85,6 +85,30 @@ fn screen(application: &Application) -> String {
 }
 
 #[test]
+fn wsl_from_remote_access_is_windows_only_and_escape_returns_to_settings() {
+    let dir = workspace_dir();
+    for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
+        let mut app = connected_application(dir.path()).with_platform(platform);
+        app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::RemoteAccessOpen,
+        )))
+        .unwrap();
+        let _ = app.take_wsl_asks();
+        let windows = platform == Platform::Windows;
+        let settings = screen(&app);
+        assert_eq!(settings.contains("w WSL"), windows, "{settings}");
+        press(&mut app, KeyCode::Char('w'));
+        if windows {
+            assert_eq!(app.take_wsl_asks(), vec![WslAsk::Read { refresh: true }]);
+            press(&mut app, KeyCode::Esc);
+        } else {
+            assert!(app.take_wsl_asks().is_empty());
+        }
+        assert!(screen(&app).contains("p peers and identity"));
+    }
+}
+
+#[test]
 fn wsl_command_opens_overlay_on_windows_and_shows_host_states_and_one_click_setup() {
     let dir = workspace_dir();
     let mut app = connected_application(dir.path()).with_platform(Platform::Windows);

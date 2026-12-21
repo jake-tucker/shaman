@@ -381,11 +381,10 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             .on_select_tx(Window::manage_from_sidebar),
     );
     if window.platform == crate::platform::Platform::Windows {
-        let wsl_label = window.model.wsl().menu_label();
+        let wsl_label = window.model.wsl().entry_label();
         menu = menu.item(MenuItem::new(wsl_label).key(OUTLOOK_WSL_KEY).on_select_tx(
             |window: &mut Window, tx: &mut Tx| {
-                window.leave_look_into();
-                let _ = window.open_wsl_dialog(tx);
+                let _ = window.run_command(SemanticCommandId::WslOpen, tx);
             },
         ));
     }

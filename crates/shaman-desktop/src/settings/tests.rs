@@ -957,6 +957,54 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
 }
 
 #[test]
+fn wsl_from_general_returns_to_the_selected_control() {
+    let (mut rt, _replies) = attached_window(Platform::Windows);
+    rt.update(|window, tx| window.open_settings(tx));
+    settled(&mut rt);
+    let previous = focused(&rt).unwrap();
+    assert!(find(&rt, WSL_KEY).is_none());
+    rt.update(|window, tx| assert!(window.run_command(SemanticCommandId::WslOpen, tx)));
+    settled(&mut rt);
+    assert!(rt.state.model.wsl().is_open());
+    send_key(&mut rt, Key::Escape, BARE);
+    settled(&mut rt);
+    assert_eq!(focused(&rt), Some(previous));
+
+    // The WSL button exists here but was not the launcher.
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
+    settled(&mut rt);
+    let previous = focused(&rt).unwrap();
+    assert_ne!(previous, WSL_KEY);
+    rt.update(|window, tx| assert!(window.run_command(SemanticCommandId::WslOpen, tx)));
+    settled(&mut rt);
+    assert!(rt.state.model.wsl().is_open());
+    send_key(&mut rt, Key::Escape, BARE);
+    settled(&mut rt);
+    assert_eq!(focused(&rt), Some(previous));
+}
+
+#[test]
+fn switching_to_a_distribution_retires_the_settings_editor_and_opener() {
+    let (mut rt, _replies) = attached_window(Platform::Windows);
+    crate::testing::pose(&mut rt, "settings-remote-edit");
+    rt.update(|window, tx| {
+        window.platform = Platform::Windows;
+        window.settings.access_opener = Some(AccessOpener::Sidebar);
+        assert!(window.model.access_reading().editor.draft().is_some());
+        assert!(window.open_wsl_dialog(tx));
+    });
+    settled(&mut rt);
+    assert!(rt.state.model.wsl().is_open());
+    rt.update(|window, tx| window.wsl_switch_outlook("studio".to_owned(), tx));
+    settled(&mut rt);
+    assert!(!rt.state.settings.is_open());
+    assert!(!rt.state.model.wsl().is_open());
+    assert!(rt.state.settings.access_opener.is_none());
+    assert!(rt.state.settings.remote_name.text.is_empty());
+    assert!(rt.state.model.access_reading().editor.draft().is_none());
+}
+
+#[test]
 fn remote_access_keeps_the_remote_session_and_selected_draft() {
     for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
         for configured in [false, true] {

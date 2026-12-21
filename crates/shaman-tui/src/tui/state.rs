@@ -15816,6 +15816,7 @@ impl Application {
                     return command_for_settings_panel_event(
                         event,
                         self.state.settings_panel.keys(),
+                        self.state.platform,
                         self.state.settings_panel.lists_providers(),
                         self.state
                             .settings_panel
