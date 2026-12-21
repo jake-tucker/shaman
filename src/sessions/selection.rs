@@ -14,7 +14,7 @@ use crate::protocol::{
 use super::{
     SessionRecord, SessionStore,
     posture::{Asker, PastCeiling, PeerSelection},
-    prompts::{PromptOrigin, PromptOwner},
+    prompts::{PromptAuthorHash, PromptOrigin, PromptOwner, PromptPayloadHash},
     settlement::{OpenInterventions, TrailingCommandOutput, settle_in_flight_changes},
 };
 
@@ -343,13 +343,13 @@ impl SessionStore {
             restored.id,
             PromptOwner {
                 session_id,
-                text: restored.text,
-                references: restored.references,
-                skill_invocations: restored.skill_invocations,
-                attachments: restored.attachments,
-                agent_selection: None,
-                approval_posture: None,
-                author: restored.author,
+                payload: PromptPayloadHash::of(
+                    &restored.text,
+                    &restored.references,
+                    &restored.skill_invocations,
+                    &restored.attachments,
+                ),
+                author: restored.author.as_ref().map(PromptAuthorHash::of),
                 origin: PromptOrigin::Admission(restored.delivery),
                 admitted_here: true,
             },

@@ -7,7 +7,7 @@ use std::{
 
 use super::{
     SessionLiveState, SessionRecord, SessionStore, SessionStoreState, SummaryMetadata,
-    prompts::{PromptOrigin, PromptOwner},
+    prompts::{PromptAuthorHash, PromptOrigin, PromptOwner, PromptPayloadHash},
 };
 use crate::{
     protocol::{
@@ -568,13 +568,13 @@ pub(super) fn restored_record(
     for prompt in &persisted.snapshot.prompts {
         prompts.entry(prompt.id).or_insert_with(|| PromptOwner {
             session_id: persisted.snapshot.session.id,
-            text: prompt.text.clone(),
-            references: prompt.references.clone(),
-            skill_invocations: prompt.skill_invocations.clone(),
-            attachments: prompt.attachments.clone(),
-            agent_selection: None,
-            approval_posture: None,
-            author: prompt.author.clone(),
+            payload: PromptPayloadHash::of(
+                &prompt.text,
+                &prompt.references,
+                &prompt.skill_invocations,
+                &prompt.attachments,
+            ),
+            author: prompt.author.as_ref().map(PromptAuthorHash::of),
             origin: PromptOrigin::Admission(prompt.delivery),
             admitted_here: false,
         });

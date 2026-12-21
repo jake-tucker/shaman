@@ -149,20 +149,133 @@ pub(crate) fn earliest_pending_prompt<'a>(
         .min_by_key(|prompt| prompt.admission_order)
 }
 
+/// Fixed-size cryptographic fingerprint of a Prompt's immutable request payload
+/// (`text`, canonical `references`, `skill_invocations`, and `attachments`),
+/// stored on [`PromptOwner`] so the server-wide Prompt index never retains
+/// cloned Prompt text or binding lists across uptime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PromptPayloadHash(blake3::Hash);
+
+impl PromptPayloadHash {
+    pub(super) fn of(
+        text: &str,
+        references: &[crate::protocol::ReferenceBinding],
+        skill_invocations: &[SkillInvocation],
+        attachments: &[AttachmentBinding],
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, text);
+        // Matches `crate::protocol::same_references`: only span and target URL
+        // are part of reference equality for Prompt retry matching.
+        hash_len(&mut hasher, references.len());
+        for reference in references {
+            hash_span(&mut hasher, reference.span);
+            hash_str(&mut hasher, &reference.target.url);
+        }
+        hash_len(&mut hasher, skill_invocations.len());
+        for invocation in skill_invocations {
+            let SkillInvocation {
+                skill_id,
+                name,
+                scope,
+                span,
+            } = invocation;
+            hash_str(&mut hasher, skill_id.as_str());
+            hash_str(&mut hasher, name);
+            hash_opt_str(&mut hasher, scope.as_deref());
+            hash_span(&mut hasher, *span);
+        }
+        hash_len(&mut hasher, attachments.len());
+        for attachment in attachments {
+            let AttachmentBinding {
+                attachment_id,
+                label,
+                span,
+            } = attachment;
+            hash_str(&mut hasher, attachment_id.as_str());
+            hash_str(&mut hasher, label);
+            hash_span(&mut hasher, *span);
+        }
+        Self(hasher.finalize())
+    }
+}
+
+/// Fixed-size cryptographic fingerprint of a Prompt's [`Author`], keeping
+/// [`PromptOwner`] free of cloned author strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PromptAuthorHash(blake3::Hash);
+
+impl PromptAuthorHash {
+    pub(super) fn of(author: &Author) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        match author {
+            Author::Sidekick { session_id, title } => {
+                hasher.update(&[0]);
+                hasher.update(session_id.as_uuid().as_bytes());
+                hash_str(&mut hasher, title);
+            }
+            Author::PeerSidekick {
+                peer,
+                fingerprint,
+                act,
+            } => {
+                hasher.update(&[1]);
+                hash_str(&mut hasher, peer);
+                hash_str(&mut hasher, fingerprint);
+                match act {
+                    Some(act_id) => {
+                        hasher.update(&[1]);
+                        hasher.update(act_id.as_uuid().as_bytes());
+                    }
+                    None => {
+                        hasher.update(&[0]);
+                    }
+                }
+            }
+            Author::Unknown => {
+                hasher.update(&[2]);
+            }
+        }
+        Self(hasher.finalize())
+    }
+}
+
+fn hash_len(hasher: &mut blake3::Hasher, len: usize) {
+    hasher.update(&(len as u64).to_le_bytes());
+}
+
+fn hash_str(hasher: &mut blake3::Hasher, value: &str) {
+    hash_len(hasher, value.len());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update(&[1]);
+            hash_str(hasher, value);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn hash_span(hasher: &mut blake3::Hasher, span: crate::protocol::TextSpan) {
+    let crate::protocol::TextSpan { start, end } = span;
+    hasher.update(&start.to_le_bytes());
+    hasher.update(&end.to_le_bytes());
+}
+
 /// The Session a Prompt belongs to, alongside everything a retry of the request
 /// that introduced it must match to be recognized as the same Prompt rather
 /// than a conflicting one.
 pub(super) struct PromptOwner {
     pub(super) session_id: SessionId,
-    pub(super) text: String,
-    pub(super) references: Vec<crate::protocol::ReferenceBinding>,
-    pub(super) skill_invocations: Vec<SkillInvocation>,
-    pub(super) attachments: Vec<AttachmentBinding>,
-    pub(super) agent_selection: Option<AgentSelection>,
-    pub(super) approval_posture: Option<ApprovalPosture>,
-    /// Who sent the Prompt on the user's behalf, which a retry must name
-    /// alike to be the same Prompt.
-    pub(super) author: Option<Author>,
+    pub(super) payload: PromptPayloadHash,
+    /// Fingerprint of who sent the Prompt on the user's behalf, which an
+    /// admission retry must name alike to be the same Prompt.
+    pub(super) author: Option<PromptAuthorHash>,
     pub(super) origin: PromptOrigin,
     /// Whether this process admitted the Prompt (rather than merely decoding it
     /// from storage on hydration). Admitted Prompt owners stay indexed across
@@ -171,11 +284,17 @@ pub(super) struct PromptOwner {
     pub(super) admitted_here: bool,
 }
 
+/// Creation-only request fields kept boxed inside [`PromptOrigin::SessionCreation`]
+/// so follow-up [`PromptOrigin::Admission`] entries carry zero heap allocations.
+pub(super) struct CreationOwner {
+    pub(super) requested_execution_directory: PathBuf,
+    pub(super) canonical_execution_directory: PathBuf,
+    pub(super) agent_selection: Option<AgentSelection>,
+    pub(super) approval_posture: Option<ApprovalPosture>,
+}
+
 pub(super) enum PromptOrigin {
-    SessionCreation {
-        requested_execution_directory: PathBuf,
-        canonical_execution_directory: PathBuf,
-    },
+    SessionCreation(Box<CreationOwner>),
     Admission(PromptDelivery),
 }
 
@@ -427,30 +546,32 @@ impl SessionStore {
             let Some(owner) = state.prompts.get(&request.prompt.id) else {
                 return Ok(None);
             };
-            if owner.text != request.prompt.text
-                || owner.skill_invocations != request.prompt.skill_invocations
-                || !crate::protocol::same_references(&owner.references, &request.prompt.references)
-                || owner.attachments != request.prompt.attachments
+            let payload = PromptPayloadHash::of(
+                &request.prompt.text,
+                &request.prompt.references,
+                &request.prompt.skill_invocations,
+                &request.prompt.attachments,
+            );
+            if owner.payload != payload
                 || request
                     .session_id
                     .is_some_and(|chosen| chosen != owner.session_id)
-                || matches!(retry, CreationRetry::Ordinary)
-                    && (owner.agent_selection != request.agent_selection
-                        || owner.approval_posture != request.approval_posture)
             {
                 return Err(CreateSessionError::PromptConflict);
             }
             match &owner.origin {
-                PromptOrigin::SessionCreation {
-                    requested_execution_directory,
-                    ..
-                } if requested_execution_directory == &request.execution_directory.path => {
-                    return Ok(Some(snapshot_for_owner(&state, owner)));
+                PromptOrigin::SessionCreation(creation) => {
+                    if matches!(retry, CreationRetry::Ordinary)
+                        && (creation.agent_selection != request.agent_selection
+                            || creation.approval_posture != request.approval_posture)
+                    {
+                        return Err(CreateSessionError::PromptConflict);
+                    }
+                    if creation.requested_execution_directory == request.execution_directory.path {
+                        return Ok(Some(snapshot_for_owner(&state, owner)));
+                    }
+                    creation.canonical_execution_directory.clone()
                 }
-                PromptOrigin::SessionCreation {
-                    canonical_execution_directory,
-                    ..
-                } => canonical_execution_directory.clone(),
                 PromptOrigin::Admission(_) if matches!(retry, CreationRetry::Prepared) => {
                     let record = state
                         .sessions
@@ -700,17 +821,19 @@ impl SessionStore {
             request.prompt.id,
             PromptOwner {
                 session_id,
-                text: request.prompt.text,
-                references: request.prompt.references,
-                skill_invocations: request.prompt.skill_invocations,
-                attachments: request.prompt.attachments,
-                agent_selection: request.agent_selection,
-                approval_posture: request.approval_posture,
-                author,
-                origin: PromptOrigin::SessionCreation {
+                payload: PromptPayloadHash::of(
+                    &request.prompt.text,
+                    &request.prompt.references,
+                    &request.prompt.skill_invocations,
+                    &request.prompt.attachments,
+                ),
+                author: author.as_ref().map(PromptAuthorHash::of),
+                origin: PromptOrigin::SessionCreation(Box::new(CreationOwner {
                     requested_execution_directory: request.execution_directory.path,
                     canonical_execution_directory: execution_path,
-                },
+                    agent_selection: request.agent_selection,
+                    approval_posture: request.approval_posture,
+                })),
                 admitted_here: true,
             },
         );
@@ -918,13 +1041,13 @@ impl SessionStore {
             request.prompt.id,
             PromptOwner {
                 session_id,
-                text: request.prompt.text,
-                references: request.prompt.references,
-                skill_invocations: request.prompt.skill_invocations,
-                attachments: request.prompt.attachments,
-                agent_selection: None,
-                approval_posture: None,
-                author,
+                payload: PromptPayloadHash::of(
+                    &request.prompt.text,
+                    &request.prompt.references,
+                    &request.prompt.skill_invocations,
+                    &request.prompt.attachments,
+                ),
+                author: author.as_ref().map(PromptAuthorHash::of),
                 origin: PromptOrigin::Admission(request.delivery),
                 admitted_here: true,
             },
@@ -1768,25 +1891,25 @@ fn snapshot_for_owner(state: &SessionStoreState, owner: &PromptOwner) -> Session
 
 impl PromptOwner {
     fn canonical_creation_directory(&self, request: &CreateSessionRequest) -> Option<PathBuf> {
-        if self.text != request.prompt.text
-            || self.skill_invocations != request.prompt.skill_invocations
-            || !crate::protocol::same_references(&self.references, &request.prompt.references)
-            || self.attachments != request.prompt.attachments
+        let PromptOrigin::SessionCreation(creation) = &self.origin else {
+            return None;
+        };
+        let payload = PromptPayloadHash::of(
+            &request.prompt.text,
+            &request.prompt.references,
+            &request.prompt.skill_invocations,
+            &request.prompt.attachments,
+        );
+        if self.payload != payload
             || request
                 .session_id
                 .is_some_and(|chosen| chosen != self.session_id)
-            || self.agent_selection != request.agent_selection
-            || self.approval_posture != request.approval_posture
+            || creation.agent_selection != request.agent_selection
+            || creation.approval_posture != request.approval_posture
         {
             return None;
         }
-        match &self.origin {
-            PromptOrigin::SessionCreation {
-                canonical_execution_directory,
-                ..
-            } => Some(canonical_execution_directory.clone()),
-            PromptOrigin::Admission(_) => None,
-        }
+        Some(creation.canonical_execution_directory.clone())
     }
 
     fn matches_canonical_creation(&self, request: &CreateSessionRequest, workspace: &Path) -> bool {
@@ -1801,11 +1924,14 @@ impl PromptOwner {
         author: Option<&Author>,
     ) -> bool {
         self.session_id == session_id
-            && self.text == request.prompt.text
-            && self.skill_invocations == request.prompt.skill_invocations
-            && crate::protocol::same_references(&self.references, &request.prompt.references)
-            && self.attachments == request.prompt.attachments
-            && self.author.as_ref() == author
+            && self.payload
+                == PromptPayloadHash::of(
+                    &request.prompt.text,
+                    &request.prompt.references,
+                    &request.prompt.skill_invocations,
+                    &request.prompt.attachments,
+                )
+            && self.author == author.map(PromptAuthorHash::of)
             && matches!(&self.origin, PromptOrigin::Admission(delivery) if *delivery == request.delivery)
     }
 }

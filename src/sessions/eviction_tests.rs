@@ -1901,3 +1901,162 @@ async fn brokered_event_logs_allocate_follower_channels_lazily_and_release_when_
     drop(held);
     writer.shutdown().await.unwrap();
 }
+
+/// Prompt owners hash prompt payloads instead of cloning prompt text,
+/// references, skill invocations, attachments, and authors onto the server-wide
+/// prompt index, keeping `PromptOwner` compact while preserving exact retry
+/// matching and conflict detection across eviction.
+#[tokio::test]
+async fn prompt_owners_stay_compact_without_retaining_prompt_payloads_and_preserve_retry_matching()
+{
+    let owner_size = std::mem::size_of::<super::prompts::PromptOwner>();
+    assert!(
+        owner_size <= 128,
+        "PromptOwner should stay compact (<= 128 bytes), got {owner_size} bytes"
+    );
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_repository, writer, store) = store(data_dir.path()).await;
+
+    let large_text = "x".repeat(64 * 1024);
+    let create_prompt_id = PromptId::new();
+    let mut target =
+        crate::protocol::ComposerReference::of_page("https://github.com/acme/repo/issues/1")
+            .unwrap();
+    target.title = Some("Original title".to_owned());
+    target.state = Some("open".to_owned());
+    let reference = crate::protocol::ReferenceBinding {
+        span: crate::protocol::TextSpan { start: 0, end: 4 },
+        target,
+    };
+    let create_request = CreateSessionRequest {
+        linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
+        session_id: None,
+        preparation_id: None,
+        agent_selection: None,
+        execution_directory: crate::protocol::ExecutionDirectory {
+            path: workspace.path().to_owned(),
+        },
+        prompt: InitialPrompt {
+            id: create_prompt_id,
+            text: large_text.clone(),
+            references: vec![reference.clone()],
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        approval_posture: None,
+    };
+    let StoreOutcome::Created(created) = store.create(create_request.clone()).unwrap() else {
+        panic!("fresh creation prompt creates a session");
+    };
+    let session_id = created.session.id;
+    let first_turn = store
+        .deliver_prompt(
+            session_id,
+            create_prompt_id,
+            None,
+            DeliveredTurnStatus::Active,
+        )
+        .unwrap()
+        .unwrap()
+        .turn_id;
+    settle(&store, session_id, first_turn);
+
+    // Same creation request matches, even when non-compared reference metadata
+    // (title/state) differs per `same_references`.
+    let mut equivalent_create = create_request.clone();
+    equivalent_create.prompt.references[0].target.title = Some("Different title".to_owned());
+    equivalent_create.prompt.references[0].target.state = None;
+    assert!(matches!(
+        store.create(equivalent_create).unwrap(),
+        StoreOutcome::Existing(snapshot) if snapshot.session.id == session_id
+    ));
+
+    // Changing text, reference URL, or reference span triggers PromptConflict.
+    let mut different_text = create_request.clone();
+    different_text.prompt.text.push('!');
+    assert!(matches!(
+        store.create(different_text),
+        Err(super::CreateSessionError::PromptConflict)
+    ));
+    let mut different_url = create_request.clone();
+    different_url.prompt.references[0].target.url =
+        "https://github.com/acme/repo/issues/2".to_owned();
+    assert!(matches!(
+        store.create(different_url),
+        Err(super::CreateSessionError::PromptConflict)
+    ));
+    let mut different_span = create_request.clone();
+    different_span.prompt.references[0].span.end = 5;
+    assert!(matches!(
+        store.create(different_span),
+        Err(super::CreateSessionError::PromptConflict)
+    ));
+
+    // Admission retry checks author as well as payload and delivery.
+    let admit_prompt_id = PromptId::new();
+    let author = crate::protocol::Author::Sidekick {
+        session_id: SessionId::new(),
+        title: "Sidekick A".to_owned(),
+    };
+    let admit_request = AdmitPromptRequest {
+        delivery: PromptDelivery::Queue,
+        prompt: InitialPrompt {
+            id: admit_prompt_id,
+            text: large_text,
+            references: vec![reference],
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+    };
+    let StoreOutcome::Created(_) = store
+        .admit(
+            session_id,
+            admit_request.clone(),
+            Vec::new(),
+            Some(author.clone()),
+        )
+        .unwrap()
+    else {
+        panic!("fresh admission prompt succeeds");
+    };
+    let second_turn = store
+        .deliver_prompt(
+            session_id,
+            admit_prompt_id,
+            None,
+            DeliveredTurnStatus::Active,
+        )
+        .unwrap()
+        .unwrap()
+        .turn_id;
+    settle(&store, session_id, second_turn);
+
+    // Evict and rehydrate: retries still match and author mismatches conflict.
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![session_id]
+    );
+    let _guard = store.hydrate_prompt_owner(admit_prompt_id).await.unwrap();
+    assert!(matches!(
+        store
+            .admit(session_id, admit_request.clone(), Vec::new(), Some(author))
+            .unwrap(),
+        StoreOutcome::Existing(admission) if admission.prompt.id == admit_prompt_id
+    ));
+    assert!(matches!(
+        store.admit(session_id, admit_request.clone(), Vec::new(), None),
+        Err(super::AdmitPromptError::PromptConflict)
+    ));
+    let other_author = crate::protocol::Author::Sidekick {
+        session_id: SessionId::new(),
+        title: "Sidekick B".to_owned(),
+    };
+    assert!(matches!(
+        store.admit(session_id, admit_request, Vec::new(), Some(other_author)),
+        Err(super::AdmitPromptError::PromptConflict)
+    ));
+    writer.shutdown().await.unwrap();
+}
