@@ -56,8 +56,8 @@
 //! no longer works and shows neither it nor its code, so nothing dead can be
 //! read off the screen or copied.
 //!
-//! The Invite shown can be drawn as a QR code for a phone to scan, on a key and
-//! only then, in place of the overlay (see [`crate::invite_qr`]). The code is
+//! The Invite shown can be drawn as a QR code for a phone to scan, on request
+//! or immediately after issuing for a phone, in place of the overlay (see [`crate::invite_qr`]). The code is
 //! taken down as the Invite ends: redeemed, the view closes on the overlay
 //! saying which Peer paired; ended any other way, the view says so instead.
 

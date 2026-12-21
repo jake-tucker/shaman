@@ -868,6 +868,7 @@ pub(super) fn command_for_serve_overlay_event(
                 Some(SemanticCommandId::ServeEditPeer)
             }
             (KeyCode::Char('o'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeTurnOff),
+            (KeyCode::Char('m'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeInvitePhone),
             (KeyCode::Char('i'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeIssueInvite),
             (KeyCode::Char('r'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeRegenerateInvite)

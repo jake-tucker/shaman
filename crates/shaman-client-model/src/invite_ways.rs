@@ -596,9 +596,10 @@ impl ClientModel {
         use crate::commands::SemanticCommandId as Id;
         match command {
             Id::ServeClose => self.cancel_invite_ways(),
-            Id::ServeIssueInvite
+            Id::ServeIssueInvite | Id::ServeInvitePhone
                 if self.access_reading().ready && self.access_reading().running == Some(true) =>
             {
+                self.choose_delivery(command);
                 self.begin_invite_ways()
             }
             Id::ServeNetworkDetails | Id::SettingsRowOpen if source == Some(Source::Network) => {
@@ -916,6 +917,8 @@ pub struct Issuance {
     saved: Option<SavedDraft>,
     reviewing: Option<u64>,
     attachment: Attachment,
+    phone: bool,
+    pub showing_qr: bool,
     pub grant: GrantDraft,
     pub expanded: bool,
     pub sharing: Option<bool>,
@@ -930,6 +933,8 @@ pub struct Issuance {
 impl Default for Issuance {
     fn default() -> Self {
         Self {
+            phone: false,
+            showing_qr: false,
             grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
             expanded: false,
             sharing: None,
@@ -1021,6 +1026,7 @@ impl Issuance {
         self.ended = Some((i.serial, reason));
         self.private = None;
         self.saved = None;
+        self.showing_qr = false;
         self.revealed = false;
         self.message = Some(
             match reason {
@@ -1049,6 +1055,13 @@ impl Issuance {
     }
 }
 impl ClientModel {
+    pub fn choose_delivery(&mut self, command: crate::commands::SemanticCommandId) {
+        self.cancel_invite_ways();
+        self.issuance.phone = command == crate::commands::SemanticCommandId::ServeInvitePhone;
+    }
+    pub fn show_invite_qr(&mut self, show: bool, now: SystemTime) {
+        self.issuance.showing_qr = show && self.private_invite(now).is_some();
+    }
     pub fn issuance(&self) -> &Issuance {
         &self.issuance
     }
@@ -1204,7 +1217,7 @@ impl ClientModel {
         }
         let request = self.invite_ways()?.request?;
         if &request != reviewed {
-            self.issuance.message = Some("The ways changed. Review them again.".into());
+            self.issuance.message = Some("The invite or ways changed. Review them again.".into());
             return None;
         }
         let id = uuid::Uuid::new_v4();
@@ -1258,7 +1271,9 @@ impl ClientModel {
             }));
         }
         self.issuance.saved = pending.draft;
+        let phone = self.issuance.phone;
         self.cancel_invite_ways();
+        self.issuance.showing_qr = phone;
         self.issuance.ended = None;
         self.issuance.private = Some(i);
         self.issuance.observe(&self.access_reading.invite);
@@ -1597,6 +1612,50 @@ mod tests {
         assert!(observer.private_invite(now).is_none());
         assert!(lifetime(issuer.private_invite(now).unwrap(), now).contains("10:00"));
         assert!(issuer.private_invite(expires_at).is_none());
+    }
+    #[test]
+    fn phone_replacement_requires_the_reviewed_serial_and_cancel_keeps_the_original() {
+        use crate::commands::SemanticCommandId as Id;
+        let mut m = model();
+        let now = SystemTime::UNIX_EPOCH;
+        let ways = vec![Way::Wsl { port: 1234 }];
+        m.prepare_invite_ways(ways.clone(), None, &[]);
+        m.invite_way_command(Id::ServeInvitePhone, None);
+        let initial = m.invite_ways().unwrap().request.unwrap();
+        let (id, _) = m.start_issuance(&initial, now).unwrap();
+        assert!(m.finish_issuance(
+            id,
+            Ok(IssuedInvite {
+                direct: vec![],
+                invite: "original".into(),
+                serial: 7,
+                ways,
+                expires_at: now + std::time::Duration::from_secs(60)
+            })
+        ));
+        assert!(m.issuance().showing_qr);
+        m.invite_way_command(Id::ServeInvitePhone, None);
+        assert!(!m.issuance().showing_qr);
+        let replacement = m.invite_ways().unwrap().request.unwrap();
+        assert_eq!(replacement.reviewed_invite, Some(7));
+        assert!(m.start_issuance(&initial, now).is_none());
+        m.invite_way_command(Id::ServeClose, None);
+        assert_eq!(m.private_invite(now).unwrap().serial, 7);
+        m.invite_way_command(Id::ServeInvitePhone, None);
+        event(
+            &mut m,
+            crate::events::ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                serial: 8,
+                state: shaman_protocol::InviteState::Standing,
+                ..Default::default()
+            }),
+        );
+        assert!(m.start_issuance(&replacement, now).is_none());
+        assert!(m.private_invite(now).is_none());
+        m.acknowledge_invite(now,Some(8));
+        let current = m.invite_ways().unwrap().request.unwrap();
+        assert_eq!(current.reviewed_invite, Some(8));
+        assert!(m.start_issuance(&current, now).is_some());
     }
     #[test]
     fn an_older_invite_ending_preserves_a_new_review_and_request() {

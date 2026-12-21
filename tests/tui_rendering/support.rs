@@ -380,6 +380,10 @@ pub fn deliver_listener(application: &mut Application, state: shaman::protocol::
 /// Opens `/serve` and begins an Invite there, answering the preparation the
 /// Server is asked for: the view it opens on asks for nothing.
 pub fn begin_invite(application: &mut Application) -> shaman::tui::ServeRequest {
+    begin_delivery(application, 'i')
+}
+
+pub fn begin_delivery(application: &mut Application, key: char) -> shaman::tui::ServeRequest {
     type_terminal_text(application, "/serve");
     let mut press = |code| {
         application
@@ -391,7 +395,7 @@ pub fn begin_invite(application: &mut Application) -> shaman::tui::ServeRequest 
         ApplicationTransition::Continue,
         "/serve opens on what stands, asking nothing of the server"
     );
-    let mut transition = press(KeyCode::Char('i'));
+    let mut transition = press(KeyCode::Char(key));
     if transition == ApplicationTransition::Continue {
         transition = press(KeyCode::Enter);
     }

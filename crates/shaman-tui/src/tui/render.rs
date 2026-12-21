@@ -2962,7 +2962,9 @@ fn render_invite_qr_code(
             return said(
                 frame,
                 None,
-                &format!("No QR code is drawn, as {why}. Copy the invite instead"),
+                &format!(
+                    "No QR code is drawn, as {why}. Copy the invite instead or press Esc then m to review fewer ways for a replacement"
+                ),
                 COPY_AND_BACK,
             );
         }
@@ -3033,7 +3035,7 @@ fn render_invite_qr_code(
     );
     let caption = format!(
         "{} · {COPY_AND_BACK}",
-        copy_status.unwrap_or("Scan it with Shaman on your phone")
+        copy_status.unwrap_or("Scan it with Shaman. Confirm on your phone")
     );
     frame.render_widget(
         Paragraph::new(

@@ -2371,7 +2371,6 @@ impl TuiState {
     /// asks for, which turns Serving on where it is off.
     fn begin_invite(&mut self) -> ServeRequest {
         let turns_serving_on = !self.settings().serving.enabled;
-        self.model.cancel_invite_ways();
         self.serve_overlay.begin_invite(turns_serving_on)
     }
 
@@ -6811,7 +6810,13 @@ impl Application {
                 let id = request.issuance_id();
                 if let Some(grant) = self.state.model.pending_grant(id).cloned() {
                     self.state.serve_overlay.show_invite(&invite, grant);
-                    self.state.model.finish_issuance(id, Ok(invite));
+                    if self.state.model.finish_issuance(id, Ok(invite))
+                        && self.state.model.issuance().showing_qr
+                    {
+                        self.state
+                            .serve_overlay
+                            .show_qr_code(self.state.invite_now(), &self.state.model);
+                    }
                     self.state
                         .serve_overlay
                         .reconcile_handoff(&self.state.model, self.state.invite_now());
@@ -12625,7 +12630,9 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ServeIssueInvite | SemanticCommandId::ServeRegenerateInvite => {
+            SemanticCommandId::ServeInvitePhone
+            | SemanticCommandId::ServeIssueInvite
+            | SemanticCommandId::ServeRegenerateInvite => {
                 if self.state.model.issuance().pending()
                     || self.serve_input_mode() != Some(ServeInputMode::Peers)
                 {
@@ -12640,6 +12647,7 @@ impl Application {
                 {
                     return Ok(ApplicationTransition::Continue);
                 }
+                self.state.model.choose_delivery(command);
                 Ok(self.start_serve_action(IdentityUse::Serve))
             }
             SemanticCommandId::ServeInviteGrant => {

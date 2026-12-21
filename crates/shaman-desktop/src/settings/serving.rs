@@ -968,11 +968,13 @@ impl Window {
     ) {
         if matches!(
             command,
-            super::SemanticCommandId::ServeIssueInvite | super::SemanticCommandId::ServeClose
+            super::SemanticCommandId::ServeInvitePhone
+                | super::SemanticCommandId::ServeIssueInvite
+                | super::SemanticCommandId::ServeClose
         ) {
             self.clear_invite_address();
             self.model.invite_way_command(command, None);
-            if command == Id::ServeIssueInvite {
+            if matches!(command, Id::ServeIssueInvite | Id::ServeInvitePhone) {
                 let now = self.invite_now();
                 self.model
                     .acknowledge_invite(now, self.model.live_serial(now));
@@ -1110,6 +1112,25 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .label(label)
                 .press_on_return(),
         );
+        if review.is_none() {
+            card = card.child(
+                Button::new("Invite a phone")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(
+                        window.model.issuance().pending()
+                            || !window.model.access_reading().ready
+                            || window.model.access_reading().running != Some(true),
+                    )
+                    .on_press(|w: &mut Window, tx: &mut Tx| {
+                        w.serving_command(SemanticCommandId::ServeInvitePhone, tx)
+                    })
+                    .build(kit)
+                    .key("invite-phone")
+                    .tab_index(super::MAIN_TAB_INDEX)
+                    .label("Invite a phone")
+                    .press_on_return(),
+            );
+        }
         card = handoff(card, window, kit);
         if let Some(review) = review {
             for Row {
@@ -1898,6 +1919,7 @@ enum InviteAction {
     Dismiss(u64, String),
     Copy(u64),
     Reveal(u64),
+    Qr(u64, bool),
 }
 impl InviteAction {
     fn command(&self) -> Id {
@@ -1909,6 +1931,8 @@ impl InviteAction {
             Self::Cancel(_) => Id::ServeEndInvite,
             Self::Copy(_) => Id::ServeCopyInvite,
             Self::Reveal(_) => Id::ServeRevealInvite,
+            Self::Qr(_, true) => Id::ServeShowQrCode,
+            Self::Qr(_, false) => Id::ServeHideQrCode,
             _ => Id::ServeInviteGrant,
         }
     }
@@ -1990,6 +2014,11 @@ impl Window {
                             .copy_invite(tx, i.invite.0.clone(), serial)
                 {
                     model.invite_copied(serial, ok);
+                }
+            }
+            (Id::ServeShowQrCode | Id::ServeHideQrCode, InviteAction::Qr(serial, show)) => {
+                if model.private_invite(now).is_some_and(|i|i.serial==serial) {
+                    model.show_invite_qr(show, now);
                 }
             }
             (Id::ServeRevealInvite, InviteAction::Reveal(serial)) => {
@@ -2168,6 +2197,34 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
                 InviteAction::Reveal(invite.serial),
                 false,
             ));
+        let qr = model.issuance().showing_qr;
+        card = card.child(invite_button(
+            kit,
+            "invite-toggle-qr",
+            if qr { "Hide QR code" } else { "Show QR code" },
+            InviteAction::Qr(invite.serial,!qr),
+            false,
+        ));
+        if qr {
+            let code = match crate::theme::invite_pixels(&invite.invite.0) {
+                Some((side, pixels)) => rune::el()
+                    .key("invite-qr")
+                    .role("image")
+                    .label("One-use invite QR code")
+                    .size(side, side)
+                    .pixels(&pixels),
+                None => invite_note(
+                    "invite-overflow",
+                    "This invite exceeds the QR code limit. Copy the complete invite or choose Invite a phone and review fewer ways before creating a replacement.",
+                    kit,
+                ),
+            };
+            card = card.child(invite_note(
+                "invite-scan",
+                "Scan with Shaman on your phone. Scanning alone does not pair it. Confirm access on the phone.",
+                kit,
+            )).child(code);
+        }
         if shown {
             if !invite.direct.is_empty() {
                 card = card.child(invite_note(
