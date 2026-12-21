@@ -100,7 +100,7 @@ fn navigation_wraps_and_pages_without_selecting_headers() {
     fallback(&mut app);
     assert!(screen(&app).contains("› New session"));
     key(&mut app, KeyCode::Up);
-    assert!(screen(&app).contains("› Serve this machine"));
+    assert!(screen(&app).contains("› Relays"));
     app.handle_terminal_event(Event::Key(KeyEvent::new(
         KeyCode::Char('n'),
         KeyModifiers::CONTROL,

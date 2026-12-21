@@ -868,6 +868,9 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Char('v'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeTogglePeerDetails)
             }
+            (KeyCode::Char('c'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeCopyPeerRedactedHistory)
+            }
             (KeyCode::Char('x'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRemovePeer),
             (KeyCode::Char('X'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeRemoveEveryPeer)

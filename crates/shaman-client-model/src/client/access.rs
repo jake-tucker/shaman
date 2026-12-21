@@ -27,6 +27,9 @@ use crate::{
 mod tests;
 
 impl ClientModel {
+    pub fn observe_incoming(&mut self, snapshot: Box<shaman_protocol::LocalConnectivitySnapshot>) {
+        self.access_reading.observe_incoming(snapshot);
+    }
     pub fn begin_connectivity_check(&mut self, remote: &shaman_protocol::Remote) -> Option<u64> {
         self.access_reading.begin_check(remote)
     }
@@ -560,6 +563,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeCreateIdentity
         | Id::ServeToggleFingerprint
         | Id::ServeCopyFingerprint
+        | Id::ServeCopyPeerRedactedHistory
         | Id::ServeTogglePeerDetails
         | Id::ServeRegenerateInvite
         | Id::ConnectToggleRemoteDetails

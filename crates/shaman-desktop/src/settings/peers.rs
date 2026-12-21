@@ -1378,14 +1378,28 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                 );
             }
         }
-        panel=panel
-            .child(text(summary).key(key("connections")).font(kit.ty.small).color(c.text_base).wrap())
-            .child(Button::new("Copy redacted history").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
-                .on_press(move |window:&mut Window,tx:&mut Tx|{
-                    let history=window.settings.serving.incoming_history().get(&id).map_or(&[][..],Vec::as_slice);
-                    window.services.clipboard.copy(tx,shaman_protocol::RemoteConnectivitySnapshot::format_redacted_history_copy(history));
-                }).build(kit).key(key("copy-history")))
-;
+        panel = panel
+            .child(
+                text(summary)
+                    .key(key("connections"))
+                    .font(kit.ty.small)
+                    .color(c.text_base)
+                    .wrap(),
+            )
+            .child(
+                Button::new("Copy redacted history")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        window.connection_action(
+                            super::SemanticCommandId::ServeCopyPeerRedactedHistory,
+                            &id,
+                            tx,
+                        );
+                    })
+                    .build(kit)
+                    .key(key("copy-history")),
+            );
         card = card.child(panel);
     }
     card.children(editing.map(|edit| editor(window, edit, stacked, kit)))

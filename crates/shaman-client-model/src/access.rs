@@ -122,6 +122,7 @@ pub struct AccessFlow {
     pub editor: crate::remote_edit::Editor,
     next_check: u64,
     checks: Vec<Check>,
+    incoming: Option<Box<shaman_protocol::LocalConnectivitySnapshot>>,
     pub entries: crate::relays::Entries,
     pub ready: bool,
     run: Option<uuid::Uuid>,
@@ -138,6 +139,40 @@ struct Check {
 }
 
 impl AccessFlow {
+    pub fn is_checking(&self, name: &str) -> bool {
+        self.checking().any(|n| n == name)
+    }
+
+    pub fn incoming(
+        &self,
+        peer: &str,
+    ) -> (
+        &[shaman_protocol::LiveConnectionRecord],
+        &[shaman_protocol::RedactedHistoryEntry],
+    ) {
+        let Some(snapshot) = self.incoming.as_deref() else {
+            return (&[], &[]);
+        };
+        let history = snapshot
+            .incoming_history
+            .iter()
+            .find(|p| p.peer_id == peer)
+            .map_or(&[][..], |p| p.history.as_slice());
+        (&snapshot.connections, history)
+    }
+
+    pub(crate) fn observe_incoming(
+        &mut self,
+        snapshot: Box<shaman_protocol::LocalConnectivitySnapshot>,
+    ) {
+        if self.incoming.as_ref().is_some_and(|old| {
+            old.server_epoch == snapshot.server_epoch && old.revision > snapshot.revision
+        }) {
+            return;
+        }
+        self.incoming = Some(snapshot);
+    }
+
     pub fn checking(&self) -> impl Iterator<Item = &str> {
         self.checks.iter().map(|c| c.name.as_str())
     }

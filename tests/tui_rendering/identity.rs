@@ -1203,10 +1203,69 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
         ApplicationTransition::CopyToClipboard(full_fp.clone().into())
     );
 
+    // A passive /serve read is enough. No map or outgoing check is involved.
+    use shaman::protocol::{
+        BackupEvidence, BackupPathObservation, ConnectionDirection, ConnectionWorkState,
+        ConnectivityTransitionKind, IncomingPeerHistorySnapshot, LiveConnectionRecord,
+        LocalConnectivitySnapshot, PathInstance, RedactedHistoryEntry, RemoteConnectivitySnapshot,
+        RemoteDiagnosticReason, ServingPathKind,
+    };
+    let id = peer_fp.clone();
+    let event = RedactedHistoryEntry {
+        transition: ConnectivityTransitionKind::UdpSuppressed,
+        reason: RemoteDiagnosticReason::UdpDidNotAnswer,
+        connection_id: Some("secret-connection".into()),
+        ..Default::default()
+    };
+    let expected =
+        RemoteConnectivitySnapshot::format_redacted_history_copy(std::slice::from_ref(&event));
+    let snapshot = LocalConnectivitySnapshot {
+        revision: 10,
+        incoming_history: vec![IncomingPeerHistorySnapshot {
+            peer_id: id.clone(),
+            history: vec![event],
+        }],
+        connections: vec![LiveConnectionRecord {
+            connection_id: "secret-connection".into(),
+            correlation_id: None,
+            direction: ConnectionDirection::Incoming,
+            peer_fingerprint: id.clone(),
+            remote_alias: None,
+            peer_id: Some(id.clone()),
+            primary: Some(PathInstance::new("p", ServingPathKind::RelayQuic)),
+            backups: vec![BackupPathObservation::ready(
+                "b",
+                ServingPathKind::DirectTcp,
+            )],
+            backup_evidence: BackupEvidence::Complete,
+            work_state: ConnectionWorkState::Idle,
+            subscriptions: vec![],
+            missing_evidence: vec![],
+        }],
+        ..Default::default()
+    };
+    assert!(!expected.contains("secret-connection"));
+    assert!(!expected.contains(&id));
+    application
+        .handle_event(ApplicationEvent::IncomingConnectivity(Box::new(snapshot)))
+        .unwrap();
     // Reveal peer details (`v`) -> shows full 64-hex fingerprint + algorithm + attributed storage claim, copyable (`y`).
     press(&mut application, KeyCode::Char('v'));
     let peer_view = prose(&application);
     assert!(peer_view.contains(&peer_fp), "{peer_view}");
+    let details = rendered_application_rows_at(&application, 160, 55).join("\n");
+    for label in [
+        "Relay · QUIC",
+        "Backup ready",
+        "UDP didn't answer",
+        "c copy redacted history",
+    ] {
+        assert!(details.contains(label), "{details}");
+    }
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::CopyToClipboard(expected.into())
+    );
     assert!(
         peer_view.contains("Outbound · workstation: Not paired"),
         "{peer_view}"

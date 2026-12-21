@@ -1446,11 +1446,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             browsing_state,
             Vec::new(),
             None,
-            state
-                .model
-                .access_reading()
-                .checking()
-                .any(|n| n == remote.name),
+            state.model.access_reading().is_checking(&remote.name),
         );
         if let Some(obs) = state.remote_connectivity.get(&remote.name) {
             passive = passive.with_observation(obs);
@@ -1467,7 +1463,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             let conn_labels: Vec<String> = passive
                 .connections
                 .iter()
-                .map(shaman_client_model::connectivity::connection_label)
+                .map(shaman_protocol::ActiveConnectionDetail::label)
                 .collect();
             details.extend(wrapped_lines(
                 &format!("Active connections: {}", conn_labels.join(", ")),
@@ -1493,6 +1489,9 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         }
         if let Some(age) = &passive.last_check_age {
             details.extend(wrapped_lines(age, content_width, theme.text.subdued));
+            for line in passive.check_lines() {
+                details.extend(wrapped_lines(&line, content_width, theme.text.subdued));
+            }
         }
         if let Some(note) = &passive.diagnostic_note {
             details.extend(wrapped_lines(note, content_width, theme.feedback.warning));
@@ -1562,12 +1561,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 ));
             }
         }
-        let detail_actions = if state
-            .model
-            .access_reading()
-            .checking()
-            .any(|n| n == remote.name)
-        {
+        let detail_actions = if state.model.access_reading().is_checking(&remote.name) {
             "Checking connectivity… · y copy fingerprint · h copy redacted history · v hide details"
         } else {
             "c check connectivity · y copy fingerprint · h copy redacted history · v hide details"

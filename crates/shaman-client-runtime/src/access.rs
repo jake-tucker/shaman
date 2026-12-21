@@ -78,12 +78,9 @@ pub async fn check_connectivity(
     commands: &Administration,
     name: &str,
 ) -> anyhow::Result<shaman_protocol::RemoteHealth> {
-    tokio::time::timeout(
-        shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
-        commands.check_connectivity(name),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("Connectivity check timed out."))?
+    // The server owns the deadline. Let it return results for faster ways
+    // even when a slower way needs the entire budget.
+    commands.check_connectivity(name).await
 }
 
 /// How often the Server is told again of a Notice raised that it has yet to

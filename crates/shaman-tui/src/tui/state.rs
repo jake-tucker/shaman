@@ -4695,6 +4695,7 @@ pub enum ApplicationEvent {
         result: Result<crate::protocol::RemoteHealth, String>,
     },
     RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
+    IncomingConnectivity(Box<crate::protocol::LocalConnectivitySnapshot>),
     ServingStandingRead(crate::protocol::ServingStanding),
     /// The Client's own Server's Relays, each with how it stands and the
     /// latest login begun there, answering the listing `request` asked for.
@@ -7037,6 +7038,10 @@ impl Application {
                     .into_iter()
                     .map(|snapshot| (snapshot.remote.clone(), snapshot))
                     .collect();
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::IncomingConnectivity(snapshot) => {
+                self.state.model.observe_incoming(snapshot);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ServingStandingRead(standing) => {
@@ -12661,6 +12666,24 @@ impl Application {
                     ApplicationTransition::Continue,
                     ApplicationTransition::CopyToClipboard,
                 ))
+            }
+            SemanticCommandId::ServeCopyPeerRedactedHistory => {
+                let peers = self.state.model.peers();
+                if self.state.serve_peer_details_open
+                    && let Some(peer) = self
+                        .state
+                        .serve_overlay
+                        .selected(peers)
+                        .and_then(|i| peers.get(i))
+                {
+                    let (_, history) = self.state.model.access_reading().incoming(&peer.id);
+                    let copy =
+                        crate::protocol::RemoteConnectivitySnapshot::format_redacted_history_copy(
+                            history,
+                        );
+                    return Ok(ApplicationTransition::CopyToClipboard(copy.into()));
+                }
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeTogglePeerDetails => {
                 if !self.state.model.peers().is_empty() {

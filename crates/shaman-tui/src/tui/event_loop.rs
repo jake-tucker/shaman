@@ -2240,6 +2240,9 @@ impl RunLoop {
             PairingResult::RemoteConnectivityUpdated(snapshots) => {
                 ApplicationEvent::RemoteConnectivityUpdated(snapshots)
             }
+            PairingResult::IncomingConnectivity(snapshot) => {
+                ApplicationEvent::IncomingConnectivity(snapshot)
+            }
             PairingResult::ServingStandingRead(standing) => {
                 ApplicationEvent::ServingStandingRead(standing)
             }

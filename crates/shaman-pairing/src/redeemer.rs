@@ -306,7 +306,14 @@ struct CheckEvidence {
     outcomes: Vec<shaman_protocol::WayCheck>,
 }
 
+struct WayResults {
+    standings: Vec<(Way, WayStanding)>,
+    unreachable: Option<shaman_protocol::UnreachableReason>,
+}
+
 struct PendingCheck {
+    // Dropping the entry invalidates the task even if HTTP callers remain.
+    _cancel: tokio::sync::oneshot::Sender<()>,
     network: u64,
     ways: Vec<Way>,
     answer: tokio::sync::watch::Receiver<Option<RemoteHealth>>,
@@ -4612,6 +4619,14 @@ impl Redeemer {
         &self,
         name: &str,
     ) -> std::result::Result<RemoteHealth, PairingFailure> {
+        self.check_with_deadline(name, DEFAULT_CHECK_DEADLINE).await
+    }
+
+    async fn check_with_deadline(
+        &self,
+        name: &str,
+        deadline: std::time::Duration,
+    ) -> std::result::Result<RemoteHealth, PairingFailure> {
         let remote = self.stored_remote(name)?;
         let key = PairingKey::of(&remote);
         let network = self.network_generation();
@@ -4624,9 +4639,11 @@ impl Redeemer {
                 check.answer.clone()
             } else {
                 let (tx, rx) = tokio::sync::watch::channel(None);
+                let (cancel, cancelled) = tokio::sync::oneshot::channel();
                 checks.insert(
                     key,
                     PendingCheck {
+                        _cancel: cancel,
                         network,
                         ways: remote.remote.ways.clone(),
                         answer: rx.clone(),
@@ -4634,15 +4651,11 @@ impl Redeemer {
                 );
                 let owner = self.clone();
                 tokio::spawn(async move {
-                    let result = tokio::time::timeout(
-                        DEFAULT_CHECK_DEADLINE,
-                        owner.test_ways(
-                            &remote,
-                            DEFAULT_CHECK_MAX_CONCURRENT_DIRECT,
-                            DEFAULT_CHECK_DEADLINE,
-                        ),
-                    )
-                    .await;
+                    let result = tokio::select! {
+                        biased;
+                        _=cancelled=>return,
+                        result=owner.test_ways(&remote,DEFAULT_CHECK_MAX_CONCURRENT_DIRECT,deadline)=>result,
+                    };
                     let records = owner.remotes.read().unwrap();
                     let mut checks = owner.checks.lock().unwrap();
                     if !checks
@@ -4660,9 +4673,16 @@ impl Redeemer {
                     if network != owner.network_generation() {
                         return;
                     }
-                    let Ok(Ok(results)) = result else { return };
+                    let Ok(WayResults {
+                        standings: results,
+                        unreachable,
+                    }) = result
+                    else {
+                        return;
+                    };
+                    let answered = results.iter().any(|(_, s)| *s == WayStanding::Answering);
                     let health = RemoteHealth {
-                        status: if results.iter().any(|(_, s)| *s == WayStanding::Answering) {
+                        status: if answered {
                             RemoteStatus::Available
                         } else {
                             RemoteStatus::Unavailable
@@ -4670,7 +4690,7 @@ impl Redeemer {
                         wrong_pin: results.iter().any(|(_, s)| *s == WayStanding::WrongPin),
                         host: None,
                         protocol_version: None,
-                        unreachable: None,
+                        unreachable: if answered { None } else { unreachable },
                     };
                     owner.completed_checks.lock().unwrap().insert(
                         key,
@@ -4764,7 +4784,7 @@ impl Redeemer {
         }) {
             self.note_explicit_check_completed(name);
         }
-        Ok(results)
+        Ok(results.standings)
     }
 
     async fn test_ways(
@@ -4772,8 +4792,24 @@ impl Redeemer {
         remote: &StoredRemote,
         max_concurrent_direct: usize,
         deadline: std::time::Duration,
-    ) -> std::result::Result<Vec<(Way, WayStanding)>, PairingFailure> {
-        let identity = self.identity.material().await?;
+    ) -> std::result::Result<WayResults, PairingFailure> {
+        // All attempts share the same absolute deadline, including identity setup.
+        // A slow attempt times out individually without dropping its siblings.
+        let deadline_at = tokio::time::Instant::now() + deadline;
+        let Ok(identity) = tokio::time::timeout_at(deadline_at, self.identity.material()).await
+        else {
+            return Ok(WayResults {
+                standings: remote
+                    .remote
+                    .ways
+                    .iter()
+                    .cloned()
+                    .map(|way| (way, WayStanding::NotDialled))
+                    .collect(),
+                unreachable: None,
+            });
+        };
+        let identity = identity?;
         let tls = self
             .pinned_tls(remote, &identity)
             .map_err(internal_pairing_failure)?;
@@ -4790,20 +4826,19 @@ impl Redeemer {
         dial_limits.max_concurrent_direct_attempts = 1;
         dial_limits.direct_attempt_timeout = dial_limits.direct_attempt_timeout.min(deadline);
         let direct_budget = Arc::new(tokio::sync::Semaphore::new(max_concurrent_direct.max(1)));
-        let deadline_at = tokio::time::Instant::now() + deadline;
         let probes = remote.remote.ways.iter().map(|way| {
             let client = Arc::clone(&client);
             let direct_budget = Arc::clone(&direct_budget);
             let resolver = Arc::clone(&resolver);
             async move {
                 if !client.dialer.dials(way) {
-                    return (way.clone(), WayStanding::NotDialled);
+                    return ((way.clone(), WayStanding::NotDialled), None);
                 }
                 let _permit = if matches!(way, Way::Direct(_) | Way::Hostname { .. }) {
                     match tokio::time::timeout_at(deadline_at, direct_budget.acquire_owned()).await
                     {
                         Ok(Ok(permit)) => Some(permit),
-                        _ => return (way.clone(), WayStanding::NotAnswering),
+                        _ => return ((way.clone(), WayStanding::NotAnswering), None),
                     }
                 } else {
                     None
@@ -4863,21 +4898,35 @@ impl Redeemer {
                     )
                     .await
                 };
-                let standing = match probe_result {
-                    Ok(Ok(_)) => WayStanding::Answering,
-                    Ok(Err(NoAnswer::Unreached(failures)))
-                        if matches!(failures.primary(), PrimaryUnreached::WrongPin) =>
-                    {
-                        WayStanding::WrongPin
+                let (standing, reason) = match probe_result {
+                    Ok(Ok(_)) => (WayStanding::Answering, None),
+                    Ok(Err(NoAnswer::Unreached(failures))) => {
+                        let standing = if matches!(failures.primary(), PrimaryUnreached::WrongPin) {
+                            WayStanding::WrongPin
+                        } else {
+                            WayStanding::NotAnswering
+                        };
+                        (standing, remote_unreached_failure(&failures).unreachable)
                     }
-                    Ok(Err(_)) | Err(_) => WayStanding::NotAnswering,
+                    _ => (WayStanding::NotAnswering, None),
                 };
-                (way.clone(), standing)
+                ((way.clone(), standing), reason)
             }
         });
-        let results = futures_util::future::join_all(probes).await;
-
-        Ok(results)
+        let (standings, reasons): (Vec<_>, Vec<_>) = futures_util::future::join_all(probes)
+            .await
+            .into_iter()
+            .unzip();
+        let unreachable = reasons.into_iter().flatten().max_by_key(|reason| {
+            matches!(
+                reason,
+                shaman_protocol::UnreachableReason::RelayLoginNeeded { .. }
+            )
+        });
+        Ok(WayResults {
+            standings,
+            unreachable,
+        })
     }
 
     /// Carries `request` to the Remote `name`'s Session API through the
@@ -5097,6 +5146,7 @@ impl Redeemer {
             .lock()
             .expect("connectivity history lock is not poisoned")
             .clear_all();
+        self.checks.lock().unwrap().clear();
         self.completed_checks
             .lock()
             .expect("last check timestamp lock is not poisoned")
@@ -5497,6 +5547,7 @@ impl Redeemer {
             .expect("connectivity history lock is not poisoned")
             .clear_remote(&remote.remote.name);
         self.network_observations.forget(remote.server_pin);
+        self.checks.lock().unwrap().remove(&key);
         self.completed_checks
             .lock()
             .expect("last check timestamp lock is not poisoned")
@@ -9992,6 +10043,82 @@ mod tests {
     /// client does not interfere with concurrent `probe_remote` / `ask_remote`
     /// calls against a valid way.
     #[tokio::test]
+    async fn shared_diagnostic_timeout_keeps_fast_answer_and_history() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let fast = answering_at(&serving, |_| async {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    PAIRING_PROTOCOL_HEADER,
+                    PairingProtocol::CURRENT.header_value(),
+                )
+                .body(Full::new(Bytes::from(
+                    serde_json::json!({"protocol_version":PairingProtocol::CURRENT.version})
+                        .to_string(),
+                )))
+                .unwrap()
+        })
+        .await;
+        let slow = answering_at(&serving, |_| {
+            std::future::pending::<http::Response<Full<Bytes>>>()
+        })
+        .await;
+        let owner = holding_with_ways(
+            redeemer(&data),
+            &serving,
+            vec![slow, fast],
+            PeerGrant::new(PeerCapability::ALL, crate::protocol::PostureCeiling::Ask),
+        );
+        let answer = owner
+            .check_with_deadline("workstation", std::time::Duration::from_millis(500))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(answer.status, RemoteStatus::Available);
+        let snapshot = owner.connectivity_snapshot("workstation");
+        assert!(snapshot.last_check_age_ms.is_some());
+        assert_eq!(
+            snapshot.way_checks,
+            [
+                shaman_protocol::WayCheck::NoAnswer,
+                shaman_protocol::WayCheck::Answered
+            ]
+        );
+        assert!(
+            snapshot.history.iter().any(
+                |e| e.transition == shaman_protocol::ConnectivityTransitionKind::CheckCompleted
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_diagnostic_does_not_follow_a_reused_name() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let grant = PeerGrant::new(PeerCapability::ALL, crate::protocol::PostureCeiling::Ask);
+        let slow = answering_at(&serving, |_| {
+            std::future::pending::<http::Response<Full<Bytes>>>()
+        })
+        .await;
+        let owner = holding_with_ways(redeemer(&data), &serving, vec![slow], grant.clone());
+        let mut pending = Box::pin(owner.check_connectivity("workstation"));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(
+            owner
+                .forget_every_remote()
+                .unwrap_or_else(|e| panic!("{}", e.message)),
+            1
+        );
+        assert!(owner.checks.lock().unwrap().is_empty());
+        let replacement =
+            holding_with_ways(owner.clone(), &IdentityMaterial::fresh(), vec![], grant);
+        assert!(pending.await.is_err());
+        let snapshot = replacement.connectivity_snapshot("workstation");
+        assert!(snapshot.history.is_empty());
+        assert!(snapshot.last_check_age_ms.is_none());
+    }
+
+    #[tokio::test]
     async fn shared_diagnostic_survives_close_and_expires_on_network_change() {
         let data = tempfile::tempdir().unwrap();
         let serving = IdentityMaterial::fresh();
@@ -10922,6 +11049,12 @@ mod tests {
             let refusals = Arc::new(Refusals::default());
             redeemer.attach(refusals.clone());
 
+            let diagnostic = redeemer
+                .check_connectivity("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(diagnostic.unreachable, Some(unreachable.clone()));
+            assert!(diagnostic.wrong_pin);
             let probe = redeemer
                 .probe_remote_with_facts("workstation")
                 .await
