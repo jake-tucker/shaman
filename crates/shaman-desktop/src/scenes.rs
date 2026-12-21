@@ -1639,7 +1639,14 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("notice-strip-relay", |w| {
         working(w, Platform::current());
-        w.raise_login_notice("https://relay.example".into(), uuid::Uuid::from_u128(42));
+        let lapse = uuid::Uuid::from_u128(42);
+        let listing = fixtures::lapsed_relay(w, Some(lapse));
+        fixtures::relay_listing(w, listing);
+        w.sync_notices();
+        let address = "https://relay.example";
+        let _ = w.model.take_login_claims();
+        assert!(w.model.accept_login_claim(address, lapse, true));
+        w.raise_login_notice(address.into(), lapse);
     }),
     // This machine keeps its identity key in software where hardware could keep it instead.
     ("notice-strip-identity", |w| {
