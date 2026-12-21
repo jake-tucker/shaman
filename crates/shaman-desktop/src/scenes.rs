@@ -2081,6 +2081,30 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("settings-serving-confirm", |w| pose_serving(w, None, false)),
     ("settings-serving-starting", |w| pose_serving(w, None, true)),
+    ("settings-invite-replacement", |w| {
+        pose_invite_ways(w, "ways");
+        w.model.cancel_invite_ways();
+        let live = shaman_protocol::LiveInvite {
+            expires_at: std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(w.session_clock.now().0 + 600_000),
+            grant: shaman_protocol::PeerGrantPreset::Observe.grant(),
+            ways: vec![shaman_protocol::Way::Wsl { port: 50000 }],
+            network: None,
+            configured_hostnames: vec![],
+            automatic_addresses: vec![],
+        };
+        let _ = w.model.apply(ClientEvent::Lifecycle {
+            event: Box::new(shaman_client_model::events::ManagedEvent::InviteStanding(
+                shaman_protocol::InviteStanding {
+                    serial: 7,
+                    live: Some(Box::new(live)),
+                    ..Default::default()
+                },
+            )),
+            moment: std::time::Instant::now(),
+        });
+        w.model.begin_invite_ways();
+    }),
     ("settings-invite-handoff", |w| {
         pose_invite_ways(w, "ways");
         let review = w.model.invite_ways().unwrap().request.unwrap();
@@ -2305,6 +2329,7 @@ pub(crate) const SCENES: &[Scene] = &[
                         bound: vec![],
                         serial: 1,
                         state: shaman_protocol::InviteState::Standing,
+                        live: None,
                         redeemed_by: None,
                     },
                 )),
@@ -2322,6 +2347,7 @@ pub(crate) const SCENES: &[Scene] = &[
                         bound: vec![],
                         serial: 1,
                         state: shaman_protocol::InviteState::Standing,
+                        live: None,
                         redeemed_by: None,
                     },
                 )),

@@ -483,6 +483,7 @@ fn told_invite(application: &mut Application, serial: u64, state: InviteState) {
                 bound: vec![],
                 serial,
                 state,
+                live: None,
                 redeemed_by: None,
             },
         )))
@@ -922,6 +923,7 @@ fn a_redeemed_invite_closes_the_code_on_the_overlay_saying_which_peer_paired() {
                 bound: vec![],
                 serial: 7,
                 state: InviteState::Spent,
+                live: None,
                 redeemed_by: Some(peer("phone")),
             },
         )))
@@ -1028,6 +1030,7 @@ fn a_peer_removed_after_it_paired_is_no_longer_said_to_have() {
                 bound: vec![],
                 serial: 7,
                 state: InviteState::Spent,
+                live: None,
                 redeemed_by: Some(peer("phone")),
             },
         )))

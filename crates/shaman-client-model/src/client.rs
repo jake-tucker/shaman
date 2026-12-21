@@ -1662,6 +1662,8 @@ impl ClientModel {
         let changed = self.identity_changed(&standing);
         if changed {
             self.access_reading.clear_on_identity_change();
+            self.issuance.stop();
+            self.cancel_invite_ways();
             self.reset_login_recovery();
         }
         match &standing.record {

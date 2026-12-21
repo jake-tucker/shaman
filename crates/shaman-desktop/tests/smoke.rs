@@ -165,6 +165,7 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-serving-running",
         "settings-invite-permissions",
         "settings-invite-handoff",
+        "settings-invite-replacement",
         "settings-invite-ways",
         "settings-invite-empty",
         "settings-invite-wsl",

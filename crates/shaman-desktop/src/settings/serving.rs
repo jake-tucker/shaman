@@ -1067,6 +1067,8 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
         let review = window.model.invite_ways();
         let (label, command) = if review.is_some() {
             ("Cancel invite draft", SemanticCommandId::ServeClose)
+        } else if window.model.live_serial().is_some() {
+            ("Create replacement", SemanticCommandId::ServeIssueInvite)
         } else {
             ("Review invite ways", SemanticCommandId::ServeIssueInvite)
         };
@@ -1866,15 +1868,17 @@ enum InviteAction {
     Expand,
     Share,
     Create(Box<IssueInviteRequest>),
-    Copy,
-    Reveal,
+    Cancel(u64),
+    Copy(u64),
+    Reveal(u64),
 }
 impl InviteAction {
     fn command(&self) -> Id {
         match self {
             Self::Create(_) => Id::ServeConfirm,
-            Self::Copy => Id::ServeCopyInvite,
-            Self::Reveal => Id::ServeRevealInvite,
+            Self::Cancel(_) => Id::ServeEndInvite,
+            Self::Copy(_) => Id::ServeCopyInvite,
+            Self::Reveal(_) => Id::ServeRevealInvite,
             _ => Id::ServeInviteGrant,
         }
     }
@@ -1888,11 +1892,23 @@ impl Window {
         let second = if self.settings.open
             && self.settings.group == shaman_protocol::settings::SettingGroup::RemoteAccess
         {
-            self.model.private_invite(now).map(|invite| {
-                let remaining = invite.expires_at.duration_since(now).unwrap_or_default();
-                tx.wake_after(remaining.min(std::time::Duration::from_secs(1)));
-                remaining.as_secs()
-            })
+            self.model
+                .private_invite(now)
+                .map(|invite| invite.expires_at)
+                .or_else(|| {
+                    self.model
+                        .access_reading()
+                        .invite
+                        .live
+                        .as_ref()
+                        .map(|live| live.expires_at)
+                })
+                .filter(|expiry| *expiry > now)
+                .map(|expiry| {
+                    let remaining = expiry.duration_since(now).unwrap_or_default();
+                    tx.wake_after(remaining.min(std::time::Duration::from_secs(1)));
+                    remaining.as_secs()
+                })
         } else {
             None
         };
@@ -1920,20 +1936,28 @@ impl Window {
                     ))]);
                 }
             }
-            (Id::ServeCopyInvite, _) => {
-                if let Some(i) = model.private_invite(now) {
-                    let serial = i.serial;
-                    if let Some(ok) =
+            (Id::ServeEndInvite, InviteAction::Cancel(serial)) => {
+                self.review_removal(
+                    Id::ServeEndInvite,
+                    shaman_client_model::access::RemovalTarget::Invite(serial),
+                    tx,
+                );
+            }
+            (Id::ServeCopyInvite, InviteAction::Copy(serial)) => {
+                if let Some(i) = model.private_invite(now).filter(|i| i.serial == serial)
+                    && let Some(ok) =
                         self.services
                             .clipboard
                             .copy_invite(tx, i.invite.0.clone(), serial)
-                    {
-                        model.invite_copied(serial, ok);
-                    }
+                {
+                    model.invite_copied(serial, ok);
                 }
             }
-            (Id::ServeRevealInvite, _) => {
-                if model.private_invite(now).is_some() {
+            (Id::ServeRevealInvite, InviteAction::Reveal(serial)) => {
+                if model
+                    .private_invite(now)
+                    .is_some_and(|i| i.serial == serial)
+                {
                     model.reveal_invite(!model.issuance().revealed);
                 }
             }
@@ -2039,20 +2063,26 @@ fn review_access(
             InviteAction::Share,
             busy,
         ));
-    if model.access_reading().invite.is_standing()
-        || model.private_invite(window.invite_now()).is_some()
-    {
-        card = card.child(invite_note(
-            "invite-blocked",
-            "An invite is live. End it or wait for it to expire before creating another.",
-            kit,
-        ));
-    } else if let Some(request) = request {
+    if let Some(request) = request {
+        let live = model.live_serial();
+        if request.reviewed_invite != Some(live.unwrap_or_default()) {
+            return card.child(invite_note(
+                "invite-changed",
+                "The invite changed. Close this draft and review the current invite.",
+                kit,
+            ));
+        }
+        if live.is_some() {
+            card = card.child(invite_note("invite-replace-warning",
+                "Replacing this invite stops every earlier copy from working. The current invite stays valid until replacement succeeds.",kit));
+        }
         card = card.child(invite_button(
             kit,
             "invite-create",
             if busy {
                 "Creating invite…"
+            } else if live.is_some() {
+                "Replace invite"
             } else {
                 "Create invite"
             },
@@ -2065,6 +2095,13 @@ fn review_access(
 fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
     let model = &window.model;
     let now = window.invite_now();
+    let standing = &model.access_reading().invite;
+    if let Some(terms) = model.live_terms(now) {
+        card = card.child(invite_note("invite-live-terms", terms, kit));
+        if let Some(warning) = model.invite_warning() {
+            card = card.child(invite_note("invite-warning", warning, kit));
+        }
+    }
     if let Some(invite) = model.private_invite(now) {
         let shown = model.issuance().revealed;
         card = card
@@ -2073,14 +2110,14 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
                 kit,
                 "invite-copy",
                 "Copy invite",
-                InviteAction::Copy,
+                InviteAction::Copy(invite.serial),
                 false,
             ))
             .child(invite_button(
                 kit,
                 "invite-reveal",
                 if shown { "Hide invite" } else { "Show invite" },
-                InviteAction::Reveal,
+                InviteAction::Reveal(invite.serial),
                 false,
             ));
         if shown {
@@ -2095,10 +2132,44 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
                     .wrap(),
             );
         }
-    } else if model.access_reading().invite.is_standing() {
+    } else if standing.is_standing()
+        && standing
+            .live
+            .as_ref()
+            .is_none_or(|live| live.expires_at > now)
+    {
+        if let Some(live) = &standing.live {
+            card = card.child(invite_note(
+                "invite-time",
+                shaman_client_model::invite_ways::remaining(live.expires_at, now),
+                kit,
+            ));
+        }
         card = card.child(invite_note(
             "invite-other",
             "Only the client that created the invite can show or copy it.",
+            kit,
+        ));
+    }
+    if standing.is_standing()
+        && standing
+            .live
+            .as_ref()
+            .is_none_or(|live| live.expires_at > now)
+    {
+        card = card.child(invite_button(
+            kit,
+            "invite-cancel",
+            "Cancel invite…",
+            InviteAction::Cancel(standing.serial),
+            !model.access_reading().ready,
+        ));
+    }
+    if let Some(peer) = &standing.redeemed_by {
+        let grant = peer.grant.grant().map(|g| g.summary()).unwrap_or_default();
+        card = card.child(invite_note(
+            "invite-paired",
+            format!("Paired with {} · {} · {grant}", peer.name, peer.fingerprint),
             kit,
         ));
     }

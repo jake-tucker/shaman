@@ -1487,7 +1487,8 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
     let secret = invite.invite.0.clone();
     assert!(!window.rt.state.model.access_reading().invite.is_standing());
     crate::testing::hand_own(&mut window.rt, OwnAnswer::InviteIssued(id, Ok(invite)));
-    let now = std::time::SystemTime::now();
+    let now = std::time::UNIX_EPOCH
+        + std::time::Duration::from_millis(window.rt.state.session_clock.now().0);
     assert!(window.rt.state.model.private_invite(now).is_some());
     assert!(matches!(
         tokio.block_on(issue()),
@@ -1504,6 +1505,56 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
     for model in [&window.rt.state.model, terminal.client_model()] {
         assert!(!format!("{model:?}").contains(&secret));
         assert!(!format!("{:?}", model.access_reading()).contains(&secret));
+    }
+    // Both clients saw the same invite. Race spending it against a checked
+    // replacement and lose the issuance reply before either stream is drained.
+    let recipient = tokio.block_on(TestServer::start("invite-recipient"));
+    let mut replacement = review.clone();
+    replacement.reviewed_invite = terminal.client_model().live_serial();
+    let spend = shaman_protocol::RedeemInviteRequest {
+        invite: secret.into(),
+        name: Some("office".into()),
+        ways: vec![Way::Direct(address)],
+        pair_back: false,
+        network_sharing: None,
+        network_sharing_reviewed: false,
+        acked_serving_share: None,
+        pair_back_grant: None,
+        pair_back_network_sharing: None,
+        pair_back_reviewed: false,
+    };
+    let (spent, replaced) = tokio.block_on(futures_util::future::join(
+        recipient.user.redeem_invite(spend),
+        shaman_client_runtime::access::issue_invite(&local_admin, replacement.clone()),
+    ));
+    assert_ne!(spent.is_ok(), replaced.is_ok());
+    let successor = replaced.ok().map(|i| i.serial);
+    assert!(tokio.block_on(local_admin.end_invite(serial)).is_err());
+    assert!(
+        tokio
+            .block_on(shaman_client_runtime::access::issue_invite(
+                &local_admin,
+                replacement
+            ))
+            .is_err()
+    );
+    window.until("both withdrew the old invite", |rt| {
+        drain(&mut terminal);
+        let model = &rt.state.model;
+        (model.access_reading().invite == terminal.client_model().access_reading().invite
+            && model.live_serial() == successor
+            && model.private_invite(now).is_none())
+        .then_some(())
+    });
+    assert!(terminal.client_model().private_invite(now).is_none());
+    if let Some(serial) = successor {
+        tokio.block_on(local_admin.end_invite(serial)).unwrap();
+        window.until("both saw cancellation", |rt| {
+            drain(&mut terminal);
+            (rt.state.model.live_serial().is_none()
+                && terminal.client_model().live_serial().is_none())
+            .then_some(())
+        });
     }
     window.close();
 }

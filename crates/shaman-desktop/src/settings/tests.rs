@@ -7131,6 +7131,41 @@ fn invite_sole_unreachable_relay_warns_but_stays_selected() {
 }
 
 #[test]
+fn observer_reviews_live_terms_and_confirms_only_the_seen_replacement() {
+    use crate::run::own::OwnRequest;
+    for platform in Platform::ALL {
+        let mut rt = Opening::new().open().rt;
+        let mut replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-replacement");
+        rt.update(|w, _| w.platform = platform);
+        settled(&mut rt);
+        assert!(find(&rt, "invite-copy").is_none() && find(&rt, "invite-reveal").is_none());
+        assert!(text_of(&rt, "invite-live-terms").contains("Observe"));
+        assert!(text_of(&rt, "invite-warning").contains("All offered ways"));
+        assert!(text_of(&rt, "invite-replace-warning").contains("every earlier copy"));
+        for (key, label) in [
+            ("invite-cancel", "Cancel invite…"),
+            ("invite-create", "Replace invite"),
+        ] {
+            let e = element(&rt, key);
+            assert_eq!(e.role, "button");
+            assert_eq!(e.label.as_deref(), Some(label));
+        }
+        scroll_list_to(&mut rt, "invite-cancel");
+        press(&mut rt, "invite-cancel");
+        settled(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(peers::removal::CANCEL_KEY));
+        send_key(&mut rt, Key::Escape, BARE);
+        settled(&mut rt);
+        scroll_list_to(&mut rt, "invite-create");
+        press(&mut rt, "invite-create");
+        let requests = asked(&mut replies);
+        assert!(requests.iter().any(|ask|matches!(ask,Ask::Own(OwnRequest::IssueInvite(_,request)) if request.reviewed_invite==Some(7))));
+    }
+}
+
+#[test]
 fn reviewed_invite_is_hidden_and_only_copied_on_request() {
     use crate::run::own::{OwnAnswer, OwnRequest};
     use shaman_protocol::{InviteStanding, InviteState, IssuedInvite, PeerGrantPreset};

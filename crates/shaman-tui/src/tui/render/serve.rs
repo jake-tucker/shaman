@@ -378,11 +378,28 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
     let overlay = &state.serve_overlay;
     let another = || {
         if overlay.another_stands(&state.model.access_reading().invite) {
-            wrapped_lines(
+            let mut lines = wrapped_lines(
                 "An invite not shown here still stands; issuing another replaces it",
                 width,
                 theme.text.subdued,
-            )
+            );
+            if let Some(terms) = state.model.live_terms(state.invite_now())
+                && let Some(live) = &state.model.access_reading().invite.live
+            {
+                let time = shaman_client_model::invite_ways::remaining(
+                    live.expires_at,
+                    state.invite_now(),
+                );
+                lines.extend(wrapped_lines(
+                    &format!("{terms} · {time} · Only the issuing client can copy it."),
+                    width,
+                    theme.text.primary,
+                ));
+                if let Some(warning) = state.model.invite_warning() {
+                    lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
+                }
+            }
+            lines
         } else {
             Vec::new()
         }
@@ -425,9 +442,17 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
             )
         }
     };
+    if ended.is_none()
+        && let Some(terms) = state.model.live_terms(state.invite_now())
+    {
+        lines.extend(wrapped_lines(&terms, width, theme.text.primary));
+    }
     // An Invite that has ended is not on the screen to be read or selected.
     if ended.is_none()
-        && let Some(warning) = overlay.stale_warning(state.serve_ways())
+        && let Some(warning) = state
+            .model
+            .invite_warning()
+            .or_else(|| overlay.stale_warning(state.serve_ways()))
     {
         lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
     }
@@ -481,6 +506,10 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (serving, "o turn off serving"),
         (!serving, "i review serving and invite"),
         (stale, "r regenerate invite"),
+        (
+            !stale && state.model.live_serial().is_some(),
+            "r review replacement",
+        ),
         (live, "Ctrl+C copy invite"),
         (live && state.model.issuance().revealed, "t hide invite"),
         (live, "q QR code"),

@@ -289,6 +289,7 @@ fn stands(application: &mut Application, serial: u64, state: InviteState) {
                 bound: vec![],
                 serial,
                 state,
+                live: None,
                 redeemed_by: None,
             },
         )))
@@ -903,4 +904,33 @@ fn bulk_removal_disarms_immediately_on_peer_rename_and_delegated_work_changes() 
         assert_says(&app, "X confirm");
         offers.work[0].session = shaman_protocol::SessionId::new();
     }
+}
+
+#[test]
+fn replacement_needs_a_second_enter_again_if_another_client_wins() {
+    let mut app = opened(true, vec![]);
+    stands(&mut app, 41, InviteState::Standing);
+    let ApplicationTransition::BeginServing { request, .. } = press(&mut app, KeyCode::Char('r'))
+    else {
+        panic!("r reviews a replacement")
+    };
+    deliver_listener(&mut app, open_at(7777));
+    app.handle_event(ApplicationEvent::ServingPrepared {
+        request,
+        candidates: vec![Way::Direct(SocketAddr::from(([10, 0, 0, 8], 7777)))],
+        addresses_unavailable: None,
+    })
+    .unwrap();
+    for serial in [41, 42] {
+        stands(&mut app, serial, InviteState::Standing);
+        let _ = said(&app, (140, 40));
+        press_each(&mut app, [KeyCode::Enter]);
+        let review = said(&app, (140, 40));
+        assert!(review.contains("every previous copy"), "{review}");
+    }
+    let ApplicationTransition::IssueInvite { issuance, .. } = press(&mut app, KeyCode::Enter)
+    else {
+        panic!("confirmed replacement")
+    };
+    assert_eq!(issuance.reviewed_invite, Some(42));
 }
