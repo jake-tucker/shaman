@@ -126,6 +126,7 @@ pub(crate) struct ObservedBackupPath {
     pub route_id: u64,
     pub path_id: PathId,
     pub owner: RouteOwner,
+    replacing_primary: bool,
     pub state: shaman_protocol::BackupPathState,
     pub last_validation_at: Option<Instant>,
 }
@@ -152,6 +153,19 @@ impl PacketStatus {
     pub(crate) fn owns_recovery_reserve(&self, owner: RouteOwner) -> bool {
         self.recovery_association
             .is_some_and(|id| owner.relay_association_id() == Some(id))
+    }
+
+    /// Once a replacement has spent the reserve, a failed direct path
+    /// retained for switch-back cannot take over its work. Keep this lease
+    /// until validation completes or a different primary actually takes over.
+    pub(crate) fn needs_relay(&self, owner: RouteOwner) -> bool {
+        !self.closed
+            && (self.owns_recovery_reserve(owner)
+                || (self.primary_path_id.is_none()
+                    && self.backups.iter().any(|r| {
+                        r.replacing_primary
+                            && r.owner.relay_association_id() == owner.relay_association_id()
+                    })))
     }
 }
 
@@ -964,6 +978,7 @@ impl ClientMultipathDriver {
                     route_id: e.meta.route_id.0,
                     path_id: e.meta.path_id,
                     owner: e.meta.owner,
+                    replacing_primary: e.is_pending_relay_replacement(),
                     state,
                     last_validation_at,
                 }
@@ -996,7 +1011,10 @@ impl ClientMultipathDriver {
             // primary/backup membership or readiness changed.
             let backups_changed = old.backups.len() != backups.len()
                 || old.backups.iter().zip(backups.iter()).any(|(a, b)| {
-                    a.route_id != b.route_id || a.owner != b.owner || a.state != b.state
+                    a.route_id != b.route_id
+                        || a.owner != b.owner
+                        || a.state != b.state
+                        || a.replacing_primary != b.replacing_primary
                 });
             let changed = old.closed != closed
                 || old.resumed != self.resumed
@@ -1061,13 +1079,10 @@ impl ClientMultipathDriver {
         if let Some(owner) = self.active_owner() {
             return owner.relay_association_id();
         }
-        // The old generation may retire before its proven successor
-        // finishes QUIC validation. They share one association. Keeping
-        // that lease alive confers neither validation nor promotion.
         let mut owners = self
             .routes
             .values()
-            .filter(|e| e.is_validated_permitted_survivor() || e.is_pending_relay_replacement())
+            .filter(|e| e.is_validated_permitted_survivor())
             .map(|e| e.meta.owner.relay_association_id());
         let relay = owners.next()??;
         owners.all(|owner| owner == Some(relay)).then_some(relay)

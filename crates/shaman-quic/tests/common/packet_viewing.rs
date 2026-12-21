@@ -207,6 +207,7 @@ enum Recovery {
     Primary,
     OnlyRelay,
     RetiringRelay,
+    RetiringPrimary,
     DirectSurvivor,
     LowDataDirect,
 }
@@ -220,10 +221,14 @@ impl Recovery {
         }
     }
 
+    fn retires_during_validation(self) -> bool {
+        matches!(self, Self::RetiringRelay | Self::RetiringPrimary)
+    }
+
     fn disables_standby(self) -> bool {
         matches!(
             self,
-            Self::OnlyRelay | Self::RetiringRelay | Self::LowDataDirect
+            Self::OnlyRelay | Self::RetiringRelay | Self::RetiringPrimary | Self::LowDataDirect
         )
     }
 
@@ -270,6 +275,27 @@ async fn low_data_keeps_the_only_replacement_while_its_predecessor_retires() {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn low_data_keeps_a_primary_replacement_when_the_direct_path_is_suspect() {
+    timeout(TEST_TIMEOUT, credit_recovery(Recovery::RetiringPrimary))
+        .await
+        .unwrap();
+}
+
+async fn wait_snapshot(
+    handle: &shaman_quic::ClientMultipathHandle,
+    ready: impl Fn(&shaman_quic::MultipathSnapshot) -> bool,
+) -> shaman_quic::MultipathSnapshot {
+    let mut events = handle.subscribe_events();
+    loop {
+        let snapshot = handle.snapshot().await.unwrap();
+        if ready(&snapshot) {
+            return snapshot;
+        }
+        events.recv().await.unwrap();
+    }
+}
+
 async fn credit_recovery(recovery: Recovery) {
     with_phone(
         phone_config().with_reserved_spare_paths(recovery.reserve()),
@@ -290,6 +316,7 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
         server_addr,
         proxy,
         joins,
+        wifi,
         replies,
         ..
     } = phone;
@@ -299,10 +326,12 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
     let (disconnect, cut) = tokio::sync::oneshot::channel();
     let (reconnecting, mut reproof) = tokio::sync::oneshot::channel();
     let paths = conn.paths().unwrap();
-    let mut events = paths.handle.subscribe_events();
-    let quic = conn.quic_connection().clone();
-    let (retired, retirement) = tokio::sync::oneshot::channel();
-    let (resume, resumed) = tokio::sync::oneshot::channel();
+    let mut held_replacement = None;
+    let hold = recovery.retires_during_validation().then(|| {
+        let (pause, paused) = tokio::sync::oneshot::channel();
+        held_replacement = Some(paused);
+        (paths.handle.subscribe_events(), pause)
+    });
     let tunnel = tokio::spawn(async move {
         let (mut phone, _) = proxy.accept().await.unwrap();
         let mut upstream = TcpStream::connect(destination).await.unwrap();
@@ -318,37 +347,26 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
         let mut upstream = TcpStream::connect(destination).await.unwrap();
         let forward = tokio::io::copy_bidirectional(&mut phone, &mut upstream);
         tokio::pin!(forward);
-        if recovery == Recovery::RetiringRelay {
-            // Hold the second tunnel after its association is proven but
-            // before the replacement QUIC path can validate at both ends.
+        if let Some((mut events, pause)) = hold {
+            // Pause the new tunnel once the association is proven and
+            // before the replacement can validate at both ends.
             let opened = async {
-                let mut first = None;
-                while let Ok(event) = events.recv().await {
-                    if let shaman_quic::MultipathEvent::PathOpened { owner, path_id, .. } = event {
-                        match owner.relay_generation() {
-                            Some(1) => first = Some(path_id),
-                            Some(2) => return first.unwrap(),
-                            _ => {}
-                        }
+                loop {
+                    if let shaman_quic::MultipathEvent::PathOpened { owner, .. } =
+                        events.recv().await.unwrap()
+                        && owner.relay_generation() == Some(2)
+                    {
+                        break;
                     }
                 }
-                panic!("relay did not open a replacement");
             };
-            let old = tokio::select! {
+            tokio::select! {
                 biased;
-                old = opened => old,
+                _ = opened => {}
                 _ = &mut forward => panic!("tunnel closed before replacement"),
-            };
-            quic.path(old).unwrap().close().unwrap();
-            loop {
-                if let shaman_quic::MultipathEvent::PathRetired { path_id, .. } =
-                    events.recv().await.unwrap()
-                    && path_id == old
-                {
-                    break;
-                }
             }
-            retired.send(()).unwrap();
+            let (resume, resumed) = tokio::sync::oneshot::channel();
+            pause.send(resume).unwrap();
             resumed.await.unwrap();
         }
         let _ = forward.await;
@@ -403,17 +421,26 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
     .await;
     assert_eq!(capacity(), 2);
 
+    let standby = paths
+        .handle
+        .snapshot()
+        .await
+        .unwrap()
+        .routes
+        .into_iter()
+        .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
+        .unwrap();
     let revoke = match recovery {
-        Recovery::Primary => {
-            let standby = paths
-                .handle
-                .snapshot()
-                .await
-                .unwrap()
-                .routes
-                .into_iter()
-                .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
-                .unwrap();
+        Recovery::Primary | Recovery::RetiringPrimary => {
+            if recovery == Recovery::RetiringPrimary {
+                // Keep the failed direct route open for possible later switch-back.
+                wifi.send_replace(false);
+                paths
+                    .handle
+                    .mark_path_doubtful(noq::PathId::ZERO)
+                    .await
+                    .unwrap();
+            }
             paths.handle.promote_route(standby.route_id).await.unwrap();
             None
         }
@@ -449,30 +476,26 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
         paths.handle.apply_policy_cut(cut).await.unwrap();
         assert_eq!(paths.handle.snapshot().await.unwrap().active_primary, None);
     }
+    let changes = demand.changes.clone();
     if recovery.disables_standby() {
         demand.standby = shaman_pairing::RelayStandby::Disabled;
         carrier.set_packet_demand(demand);
     }
     assert_eq!(capacity(), recovery.reserve());
     if recovery == Recovery::LowDataDirect {
-        loop {
-            let snapshot = paths.handle.snapshot().await.unwrap();
-            if !snapshot
-                .routes
+        let snapshot = wait_snapshot(&paths.handle, |s| {
+            !s.routes
                 .iter()
                 .any(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
-            {
-                assert!(
-                    snapshot
-                        .routes
-                        .iter()
-                        .any(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
-                );
-                assert_eq!(snapshot.active_primary, None);
-                break;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
+        })
+        .await;
+        assert!(
+            snapshot
+                .routes
+                .iter()
+                .any(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
+        );
+        assert_eq!(snapshot.active_primary, None);
     }
     disconnect.send(()).unwrap();
     let speculative = recovery.speculative();
@@ -494,11 +517,32 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
     if revoke.is_some() {
         paths.handle.resume_network(2, None).await.unwrap();
     }
-    if recovery == Recovery::RetiringRelay {
-        retirement.await.unwrap();
-        // Wait for the viewing task to consume the retirement notification.
-        sleep(Duration::from_millis(20)).await;
+    if let Some(held) = held_replacement {
+        let resume = held.await.unwrap();
+        let mut viewed = changes.subscribe();
+        conn.quic_connection()
+            .path(standby.path_id)
+            .unwrap()
+            .close()
+            .unwrap();
+        wait_snapshot(&paths.handle, |s| {
+            !s.routes
+                .iter()
+                .any(|r| r.path_id == standby.path_id && r.is_validated_permitted_survivor())
+        })
+        .await;
+        // Let the viewer reconsider its lease while the new tunnel is held.
+        viewed.changed().await.unwrap();
         let snapshot = paths.handle.snapshot().await.unwrap();
+        if recovery == Recovery::RetiringPrimary {
+            assert!(snapshot.active_primary.is_none());
+            assert!(
+                snapshot
+                    .routes
+                    .iter()
+                    .any(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
+            );
+        }
         assert!(
             snapshot
                 .routes
@@ -525,17 +569,14 @@ async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery) {
             Some(noq::PathId::ZERO)
         );
     } else {
-        loop {
-            let snapshot = paths.handle.snapshot().await.unwrap();
-            if snapshot.routes.iter().any(|r| {
+        wait_snapshot(&paths.handle, |s| {
+            s.routes.iter().any(|r| {
                 r.owner.relay_generation() == Some(2)
                     && r.is_validated_permitted_survivor()
-                    && Some(r.path_id) == snapshot.active_primary
-            }) {
-                break;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
+                    && Some(r.path_id) == s.active_primary
+            })
+        })
+        .await;
         replies.send_replace(true);
     }
     assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);

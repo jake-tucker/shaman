@@ -93,11 +93,7 @@ pub(crate) async fn follow_viewing(
         let (keep_lease, can_join) = {
             let status = observed.borrow_and_update();
             let keep = lease.as_ref().is_none_or(|path| {
-                permitted(
-                    &current,
-                    &path.relay,
-                    status.owns_recovery_reserve(path.route.owner),
-                )
+                permitted(&current, &path.relay, status.needs_relay(path.route.owner))
             });
             (keep, !status.relay_primary && status.standby_credit)
         };
@@ -186,7 +182,7 @@ pub(crate) async fn follow_viewing(
                         }
                         let latest = demand.borrow();
                         if latest.as_ref().is_some_and(|d| !d.foreground)
-                            || !permitted(&latest, &addr, observed.borrow().owns_recovery_reserve(owner))
+                            || !permitted(&latest, &addr, observed.borrow().needs_relay(owner))
                         {
                             break;
                         }
