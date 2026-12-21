@@ -840,7 +840,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             )
         })
         .unwrap_or_else(|| {
-            if state.needs_first_use_identity() {
+            if state.model.identity_absent() {
                 wrapped_lines(
                     shaman_client_model::identity_copy::NO_IDENTITY_CREATED_YET,
                     area.width.saturating_sub(2),
@@ -2143,7 +2143,7 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
     let heading =
         |text: String| Line::styled(text, theme.text.primary.add_modifier(Modifier::BOLD));
     let mut lines = Vec::new();
-    if state.needs_first_use_identity() && state.identity_step_notice.is_none() {
+    if state.model.identity_absent() && state.identity_step_notice.is_none() {
         lines.push(Line::styled(
             shaman_client_model::identity_copy::NO_IDENTITY_CREATED_YET,
             theme.text.subdued,

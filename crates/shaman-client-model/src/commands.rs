@@ -463,6 +463,7 @@ pub enum SemanticCommandId {
     ServeOpen,
     /// Stop serving while keeping pairings and saved grants.
     ServeTurnOff,
+    ServeRetry,
     /// Begins a fresh Invite: the ways it offers, and what it lets whoever
     /// redeems it do.
     ServeIssueInvite,
@@ -1203,6 +1204,7 @@ impl SemanticCommandId {
             Self::ConnectClose => "connect.close",
             Self::ServeOpen => "serve.open",
             Self::ServeTurnOff => "serve.off",
+            Self::ServeRetry => "serve.retry",
             Self::ServeIssueInvite => "serve.invite.begin",
             Self::ServeInviteGrant => "serve.invite.grant",
             Self::ServeEditPeer => "serve.peer.edit",

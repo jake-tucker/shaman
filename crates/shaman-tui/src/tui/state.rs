@@ -8075,6 +8075,15 @@ impl Application {
     /// preserving overlay state and explaining cancellation in place.
     fn take_identity_step_action(&mut self, action: IdentityStepAction) -> ApplicationTransition {
         match action {
+            IdentityStepAction::ServingChanged { overlay, result } => {
+                let failed = result.is_err();
+                self.state.identity_step_notice = Some((
+                    overlay,
+                    result.map_or_else(|message| message, |()| "Serving enabled.".into()),
+                    failed,
+                ));
+                ApplicationTransition::Continue
+            }
             IdentityStepAction::Completed(done) => {
                 self.state.identity_step_notice = Some((done.overlay, done.notice, false));
                 if done.resume == IdentityUse::EnableServing {
@@ -12541,6 +12550,13 @@ impl Application {
             SemanticCommandId::ServeOpen | SemanticCommandId::PeersOpen => {
                 self.state.close_composer_mode();
                 self.state.serve_overlay.open();
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeRetry => {
+                if self.state.model.access_reading().ready && self.state.model.serving_needs_retry()
+                {
+                    return Ok(self.start_serve_action(IdentityUse::EnableServing));
+                }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeTurnOff => {

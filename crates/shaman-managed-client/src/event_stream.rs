@@ -6,10 +6,10 @@ use shaman_client::sse::{Event, EventStreamError, Eventsource};
 use tokio::sync::mpsc;
 
 use crate::protocol::{
-    ListenerState, MODEL_CATALOG_EVENT, ModelCatalog, ONBOARDED_EVENT, RELAYS_EVENT, RelayListing,
+    MODEL_CATALOG_EVENT, ModelCatalog, ONBOARDED_EVENT, RELAYS_EVENT, RelayListing,
     RuntimeDescriptor, SERVER_SHUTDOWN_EVENT, SERVING_DIRECT_ADDRESSES_EVENT,
-    SERVING_LISTENER_EVENT, SETTINGS_SNAPSHOT_EVENT, ServerShutdown, SettingsSnapshot,
-    ShutdownReason,
+    SERVING_LISTENER_EVENT, SETTINGS_SNAPSHOT_EVENT, ServerShutdown, ServingListener,
+    SettingsSnapshot, ShutdownReason,
 };
 
 use super::ManagedEvent;
@@ -93,9 +93,9 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
             Ok(ManagedEvent::Relays(listing))
         }
         SERVING_LISTENER_EVENT => {
-            let (state, running): (ListenerState, bool) =
+            let ServingListener { listener, running } =
                 serde_json::from_str(&event.data).context("decode the Serving listener's state")?;
-            Ok(ManagedEvent::ServingListener(state, running))
+            Ok(ManagedEvent::ServingListener(listener, running))
         }
         SERVING_DIRECT_ADDRESSES_EVENT => {
             let addresses: Vec<std::net::SocketAddr> = serde_json::from_str(&event.data)

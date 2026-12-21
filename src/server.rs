@@ -4031,7 +4031,10 @@ fn identity_standing_event(standing: &crate::protocol::IdentityStanding) -> Even
 fn serving_listener_event(state: &ListenerState, running: bool) -> Event {
     Event::default()
         .event(SERVING_LISTENER_EVENT)
-        .json_data((state, running))
+        .json_data(crate::protocol::ServingListener {
+            listener: state.clone(),
+            running,
+        })
         .expect("listener states always serialize")
 }
 

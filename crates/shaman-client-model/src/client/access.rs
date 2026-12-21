@@ -533,6 +533,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectClose
         | Id::ServeOpen
         | Id::ServeTurnOff
+        | Id::ServeRetry
         | Id::ServeIssueInvite
         | Id::ServeInviteGrant
         | Id::ServeEditPeer

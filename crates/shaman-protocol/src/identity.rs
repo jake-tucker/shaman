@@ -349,6 +349,30 @@ pub struct IdentityStanding {
     pub software_consent: Option<SoftwareTierConsentStatus>,
 }
 
+impl IdentityStanding {
+    /// A saved key that needs attention before serving can be reviewed.
+    /// A read error alone never proves permanent loss.
+    pub fn saved_key_problem(&self) -> Option<IdentityKeyProblem> {
+        let detail = match self.record.as_ref()? {
+            LocalIdentityRecordState::Unreadable { detail }
+            | LocalIdentityRecordState::Unusable { detail, .. } => detail,
+            _ => return None,
+        };
+        Some(
+            self.runtime_permanent_failure
+                .clone()
+                .or_else(|| self.startup_serving_blocked.clone())
+                .unwrap_or_else(|| IdentityKeyProblem {
+                    disposition: IdentityProblemDisposition::RemediationOnly,
+                    hardware_backend: None,
+                    cause: detail.clone(),
+                    remediation: "Restore access to the saved identity and retry.".into(),
+                    blast_radius: None,
+                }),
+        )
+    }
+}
+
 /// How hardware answered whether it could keep a key now.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HardwareProbeStatus {
