@@ -757,7 +757,10 @@ impl Window {
                 return Vec::new();
             }
             OwnAnswer::InviteIssued(id, result) => {
-                if self.model.finish_issuance(id, result) {
+                if self.model.finish_issuance(id, result)
+                    && self.settings.is_open()
+                    && self.settings.group == shaman_protocol::settings::SettingGroup::RemoteAccess
+                {
                     tx.focus_when_shown("invite-copy", true);
                     tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, "invite-copy");
                 }

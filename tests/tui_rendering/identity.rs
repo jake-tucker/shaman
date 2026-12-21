@@ -777,8 +777,15 @@ fn an_invite_refused_for_want_of_the_key_needs_new_confirmation_after_recovery()
     application
         .handle_event(ApplicationEvent::InviteIssuanceFailed {
             request,
-            error: "this server's identity key could not be got".to_owned(),
-            identity_problem: Some(Box::new(fallback(SoftwareFallbackTier::System))),
+            error: shaman_client_model::invite_ways::IssueFailure::Refused(Box::new(
+                shaman::protocol::SessionError {
+                    identity_problem: Some(Box::new(fallback(SoftwareFallbackTier::System))),
+                    ..shaman::protocol::SessionError::new(
+                        shaman::protocol::SessionErrorCode::InvalidInviteWays,
+                        "this server's identity key could not be got".to_owned(),
+                    )
+                },
+            )),
         })
         .expect("take the refusal");
     press(&mut application, KeyCode::Right);

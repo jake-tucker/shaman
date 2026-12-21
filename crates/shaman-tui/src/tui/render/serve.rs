@@ -63,19 +63,27 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
     let selected = overlay.selected(peers);
     let now = state.session_now();
 
-    if overlay.revealed
-        && overlay.invite_ended().is_none()
-        && let Some(invite) = overlay.invite()
+    overlay.secret_scroll.set(0);
+    if state.model.issuance().revealed
+        && overlay.invite_ended(state.invite_now()).is_none()
+        && let Some(invite) = state.model.private_invite(state.invite_now())
     {
         let mut lines = wrapped_lines(&invite.invite.0, width, theme.text.primary);
-        let hints = wrapped_lines(
+        let mut hints = wrapped_lines(
             "↑↓ scroll · t hide invite · Ctrl+C copy invite",
             width,
             theme.text.subdued,
         );
-        let room = height.saturating_sub(hints.len());
+        if let Some(message) = &state.model.issuance().message {
+            let note = wrapped_lines(message, width, theme.text.subdued);
+            if note.len() + hints.len() < height {
+                hints.extend(note);
+            }
+        }
+        let room = height.saturating_sub(hints.len()).max(1);
         if lines.len() + 6 > height {
-            let offset = overlay.secret_row.min(lines.len().saturating_sub(room));
+            overlay.secret_scroll.set(lines.len().saturating_sub(room));
+            let offset = overlay.secret_row.min(overlay.secret_scroll.get());
             return lines.drain(offset..).take(room).chain(hints).collect();
         }
     }
@@ -379,11 +387,15 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
             Vec::new()
         }
     };
-    let Some(invite) = overlay.invite() else {
+    let invite = state.model.private_invite(state.invite_now());
+    if !overlay.showing_invite() {
         return another();
     };
     let bold = |style: Style| style.add_modifier(Modifier::BOLD);
-    let ended = overlay.invite_ended();
+    let ended = overlay.invite_ended(state.invite_now());
+    if ended.is_none() && invite.is_none() {
+        return another();
+    }
     let mut lines = match (ended, overlay.paired()) {
         (Some(_), Some(peer)) => wrapped_lines(
             &format!("Paired with {}", peer.name),
@@ -404,8 +416,8 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
                 &format!(
                     "Fresh invite{access} · {}",
                     shaman_client_model::invite_ways::lifetime(
-                        invite,
-                        std::time::SystemTime::now()
+                        invite.expect("live copy"),
+                        state.invite_now()
                     )
                 ),
                 width,
@@ -419,10 +431,15 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
     {
         lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
     }
+    if ended.is_none()
+        && let Some(note) = &state.model.issuance().message
+    {
+        lines.extend(wrapped_lines(note, width, theme.text.primary));
+    }
     lines.extend(wrapped_lines(
         ended.map_or(
-            if overlay.revealed {
-                invite.invite.0.as_str()
+            if state.model.issuance().revealed {
+                invite.map_or("", |i| i.invite.0.as_str())
             } else {
                 "t show invite to copy manually"
             },
@@ -453,7 +470,9 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         );
     }
     let serving = state.settings().serving.enabled;
-    let live = overlay.invite().is_some() && overlay.invite_ended().is_none();
+    let live = overlay.showing_invite()
+        && state.model.private_invite(state.invite_now()).is_some()
+        && overlay.invite_ended(state.invite_now()).is_none();
     let stale = live && overlay.is_invite_stale(state.serve_ways());
     let keys = [
         (peers.len() > 1, "↑↓ choose peer"),
@@ -463,14 +482,14 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (!serving, "i review serving and invite"),
         (stale, "r regenerate invite"),
         (live, "Ctrl+C copy invite"),
-        (live && overlay.revealed, "t hide invite"),
+        (live && state.model.issuance().revealed, "t hide invite"),
         (live, "q QR code"),
         (
             state.model.access_reading().invite.is_standing(),
             "d end invite",
         ),
         (
-            overlay.can_open_interactive(state.settings().interactive_pairing),
+            overlay.can_open_interactive(state.settings().interactive_pairing, state.invite_now()),
             "p interactive pairing",
         ),
         (
@@ -682,6 +701,16 @@ pub(super) fn grant_editor_lines(
         said.extend(disclosure_lines);
         said.extend(armed_lines);
     }
+    if whose.is_none() && editor.network_read_review.is_none() {
+        let presets = wrapped_lines(
+            shaman_client_model::invite_ways::PRESETS,
+            width,
+            theme.text.subdued,
+        );
+        if presets.len() + said.len() + keys.len() + 4 <= height {
+            said.extend(presets);
+        }
+    }
     // Keep at least the start of the change summary and the keys on short terminals.
     let room = height.saturating_sub(keys.len());
     let summary = review_lines
@@ -707,7 +736,14 @@ pub(super) fn grant_editor_lines(
     let fixed = said.len() + keys.len();
     fit(
         &mut around,
-        height.saturating_sub(fixed + GrantRow::ALL.len() + 1),
+        height.saturating_sub(
+            fixed
+                + if whose.is_none() {
+                    3
+                } else {
+                    GrantRow::ALL.len() + 1
+                },
+        ),
     );
     let [heading, about] = around.map(|part| part.lines);
     let capacity = height.saturating_sub(heading.len() + about.len() + fixed);

@@ -785,8 +785,15 @@ fn an_invite_the_server_refuses_says_why_and_keeps_the_ways_chosen() {
         application
             .handle_event(ApplicationEvent::InviteIssuanceFailed {
                 request,
-                error: refusal.clone(),
-                identity_problem: None,
+                error: shaman_client_model::invite_ways::IssueFailure::Refused(Box::new(
+                    shaman::protocol::SessionError {
+                        identity_problem: None,
+                        ..shaman::protocol::SessionError::new(
+                            shaman::protocol::SessionErrorCode::InvalidInviteWays,
+                            refusal.clone(),
+                        )
+                    },
+                )),
             })
             .expect("take the refusal");
 
@@ -809,7 +816,7 @@ fn an_invite_the_server_refuses_says_why_and_keeps_the_ways_chosen() {
 }
 
 #[test]
-fn a_late_invite_lands_nowhere() {
+fn a_late_invite_is_retained_privately_and_blocks_a_second_submission() {
     let mut application = serving_application(true);
     push(
         &mut application,
@@ -820,9 +827,14 @@ fn a_late_invite_lands_nowhere() {
     let (earlier, _) = issuance(press(&mut application, KeyCode::Enter));
 
     press(&mut application, KeyCode::Esc);
-    open_serve(&mut application, vec![direct()]);
-    let (later, _) = issuance(press(&mut application, KeyCode::Enter));
-    assert_ne!(earlier, later);
+    press(&mut application, KeyCode::Esc);
+    type_terminal_text(&mut application, "/serve");
+    press(&mut application, KeyCode::Enter);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('i')),
+        ApplicationTransition::Continue
+    );
+    assert!(application.client_model().issuance().pending());
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request: earlier,
@@ -836,7 +848,16 @@ fn a_late_invite_lands_nowhere() {
         .expect("take the late invite");
     let shown = prose(&application);
     assert!(!shown.contains("shaman-v1-superseded"), "{shown}");
-    assert!(shown.contains("Preparing serving…"), "{shown}");
+    assert!(!application.client_model().issuance().pending());
+    assert_eq!(
+        application
+            .client_model()
+            .private_invite(std::time::SystemTime::now())
+            .unwrap()
+            .invite
+            .0,
+        "shaman-v1-superseded"
+    );
 }
 
 // The Relay in the Invite preview.
@@ -4217,8 +4238,15 @@ fn serving_refresh_retains_issuance_refusal_and_distinguishes_failed_from_empty_
     let error = "Network addresses changed. Review the ways and create the invite again.";
     app.handle_event(ApplicationEvent::InviteIssuanceFailed {
         request,
-        error: error.into(),
-        identity_problem: None,
+        error: shaman_client_model::invite_ways::IssueFailure::Refused(Box::new(
+            shaman::protocol::SessionError {
+                identity_problem: None,
+                ..shaman::protocol::SessionError::new(
+                    shaman::protocol::SessionErrorCode::InvalidInviteWays,
+                    error,
+                )
+            },
+        )),
     })
     .unwrap();
     let refresh = |app: &mut Application, addresses, scan_error| {

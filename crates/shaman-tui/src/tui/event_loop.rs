@@ -224,9 +224,26 @@ async fn run_loop(
         // Every arm reports through ControlFlow so the events that can end
         // the run -- a Provider shutdown and the exit command -- leave by the
         // same path as the input stream closing.
+        let state = &run.application.state;
+        let now = state.invite_now();
+        let tick = state
+            .model
+            .private_invite(now)
+            .filter(|_| state.serve_overlay.showing_invite())
+            .map(|i| {
+                i.expires_at
+                    .duration_since(now)
+                    .unwrap_or_default()
+                    .min(Duration::from_secs(1))
+            });
         let step = tokio::select! {
+            ()=tokio::time::sleep(tick.unwrap_or_default()),if tick.is_some()=>{run.needs_redraw=true; ControlFlow::Continue(())}
             text = delivery.terminal_copy() => {
                 copy_to_terminal(&mut TerminalOutput(terminal.backend_mut()), &text);
+                if let Some(serial)=delivery.invite.take(){
+                    run.application.invite_copied(serial,delivery.delivered);
+                    run.needs_redraw=true;
+                }
                 ControlFlow::Continue(())
             }
             // The Application is beside the loop, so whatever the runtime
@@ -526,6 +543,12 @@ impl RunLoop {
         let transition = input.transition;
         if let ApplicationTransition::CopyToClipboard(text) = transition {
             delivery.copy(clipboard, &text);
+            let state = &self.application.state;
+            delivery.invite = state
+                .model
+                .private_invite(state.invite_now())
+                .filter(|i| i.invite.0 == text.text)
+                .map(|i| i.serial);
             return Ok(ControlFlow::Continue(()));
         }
         Ok(self.dispatch_transition(transition))
@@ -2271,15 +2294,9 @@ impl RunLoop {
             PairingResult::InviteIssued { request, invite } => {
                 ApplicationEvent::InviteIssued { request, invite }
             }
-            PairingResult::InviteIssuanceFailed {
-                request,
-                error,
-                identity_problem,
-            } => ApplicationEvent::InviteIssuanceFailed {
-                request,
-                error,
-                identity_problem,
-            },
+            PairingResult::InviteIssuanceFailed { request, error } => {
+                ApplicationEvent::InviteIssuanceFailed { request, error }
+            }
             PairingResult::Peers(answer) => ApplicationEvent::Peers(answer),
             PairingResult::RemotesListed(remotes) => ApplicationEvent::RemotesListed(remotes),
             PairingResult::RemoteListingFailed(error) => {
@@ -2753,6 +2770,8 @@ impl TerminalCopy {
 }
 
 struct ClipboardDelivery {
+    invite: Option<u64>,
+    delivered: bool,
     pending: Option<TerminalCopy>,
     timeout: Duration,
 }
@@ -2761,6 +2780,8 @@ impl Default for ClipboardDelivery {
     fn default() -> Self {
         Self {
             pending: None,
+            invite: None,
+            delivered: false,
             timeout: Duration::from_millis(250),
         }
     }
@@ -2821,6 +2842,9 @@ impl ClipboardDelivery {
             };
             let copy = self.pending.take().unwrap();
             if copy.wanted(delivered) {
+                // OSC 52 cannot acknowledge writes. Only a successful native
+                // write can confirm delivery to the person copying the invite.
+                self.delivered = delivered;
                 return copy.text;
             }
         }
@@ -3930,6 +3954,7 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(text, "chosen");
+            assert_eq!(delivery.delivered, delivered);
             assert!(futures_util::FutureExt::now_or_never(delivery.terminal_copy()).is_none());
             assert!(native.shutdown());
         }

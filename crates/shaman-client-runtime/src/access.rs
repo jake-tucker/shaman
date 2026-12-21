@@ -7,8 +7,16 @@ use std::time::Duration;
 pub async fn issue_invite(
     local: &Administration,
     request: shaman_protocol::IssueInviteRequest,
-) -> anyhow::Result<shaman_protocol::IssuedInvite> {
-    local.issue_invite(request).await
+) -> shaman_client_model::invite_ways::IssueResult {
+    use shaman_client_model::invite_ways::IssueFailure;
+    local.issue_invite(request).await.map_err(|error| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<shaman_protocol::SessionError>())
+            .map_or(IssueFailure::Unconfirmed, |e| {
+                IssueFailure::Refused(Box::new(e.clone()))
+            })
+    })
 }
 
 /// Never retry a lost activation reply. Both clients follow the authoritative

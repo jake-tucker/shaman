@@ -1847,3 +1847,60 @@ fn serving_dismissed_after_acceptance_stays_on_until_a_separate_stop() {
         }
     ));
 }
+
+#[test]
+fn invite_copy_feedback_and_expiry_follow_the_session_clock() {
+    let mut app = showing_a_direct_invite(7);
+    let expiry = app
+        .client_model()
+        .private_invite(std::time::UNIX_EPOCH)
+        .unwrap()
+        .expires_at;
+    let millis = expiry
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    app = app.with_session_clock(move || shaman::protocol::SessionTimestamp(millis - 60000));
+    assert!(matches!(
+        press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ApplicationTransition::CopyToClipboard(_)
+    ));
+    app.invite_copied(7, true);
+    assert!(
+        rendered_application_rows(&app)
+            .join(" ")
+            .contains("Invite copied")
+    );
+    app.invite_copied(7, false);
+    let shown = rendered_application_rows(&app).join(" ");
+    assert!(shown.contains("Copy failed") && !shown.contains("shaman-v2-direct-string"));
+    press(&mut app, KeyCode::Char('t'));
+    assert!(
+        rendered_application_rows(&app)
+            .join(" ")
+            .contains("shaman-v2-direct-string")
+    );
+    app = app.with_session_clock(move || shaman::protocol::SessionTimestamp(millis + 1));
+    let shown = rendered_application_rows(&app).join(" ");
+    assert!(shown.contains("no longer works") && !shown.contains("shaman-v2-direct-string"));
+    assert!(!matches!(
+        press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ApplicationTransition::CopyToClipboard(_)
+    ));
+    press(&mut app, KeyCode::Char('q'));
+    assert!(drawn_code(&rendered_application_buffer(&app, 120, 60)).is_empty());
+}
+
+#[test]
+fn revealing_a_short_invite_keeps_the_arrows_on_visible_peers() {
+    let mut app = showing_an_invite_beside("visible-invite", vec![peer("alpha"), peer("beta")]);
+    press(&mut app, KeyCode::Char('t'));
+    let shown = rendered_application_rows_at(&app, 120, 40).join(" ");
+    assert!(
+        shown.contains("visible-invite") && shown.contains("› alpha"),
+        "{shown}"
+    );
+    press(&mut app, KeyCode::Down);
+    let shown = rendered_application_rows_at(&app, 120, 40).join(" ");
+    assert!(shown.contains("› beta"), "{shown}");
+}

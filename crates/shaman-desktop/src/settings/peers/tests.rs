@@ -1956,10 +1956,10 @@ fn invite_permissions_edit_only_the_draft() {
         }
         scroll_list_to(&mut rt, presets);
         pick(&mut rt, presets, "Paused");
-        assert!(rt.state.model.issuance.grant.grant().is_paused());
+        assert!(rt.state.model.issuance().grant.grant().is_paused());
         pick(&mut rt, presets, "Observe");
         assert_eq!(
-            rt.state.model.issuance.grant.grant(),
+            rt.state.model.issuance().grant.grant(),
             PeerGrantPreset::Observe.grant()
         );
         let usage = format!("invite-allow-{}", PeerCapability::UsageRead.wire_name());
@@ -1968,14 +1968,14 @@ fn invite_permissions_edit_only_the_draft() {
         assert!(
             rt.state
                 .model
-                .issuance
+                .issuance()
                 .grant
                 .allows(PeerCapability::UsageRead)
         );
         scroll_list_to(&mut rt, "invite-ceilings");
         pick(&mut rt, "invite-ceilings", "Contained");
         assert_eq!(
-            rt.state.model.issuance.grant.posture_ceiling(),
+            rt.state.model.issuance().grant.posture_ceiling(),
             PostureCeiling::Contained
         );
         assert_eq!(peers, rt.state.model.peers());

@@ -2938,6 +2938,7 @@ impl ServingController {
             self.direct_address_policy,
         )?;
         self.commit_invite(&request, token, invite, ways, grant, sharing)
+            .await
     }
 
     /// Issues an Invite encoding a validated Phase 1 [`shaman_pairing::StagedOffer`]
@@ -2981,9 +2982,10 @@ impl ServingController {
         )?;
         let ways = shaman_pairing::invite_v2::project_staged_ways(&offer.ways);
         self.commit_invite(request, token, invite, ways, grant, sharing)
+            .await
     }
 
-    fn commit_invite(
+    async fn commit_invite(
         &self,
         request: &IssueInviteRequest,
         token: InviteToken,
@@ -2995,17 +2997,13 @@ impl ServingController {
         // Hold activation through the ledger write. A concurrent stop or restart
         // requires review again and must never restart serving implicitly.
         let _active = if request.reviewed_invite.is_some() {
-            let guard = self
-                .active
-                .try_lock()
-                .ok()
-                .filter(|active| active.is_some())
-                .ok_or_else(|| {
-                    PairingFailure::new(
-                        SessionErrorCode::ServingListenerFailed,
-                        "Serving changed. Review the invite again.",
-                    )
-                })?;
+            let guard = self.active.lock().await;
+            if guard.is_none() {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::ServingListenerFailed,
+                    "Serving changed. Review the invite again.",
+                ));
+            }
             Some(guard)
         } else {
             None

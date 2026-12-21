@@ -1074,9 +1074,10 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
             Button::new(label)
                 .variant(ButtonVariant::Outline)
                 .disabled(
-                    review.is_none()
-                        && (!window.model.access_reading().ready
-                            || window.model.access_reading().running != Some(true)),
+                    window.model.issuance().pending()
+                        || review.is_none()
+                            && (!window.model.access_reading().ready
+                                || window.model.access_reading().running != Some(true)),
                 )
                 .on_press(move |w: &mut Window, tx: &mut Tx| w.serving_command(command, tx))
                 .build(kit)
@@ -1133,7 +1134,8 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                     Button::new(label.clone())
                         .variant(ButtonVariant::Outline)
                         .disabled(
-                            !window.model.access_reading().ready || window.model.issuance.pending(),
+                            !window.model.access_reading().ready
+                                || window.model.issuance().pending(),
                         )
                         .on_press(move |w: &mut Window, _: &mut Tx| {
                             w.model.invite_way_command(
@@ -1854,7 +1856,7 @@ fn remote_details_drawer(
 use shaman_client_model::{
     commands::SemanticCommandId as Id,
     invite_ways::{PRESETS, TERMS, lifetime},
-    paired_peers::{InviteCreationSharingReview, capability_words, ceiling_words},
+    paired_peers::InviteCreationSharingReview,
 };
 use shaman_protocol::IssueInviteRequest;
 use std::time::SystemTime;
@@ -1902,11 +1904,8 @@ impl Window {
         id: Id,
         edit: impl FnOnce(&mut shaman_client_model::invite_ways::Issuance),
     ) {
-        if id == Id::ServeInviteGrant
-            && self.model.invite_choices().is_some()
-            && !self.model.issuance.pending()
-        {
-            edit(&mut self.model.issuance)
+        if id == Id::ServeInviteGrant {
+            self.model.edit_issuance(edit)
         }
     }
     fn issue_invite_action(&mut self, action: InviteAction, tx: &mut Tx) {
@@ -1923,14 +1922,19 @@ impl Window {
             }
             (Id::ServeCopyInvite, _) => {
                 if let Some(i) = model.private_invite(now) {
-                    self.services
-                        .clipboard
-                        .copy_invite(tx, i.invite.0.clone(), i.serial);
+                    let serial = i.serial;
+                    if let Some(ok) =
+                        self.services
+                            .clipboard
+                            .copy_invite(tx, i.invite.0.clone(), serial)
+                    {
+                        model.invite_copied(serial, ok);
+                    }
                 }
             }
             (Id::ServeRevealInvite, _) => {
                 if model.private_invite(now).is_some() {
-                    model.issuance.revealed ^= true;
+                    model.reveal_invite(!model.issuance().revealed);
                 }
             }
             (id, InviteAction::Expand) => {
@@ -1978,7 +1982,7 @@ fn review_access(
     request: Option<IssueInviteRequest>,
 ) -> El {
     let model = &window.model;
-    let draft = &model.issuance;
+    let draft = model.issuance();
     let grant = draft.grant.grant();
     let sharing = InviteCreationSharingReview::of(
         grant.reads_network(),
@@ -1986,24 +1990,16 @@ fn review_access(
         model.remotes().listed(),
     );
     let busy = draft.pending();
-    let permissions = grant
-        .capabilities()
-        .iter()
-        .map(|cap| capability_words(*cap).label)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let permissions = shaman_client_model::invite_ways::permissions(&grant);
+    let mut summary = grant.summary();
+    if !permissions.is_empty() {
+        summary.push_str(" · ");
+        summary.push_str(&permissions);
+    }
     card = card
         .child(invite_note("invite-terms", TERMS, kit))
         .child(invite_note("invite-presets", PRESETS, kit))
-        .child(invite_note(
-            "invite-grant",
-            format!(
-                "{} · {} · {permissions}",
-                grant.summary(),
-                ceiling_words(grant.posture_ceiling()).label
-            ),
-            kit,
-        ))
+        .child(invite_note("invite-grant", summary, kit))
         .child(invite_button(
             kit,
             "invite-access",
@@ -2043,7 +2039,9 @@ fn review_access(
             InviteAction::Share,
             busy,
         ));
-    if model.access_reading().invite.is_standing() {
+    if model.access_reading().invite.is_standing()
+        || model.private_invite(window.invite_now()).is_some()
+    {
         card = card.child(invite_note(
             "invite-blocked",
             "An invite is live. End it or wait for it to expire before creating another.",
@@ -2068,7 +2066,7 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
     let model = &window.model;
     let now = window.invite_now();
     if let Some(invite) = model.private_invite(now) {
-        let shown = model.issuance.revealed;
+        let shown = model.issuance().revealed;
         card = card
             .child(invite_note("invite-time", lifetime(invite, now), kit))
             .child(invite_button(
@@ -2089,6 +2087,8 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
             card = card.child(
                 text(invite.invite.0.clone())
                     .key("invite-secret")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_base)
                     .role("text")
                     .label("Complete invite")
                     .selectable(true)
@@ -2102,7 +2102,7 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
             kit,
         ));
     }
-    if let Some(note) = model.issuance.message {
+    if let Some(note) = model.issuance().message.as_deref() {
         card = card.child(invite_note("invite-result", note, kit));
     }
     card

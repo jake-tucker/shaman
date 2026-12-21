@@ -212,6 +212,8 @@ impl Services {
             drop_hovers: drops.hovers.clone(),
             posed_files: drops.posed.clone(),
             copied: clipboard.copied.clone(),
+            #[cfg(test)]
+            fail_invite: clipboard.fail_invite.clone(),
             copied_images: clipboard.copied_images.clone(),
             #[cfg(test)]
             fail_links: links.fail.clone(),
@@ -411,7 +413,7 @@ pub(crate) trait SaveFile {
 
 /// Writing text or images to the system's clipboard, as "Copy details" and "Copy image" do.
 pub(crate) trait Clipboard {
-    fn copy_invite(&mut self, tx: &mut Tx, text: String, serial: u64);
+    fn copy_invite(&mut self, tx: &mut Tx, text: String, serial: u64) -> Option<bool>;
     fn copy(&mut self, tx: &mut Tx, text: String);
     fn copy_image(&mut self, tx: &mut Tx, png: Vec<u8>);
 }
@@ -759,10 +761,11 @@ impl SaveFile for RuneSaveFile {
 struct RuneClipboard;
 
 impl Clipboard for RuneClipboard {
-    fn copy_invite(&mut self, tx: &mut Tx, text: String, serial: u64) {
+    fn copy_invite(&mut self, tx: &mut Tx, text: String, serial: u64) -> Option<bool> {
         tx.copy_then(text, move |w: &mut crate::window::Window, result, _| {
-            w.model.issuance.copy_result(serial, result.is_ok())
+            w.model.invite_copied(serial, result.is_ok())
         });
+        None
     }
     fn copy(&mut self, tx: &mut Tx, text: String) {
         tx.copy(text);
@@ -802,6 +805,8 @@ pub(crate) type PosedSaves = Rc<RefCell<VecDeque<PosedSave>>>;
     allow(dead_code, reason = "scenes take the window's own services")
 )]
 pub(crate) struct Recorded {
+    #[cfg(test)]
+    pub(crate) fail_invite: Rc<std::cell::Cell<bool>>,
     pub(crate) revealed: Rc<RefCell<Vec<PathBuf>>>,
     /// Every save dialog request and payload submitted, in order.
     pub(crate) save_requests: Rc<RefCell<Vec<RecordedSave>>>,
@@ -949,14 +954,19 @@ impl SaveFile for RecordingSaveFile {
 #[cfg(any(debug_assertions, test))]
 #[derive(Default)]
 struct RecordingClipboard {
+    fail_invite: Rc<std::cell::Cell<bool>>,
     copied: Rc<RefCell<Vec<String>>>,
     copied_images: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl Clipboard for RecordingClipboard {
-    fn copy_invite(&mut self, tx: &mut Tx, text: String, _serial: u64) {
+    fn copy_invite(&mut self, tx: &mut Tx, text: String, _serial: u64) -> Option<bool> {
+        if self.fail_invite.get() {
+            return Some(false);
+        }
         self.copy(tx, text);
+        Some(true)
     }
 
     fn copy(&mut self, _: &mut Tx, text: String) {

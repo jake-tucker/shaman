@@ -1003,3 +1003,66 @@ fn review_real_invite(action: ReviewAction) {
     );
     window.close();
 }
+
+#[test]
+fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() {
+    use crate::run::own::OwnAnswer;
+    use futures_util::FutureExt;
+    use shaman::tui::{Application, ApplicationEvent};
+    use shaman_client_model::invite_ways::IssueFailure;
+    use shaman_protocol::{IssueInviteRequest, Way};
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("invite-both"));
+    let address = tokio.block_on(local.enable_serving());
+    let mut stream = tokio
+        .block_on(ManagedClient::connect(local.client_config()))
+        .unwrap();
+    let mut terminal = Application::default();
+    let (mut window, _holder) = on_its_landing(&local);
+    let mut drain = |terminal: &mut Application| {
+        while let Some(event) = stream.next().now_or_never() {
+            terminal
+                .handle_event(ApplicationEvent::Managed(event.unwrap()))
+                .unwrap();
+        }
+    };
+    window.until("both attached", |rt| {
+        drain(&mut terminal);
+        (rt.state.model.access_reading().ready && terminal.client_model().access_reading().ready)
+            .then_some(())
+    });
+    let mut review = IssueInviteRequest::offering(vec![Way::Direct(address)])
+        .granting(PeerGrantPreset::Observe.grant());
+    review.reviewed_invite = Some(0);
+    let id = uuid::Uuid::new_v4();
+    window
+        .rt
+        .update(|w, _| assert!(w.model.track_issuance(id, &review)));
+    let local_admin = local.user.administration();
+    let issue = || shaman_client_runtime::access::issue_invite(&local_admin, review.clone());
+    // Hold the window's stream until the real HTTP reply has been handled.
+    let invite = tokio.block_on(issue()).unwrap();
+    let serial = invite.serial;
+    let secret = invite.invite.0.clone();
+    assert!(!window.rt.state.model.access_reading().invite.is_standing());
+    crate::testing::hand_own(&mut window.rt, OwnAnswer::InviteIssued(id, Ok(invite)));
+    let now = std::time::SystemTime::now();
+    assert!(window.rt.state.model.private_invite(now).is_some());
+    assert!(matches!(
+        tokio.block_on(issue()),
+        Err(IssueFailure::Refused(_))
+    ));
+    window.until("both know the same standing", |rt| {
+        drain(&mut terminal);
+        (rt.state.model.access_reading().invite.serial == serial
+            && terminal.client_model().access_reading().invite.serial == serial)
+            .then_some(())
+    });
+    assert!(terminal.client_model().private_invite(now).is_none());
+    assert!(window.rt.state.model.private_invite(now).is_some());
+    for model in [&window.rt.state.model, terminal.client_model()] {
+        assert!(!format!("{model:?}").contains(&secret));
+        assert!(!format!("{:?}", model.access_reading()).contains(&secret));
+    }
+    window.close();
+}

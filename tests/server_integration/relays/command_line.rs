@@ -2768,3 +2768,72 @@ async fn reviewed_serving_lost_reply_leaves_saved_preference_and_reports_failed_
     server.stop_serving().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn reviewed_invite_grants_are_applied_only_once_and_secrets_stay_out_of_logs() {
+    use shaman::protocol::{PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling};
+    let captured = super::Captured::default();
+    let writer = captured.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish(),
+    );
+    tracing::info!("capturing invite logs");
+    for grant in [
+        PeerGrantPreset::Operate.grant(),
+        PeerGrantPreset::Full.grant(),
+        PeerGrant::new([PeerCapability::UsageRead], PostureCeiling::Ask),
+        PeerGrant::new([], PostureCeiling::Ask),
+    ] {
+        let mut workstation = TestServer::start("invite-standing-spent").await;
+        let laptop = TestServer::start("invite-standing-spent-laptop").await;
+        workstation.serve().await;
+        let at = Way::Direct(workstation.listening_at().expect("the listener is open"));
+
+        let mut review = IssueInviteRequest::offering(vec![at.clone()])
+            .granting(grant.clone())
+            .with_reviewed_sharing(false, true, true);
+        review.reviewed_invite = Some(0);
+        let issued = workstation
+            .client
+            .issue_invite(review.clone())
+            .await
+            .unwrap();
+        assert!(workstation.client.issue_invite(review).await.is_err());
+        assert!(workstation.client.list_peers().await.unwrap().is_empty());
+        let redeem = || RedeemInviteRequest {
+            invite: issued.invite.clone(),
+            name: Some("workstation".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+            network_sharing: None,
+            network_sharing_reviewed: true,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
+        };
+        laptop.client.redeem_invite(redeem()).await.unwrap();
+        let other = TestServer::start("invite-second-reader").await;
+        assert!(other.client.redeem_invite(redeem()).await.is_err());
+        other.shutdown().await;
+        let told = told_invite(&mut workstation, |told| told.state != InviteState::Standing).await;
+        let paired = workstation.client.list_peers().await.unwrap();
+        assert_eq!(paired.len(), 1, "{paired:?}");
+        assert_eq!(
+            (told.serial, told.state),
+            (issued.serial, InviteState::Spent)
+        );
+        assert_eq!(paired[0].grant.grant(), Some(grant));
+
+        laptop.shutdown().await;
+        workstation.shutdown().await;
+        let logs = captured.0.lock().unwrap();
+        let logs = String::from_utf8_lossy(&logs);
+        assert!(logs.contains("capturing invite logs"));
+        assert!(!logs.contains(&issued.invite.0));
+    }
+}

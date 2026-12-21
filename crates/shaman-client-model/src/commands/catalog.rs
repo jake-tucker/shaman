@@ -3281,7 +3281,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         over_issues: OverIssues::Leaves,
         title: "Reveal invite",
         reach: SemanticReach::Client,
-        description: "Reveal the fresh invite through the terminal",
+        description: "Show or hide the complete invite for manual copying",
         only: None,
         listed: None,
         slash: None,

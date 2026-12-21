@@ -323,8 +323,8 @@ impl Window {
             part_key(&id, "details")
         } else if let Some(key) = self.settings.serving.back_in_remote() {
             key
-        } else if self.model.issuance.revealed {
-            self.model.issuance.revealed = false;
+        } else if self.model.issuance().revealed {
+            self.model.reveal_invite(false);
             "invite-reveal".to_owned()
         } else if self.model.invite_choices().is_some() {
             self.model.cancel_invite_ways();
@@ -1576,7 +1576,7 @@ impl GrantChange {
     }
 }
 pub(super) fn invite_controls(window: &Window, kit: &Kit) -> El {
-    let issuance = &window.model.issuance;
+    let issuance = window.model.issuance();
     grant_controls(&issuance.grant, issuance.pending(), true, true, kit)
 }
 fn grant_controls(draft: &GrantDraft, saving: bool, stacked: bool, invite: bool, kit: &Kit) -> El {
@@ -1601,7 +1601,7 @@ fn grant_controls(draft: &GrantDraft, saving: bool, stacked: bool, invite: bool,
         } else {
             PRESETS_KEY
         },
-        PRESET,
+        (PRESET, saving),
         &GrantChoice::ALL.map(GrantChoice::words),
         GrantChoice::ALL
             .iter()
@@ -1662,7 +1662,7 @@ fn grant_controls(draft: &GrantDraft, saving: bool, stacked: bool, invite: bool,
         } else {
             CEILINGS_KEY
         },
-        POSTURE_LIMIT,
+        (POSTURE_LIMIT, saving),
         &PostureCeiling::ALL.map(ceiling_words),
         PostureCeiling::ALL
             .iter()
@@ -1867,7 +1867,7 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
 /// none of them.
 fn choices(
     key: &'static str,
-    label: &'static str,
+    (label, saving): (&'static str, bool),
     words: &[ChoiceWords],
     selected: Option<usize>,
     unselected: &'static str,
@@ -1881,6 +1881,9 @@ fn choices(
         .on_pick(move |window: &mut Window, index, _| pick(window, index));
     for (index, words) in words.iter().enumerate() {
         control = control.description(index, words.about);
+        if saving {
+            control = control.segment_state(index, rune_kit::State::Disabled);
+        }
     }
     col()
         .w_full()

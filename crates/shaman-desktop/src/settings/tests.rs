@@ -7152,6 +7152,13 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
             assert_eq!(e.role, "button");
             assert_eq!(e.label.as_deref(), Some(label));
         };
+        button(&rt, "invite-share", "Share connection details · On");
+        scroll_list_to(&mut rt, "invite-share");
+        press(&mut rt, "invite-share");
+        settled(&mut rt);
+        button(&rt, "invite-share", "Share connection details · Off");
+        press(&mut rt, "invite-share");
+        settled(&mut rt);
         button(&rt, "invite-access", "Edit permissions");
         button(&rt, "invite-create", "Create invite");
         scroll_list_to(&mut rt, "invite-create");
@@ -7166,20 +7173,12 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
         assert_eq!(request.reviewed_invite, Some(0));
         assert_eq!(request.grant, PeerGrantPreset::Operate.grant().into());
         let secret = "shaman-v2-".to_owned() + &"a".repeat(1100);
-        land(
-            &mut rt,
-            server(ManagedEvent::InviteStanding(InviteStanding {
-                serial: 7,
-                state: InviteState::Standing,
-                ..Default::default()
-            })),
-        );
         assert!(find(&rt, "invite-copy").is_none());
         crate::testing::hand_own(
             &mut rt,
             OwnAnswer::InviteIssued(
                 id,
-                Some(IssuedInvite {
+                Ok(IssuedInvite {
                     serial: 7,
                     invite: secret.clone().into(),
                     ways: request.ways,
@@ -7192,16 +7191,31 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
         button(&rt, "invite-copy", "Copy invite");
         button(&rt, "invite-reveal", "Show invite");
         assert_eq!(focused(&rt).as_deref(), Some("invite-copy"));
+        land(
+            &mut rt,
+            server(ManagedEvent::InviteStanding(InviteStanding {
+                serial: 7,
+                state: InviteState::Standing,
+                ..Default::default()
+            })),
+        );
+
         assert!(find(&rt, "invite-secret").is_none());
         assert!(copied.borrow().is_empty());
         send_key(&mut rt, Key::Enter, BARE);
         assert_eq!(copied.borrow().as_slice(), std::slice::from_ref(&secret));
-        rt.update(|w, _| w.model.issuance.copy_result(7, false));
+        settled(&mut rt);
+        assert!(text_of(&rt, "invite-result").contains("Invite copied"));
+        opened.recorded.fail_invite.set(true);
+        send_key(&mut rt, Key::Enter, BARE);
         settled(&mut rt);
         assert!(text_of(&rt, "invite-result").contains("manually"));
         scroll_list_to(&mut rt, "invite-reveal");
         press(&mut rt, "invite-reveal");
         settled(&mut rt);
+        let shown = element(&rt, "invite-secret");
+        assert_eq!(shown.role, "text");
+        assert_eq!(shown.label.as_deref(), Some("Complete invite"));
         assert_eq!(text_of(&rt, "invite-secret"), secret);
         button(&rt, "invite-reveal", "Hide invite");
         assert!(text_of(&rt, "invite-time").contains("10:00"));
@@ -7221,5 +7235,94 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
         settled(&mut rt);
         assert!(find(&rt, "invite-secret").is_none() && find(&rt, "invite-copy").is_none());
         assert_eq!(*copied.borrow(), [secret]);
+    }
+}
+
+#[test]
+fn an_invite_refusal_preserves_the_review_and_a_late_success_survives_closing_settings() {
+    use crate::run::own::OwnAnswer;
+    use shaman_client_model::invite_ways::IssueFailure;
+    use shaman_protocol::{IssuedInvite, SessionError, SessionErrorCode};
+    for platform in Platform::ALL {
+        let mut rt = Opening::new().open().rt;
+        let _replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-permissions");
+        rt.update(|w, _| w.platform = platform);
+        settled(&mut rt);
+        let review = rt.state.model.invite_ways().unwrap().request.unwrap();
+        let start = |rt: &mut Runtime<Window>| {
+            let mut id = None;
+            rt.update(|w, _| id = Some(w.model.start_issuance(&review).unwrap().0));
+            id.unwrap()
+        };
+        let id = start(&mut rt);
+        settled(&mut rt);
+        let tree = rt.accessibility_json();
+        for key in ["invite-ways", "invite-share", "invite-create"] {
+            assert!(
+                a11y_states(a11y_node(&tree, key).unwrap()).contains(&"disabled"),
+                "{key}"
+            );
+        }
+        for key in ["invite-presets-control", "invite-ceilings"] {
+            let group = a11y_node(&tree, key).unwrap();
+            let choices = group["children"].as_array().unwrap();
+            assert!(
+                !choices.is_empty() && choices.iter().all(|c| a11y_states(c).contains(&"disabled")),
+                "{group}"
+            );
+        }
+        let reason = "Network addresses changed. Review the ways and create the invite again.";
+        let refusal = SessionError::new(SessionErrorCode::InvalidInviteWays, reason);
+        crate::testing::hand_own(
+            &mut rt,
+            OwnAnswer::InviteIssued(id, Err(IssueFailure::Refused(Box::new(refusal)))),
+        );
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "invite-result"), reason);
+        assert!(rt.state.model.issuance().expanded);
+        assert_eq!(
+            rt.state.model.invite_ways().unwrap().request.as_ref(),
+            Some(&review)
+        );
+        let id = start(&mut rt);
+        rt.update(|w, tx| w.close_settings(tx));
+        assert!(rt.state.model.issuance().pending());
+        let expiry = std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis(rt.state.session_clock.now().0 + 600_000);
+        crate::testing::hand_own(
+            &mut rt,
+            OwnAnswer::InviteIssued(
+                id,
+                Ok(IssuedInvite {
+                    serial: 1,
+                    invite: "private".into(),
+                    ways: review.ways,
+                    expires_at: expiry,
+                }),
+            ),
+        );
+        settled(&mut rt);
+        assert!(!rt.state.settings.is_open());
+        assert_ne!(focused(&rt).as_deref(), Some("invite-copy"));
+        assert!(
+            rt.state
+                .model
+                .private_invite(expiry - std::time::Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(!rt.state.model.issuance().revealed);
+        rt.update(|w, tx| {
+            w.open_settings(tx);
+            w.show_settings_group(
+                shaman_protocol::settings::SettingGroup::RemoteAccess,
+                true,
+                tx,
+            );
+        });
+        settled(&mut rt);
+        assert!(find(&rt, "invite-copy").is_some());
+        assert!(find(&rt, "invite-secret").is_none());
     }
 }
