@@ -71,7 +71,7 @@ enum ClientCommand {
         reply: oneshot::Sender<Result<NetworkResume, MultipathError>>,
     },
     OpenRoute {
-        generation: Option<u64>,
+        network: watch::Receiver<NetworkState>,
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
@@ -210,29 +210,25 @@ impl ClientMultipathHandle {
         allow_consuming_spare: bool,
         punch: Option<PendingPunch>,
     ) -> Result<(RouteId, PathId), MultipathError> {
-        // Wait outside the driver so it can process the resume or a
-        // policy cut. A queued request belongs only to this generation.
-        let mut network = self.network.subscribe();
-        let state = *network.borrow_and_update();
-        if state.paused && !self.observed.borrow().closed {
-            return Err(MultipathError::NetworkChanged);
-        }
-        if self.observed.borrow().resumed != state.change {
+        // Wait outside the driver while retaining the original watch
+        // cursor, even if a pause and resume coalesce. Always go through
+        // the driver so an earlier policy cut wins over a network change.
+        let network = self.network.subscribe();
+        let state = *network.borrow();
+        if !state.paused && self.observed.borrow().resumed != state.change {
             let mut observed = self.observed.clone();
+            let mut change = network.clone();
             tokio::select! {
-                biased;
-                // A fenced driver is still alive. Let it return the exact
-                // outcome, including whether a fresh connection is allowed.
                 ready = observed.wait_for(|s| s.closed || s.resumed == state.change) => {
                     ready.map_err(|_| MultipathError::CoordinatorStopped)?;
                 }
-                _ = network.changed() => return Err(MultipathError::NetworkChanged),
+                _ = change.changed() => {}
             }
         }
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ClientCommand::OpenRoute {
-                generation: state.change,
+                network,
                 route,
                 promote_on_ready,
                 allow_consuming_spare,
@@ -716,7 +712,7 @@ impl ClientMultipathDriver {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(ClientCommand::OpenRoute {
-                            generation,
+                            network,
                             route,
                             promote_on_ready,
                             allow_consuming_spare,
@@ -724,9 +720,13 @@ impl ClientMultipathDriver {
                             reply,
                         }) => {
                             if reply.is_closed() { continue; }
+                            let superseded = {
+                                let request = network.borrow();
+                                request.has_changed() || request.paused || request.change != self.resumed
+                            };
                             let res = if let Some(need) = &self.fresh_recovery {
                                 Err(MultipathError::ConnectionFenced(need.clone()))
-                            } else if self.network.borrow().paused || self.awaiting_network() || generation != self.resumed {
+                            } else if superseded {
                                 Err(MultipathError::NetworkChanged)
                             } else {
                                 self.handle_open_route(route, promote_on_ready, allow_consuming_spare, punch)

@@ -1077,11 +1077,17 @@ async fn peer_removal_fences_a_route_waiting_for_network_resume() {
             .await
             .is_err()
     );
-    rig.client_coord
-        .apply_policy_cut(PolicyCut::PeerRemoved)
-        .await
-        .unwrap();
-    let result = timeout(Duration::from_millis(250), pending).await.unwrap();
+    // Queue the cut first. Immediately pause and supersede the network
+    // before the driver gets to publish its terminal status.
+    let (cut, result) = tokio::join!(
+        biased;
+        rig.client_coord.apply_policy_cut(PolicyCut::PeerRemoved),
+        async {
+            rig.client_coord.update_network(false, Some(2));
+            timeout(Duration::from_millis(250), pending).await.unwrap()
+        },
+    );
+    cut.unwrap();
     assert!(
         matches!(&result, Err(MultipathError::ConnectionFenced(need)) if !need.retry_fresh_connection_permitted),
         "expected terminal peer-removal outcome, got {result:?}"
