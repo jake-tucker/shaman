@@ -162,7 +162,7 @@ Only fourteen files are modified (`config/transport.rs`, `crypto.rs`, `crypto/ru
    - `mod.rs` adds `Connection::probe_stalled_streams`. Both the request and `poll_transmit_on_path` check `needs_stream_probe`. The path must be established, confirmed, validated and available, with outstanding stream work, congestion credit and a backed-off timeout over one base interval away. A pending loss decision or ordinary probe takes priority. `can_send_1rtt` schedules the request under normal pacing and congestion control.
    - `streams/state.rs` adds `StreamsState::has_live_sender` to exclude cancelled streams even while their packets remain in flight.
    - `paths.rs` keeps `PathData::stream_probe` on the current path generation. `StreamProbe` tracks one request between ACKs. A new ACK or a network reset clears it. Demotion and cancellation can discard a queued request without consuming a regular ping.
-   - `packet_builder.rs` adds `PacketBuilder::write_stream_probe` for a ping with an immediate ACK request where negotiated. `SentFrames::stream_probe` identifies that packet in `finish_and_track`. Only a supplemental probe without ordinary data preserves the previous timeout. The packet number, actual send time, bytes in flight, pacing and congestion accounting are all recorded normally.
+   - `packet_builder.rs` adds `PacketBuilder::write_stream_probe` for a ping with an immediate ACK request where negotiated. It marks the packet in `SentFrames::stream_probe`, defined in `mod.rs`. `finish_and_track` preserves the previous timeout only for a supplemental probe without ordinary data. The packet number, actual send time, bytes in flight, pacing and congestion accounting are all recorded normally.
 
 ### Regression coverage
 
