@@ -148,6 +148,29 @@ pub(super) struct SentChallengeInfo {
     pub(super) network_path: FourTuple,
 }
 
+/// At most one supplemental ping until ACK progress or a network reset.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum StreamProbe {
+    #[default]
+    Ready,
+    Queued {
+        original_pto: Instant,
+    },
+    Sent,
+}
+
+impl StreamProbe {
+    /// Preserve the old timer only for the extra ping itself. New data
+    /// and a real timeout always use the ordinary send-time calculation.
+    pub(super) fn preserve_pto(&mut self, now: Instant, probe_only: bool) -> bool {
+        let Self::Queued { original_pto } = *self else {
+            return false;
+        };
+        *self = Self::Sent;
+        probe_only && now < original_pto
+    }
+}
+
 /// State of particular network path 4-tuple within a [`PacketNumberSpace`].
 ///
 /// With QUIC-Multipath a path is identified by a [`PathId`] and it is possible to have
@@ -261,6 +284,7 @@ pub(super) struct PathData {
     ///
     /// [`LossDetection`]: super::timer::PathTimer::LossDetection
     pub(super) pto_count: u32,
+    pub(super) stream_probe: StreamProbe,
 
     //
     // Per-path idle & keep alive
@@ -362,6 +386,7 @@ impl PathData {
             status: Default::default(),
             first_packet: None,
             pto_count: 0,
+            stream_probe: StreamProbe::Ready,
             idle_timeout: config.default_path_max_idle_timeout,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
@@ -414,6 +439,7 @@ impl PathData {
             status: prev.status.clone(),
             first_packet: None,
             pto_count: 0,
+            stream_probe: StreamProbe::Ready,
             idle_timeout: prev.idle_timeout,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,

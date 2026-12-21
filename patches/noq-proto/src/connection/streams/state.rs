@@ -611,6 +611,14 @@ impl StreamsState {
         builder.sent_frames().stream_frames.clone()
     }
 
+    /// Packets can still be in flight after the application cancels a send.
+    pub(crate) fn has_live_sender(&self, id: StreamId) -> bool {
+        self.send
+            .get(&id)
+            .and_then(Option::as_ref)
+            .is_some_and(|stream| !stream.is_reset())
+    }
+
     pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta) {
         let mut entry = match self.send.entry(frame.id) {
             hash_map::Entry::Vacant(_) => return,

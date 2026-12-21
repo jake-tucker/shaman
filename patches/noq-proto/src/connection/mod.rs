@@ -85,7 +85,7 @@ pub use paths::{
     ClosedPath, MultipathCapacity, PathAbandonReason, PathEvent, PathId, PathProgress, PathStatus,
     PreValidationBudget, RttEstimator, SetPathStatusError,
 };
-use paths::{PathData, PathState, PathStatusState};
+use paths::{PathData, PathState, PathStatusState, StreamProbe};
 
 pub(crate) mod qlog;
 pub(crate) mod send_buffer;
@@ -3313,6 +3313,61 @@ impl Connection {
         Ok(())
     }
 
+    /// Request one ordinary ping after the underlying transport changes on a
+    /// stalled sending path. Only a peer ACK can establish new progress.
+    pub fn probe_stalled_streams(&mut self, now: Instant, id: PathId) -> bool {
+        if !self.state.is_established()
+            || !self.is_handshake_confirmed()
+            || self.abandoned_paths.contains(&id)
+            || self.loss_time_and_space(id).is_some()
+        {
+            return false;
+        }
+        let Some(path) = self.path(id) else {
+            return false;
+        };
+        if !path.validated
+            || path.local_status() != PathStatus::Available
+            || path.pto_count == 0
+            || path.stream_probe != StreamProbe::Ready
+            || path.in_flight.ack_eliciting == 0
+            || path.in_flight.bytes + u64::from(path.current_mtu()) > path.congestion.window()
+        {
+            return false;
+        }
+        let Some(due) = self
+            .timers
+            .get(Timer::PerPath(id, PathTimer::LossDetection))
+        else {
+            return false;
+        };
+        if due <= now + self.pto(SpaceKind::Data, id) {
+            return false;
+        }
+        let generation = path.generation();
+        let immediate = self.peer_supports_ack_frequency();
+        let Some(space) = self.spaces[SpaceId::Data].number_spaces.get_mut(&id) else {
+            return false;
+        };
+        if space.loss_probes != 0
+            || space.pending_ping
+            || space.pending_immediate_ack
+            || !space.sent_packets.iter().any(|(_, packet)| {
+                packet.path_generation == generation
+                    && packet
+                        .stream_frames
+                        .iter()
+                        .any(|frame| self.streams.has_live_sender(frame.id))
+            })
+        {
+            return false;
+        }
+        space.pending_ping = true;
+        space.pending_immediate_ack = immediate;
+        self.path_data_mut(id).stream_probe = StreamProbe::Queued { original_pto: due };
+        true
+    }
+
     /// Update traffic keys spontaneously
     ///
     /// This can be useful for testing key updates, as they otherwise only happen infrequently.
@@ -3666,7 +3721,9 @@ impl Connection {
         // exponential backoff from the PTO timer and would result in too many tail-loss
         // probes being sent.
         if self.peer_completed_handshake_address_validation() {
-            self.path_data_mut(path).pto_count = 0;
+            let data = self.path_data_mut(path);
+            data.pto_count = 0;
+            data.stream_probe = StreamProbe::Ready;
         }
 
         // Explicit congestion notification
@@ -6747,6 +6804,7 @@ impl Connection {
             // Self::peer_competed_handshake_address_validation.
             if let Some(path) = self.paths.get_mut(&path_id) {
                 path.data.pto_count = 0;
+                path.data.stream_probe = StreamProbe::Ready;
             }
             self.set_loss_detection_timer(now, path_id);
 

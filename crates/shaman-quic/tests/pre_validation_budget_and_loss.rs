@@ -910,6 +910,96 @@ fn established_backup() -> (ProtoSim, PathId) {
     (sim, backup)
 }
 
+fn stalled_sender() -> (ProtoSim, PathId, noq_proto::StreamId) {
+    let (mut sim, backup) = established_backup();
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    let stream = conn.streams().open(noq_proto::Dir::Uni).unwrap();
+    conn.send_stream(stream).write(b"outstanding").unwrap();
+    conn.send_stream(stream).finish().unwrap();
+    assert!(!sim.drain_server_transmits().is_empty());
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+
+    // Discard the update and the first three rounds of loss probes.
+    // The path now has a long backed-off timeout, even on loopback.
+    for _ in 0..3 {
+        let conn = sim.server_conn.as_mut().unwrap();
+        sim.now = conn.poll_timeout().unwrap();
+        conn.handle_timeout(sim.now);
+        assert!(!sim.drain_server_transmits().is_empty());
+    }
+    sim.now += Duration::from_millis(10);
+    (sim, backup, stream)
+}
+
+#[test]
+fn a_transport_change_ignores_cancelled_streams() {
+    let (mut sim, _, stream) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    conn.send_stream(stream).reset(0u32.into()).unwrap();
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+}
+
+#[test]
+fn a_transport_change_does_not_race_an_imminent_timeout() {
+    let (mut sim, _, _) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let due = conn.poll_timeout().unwrap();
+    sim.now = due - Duration::from_millis(1);
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    assert_eq!(conn.poll_timeout(), Some(due));
+    assert!(sim.drain_server_transmits().is_empty());
+}
+
+#[test]
+fn new_stream_data_after_a_transport_change_gets_the_normal_timeout() {
+    let (mut sim, _, _) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let due = conn.poll_timeout().unwrap();
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    assert_eq!(sim.drain_server_transmits().len(), 1);
+
+    // A slower carrier can keep the probe queued. Don't race it with
+    // another probe based on the old transport's RTT.
+    sim.now += Duration::from_millis(80);
+    assert!(sim.now < due);
+    sim.step_timers();
+    assert!(sim.drain_server_transmits().is_empty());
+
+    // Real traffic still restarts the backed-off wait from its send time.
+    let conn = sim.server_conn.as_mut().unwrap();
+    let next = conn.streams().open(noq_proto::Dir::Uni).unwrap();
+    conn.send_stream(next).write(b"next").unwrap();
+    assert_eq!(sim.drain_server_transmits().len(), 1);
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert!(conn.poll_timeout().unwrap() > due);
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+}
+
+#[test]
+fn losing_a_transport_change_probe_does_not_postpone_stream_recovery() {
+    let (mut sim, backup, _) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let due = conn.poll_timeout().unwrap();
+    assert!(!conn.probe_stalled_streams(sim.now, backup));
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    let hint = sim.drain_server_transmits();
+    assert_eq!(hint.len(), 1);
+    assert_eq!(hint[0].0.destination, CLIENT_ADDR);
+
+    // Even if the new transport loses the ping, the old deadline stands.
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    assert_eq!(conn.poll_timeout(), Some(due));
+    sim.now = due;
+    conn.handle_timeout(sim.now);
+    assert!(!sim.drain_server_transmits().is_empty());
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert!(conn.poll_timeout().unwrap() > due);
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+}
+
 #[test]
 fn loss_of_an_older_status_cannot_schedule_an_empty_primary_packet() {
     use noq_proto::PathStatus::Backup;

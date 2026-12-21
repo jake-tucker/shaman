@@ -325,6 +325,14 @@ impl Path {
         let mut state = self.conn.lock_and_wake("ping");
         state.inner.ping_path(self.id())
     }
+
+    /// Request a single congestion-controlled ping if stream traffic on this
+    /// path is waiting on a backed-off timeout after a transport change.
+    pub fn probe_stalled_streams(&self) -> bool {
+        let mut state = self.conn.lock_and_wake("probe_stalled_streams");
+        let now = state.runtime.now();
+        state.inner.probe_stalled_streams(now, self.id())
+    }
 }
 
 impl Drop for Path {
