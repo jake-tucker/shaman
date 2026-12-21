@@ -258,7 +258,7 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
             let reviewing = entries
                 .serving_review
                 .as_ref()
-                .is_some_and(|(a, _, _)| a == &address);
+                .is_some_and(|review| review.address == address);
             if reviewing {
                 let target = address.clone();
                 row = row
@@ -329,9 +329,11 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
                     kit,
                 ));
             } else if let Some(label) = relays::login_label(entry) {
-                if window.model.settings().serving.enabled && entry.serve_through {
+                if let Some(warning) =
+                    relays::resume_warning(entry, window.model.settings().serving.enabled)
+                {
                     row = row.child(
-                        text(relays::RESUME_WARNING)
+                        text(warning)
                             .wrap()
                             .role("status")
                             .key(format!("relay-resume-{address}"))

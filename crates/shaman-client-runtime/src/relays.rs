@@ -53,9 +53,9 @@ pub(crate) async fn run(local: Administration, request: Request) -> Answer {
                 .map_err(|e| e.to_string());
             Outcome::Added(result, local.list_relays().await.ok())
         }
-        Operation::Serve(address, on, review) => {
+        Operation::Serve(review) => {
             let result = local
-                .reviewed_relay_serve_through(&address, on, Some(review))
+                .reviewed_relay_serve_through(&review.address, review.on, Some(review.listing))
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());

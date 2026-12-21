@@ -3351,7 +3351,7 @@ fn pinned_relay_serving_is_a_separate_reviewed_choice() {
     });
     assert!(matches!(
         operation,
-        Some(shaman_client_model::relays::Operation::Serve(_, false, _))
+        Some(shaman_client_model::relays::Operation::Serve(review)) if !review.on
     ));
 }
 

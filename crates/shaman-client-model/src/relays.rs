@@ -113,7 +113,11 @@ pub fn serving_confirmation(address: &str, on: bool) -> String {
     }
 }
 
-pub const RESUME_WARNING: &str = "Serving through this relay can resume.";
+const RESUME_WARNING: &str = "Serving through this relay can resume.";
+
+pub fn resume_warning(row: &Relay, serving: bool) -> Option<&'static str> {
+    (serving && row.serve_through && row.state == RelayState::LoginNeeded).then_some(RESUME_WARNING)
+}
 
 pub fn login_warning(row: &Relay, serving: bool) -> String {
     let mut message = String::new();
@@ -123,8 +127,8 @@ pub fn login_warning(row: &Relay, serving: bool) -> String {
             account.username, account.provider
         );
     }
-    if serving && row.serve_through {
-        message.push_str(RESUME_WARNING);
+    if let Some(warning) = resume_warning(row, serving) {
+        message.push_str(warning);
         message.push(' ');
     }
     message.push_str(LOGIN_CAUTION);
@@ -151,6 +155,13 @@ pub fn already_listed(address: &str) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServingReview {
+    pub address: String,
+    pub on: bool,
+    pub listing: shaman_protocol::RelayLoginReview,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     List,
     Add(String),
@@ -160,7 +171,7 @@ pub enum Operation {
         revision: u64,
     },
     Follow(String, Uuid),
-    Serve(String, bool, shaman_protocol::RelayLoginReview),
+    Serve(ServingReview),
     Remove(String, RelayReview),
 }
 
@@ -294,7 +305,7 @@ struct Pending {
 
 #[derive(Clone, Debug, Default)]
 pub struct Entries {
-    pub serving_review: Option<(String, bool, shaman_protocol::RelayLoginReview)>,
+    pub serving_review: Option<ServingReview>,
     pub review: Option<(String, RelayReview)>,
     pub notice: String,
     pending: Option<Pending>,
@@ -483,12 +494,16 @@ impl ClientModel {
         if row.serve_through == on {
             return None;
         }
-        let target = (address.to_owned(), on, list.login_review());
+        let target = ServingReview {
+            address: address.to_owned(),
+            on,
+            listing: list.login_review(),
+        };
         let entries = &mut self.access_reading.entries;
         entries.review = None;
         entries.notice.clear();
         if entries.serving_review.take().as_ref() == Some(&target) {
-            Some(Operation::Serve(target.0, on, target.2))
+            Some(Operation::Serve(target))
         } else {
             entries.serving_review = Some(target);
             None
@@ -644,7 +659,12 @@ impl ClientModel {
         }
         let caller = pending.caller;
         if let Outcome::Served(result, refreshed) = answer.outcome {
-            let Operation::Serve(address, on, review) = &pending.operation else {
+            let Operation::Serve(ServingReview {
+                address,
+                on,
+                listing: review,
+            }) = &pending.operation
+            else {
                 return None;
             };
             let (address, on, review) = (address.clone(), *on, *review);
@@ -837,6 +857,29 @@ mod tests {
                 "Relay removed"
             }));
             assert!(client.take_relay_request().is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_login_lapse_can_resume_serving_on_approval() {
+        let (mut list, login) = example();
+        let row = &mut list.relays[0];
+        row.login = Some(login);
+        for state in [
+            RelayState::LoggedIn,
+            RelayState::LoginNeeded,
+            RelayState::Unreachable,
+        ] {
+            row.state = state;
+            for enabled in [true, false] {
+                for on in [true, false] {
+                    row.serve_through = on;
+                    assert_eq!(
+                        login_warning(row, enabled).contains(RESUME_WARNING),
+                        enabled && on && state == RelayState::LoginNeeded
+                    );
+                }
+            }
         }
     }
 

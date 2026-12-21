@@ -2198,36 +2198,36 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         // press is the reader's own and every other key is plainly the way
         // out. They wrap rather than run off a narrow box, and are laid out
         // before the list, which is given only the Rows they leave it.
-        let keys =
-            if let Some((address, on, _)) = &state.model.access_reading().entries.serving_review {
-                let warning = shaman_client_model::relays::serving_confirmation(address, *on);
-                format!("{warning}\ns confirm · any other key cancels")
-            } else if let Some((address, review)) = &state.model.access_reading().entries.review
-                && let Some(entry) = relays.iter().find(|r| r.address == *address)
-            {
-                let warning = shaman_client_model::relays::confirmation(entry, review);
-                format!("{warning}\nx confirm removal · any other key cancels")
-            } else if relays.is_empty() {
-                "a add · Esc close".to_owned()
-            } else {
-                let offer = overlay
-                    .selected_offer()
-                    .map(|offer| format!("{offer} · "))
-                    .unwrap_or_default();
-                let serve = match overlay.selected_serve_through() {
-                    Some(true) => "s stop serving through · ",
-                    Some(false) => "s serve through · ",
-                    None => "",
-                };
-                // A Relay a Config Document pins is not its reader's to remove
-                // here, which `x` says, naming the document, if they press it.
-                let remove = if overlay.selected_pinned() {
-                    ""
-                } else {
-                    "x remove · "
-                };
-                format!("↑↓ choose · a add · {offer}{serve}{remove}Esc close")
+        let keys = if let Some(review) = &state.model.access_reading().entries.serving_review {
+            let warning =
+                shaman_client_model::relays::serving_confirmation(&review.address, review.on);
+            format!("{warning}\ns confirm · any other key cancels")
+        } else if let Some((address, review)) = &state.model.access_reading().entries.review
+            && let Some(entry) = relays.iter().find(|r| r.address == *address)
+        {
+            let warning = shaman_client_model::relays::confirmation(entry, review);
+            format!("{warning}\nx confirm removal · any other key cancels")
+        } else if relays.is_empty() {
+            "a add · Esc close".to_owned()
+        } else {
+            let offer = overlay
+                .selected_offer()
+                .map(|offer| format!("{offer} · "))
+                .unwrap_or_default();
+            let serve = match overlay.selected_serve_through() {
+                Some(true) => "s stop serving through · ",
+                Some(false) => "s serve through · ",
+                None => "",
             };
+            // A Relay a Config Document pins is not its reader's to remove
+            // here, which `x` says, naming the document, if they press it.
+            let remove = if overlay.selected_pinned() {
+                ""
+            } else {
+                "x remove · "
+            };
+            format!("↑↓ choose · a add · {offer}{serve}{remove}Esc close")
+        };
         let keys = TextLayout::new(&keys, content_width)
             .rows()
             .map(|row| Line::styled(row.text.to_owned(), theme.text.subdued))
@@ -2261,15 +2261,13 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                     };
                     let serving = state.settings().serving.enabled;
                     let availability = shaman_client_model::relays::availability(relay, serving);
-                    let warning = if serving
-                        && relay.serve_through
-                        && relay.state != shaman_protocol::RelayState::Unreachable
+                    let mut status = format!("{status} · Serve through · {availability}");
+                    if let Some(warning) =
+                        shaman_client_model::relays::resume_warning(relay, serving)
                     {
-                        shaman_client_model::relays::RESUME_WARNING
-                    } else {
-                        ""
-                    };
-                    let status = format!("{status} · Serve through · {availability} {warning}");
+                        status.push(' ');
+                        status.push_str(warning);
+                    }
                     let status = if relay.pinned_in.is_none() {
                         format!("{status} · Added locally")
                     } else {

@@ -303,6 +303,64 @@ fn a_late_serve_through_answer_resolves_nothing_newer() {
 }
 
 #[test]
+fn restarting_during_a_serve_through_change_shows_the_saved_choice_and_accepts_input() {
+    for saved in [false, true] {
+        let mut application = serving_application(true);
+        let listing = open_relays(&mut application);
+        list(&mut application, listing, 4, vec![logged_in(COMPANY)]);
+        review_preference(&mut application);
+        let request = serve_through(press(&mut application, KeyCode::Char('s')), COMPANY, true);
+        assert!(prose(&application).contains("Turning serve through on"));
+        application
+            .handle_event(ApplicationEvent::Managed(ManagedEvent::Relays(
+                RelayListing {
+                    instance: uuid::Uuid::from_u128(8),
+                    revision: 1,
+                    relays: vec![Relay {
+                        serve_through: saved,
+                        ..logged_in(COMPANY)
+                    }],
+                },
+            )))
+            .unwrap();
+        let shown = prose(&application);
+        assert!(!shown.contains("Turning serve through"), "{shown}");
+        assert!(
+            shown.contains(if saved {
+                "Serve through · On"
+            } else {
+                "Serve through · Off"
+            }),
+            "{shown}"
+        );
+        application
+            .handle_event(ApplicationEvent::RelayServeThroughFailed {
+                request,
+                error: "obsolete reply".into(),
+            })
+            .unwrap();
+        assert!(!prose(&application).contains("obsolete reply"));
+        review_preference(&mut application);
+    }
+}
+
+#[test]
+fn only_a_missing_login_warns_that_serving_can_resume() {
+    let mut application = serving_application(true);
+    let listing = open_relays(&mut application);
+    list(
+        &mut application,
+        listing,
+        1,
+        vec![serving_through(logged_in(COMPANY))],
+    );
+    let warning = "Serving through this relay can resume.";
+    assert!(!prose(&application).contains(warning));
+    push(&mut application, 2, vec![serving_through(relay(COMPANY))]);
+    assert!(prose(&application).contains(warning));
+}
+
+#[test]
 fn another_clients_change_retires_the_confirmation_even_if_the_address_returns() {
     let mut application = serving_application(true);
     let listing = open_relays(&mut application);

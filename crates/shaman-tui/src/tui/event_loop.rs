@@ -642,7 +642,13 @@ impl RunLoop {
                 review,
             } => self.relay_request(
                 request,
-                shaman_client_model::relays::Operation::Serve(address, serve_through, review),
+                shaman_client_model::relays::Operation::Serve(
+                    shaman_client_model::relays::ServingReview {
+                        address,
+                        on: serve_through,
+                        listing: review,
+                    },
+                ),
                 asks,
             ),
             Transition::ListRelays(request) => {
