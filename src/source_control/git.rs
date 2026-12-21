@@ -130,17 +130,38 @@ pub struct GitSourceControl {
     guarded_transports: String,
 }
 /// Maximum number of validated Worktree roots retained in memory at once.
-const MAX_VALIDATED_ROOTS: usize = 256;
+const MAX_VALIDATED_ROOTS: usize = 1024;
+
+/// Minimum interval between full `is_dir` scans when `ValidatedRoots` is at
+/// capacity, so steady-state LRU churn never repeats blocking directory stats
+/// under the mutex on every miss.
+const VALIDATED_ROOTS_GONE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct ValidatedRoots {
     entries: HashMap<CheckoutId, ValidatedRoot>,
     next_use: u64,
+    last_gone_prune: Option<std::time::Instant>,
 }
 impl ValidatedRoots {
+    fn touch(&mut self, id: &CheckoutId) {
+        self.next_use += 1;
+        let use_tick = self.next_use;
+        if let Some(known) = self.entries.get_mut(id) {
+            known.last_used = use_tick;
+        }
+    }
+
     fn insert(&mut self, id: CheckoutId, common: PathBuf, marker: GitMarker) {
         if !self.entries.contains_key(&id) && self.entries.len() >= MAX_VALIDATED_ROOTS {
-            self.entries.retain(|_, known| known.common.is_dir());
+            let now = std::time::Instant::now();
+            let may_scan_gone = self.last_gone_prune.is_none_or(|last| {
+                now.saturating_duration_since(last) >= VALIDATED_ROOTS_GONE_PRUNE_INTERVAL
+            });
+            if may_scan_gone {
+                self.entries.retain(|_, known| known.common.is_dir());
+                self.last_gone_prune = Some(now);
+            }
             if self.entries.len() >= MAX_VALIDATED_ROOTS {
                 if let Some(oldest) = self
                     .entries
@@ -339,11 +360,7 @@ impl GitSourceControl {
                 && git_marker(&checkout.root).as_ref() == Some(&known.marker)
         };
         if valid {
-            validated.next_use += 1;
-            let use_tick = validated.next_use;
-            if let Some(known) = validated.entries.get_mut(&checkout.id) {
-                known.last_used = use_tick;
-            }
+            validated.touch(&checkout.id);
             return true;
         }
         validated.entries.remove(&checkout.id);
@@ -2024,38 +2041,43 @@ mod tests {
 
     #[test]
     fn validated_roots_cache_prunes_gone_directories_and_bounds_entries() {
-        use super::{GitMarker, GitSourceControl};
-        use crate::protocol::{CheckoutId, RepositoryId};
+        use super::{GitMarker, GitSourceControl, MAX_VALIDATED_ROOTS};
+        use crate::protocol::{CheckoutAssociation, CheckoutId, CheckoutKind, RepositoryId};
 
         let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = crate::paths::canonical(dir.path()).unwrap();
         let adapter = GitSourceControl::default();
 
-        let live_common = dir.path().join("live-common");
+        let live_common = canonical_dir.join("live-common");
         std::fs::create_dir(&live_common).unwrap();
-        let gone_common = dir.path().join("gone-common");
+        let gone_common = canonical_dir.join("gone-common");
         std::fs::create_dir(&gone_common).unwrap();
         let repo_id = RepositoryId::from_metadata("git", &live_common);
 
-        // Fill up to 256 entries, with entry 0 pointing at a directory that
-        // will disappear before the 257th insert.
+        // Give entry 1 a real directory with a `.git` subdir so
+        // `still_validated` can refresh its LRU recency cleanly.
+        let root1 = canonical_dir.join("wt-1");
+        std::fs::create_dir_all(root1.join(".git")).unwrap();
+
         let mut ids = Vec::new();
-        for index in 0..258 {
-            ids.push(CheckoutId::from_root(
-                &repo_id,
-                &dir.path().join(format!("wt-{index}")),
-            ));
+        for index in 0..(MAX_VALIDATED_ROOTS + 2) {
+            let root = canonical_dir.join(format!("wt-{index}"));
+            ids.push(CheckoutId::from_root(&repo_id, &root));
         }
         adapter.remember_validated_root(ids[0].clone(), gone_common.clone(), GitMarker::Directory);
-        for id in &ids[1..256] {
+        for id in &ids[1..MAX_VALIDATED_ROOTS] {
             adapter.remember_validated_root(id.clone(), live_common.clone(), GitMarker::Directory);
         }
-        assert_eq!(adapter.validated_roots.lock().unwrap().entries.len(), 256);
+        assert_eq!(
+            adapter.validated_roots.lock().unwrap().entries.len(),
+            MAX_VALIDATED_ROOTS
+        );
 
-        // Remove `gone_common` and insert entry 256: the cache should prune
-        // the gone directory instead of evicting live entry 1.
+        // Remove `gone_common` and insert entry `MAX_VALIDATED_ROOTS`: the
+        // cache should prune the gone directory instead of evicting live entry 1.
         std::fs::remove_dir(&gone_common).unwrap();
         adapter.remember_validated_root(
-            ids[256].clone(),
+            ids[MAX_VALIDATED_ROOTS].clone(),
             live_common.clone(),
             GitMarker::Directory,
         );
@@ -2063,8 +2085,8 @@ mod tests {
             let validated = adapter.validated_roots.lock().unwrap();
             assert_eq!(
                 validated.entries.len(),
-                256,
-                "validated_roots must stay bounded at 256 entries"
+                MAX_VALIDATED_ROOTS,
+                "validated_roots must stay bounded at MAX_VALIDATED_ROOTS entries"
             );
             assert!(
                 !validated.entries.contains_key(&ids[0]),
@@ -2074,24 +2096,44 @@ mod tests {
                 validated.entries.contains_key(&ids[1]),
                 "live entry 1 must survive when a gone entry can be pruned"
             );
-            assert!(validated.entries.contains_key(&ids[256]));
+            assert!(validated.entries.contains_key(&ids[MAX_VALIDATED_ROOTS]));
         }
 
-        // Now all 256 entries are live; inserting entry 257 evicts the oldest
-        // live entry (entry 1).
+        // Touch entry 1 via `still_validated` so entry 2 becomes the least
+        // recently used live entry, then insert one more root.
+        let association1 = CheckoutAssociation {
+            id: ids[1].clone(),
+            repository: repo_id,
+            root: root1,
+            kind: CheckoutKind::Main,
+            recovery_revision: None,
+            reclaim: None,
+        };
+        assert!(
+            adapter.still_validated(&association1),
+            "still_validated should pass and refresh entry 1's LRU recency"
+        );
         adapter.remember_validated_root(
-            ids[257].clone(),
+            ids[MAX_VALIDATED_ROOTS + 1].clone(),
             live_common.clone(),
             GitMarker::Directory,
         );
         {
             let validated = adapter.validated_roots.lock().unwrap();
-            assert_eq!(validated.entries.len(), 256);
+            assert_eq!(validated.entries.len(), MAX_VALIDATED_ROOTS);
             assert!(
-                !validated.entries.contains_key(&ids[1]),
-                "oldest live entry must be evicted when all entries are live"
+                validated.entries.contains_key(&ids[1]),
+                "recently validated entry 1 must stay cached"
             );
-            assert!(validated.entries.contains_key(&ids[257]));
+            assert!(
+                !validated.entries.contains_key(&ids[2]),
+                "least recently used live entry 2 must be evicted"
+            );
+            assert!(
+                validated
+                    .entries
+                    .contains_key(&ids[MAX_VALIDATED_ROOTS + 1])
+            );
         }
     }
 }

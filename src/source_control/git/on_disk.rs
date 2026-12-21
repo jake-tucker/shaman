@@ -45,7 +45,7 @@ use std::{
 
 /// Maximum number of Repositories whose parsed `packed-refs` tables stay
 /// cached in memory at once.
-const MAX_PACKED_REFS_CACHES: usize = 64;
+const MAX_PACKED_REFS_CACHES: usize = 128;
 
 #[derive(Default)]
 pub(super) struct OnDisk {
@@ -2584,6 +2584,7 @@ mod tests {
 
     #[test]
     fn packed_branches_cache_bounds_entries_lru_and_drops_removed_files() {
+        let cap = super::MAX_PACKED_REFS_CACHES;
         let dir = tempfile::tempdir().unwrap();
         let on_disk = OnDisk::default();
         let format = super::Format {
@@ -2595,30 +2596,30 @@ mod tests {
         let content = format!("{commit} refs/heads/main\n");
 
         let mut commons = Vec::new();
-        for index in 0..66 {
+        for index in 0..(cap + 2) {
             let common = dir.path().join(format!("repo-{index}"));
             std::fs::create_dir(&common).unwrap();
             std::fs::write(common.join("packed-refs"), &content).unwrap();
             commons.push(common);
         }
 
-        // Fill the cache to its cap (64 entries).
-        for common in &commons[..64] {
+        // Fill the cache to its cap.
+        for common in &commons[..cap] {
             let branches = on_disk.packed_branches(common, &format).unwrap();
             assert_eq!(
                 branches.get("refs/heads/main").map(String::as_str),
                 Some(commit)
             );
         }
-        assert_eq!(on_disk.packed_cache_len(), 64);
+        assert_eq!(on_disk.packed_cache_len(), cap);
 
-        // Touch entry 0 so entry 1 becomes least recently used, then read entry 64.
+        // Touch entry 0 so entry 1 becomes least recently used, then read entry `cap`.
         assert!(on_disk.packed_branches(&commons[0], &format).is_some());
-        assert!(on_disk.packed_branches(&commons[64], &format).is_some());
+        assert!(on_disk.packed_branches(&commons[cap], &format).is_some());
         assert_eq!(
             on_disk.packed_cache_len(),
-            64,
-            "packed-refs cache must stay bounded at 64 entries"
+            cap,
+            "packed-refs cache must stay bounded at MAX_PACKED_REFS_CACHES entries"
         );
         assert!(
             on_disk.packed_cache_contains(&commons[0]),
@@ -2628,7 +2629,7 @@ mod tests {
             !on_disk.packed_cache_contains(&commons[1]),
             "least recently used entry 1 must be evicted"
         );
-        assert!(on_disk.packed_cache_contains(&commons[64]));
+        assert!(on_disk.packed_cache_contains(&commons[cap]));
 
         // Removing a repository's packed-refs file removes its cached entry on
         // the next read instead of leaking it indefinitely.
@@ -2639,6 +2640,6 @@ mod tests {
             !on_disk.packed_cache_contains(&commons[0]),
             "removed packed-refs file must drop its cached entry"
         );
-        assert_eq!(on_disk.packed_cache_len(), 63);
+        assert_eq!(on_disk.packed_cache_len(), cap - 1);
     }
 }

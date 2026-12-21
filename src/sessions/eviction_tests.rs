@@ -2649,72 +2649,99 @@ fn answered_operations_ring_evicts_oldest_and_retains_by_predicate() {
     assert_eq!(ring.get(&(2, 30)), Some(&"c"));
 }
 
-/// Deleting a session removes its entries from every auxiliary per-session map
-/// and set in `SessionStoreState` (including title renames, forge pins, remote
-/// notices, resumable preparations, awaited continuations, and actors owing
-/// work).
+/// Deleting a session removes both the session and its doomed subtree children
+/// from every auxiliary per-session map and set in `SessionStoreState`
+/// (including title renames, forge pins, remote notices, resumable
+/// preparations, awaited continuations, and actors owing work).
 #[tokio::test]
 async fn delete_clears_auxiliary_per_session_maps() {
+    use crate::protocol::{AgentSelection, ModelId, ProviderId};
+
     let data_dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (_repository, writer, store) = store(data_dir.path()).await;
     let (session_id, turn_id) = working(&store, workspace.path());
+    let spawned = store
+        .spawn_brokered_subagent(
+            session_id,
+            super::BrokeredSpawn {
+                selection: AgentSelection {
+                    provider: ProviderId::new("codex"),
+                    model: ModelId::new("gpt-5.5"),
+                    options: Vec::new(),
+                },
+                name: "child".to_owned(),
+                description: "Child task".to_owned(),
+                delegation: crate::ansi::NormalizedText {
+                    content: "Child task".to_owned(),
+                    truncated: false,
+                },
+                location: None,
+            },
+        )
+        .unwrap();
+    let child_id = spawned.session_id;
+    settle(&store, child_id, spawned.turn_id);
     settle(&store, session_id, turn_id);
 
-    // Populate all six auxiliary maps/sets for `session_id`.
-    store.set_title(session_id, "Renamed session").unwrap();
-    store.pin_forge_remotes(
-        session_id,
-        vec![super::PinnedRemote {
-            repository: crate::protocol::PinnedForgeRepository {
-                host: "github.com".to_owned(),
-                repository: "org/repo".to_owned(),
-            },
-            leads_to: vec!["origin".to_owned()],
-        }],
-    );
+    // Populate all six auxiliary maps/sets for both parent and child.
+    let pin = vec![super::PinnedRemote {
+        repository: crate::protocol::PinnedForgeRepository {
+            host: "github.com".to_owned(),
+            repository: "org/repo".to_owned(),
+        },
+        leads_to: vec!["origin".to_owned()],
+    }];
+    store.set_title(session_id, "Renamed parent").unwrap();
+    store.set_title(child_id, "Renamed child").unwrap();
+    store.pin_forge_remotes(session_id, pin.clone());
     {
         let mut state = store.state.lock().unwrap();
-        state.resumable_preparations.insert(session_id);
-        state.continuations_awaited.insert(session_id);
-        state.actors_owing_work.insert(session_id);
-        store.tell_under_lock(&mut state, session_id, "Remotes moved".to_owned());
+        state.forge_pins.insert(child_id, pin);
+        for id in [session_id, child_id] {
+            state.resumable_preparations.insert(id);
+            state.continuations_awaited.insert(id);
+            state.actors_owing_work.insert(id);
+            store.tell_under_lock(&mut state, id, "Remotes moved".to_owned());
 
-        assert!(state.title_renames.contains_key(&session_id));
-        assert!(state.forge_pins.contains_key(&session_id));
-        assert!(state.remote_notices.contains_key(&session_id));
-        assert!(state.resumable_preparations.contains(&session_id));
-        assert!(state.continuations_awaited.contains(&session_id));
-        assert!(state.actors_owing_work.contains(&session_id));
+            assert!(state.title_renames.contains_key(&id));
+            assert!(state.forge_pins.contains_key(&id));
+            assert!(state.remote_notices.contains_key(&id));
+            assert!(state.resumable_preparations.contains(&id));
+            assert!(state.continuations_awaited.contains(&id));
+            assert!(state.actors_owing_work.contains(&id));
+        }
     }
 
     store.delete(session_id).unwrap();
 
     let state = store.state.lock().unwrap();
-    assert!(
-        !state.title_renames.contains_key(&session_id),
-        "delete must clear title_renames"
-    );
-    assert!(
-        !state.forge_pins.contains_key(&session_id),
-        "delete must clear forge_pins"
-    );
-    assert!(
-        !state.remote_notices.contains_key(&session_id),
-        "delete must clear remote_notices"
-    );
-    assert!(
-        !state.resumable_preparations.contains(&session_id),
-        "delete must clear resumable_preparations"
-    );
-    assert!(
-        !state.continuations_awaited.contains(&session_id),
-        "delete must clear continuations_awaited"
-    );
-    assert!(
-        !state.actors_owing_work.contains(&session_id),
-        "delete must clear actors_owing_work"
-    );
+    for id in [session_id, child_id] {
+        assert!(
+            !state.title_renames.contains_key(&id),
+            "delete must clear title_renames for {id}"
+        );
+        assert!(
+            !state.forge_pins.contains_key(&id),
+            "delete must clear forge_pins for {id}"
+        );
+        assert!(
+            !state.remote_notices.contains_key(&id),
+            "delete must clear remote_notices for {id}"
+        );
+        assert!(
+            !state.resumable_preparations.contains(&id),
+            "delete must clear resumable_preparations for {id}"
+        );
+        assert!(
+            !state.continuations_awaited.contains(&id),
+            "delete must clear continuations_awaited for {id}"
+        );
+        assert!(
+            !state.actors_owing_work.contains(&id),
+            "delete must clear actors_owing_work for {id}"
+        );
+    }
     drop(state);
     writer.shutdown().await.unwrap();
 }
@@ -2891,19 +2918,24 @@ async fn eviction_sweep_prunes_idle_brokered_event_buffer_while_preserving_seque
 
     // While the subagent holds work, an idle sweep must NOT prune `kept`.
     let _ = store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+    // Settle the turn without any follower attached: a non-zero idle window
+    // must still preserve `kept` right after work settles.
+    settle(&store, session_id, turn_id);
+    let _ = store
+        .evict_idle_trees(Duration::from_secs(60), &NoActors)
+        .await;
     let feed = store
         .follow_brokered_events(session_id, None)
-        .expect("follow while working");
+        .expect("follow within idle grace window after settlement");
     assert_eq!(
         feed.snapshot.buffered_events.len(),
         1,
-        "working peer-owned subagent keeps its buffered events across sweeps"
+        "buffered events survive within the idle window after work settles"
     );
     let seq_before_prune = feed.snapshot.seq;
 
-    // Settle the turn, but keep the follower subscribed: sweeps must still NOT
-    // prune `kept` while a peer is following.
-    settle(&store, session_id, turn_id);
+    // While a follower is subscribed, sweeps must NOT prune `kept` even with
+    // `Duration::ZERO`.
     let _ = store.evict_idle_trees(Duration::ZERO, &NoActors).await;
     let feed2 = store
         .follow_brokered_events(session_id, None)
@@ -2965,7 +2997,22 @@ async fn eviction_sweep_prunes_idle_brokered_event_buffer_while_preserving_seque
         .expect("follow after new event");
     assert_eq!(after_new_event.snapshot.buffered_events.len(), 1);
     assert!(after_new_event.snapshot.buffered_events[0].seq > seq_before_prune);
+    let seq_before_no_deferred = after_new_event.snapshot.seq;
     drop(after_new_event);
+
+    // Pruning also runs when the store has no deferred storage (before the
+    // `deferred.is_none()` early return).
+    store.state.lock().unwrap().deferred = None;
+    let _ = store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+    let after_no_deferred = store
+        .follow_brokered_events(session_id, None)
+        .expect("follow after no-deferred idle prune");
+    assert!(
+        after_no_deferred.snapshot.buffered_events.is_empty(),
+        "brokered event buffer is pruned even when deferred storage is absent"
+    );
+    assert_eq!(after_no_deferred.snapshot.seq, seq_before_no_deferred);
+    drop(after_no_deferred);
 
     writer.shutdown().await.unwrap();
 }

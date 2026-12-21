@@ -39,11 +39,12 @@ impl CheckoutActivity {
     }
 }
 
-/// Count and last update timestamp of guarded checkout recordings for a single
-/// Worktree, kept long enough to reject stale observations begun before a
-/// guarded mutation and pruned on idle sweeps once the Worktree is gone.
+/// Monotonic generation and last update timestamp of guarded checkout
+/// recordings for a single Worktree, kept long enough to reject stale
+/// observations begun before a guarded mutation and pruned on idle sweeps once
+/// the Worktree is gone.
 pub(super) struct GuardedCheckoutRecording {
-    count: u64,
+    generation: u64,
     updated_at: std::time::Instant,
 }
 
@@ -336,7 +337,7 @@ impl SessionStore {
         }
     }
 
-    /// How many guarded readings of a Worktree have been recorded, which an
+    /// The latest guarded-recording generation of a Worktree, which an
     /// observation notes before it reads that Worktree.
     fn guarded_recordings_of(&self, checkout: &CheckoutId) -> u64 {
         self.state
@@ -344,7 +345,7 @@ impl SessionStore {
             .unwrap()
             .guarded_checkout_recordings
             .get(checkout)
-            .map_or(0, |recording| recording.count)
+            .map_or(0, |recording| recording.generation)
     }
 
     /// Record a reading taken under source control's mutation guard. It stands
@@ -383,16 +384,7 @@ impl SessionStore {
         let mut state = self.state.lock().unwrap();
         let clears_reclaim = match recording {
             Recording::Guarded { clears_reclaim } => {
-                let now = std::time::Instant::now();
-                let guarded = state
-                    .guarded_checkout_recordings
-                    .entry(reading.association.id.clone())
-                    .or_insert(GuardedCheckoutRecording {
-                        count: 0,
-                        updated_at: now,
-                    });
-                guarded.count += 1;
-                guarded.updated_at = now;
+                state.note_guarded_checkout_recording(reading.association.id.clone());
                 clears_reclaim
             }
             // Nothing of it is published either, so clients never see the
@@ -401,7 +393,7 @@ impl SessionStore {
                 let guarded = state
                     .guarded_checkout_recordings
                     .get(&reading.association.id)
-                    .map_or(0, |recording| recording.count);
+                    .map_or(0, |recording| recording.generation);
                 if began != guarded {
                     return Ok(());
                 }
@@ -479,16 +471,7 @@ impl SessionStore {
             reason: reclaim.reason,
         };
         let mut state = self.state.lock().unwrap();
-        let now = std::time::Instant::now();
-        let guarded = state
-            .guarded_checkout_recordings
-            .entry(recovery.association.id.clone())
-            .or_insert(GuardedCheckoutRecording {
-                count: 0,
-                updated_at: now,
-            });
-        guarded.count += 1;
-        guarded.updated_at = now;
+        state.note_guarded_checkout_recording(recovery.association.id.clone());
         let observed = state.catalog.has_subscribers();
         let shared_recovery = observed.then(|| std::sync::Arc::new(recovery.clone()));
         let mut invalidated = Vec::new();
@@ -515,6 +498,22 @@ impl SessionStore {
 }
 
 impl SessionStoreState {
+    /// Stamps a globally unique guarded-recording generation for `checkout_id`
+    /// so no observation begun before this guarded mutation can match it even
+    /// if an earlier entry was pruned in between.
+    fn note_guarded_checkout_recording(&mut self, checkout_id: CheckoutId) {
+        self.next_guarded_checkout_recording =
+            self.next_guarded_checkout_recording.saturating_add(1);
+        let generation = self.next_guarded_checkout_recording;
+        self.guarded_checkout_recordings.insert(
+            checkout_id,
+            GuardedCheckoutRecording {
+                generation,
+                updated_at: std::time::Instant::now(),
+            },
+        );
+    }
+
     /// Drops guarded recording counters for Worktrees that are neither
     /// currently observed nor referenced by any Session (or pending Move) once
     /// their last guarded recording has aged past `idle`.
@@ -969,11 +968,23 @@ mod tests {
         );
         // Once a guarded recording occurs, a stale observation with began == 0 is ignored.
         store.record_checkout(reading.clone()).unwrap();
-        assert_eq!(store.guarded_recordings_of(&there.id), 1);
+        let first_gen = store.guarded_recordings_of(&there.id);
+        assert_eq!(first_gen, 1);
         store
-            .record_checkout_with_recovery(reading, Recording::Observed { began: 0 })
+            .record_checkout_with_recovery(reading.clone(), Recording::Observed { began: 0 })
             .unwrap();
-        assert_eq!(store.guarded_recordings_of(&there.id), 1);
+        assert_eq!(store.guarded_recordings_of(&there.id), first_gen);
+        // Pruning the stale entry and recording a new guarded mutation assigns
+        // a strictly higher monotonic generation, so an observation that began
+        // at `first_gen` cannot reuse the pruned slot.
+        store
+            .state
+            .lock()
+            .unwrap()
+            .prune_stale_checkout_recordings(Duration::ZERO, std::time::Instant::now());
+        assert_eq!(store.guarded_recordings_of(&there.id), 0);
+        store.record_checkout(reading).unwrap();
+        assert!(store.guarded_recordings_of(&there.id) > first_gen);
         writer.shutdown().await.unwrap();
     }
 }

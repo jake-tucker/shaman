@@ -334,12 +334,16 @@ struct SessionStoreState {
     /// subscriber is expressing interest, so a reading is only ever one taken
     /// during that interest.
     observed_checkouts: HashMap<crate::protocol::CheckoutId, crate::protocol::CheckoutSummary>,
-    /// How many readings taken under source control's mutation guard each
-    /// Worktree has had recorded. Observation reads without that guard, so a
+    /// Generation of the latest reading taken under source control's mutation
+    /// guard for each Worktree. Observation reads without that guard, so a
     /// reading it began before the latest of them is dropped rather than
     /// written over what the guarded one recorded.
     guarded_checkout_recordings:
         HashMap<crate::protocol::CheckoutId, checkouts::GuardedCheckoutRecording>,
+    /// Monotonic counter issuing generations for `guarded_checkout_recordings`,
+    /// so pruning a stale entry can never let a later guarded mutation reuse an
+    /// older generation number.
+    next_guarded_checkout_recording: u64,
     deferred: Option<DeferredSessions>,
     /// How many acts upon each Session are under way, which keep its tree in
     /// memory (see [`hydration::InUse`]).
@@ -1106,6 +1110,7 @@ impl SessionStore {
             stored_subagent_rows: HashMap::new(),
             observed_checkouts: HashMap::new(),
             guarded_checkout_recordings: HashMap::new(),
+            next_guarded_checkout_recording: 0,
             deferred,
             in_use: HashMap::new(),
             resumable_preparations: resumable_preparations.into_iter().collect(),

@@ -11,7 +11,11 @@
 //! A sequence begins from this process's clock rather than from nothing, so
 //! one this Server stamps after a restart still reads as later than any it
 //! stamped before; nothing of the stream is stored, and a Peer reconciles
-//! what a restart cut short by the Turns it was told of.
+//! what a restart or an extended disconnect cut short by the opening snapshot
+//! and the Turns it was told of. Once a remote brokered Subagent has settled
+//! and gone unfollowed across an idle eviction window (measured at the sweep
+//! cadence), its catch-up buffer is dropped to bound uptime memory while
+//! keeping `last_seq` intact.
 
 use std::{
     collections::VecDeque,
@@ -30,7 +34,8 @@ use crate::provider::{self, Report, SubagentReport, SubagentWorkEnded};
 use super::{LazyBroadcast, SessionStore, SessionStoreState};
 
 /// How many of its latest Reports, dequeued Delegations and Questionnaires
-/// a remote brokered Subagent's stream keeps for a Peer opening it again.
+/// a remote brokered Subagent's stream keeps for a Peer reconnecting before
+/// the stream goes idle and its catch-up buffer is reclaimed.
 pub(super) const KEPT_EVENTS: usize = 64;
 
 /// One remote brokered Subagent's stream: the sequence number it stamped
