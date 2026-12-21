@@ -1614,6 +1614,19 @@ impl<C: Client> Runtime<C> {
                     self.arrivals.clone(),
                 ));
             }
+            RuntimeRequest::VerifyInteractive(request) => {
+                if let Some(owner) = self
+                    .interactive
+                    .as_ref()
+                    .filter(|o| o.id == request.owner_id)
+                {
+                    owner.verify(
+                        self.managed.attached_administration(self.server_run),
+                        request,
+                        self.arrivals.clone(),
+                    );
+                }
+            }
             RuntimeRequest::EndInteractive(id) => {
                 if let Some(owner) = self.interactive.take_if(|o| o.id == id) {
                     owner.cancel(

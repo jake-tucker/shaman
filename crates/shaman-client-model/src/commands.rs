@@ -432,6 +432,7 @@ pub enum SemanticCommandId {
     /// Paste an invite for the selected discovery fingerprint.
     ConnectPasteSelected,
     ConnectInteractivePair,
+    VerifyInteractiveCode,
     EndInteractivePair,
     /// Arms the selected Remote's removal, and removes it when it is already
     /// armed: ending a Pairing is asked for twice.
@@ -1203,6 +1204,7 @@ impl SemanticCommandId {
             Self::ConnectPairAnother => "connect.pair-another",
             Self::ConnectLookAgain => "connect.look-again",
             Self::ConnectInteractivePair => "connect.interactive-pairing.open",
+            Self::VerifyInteractiveCode => "pairing.interactive.verify",
             Self::EndInteractivePair => "pairing.interactive.end",
             Self::ConnectPasteSelected => "connect.paste-selected",
             Self::ConnectEditRemote => "connect.edit",

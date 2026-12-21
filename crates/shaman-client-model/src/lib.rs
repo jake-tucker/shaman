@@ -72,6 +72,7 @@ pub mod discovery;
 pub mod draft;
 pub mod entrance;
 pub mod events;
+pub mod exchange;
 pub mod figures;
 pub mod file_diffs;
 #[cfg(test)]

@@ -21,6 +21,34 @@ impl Drop for Owner {
 }
 
 impl Owner {
+    pub fn verify(
+        &self,
+        local: Administration,
+        request: SubmitInteractiveCodeRequest,
+        arrivals: Arrivals,
+    ) {
+        let sending = self.sending;
+        tokio::spawn(async move {
+            let id = request.owner_id;
+            let update = if sending {
+                local
+                    .submit_interactive_desktop_code(request)
+                    .await
+                    .map(Update::SenderAnswer)
+                    .unwrap_or(Update::Sending(InteractiveDesktopState::Closed {
+                        reason: InteractiveDesktopCloseReason::UncertainDelivery,
+                    }))
+            } else {
+                local
+                    .submit_interactive_laptop_code(request)
+                    .await
+                    .map(Update::ReceiverAnswer)
+                    .unwrap_or_else(|_| disconnected(false))
+            };
+            let _ = arrivals.send(Arrival::Answer(RuntimeEvent::Interactive(id, update)));
+        });
+    }
+
     // Keep the response alive through cancellation. The sender may already
     // have released bytes and must still hear the serialized outcome.
     pub fn cancel(self, local: Administration, arrivals: Arrivals) {

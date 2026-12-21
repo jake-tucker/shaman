@@ -616,6 +616,10 @@ impl RunLoop {
         let runtime = |request| Ask::Runtime(request);
         match transition {
             Transition::Continue => {}
+            Transition::SubmitInteractiveDesktopCode(r)
+            | Transition::SubmitInteractiveLaptopCode(r) => {
+                asks.push(runtime(RuntimeRequest::VerifyInteractive(r)))
+            }
             Transition::OpenInteractiveDesktop(r) => asks.push(runtime(
                 RuntimeRequest::Interactive(shaman_client_model::interactive::Start::Send(r)),
             )),
@@ -1796,6 +1800,12 @@ impl RunLoop {
             RuntimeEvent::Interactive(owner_id, update) => {
                 use shaman_client_model::interactive::Update;
                 let event = match update {
+                    Update::SenderAnswer(answer) => {
+                        ApplicationEvent::InteractiveDesktopCodeAnswered { owner_id, answer }
+                    }
+                    Update::ReceiverAnswer(answer) => {
+                        ApplicationEvent::InteractiveLaptopCodeAnswered { owner_id, answer }
+                    }
                     Update::Sending(state) => {
                         ApplicationEvent::InteractiveDesktopUpdated { owner_id, state }
                     }
@@ -2326,12 +2336,6 @@ impl RunLoop {
             }
             PairingResult::EverywhereRemoteListingFailed { request, error } => {
                 ApplicationEvent::EverywhereRemoteListingFailed { request, error }
-            }
-            PairingResult::InteractiveDesktopCodeAnswered { owner_id, answer } => {
-                ApplicationEvent::InteractiveDesktopCodeAnswered { owner_id, answer }
-            }
-            PairingResult::InteractiveLaptopCodeAnswered { owner_id, answer } => {
-                ApplicationEvent::InteractiveLaptopCodeAnswered { owner_id, answer }
             }
             PairingResult::InvitePreviewed {
                 request,
