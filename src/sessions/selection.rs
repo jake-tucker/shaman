@@ -343,14 +343,11 @@ impl SessionStore {
             restored.id,
             PromptOwner {
                 session_id,
-                payload: PromptPayloadHash::of(
-                    &restored.text,
-                    &restored.references,
-                    &restored.skill_invocations,
-                    &restored.attachments,
-                ),
-                author: restored.author.as_ref().map(PromptAuthorHash::of),
-                origin: PromptOrigin::Admission(restored.delivery),
+                payload: PromptPayloadHash::from(&restored),
+                origin: PromptOrigin::Admission {
+                    delivery: restored.delivery,
+                    author: restored.author.as_ref().map(PromptAuthorHash::of),
+                },
                 admitted_here: true,
             },
         );

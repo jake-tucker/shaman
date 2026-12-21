@@ -1917,7 +1917,7 @@ async fn prompt_owners_stay_compact_without_retaining_prompt_payloads_and_preser
 
     let data_dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (_repository, writer, store) = store(data_dir.path()).await;
+    let (repository, writer, store) = store(data_dir.path()).await;
 
     let large_text = "x".repeat(64 * 1024);
     let create_prompt_id = PromptId::new();
@@ -2034,17 +2034,42 @@ async fn prompt_owners_stay_compact_without_retaining_prompt_payloads_and_preser
         .turn_id;
     settle(&store, session_id, second_turn);
 
-    // Evict and rehydrate: retries still match and author mismatches conflict.
+    // Evict and rehydrate: retries still match (including delivery and author
+    // mismatches, plus creation retry after eviction).
     assert_eq!(
         store.evict_idle_trees(Duration::ZERO, &NoActors).await,
         vec![session_id]
     );
+    let _create_guard = store.hydrate_prompt_owner(create_prompt_id).await.unwrap();
+    assert!(matches!(
+        store.create(create_request.clone()).unwrap(),
+        StoreOutcome::Existing(snapshot) if snapshot.session.id == session_id
+    ));
+    let mut different_create_after_evict = create_request.clone();
+    different_create_after_evict.prompt.text.push('?');
+    assert!(matches!(
+        store.create(different_create_after_evict),
+        Err(super::CreateSessionError::PromptConflict)
+    ));
+    drop(_create_guard);
+
     let _guard = store.hydrate_prompt_owner(admit_prompt_id).await.unwrap();
     assert!(matches!(
         store
-            .admit(session_id, admit_request.clone(), Vec::new(), Some(author))
+            .admit(
+                session_id,
+                admit_request.clone(),
+                Vec::new(),
+                Some(author.clone())
+            )
             .unwrap(),
         StoreOutcome::Existing(admission) if admission.prompt.id == admit_prompt_id
+    ));
+    let mut wrong_delivery = admit_request.clone();
+    wrong_delivery.delivery = PromptDelivery::Steer;
+    assert!(matches!(
+        store.admit(session_id, wrong_delivery, Vec::new(), Some(author.clone())),
+        Err(super::AdmitPromptError::PromptConflict)
     ));
     assert!(matches!(
         store.admit(session_id, admit_request.clone(), Vec::new(), None),
@@ -2055,8 +2080,164 @@ async fn prompt_owners_stay_compact_without_retaining_prompt_payloads_and_preser
         title: "Sidekick B".to_owned(),
     };
     assert!(matches!(
-        store.admit(session_id, admit_request, Vec::new(), Some(other_author)),
+        store.admit(
+            session_id,
+            admit_request.clone(),
+            Vec::new(),
+            Some(other_author)
+        ),
         Err(super::AdmitPromptError::PromptConflict)
     ));
+    drop(_guard);
     writer.shutdown().await.unwrap();
+
+    // Restart into deferred mode so `restored_record` rebuilds the hash from
+    // SQLite with references and author, and verify retries still match.
+    let (_repository, writer, restarted) = store_over(repository).await;
+    let _restarted_guard = restarted
+        .hydrate_prompt_owner(admit_prompt_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted
+            .admit(
+                session_id,
+                admit_request.clone(),
+                Vec::new(),
+                Some(author.clone())
+            )
+            .unwrap(),
+        StoreOutcome::Existing(admission) if admission.prompt.id == admit_prompt_id
+    ));
+    assert!(matches!(
+        restarted.admit(session_id, admit_request, Vec::new(), None),
+        Err(super::AdmitPromptError::PromptConflict)
+    ));
+    drop(_restarted_guard);
+    writer.shutdown().await.unwrap();
+}
+
+/// Every field of `PromptPayloadHash` and `PromptAuthorHash` affects the hash
+/// independently, while non-compared `ComposerReference` metadata does not.
+#[test]
+fn prompt_hashes_cover_every_identity_field_and_match_same_references() {
+    use super::prompts::{PromptAuthorHash, PromptPayloadHash};
+    use crate::protocol::{
+        ActId, AttachmentBinding, AttachmentId, Author, ComposerReference, ReferenceBinding,
+        SkillId, SkillInvocation, TextSpan,
+    };
+
+    let base_ref = ReferenceBinding {
+        span: TextSpan { start: 0, end: 4 },
+        target: ComposerReference::of_page("https://github.com/acme/repo/issues/1").unwrap(),
+    };
+    let base_skill = SkillInvocation {
+        skill_id: SkillId::new("skill-1"),
+        name: "implement".to_owned(),
+        scope: Some("user".to_owned()),
+        span: TextSpan { start: 5, end: 15 },
+    };
+    let base_attachment = AttachmentBinding {
+        attachment_id: AttachmentId::new("att-1"),
+        label: "diagram.png".to_owned(),
+        span: TextSpan { start: 16, end: 27 },
+    };
+    let base = InitialPrompt {
+        id: PromptId::new(),
+        text: "Prompt body".to_owned(),
+        references: vec![base_ref],
+        skill_invocations: vec![base_skill],
+        attachments: vec![base_attachment],
+    };
+    let base_hash = PromptPayloadHash::from(&base);
+
+    // Non-compared reference metadata leaves the hash unchanged (`same_references`).
+    let mut metadata_only = base.clone();
+    metadata_only.references[0].target.title = Some("Changed".to_owned());
+    metadata_only.references[0].target.state = Some("closed".to_owned());
+    metadata_only.references[0].target.display_key = "#999".to_owned();
+    assert!(crate::protocol::same_references(
+        &base.references,
+        &metadata_only.references
+    ));
+    assert_eq!(PromptPayloadHash::from(&metadata_only), base_hash);
+
+    // Mutating each individual identity field changes the hash.
+    let mutations: [(&str, fn(&mut InitialPrompt)); 10] = [
+        ("text", |p| p.text.push('!')),
+        ("ref span", |p| p.references[0].span.end += 1),
+        ("ref url", |p| p.references[0].target.url.push('2')),
+        ("skill_id", |p| {
+            p.skill_invocations[0].skill_id = SkillId::new("skill-2")
+        }),
+        ("skill name", |p| p.skill_invocations[0].name.push('2')),
+        ("skill scope", |p| p.skill_invocations[0].scope = None),
+        ("skill span", |p| p.skill_invocations[0].span.start += 1),
+        ("attachment_id", |p| {
+            p.attachments[0].attachment_id = AttachmentId::new("att-2")
+        }),
+        ("attachment label", |p| p.attachments[0].label.push('2')),
+        ("attachment span", |p| p.attachments[0].span.end += 1),
+    ];
+    for (label, mutate) in mutations {
+        let mut mutated = base.clone();
+        mutate(&mut mutated);
+        assert_ne!(
+            PromptPayloadHash::from(&mutated),
+            base_hash,
+            "mutating {label} must change PromptPayloadHash"
+        );
+    }
+
+    // Author variants and individual fields produce distinct hashes.
+    let sid_a = SessionId::new();
+    let sid_b = SessionId::new();
+    let act_a = ActId::new();
+    let act_b = ActId::new();
+    let authors = [
+        Author::Sidekick {
+            session_id: sid_a,
+            title: "One".to_owned(),
+        },
+        Author::Sidekick {
+            session_id: sid_b,
+            title: "One".to_owned(),
+        },
+        Author::Sidekick {
+            session_id: sid_a,
+            title: "Two".to_owned(),
+        },
+        Author::PeerSidekick {
+            peer: "mac".to_owned(),
+            fingerprint: "fp-1".to_owned(),
+            act: None,
+        },
+        Author::PeerSidekick {
+            peer: "mac-2".to_owned(),
+            fingerprint: "fp-1".to_owned(),
+            act: None,
+        },
+        Author::PeerSidekick {
+            peer: "mac".to_owned(),
+            fingerprint: "fp-2".to_owned(),
+            act: None,
+        },
+        Author::PeerSidekick {
+            peer: "mac".to_owned(),
+            fingerprint: "fp-1".to_owned(),
+            act: Some(act_a),
+        },
+        Author::PeerSidekick {
+            peer: "mac".to_owned(),
+            fingerprint: "fp-1".to_owned(),
+            act: Some(act_b),
+        },
+        Author::Unknown,
+    ];
+    let hashes: std::collections::HashSet<_> = authors.iter().map(PromptAuthorHash::of).collect();
+    assert_eq!(
+        hashes.len(),
+        authors.len(),
+        "every distinct Author value must produce a distinct PromptAuthorHash"
+    );
 }

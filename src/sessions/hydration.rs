@@ -568,14 +568,11 @@ pub(super) fn restored_record(
     for prompt in &persisted.snapshot.prompts {
         prompts.entry(prompt.id).or_insert_with(|| PromptOwner {
             session_id: persisted.snapshot.session.id,
-            payload: PromptPayloadHash::of(
-                &prompt.text,
-                &prompt.references,
-                &prompt.skill_invocations,
-                &prompt.attachments,
-            ),
-            author: prompt.author.as_ref().map(PromptAuthorHash::of),
-            origin: PromptOrigin::Admission(prompt.delivery),
+            payload: PromptPayloadHash::from(prompt),
+            origin: PromptOrigin::Admission {
+                delivery: prompt.delivery,
+                author: prompt.author.as_ref().map(PromptAuthorHash::of),
+            },
             admitted_here: false,
         });
     }
