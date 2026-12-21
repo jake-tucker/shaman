@@ -243,12 +243,7 @@ struct ConnectDraft {
     /// This machine's reviewed local connection-sharing choice for the forward
     /// pairing (initialized from `prepared.initial_local_share`).
     network_sharing: bool,
-    /// Independently chosen reverse `network:read` preference when offering to
-    /// pair back.
-    pair_back_network_read: bool,
-    /// Independently chosen reverse connection-sharing preference when offering
-    /// to pair back.
-    pair_back_network_sharing: bool,
+    peer_present: bool,
 }
 
 /// The name field, the rows of ways and the option to pair back are one column
@@ -257,12 +252,16 @@ struct ConnectDraft {
 /// order leaves the keys in the name field, where the only thing left to say
 /// is the Remote's name.
 impl ConnectDraft {
+    fn hides_offer(&self) -> bool {
+        self.prepared.is_none() || self.peer_present || self.pair_back.reaches_here()
+    }
+
     fn select_previous(&mut self) {
         let Some(last) = self.ways.len().checked_sub(1) else {
             return;
         };
         match self.focus {
-            ConnectFocus::Name if self.pair_back.reaches_here() => {
+            ConnectFocus::Name if self.hides_offer() => {
                 self.focus = ConnectFocus::Ways;
                 self.selected = last;
             }
@@ -286,7 +285,7 @@ impl ConnectDraft {
                 self.selected = 0;
             }
             ConnectFocus::Ways if self.selected + 1 >= self.ways.len() => {
-                self.focus = if self.pair_back.reaches_here() {
+                self.focus = if self.hides_offer() {
                     ConnectFocus::Name
                 } else {
                     ConnectFocus::PairBack
@@ -921,6 +920,8 @@ impl ConnectOverlay {
     pub(super) fn expire_review(&mut self, error: String) {
         if let ConnectOverlayState::Details(draft) = &mut self.state {
             draft.prepared = None;
+            draft.focus = ConnectFocus::Name;
+            draft.pair_back.toggle(false);
             draft.error = Some(error);
         }
     }
@@ -952,8 +953,7 @@ impl ConnectOverlay {
             pair_back: PairBackChoice::off_for(preview.reaches_here),
             prepared: Some(prepared),
             network_sharing: initial_share,
-            pair_back_network_read: true,
-            pair_back_network_sharing: true,
+            peer_present: false,
         });
         self.ways_window.open();
     }
@@ -982,8 +982,7 @@ impl ConnectOverlay {
             pair_back: PairBackChoice::off_for(preview.reaches_here),
             prepared: None,
             network_sharing: false,
-            pair_back_network_read: false,
-            pair_back_network_sharing: false,
+            peer_present: false,
         });
         self.ways_window.open();
     }
@@ -1014,7 +1013,7 @@ impl ConnectOverlay {
                 .as_ref()
                 .is_some_and(|p| p.supports_network_sharing_review)
         {
-            draft.pair_back_network_read = !draft.pair_back_network_read;
+            draft.pair_back.offer.network_read = !draft.pair_back.offer.network_read;
             return true;
         }
         false
@@ -1029,7 +1028,7 @@ impl ConnectOverlay {
                 .as_ref()
                 .is_some_and(|p| p.supports_network_sharing_review)
         {
-            draft.pair_back_network_sharing = !draft.pair_back_network_sharing;
+            draft.pair_back.offer.network_sharing = !draft.pair_back.offer.network_sharing;
             return true;
         }
         false
@@ -1040,7 +1039,7 @@ impl ConnectOverlay {
             ConnectOverlayState::Details(draft) => {
                 draft.focus = match draft.focus {
                     ConnectFocus::Name => ConnectFocus::Ways,
-                    ConnectFocus::Ways if draft.pair_back.reaches_here() => ConnectFocus::Name,
+                    ConnectFocus::Ways if draft.hides_offer() => ConnectFocus::Name,
                     ConnectFocus::Ways => ConnectFocus::PairBack,
                     ConnectFocus::PairBack => ConnectFocus::Name,
                 };
@@ -1155,24 +1154,12 @@ impl ConnectOverlay {
         resumed: bool,
     ) -> (ConnectRequest, RedeemInviteRequest) {
         let request = self.issue();
-        let mut redemption = RedeemInviteRequest::unreviewed(
+        let redemption = draft.pair_back.offer.redemption(
             draft.invite.clone(),
-            Some(draft.name.trim().to_owned()),
+            draft.name.trim().to_owned(),
             draft.ways.clone(),
-            false,
-        );
-        if let Some(prepared) = &draft.prepared
-            && prepared.supports_network_sharing_review
-        {
-            redemption.network_sharing = Some(draft.network_sharing);
-            redemption.network_sharing_reviewed = true;
-            redemption.acked_serving_share = prepared.serving_share;
-        }
-        shaman_client_model::invite::apply_offer(
-            &mut redemption,
-            draft.pair_back.chosen(),
-            draft.pair_back_network_read,
-            draft.pair_back_network_sharing,
+            draft.prepared.as_ref(),
+            draft.network_sharing,
         );
         self.logged_in_at = None;
         self.left_login = None;
@@ -1526,7 +1513,12 @@ impl ConnectOverlay {
         };
     }
 
-    pub(super) fn remote_redeemed(&mut self, request: ConnectRequest, remote: Remote) {
+    pub(super) fn remote_redeemed(
+        &mut self,
+        request: ConnectRequest,
+        remote: Remote,
+        model: &shaman_client_model::client::ClientModel,
+    ) {
         if !self.awaits_redemption(request) {
             return;
         }
@@ -1536,8 +1528,8 @@ impl ConnectOverlay {
         self.known_names.push(remote.name.clone());
         self.remote_statuses
             .insert(remote.name.clone(), RemoteProbeStatus::Available);
-        let offered = matches!(&self.state,ConnectOverlayState::Redeeming{draft,..} if draft.pair_back.chosen());
-        let message = shaman_client_model::invite::pairing_success(&remote, offered);
+        let offered = matches!(&self.state, ConnectOverlayState::Redeeming { draft, .. } if draft.pair_back.chosen());
+        let message = model.pairing_result(&remote, offered);
         self.known_remotes.push(remote);
         self.remotes_window.open();
         self.state = ConnectOverlayState::RemotePicker {
@@ -1695,8 +1687,8 @@ impl ConnectOverlay {
                 pair_back: &draft.pair_back,
                 prepared: draft.prepared.as_ref(),
                 network_sharing: draft.network_sharing,
-                pair_back_network_read: draft.pair_back_network_read,
-                pair_back_network_sharing: draft.pair_back_network_sharing,
+                pair_back_network_read: draft.pair_back.offer.network_read,
+                pair_back_network_sharing: draft.pair_back.offer.network_sharing,
                 error: draft.error.as_deref(),
                 note: self
                     .logged_in_at
@@ -1874,7 +1866,9 @@ impl ConnectOverlay {
     /// The option to pair back on the draft, where its row has the keys.
     pub(super) fn pair_back_with_keys(&mut self) -> Option<&mut PairBackChoice> {
         match &mut self.state {
-            ConnectOverlayState::Details(draft) if draft.focus == ConnectFocus::PairBack => {
+            ConnectOverlayState::Details(draft)
+                if draft.focus == ConnectFocus::PairBack && !draft.hides_offer() =>
+            {
                 draft.error = None;
                 Some(&mut draft.pair_back)
             }
@@ -1882,11 +1876,30 @@ impl ConnectOverlay {
         }
     }
 
-    /// Whether the machine being paired with reaches this one already.
-    pub(super) fn reaches_here(&self) -> bool {
-        matches!(&self.state, ConnectOverlayState::Details(draft) if draft.pair_back.reaches_here())
+    pub(super) fn observe_reverse(&mut self, model: &shaman_client_model::client::ClientModel) {
+        if let ConnectOverlayState::Details(draft) = &mut self.state {
+            draft.peer_present = draft
+                .prepared
+                .as_ref()
+                .is_some_and(|p| model.has_reverse_access(&p.fingerprint));
+            if draft.hides_offer() && draft.focus == ConnectFocus::PairBack {
+                draft.focus = ConnectFocus::Name;
+            }
+        }
     }
-
+    pub(super) fn refuse_offer(&mut self) {
+        if let ConnectOverlayState::Details(draft) = &mut self.state {
+            draft.error = Some(
+                if draft.hides_offer() {
+                    draft.pair_back.toggle(false);
+                    "Reverse access already exists. Press Enter again to pair one way."
+                } else {
+                    "The offer is unavailable. Fix it or clear it to pair one way."
+                }
+                .into(),
+            );
+        }
+    }
     /// Takes what the Relay list did for the option to pair back, to say so.
     pub(super) fn take_relay_outcome(&mut self, outcome: RelayOutcome) {
         if let ConnectOverlayState::Details(draft) = &mut self.state {

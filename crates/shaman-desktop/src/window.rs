@@ -205,8 +205,9 @@ pub(crate) struct Window {
     /// What the window holds of the software update beside the model: which of its surfaces stands, where the band's
     /// pill was laid out, and whether Shaman was updated under the window.
     pub(crate) update: crate::update::UpdateView,
-    /// Rune editor for the local name or private paste field.
+    /// Settings temporarily covers a verified invite while fixing reverse access.
     pub(crate) offer_setup: bool,
+    /// Rune editor for the local name or private paste field.
     pub(crate) invite_field: rune::TextEdit,
     /// What the window holds of the Windows WSL2 modal dialog beside the shared model's `WslFlow`.
     pub(crate) wsl: crate::wsl::WslView,

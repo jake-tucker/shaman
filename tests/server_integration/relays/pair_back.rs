@@ -221,7 +221,7 @@ pub(super) async fn offer(workstation: &TestServer, laptop: &TestServer) {
 }
 
 /// What is stored under `server`, gathered from every file its records are in.
-fn records_of(server: &TestServer) -> String {
+pub(super) fn records_of(server: &TestServer) -> String {
     std::fs::read_dir(server.config.data_dir())
         .expect("read the Server's data directory")
         .filter_map(|entry| entry.ok())

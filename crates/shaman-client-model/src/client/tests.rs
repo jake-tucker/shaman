@@ -2551,6 +2551,9 @@ fn reverse_offer_requires_a_current_way_and_a_deliberate_choice() {
     let mut client = verified_pairing_draft(false);
     assert!(!client.offer_selected());
     client.settings.serving.enabled = true;
+    client.access_reading.running = Some(false);
+    assert_eq!(client.reverse_access(), Some(ReverseAccess::ServingOff));
+    client.access_reading.running = Some(true);
     assert_eq!(client.reverse_access(), Some(ReverseAccess::NoWay));
     client.toggle_offer();
     assert!(!client.offer_selected());
@@ -2565,7 +2568,7 @@ fn reverse_offer_requires_a_current_way_and_a_deliberate_choice() {
     client.toggle_offer();
     assert!(client.offer_selected());
     let mut offered = client.clone();
-    client.settings.serving.enabled = false;
+    client.access_reading.running = Some(false);
     assert!(client.pair_draft().is_none());
     client.toggle_offer();
     let Some(PairCommand::Confirm(one)) = client.pair_draft() else {

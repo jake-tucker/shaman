@@ -320,7 +320,7 @@ impl ClientModel {
     }
     pub fn offer_availability(&self, ways: &[Way]) -> crate::invite::ReverseAccess {
         use crate::invite::ReverseAccess::*;
-        if !self.settings().serving.enabled {
+        if self.access_reading().running != Some(true) {
             return ServingOff;
         }
         if self.invite_sources().scan_overflow {
