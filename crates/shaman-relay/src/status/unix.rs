@@ -97,13 +97,32 @@ async fn status_requires_the_same_user_even_with_an_open_socket() {
     let key = dir.path().join("relay.db");
     let mut listener = Listener::bind(&key).unwrap();
     assert_eq!(fs::metadata(&listener.path).unwrap().mode() & 0o777, 0o600);
-    let client = connect(&key).await.unwrap();
+    let _client = connect(&key).await.unwrap();
     let stream = listener.accept().await.unwrap();
     assert_eq!(
         authorize(stream, uid().wrapping_add(1)).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
-    // The relay can finish its entire response before the status reader
-    // gets scheduled to check the peer's credentials.
-    authorize(client, uid()).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn status_reader_can_verify_the_writer_after_it_closes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("relay.db");
+    let mut listener = Listener::bind(&key).unwrap();
+    let reader = UnixStream::connect(&listener.path).await.unwrap();
+    let mut writer = listener.accept().await.unwrap();
+    writer.write_all(b"{}").await.unwrap();
+    drop(writer);
+
+    let mut reply = Vec::new();
+    authorize(reader, uid())
+        .unwrap()
+        .read_to_end(&mut reply)
+        .await
+        .unwrap();
+    assert_eq!(reply, b"{}");
 }
