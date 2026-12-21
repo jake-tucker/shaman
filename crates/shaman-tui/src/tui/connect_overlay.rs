@@ -1593,11 +1593,11 @@ impl ConnectOverlay {
             return None;
         };
         let (selected, armed) = (*selected, *armed);
-        let name = selected
+        let target = selected
             .checked_sub(1)
             .and_then(|index| self.known_remotes.get(index))
             .map(shaman_client_model::access::RemoteTarget::from);
-        let Some(name) = name else {
+        let Some(target) = target else {
             self.disarm_removal();
             return None;
         };
@@ -1610,7 +1610,7 @@ impl ConnectOverlay {
             return None;
         }
         self.state = ConnectOverlayState::Removing { selected, request };
-        Some(name)
+        Some(target)
     }
 
     /// Puts down an armed removal and clears the note a finished one left,
@@ -1630,10 +1630,7 @@ impl ConnectOverlay {
         &mut self,
         request_id: super::ServeRequest,
         result: Result<shaman_protocol::RemoteRemoval, String>,
-    ) {
-        if !matches!(self.state,ConnectOverlayState::Removing{request,..} if request==request_id) {
-            return;
-        }
+    ) -> Option<String> {
         let note = match result {
             Ok(removed) => PickerNote {
                 text: shaman_client_model::access::removal_outcome(&removed),
@@ -1641,7 +1638,13 @@ impl ConnectOverlay {
             },
             Err(text) => PickerNote { text, failed: true },
         };
-        self.settle_removal(note);
+        if matches!(self.state, ConnectOverlayState::Removing {request, ..} if request == request_id)
+        {
+            self.settle_removal(note);
+            None
+        } else {
+            Some(note.text)
+        }
     }
 
     fn settle_removal(&mut self, note: PickerNote) {

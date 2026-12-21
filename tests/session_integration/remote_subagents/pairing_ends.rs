@@ -185,3 +185,53 @@ async fn a_pairing_ending_deletes_the_whole_tree_a_peers_subagent_heads_and_recl
 
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn either_removal_leaves_the_independent_reverse_pairing_working() {
+    for withdraw in [false, true] {
+        let mut paired = PairedServers::start("one-direction", timings()).await;
+        paired.peer.serve().await;
+        paired.serving.pair_with(&paired.peer, "reverse").await;
+        let [peer] = &paired.serving.peers().await[..] else {
+            panic!("one peer")
+        };
+        assert_eq!(
+            paired
+                .peer
+                .ask_remote(REMOTE, Method::GET, "/v1/sessions", None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        if withdraw {
+            let answer = paired
+                .peer
+                .client()
+                .await
+                .remove_remote(REMOTE)
+                .await
+                .unwrap();
+            assert!(answer.acknowledged);
+        } else {
+            paired
+                .serving
+                .client()
+                .await
+                .administration()
+                .remove_reviewed_peer(&peer.id, peer.paired_at)
+                .await
+                .unwrap();
+        }
+        assert!(paired.serving.peers().await.is_empty());
+        assert_eq!(paired.peer.peers().await.len(), 1);
+        assert_eq!(
+            paired
+                .serving
+                .ask_remote("reverse", Method::GET, "/v1/sessions", None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        paired.shutdown().await;
+    }
+}

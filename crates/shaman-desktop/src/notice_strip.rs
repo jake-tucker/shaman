@@ -32,6 +32,7 @@ pub(crate) enum StripNoticeKind {
     Model(NoticeKind),
     ShellEnvironment,
     VisualCaptureFailure,
+    RemoteRemoval,
     #[cfg(test)]
     Custom(&'static str),
 }
@@ -43,6 +44,7 @@ pub(crate) enum StripNoticeId {
     Model(NoticeIdentity),
     ShellEnvironment(u64),
     VisualCaptureFailure(u64),
+    RemoteRemoval(u64),
     #[cfg(test)]
     Custom(&'static str, u64),
 }

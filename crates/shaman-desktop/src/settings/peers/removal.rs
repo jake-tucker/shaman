@@ -28,6 +28,7 @@ pub(crate) const CONFIRM_KEY: &str = "peer-removal-confirm";
 #[derive(Clone, Debug)]
 pub(crate) struct RemovalDialog {
     target: Target,
+    machine: Option<(String, usize)>,
     /// The request under way, while one is.
     removing: Option<u64>,
     failure: Option<String>,
@@ -37,6 +38,7 @@ impl RemovalDialog {
     pub(super) fn of(target: Target) -> Self {
         Self {
             target,
+            machine: None,
             removing: None,
             failure: None,
         }
@@ -98,7 +100,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn reconcile_removal(&mut self) {
+    pub(crate) fn reconcile_removal(&mut self, tx: &mut Tx) {
         let Some(dialog) = &self.settings.peers.removal else {
             return;
         };
@@ -106,7 +108,7 @@ impl Window {
             return;
         }
         if !self.model.removal_current(&dialog.target) {
-            self.settings.peers.removal = None;
+            self.finish_removal(tx);
             self.model
                 .report_removal("Access changed. Review it again before removing anything.".into());
         }
@@ -116,8 +118,40 @@ impl Window {
         if !self.model.removal_current(&target) {
             return;
         }
-        self.settings.peers.removal = Some(RemovalDialog::of(target));
+        let machine = self
+            .model
+            .machines()
+            .iter()
+            .enumerate()
+            .find(|(_, m)| match &target {
+                Target::One(id, _) => m.peer.is_some_and(|peer| peer.id == *id),
+                Target::Remote(remote) => m.fingerprint == remote.fingerprint,
+                Target::Invite(_) | Target::Every => false,
+            })
+            .map(|(index, m)| (m.fingerprint.to_owned(), index));
+        let mut dialog = RemovalDialog::of(target);
+        dialog.machine = machine;
+        self.settings.peers.removal = Some(dialog);
         tx.focus_when_shown(CANCEL_KEY, false);
+    }
+
+    pub(super) fn finish_removal(&mut self, tx: &mut Tx) {
+        let Some(dialog) = self.settings.peers.removal.take() else {
+            return;
+        };
+        if !self.settings.is_open() {
+            return;
+        }
+        let machines = self.model.machines();
+        let row = match dialog.machine {
+            Some((pin, index)) => machines
+                .iter()
+                .find(|m| m.fingerprint == pin)
+                .or_else(|| machines.get(index))
+                .or_else(|| machines.last()),
+            None => machines.first(),
+        };
+        self.focus_machine(row.map(|m| m.fingerprint.to_owned()), false, tx);
     }
 
     /// Shuts the confirmation, unless the Server is working on it.
@@ -129,8 +163,8 @@ impl Window {
     }
 
     /// Asks the Server for the removal confirmed.
-    pub(crate) fn confirm_peer_removal(&mut self) {
-        self.reconcile_removal();
+    pub(crate) fn confirm_peer_removal(&mut self, tx: &mut Tx) {
+        self.reconcile_removal(tx);
         if !self.model.access_reading().ready {
             return;
         }
@@ -166,10 +200,7 @@ impl Window {
             return;
         };
         match result {
-            Ok(()) => {
-                *removal = None;
-                tx.focus_when_shown(REMOVE_ALL_KEY, false);
-            }
+            Ok(()) => self.finish_removal(tx),
             Err(failure) => {
                 dialog.removing = None;
                 dialog.failure = Some(failure.message);
@@ -209,7 +240,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 "Removing…"
             }
         }),
-        on_confirm: |w, _| w.confirm_peer_removal(),
+        on_confirm: Window::confirm_peer_removal,
         on_cancel: Window::cancel_peer_removal,
     }
     .draw(window, kit, layer);

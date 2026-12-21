@@ -377,6 +377,7 @@ fn removing_a_peer_asks_first_with_the_keys_on_cancel() {
     );
     // Another hand removes it meanwhile: there is nothing left to ask about.
     tell(&mut rt, &[phone()]);
+    assert_eq!(focused(&rt), Some(part_key(&phone().fingerprint, "manage")));
     assert!(find(&rt, removal::DIALOG_KEY).is_none());
     assert!(rt.state.settings.is_open());
 }
@@ -1044,7 +1045,7 @@ fn disconnect_cancels_a_save_and_disables_mutations_until_the_next_snapshot() {
             window.edit_peer(&laptop().id, tx);
             window.set_peer_network_sharing(&laptop().id, true);
             window.open_removal_of_every_peer(tx);
-            window.confirm_peer_removal();
+            window.confirm_peer_removal(tx);
         });
         assert!(requests(&mut replies).is_empty());
     }
@@ -1510,6 +1511,10 @@ fn remote_removal_starts_on_cancel_and_rejects_a_reused_name() {
     );
     land(&mut rt, server(ManagedEvent::Remotes(vec![replacement])));
     settled(&mut rt);
+    assert_eq!(
+        focused(&rt),
+        Some(part_key(&laptop().fingerprint, "manage"))
+    );
     assert!(find(&rt, removal::DIALOG_KEY).is_none());
     assert!(requests(&mut replies).is_empty());
 }
@@ -1577,6 +1582,64 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
         });
     }
     let _ = asked(&mut replies);
+    // Losing the inbound direction leaves both writers on the same remote.
+    rt.update(|w, tx| w.open_removal_of_peer(&laptop().id, tx));
+    settled(&mut rt);
+    press(&mut rt, removal::CONFIRM_KEY);
+    let asks = requests(&mut replies);
+    let [
+        PeersRequest::Remove {
+            request_id,
+            paired_at,
+            ..
+        },
+    ] = asks.as_slice()
+    else {
+        panic!("{asks:?}")
+    };
+    assert_eq!(*paired_at, laptop().paired_at);
+    tell(&mut rt, &[]);
+    terminal
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Peers(vec![])))
+        .unwrap();
+    assert_eq!(
+        focused(&rt),
+        Some(part_key(&laptop().fingerprint, "manage"))
+    );
+    assert!(rt.state.settings.is_open());
+    for (model, writer) in [
+        (rt.state.model.as_ref(), "desktop"),
+        (terminal.client_model(), "terminal"),
+    ] {
+        assert_eq!(model.outlook(), &origin);
+        assert_eq!(
+            model.drafts().get(&model.draft_in_view()).unwrap().text(),
+            format!("{writer} open")
+        );
+    }
+    let replacement = Peer {
+        paired_at: Some(shaman_protocol::SessionTimestamp(NOW)),
+        ..laptop()
+    };
+    tell(&mut rt, std::slice::from_ref(&replacement));
+    terminal
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Peers(vec![
+            replacement.clone(),
+        ])))
+        .unwrap();
+    rt.update(|w, tx| w.open_removal_of_peer(&replacement.id, tx));
+    settled(&mut rt);
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Removed {
+            request_id: *request_id,
+            result: Ok(()),
+        }),
+    );
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some(removal::CANCEL_KEY));
+    assert_eq!(rt.state.model.peers(), &[replacement]);
+    press(&mut rt, removal::CANCEL_KEY);
     terminal
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![])))
         .unwrap();
@@ -1596,10 +1659,27 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
         assert_eq!(draft.text(), format!("{writer} landing"));
     }
     assert!(requests(&mut replies).is_empty());
+    rt.update(|w, _| {
+        w.model
+            .drafts_mut()
+            .draft_mut(DraftKey::Landing)
+            .recall_previous()
+            .unwrap();
+        w.model.say("Choose a skill available here");
+        assert_eq!(
+            w.model.composer_line(),
+            Some("Choose a skill available here")
+        );
+    });
 }
 
 #[test]
 fn an_offline_removal_reports_unconfirmed_cleanup_after_the_listing_arrives() {
+    check_offline_report(false);
+    check_offline_report(true);
+}
+
+fn check_offline_report(close: bool) {
     let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
     let remote = fixtures::remote(
         "studio",
@@ -1619,6 +1699,9 @@ fn an_offline_removal_reports_unconfirmed_cleanup_after_the_listing_arrives() {
         panic!("{asks:?}")
     };
     assert_eq!(target.fingerprint, remote.fingerprint);
+    if close {
+        rt.update(|w, tx| w.close_settings(tx));
+    }
     land(&mut rt, server(ManagedEvent::Remotes(vec![])));
     hand_own(
         &mut rt,
@@ -1633,9 +1716,111 @@ fn an_offline_removal_reports_unconfirmed_cleanup_after_the_listing_arrives() {
     settled(&mut rt);
     assert!(find(&rt, removal::DIALOG_KEY).is_none());
     assert_eq!(rt.state.model.peers(), &[laptop()]);
-    let message = text_of(&rt, "settings-peers-removal-report");
+    let message = if close {
+        assert!(!rt.state.settings.is_open());
+        rt.state.notices.current().unwrap().text.clone()
+    } else {
+        assert_eq!(
+            focused(&rt),
+            Some(part_key(&laptop().fingerprint, "manage"))
+        );
+        text_of(&rt, "settings-peers-removal-report")
+    };
     assert!(
         message.contains("may still allow") && message.contains("delegated work"),
         "{message}"
     );
+}
+
+#[test]
+fn a_reenrolled_peer_requires_another_review_and_the_last_row_returns_to_the_section() {
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
+    press(&mut rt, &part_key(&laptop().id, "remove"));
+    settled(&mut rt);
+    let replacement = Peer {
+        paired_at: Some(shaman_protocol::SessionTimestamp(NOW)),
+        ..laptop()
+    };
+    tell(&mut rt, std::slice::from_ref(&replacement));
+    assert!(find(&rt, removal::DIALOG_KEY).is_none());
+    assert_eq!(
+        focused(&rt),
+        Some(part_key(&replacement.fingerprint, "manage"))
+    );
+    assert!(requests(&mut replies).is_empty());
+    rt.update(|w, tx| w.open_removal_of_peer(&replacement.id, tx));
+    settled(&mut rt);
+    press(&mut rt, removal::CONFIRM_KEY);
+    let asks = requests(&mut replies);
+    let [PeersRequest::Remove { request_id, .. }] = asks.as_slice() else {
+        panic!("{asks:?}")
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Removed {
+            request_id: *request_id,
+            result: Ok(()),
+        }),
+    );
+    settled(&mut rt);
+    tell(&mut rt, &[]);
+    assert!(rt.state.settings.is_open());
+    assert_eq!(focused(&rt).as_deref(), Some(SECTION_KEY));
+}
+
+#[test]
+fn end_invite_cancels_invalidates_a_changed_serial_and_ends_only_the_reviewed_invite() {
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
+    let stand = |rt: &mut Runtime<Window>, serial| {
+        land(
+            rt,
+            server(ManagedEvent::InviteStanding(
+                shaman_protocol::InviteStanding {
+                    serial,
+                    state: shaman_protocol::InviteState::Standing,
+                    ..Default::default()
+                },
+            )),
+        );
+        settled(rt);
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, removal::END_INVITE_KEY)
+        });
+        settled(rt);
+    };
+    stand(&mut rt, 41);
+    press(&mut rt, removal::END_INVITE_KEY);
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some(removal::CANCEL_KEY));
+    press(&mut rt, removal::CANCEL_KEY);
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some(removal::END_INVITE_KEY));
+    press(&mut rt, removal::END_INVITE_KEY);
+    settled(&mut rt);
+    stand(&mut rt, 42);
+    assert!(find(&rt, removal::DIALOG_KEY).is_none());
+    assert!(requests(&mut replies).is_empty());
+    press(&mut rt, removal::END_INVITE_KEY);
+    settled(&mut rt);
+    press(&mut rt, removal::CONFIRM_KEY);
+    let asks = requests(&mut replies);
+    let [
+        PeersRequest::EndInvite {
+            request_id,
+            serial: 42,
+        },
+    ] = asks.as_slice()
+    else {
+        panic!("{asks:?}")
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Removed {
+            request_id: *request_id,
+            result: Ok(()),
+        }),
+    );
+    settled(&mut rt);
+    assert!(find(&rt, removal::DIALOG_KEY).is_none());
+    assert_eq!(rt.state.model.peers(), &[laptop()]);
 }

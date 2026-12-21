@@ -8634,6 +8634,27 @@ mod tests {
     /// or enrolls again, so one updated and paired anew is never listed as
     /// too old, and nothing is kept of a Peer that is gone.
     #[tokio::test]
+    async fn removing_a_reviewed_peer_rejects_a_new_enrollment_of_the_same_key() {
+        let data = tempfile::tempdir().unwrap();
+        let controller = ServingController::for_tests(
+            data.path(),
+            IdentityKey::new(data.path()),
+            "http://127.0.0.1:9",
+        );
+        let pin = test_pin(b"re-enrolled");
+        let id = pin.to_hex();
+        let mut peer = enrolled(&id, pin, "laptop");
+        peer.paired_at = Some(crate::protocol::SessionTimestamp(42));
+        controller.peers.write().push(peer);
+        let before = controller.list_peers();
+        let failure = controller.remove_reviewed_peer(&id, Some(41)).unwrap_err();
+        assert_eq!(failure.code, SessionErrorCode::PeerNotFound);
+        assert_eq!(controller.list_peers(), before);
+        assert!(controller.remove_reviewed_peer(&id, Some(42)).is_ok());
+        assert!(controller.list_peers().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_peer_noted_behind_is_so_no_longer_once_removed_withdrawn_or_enrolled_again() {
         let data = tempfile::tempdir().expect("create a data directory");
         let controller = ServingController::for_tests(

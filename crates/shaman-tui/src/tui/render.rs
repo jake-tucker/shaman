@@ -1352,7 +1352,10 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         theme.text.primary.add_modifier(Modifier::BOLD),
     )];
     let content_width = area.width.saturating_sub(2);
-    let note = editor.notice().map(|text| (text, true)).or_else(|| overlay.picker_note())
+    let note = editor
+        .notice()
+        .map(|text| (text, true))
+        .or_else(|| overlay.picker_note())
         .map_or_else(Vec::new, |(note, failed)| {
             wrapped_lines(
                 note,
@@ -1610,15 +1613,11 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     let review =
         if let (true, Some(PickerRow::Remote(remote))) = (overlay.removal_armed(), selected_row) {
             let target = shaman_client_model::access::RemoteTarget::from(remote);
-            let peer = state
-                .model
-                .peers()
-                .iter()
-                .find(|peer| peer.fingerprint == remote.fingerprint);
-            Some(target.effects(
+            let words = target.words();
+            Some(state.model.removal_effects(
+                &shaman_client_model::access::RemovalTarget::Remote(target),
                 "This machine",
-                peer,
-                overlay.offers().made_to(&remote.name).is_some(),
+                &words,
             ))
         } else {
             None

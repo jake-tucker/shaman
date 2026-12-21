@@ -2547,15 +2547,18 @@ impl ServeOverlay {
     }
 
     /// What asks for the armed removal's second press, where one is armed.
-    pub(super) fn removal_asked(&self, peers: &[Peer]) -> Option<RemovalWords> {
-        match self.view()?.armed.as_ref()? {
-            Removal::Invite(_) => Some(RemovalWords::invite()),
-            Removal::One(id, _) => peers
-                .iter()
-                .find(|peer| &peer.id == id)
-                .map(RemovalWords::of),
-            Removal::Every(every) => RemovalWords::every(every.len()),
-        }
+    pub(super) fn removal_asked(
+        &self,
+        peers: &[Peer],
+    ) -> Option<(shaman_client_model::access::RemovalTarget, RemovalWords)> {
+        use shaman_client_model::access::RemovalTarget;
+        let target = match self.view()?.armed.as_ref()? {
+            Removal::Invite(serial) => RemovalTarget::Invite(*serial),
+            Removal::One(id, stamp) => RemovalTarget::One(id.clone(), *stamp),
+            Removal::Every(_) => RemovalTarget::Every,
+        };
+        let words = target.words(peers)?;
+        Some((target, words))
     }
 
     /// Whether the removal armed is every Peer's.

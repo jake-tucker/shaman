@@ -92,6 +92,8 @@ pub(crate) enum ReturnedTo {
     History,
 }
 
+const ATTACHMENT_WARNING: &str = ". Attachments became labels. Reattach them to use them.";
+
 /// What composer history keeps of a Prompt, or of a draft set aside for one:
 /// its text with everything bound to spans of it, so recalling it brings its
 /// Skill Invocations and Attachments back with its words.
@@ -607,7 +609,7 @@ impl Draft {
             if !lost.is_empty()
                 && let Some(label) = &mut entry.recovery
             {
-                label.push_str(". Attachments became labels. Reattach them to use them.");
+                label.push_str(ATTACHMENT_WARNING);
             }
             elsewhere.extend(lost);
         }
@@ -1100,7 +1102,7 @@ impl Drafts {
                     let warning = if lost.is_empty() {
                         ""
                     } else {
-                        ". Attachments became labels. Reattach them to use them."
+                        ATTACHMENT_WARNING
                     };
                     entry.recovery = Some(format!(
                         "Recovered from {name} · {}{warning}",

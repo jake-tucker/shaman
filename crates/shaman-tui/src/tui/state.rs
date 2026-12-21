@@ -6813,10 +6813,15 @@ impl Application {
                         .state
                         .serve_overlay
                         .removal_answered(request_id, result),
-                    PeerAnswer::RemoteRemoved { request_id, result } => self
-                        .state
-                        .connect_overlay
-                        .removal_answered(request_id, result),
+                    PeerAnswer::RemoteRemoved { request_id, result } => {
+                        if let Some(outcome) = self
+                            .state
+                            .connect_overlay
+                            .removal_answered(request_id, result)
+                        {
+                            self.state.model.say(outcome);
+                        }
+                    }
                     PeerAnswer::NetworkSharingSet { .. } => {} // Only desktop issues this request.
                 }
                 Ok(ApplicationTransition::Continue)
