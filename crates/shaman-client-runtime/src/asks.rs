@@ -310,6 +310,7 @@ pub enum RuntimeRequest {
     /// removal, answering with [`crate::RuntimeEvent::Wsl`].
     Wsl(shaman_client_model::wsl::WslAsk),
     RemoteEdit(shaman_protocol::RemoteEdit),
+    Discover(shaman_client_model::discovery::ConnectRequest),
     RelayEntries(shaman_client_model::relays::Request),
     Pair(shaman_client_model::invite::PairCommand),
     VerifyInvite(shaman_client_model::invite::Verify),

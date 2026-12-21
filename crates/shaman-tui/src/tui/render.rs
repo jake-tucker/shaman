@@ -50,7 +50,7 @@ use super::{
     composer::{ComposerBindings, Composers, DraftKey},
     composer_menu::ComposerMenuGeometry,
     composer_top::{ComposerTop, ComposerTopLine},
-    connect_overlay::{ConnectDetails, ConnectOverlay, LoginStep},
+    connect_overlay::{ConnectDetails, LoginStep},
     context_overlay::{ContextOverlayView, ContextRow},
     directory_browser::{DirectoryBrowserRow, DirectoryBrowserRowKind},
     drawn_pane::DrawnPane,
@@ -871,7 +871,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     if let Some((invite, error)) = overlay.invite_entry() {
         let on_windows = state.platform == shaman_client_model::chord::Platform::Windows;
         let (mut lines, wsl_shortcut_row) =
-            invite_entry_lines(overlay, invite, error, area, on_windows, theme);
+            invite_entry_lines(state, invite, error, area, on_windows, theme);
         let notice_len = step_notice.len();
         if notice_len > 0 {
             let mut combined = step_notice;
@@ -1877,7 +1877,7 @@ fn pair_back_lines(
 /// pasting an Invite is the first thing shown. Whichever comes first, an Invite
 /// pasted or typed lands in the field.
 fn invite_entry_lines(
-    overlay: &ConnectOverlay,
+    state: &TuiState,
     invite: &str,
     error: Option<&str>,
     area: Rect,
@@ -1885,7 +1885,8 @@ fn invite_entry_lines(
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let width = area.width.saturating_sub(2);
-    let machines = overlay.machines();
+    let overlay = &state.connect_overlay;
+    let machines = &state.model.discovery;
     let on_the_field = machines.selected_fingerprint().is_none();
     let mut field = vec![Line::styled(
         "Paste invite",
@@ -1911,17 +1912,28 @@ fn invite_entry_lines(
     let mut wsl_row_in_below = None;
     if let Some(machine) = machines.selected() {
         below.extend(found_machine_detail(machine, width, theme));
+        let access = machine.access(&state.model.machines());
+        if !access.is_empty() {
+            below.extend(wrapped_lines(&access, width, theme.text.subdued));
+        }
     }
-    if let Some(note) = machines.note() {
-        below.extend(wrapped_lines(note, width, theme.text.primary));
-    }
-    if !machines.any_relays() {
+    if let Some(pin) = machines.missing() {
         below.extend(wrapped_lines(
-            "To pair by a short code instead, add a relay in /relay or /serve: your machines \
-             logged in there are then listed here",
+            &format!("No longer listed · {pin}"),
             width,
             theme.text.subdued,
         ));
+    }
+    if let Some(status) = machines.status() {
+        let text = if !machines.any_relays() && !machines.is_looking() {
+            format!("{status} Log in with /relay.")
+        } else {
+            status.into()
+        };
+        below.extend(wrapped_lines(&text, width, theme.text.subdued));
+    }
+    if let Some(note) = machines.note() {
+        below.extend(wrapped_lines(note, width, theme.text.primary));
     }
     if on_windows {
         wsl_row_in_below = Some(below.len());
@@ -1941,7 +1953,7 @@ fn invite_entry_lines(
         (true, true) => "↑↓ machines · Enter inspect · ",
         (true, false) => "Enter inspect · ",
     };
-    let again = if machines.any_relays() && !machines.is_looking() {
+    let again = if machines.can_refresh() {
         "Ctrl+R look again · "
     } else {
         ""
@@ -1954,8 +1966,8 @@ fn invite_entry_lines(
 
     let room = usize::from(area.height.saturating_sub(2));
     let capacity = room.saturating_sub(field.len() + below.len());
-    let found = found_machine_lines(machines, capacity, width, theme);
-    let begun_on_the_invite = !invite.is_empty() || error.is_some();
+    let found = found_machine_lines(&overlay.machines_window, machines, capacity, width, theme);
+    let begun_on_the_invite = on_the_field || !invite.is_empty() || error.is_some();
     let mut lines = Vec::new();
     if machines.any() && !begun_on_the_invite {
         lines.extend(found);
@@ -1979,6 +1991,7 @@ fn relay_heading(address: &str) -> &str {
 /// What the window of `capacity` Rows shows of the machines found, each group
 /// headed by its Relay and how it stands.
 fn found_machine_lines(
+    window: &super::list_window::ListWindow,
     machines: &FoundMachines,
     capacity: usize,
     width: u16,
@@ -2010,7 +2023,7 @@ fn found_machine_lines(
         };
         let heading = match saying {
             Some(saying) => format!("On {host}: {saying}"),
-            None => format!("On {host}"),
+            None => format!("On {host} · Unverified"),
         };
         let heading = wrapped_lines(&heading, width, theme.text.subdued);
         entries.push(WindowEntry::passive(heading.len()));
@@ -2035,7 +2048,8 @@ fn found_machine_lines(
             lines.push(more);
         }
     }
-    let shown = machines.window().settle(&entries, capacity, focus);
+    window.reveal();
+    let shown = window.settle(&entries, capacity, focus);
     lines
         .into_iter()
         .skip(shown.start)
@@ -2067,9 +2081,9 @@ fn found_machine_row(
     let name = truncate_to_width(&name, name_width);
     let padding = " ".repeat(name_width.saturating_sub(name.width()));
     let state = match &machine.state {
-        MachineState::Serving => "Serving",
-        MachineState::RemoteAlready(_) => "Remote already",
-        MachineState::NotServing => "not serving (run /serve there)",
+        MachineState::Serving => super::found_machines::waiting_label(true),
+        MachineState::RemoteAlready(_) => "Possible match · Already a remote",
+        MachineState::NotServing => super::found_machines::waiting_label(false),
     };
     let others = machine
         .waiting_at
@@ -2100,11 +2114,11 @@ fn found_machine_row(
 /// is called.
 fn found_machine_detail(machine: &FoundMachine, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     let mut detail = wrapped_lines(
-        &format!("Fingerprint {}", machine.fingerprint),
+        &format!("Fingerprint {} · Unverified", machine.fingerprint),
         width,
         theme.text.subdued,
     );
-    if machine.waiting_at.len() + machine.also_at.len() > 1 {
+    if !machine.waiting_at.is_empty() || !machine.also_at.is_empty() {
         let hosts = |relays: &[String]| {
             relays
                 .iter()

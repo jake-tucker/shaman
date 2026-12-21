@@ -2927,6 +2927,14 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.open_invite_entry();
         w.present_invite();
     }),
+    ("invite-discovery", |w| {
+        working(w, Platform::Windows);
+        crate::invite::pose_discovery(w, false);
+    }),
+    ("invite-missing", |w| {
+        working(w, Platform::Windows);
+        crate::invite::pose_discovery(w, true);
+    }),
     ("invite-review", |w| {
         working(w, Platform::Windows);
         w.model.review_raw(&crate::invite::example());

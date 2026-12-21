@@ -179,3 +179,33 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
     );
     window.close();
 }
+
+#[test]
+fn explicit_pairing_leaves_a_configured_relay_without_login_untouched() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("pair-discovery"));
+    tokio
+        .block_on(server.user.add_relay("https://relay.example"))
+        .unwrap();
+    let (mut window, _holder) = on_its_landing(&server);
+    window.until("passive access snapshot", |rt| {
+        rt.state.model.access_reading().ready.then_some(())
+    });
+    assert!(window.rt.state.model.discovery.request().is_none());
+    window.rt.update(|w, tx| {
+        assert!(w.run_command(SemanticCommandId::PairOpen, tx));
+    });
+    window.until("relay needs login, paste stays available", |rt| {
+        let discovery = &rt.state.model.discovery;
+        (matches!(
+            discovery.groups().first()?.state,
+            shaman_client_model::discovery::GroupState::LoginNeeded
+        ) && !discovery.is_looking())
+        .then_some(())?;
+        find(rt, "invite-retry")
+    });
+    let listing = tokio.block_on(server.user.list_relays()).unwrap();
+    assert!(listing.relays[0].login.is_none());
+    assert!(!listing.relays[0].serve_through);
+    window.close();
+}

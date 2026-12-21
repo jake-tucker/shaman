@@ -586,6 +586,10 @@ impl Window {
                 self.remote_edit_answer(answer, tx);
                 return Vec::new();
             }
+            RuntimeEvent::Discovery(request, answer) => {
+                self.model.discovery.receive(request, answer);
+                return Vec::new();
+            }
             RuntimeEvent::RelayEntries(answer) => {
                 self.relay_answer(answer, tx);
                 return Vec::new();

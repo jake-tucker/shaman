@@ -1,39 +1,18 @@
-//! The machines `/pair` found at the Relays its Server holds: what each Relay
-//! answered, the one list that makes, and where Row Focus stands in it.
-//!
-//! Each Relay is asked on its own and answers when it does, so the list grows
-//! as they land, under keys the reader may already be using. Row Focus is kept
-//! on a machine rather than a place in the list, and the Invite field is the
-//! other place it stands; it moves of itself only until the reader has touched
-//! anything, and to the first machine found. An answer belongs to the asking
-//! that sent it, so one left over from before the overlay closed or the reader
-//! looked again lands nowhere.
-//!
-//! One key is one machine however many Relays list it. It sits in the group of
-//! the first Relay, in the order the Server holds them, that it waits at, or
-//! where it waits at none, the first that lists it, and its row names the
-//! others. It reads **Serving** if it waits at any of them, since it can be
-//! reached there, and is named as the Relay it sits under names it, so where
-//! two Relays were told different hostnames, the row keeps to one and the
-//! detail of the selected row says the others. A machine is **Remote already**
-//! whatever else it is, and goes by the Remote's name. Nothing here is believed
-//! (ADR-0064): choosing a row only says what to do next, or asks for the code
-//! that would deliver its Invite, and forms no Pairing.
-
+//! Unverified relay reports, grouped and selected by full fingerprint.
 use std::collections::{HashMap, HashSet};
 
-use crate::{
-    protocol::{RelayMachine, RelayMachines, RelayMachinesAnswer},
-    shown_text::{fingerprint_prefixes, folded},
-};
-
-use super::{connect_overlay::ConnectRequest, list_window::ListWindow};
+use shaman_protocol::{RelayMachine, RelayMachines, RelayMachinesAnswer};
+use shaman_text::shown_text::{fingerprint_prefixes, folded};
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ConnectRequest(pub u64);
 
 /// What is shown of the machines found, and what Row Focus stands on.
 #[derive(Clone, Debug, Default)]
-pub(super) struct FoundMachines {
+pub struct FoundMachines {
     /// The asking whose answers are taken, while one is.
     asked: Option<ConnectRequest>,
+    listing: Option<LoginSnapshot>,
+    offline: bool,
     /// The Relays asked, as the Server holds them, once they are known.
     relays: Vec<String>,
     /// What each answered, last. A Relay asked again goes on showing this
@@ -48,28 +27,24 @@ pub(super) struct FoundMachines {
     /// The machine Row Focus stands on, by its fingerprint; on the Invite field
     /// where there is none.
     selected: Option<String>,
-    /// Whether the reader has done anything here yet: from then on, no answer
-    /// landing moves Row Focus.
-    touched: bool,
+
     /// What choosing the selected machine said, until the next key.
     note: Option<String>,
-    /// The window over the groups, line by line.
-    window: ListWindow,
 }
 
 /// One Relay's part of what is shown.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct MachineGroup {
-    pub(super) address: String,
-    pub(super) state: GroupState,
-    pub(super) machines: Vec<FoundMachine>,
+pub struct MachineGroup {
+    pub address: String,
+    pub state: GroupState,
+    pub machines: Vec<FoundMachine>,
     /// Whether the Relay holds more than it listed.
-    pub(super) cut_short: bool,
+    pub cut_short: bool,
 }
 
 /// How a Relay's group stands beside whatever machines it shows.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum GroupState {
+pub enum GroupState {
     /// It has yet to answer for the first time.
     Asking,
     /// It listed what it listed: of those, `elsewhere` are shown in another
@@ -84,26 +59,26 @@ pub(super) enum GroupState {
 
 /// A machine as a row shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct FoundMachine {
-    pub(super) fingerprint: String,
+pub struct FoundMachine {
+    pub fingerprint: String,
     /// What it goes by here: the Remote's name, or the hostname its group's
     /// Relay was told.
-    pub(super) name: String,
+    pub name: String,
     /// The first characters of its fingerprint, where another row goes by
     /// that name however it is cased or composed.
-    pub(super) told_apart: Option<String>,
-    pub(super) state: MachineState,
+    pub told_apart: Option<String>,
+    pub state: MachineState,
     /// The Relays it waits at now, which are the ways a short Invite could
     /// reach it by.
-    pub(super) waiting_at: Vec<String>,
+    pub waiting_at: Vec<String>,
     /// The other Relays that list it, not waiting there.
-    pub(super) also_at: Vec<String>,
+    pub also_at: Vec<String>,
     /// What else it was named, as another Relay was told.
-    pub(super) also_named: Vec<String>,
+    pub also_named: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum MachineState {
+pub enum MachineState {
     Serving,
     NotServing,
     /// A Pairing this Server holds, with the Remote so named, has its key.
@@ -124,7 +99,7 @@ impl MachineState {
 impl FoundMachines {
     /// Begins finding machines afresh, as the overlay opens on them: what was
     /// shown before goes, and only answers to `asked` are taken.
-    pub(super) fn begin(&mut self, asked: ConnectRequest) {
+    pub fn begin(&mut self, asked: ConnectRequest) {
         *self = Self {
             asked: Some(asked),
             relays_awaited: true,
@@ -133,14 +108,16 @@ impl FoundMachines {
     }
 
     /// Stops taking answers and shows nothing, as the overlay leaves `/pair`.
-    pub(super) fn end(&mut self) {
+    pub fn end(&mut self) {
         *self = Self::default();
     }
 
     /// Asks every Relay again as `asked`, what each said last standing until
     /// it answers, and Row Focus where it is.
-    pub(super) fn look_again(&mut self, asked: ConnectRequest) {
+    pub fn look_again(&mut self, asked: ConnectRequest) {
+        self.offline = false;
         self.asked = Some(asked);
+        self.awaited.clear();
         self.relays_awaited = true;
         self.note = None;
     }
@@ -148,14 +125,14 @@ impl FoundMachines {
     /// Whether the asking in hand has yet to be answered, so that asking again
     /// would only ask each Relay over it: a key held down is not a reader
     /// asking. It ends, since the Server answers for each Relay within a bound.
-    pub(super) fn is_looking(&self) -> bool {
+    pub fn is_looking(&self) -> bool {
         self.relays_awaited || !self.awaited.is_empty()
     }
 
     /// The Relays to be asked as `asked` are `relays`, where that is the asking
     /// in hand.
-    pub(super) fn relays_known(&mut self, asked: ConnectRequest, relays: Vec<String>) {
-        if self.asked != Some(asked) {
+    pub fn relays_known(&mut self, asked: ConnectRequest, relays: Vec<String>) {
+        if self.asked != Some(asked) || !self.relays_awaited {
             return;
         }
         self.relays_awaited = false;
@@ -167,8 +144,11 @@ impl FoundMachines {
 
     /// Takes what a Relay answered `asked`, where that is the asking in hand:
     /// any other is from before this one and says nothing of it.
-    pub(super) fn answered(&mut self, asked: ConnectRequest, machines: RelayMachines) {
-        if self.asked != Some(asked) || !self.awaited.remove(&machines.address) {
+    pub fn answered(&mut self, asked: ConnectRequest, machines: RelayMachines) {
+        if self.asked != Some(asked)
+            || self.relays_awaited
+            || !self.awaited.remove(&machines.address)
+        {
             return;
         }
         self.answers.insert(machines.address, machines.answer);
@@ -179,75 +159,73 @@ impl FoundMachines {
     /// on its machine wherever that has come to stand.
     fn settle(&mut self) {
         self.groups = groups(&self.relays, &self.answers);
-        if self.selected.as_ref().is_some_and(|selected| {
-            !self
-                .machines()
-                .any(|machine| machine.fingerprint == *selected)
-        }) {
-            self.selected = None;
-        }
-        if !self.touched && self.selected.is_none() {
-            let first = self
-                .machines()
-                .find(|machine| machine.state == MachineState::Serving)
-                .or_else(|| self.machines().next())
-                .map(|machine| machine.fingerprint.clone());
-            if first.is_some() {
-                self.selected = first;
-                self.window.reveal();
-            }
+        if self.missing().is_some() {
+            self.note = None;
         }
     }
 
-    pub(super) fn groups(&self) -> &[MachineGroup] {
+    pub fn select(&mut self, pin: &str) {
+        if self.machines().any(|m| m.fingerprint == pin) {
+            self.selected = Some(pin.into());
+            self.note = None;
+        }
+    }
+    pub fn missing(&self) -> Option<&str> {
+        self.selected_fingerprint()
+            .filter(|_| self.selected().is_none())
+    }
+    pub fn request(&self) -> Option<ConnectRequest> {
+        self.asked
+    }
+    pub fn refreshing(&self, address: &str) -> bool {
+        self.answers.contains_key(address)
+            && (self.relays_awaited || self.awaited.contains(address))
+    }
+
+    pub fn groups(&self) -> &[MachineGroup] {
         &self.groups
     }
 
     /// Every machine shown, in the order its rows are drawn.
-    pub(super) fn machines(&self) -> impl Iterator<Item = &FoundMachine> {
+    pub fn machines(&self) -> impl Iterator<Item = &FoundMachine> {
         self.groups.iter().flat_map(|group| &group.machines)
     }
 
-    pub(super) fn window(&self) -> &ListWindow {
-        &self.window
-    }
-
     /// Whether any machine is shown.
-    pub(super) fn any(&self) -> bool {
+    pub fn any(&self) -> bool {
         self.machines().next().is_some()
     }
 
     /// Whether any Relay is asked, and so whether looking again means
     /// anything.
-    pub(super) fn any_relays(&self) -> bool {
+    pub fn any_relays(&self) -> bool {
         !self.relays.is_empty()
     }
 
     /// The machine Row Focus stands on, by fingerprint, where it stands on one.
-    pub(super) fn selected_fingerprint(&self) -> Option<&str> {
+    pub fn selected_fingerprint(&self) -> Option<&str> {
         self.selected.as_deref()
     }
 
     /// The machine Row Focus stands on, where it stands on one.
-    pub(super) fn selected(&self) -> Option<&FoundMachine> {
+    pub fn selected(&self) -> Option<&FoundMachine> {
         let selected = self.selected.as_ref()?;
         self.machines()
             .find(|machine| machine.fingerprint == *selected)
     }
 
-    pub(super) fn note(&self) -> Option<&str> {
+    pub fn note(&self) -> Option<&str> {
         self.note.as_deref()
     }
 
     /// The reader did something on the Invite field: Row Focus stands there.
-    pub(super) fn focus_invite(&mut self) {
-        self.touched = true;
+    pub fn focus_invite(&mut self) {
         self.selected = None;
         self.note = None;
     }
 
     /// Row Focus moves between the Invite field and the machines.
-    pub(super) fn focus_next(&mut self) {
+    pub fn focus_next(&mut self) {
         if self.selected.is_some() {
             self.focus_invite();
         } else {
@@ -257,8 +235,7 @@ impl FoundMachines {
 
     /// Row Focus moves one place back or on along the machines and the Invite
     /// field, which is the one place between the last machine and the first.
-    pub(super) fn walk(&mut self, forward: bool) {
-        self.touched = true;
+    pub fn walk(&mut self, forward: bool) {
         self.note = None;
         let rows: Vec<&str> = self
             .machines()
@@ -280,29 +257,31 @@ impl FoundMachines {
         }
         .map(str::to_owned);
         self.selected = next;
-        self.window.reveal();
     }
 
     /// Chooses the machine Row Focus stands on. One waiting to be reached is
     /// asked for its code; of any other, the reader is only told what to do
     /// there. No machine listed is trusted, or asked anything, on the strength
     /// of being chosen.
-    pub(super) fn choose(&mut self) -> MachineChoice {
-        self.touched = true;
+    pub fn choose(&mut self) -> MachineChoice {
         let Some(machine) = self.selected() else {
             return MachineChoice::Nothing;
         };
         let name = machine.shown_name();
         self.note = Some(match &machine.state {
-            MachineState::Serving => return MachineChoice::AsksForItsCode(machine.clone()),
+            MachineState::Serving => {
+                let mut current = machine.clone();
+                current.waiting_at.retain(|r| !self.refreshing(r));
+                if !current.waiting_at.is_empty() {
+                    return MachineChoice::AsksForItsCode(current);
+                }
+                "Refreshing…".into()
+            }
             MachineState::NotServing => format!(
-                "{name} is logged in but not waiting to be reached, which may mean serving is \
-                 off, it is not served through this relay, or the machine is off; run /serve \
-                 there, or `shaman serve invite`, with this relay offered, then press Ctrl+R here \
-                 and type its code"
+                "{name} isn’t waiting for connections through these relays. It may be offline or only connect to other machines."
             ),
             MachineState::RemoteAlready(remote) => {
-                format!("Already paired as the remote {remote}; /connect turns toward it")
+                format!("Possible match · Already a remote ({remote})")
             }
         });
         MachineChoice::Told
@@ -311,7 +290,7 @@ impl FoundMachines {
 
 /// What came of choosing the machine Row Focus stands on.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum MachineChoice {
+pub enum MachineChoice {
     /// Row Focus stands on no machine.
     Nothing,
     /// The reader was told what to do there.
@@ -322,7 +301,7 @@ pub(super) enum MachineChoice {
 
 impl FoundMachine {
     /// What it goes by, told apart from any other going by that.
-    pub(super) fn shown_name(&self) -> String {
+    pub fn shown_name(&self) -> String {
         match &self.told_apart {
             Some(told_apart) => format!("{} ({told_apart})", self.name),
             None => self.name.clone(),
@@ -389,7 +368,6 @@ fn groups(relays: &[String], answers: &HashMap<String, RelayMachinesAnswer>) -> 
                 .iter()
                 .filter(|sighting| !sighting.machine.waiting)
                 .map(|sighting| sighting.relay.to_owned())
-                .filter(|relay| relay != at.relay)
                 .collect(),
             waiting_at,
             also_named,
@@ -464,6 +442,213 @@ fn tell_apart(groups: &mut [MachineGroup]) {
     }
 }
 
+/// Keep only the login identity, never the browser instructions or user code.
+#[derive(Clone, Debug)]
+pub struct LoginSnapshot {
+    instance: uuid::Uuid,
+    revision: u64,
+    accounts: Vec<(String, Option<shaman_protocol::RelayAccount>, bool)>,
+}
+impl From<&shaman_protocol::RelayListing> for LoginSnapshot {
+    fn from(list: &shaman_protocol::RelayListing) -> Self {
+        Self {
+            instance: list.instance,
+            revision: list.revision,
+            accounts: list
+                .relays
+                .iter()
+                .map(|r| {
+                    (
+                        r.address.clone(),
+                        r.account.clone(),
+                        r.state == shaman_protocol::RelayState::LoginNeeded,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub enum Answer {
+    Offline,
+    Listing(LoginSnapshot),
+    Report(RelayMachines),
+}
+
+impl FoundMachines {
+    pub fn receive(&mut self, request: ConnectRequest, answer: Answer) {
+        if self.asked != Some(request) {
+            return;
+        }
+        match answer {
+            Answer::Offline if self.relays_awaited => {
+                self.relays_known(request, vec![]);
+                self.offline = true;
+            }
+            Answer::Listing(list) if self.relays_awaited => {
+                if self.listing.as_ref().is_some_and(|old| {
+                    old.instance != list.instance
+                        || old.revision > list.revision && old.accounts != list.accounts
+                }) {
+                    self.invalidate();
+                    return;
+                }
+                self.observe_snapshot(&list);
+                self.relays_known(
+                    request,
+                    list.accounts
+                        .iter()
+                        .map(|(address, ..)| address.clone())
+                        .collect(),
+                );
+                for (address, _, needed) in list.accounts {
+                    if needed {
+                        self.answered(
+                            request,
+                            RelayMachines {
+                                address,
+                                answer: RelayMachinesAnswer::LoginNeeded,
+                            },
+                        );
+                    }
+                }
+            }
+            Answer::Offline | Answer::Listing(_) => {}
+            Answer::Report(report) => self.answered(request, report),
+        }
+    }
+    pub fn observe(&mut self, list: &shaman_protocol::RelayListing) {
+        if self.asked.is_some() {
+            self.observe_snapshot(&list.into());
+        }
+    }
+    fn observe_snapshot(&mut self, list: &LoginSnapshot) {
+        if let Some(old) = &self.listing {
+            if old.instance == list.instance && old.revision > list.revision {
+                return;
+            }
+            if old.instance != list.instance || old.accounts != list.accounts {
+                if !self.relays_awaited || old.instance != list.instance {
+                    self.invalidate();
+                } else {
+                    self.answers.clear();
+                }
+            }
+        }
+        self.listing = Some(list.clone());
+    }
+    pub(crate) fn invalidate(&mut self) {
+        if self.asked.is_none() {
+            return;
+        }
+        self.answers.clear();
+        self.awaited.clear();
+        self.groups.clear();
+        self.relays.clear();
+        self.relays_awaited = false;
+        self.listing = None;
+        self.note = None;
+        self.offline = true;
+    }
+    pub fn can_refresh(&self) -> bool {
+        !self.is_looking() && (self.any_relays() || self.offline || self.missing().is_some())
+    }
+    pub fn status(&self) -> Option<&'static str> {
+        if self.offline {
+            Some("Search unavailable · Refresh")
+        } else if self.is_looking() {
+            Some(if self.relays.iter().any(|r| self.refreshing(r)) {
+                "Refreshing…"
+            } else {
+                "Looking for machines…"
+            })
+        } else if !self.any_relays() {
+            Some("Paste an invite or add a relay to find machines.")
+        } else {
+            None
+        }
+    }
+}
+impl crate::client::ClientModel {
+    pub fn start_discovery(&mut self, refresh: bool) -> ConnectRequest {
+        self.discovery_serial += 1;
+        let request = ConnectRequest(self.discovery_serial);
+        if refresh {
+            self.discovery.look_again(request)
+        } else {
+            self.discovery.begin(request)
+        }
+        request
+    }
+}
+impl FoundMachine {
+    pub fn access(&self, saved: &[crate::access::MachineAccess<'_>]) -> String {
+        let mut labels = vec![];
+        if let Some(saved) = saved.iter().find(|s| s.fingerprint == self.fingerprint) {
+            if !saved.remotes.is_empty() {
+                labels.push(format!(
+                    "Already a remote · Outbound · {}",
+                    saved.outbound()
+                ));
+            }
+            if saved.peer.is_some() {
+                labels.push(format!("Inbound · {}", saved.inbound()));
+            }
+        }
+        if labels.is_empty() && matches!(self.state, MachineState::RemoteAlready(_)) {
+            labels.push("Already a remote".into());
+        }
+        if labels.is_empty() {
+            String::new()
+        } else {
+            format!("Possible match · {}", labels.join(" · "))
+        }
+    }
+}
+
+pub fn waiting_label(waiting: bool) -> &'static str {
+    if waiting {
+        "Waiting for connections"
+    } else {
+        "Not waiting for connections"
+    }
+}
+impl MachineGroup {
+    pub fn status(&self) -> &'static str {
+        match self.state {
+            GroupState::Asking => "Looking for machines…",
+            GroupState::Listed { .. } if self.cut_short => "Some devices aren’t shown",
+            GroupState::Listed { elsewhere: 0 } if self.machines.is_empty() => {
+                "No other devices found"
+            }
+            GroupState::Listed { .. } => "Unverified",
+            GroupState::NotListed => "This relay doesn’t support discovery · Paste an invite",
+            GroupState::LoginNeeded => "Log in to search this relay",
+            GroupState::Unreachable(_) => "Couldn’t search this relay · Retry with Refresh",
+        }
+    }
+}
+impl FoundMachine {
+    pub fn details(&self) -> String {
+        let mut lines = vec![format!("Unverified · Fingerprint {}", self.fingerprint)];
+        for (waiting, relays) in [(true, &self.waiting_at), (false, &self.also_at)] {
+            for relay in relays {
+                lines.push(format!("{} · {relay}", waiting_label(waiting)));
+            }
+        }
+        if !self.also_named.is_empty() {
+            lines.push(format!("Also named {}", self.also_named.join(", ")));
+        }
+        let instruction = if self.waiting_at.is_empty() {
+            "This device isn’t waiting for connections through these relays. It may be offline or only connect to other machines."
+        } else {
+            "On the other machine, create an invite and paste it here."
+        };
+        lines.push(instruction.into());
+        lines.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,8 +656,45 @@ mod tests {
     const ONE: &str = "https://one.example";
     const TWO: &str = "https://two.example";
 
+    #[test]
+    fn account_changes_discard_pending_and_completed_reports() {
+        let mut found = FoundMachines::default();
+        let snapshot = |revision, user: &str| LoginSnapshot {
+            instance: uuid::Uuid::nil(),
+            revision,
+            accounts: vec![
+                (
+                    ONE.into(),
+                    Some(shaman_protocol::RelayAccount {
+                        provider: "git".into(),
+                        username: user.into(),
+                    }),
+                    false,
+                ),
+                (TWO.into(), None, true),
+            ],
+        };
+        found.begin(asking(1));
+        found.receive(asking(1), Answer::Listing(snapshot(1, "a")));
+        assert_eq!(found.groups()[1].state, GroupState::LoginNeeded);
+        found.receive(
+            asking(1),
+            Answer::Report(listed(ONE, vec![machine("pin", "desk", true)])),
+        );
+        found.walk(true);
+        found.look_again(asking(2));
+        assert_eq!(found.choose(), MachineChoice::Told);
+        found.observe_snapshot(&snapshot(2, "b"));
+        found.receive(asking(2), Answer::Listing(snapshot(1, "a")));
+        found.receive(
+            asking(2),
+            Answer::Report(listed(ONE, vec![machine("pin", "desk", true)])),
+        );
+        assert_eq!(found.missing(), Some("pin"));
+        assert!(found.can_refresh());
+    }
     fn asking(number: u64) -> ConnectRequest {
-        ConnectRequest::numbered(number)
+        ConnectRequest(number)
     }
 
     fn machine(fingerprint: &str, hostname: &str, waiting: bool) -> RelayMachine {
@@ -546,10 +768,7 @@ mod tests {
                 ("old-laptop".to_owned(), MachineState::NotServing),
             ]
         );
-        assert_eq!(
-            found.selected().map(|machine| machine.name.as_str()),
-            Some("workstation")
-        );
+        assert_eq!(found.selected().map(|machine| machine.name.as_str()), None);
     }
 
     #[test]
@@ -686,6 +905,7 @@ mod tests {
             ),
         );
         found.walk(true);
+        found.walk(true);
         assert_eq!(found.selected_fingerprint(), Some("bbbb0000"));
 
         found.answered(
@@ -696,34 +916,21 @@ mod tests {
     }
 
     #[test]
-    fn the_first_machine_found_takes_focus_only_until_the_reader_has_touched_anything() {
-        let mut found = found(&[ONE, TWO]);
-        found.focus_invite();
-        found.answered(
-            asking(1),
-            listed(ONE, vec![machine("aaaa0000", "box", true)]),
-        );
-        assert_eq!(
-            found.selected_fingerprint(),
-            None,
-            "the reader began on the invite, and stays there"
-        );
-
-        let mut found = self::found(&[ONE, TWO]);
-        found.answered(
-            asking(1),
-            listed(ONE, vec![machine("aaaa0000", "not-serving", false)]),
-        );
-        assert_eq!(found.selected_fingerprint(), Some("aaaa0000"));
-        found.answered(
-            asking(1),
-            listed(TWO, vec![machine("bbbb0000", "serving", true)]),
-        );
-        assert_eq!(
-            found.selected_fingerprint(),
-            Some("aaaa0000"),
-            "once it stands somewhere, it stays there"
-        );
+    fn only_the_same_pin_restores_selection() {
+        let mut found = found(&[ONE]);
+        for (n, pin) in [(1, "a"), (2, "b"), (3, "a")] {
+            if n > 1 {
+                found.look_again(asking(n));
+                found.relays_known(asking(n), vec![ONE.into()]);
+            }
+            found.answered(asking(n), listed(ONE, vec![machine(pin, "desk", true)]));
+            if n == 1 {
+                assert_eq!(found.selected(), None);
+                found.walk(true);
+            }
+            assert_eq!(found.missing(), (n == 2).then_some("a"));
+            assert_eq!(found.selected_fingerprint(), Some("a"));
+        }
     }
 
     #[test]
@@ -739,6 +946,7 @@ mod tests {
                 ],
             ),
         );
+        found.walk(true);
         assert_eq!(found.selected_fingerprint(), Some("aaaa0000"));
         found.walk(true);
         assert_eq!(found.selected_fingerprint(), Some("bbbb0000"));
@@ -806,6 +1014,7 @@ mod tests {
             ),
         );
         found.walk(true);
+        found.walk(true);
         found.look_again(asking(2));
         found.relays_known(asking(2), vec![ONE.to_owned()]);
         assert_eq!(fingerprints(&found, 0), ["aaaa0000", "bbbb0000"]);
@@ -824,8 +1033,8 @@ mod tests {
         assert_eq!(fingerprints(&found, 0), ["aaaa0000"]);
         assert_eq!(
             found.selected_fingerprint(),
-            None,
-            "a machine gone takes focus off it, to the invite field"
+            Some("bbbb0000"),
+            "a missing selection stays pinned"
         );
     }
 
@@ -845,6 +1054,7 @@ mod tests {
                 ],
             ),
         );
+        found.walk(true);
         assert!(matches!(
             found.choose(),
             MachineChoice::AsksForItsCode(machine) if machine.name == "workstation"
@@ -852,13 +1062,11 @@ mod tests {
         assert_eq!(found.note(), None, "it says nothing of itself");
         found.walk(true);
         assert_eq!(found.choose(), MachineChoice::Told);
-        assert!(found.note().unwrap().contains("Already paired"));
+        assert!(found.note().unwrap().contains("Possible match"));
         found.walk(true);
         assert_eq!(found.choose(), MachineChoice::Told);
         let note = found.note().unwrap();
-        assert!(note.contains("run /serve there"), "{note}");
-        assert!(note.contains("shaman serve invite"), "{note}");
-        assert!(note.contains("Ctrl+R here and type its code"), "{note}");
+        assert!(note.contains("isn’t waiting"));
         found.focus_invite();
         assert_eq!(
             found.choose(),

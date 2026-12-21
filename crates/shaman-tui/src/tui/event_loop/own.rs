@@ -616,13 +616,6 @@ impl TuiClient {
             ApplicationTransition::BeginConnecting => {
                 spawn_remote_listing(context.access_commands(), pairing());
             }
-            ApplicationTransition::BeginPairing(request) => {
-                spawn_remote_listing(context.access_commands(), pairing());
-                spawn_machine_finding(context.access_commands(), request, pairing());
-            }
-            ApplicationTransition::FindMachines(request) => {
-                spawn_machine_finding(context.access_commands(), request, pairing());
-            }
             ApplicationTransition::ListEverywhereRemotes(request_id) => {
                 spawn_everywhere_remote_listing(context.access_commands(), request_id, pairing());
             }
@@ -787,14 +780,6 @@ pub(super) enum PairingResult {
     Peers(PeerAnswer<crate::tui::ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
-    MachineRelaysKnown {
-        request: crate::tui::ConnectRequest,
-        relays: Vec<String>,
-    },
-    RelayMachinesAnswered {
-        request: crate::tui::ConnectRequest,
-        machines: crate::protocol::RelayMachines,
-    },
     EverywhereRemotesListed {
         request: EverywhereListRequest,
         remotes: Vec<crate::protocol::Remote>,
@@ -1061,49 +1046,6 @@ fn spawn_invite_preview(
             },
         };
         let _ = results.send(result);
-    });
-}
-
-/// Asks the Client's own Server which Relays it holds, then each of them on
-/// its own which machines are logged in there, so none is held up by another.
-/// The Server holds each to its answer budget, and says how each answered. A
-/// Server that cannot say which it holds leaves `/pair` to the Invite alone.
-fn spawn_machine_finding(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let relays: Vec<String> = commands.list_relays().await.map_or_else(
-            |_| Vec::new(),
-            |listing| {
-                listing
-                    .relays
-                    .into_iter()
-                    .map(|relay| relay.address)
-                    .collect()
-            },
-        );
-        let _ = results.send(PairingResult::MachineRelaysKnown {
-            request,
-            relays: relays.clone(),
-        });
-        for address in relays {
-            let commands = commands.clone();
-            let results = results.clone();
-            tokio::spawn(async move {
-                let machines = match commands.list_relay_machines(&address).await {
-                    Ok(machines) => machines,
-                    Err(error) => crate::protocol::RelayMachines {
-                        address,
-                        answer: crate::protocol::RelayMachinesAnswer::Unreachable {
-                            message: error.to_string(),
-                        },
-                    },
-                };
-                let _ = results.send(PairingResult::RelayMachinesAnswered { request, machines });
-            });
-        }
     });
 }
 

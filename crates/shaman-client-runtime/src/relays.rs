@@ -73,3 +73,38 @@ pub(crate) async fn run(local: Administration, request: Request) -> Answer {
         outcome,
     }
 }
+
+/// Each local administration call has its own server-side answer budget.
+pub(crate) async fn discover(
+    local: Administration,
+    send: impl Fn(shaman_client_model::discovery::Answer) + Send + Sync + 'static,
+) {
+    use shaman_client_model::discovery::Answer;
+    use shaman_protocol::{RelayMachines, RelayMachinesAnswer, RelayState};
+    let Ok(list) = local.list_relays().await else {
+        send(Answer::Offline);
+        return;
+    };
+    send(Answer::Listing((&list).into()));
+    let send = std::sync::Arc::new(send);
+    for relay in list.relays {
+        if relay.state == RelayState::LoginNeeded {
+            continue;
+        }
+        let local = local.clone();
+        let send = send.clone();
+        tokio::spawn(async move {
+            let address = relay.address;
+            let result = local
+                .list_relay_machines(&address)
+                .await
+                .unwrap_or_else(|_| RelayMachines {
+                    address,
+                    answer: RelayMachinesAnswer::Unreachable {
+                        message: "Couldn’t search this relay".into(),
+                    },
+                });
+            send(Answer::Report(result));
+        });
+    }
+}

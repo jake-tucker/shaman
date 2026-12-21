@@ -1721,11 +1721,14 @@ impl TuiState {
             Some(Review::Ready { .. }) => self.connect_overlay.reviewing(),
             Some(Review::Completion(_)) => (),
             Some(Review::Entry) => {
-                self.connect_overlay.open_invite_entry();
+                self.connect_overlay
+                    .open_invite_entry(&mut self.model.discovery);
             }
             Some(Review::Error(error)) => {
-                self.connect_overlay.open_invite_entry();
-                self.connect_overlay.fail_invite_entry((*error).into());
+                let error = *error;
+                self.connect_overlay
+                    .open_invite_entry(&mut self.model.discovery);
+                self.connect_overlay.fail_invite_entry(error.into());
                 self.model.close_invite();
             }
             None => {}
@@ -2820,7 +2823,7 @@ impl TuiState {
                 self.identity_step_notice = None;
                 self.serve_overlay.disconnect();
                 self.model.close_invite();
-                self.connect_overlay.close();
+                self.connect_overlay.close(&mut self.model.discovery);
                 self.relay_overlay = Default::default();
                 self.remote_connectivity.clear();
                 self.offer_notice_claims.clear();
@@ -5892,7 +5895,9 @@ impl Application {
             }
             if self.state.model.identity_changed(next) {
                 self.state.serve_overlay.invalidate_identity();
-                self.state.connect_overlay.close();
+                self.state
+                    .connect_overlay
+                    .close(&mut self.state.model.discovery);
                 self.state.receive_offers(Default::default());
                 self.state.relay_overlay.invalidate_identity();
             }
@@ -6851,17 +6856,11 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::MachineRelaysKnown { request, relays } => {
-                self.state
-                    .connect_overlay
-                    .machines_mut()
-                    .relays_known(request, relays);
+                self.state.model.discovery.relays_known(request, relays);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RelayMachinesAnswered { request, machines } => {
-                self.state
-                    .connect_overlay
-                    .machines_mut()
-                    .answered(request, machines);
+                self.state.model.discovery.answered(request, machines);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::EverywhereRemotesListed { request, remotes } => {
@@ -7761,7 +7760,9 @@ impl Application {
                 if self.state.model.invite_review().is_some() {
                     self.state.model.insert_invite_name(&text);
                 } else {
-                    self.state.connect_overlay.insert(&text);
+                    self.state
+                        .connect_overlay
+                        .insert(&mut self.state.model.discovery, &text);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -7769,7 +7770,9 @@ impl Application {
                 if self.state.model.invite_review().is_some() {
                     self.state.model.backspace_invite_name();
                 } else {
-                    self.state.connect_overlay.delete_backward();
+                    self.state
+                        .connect_overlay
+                        .delete_backward(&mut self.state.model.discovery);
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -8117,7 +8120,9 @@ impl Application {
             RecoveryAction::Relay { address, .. } => self.log_in_at_relay(address),
             RecoveryAction::Details { .. } => {
                 self.state.close_composer_mode();
-                self.state.connect_overlay.open_for(outlook);
+                self.state
+                    .connect_overlay
+                    .open_for(&mut self.state.model.discovery, outlook);
                 ApplicationTransition::BeginConnecting
             }
             RecoveryAction::Retry => ApplicationTransition::RetryCatalogOrigin(
@@ -8279,8 +8284,10 @@ impl Application {
                 }
                 let start = if let Some(session) = self.state.connect_overlay.interactive_mut() {
                     session.confirm_relay()
-                } else if let InteractiveMachineChoice::Started(start) =
-                    self.state.connect_overlay.choose_machine_interactive()
+                } else if let InteractiveMachineChoice::Started(start) = self
+                    .state
+                    .connect_overlay
+                    .choose_machine_interactive(&mut self.state.model.discovery)
                 {
                     start
                 } else {
@@ -12353,12 +12360,17 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectOpen => {
-                self.state.connect_overlay.open();
+                self.state
+                    .connect_overlay
+                    .open(&mut self.state.model.discovery);
                 self.state.close_composer_mode();
                 Ok(ApplicationTransition::BeginConnecting)
             }
             SemanticCommandId::PairOpen => {
-                let machines = self.state.connect_overlay.open_invite_entry();
+                let machines = self
+                    .state
+                    .connect_overlay
+                    .open_invite_entry(&mut self.state.model.discovery);
                 self.state.close_composer_mode();
                 Ok(ApplicationTransition::BeginPairing(machines))
             }
@@ -12392,7 +12404,9 @@ impl Application {
                             self.state
                                 .connect_overlay
                                 .clone()
-                                .choose_machine_interactive(),
+                                .choose_machine_interactive(
+                                    &mut self.state.model.discovery.clone()
+                                ),
                             InteractiveMachineChoice::Started(Some(_))
                         ))
                 {
@@ -12419,7 +12433,11 @@ impl Application {
                     });
                 }
                 if self.state.settings().interactive_pairing {
-                    match self.state.connect_overlay.choose_machine_interactive() {
+                    match self
+                        .state
+                        .connect_overlay
+                        .choose_machine_interactive(&mut self.state.model.discovery)
+                    {
                         InteractiveMachineChoice::Started(maybe_start) => {
                             return Ok(maybe_start.map_or(
                                 ApplicationTransition::Continue,
@@ -12431,7 +12449,11 @@ impl Application {
                         }
                         InteractiveMachineChoice::Nothing => {}
                     }
-                } else if self.state.connect_overlay.choose_machine() {
+                } else if self
+                    .state
+                    .connect_overlay
+                    .choose_machine(&mut self.state.model.discovery)
+                {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if let Some((request, address)) = self.state.connect_overlay.confirm_add() {
@@ -12451,7 +12473,7 @@ impl Application {
                 Ok(self
                     .state
                     .connect_overlay
-                    .begin_preview()
+                    .begin_preview(&mut self.state.model.discovery)
                     .map_or(ApplicationTransition::Continue, |(request, invite)| {
                         ApplicationTransition::PreviewInvite { request, invite }
                     }))
@@ -12460,23 +12482,31 @@ impl Application {
                 if self.state.model.invite_review().is_some() {
                     self.state.model.focus_next_invite_field();
                 } else {
-                    self.state.connect_overlay.focus_next();
+                    self.state
+                        .connect_overlay
+                        .focus_next(&mut self.state.model.discovery);
                 }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectPrevious => {
-                self.state.connect_overlay.select_previous();
+                self.state
+                    .connect_overlay
+                    .select_previous(&mut self.state.model.discovery);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectNext => {
-                self.state.connect_overlay.select_next();
+                self.state
+                    .connect_overlay
+                    .select_next(&mut self.state.model.discovery);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OutlookSelect => {
                 let Some(outlook) = self.state.connect_overlay.selected_outlook() else {
                     return Ok(ApplicationTransition::Continue);
                 };
-                self.state.connect_overlay.close();
+                self.state
+                    .connect_overlay
+                    .close(&mut self.state.model.discovery);
                 if *self.state.model.outlook() == outlook {
                     return Ok(ApplicationTransition::Continue);
                 }
@@ -12509,18 +12539,22 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ConnectPairAnother => {
-                Ok(self.state.connect_overlay.pair_another().map_or(
+            SemanticCommandId::ConnectPairAnother => Ok(self
+                .state
+                .connect_overlay
+                .pair_another(&mut self.state.model.discovery)
+                .map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::FindMachines,
-                ))
-            }
-            SemanticCommandId::ConnectLookAgain => {
-                Ok(self.state.connect_overlay.look_again().map_or(
+                )),
+            SemanticCommandId::ConnectLookAgain => Ok(self
+                .state
+                .connect_overlay
+                .look_again(&mut self.state.model.discovery)
+                .map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::FindMachines,
-                ))
-            }
+                )),
             SemanticCommandId::ConnectAcceptOffer => {
                 self.state.connect_overlay.begin_accepting();
                 Ok(ApplicationTransition::Continue)

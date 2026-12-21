@@ -103,10 +103,10 @@ fn desktop_slash_completions_omit_terminal_only_commands_and_include_metrics_and
             .into_iter()
             .map(|id| descriptor(id).slash.expect("slash").name)
             .collect();
-        if matches!(query, "relay" | "connect") {
+        if matches!(query, "relay" | "connect" | "pair") {
             assert!(names.contains(&query));
         }
-        for tui_only in ["pair", "serve", "themes"] {
+        for tui_only in ["serve", "themes"] {
             assert!(
                 !names.contains(&tui_only),
                 "desktop slash completion for {query:?} must omit /{tui_only}: {names:?}"

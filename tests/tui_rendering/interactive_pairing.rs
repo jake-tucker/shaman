@@ -347,6 +347,7 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
         .unwrap();
     }
 
+    press(&mut app, KeyCode::Down);
     // Choosing the peer on two shared relays opens the shared-relay selector.
     assert_eq!(
         press(&mut app, KeyCode::Enter),
@@ -513,6 +514,7 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
     })
     .unwrap();
 
+    press(&mut app, KeyCode::Down);
     let ApplicationTransition::StartInteractiveLaptop(start_req) = press(&mut app, KeyCode::Enter)
     else {
         panic!("single relay locks immediately");
@@ -659,6 +661,7 @@ fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note
     })
     .unwrap();
 
+    press(&mut app, KeyCode::Down);
     // Choosing a peer that is not currently waiting for a pairing must keep
     // its status note instead of falling through to invite preview.
     assert_eq!(
@@ -671,7 +674,9 @@ fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note
         "choosing a non-serving peer must not fall through to invite preview: {screen}"
     );
     assert!(
-        screen.contains("quiet-box") && screen.contains("/serve"),
+        screen.contains("quiet-box")
+            && screen.contains("isn’t waiting")
+            && !screen.contains("/serve"),
         "expected non-serving machine status note to remain visible: {screen}"
     );
 }

@@ -204,7 +204,6 @@ fn desktop_shows_terminal_commands_only_on_a_match_last_and_dimmed() {
     let model = desktop_model();
 
     let expected = [
-        ("pair", SemanticCommandId::PairOpen),
         ("serve", SemanticCommandId::ServeOpen),
         ("themes", SemanticCommandId::ThemeList),
     ];
@@ -291,12 +290,12 @@ fn selection_passes_over_headers_and_reaches_dimmed_rows() {
         Some(SemanticCommandId::SubagentBrowse)
     );
 
-    // Wrapping up from the first command lands on the last command (PeersOpen).
+    // Wrapping up from the first command lands on the last command (PairOpen).
     model.command_palette_mut().open();
     model.move_palette_selection(&rows, -1);
     assert_eq!(
         model.active_palette_command(&rows),
-        Some(SemanticCommandId::PeersOpen)
+        Some(SemanticCommandId::PairOpen)
     );
 
     // Paging clamps at the ends without wrapping.
@@ -308,7 +307,7 @@ fn selection_passes_over_headers_and_reaches_dimmed_rows() {
     model.page_palette_selection(&rows, 100);
     assert_eq!(
         model.active_palette_command(&rows),
-        Some(SemanticCommandId::PeersOpen)
+        Some(SemanticCommandId::PairOpen)
     );
 }
 
