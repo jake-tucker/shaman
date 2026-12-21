@@ -761,6 +761,7 @@ pub(super) fn command_for_serve_overlay_event(
             _ => None,
         },
         ServeInputMode::InteractiveUncertain => match pressed {
+            (KeyCode::Char('c'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeEndInvite),
             (KeyCode::Char('r'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeInteractiveReplace)
             }

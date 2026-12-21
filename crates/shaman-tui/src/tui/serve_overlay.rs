@@ -202,8 +202,6 @@ pub(super) struct ServeOverlay {
     /// Active or concluded experimental interactive pairing session on `D`,
     /// opened only by explicit user action while a live invite offers a relay.
     interactive: Option<DesktopInteractiveSession>,
-    /// Pending replacement invite request triggered after uncertain delivery.
-    interactive_replacement: bool,
     /// The window over whichever list the overlay stands on: the Peers, the
     /// rows of a Grant, or the ways an Invite may offer.
     window: ListWindow,
@@ -231,7 +229,6 @@ impl Default for ServeOverlay {
             secret_scroll: Cell::default(),
             replacement_review: None,
             interactive: None,
-            interactive_replacement: false,
             window: ListWindow::default(),
             last_request: 0,
             statement_drawn: RefCell::new(None),
@@ -307,7 +304,6 @@ impl PeersView {
 struct ShownInvite {
     serial: u64,
     expires_at: std::time::SystemTime,
-    ways: Vec<Way>,
     grant: PeerGrant,
     /// What ended it, where something has.
     ended: Option<InviteEnded>,
@@ -368,8 +364,8 @@ pub(super) enum ServeInputMode {
     QrCode,
     /// Typing the `L -> D` verification code during interactive pairing.
     InteractiveCode,
-    /// Interactive pairing closed with uncertain delivery; offers immediate
-    /// replacement (`r`) or back (`Esc`).
+    /// Interactive pairing closed with uncertain delivery; offers replacement review,
+    /// cancellation or keeping the invite.
     InteractiveUncertain,
     /// Interactive pairing waiting on peer/handshake/conclusion (`Esc` cancels
     /// or goes back).
@@ -1232,7 +1228,6 @@ impl ServeOverlay {
         self.state = ServeOverlayState::Closed;
         self.hide_qr_code();
         self.interactive = None;
-        self.interactive_replacement = false;
         if self.invite.as_ref().is_some_and(|i| i.ended.is_some()) {
             self.invite = None;
         }
@@ -1327,7 +1322,6 @@ impl ServeOverlay {
     /// `Some(None)` if it was already concluded.
     pub(super) fn dismiss_interactive(&mut self) -> Option<Option<Uuid>> {
         let session = self.interactive.take()?;
-        self.interactive_replacement = false;
         Some(session.is_live().then(|| session.owner_id()))
     }
 
@@ -1492,32 +1486,6 @@ impl ServeOverlay {
             return None;
         };
         Some(choice.staged_draft(ways))
-    }
-
-    /// Immediately issues a replacement invite with the same ways and grant
-    /// after uncertain delivery, superseding the uncertain original invite.
-    pub(super) fn begin_interactive_replacement(
-        &mut self,
-    ) -> Option<(ServeRequest, IssueInviteRequest)> {
-        if !self
-            .interactive
-            .as_ref()
-            .is_some_and(DesktopInteractiveSession::is_uncertain_delivery)
-        {
-            return None;
-        }
-        let shown = self.invite.as_ref()?;
-        let serial = shown.serial;
-        let ways = shown.ways.clone();
-        let grant = shown.grant.clone();
-        let request = self.issue();
-        self.interactive_replacement = true;
-        if let Some(session) = self.interactive.as_mut() {
-            session.mark_replacing();
-        }
-        let mut issuance = IssueInviteRequest::offering(ways).granting(grant);
-        issuance.reviewed_invite = Some(serial);
-        Some((request, issuance))
     }
 
     /// Whether the line saying how this Server's identity key is kept is drawn
@@ -2142,10 +2110,8 @@ impl ServeOverlay {
     /// Shows the Invite the Server issued for the request awaited, beside the
     /// Peers.
     pub(super) fn show_invite(&mut self, invite: &IssuedInvite, grant: PeerGrant) {
-        let replacing = self.interactive_replacement;
         self.invite = Some(ShownInvite {
             serial: invite.serial,
-            ways: invite.ways.clone(),
             expires_at: invite.expires_at,
             grant,
             ended: None,
@@ -2153,10 +2119,6 @@ impl ServeOverlay {
             qr_code: None,
         });
         self.secret_scroll.set(0);
-        if replacing {
-            self.interactive_replacement = false;
-            self.interactive = None;
-        }
         if self.submitting() {
             self.open();
         }
@@ -2238,7 +2200,6 @@ impl ServeOverlay {
         };
         shown.ended = Some(ended);
         self.interactive = None;
-        self.interactive_replacement = false;
         let standing = &model.access_reading().invite;
         if !open {
             // One that ended unseen has nothing left to say.
@@ -2298,18 +2259,13 @@ impl ServeOverlay {
     pub(super) fn server_replaced(&mut self) {
         self.invite = None;
         self.interactive = None;
-        self.interactive_replacement = false;
         self.replacement_review = None;
     }
 
     /// Returns the picker to the ways as the reader chose them, with why the
     /// Server issued no Invite for the request awaited.
     pub(super) fn issuance_failed(&mut self, error: String) {
-        if std::mem::take(&mut self.interactive_replacement) {
-            if let Some(session) = self.interactive.as_mut() {
-                session.apply_replace_failed(error);
-            }
-        } else if self.submitting()
+        if self.submitting()
             && let ServeOverlayState::Submitting(mut choice) = std::mem::take(&mut self.state)
         {
             choice.error = Some(error);

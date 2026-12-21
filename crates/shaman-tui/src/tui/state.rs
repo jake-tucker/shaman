@@ -6934,6 +6934,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InteractiveLaptopUpdated { owner_id, state } => {
+                self.expire_exchange();
                 match state {
                     crate::protocol::interactive_pairing::InteractiveLaptopState::Delivered {
                         invite,
@@ -6944,7 +6945,7 @@ impl Application {
                             .state
                             .connect_overlay
                             .interactive()
-                            .is_some_and(|session| session.owner_id() == owner_id)
+                            .is_some_and(|session| session.owner_id() == owner_id && matches!(session.phase,shaman_client_model::exchange::LaptopInteractivePhase::ShowingSecondCode{..}))
                         {
                             self.state.model.review_with_listing(
                                 invite,
@@ -12271,6 +12272,25 @@ impl Application {
             }
             SemanticCommandId::PairOpen => Ok(self.begin_pairing(None)),
             SemanticCommandId::ConnectInteractivePair => Ok(self.start_interactive_receiver()),
+            SemanticCommandId::VerifyInteractiveCode => {
+                if self
+                    .state
+                    .serve_overlay
+                    .interactive()
+                    .is_some_and(|x| x.is_awaiting_code_input())
+                {
+                    self.invoke_semantic(SemanticCommandId::ServeConfirm)
+                } else if self
+                    .state
+                    .connect_overlay
+                    .interactive()
+                    .is_some_and(|x| x.is_awaiting_code_input())
+                {
+                    self.invoke_semantic(SemanticCommandId::ConnectConfirm)
+                } else {
+                    Ok(ApplicationTransition::Continue)
+                }
+            }
             SemanticCommandId::EndInteractivePair => {
                 if self.state.serve_overlay.interactive().is_some() {
                     self.invoke_semantic(SemanticCommandId::ServeClose)
@@ -12325,6 +12345,7 @@ impl Application {
                 {
                     return Ok(self.start_interactive_receiver());
                 }
+                self.expire_exchange();
                 if let Some(session) = self.state.connect_overlay.interactive_mut() {
                     if let Some(code_req) = session.submit_code() {
                         return Ok(ApplicationTransition::SubmitInteractiveLaptopCode(code_req));
@@ -12908,6 +12929,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeConfirm => {
+                self.expire_exchange();
                 if let Some(session) = self.state.serve_overlay.interactive_mut() {
                     return Ok(session.submit_code().map_or(
                         ApplicationTransition::Continue,
@@ -12942,6 +12964,15 @@ impl Application {
                     ApplicationTransition::CopyToClipboard,
                 )),
             SemanticCommandId::ServeEndInvite => {
+                if self
+                    .state
+                    .serve_overlay
+                    .interactive()
+                    .is_some_and(|x| x.is_uncertain_delivery())
+                {
+                    self.state.serve_overlay.dismiss_interactive();
+                }
+
                 let Some(serial) = self.state.model.live_serial(self.state.invite_now()) else {
                     return Ok(ApplicationTransition::Continue);
                 };
@@ -13059,25 +13090,25 @@ impl Application {
                     self.use_identity_again(IdentityUse::InteractiveDesktop)
                 },
             ),
-            SemanticCommandId::ServeInteractiveReplace => Ok(self
-                .state
-                .serve_overlay
-                .begin_interactive_replacement()
-                .map_or(ApplicationTransition::Continue, |(request, issuance)| {
-                    if self
-                        .state
-                        .model
-                        .track_issuance(request.issuance_id(), &issuance)
-                    {
-                        ApplicationTransition::IssueInvite { request, issuance }
-                    } else {
-                        ApplicationTransition::Continue
-                    }
-                })),
+            SemanticCommandId::ServeInteractiveReplace => {
+                if self
+                    .state
+                    .serve_overlay
+                    .interactive()
+                    .is_some_and(|x| x.is_uncertain_delivery())
+                {
+                    self.state.serve_overlay.dismiss_interactive();
+                    self.invoke_semantic(SemanticCommandId::ServeRegenerateInvite)
+                } else {
+                    Ok(ApplicationTransition::Continue)
+                }
+            }
             SemanticCommandId::ServeClose => {
-                if let Some(session) = self.state.serve_overlay.interactive() {
+                let now = self.state.interactive_now();
+                if let Some(session) = self.state.serve_overlay.interactive_mut() {
                     if session.is_live() {
                         let owner_id = session.owner_id();
+                        session.interrupt(now,crate::protocol::interactive_pairing::InteractiveDesktopCloseReason::Cancelled);
                         return Ok(ApplicationTransition::CancelInteractiveDesktop { owner_id });
                     }
                     let _ = self.state.serve_overlay.dismiss_interactive();
@@ -16550,6 +16581,25 @@ impl Application {
         trigger
     }
 
+    fn expire_exchange(&mut self) {
+        use crate::protocol::interactive_pairing::*;
+        let now = self.state.interactive_now();
+        if let Some(s) = self.state.serve_overlay.interactive_mut()
+            && s.deadline().is_some_and(|end| now >= end)
+        {
+            s.interrupt(now, InteractiveDesktopCloseReason::TimedOut);
+        }
+        if let Some(s) = self.state.connect_overlay.interactive_mut()
+            && s.deadline().is_some_and(|end| now >= end)
+        {
+            s.apply_state(
+                InteractiveLaptopState::Closed {
+                    reason: InteractiveLaptopCloseReason::TimedOut,
+                },
+                now,
+            );
+        }
+    }
     pub(super) fn live_interactive_owners(&self) -> (Option<uuid::Uuid>, Option<uuid::Uuid>) {
         let desktop = self
             .state
@@ -16570,6 +16620,7 @@ impl Application {
     /// Advances presentation animation one frame. Called from the run loop's
     /// tick, which only exists while [`Self::wants_spinner`] holds.
     pub(super) fn advance_spinner(&mut self) {
+        self.expire_exchange();
         self.refresh_text_selection();
         if let Some((_, rows)) = self.transcript_drag_scroll()
             && let Some(press) = &self.state.left_press

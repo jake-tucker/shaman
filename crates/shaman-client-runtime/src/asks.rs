@@ -322,6 +322,7 @@ pub enum RuntimeRequest {
     Wsl(shaman_client_model::wsl::WslAsk),
     RemoteEdit(shaman_protocol::RemoteEdit),
     Interactive(shaman_client_model::interactive::Start),
+    VerifyInteractive(shaman_protocol::interactive_pairing::SubmitInteractiveCodeRequest),
     EndInteractive(uuid::Uuid),
     KeepInteractive(Option<uuid::Uuid>),
     Discover(shaman_client_model::discovery::ConnectRequest),

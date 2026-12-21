@@ -96,7 +96,8 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
             request,
             invite: IssuedInvite {
                 direct: vec![],
-                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+                expires_at: std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_700_000_600),
                 invite: InviteText("shaman-v2-SYNTHETICTESTINVITE".to_owned()),
                 ways: vec![Way::Relay(RELAY_A.to_owned())],
                 serial: 1,
@@ -108,7 +109,8 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
 #[test]
 fn opt_in_alone_opens_no_attempt_and_full_invites_stay_independent_when_disabled() {
     // 1. Disabled: full invite + QR work cleanly, interactive pairing not offered.
-    let mut app = super::support::access_application();
+    let mut app = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     open_serve_with_relay_invite(&mut app, false);
     let screen = shown(&app);
     assert!(
@@ -150,7 +152,8 @@ fn opt_in_alone_opens_no_attempt_and_full_invites_stay_independent_when_disabled
 fn serve_interactive_pairing_guides_desktop_screen_keeps_malformed_local_and_clears_on_wrong_code()
 {
     let now = Instant::now();
-    let mut app = super::support::access_application();
+    let mut app = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     app.set_interactive_now_for_tests(now);
     open_serve_with_relay_invite(&mut app, true);
 
@@ -238,9 +241,10 @@ fn serve_interactive_pairing_guides_desktop_screen_keeps_malformed_local_and_cle
 }
 
 #[test]
-fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
+fn serve_uncertain_delivery_explains_and_offers_replacement_review() {
     let now = Instant::now();
-    let mut app = super::support::access_application();
+    let mut app = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     app.set_interactive_now_for_tests(now);
     open_serve_with_relay_invite(&mut app, true);
 
@@ -287,13 +291,25 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
         "code must be wiped: {uncertain}"
     );
     assert!(uncertain.contains("uncertain"), "{uncertain}");
-    assert!(uncertain.contains("r replace invite now"), "{uncertain}");
+    assert!(uncertain.contains("r create replacement"), "{uncertain}");
 
-    // Press `r` to immediately issue a replacement invite!
-    let ApplicationTransition::IssueInvite { request, issuance } =
-        press(&mut app, KeyCode::Char('r'))
+    let ApplicationTransition::BeginServing { request, .. } = press(&mut app, KeyCode::Char('r'))
     else {
-        panic!("r must immediately request a replacement invite");
+        panic!("review replacement")
+    };
+    app.handle_event(ApplicationEvent::ServingPrepared {
+        request,
+        candidates: vec![],
+        addresses_unavailable: None,
+    })
+    .unwrap();
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let ApplicationTransition::IssueInvite { request, issuance } = press(&mut app, KeyCode::Enter)
+    else {
+        panic!("confirm replacement")
     };
     assert_eq!(issuance.ways, vec![Way::Relay(RELAY_A.to_owned())]);
 
@@ -302,7 +318,8 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
         request,
         invite: IssuedInvite {
             direct: vec![],
-            expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+            expires_at: std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_600),
             invite: InviteText("shaman-v2-REPLACEMENTINVITE".to_owned()),
             ways: vec![Way::Relay(RELAY_A.to_owned())],
             serial: 2,
@@ -322,7 +339,8 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
 #[test]
 fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_without_enrolling() {
     let now = Instant::now();
-    let mut app = super::support::access_application();
+    let mut app = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     app.set_interactive_now_for_tests(now);
 
     let settings = EffectiveSettings {
@@ -497,7 +515,8 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
 #[test]
 fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
     let now = Instant::now();
-    let mut app = super::support::access_application();
+    let mut app = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     app.set_interactive_now_for_tests(now);
 
     let settings = EffectiveSettings {
@@ -646,7 +665,8 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
 
 #[test]
 fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note() {
-    let mut app = super::support::access_application();
+    let mut app = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     deliver_settings(
         &mut app,
         EffectiveSettings {
@@ -707,7 +727,8 @@ fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note
 fn bulk_removal_in_another_client_clears_interactive_codes_even_after_replacement() {
     use shaman::protocol::{InviteStanding, InviteState};
     for replaced in [false, true] {
-        let mut app = super::support::access_application();
+        let mut app = super::support::access_application()
+            .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
         open_serve_with_relay_invite(&mut app, true);
         let ApplicationTransition::OpenInteractiveDesktop(request) =
             press(&mut app, KeyCode::Char('p'))
@@ -757,7 +778,8 @@ fn bulk_removal_in_another_client_clears_interactive_codes_even_after_replacemen
 
 #[test]
 fn busy_clients_keep_paste_and_copy_and_a_relay_choice_is_rechecked() {
-    let mut sender = super::support::access_application();
+    let mut sender = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     open_serve_with_relay_invite(&mut sender, true);
     sender
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InteractiveBusy(
@@ -769,7 +791,8 @@ fn busy_clients_keep_paste_and_copy_and_a_relay_choice_is_rechecked() {
         press(&mut sender, KeyCode::Char('p')),
         ApplicationTransition::OpenInteractiveDesktop(_)
     ));
-    let mut app = super::support::access_application();
+    let mut app = super::support::access_application()
+        .with_session_clock(|| shaman_protocol::SessionTimestamp(1_700_000_000_000));
     deliver_settings(
         &mut app,
         EffectiveSettings {

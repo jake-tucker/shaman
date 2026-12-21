@@ -55,6 +55,7 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
     let overlay = &state.serve_overlay;
     if let Some(interactive) = overlay.interactive() {
         let width = area.width.saturating_sub(2);
+        use crate::tui::interactive_pairing::RenderExchange;
         return interactive.render_lines(state.interactive_now(), width, theme);
     }
     let peers = state.model.peers();

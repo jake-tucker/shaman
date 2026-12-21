@@ -1,8 +1,11 @@
 //! Explicit starts only. A listing is a choice of destination, never proof.
+use crate::exchange::*;
 use crate::{client::ClientModel, discovery::FoundMachines};
 use shaman_protocol::{Way, interactive_pairing::*};
+use std::time::Instant;
 use uuid::Uuid;
 
+pub const UNCERTAIN: &str = "The other machine may have received the invite. Delivery is uncertain. The invite remains usable until redeemed, cancelled, replaced or expired.";
 pub const OFF: &str = "Interactive pairing is off in Experimental settings. You can still copy, scan or paste an invite.";
 pub const BUSY: &str = "Interactive pairing is in progress in another window or terminal.";
 pub const CHECK: &str = "Check that both machines have interactive pairing enabled and use the same account on the same relay. Open an attempt on the sending screen and try again.";
@@ -25,6 +28,8 @@ impl Start {
 }
 #[derive(Debug)]
 pub enum Update {
+    SenderAnswer(InteractiveDesktopSubmitAnswer),
+    ReceiverAnswer(InteractiveLaptopSubmitAnswer),
     Sending(InteractiveDesktopState),
     Receiving(InteractiveLaptopState),
     Refused {
@@ -122,7 +127,13 @@ impl ClientModel {
 
 /// Private progress for the opening screen. Never keep the invite or a code
 /// in a status message, including when a late stream event arrives.
+pub enum Side {
+    Sender(DesktopInteractiveSession),
+    Receiver(LaptopInteractiveSession),
+}
 pub struct Attempt {
+    pub side: Side,
+    pub seconds: Option<u64>,
     pub id: Uuid,
     pub serial: Option<u64>,
     pub status: String,
@@ -142,6 +153,14 @@ impl Attempt {
         };
         Self {
             id: start.owner(),
+            seconds: None,
+            side: match start {
+                Start::Send(r) => Side::Sender(DesktopInteractiveSession::opening(
+                    r.owner_id,
+                    r.offered_relays.clone(),
+                )),
+                Start::Receive(r) => Side::Receiver(LaptopInteractiveSession::connecting(r)),
+            },
             serial,
             status,
             ended: false,
@@ -151,49 +170,94 @@ impl Attempt {
             },
         }
     }
-    pub fn apply(&mut self, id: Uuid, update: Update) {
-        if self.id != id || self.ended {
-            return;
+    pub fn deadline(&self) -> Option<Instant> {
+        match &self.side {
+            Side::Sender(x) => x.deadline(),
+            Side::Receiver(x) => x.deadline(),
         }
-        use InteractiveDesktopState as D;
-        use InteractiveLaptopState as L;
-        self.status = match update {
-            Update::Sending(D::AwaitingPeer { .. }) => return,
-            Update::Sending(
-                D::Handshaking { selected_relay, .. } | D::ShowingFirstCode { selected_relay, .. },
-            ) => format!("Sending invite · Verifying on {selected_relay}"),
-            Update::Receiving(
-                L::Handshaking { selected_relay, .. }
-                | L::AwaitingFirstCode { selected_relay, .. }
-                | L::ShowingSecondCode { selected_relay, .. },
-            ) => format!("Receiving invite · Verifying on {selected_relay}"),
-            other => {
-                self.ended = true;
-                match other {
-                    Update::Sending(D::Closed { reason }) => reason.summary().into(),
-                    Update::Receiving(L::Closed {
-                        reason: InteractiveLaptopCloseReason::HandshakeFailed,
-                    }) => CHECK.into(),
-                    Update::Refused { error, .. } => error.message,
-                    Update::Cancelled(answer) => match answer {
-                        InteractiveDesktopCancelAnswer::Ok {
-                            outcome: InteractiveDesktopCancelOutcome::UncertainDelivery,
-                        } => InteractiveDesktopCloseReason::UncertainDelivery
-                            .summary()
-                            .into(),
-                        InteractiveDesktopCancelAnswer::Ok {
-                            outcome: InteractiveDesktopCancelOutcome::AlreadyClosed { reason },
-                        } => reason.summary().into(),
-                        InteractiveDesktopCancelAnswer::Ok { .. } => {
-                            InteractiveDesktopCloseReason::Cancelled.summary().into()
-                        }
-                        InteractiveDesktopCancelAnswer::Err { error } => error.to_string(),
-                    },
-                    Update::Receiving(L::Closed { reason }) => reason.summary().into(),
-                    _ => "Interactive pairing ended.".into(),
+    }
+    pub fn releasing(&self) -> bool {
+        matches!(&self.side,Side::Sender(x) if x.releasing())
+    }
+    pub fn uncertain(&self) -> bool {
+        matches!(&self.side,Side::Sender(x) if x.is_uncertain_delivery())
+    }
+    pub fn submit(&mut self, now: Instant) -> Option<SubmitInteractiveCodeRequest> {
+        if self.ended || self.deadline().is_none_or(|end| now >= end) {
+            return None;
+        }
+        match &mut self.side {
+            Side::Sender(x) => x.submit_code(),
+            Side::Receiver(x) => x.submit_code(),
+        }
+    }
+    pub fn apply(
+        &mut self,
+        id: Uuid,
+        update: Update,
+        now: Instant,
+    ) -> Option<(shaman_protocol::InviteText, shaman_protocol::InvitePreview)> {
+        if self.id != id || self.ended {
+            return None;
+        }
+        use DesktopInteractivePhase as D;
+        use LaptopInteractivePhase as L;
+        match &mut self.side {
+            Side::Sender(x) => {
+                match update {
+                    Update::Sending(state) => x.apply_state(state, now),
+                    Update::SenderAnswer(answer) => x.apply_submit_answer(answer),
+                    Update::Cancelled(answer) => x.apply_cancel_answer(answer),
+                    Update::Refused { error, .. } => x.apply_open_failed(error.message),
+                    _ => return None,
                 }
+                self.ended = !x.is_live();
+                self.status = match &x.phase {
+                    D::ShowingFirstCode {
+                        submitting: true, ..
+                    } => "Sending invite…",
+                    D::ShowingFirstCode { .. } => {
+                        "Sending invite · Step 1 of 2. Enter this code on the other machine."
+                    }
+                    D::UncertainDelivery => UNCERTAIN,
+                    D::Closed { notice, .. } => notice,
+                    D::Handshaking { .. } => "Sending invite · Checking connection",
+                    _ => return None,
+                }
+                .to_owned();
+            }
+            Side::Receiver(x) => {
+                match update {
+                    Update::Receiving(InteractiveLaptopState::Delivered {
+                        invite,
+                        preview,
+                        ..
+                    }) if matches!(x.phase, L::ShowingSecondCode {deadline,..} if now<deadline) => {
+                        x.apply_state(
+                            InteractiveLaptopState::Closed {
+                                reason: InteractiveLaptopCloseReason::Delivered,
+                            },
+                            now,
+                        );
+                        self.ended = true;
+                        return Some((invite, preview));
+                    }
+                    Update::Receiving(state) => x.apply_state(state, now),
+                    Update::ReceiverAnswer(answer) => x.apply_submit_answer(answer),
+                    Update::Refused { error, .. } => x.apply_start_failed(error.message),
+                    _ => return None,
+                }
+                self.ended = !x.is_live();
+                self.status = match &x.phase {
+                    L::AwaitingFirstCode{..} => { "Receiving invite · Step 1 of 2. Enter the first code from the sending machine." },
+                    L::ShowingSecondCode{..} => { "Receiving invite · Step 2 of 2. Enter this code on the sending machine." },
+                    L::Closed{reason:InteractiveLaptopCloseReason::HandshakeFailed,..} => CHECK,
+                    L::Closed{notice,..} => notice,
+                    _ => return None,
+}.to_owned();
             }
         }
+        None
     }
 }
 
@@ -293,15 +357,16 @@ mod tests {
                 reason: InteractiveLaptopCloseReason::Disconnected,
             })
         };
-        attempt.apply(Uuid::new_v4(), disconnected());
+        attempt.apply(Uuid::new_v4(), disconnected(), Instant::now());
         assert!(!attempt.ended);
         attempt.apply(
             start.owner(),
             Update::Receiving(InteractiveLaptopState::Closed {
                 reason: InteractiveLaptopCloseReason::HandshakeFailed,
             }),
+            Instant::now(),
         );
-        attempt.apply(start.owner(), disconnected());
+        attempt.apply(start.owner(), disconnected(), Instant::now());
         assert!(attempt.ended);
         assert_eq!(attempt.status, CHECK);
     }

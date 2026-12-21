@@ -957,6 +957,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     }
     if let Some(interactive) = overlay.interactive() {
         let width = area.width.saturating_sub(2);
+        use crate::tui::interactive_pairing::RenderExchange;
         let lines = interactive.render_lines(state.interactive_now(), width, theme);
         render_overlay_box(
             frame,

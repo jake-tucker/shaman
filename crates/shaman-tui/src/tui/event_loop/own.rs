@@ -562,12 +562,6 @@ impl TuiClient {
             ApplicationTransition::ListEverywhereRemotes(request_id) => {
                 spawn_everywhere_remote_listing(context.access_commands(), request_id, pairing());
             }
-            ApplicationTransition::SubmitInteractiveDesktopCode(request) => {
-                spawn_interactive_desktop_code(context.access_commands(), request, pairing());
-            }
-            ApplicationTransition::SubmitInteractiveLaptopCode(request) => {
-                spawn_interactive_laptop_code(context.access_commands(), request, pairing());
-            }
             ApplicationTransition::PreviewInvite { request, invite } => {
                 spawn_invite_preview(request, invite, pairing());
             }
@@ -661,14 +655,6 @@ pub(super) enum PairingResult {
         request: EverywhereListRequest,
         error: String,
     },
-    InteractiveDesktopCodeAnswered {
-        owner_id: uuid::Uuid,
-        answer: crate::protocol::interactive_pairing::InteractiveDesktopSubmitAnswer,
-    },
-    InteractiveLaptopCodeAnswered {
-        owner_id: uuid::Uuid,
-        answer: crate::protocol::interactive_pairing::InteractiveLaptopSubmitAnswer,
-    },
     InvitePreviewed {
         request: crate::tui::ConnectRequest,
         invite: crate::protocol::InviteText,
@@ -711,50 +697,6 @@ fn identity_refusal_said(error: &anyhow::Error) -> String {
         None => session_error(error)
             .map_or_else(|| format!("{error:#}"), |refusal| refusal.message.clone()),
     }
-}
-
-fn spawn_interactive_desktop_code(
-    commands: Administration,
-    request: crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest,
-    results: Answers<PairingResult>,
-) {
-    let owner_id = request.owner_id;
-    tokio::spawn(async move {
-        let answer = match commands.submit_interactive_desktop_code(request).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                crate::protocol::interactive_pairing::InteractiveDesktopSubmitAnswer::Err {
-                    error:
-                        crate::protocol::interactive_pairing::InteractiveCodeSubmitError::Closed {
-                            notice: error.to_string(),
-                        },
-                }
-            }
-        };
-        let _ = results.send(PairingResult::InteractiveDesktopCodeAnswered { owner_id, answer });
-    });
-}
-
-fn spawn_interactive_laptop_code(
-    commands: Administration,
-    request: crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest,
-    results: Answers<PairingResult>,
-) {
-    let owner_id = request.owner_id;
-    tokio::spawn(async move {
-        let answer = match commands.submit_interactive_laptop_code(request).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                crate::protocol::interactive_pairing::InteractiveLaptopSubmitAnswer::Err {
-                    error:
-                        crate::protocol::interactive_pairing::InteractiveCodeSubmitError::Closed {
-                            notice: error.to_string(),
-                        },
-                }
-            }
-        };
-        let _ = results.send(PairingResult::InteractiveLaptopCodeAnswered { owner_id, answer });
-    });
 }
 
 fn spawn_invite_preview(
