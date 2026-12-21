@@ -113,7 +113,7 @@ pub enum NoticeIdentity {
     AttachmentsDemoted(u64),
     /// One return to this machine's Landing from an ended or incompatible
     /// Remote, numbered monotonically.
-    RemoteEnded(u64),
+    RemoteEnded(u64, RemoteLeftReason),
     /// Serving could not start for want of hardware to keep the identity
     /// key, or of a hardware-backed key lost for good, for this cause.
     IdentityStartupBlocked(String),
@@ -153,7 +153,7 @@ impl NoticeIdentity {
             | Self::DocumentDiffers(_)
             | Self::NewerRemote(_)
             | Self::AttachmentsDemoted(_)
-            | Self::RemoteEnded(_)
+            | Self::RemoteEnded(..)
             | Self::UpdateRolledBack(_) => return None,
         };
         Some(IdentityNoticeWords { summary, act })
@@ -357,7 +357,7 @@ impl ModelNotices {
         self.remote_endings += 1;
         self.raise(ModelNotice {
             kind: NoticeKind::RemoteEnded,
-            identity: NoticeIdentity::RemoteEnded(self.remote_endings),
+            identity: NoticeIdentity::RemoteEnded(self.remote_endings, reason),
             severity: NoticeSeverity::Warning,
             text: reason.notice_text(remote),
             log: None,
@@ -743,7 +743,7 @@ mod tests {
         assert_eq!(notices.active().len(), 1);
         assert_eq!(
             notices.showing().unwrap().text,
-            "studio removed this machine. Pair with it again from `shaman` in a terminal."
+            "studio removed this machine. Pair again with a fresh invite using `/pair`."
         );
 
         // Dismissing clears it, and a later return still shows with a fresh identity.

@@ -23,7 +23,7 @@ pub const NO_IDENTITY_CREATED_YET: &str = "No identity created yet";
 /// replacement or upgrade (ADR-0116, #1116, #1123).
 pub const REPLACEMENT_COST_EXPLANATION: &str = "Replacing this machine's identity ends existing \
      pairings and relay logins; you will need to pair devices and log in to relays again. \
-     Peer-owned work is removed. Local sessions, settings, relay addresses, pins and serving preferences are kept. Restore pairings in the terminal.";
+     Peer-owned work is removed. Local sessions, settings, relay addresses, pins and serving preferences are kept. Use fresh invites to pair again.";
 
 pub const CHANGED_REVIEW: &str = "Identity or access changed. Close and review again.";
 

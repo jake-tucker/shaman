@@ -79,6 +79,8 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::PeersOpen,
     SemanticCommandId::PairOpen,
     SemanticCommandId::ServeOpen,
+    SemanticCommandId::InviteComputer,
+    SemanticCommandId::InvitePhone,
 ];
 
 const fn numeric_insert_descriptor(
@@ -3146,8 +3148,12 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Serve this machine",
         reach: SemanticReach::Client,
         description: "Manage the peers paired with this machine and issue an invite",
-        only: Some(ClientKind::Tui),
-        listed: Some(ListedCommand::terminal(CommandGroup::App)),
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::App)
+                .window_title("Serving and invites")
+                .opens_picker(),
+        ),
         slash: Some(SlashCommand {
             name: "serve",
             aliases: &[],
@@ -3176,6 +3182,30 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         description: "Review and retry starting serving or its listener",
         only: None,
         listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::InviteComputer,
+        over_issues: OverIssues::Leaves,
+        title: "Invite a computer",
+        reach: SemanticReach::Client,
+        description: "Review a one-use invite to access this machine",
+        only: Some(ClientKind::Desktop),
+        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::InvitePhone,
+        over_issues: OverIssues::Leaves,
+        title: "Invite a phone",
+        reach: SemanticReach::Client,
+        description: "Review a one-use invite to access this machine",
+        only: Some(ClientKind::Desktop),
+        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
         slash: None,
         terminal: None,
         window: None,

@@ -657,18 +657,11 @@ fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit
 
 #[test]
 fn terminal_only_commands_are_omitted_from_completions_and_answered_with_draft_kept() {
-    let cases = [
-        (
-            "/serve",
-            SemanticCommandId::ServeOpen,
-            "/serve isn't in the desktop app yet. Run `shaman serve invite`, or run `shaman` in a terminal and use /serve there.",
-        ),
-        (
-            "/themes",
-            SemanticCommandId::ThemeList,
-            "/themes isn't in the desktop app yet. Run `shaman` in a terminal and use /themes there.",
-        ),
-    ];
+    let cases = [(
+        "/themes",
+        SemanticCommandId::ThemeList,
+        "/themes isn't in the desktop app yet. Run `shaman` in a terminal and use /themes there.",
+    )];
 
     let idle = session("TuiCommands", 1, false);
     let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
@@ -2006,6 +1999,19 @@ fn a_long_invite_keeps_the_last_way_in_the_scrollable_review() {
     settle(&mut rt);
     assert_eq!(text_of(&rt, "invite-way-63"), "64. 10.1.2.64:7777");
     assert!(asked(&mut replies).is_empty());
+}
+
+#[test]
+fn serve_opens_local_settings_without_issuing_an_invite() {
+    for platform in Platform::ALL {
+        let (mut rt, _replies, _) = open_session(&session("Studio", 1, false), platform);
+        typed(&mut rt, "/serve");
+        tap(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert!(find(&rt, &crate::settings::row_key("serving.enabled")).is_some());
+        assert!(rt.state.model.invite_ways().is_none());
+        assert!(!rt.state.model.issuance().pending());
+    }
 }
 
 #[test]

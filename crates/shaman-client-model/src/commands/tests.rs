@@ -602,6 +602,9 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::RemoteAccessOpen, CommandGroup::App),
         (SemanticCommandId::PeersOpen, CommandGroup::App),
         (SemanticCommandId::PairOpen, CommandGroup::App),
+        (SemanticCommandId::ServeOpen, CommandGroup::App),
+        (SemanticCommandId::InviteComputer, CommandGroup::App),
+        (SemanticCommandId::InvitePhone, CommandGroup::App),
     ];
 
     let actual: Vec<_> = listed_commands()
@@ -739,10 +742,7 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
 #[test]
 fn client_only_commands_declare_their_client() {
     let tui_slash: HashSet<_> = tui_slash_commands().map(|command| command.id).collect();
-    let expected_tui_slash: HashSet<_> =
-        [SemanticCommandId::ServeOpen, SemanticCommandId::ThemeList]
-            .into_iter()
-            .collect();
+    let expected_tui_slash: HashSet<_> = [SemanticCommandId::ThemeList].into_iter().collect();
     assert_eq!(tui_slash, expected_tui_slash);
 
     let metrics = descriptor(SemanticCommandId::MetricsShow);
@@ -763,11 +763,6 @@ fn client_only_commands_declare_their_client() {
             "{id:?}: {message}"
         );
     }
-    assert!(
-        tui_command_unavailable_message(SemanticCommandId::ServeOpen)
-            .unwrap()
-            .contains("shaman serve invite")
-    );
     assert!(tui_command_unavailable_message(SemanticCommandId::RelayOpen).is_none());
 
     let desktop_only: HashSet<_> = descriptors()
@@ -775,6 +770,8 @@ fn client_only_commands_declare_their_client() {
         .map(|command| command.id)
         .collect();
     let expected_desktop_only: HashSet<_> = [
+        SemanticCommandId::InviteComputer,
+        SemanticCommandId::InvitePhone,
         SemanticCommandId::SidebarScopeChoose,
         SemanticCommandId::ServerRestart,
         SemanticCommandId::LinkAdd,

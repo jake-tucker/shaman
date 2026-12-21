@@ -980,6 +980,39 @@ impl Window {
 }
 
 impl Window {
+    pub(crate) fn open_serving(&mut self, command: Id, tx: &mut Tx) -> bool {
+        if !self.settings.is_open()
+            && !self.open_remote_access(
+                shaman_client_model::access::AccessTarget::Machines,
+                super::AccessOpener::Surface(self.model.key_surface()),
+                tx,
+            )
+        {
+            return false;
+        }
+        let key = if self.model.settings().serving.enabled {
+            if self.model.serving_needs_retry() {
+                RETRY_KEY.to_owned()
+            } else {
+                let access = self.model.access_reading();
+                if command != Id::ServeOpen
+                    && self.model.invite_ways().is_none()
+                    && !self.model.issuance().pending()
+                    && access.ready
+                    && access.running == Some(true)
+                {
+                    self.serving_command(Id::ServeIssueInvite, tx);
+                }
+                "invite-ways".to_owned()
+            }
+        } else {
+            super::row_key("serving.enabled")
+        };
+        tx.focus_when_shown(key.clone(), true);
+        tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, key);
+        true
+    }
+
     fn serving_command(
         &mut self,
         command: shaman_client_model::commands::SemanticCommandId,

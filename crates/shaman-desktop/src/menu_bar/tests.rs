@@ -142,12 +142,15 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
             MenuEntry::Item(spec) => spec.location == MenuLocation::App,
         })
         .collect();
-    assert_eq!(app_entries.len(), 13);
+    assert_eq!(app_entries.len(), 16);
     for (item, title) in app_entries[9..].iter().zip([
         "Look into…",
         "Manage remote access…",
         "Manage paired peers…",
         "Pair with a machine…",
+        "Serving and invites…",
+        "Invite a computer…",
+        "Invite a phone…",
     ]) {
         assert!(
             matches!(item, MenuEntry::Item(spec) if spec.title == title),
@@ -270,6 +273,9 @@ fn picker_items_end_in_ellipsis_and_no_item_carries_a_check_mark() {
         SemanticCommandId::RemoteAccessOpen,
         SemanticCommandId::PeersOpen,
         SemanticCommandId::PairOpen,
+        SemanticCommandId::ServeOpen,
+        SemanticCommandId::InviteComputer,
+        SemanticCommandId::InvitePhone,
         SemanticCommandId::SettingsOpen,
         SemanticCommandId::UpdateOpen,
         SemanticCommandId::SessionRename,

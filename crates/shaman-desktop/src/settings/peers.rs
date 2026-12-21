@@ -35,8 +35,7 @@ mod tests;
 pub(crate) const HEADING: &str = "Paired machines";
 
 /// What the section says where no Peer is paired, and how one comes to be.
-pub(crate) const NONE_PAIRED: &str = "No machine or phone is paired with this one. Run `shaman serve invite` in a \
-                                      terminal to invite one.";
+pub(crate) const NONE_PAIRED: &str = "No machine or phone is paired with this one. Pair to use another computer from here. To let a computer or phone access this machine, turn on serving and create a one-use invite.";
 
 /// What opens a Peer's editor, and what it ends by.
 pub(crate) const EDIT_ACCESS: &str = "Edit access";
@@ -774,6 +773,24 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
             .label("Cancel invite…"),
         );
     }
+    for (command, label) in [
+        (SemanticCommandId::PairOpen, "Pair with a machine"),
+        (SemanticCommandId::InviteComputer, "Invite a computer"),
+        (SemanticCommandId::InvitePhone, "Invite a phone"),
+    ] {
+        list = list.child(
+            reached(
+                Button::new(label)
+                    .variant(ButtonVariant::Outline)
+                    .on_press(move |w: &mut Window, tx: &mut Tx| {
+                        w.run_command(command, tx);
+                    })
+                    .build(kit)
+                    .key(format!("access-{}", command.as_str())),
+            )
+            .label(label),
+        );
+    }
     if machines.is_empty() {
         return list.child(
             text(NONE_PAIRED)
@@ -1130,6 +1147,20 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
                 .wrap()
         };
         let outbound = machine.pending_outbound();
+        if !machine.remotes.is_empty() {
+            body = body.child(
+                reached(
+                    Button::new("Pair again")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|w: &mut Window, tx: &mut Tx| {
+                            w.run_command(SemanticCommandId::PairOpen, tx);
+                        })
+                        .build(kit)
+                        .key(key("pair-again")),
+                )
+                .label(format!("Pair again with {label}")),
+            );
+        }
         if !machine.remotes.is_empty() || outbound.is_some() {
             body = body.child(title(
                 "from-here",

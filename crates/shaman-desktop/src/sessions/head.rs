@@ -79,7 +79,7 @@ pub(crate) const THIS_MACHINE: &str = "This machine";
 pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
 
 /// The dimmed closing line of the "Look into" group.
-pub(crate) const PAIR_HINT: &str = "Pair with a machine using /pair or the command palette";
+pub(crate) const PAIR_HINT: &str = "Pair with a machine…";
 
 /// Element key of the Windows-only WSL item in the "Look into" group.
 pub(crate) const OUTLOOK_WSL_KEY: &str = "outlook-wsl";
@@ -407,7 +407,10 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     menu = menu.item(
         MenuItem::new(PAIR_HINT)
             .key("outlook-pair-hint")
-            .disabled(true),
+            .on_select_tx(|window: &mut Window, tx: &mut Tx| {
+                window.leave_look_into();
+                window.run_command(SemanticCommandId::PairOpen, tx);
+            }),
     );
     menu.build(kit, layer).w_full()
 }

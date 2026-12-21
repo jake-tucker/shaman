@@ -466,6 +466,8 @@ pub enum SemanticCommandId {
     /// Opens the view of how this machine serves: the Peers paired with it and
     /// the Invite that stands, changing neither.
     ServeOpen,
+    InviteComputer,
+    InvitePhone,
     /// Stop serving while keeping pairings and saved grants.
     ServeTurnOff,
     ServeRetry,
@@ -1221,6 +1223,8 @@ impl SemanticCommandId {
             Self::ConnectPageDown => "connect.scroll.page-down",
             Self::ConnectClose => "connect.close",
             Self::ServeOpen => "serve.open",
+            Self::InviteComputer => "serve.invite.computer",
+            Self::InvitePhone => "serve.invite.phone",
             Self::ServeTurnOff => "serve.off",
             Self::ServeRetry => "serve.retry",
             Self::ServeInvitePhone => "serve.invite.phone",
@@ -1811,7 +1815,7 @@ pub fn tui_slash_commands_on(
 }
 
 /// The composer-line answer when a reader asks the desktop app for a TUI-only
-/// Slash Command (such as `/pair`, `/relay`, or `/serve`), or `None` for any
+/// Slash Command (such as `/themes`), or `None` for any
 /// other command.
 pub fn tui_command_unavailable_message(id: SemanticCommandId) -> Option<String> {
     let command = descriptor(id);
@@ -1819,15 +1823,9 @@ pub fn tui_command_unavailable_message(id: SemanticCommandId) -> Option<String> 
         return None;
     }
     let slash = command.slash?.name;
-    Some(match id {
-        SemanticCommandId::ServeOpen => {
-            "/{slash} isn't in the desktop app yet. Run `shaman serve invite`, or run `shaman` in a terminal and use /{slash} there."
-                .replace("{slash}", slash)
-        }
-        _ => format!(
-            "/{slash} isn't in the desktop app yet. Run `shaman` in a terminal and use /{slash} there."
-        ),
-    })
+    Some(format!(
+        "/{slash} isn't in the desktop app yet. Run `shaman` in a terminal and use /{slash} there."
+    ))
 }
 
 /// Each command a window reaches by a chord on `platform`, with that chord,

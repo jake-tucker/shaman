@@ -890,7 +890,7 @@ mod tests {
         settled(rt);
         assert!(find(rt, DIALOG_KEY).is_some());
         let cost = text_of(rt, "identity-review-replacement-cost-explanation");
-        assert!(cost.contains("Peer-owned work") && cost.contains("terminal"));
+        assert!(cost.contains("Peer-owned work") && cost.contains("fresh invites"));
         assert!(text_of(rt, "identity-review-current").contains(&"abcd".repeat(16)));
         let mut changed = rt.state.model.identity_standing().unwrap().clone();
         changed.review = Some([7; 32]);

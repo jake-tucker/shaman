@@ -709,6 +709,9 @@ impl Window {
             SemanticCommandId::RelayCopyAddress
             | SemanticCommandId::RelayCopyCode
             | SemanticCommandId::RelayOpenBrowser => self.relay_instruction(id, tx),
+            SemanticCommandId::ServeOpen
+            | SemanticCommandId::InviteComputer
+            | SemanticCommandId::InvitePhone => self.open_serving(id, tx),
             SemanticCommandId::PairOpen => {
                 self.pair_with_machine(tx);
                 true

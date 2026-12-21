@@ -431,6 +431,15 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     "invite-result".into(),
                     lines.next().unwrap_or_default().into(),
                 ));
+                if w.model.paired_remote().is_some() {
+                    body = body.child(line(
+                        "invite-reverse-help".into(),
+                        "Each direction has its own permissions and can be removed separately. \
+                         To pair in the other direction with a second invite, choose Invite a computer \
+                         on this machine and use the new invite on the other computer."
+                            .into(),
+                    ));
+                }
                 for (i, detail) in lines.enumerate() {
                     body = body.child(line(format!("invite-result-detail-{i}"), detail.into()));
                 }

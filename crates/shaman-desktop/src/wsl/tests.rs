@@ -188,8 +188,8 @@ fn look_into_menu_places_active_wsl_item_directly_above_pair_hint_on_windows() {
     );
     assert_eq!(text_of(&rt, "outlook-pair-hint"), PAIR_HINT);
     assert!(
-        is_a11y_disabled(&rt, "outlook-pair-hint"),
-        "PAIR_HINT must stay dimmed"
+        !is_a11y_disabled(&rt, "outlook-pair-hint"),
+        "pairing must be available"
     );
 
     let wsl_rect = rect(&rt, OUTLOOK_WSL_KEY);

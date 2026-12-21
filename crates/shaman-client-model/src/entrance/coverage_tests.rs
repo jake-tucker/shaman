@@ -1366,7 +1366,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
         (
             RemoteStatus::Revoked,
             RemoteLeftReason::RemovedByRemote,
-            "studio removed this machine. Pair with it again from `shaman` in a terminal.",
+            "studio removed this machine. Pair again with a fresh invite using `/pair`.",
             true,
         ),
         (
