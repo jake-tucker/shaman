@@ -76,6 +76,7 @@ struct Phone<'a> {
     signer: IdentitySigner,
     peer: IdentitySigner,
     serving: PacketRoutes,
+    server_addr: std::net::SocketAddr,
     conn: H3PairingConnection,
     health: shaman_pairing::PairingHealth,
     proxy: tokio::net::TcpListener,
@@ -184,6 +185,7 @@ async fn with_phone(config: MultipathConfig, check: impl AsyncFnOnce(Phone<'_>))
         signer,
         peer,
         serving,
+        server_addr: s,
         conn,
         health,
         proxy,
@@ -204,6 +206,7 @@ enum Recovery {
     Standby,
     Primary,
     OnlyRelay,
+    DirectSurvivor,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -220,39 +223,83 @@ async fn the_only_remaining_relay_can_recover_during_a_network_handoff() {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_surviving_direct_path_preserves_the_reserve_while_there_is_no_primary() {
+    timeout(TEST_TIMEOUT, credit_recovery(Recovery::DirectSurvivor))
+        .await
+        .unwrap();
+}
+
 async fn credit_recovery(recovery: Recovery) {
-    with_phone(phone_config().with_reserved_spare_paths(2), async |phone| {
-        let Phone { harness, fixture, packets, mut wait, signer, serving, conn,
-            proxy, joins, replies, .. } = phone;
-        let destination = fixture.saved.local_addr().unwrap();
-        let (pause, paused) = tokio::sync::oneshot::channel();
-        let (held, holding) = tokio::sync::oneshot::channel();
-        let (disconnect, cut) = tokio::sync::oneshot::channel();
-        let (reconnecting, mut reproof) = tokio::sync::oneshot::channel();
-        let tunnel = tokio::spawn(async move {
-            let (mut phone, _) = proxy.accept().await.unwrap();
-            let mut upstream = TcpStream::connect(destination).await.unwrap();
-            tokio::select! {
-                _ = paused => {},
-                _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => panic!("standby closed early"),
-            }
-            held.send(()).unwrap();
-            cut.await.unwrap();
-            drop((upstream, phone));
-            let (mut phone, _) = proxy.accept().await.unwrap();
-            reconnecting.send(()).unwrap();
-            let mut upstream = TcpStream::connect(destination).await.unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
-        });
-        use shaman_quic::{RouteDescriptor, RouteOwner};
-        let paths = conn.paths().unwrap();
-        let capacity = || {
-            conn.quic_connection()
-                .multipath_capacity()
-                .unwrap()
-                .usable_replacement_paths
-        };
-        wait_until(|| capacity() == 3, "all peer path IDs available").await;
+    let reserve = if recovery == Recovery::DirectSurvivor {
+        1
+    } else {
+        2
+    };
+    with_phone(
+        phone_config().with_reserved_spare_paths(reserve),
+        async |phone| disconnect_relay(phone, recovery, reserve).await,
+    )
+    .await;
+}
+
+async fn disconnect_relay(phone: Phone<'_>, recovery: Recovery, reserve: u32) {
+    let Phone {
+        harness,
+        fixture,
+        packets,
+        mut wait,
+        signer,
+        serving,
+        conn,
+        server_addr,
+        proxy,
+        joins,
+        replies,
+        ..
+    } = phone;
+    let destination = fixture.saved.local_addr().unwrap();
+    let (pause, paused) = tokio::sync::oneshot::channel();
+    let (held, holding) = tokio::sync::oneshot::channel();
+    let (disconnect, cut) = tokio::sync::oneshot::channel();
+    let (reconnecting, mut reproof) = tokio::sync::oneshot::channel();
+    let tunnel = tokio::spawn(async move {
+        let (mut phone, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(destination).await.unwrap();
+        tokio::select! {
+            _ = paused => {},
+            _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => panic!("standby closed early"),
+        }
+        held.send(()).unwrap();
+        cut.await.unwrap();
+        drop((upstream, phone));
+        let (mut phone, _) = proxy.accept().await.unwrap();
+        reconnecting.send(()).unwrap();
+        let mut upstream = TcpStream::connect(destination).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
+    });
+    use shaman_quic::{RouteDescriptor, RouteOwner};
+    let paths = conn.paths().unwrap();
+    let capacity = || {
+        conn.quic_connection()
+            .multipath_capacity()
+            .unwrap()
+            .usable_replacement_paths
+    };
+    wait_until(|| capacity() == 3, "all peer path IDs available").await;
+    let carrier = DirectH3Carrier::new(conn.clone());
+    let mut demand = shaman_pairing::PacketDemand {
+        relay: Some(fixture.address.clone()),
+        ways: joins.clone(),
+        server: harness.server_pin,
+        upgrades: false,
+        standby: shaman_pairing::RelayStandby::Proactive,
+        foreground: true,
+        network: 1,
+        observations: Default::default(),
+        changes: Arc::new(watch::Sender::new(0)),
+    };
+    if recovery == Recovery::Standby {
         // Occupy the only speculative slot before the viewer arrives.
         let sink = tokio::net::UdpSocket::bind(loopback_v4()).await.unwrap();
         let (occupied, _) = paths
@@ -264,80 +311,121 @@ async fn credit_recovery(recovery: Recovery) {
             .await
             .unwrap();
         assert_eq!(capacity(), 2);
-        let carrier = DirectH3Carrier::new(conn.clone());
-        carrier.set_packet_demand(shaman_pairing::PacketDemand {
-            relay: Some(fixture.address.clone()),
-            ways: joins.clone(),
-            server: harness.server_pin,
-            upgrades: false,
-            standby: shaman_pairing::RelayStandby::Proactive,
-            foreground: true,
-            network: 1,
-            observations: Default::default(),
-            changes: Arc::new(watch::Sender::new(0)),
-        });
+        carrier.set_packet_demand(demand.clone());
         sleep(Duration::from_millis(50)).await;
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
         paths.handle.cancel_validation(occupied).await.unwrap();
-        let relay = serving
-            .accept_demand(&packets, &signer, wait.reach().await.unwrap())
-            .await
-            .unwrap();
-        wait_until(
-            || carrier.has_validated_backup(),
-            "standby after replenishment",
-        )
-        .await;
-        assert_eq!(capacity(), 2);
+    } else {
+        carrier.set_packet_demand(demand.clone());
+    }
+    let relay = serving
+        .accept_demand(&packets, &signer, wait.reach().await.unwrap())
+        .await
+        .unwrap();
+    wait_until(
+        || carrier.has_validated_backup(),
+        "standby after replenishment",
+    )
+    .await;
+    assert_eq!(capacity(), 2);
 
-        let standby = paths.handle.snapshot().await.unwrap().routes.into_iter()
-            .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor()).unwrap();
-        if recovery == Recovery::Primary {
+    let revoke = match recovery {
+        Recovery::Primary => {
+            let standby = paths
+                .handle
+                .snapshot()
+                .await
+                .unwrap()
+                .routes
+                .into_iter()
+                .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
+                .unwrap();
             paths.handle.promote_route(standby.route_id).await.unwrap();
+            None
         }
+        Recovery::DirectSurvivor => {
+            let (route, punched) = paths
+                .handle
+                .open_and_validate_standby(RouteDescriptor::from_remote(
+                    RouteOwner::PunchedDirect,
+                    server_addr,
+                ))
+                .await
+                .unwrap();
+            paths.handle.promote_route(route).await.unwrap();
+            assert_eq!(
+                paths.handle.snapshot().await.unwrap().active_primary,
+                Some(punched)
+            );
+            Some(shaman_quic::PolicyCut::DisablePunchedDirect)
+        }
+        Recovery::OnlyRelay => Some(shaman_quic::PolicyCut::DisableDirect),
+        Recovery::Standby => None,
+    };
 
-        // Delay any new path IDs on both legs until we observe whether
-        // the caller tries to spend its credential at the reserve.
-        replies.send_replace(false);
-        pause.send(()).unwrap();
-        holding.await.unwrap();
-        if recovery == Recovery::OnlyRelay {
-            paths.handle.update_network(true, Some(2));
-            paths.handle.apply_policy_cut(shaman_quic::PolicyCut::DisableDirect).await.unwrap();
-            assert_eq!(paths.handle.snapshot().await.unwrap().active_primary, None);
-        }
-        assert_eq!(capacity(), 2);
-        disconnect.send(()).unwrap();
-        if recovery == Recovery::Standby {
-            wait_until(|| !carrier.has_validated_backup(), "lost standby").await;
-            assert!(timeout(Duration::from_millis(50), &mut reproof).await.is_err(),
-                "reproof started without replacement credit");
-            replies.send_replace(true);
-            reproof.await.unwrap();
-            wait_until(|| carrier.has_validated_backup(), "reproved standby").await;
-        } else {
-            timeout(Duration::from_millis(350), &mut reproof).await
-                .expect("a primary or sole relay must be able to spend the reserve").unwrap();
-            if recovery == Recovery::OnlyRelay {
-                paths.handle.resume_network(2, None).await.unwrap();
-            }
-            loop {
-                let snapshot = paths.handle.snapshot().await.unwrap();
-                if snapshot.routes.iter().any(|r| r.owner.relay_generation() == Some(2)
+    // Delay any new path IDs on both legs until we observe whether
+    // the caller tries to spend its credential at the reserve.
+    replies.send_replace(false);
+    pause.send(()).unwrap();
+    holding.await.unwrap();
+    if let Some(cut) = revoke {
+        paths.handle.update_network(true, Some(2));
+        paths.handle.apply_policy_cut(cut).await.unwrap();
+        assert_eq!(paths.handle.snapshot().await.unwrap().active_primary, None);
+    }
+    if recovery == Recovery::OnlyRelay {
+        demand.standby = shaman_pairing::RelayStandby::Disabled;
+        carrier.set_packet_demand(demand);
+    }
+    assert_eq!(capacity(), reserve);
+    disconnect.send(()).unwrap();
+    let speculative = matches!(recovery, Recovery::Standby | Recovery::DirectSurvivor);
+    if speculative {
+        wait_until(|| !carrier.has_validated_backup(), "lost standby").await;
+        assert!(
+            timeout(Duration::from_millis(50), &mut reproof)
+                .await
+                .is_err(),
+            "reproof started without replacement credit"
+        );
+        replies.send_replace(true);
+    } else {
+        timeout(Duration::from_millis(350), &mut reproof)
+            .await
+            .expect("a primary or sole relay must be able to spend the reserve")
+            .unwrap();
+    }
+    if revoke.is_some() {
+        paths.handle.resume_network(2, None).await.unwrap();
+    }
+    if speculative {
+        reproof.await.unwrap();
+        wait_until(|| carrier.has_validated_backup(), "reproved standby").await;
+        assert_eq!(
+            paths.handle.snapshot().await.unwrap().active_primary,
+            Some(noq::PathId::ZERO)
+        );
+    } else {
+        loop {
+            let snapshot = paths.handle.snapshot().await.unwrap();
+            if snapshot.routes.iter().any(|r| {
+                r.owner.relay_generation() == Some(2)
                     && r.is_validated_permitted_survivor()
-                    && Some(r.path_id) == snapshot.active_primary) {break;}
-                sleep(Duration::from_millis(5)).await;
+                    && Some(r.path_id) == snapshot.active_primary
+            }) {
+                break;
             }
-            replies.send_replace(true);
+            sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);
-        assert!(matches!(
-            conn.check_health().await.unwrap(),
-            H3HealthCheckOutcome::Compatible(_)
-        ));
-        drop((relay, carrier, conn, wait));
-        tunnel.abort();
-    }).await;
+        replies.send_replace(true);
+    }
+    assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
+    drop((relay, carrier, conn, wait));
+    tunnel.abort();
 }
 
 async fn phone(scenario: Scenario) {
@@ -359,6 +447,7 @@ async fn view(phone: Phone<'_>, scenario: Scenario) {
         joins,
         wifi,
         replies,
+        ..
     } = phone;
     let destination = fixture.saved.local_addr().unwrap();
     let mut online = wifi.subscribe();

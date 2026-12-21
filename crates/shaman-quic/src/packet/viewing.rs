@@ -9,12 +9,12 @@ fn notify(demand: &Option<PacketDemand>) {
     demand.changes.send_modify(|n| *n = n.wrapping_add(1));
 }
 
-fn permitted(demand: &Option<PacketDemand>, addr: &str, promoted: bool) -> bool {
+fn permitted(demand: &Option<PacketDemand>, addr: &str, needed: bool) -> bool {
     // A relay dial owns its primary before the first viewing report.
     let Some(demand) = demand else {
-        return promoted;
+        return needed;
     };
-    (promoted || (demand.foreground && demand.standby != RelayStandby::Disabled))
+    (needed || (demand.foreground && demand.standby != RelayStandby::Disabled))
         && demand.relay.as_deref() == Some(addr)
         && demand.ways.packet_login(addr)
 }
@@ -90,21 +90,24 @@ pub(crate) async fn follow_viewing(
     let mut observed = paths.handle.observed.clone();
     loop {
         let current = demand.borrow_and_update().clone();
-        let (promoted, standby_credit) = {
+        let (keep_lease, can_join) = {
             let status = observed.borrow_and_update();
-            (status.relay_primary, status.standby_credit)
+            let keep = lease.as_ref().is_none_or(|path| {
+                permitted(
+                    &current,
+                    &path.relay,
+                    status.relay_replaces_primary(path.route.owner),
+                )
+            });
+            (keep, !status.relay_primary && status.standby_credit)
         };
-        if lease
-            .as_ref()
-            .is_some_and(|path| !permitted(&current, &path.relay, promoted))
-        {
+        if !keep_lease {
             lease = None;
             notify(&current);
         }
-        if !promoted
-            // Wait for both a path ID and a peer CID before spending a
-            // relay join. The coordinator still checks at allocation.
-            && standby_credit
+        // Wait for both a path ID and a peer CID before spending a
+        // relay join. The coordinator still checks at allocation.
+        if can_join
             && lease.is_none()
             && !paths.has_validated_backup()
             && let Some(report) = &current
@@ -143,14 +146,15 @@ pub(crate) async fn follow_viewing(
                 };
                 let mut path = lease.take().unwrap();
                 let addr = path.relay.clone();
+                let owner = path.route.owner;
                 if current.as_ref().is_none_or(|d| d.foreground) {
                     let recovery_demand = demand.clone();
                     let recover = async {
-                        paths.handle.replenish_relay_credit(path.route.owner).await?;
+                        paths.handle.replenish_relay_credit(owner).await?;
                         let leg = lost.reprove().await.ok()?;
                         path.replace(leg).ok()?;
                         attach_current_report(&paths, &recovery_demand);
-                        if paths.handle.observed.borrow().relay_replaces_primary() {
+                        if paths.handle.observed.borrow().relay_replaces_primary(owner) {
                             let (id,_) = paths.open_replacement(&path, true).await.ok()?;
                             paths.handle.wait_validated_both_ends(id).await.ok()?;
                         } else {
@@ -180,8 +184,10 @@ pub(crate) async fn follow_viewing(
                             },
                         }
                         let latest = demand.borrow();
-                        if latest.as_ref().is_some_and(|d| !d.foreground) || !permitted(&latest, &addr, observed.borrow().relay_primary) {
-                                break;
+                        if latest.as_ref().is_some_and(|d| !d.foreground)
+                            || !permitted(&latest, &addr, observed.borrow().relay_replaces_primary(owner))
+                        {
+                            break;
                         }
                     }
                 }

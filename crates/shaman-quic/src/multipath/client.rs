@@ -136,6 +136,7 @@ pub(crate) struct PacketStatus {
     resumed: Option<u64>,
     pub standby_credit: bool,
     pub relay_primary: bool,
+    recovery_association: Option<u64>,
     pub primary_route_id: Option<u64>,
     pub primary_path_id: Option<PathId>,
     pub primary_last_progress_at: Option<Instant>,
@@ -148,10 +149,9 @@ pub(crate) struct PacketStatus {
 }
 
 impl PacketStatus {
-    /// With no primary during a handoff the relay may be the only way
-    /// forward. Its replacement is speculative only while direct is primary.
-    pub(crate) fn relay_replaces_primary(&self) -> bool {
-        self.relay_primary || self.primary_path_id.is_none()
+    pub(crate) fn relay_replaces_primary(&self, owner: RouteOwner) -> bool {
+        self.recovery_association
+            .is_some_and(|id| owner.relay_association_id() == Some(id))
     }
 }
 
@@ -387,7 +387,8 @@ impl ClientMultipathHandle {
     /// consuming its one-shot recovery credential.
     pub(crate) async fn replenish_relay_credit(&self, owner: RouteOwner) -> Option<()> {
         let mut observed = self.observed.clone();
-        let ready = |s: &PacketStatus| s.closed || s.relay_replaces_primary() || s.standby_credit;
+        let ready =
+            |s: &PacketStatus| s.closed || s.relay_replaces_primary(owner) || s.standby_credit;
         if !ready(&observed.borrow()) {
             self.cmd_tx
                 .send(ClientCommand::ReleaseLostStandby { owner })
@@ -651,6 +652,7 @@ impl ClientMultipathCoordinator {
         let last_capacity = connection.multipath_capacity();
         let (observed, rx) = watch::channel(PacketStatus {
             relay_primary: initial_route.owner.is_relay(),
+            recovery_association: initial_route.owner.relay_association_id(),
             primary_route_id: Some(initial_route_id.0),
             primary_path_id: Some(PathId::ZERO),
             primary_last_progress_at: Some(now),
@@ -787,7 +789,7 @@ impl ClientMultipathDriver {
                         Some(ClientCommand::ReleaseLostStandby { owner }) => {
                             // Check the exact lease and role here: a promotion
                             // can race the packet pump observing EOF.
-                            if !self.active_owner().is_some_and(|o| o.is_direct()) {
+                            if self.recovery_association() == owner.relay_association_id() {
                                 continue;
                             }
                             if let Some(id) = self.routes.values().find_map(|e| {
@@ -912,6 +914,7 @@ impl ClientMultipathDriver {
     fn publish_status(&self, conn_closed: bool) {
         let closed = conn_closed || self.fresh_recovery.is_some();
         let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
+        let recovery_association = self.recovery_association();
         let (primary_route_id, primary_path_id, primary_last_progress_at) = self
             .active_primary
             .and_then(|id| self.routes.get(&id))
@@ -992,6 +995,7 @@ impl ClientMultipathDriver {
                 || old.standby_credit != standby_credit
                 || old.punch_from != punch_from
                 || old.relay_primary != relay_primary
+                || old.recovery_association != recovery_association
                 || old.primary_route_id != primary_route_id
                 || old.backup != backup
                 || backups_changed;
@@ -1000,6 +1004,7 @@ impl ClientMultipathDriver {
                 resumed: self.resumed,
                 standby_credit,
                 relay_primary,
+                recovery_association,
                 primary_route_id,
                 primary_path_id,
                 primary_last_progress_at,
@@ -1039,6 +1044,21 @@ impl ClientMultipathDriver {
         self.active_primary
             .and_then(|id| self.routes.get(&id))
             .map(|r| r.meta.owner)
+    }
+
+    /// Reserve credit belongs to the primary. During a handoff there can
+    /// be no primary while several permitted paths await fresh proof.
+    /// Only a sole surviving relay can claim that credit in the gap.
+    fn recovery_association(&self) -> Option<u64> {
+        if let Some(owner) = self.active_owner() {
+            return owner.relay_association_id();
+        }
+        let mut survivors = self
+            .routes
+            .values()
+            .filter(|e| e.is_validated_permitted_survivor());
+        let relay = survivors.next()?.meta.owner.relay_association_id()?;
+        survivors.next().is_none().then_some(relay)
     }
 
     fn can_still_make_progress(&self) -> bool {
