@@ -187,13 +187,20 @@ pub struct InboundWork {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReviewedPeer {
+    pub id: String,
+    pub paired_at: Option<SessionTimestamp>,
+    pub name: String,
+}
+
 /// Local-only confirmation. Connection activity is deliberately excluded.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct InboundReview {
-    pub peers: Vec<(String, Option<SessionTimestamp>, String)>,
+    pub peers: Vec<ReviewedPeer>,
     pub offers: PairBackOffers,
     pub invite: Option<u64>,
-    pub private: Vec<(String, Uuid)>,
+    pub bound: Vec<super::BoundInvite>,
 }
 impl InboundReview {
     pub fn capture(
@@ -203,23 +210,26 @@ impl InboundReview {
     ) -> Self {
         let mut peers = peers
             .iter()
-            .map(|p| (p.id.clone(), p.paired_at, p.name.clone()))
+            .map(|p| ReviewedPeer {
+                id: p.id.clone(),
+                paired_at: p.paired_at,
+                name: p.name.clone(),
+            })
             .collect::<Vec<_>>();
-        peers.sort_by(|a, b| a.0.cmp(&b.0));
+        peers.sort_by(|a, b| a.id.cmp(&b.id));
         let mut offers = offers.clone();
         offers.made.retain(|o| !o.withdrawn);
         Self {
             peers,
             offers,
-            invite: (standing.serial != 0 && standing.state == super::InviteState::Standing)
-                .then_some(standing.serial),
-            private: standing.private.clone(),
+            invite: standing.is_standing().then_some(standing.serial),
+            bound: standing.bound.clone(),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.peers.is_empty()
             && self.offers.made.is_empty()
             && self.invite.is_none()
-            && self.private.is_empty()
+            && self.bound.is_empty()
     }
 }

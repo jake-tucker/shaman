@@ -344,7 +344,7 @@ impl AccessFlow {
     /// client owns the input or can act on the offer.
     pub fn outstanding(&self, route: OfferRoute) -> Vec<(String, String)> {
         let mut lines = Vec::new();
-        if self.invite.serial != 0 && self.invite.state == shaman_protocol::InviteState::Standing {
+        if self.invite.is_standing() {
             lines.push(("invite".into(), "An invite is ready to use".to_owned()));
         }
         if self.interactive_busy {
@@ -620,8 +620,7 @@ impl crate::client::ClientModel {
                     .iter()
                     .any(|r| r.name == target.name && r.fingerprint == target.fingerprint),
                 RemovalTarget::Invite(serial) => {
-                    reading.invite.serial == *serial
-                        && reading.invite.state == shaman_protocol::InviteState::Standing
+                    reading.invite.serial == *serial && reading.invite.is_standing()
                 }
                 RemovalTarget::One(id, stamp) => self
                     .peers()
@@ -660,10 +659,11 @@ impl crate::client::ClientModel {
             RemovalTarget::Invite(_) => String::new(),
             RemovalTarget::Every(review) => {
                 let mut lines = vec![MachineAccess::remove_all_effects(here)];
-                for (id, _, name) in &review.peers {
+                for peer in &review.peers {
                     lines.push(format!(
-                        "{name} · {} loses access and its delegated work is deleted.",
-                        short_fingerprint(id)
+                        "{} · {} loses access and its delegated work is deleted.",
+                        peer.name,
+                        short_fingerprint(&peer.id)
                     ));
                 }
                 for work in &review.offers.work {
@@ -677,10 +677,10 @@ impl crate::client::ClientModel {
                 if review.invite.is_some() {
                     lines.push("The standing invite ends.".into());
                 }
-                for (key, _) in &review.private {
+                for invite in &review.bound {
                     lines.push(format!(
-                        "Private invite for {} ends.",
-                        short_fingerprint(key)
+                        "Invite bound to {} ends.",
+                        short_fingerprint(&invite.fingerprint)
                     ));
                 }
                 for o in &review.offers.held {

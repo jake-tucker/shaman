@@ -79,6 +79,8 @@ use crate::{
 };
 
 use shaman_client_model::{
+    access::RemovalTarget as Removal,
+    client::ClientModel,
     connectivity::{
         ALL_PEER_DISCLOSURE, DirectOfferFingerprint, FixedIssuedInvite, OMIT_AUTOMATIC_DIRECT_NOTE,
         StagedInviteDraft,
@@ -270,16 +272,6 @@ struct PeersView {
     error: Option<String>,
     editing: Option<(PeerEdit, GrantFocus)>,
     confirm_selected: bool,
-}
-
-/// Which Peers a removal ends the Pairings of.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Removal {
-    Invite(u64),
-    /// The Peer by this id.
-    One(String, Option<shaman_protocol::SessionTimestamp>),
-    /// Every one of these, by their ids, which is every Peer there is.
-    Every(Box<shaman_protocol::InboundReview>),
 }
 
 impl PeersView {
@@ -2363,8 +2355,16 @@ impl ServeOverlay {
     /// Redeemed, it closes a QR code shown on the overlay, with the keys on the
     /// Peer that paired.
     pub(super) fn hear_invite_standing(&mut self, standing: &InviteStanding) {
-        if self.view().is_some_and(|v| matches!(v.armed, Some(Removal::Invite(serial)) if serial != standing.serial || standing.state != InviteState::Standing)) {
-            self.disarm_removal();
+        // Discard can follow replacement by another client while the old
+        // screen still holds an interactive attempt. Ignore older serials.
+        if standing.state == InviteState::Discarded
+            && self
+                .invite
+                .as_ref()
+                .is_none_or(|shown| standing.serial >= shown.invite.serial)
+        {
+            self.dismiss_interactive();
+            self.interactive_replacement = None;
         }
         let open = self.is_open();
         let Some(shown) = &mut self.invite else {
@@ -2391,10 +2391,6 @@ impl ServeOverlay {
             self.invite = None;
             return;
         }
-        if ended == InviteEnded::Discarded {
-            self.interactive = None;
-            self.interactive_replacement = None;
-        }
         if ended != InviteEnded::Spent {
             return;
         }
@@ -2419,8 +2415,7 @@ impl ServeOverlay {
     /// did not issue, or let go of.
     pub(super) fn another_stands(&self, standing: &InviteStanding) -> bool {
         self.view().is_some()
-            && standing.serial > 0
-            && standing.state == InviteState::Standing
+            && standing.is_standing()
             && self
                 .invite
                 .as_ref()
@@ -2438,7 +2433,8 @@ impl ServeOverlay {
         if !self.is_choosing() {
             return None;
         }
-        (invite.serial > 0 && invite.state == InviteState::Standing)
+        invite
+            .is_standing()
             .then(|| "The invite issued last still stands, until Enter replaces it".to_owned())
     }
 
@@ -2566,12 +2562,7 @@ impl ServeOverlay {
         &self,
         peers: &[Peer],
     ) -> Option<(shaman_client_model::access::RemovalTarget, RemovalWords)> {
-        use shaman_client_model::access::RemovalTarget;
-        let target = match self.view()?.armed.as_ref()? {
-            Removal::Invite(serial) => RemovalTarget::Invite(*serial),
-            Removal::One(id, stamp) => RemovalTarget::One(id.clone(), *stamp),
-            Removal::Every(review) => RemovalTarget::Every(review.clone()),
-        };
+        let target = self.view()?.armed.clone()?;
         let words = target.words(peers)?;
         Some((target, words))
     }
@@ -2587,8 +2578,14 @@ impl ServeOverlay {
         self.view().is_some_and(|view| view.removing.is_some())
     }
 
-    /// Takes `peers` as the Server now lists them: an edit of one follows it,
-    /// and a removal armed for others than these is put down.
+    /// Recheck the full reviewed set after the model has applied local news.
+    pub(super) fn reconcile_removal(&mut self, model: &ClientModel) {
+        if let Some(view) = self.view_mut() {
+            view.armed.take_if(|target| !model.removal_current(target));
+        }
+    }
+
+    /// Keeps the edit and the just-paired peer in sync with the listing.
     pub(super) fn hear_peers(&mut self, peers: &[Peer]) {
         let lists = |id: &str| peers.iter().any(|peer| peer.id == id);
         if let Some(shown) = &mut self.invite
@@ -2602,22 +2599,6 @@ impl ServeOverlay {
         let Some(view) = self.view_mut() else {
             return;
         };
-        let stands = match &view.armed {
-            Some(Removal::Invite(_)) => true,
-            Some(Removal::One(id, stamp)) => {
-                peers.iter().any(|p| p.id == *id && p.paired_at == *stamp)
-            }
-            Some(Removal::Every(every)) => {
-                every.peers.len() == peers.len()
-                    && every.peers.iter().all(|(id, stamp, _)| {
-                        peers.iter().any(|p| p.id == *id && p.paired_at == *stamp)
-                    })
-            }
-            None => true,
-        };
-        if !stands {
-            view.armed = None;
-        }
         if let Some((edit, _)) = &mut view.editing
             && !edit.follow(peers)
         {

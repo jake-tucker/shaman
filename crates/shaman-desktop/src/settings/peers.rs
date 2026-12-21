@@ -731,7 +731,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    if access.invite.serial != 0 && access.invite.state == shaman_protocol::InviteState::Standing {
+    if access.invite.is_standing() {
         let serial = access.invite.serial;
         list = list.child(
             reached(

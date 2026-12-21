@@ -270,7 +270,7 @@ fn stands(application: &mut Application, serial: u64, state: InviteState) {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
-                private: vec![],
+                bound: vec![],
                 serial,
                 state,
                 redeemed_by: None,
@@ -864,4 +864,32 @@ fn bulk_removal_with_no_peers_rechecks_an_invite_of_the_same_count() {
         panic!("fresh confirmation")
     };
     assert_eq!(review.invite, Some(42));
+}
+
+#[test]
+fn bulk_removal_disarms_immediately_on_peer_rename_and_delegated_work_changes() {
+    let mut peers = two_peers();
+    let mut app = opened(true, peers.clone());
+    press_each(&mut app, [KeyCode::Char('X')]);
+    peers[0].name = "renamed".into();
+    deliver_peers(&mut app, peers.clone());
+    assert!(!said(&app, (120, 40)).contains("X confirm"));
+    press_each(&mut app, [KeyCode::Char('X')]);
+    assert_says(&app, "renamed");
+    let mut offers = shaman_protocol::PairBackOffers::default();
+    offers.work.push(shaman_protocol::InboundWork {
+        owner: peers[0].id.clone(),
+        session: shaman_protocol::SessionId::new(),
+        name: "task".into(),
+    });
+    for _ in 0..2 {
+        app.handle_event(ApplicationEvent::Managed(ManagedEvent::PairBack(
+            offers.clone(),
+        )))
+        .unwrap();
+        assert!(!said(&app, (120, 40)).contains("X confirm"));
+        press_each(&mut app, [KeyCode::Char('X')]);
+        assert_says(&app, "X confirm");
+        offers.work[0].session = shaman_protocol::SessionId::new();
+    }
 }

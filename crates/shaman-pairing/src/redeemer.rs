@@ -5626,6 +5626,54 @@ impl Redeemer {
         Ok(answer)
     }
 
+    /// Coordinate bulk removal with the peer writer. The caller checks the
+    /// review under both locks and calls `stage` before committing peers.
+    /// Until that succeeds, readers still see the original offers. Keep
+    /// competing writers out through rollback so no intervening edits are lost.
+    pub fn withdraw_offers_with<T>(
+        &self,
+        remove: impl FnOnce(
+            &[StoredRemote],
+            &mut dyn FnMut() -> std::result::Result<(), PairingFailure>,
+        ) -> std::result::Result<T, PairingFailure>,
+    ) -> std::result::Result<(T, Vec<Uuid>), PairingFailure> {
+        let writer = self.changing();
+        let before = self.records();
+        let mut after = before.clone();
+        let mut withdrawn = Vec::new();
+        for remote in &mut after {
+            if let Some(offer) = &mut remote.offer
+                && !offer.withdrawn
+            {
+                offer.withdrawn = true;
+                withdrawn.push(offer.id);
+            }
+        }
+        let file = self.data_dir.join(REMOTES_FILE);
+        let mut staged = false;
+        let result = remove(&before, &mut || {
+            if !withdrawn.is_empty() {
+                write_private_json(&file, &after).map_err(internal_pairing_failure)?;
+                staged = true;
+            }
+            Ok(())
+        });
+        if staged {
+            if let Err(failure) = result {
+                write_private_json(&file, &before).map_err(internal_pairing_failure)?;
+                return Err(failure);
+            }
+            *self
+                .remotes
+                .write()
+                .expect("Remote record lock is not poisoned") = after;
+            drop(writer);
+            self.note_listing_change();
+            self.hooked(|hooks| hooks.changed(self));
+        }
+        result.map(|answer| (answer, withdrawn))
+    }
+
     /// Waits for the change to the records under way, and holds off the next.
     fn changing(&self) -> std::sync::MutexGuard<'_, ()> {
         self.changing

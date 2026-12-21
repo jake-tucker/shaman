@@ -2176,7 +2176,7 @@ pub(crate) const SCENES: &[Scene] = &[
             .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
                 event: Box::new(shaman_client_model::events::ManagedEvent::InviteStanding(
                     shaman_protocol::InviteStanding {
-                        private: vec![],
+                        bound: vec![],
                         serial: 1,
                         state: shaman_protocol::InviteState::Standing,
                         redeemed_by: None,
@@ -2193,7 +2193,7 @@ pub(crate) const SCENES: &[Scene] = &[
             .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
                 event: Box::new(shaman_client_model::events::ManagedEvent::InviteStanding(
                     shaman_protocol::InviteStanding {
-                        private: vec![],
+                        bound: vec![],
                         serial: 1,
                         state: shaman_protocol::InviteState::Standing,
                         redeemed_by: None,
