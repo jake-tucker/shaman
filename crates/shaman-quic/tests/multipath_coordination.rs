@@ -30,8 +30,8 @@ use shaman_pairing::SERVING_IDENTITY_NAME;
 use shaman_quic::{
     ClientMultipathCoordinator, ClientMultipathHandle, FreshRecoveryReason, H3BodyError, H3Client,
     H3ClientDriver, H3Limits, H3ServerConnection, H3StreamId, MultipathConfig, MultipathError,
-    MultipathEvent, MultipathTimings, PathRole, PolicyCut, QuicCipherSuitePolicy, QuicPinnedClient,
-    QuicTlsServerConfig, RetireReason, RouteDescriptor, RouteOwner, RoutePolicy,
+    MultipathEvent, MultipathTimings, NetworkResume, PathRole, PolicyCut, QuicCipherSuitePolicy,
+    QuicPinnedClient, QuicTlsServerConfig, RetireReason, RouteDescriptor, RouteOwner, RoutePolicy,
     ServerMultipathCoordinator, ServerMultipathHandle, ServerRouteRegistry,
 };
 use tokio::{
@@ -658,14 +658,18 @@ async fn source_loss_switches_only_after_a_fresh_relay_reply_without_replacing_p
     rig.router.set_gates(1, Gate::Open, Gate::Hold);
     let sent = rig.router.forwarded_counts(1).0;
     rig.client_coord.update_network(false, Some(1));
-    assert!(!rig.client_coord.resume_network(1, None).await.unwrap());
+    assert_eq!(
+        rig.client_coord.resume_network(1, None).await.unwrap(),
+        NetworkResume::Superseded
+    );
     rig.client_coord.update_network(true, None);
     let start = Instant::now();
-    assert!(
+    assert_eq!(
         rig.client_coord
             .resume_network(1, Some(vec!["192.0.2.40".parse().unwrap()]))
             .await
-            .unwrap()
+            .unwrap(),
+        NetworkResume::Applied
     );
     wait_until(Duration::from_millis(300), || {
         rig.router.forwarded_counts(1).0 > sent
@@ -722,11 +726,12 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
         .on_path_responses;
     let before = rig.client_conn.path_ids();
     rig.client_coord.update_network(true, Some(1));
-    assert!(
+    assert_eq!(
         rig.client_coord
             .resume_network(1, Some(vec![rig.router.client_addr.ip()]))
             .await
-            .unwrap()
+            .unwrap(),
+        NetworkResume::Applied
     );
     wait_until(Duration::from_secs(1), || {
         rig.client_conn
@@ -746,7 +751,10 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
     // challenge is in flight, then deliver the delayed reply after resume.
     rig.router.cut_both(0);
     rig.client_coord.update_network(false, Some(2));
-    assert!(!rig.client_coord.resume_network(2, None).await.unwrap());
+    assert_eq!(
+        rig.client_coord.resume_network(2, None).await.unwrap(),
+        NetworkResume::Superseded
+    );
     rig.client_coord
         .apply_policy_cut(PolicyCut::DisableRelay)
         .await
@@ -754,7 +762,10 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
     rig.router.restore_both(0);
     rig.client_coord.update_network(true, None);
     rig.router.release_held(1).await;
-    assert!(rig.client_coord.resume_network(2, None).await.unwrap());
+    assert_eq!(
+        rig.client_coord.resume_network(2, None).await.unwrap(),
+        NetworkResume::Applied
+    );
     rig.read_next_revisions(4, Duration::from_secs(1)).await;
     let after = rig.client_coord.snapshot().await.unwrap();
     assert_eq!(after.active_primary, Some(PathId::ZERO));
@@ -785,6 +796,15 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lan_only_handoff_forgets_old_proof_before_another_direct_route_returns() {
+    direct_handoff(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_wifi_uses_surviving_ethernet_without_an_offline_event() {
+    direct_handoff(false).await;
+}
+
+async fn direct_handoff(gap: bool) {
     let mut rig = LiveH3MultipathRig::start(
         2,
         fast_config(4),
@@ -807,18 +827,27 @@ async fn lan_only_handoff_forgets_old_proof_before_another_direct_route_returns(
     })
     .await;
     rig.router.cut_both(0);
-    rig.client_coord.update_network(false, Some(1));
-    wait_until(Duration::from_secs(1), || {
-        observed.borrow().validated_backups.is_empty()
-    })
-    .await;
-    // Coalesce Wi-Fi removal and a VPN route change while offline. A local
-    // address is sufficient for the second direct path. There is no gateway.
-    rig.client_coord.update_network(false, Some(2));
-    rig.client_coord.update_network(true, None);
-    assert!(!rig.client_coord.resume_network(1, None).await.unwrap());
+    if gap {
+        rig.client_coord.update_network(false, Some(1));
+        wait_until(Duration::from_secs(1), || {
+            observed.borrow().validated_backups.is_empty()
+        })
+        .await;
+        // Coalesce Wi-Fi removal and a VPN route change while offline.
+        rig.client_coord.update_network(false, Some(2));
+        rig.client_coord.update_network(true, None);
+        assert_eq!(
+            rig.client_coord.resume_network(1, None).await.unwrap(),
+            NetworkResume::Superseded
+        );
+    } else {
+        rig.client_coord.update_network(true, Some(2));
+    }
     let addresses = Some(vec!["192.168.1.40".parse().unwrap()]);
-    assert!(rig.client_coord.resume_network(2, addresses).await.unwrap());
+    assert_eq!(
+        rig.client_coord.resume_network(2, addresses).await.unwrap(),
+        NetworkResume::Applied
+    );
     wait_async_until(Duration::from_secs(1), || async {
         rig.client_coord.snapshot().await.unwrap().active_primary == Some(ethernet)
             && rig.server_coord.snapshot().await.unwrap().active_primary == Some(ethernet)
@@ -826,6 +855,95 @@ async fn lan_only_handoff_forgets_old_proof_before_another_direct_route_returns(
     .await;
     rig.read_next_revisions(2, Duration::from_secs(1)).await;
     assert_eq!(rig.client_conn.path_ids(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_roam_validation_cannot_open_a_replacement_during_a_gap() {
+    let relay = RouteOwner::Relay {
+        association_id: 85,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    rig.router.set_gates(1, Gate::Open, Gate::Hold);
+    let (route, _) = rig
+        .client_coord
+        .open_replacement(
+            RouteDescriptor::from_remote(relay, rig.router.addr(1)),
+            true,
+        )
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(1), || rig.router.holds_reply(1)).await;
+    rig.client_coord.update_network(false, Some(1));
+    rig.router.release_held(1).await;
+    assert!(
+        rig.client_coord
+            .wait_validated_both_ends(route)
+            .await
+            .is_err()
+    );
+    let snapshot = rig.client_coord.snapshot().await.unwrap();
+    assert_eq!(snapshot.active_primary, Some(PathId::ZERO));
+    assert_eq!(snapshot.promotions, 0);
+    assert!(
+        rig.client_coord
+            .observed_paths()
+            .borrow()
+            .validated_backups
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_peer_status_does_not_prove_a_standby_after_roaming() {
+    let relay = RouteOwner::Relay {
+        association_id: 86,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    let (_, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    // Hold the new challenge. A status frame can travel on the other path.
+    rig.router.set_gates(1, Gate::Hold, Gate::Open);
+    rig.client_coord.update_network(true, Some(1));
+    assert_eq!(
+        rig.client_coord.resume_network(1, None).await.unwrap(),
+        NetworkResume::Applied
+    );
+    rig.server_conn
+        .path(standby)
+        .unwrap()
+        .announce_status(PathStatus::Available)
+        .unwrap();
+    rig.server_conn
+        .path(PathId::ZERO)
+        .unwrap()
+        .announce_status(PathStatus::Backup)
+        .unwrap();
+    wait_async_until(Duration::from_secs(1), || async {
+        let snapshot = rig.client_coord.snapshot().await.unwrap();
+        snapshot.routes.iter().all(|r| {
+            r.remote_status
+                == Some(if r.path_id == standby {
+                    PathStatus::Available
+                } else {
+                    PathStatus::Backup
+                })
+        })
+    })
+    .await;
+    assert_eq!(
+        rig.client_coord.snapshot().await.unwrap().active_primary,
+        Some(PathId::ZERO)
+    );
+    rig.router.release_held(1).await;
+    wait_async_until(Duration::from_secs(1), || async {
+        rig.client_coord.snapshot().await.unwrap().active_primary == Some(standby)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -853,7 +971,10 @@ async fn a_cut_during_a_gap_requires_fresh_proof_before_promoting_the_survivor()
     assert_eq!(outcome.active_primary, None);
     assert!(outcome.fresh_recovery.is_none());
     rig.client_coord.update_network(true, None);
-    assert!(rig.client_coord.resume_network(1, None).await.unwrap());
+    assert_eq!(
+        rig.client_coord.resume_network(1, None).await.unwrap(),
+        NetworkResume::Applied
+    );
     assert_eq!(
         rig.client_coord.snapshot().await.unwrap().active_primary,
         None
@@ -904,7 +1025,10 @@ async fn changing_network_cancels_a_switch_back_before_a_delayed_proof_arrives()
     );
     rig.router.release_held(0).await;
     rig.client_coord.update_network(true, None);
-    assert!(rig.client_coord.resume_network(1, None).await.unwrap());
+    assert_eq!(
+        rig.client_coord.resume_network(1, None).await.unwrap(),
+        NetworkResume::Applied
+    );
     wait_until(Duration::from_secs(1), || {
         !rig.client_coord
             .observed_paths()
@@ -3174,6 +3298,14 @@ async fn observed_paths_promotes_relay_backup_atomically_across_stream_markers_w
         }
 
         // 2. Receive live stream markers on both A and B BEFORE handoff.
+        // Leave ACKs outstanding across a liveness tick. The server can
+        // already doubt the old primary when it learns about the handoff.
+        rig_a.router.set_gates(0, Gate::Hold, Gate::Open);
+        rig_a.server_conn.path(PathId::ZERO).unwrap().ping().unwrap();
+        wait_until(Duration::from_millis(100), || {
+            rig_a.server_conn.path_progress(PathId::ZERO).unwrap().has_unacked_ack_eliciting()
+        }).await;
+        sleep(fast_timings().poll_tick * 2).await;
         rig_a.read_next_revisions(2, Duration::from_secs(2)).await;
         rig_b.read_next_revisions(2, Duration::from_secs(2)).await;
 
@@ -3225,6 +3357,7 @@ async fn observed_paths_promotes_relay_backup_atomically_across_stream_markers_w
             assert!(bv.validated_backups.is_empty());
         }
 
+        rig_a.router.release_held(0).await;
         // 4. Subsequent sequenced stream markers continue on A's EXACT same HTTP/3 stream
         //    over the promoted relay path, and B continues on Direct QUIC.
         rig_a.read_next_revisions(3, Duration::from_secs(2)).await;

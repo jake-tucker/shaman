@@ -738,7 +738,7 @@ impl ClientPaths {
 }
 
 mod viewing;
-pub(crate) use viewing::follow_viewing;
+pub(crate) use viewing::{follow_network, follow_viewing};
 
 #[derive(Debug)]
 struct Socket {

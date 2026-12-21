@@ -568,17 +568,19 @@ impl ServerMultipathDriver {
     }
 
     fn publish_observed_paths(&mut self) {
-        // Clear demoted-awaiting-revalidation only after a fresh post-demotion
-        // on-path PATH_RESPONSE arrives on a healthy, both-ends-validated path.
+        // ACKs may have been outstanding at demotion. A fresh on-path
+        // response clears that doubt, even after we stop sampling the
+        // previous primary. It cannot override a policy cut or retirement.
         let demoted: Vec<PathId> = self.demoted_awaiting_revalidation.iter().copied().collect();
         for pid in demoted {
             if let Some(entry) = self.routes.get_mut(&pid)
-                && entry.is_healthy_survivor(true)
+                && entry.is_validated_permitted_survivor(true)
                 && let Some(p) = self.conn.path_progress(pid)
                 && !p.abandoned
                 && p.on_path_responses > entry.liveness.last_on_path_responses
             {
-                entry.liveness.last_on_path_responses = p.on_path_responses;
+                entry.liveness.reset_healthy(Instant::now(), Some(p));
+                entry.role = PathRole::Standby;
                 self.demoted_awaiting_revalidation.remove(&pid);
             }
         }
@@ -961,8 +963,10 @@ impl ServerMultipathDriver {
                     };
                 }
                 other_entry.local_status = PathStatus::Backup;
-                if other_entry.role == PathRole::Primary {
-                    other_entry.role = PathRole::Standby;
+                if Some(other_id) == old_primary {
+                    if other_entry.role == PathRole::Primary {
+                        other_entry.role = PathRole::Standby;
+                    }
                     self.demoted_awaiting_revalidation.insert(other_id);
                     if let Some(progress) = self.conn.path_progress(other_id) {
                         other_entry.liveness.last_on_path_responses = progress.on_path_responses;

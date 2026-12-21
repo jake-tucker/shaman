@@ -56,11 +56,19 @@ struct NetworkState {
     change: Option<u64>,
 }
 
+/// Whether the requested network generation is usable for recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkResume {
+    Applied,
+    /// Another change or a pause superseded the interface lookup.
+    Superseded,
+}
+
 enum ClientCommand {
     ResumeNetwork {
         generation: u64,
         local_addresses: Option<Vec<IpAddr>>,
-        reply: oneshot::Sender<Result<bool, MultipathError>>,
+        reply: oneshot::Sender<Result<NetworkResume, MultipathError>>,
     },
     OpenRoute {
         route: RouteDescriptor,
@@ -120,6 +128,7 @@ pub(crate) struct ObservedBackupPath {
 
 #[derive(Clone, Default)]
 pub(crate) struct PacketStatus {
+    resumed: Option<u64>,
     pub relay_primary: bool,
     pub primary_route_id: Option<u64>,
     pub primary_path_id: Option<PathId>,
@@ -306,18 +315,20 @@ impl ClientMultipathHandle {
         self.network.borrow().paused
     }
 
-    pub(crate) fn latest_network_change(&self) -> Option<u64> {
-        self.network.borrow().change
+    pub(crate) fn needs_resume(&self, generation: u64) -> bool {
+        let state = *self.network.borrow();
+        !state.paused
+            && state.change == Some(generation)
+            && self.observed.borrow().resumed != Some(generation)
     }
 
-    /// Recheck paths once per change. False means a pause or another
-    /// change superseded the address lookup, so the caller must retry.
+    /// Recheck paths once per change.
     /// Unknown local addresses allow recovery but give no evidence of source loss.
     pub async fn resume_network(
         &self,
         generation: u64,
         local_addresses: Option<Vec<IpAddr>>,
-    ) -> Result<bool, MultipathError> {
+    ) -> Result<NetworkResume, MultipathError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ClientCommand::ResumeNetwork {
@@ -457,6 +468,10 @@ impl ClientPathEntry {
 
     fn is_healthy_survivor(&self) -> bool {
         self.meta.is_healthy_survivor(true)
+    }
+
+    fn accepts_peer_promotion(&self) -> bool {
+        self.is_validated_permitted_survivor() && !self.needs_fresh_validation_for_backup
     }
 
     fn resolve_validation_waiters(&mut self, result: Result<PathId, MultipathError>) {
@@ -654,6 +669,7 @@ impl ClientMultipathDriver {
                 result = self.network.changed() => {
                     if result.is_err() { break; }
                     if self.awaiting_network() && self.fresh_recovery.is_none() {
+                        self.cancel_pending_validations();
                         self.invalidate_network();
                     }
                 }
@@ -891,6 +907,7 @@ impl ClientMultipathDriver {
                 || old.backup != backup
                 || backups_changed;
             *old = PacketStatus {
+                resumed: self.resumed,
                 relay_primary,
                 primary_route_id,
                 primary_path_id,
@@ -980,9 +997,10 @@ impl ClientMultipathDriver {
                 minimum,
             });
         }
-        if punch
-            .as_ref()
-            .is_some_and(|guard| !(guard.live)() || !self.has_any_validated_permitted_survivor())
+        if self.network.borrow().paused
+            || punch.as_ref().is_some_and(|guard| {
+                !(guard.live)() || !self.has_any_validated_permitted_survivor()
+            })
             || !self.policy.is_permitted(route.owner)
         {
             return Err(MultipathError::PolicyDenied(route.owner));
@@ -1289,16 +1307,16 @@ impl ClientMultipathDriver {
         &mut self,
         generation: u64,
         local: Option<&[IpAddr]>,
-    ) -> Result<bool, MultipathError> {
+    ) -> Result<NetworkResume, MultipathError> {
         if let Some(need) = &self.fresh_recovery {
             return Err(MultipathError::ConnectionFenced(need.clone()));
         }
         let state = *self.network.borrow();
         if state.paused || state.change != Some(generation) {
-            return Ok(false);
+            return Ok(NetworkResume::Superseded);
         }
         if self.resumed == state.change {
-            return Ok(true);
+            return Ok(NetworkResume::Applied);
         }
         self.resumed = state.change;
         // Also discard probes begun while the route lookup was in flight.
@@ -1328,7 +1346,19 @@ impl ClientMultipathDriver {
         } else {
             self.probe_validated_standbys(Instant::now(), None);
         }
-        Ok(true)
+        Ok(NetworkResume::Applied)
+    }
+
+    fn cancel_pending_validations(&mut self) {
+        let pending: Vec<_> = self
+            .routes
+            .values()
+            .filter(|r| r.meta.role == PathRole::Validating)
+            .map(|r| r.meta.route_id)
+            .collect();
+        for route in pending {
+            let _ = self.handle_cancel_validation(route);
+        }
     }
 
     fn invalidate_network(&mut self) {
@@ -1357,7 +1387,7 @@ impl ClientMultipathDriver {
             entry
                 .meta
                 .liveness
-                .network_changed(now, entry.needs_fresh_validation_for_backup);
+                .invalidate_proof(entry.needs_fresh_validation_for_backup.then_some(now));
         }
     }
 
@@ -1568,10 +1598,7 @@ impl ClientMultipathDriver {
             return;
         }
 
-        if !entry.is_validated_permitted_survivor()
-            || (self.active_primary.is_none() && entry.needs_fresh_validation_for_backup)
-            || self.awaiting_network()
-        {
+        if !entry.accepts_peer_promotion() || self.awaiting_network() {
             return;
         }
 
@@ -1764,6 +1791,7 @@ impl ClientMultipathDriver {
 
         if self.active_primary == Some(id) {
             self.active_primary = None;
+            self.switch_back_pending_since = None;
             if !self.awaiting_network()
                 && let Some(survivor) = self.best_healthy_survivor(Some(id))
             {
@@ -1937,11 +1965,14 @@ impl ClientMultipathDriver {
             })
             .map(|e| e.meta.path_id)
             .collect();
+        let mut fresh_peer_choice = false;
         for pid in standby_ids {
             if let Some(p) = self.conn.path_progress(pid)
                 && let Some(entry) = self.routes.get_mut(&pid)
             {
                 if p.on_path_responses > entry.meta.liveness.last_on_path_responses {
+                    fresh_peer_choice |= entry.needs_fresh_validation_for_backup
+                        && entry.meta.remote_status == Some(PathStatus::Available);
                     entry.meta.liveness.last_largest_acked = p.largest_acked_packet;
                     entry.meta.liveness.last_on_path_responses = p.on_path_responses;
                     entry.meta.liveness.last_progress_at = now;
@@ -1977,6 +2008,20 @@ impl ClientMultipathDriver {
         }
 
         if self.network.borrow().paused {
+            return;
+        }
+        // A peer can send status on a different path. Honour a deferred
+        // choice only after the selected route itself has answered.
+        if fresh_peer_choice
+            && self.switch_back_pending_since.is_none()
+            && let Some(primary) = self.active_primary
+            && self
+                .routes
+                .get(&primary)
+                .is_some_and(|e| e.meta.remote_status == Some(PathStatus::Backup))
+            && let Some(target) = self.best_remote_available_survivor(Some(primary))
+        {
+            self.promote_path(target, PromotionReason::PeerStatusCoordination);
             return;
         }
         // We can already send the first health request before HANDSHAKE_DONE.
@@ -2217,7 +2262,7 @@ impl ClientMultipathDriver {
             .values()
             .filter(|e| {
                 Some(e.meta.path_id) != exclude
-                    && e.is_validated_permitted_survivor()
+                    && e.accepts_peer_promotion()
                     && e.meta.remote_status == Some(PathStatus::Available)
             })
             .max_by_key(|e| (e.meta.preference, e.meta.path_id))

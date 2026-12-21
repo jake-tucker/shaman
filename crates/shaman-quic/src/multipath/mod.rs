@@ -8,7 +8,9 @@ mod model;
 mod server;
 mod shared;
 
-pub use client::{ClientMultipathCoordinator, ClientMultipathDriver, ClientMultipathHandle};
+pub use client::{
+    ClientMultipathCoordinator, ClientMultipathDriver, ClientMultipathHandle, NetworkResume,
+};
 pub use config::{
     DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_MANAGED_ROUTES, DEFAULT_PROBE_INTERVAL,
     DEFAULT_REVALIDATION_TIMEOUT, DEFAULT_SUSPECT_SILENCE_TIMEOUT, DEFAULT_VALIDATION_TIMEOUT,

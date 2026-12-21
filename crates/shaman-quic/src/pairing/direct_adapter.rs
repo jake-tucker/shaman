@@ -114,12 +114,8 @@ impl DirectH3Carrier {
             let passive_demand = rx.clone();
             let passive_hook = Arc::clone(&observation_hook);
             let mut observed_paths = paths.handle.observed_paths();
-            viewing.spawn(crate::packet::follow_viewing(
-                paths.clone(),
-                rx,
-                upgrades,
-                packet,
-            ));
+            viewing.spawn(crate::packet::follow_network(paths.clone(), upgrades));
+            viewing.spawn(crate::packet::follow_viewing(paths.clone(), rx, packet));
             // Strictly passive observer task: forwards atomic primary/backup
             // observation changes to the loopback connectivity change counter
             // and passive history hook without waking `follow_viewing`'s

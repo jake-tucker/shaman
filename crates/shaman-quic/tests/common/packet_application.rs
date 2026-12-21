@@ -857,11 +857,33 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     };
     check_traversal_demand(&probe, &demand, &_client_port).await;
     let before = joins.attempts.load(Ordering::Relaxed);
-    carrier.set_packet_demand(PacketDemand {
+    // No relay login or default gateway signal. The local path can still
+    // carry output after a same-address network change.
+    let local_only = PacketDemand {
+        relay: None,
         standby: RelayStandby::Disabled,
+        upgrades: false,
         ..demand.clone()
+    };
+    carrier.set_packet_demand(PacketDemand {
+        network: 0,
+        ..local_only.clone()
     });
-    tokio::task::yield_now().await;
+    let direct_replies = || {
+        conn.quic_connection()
+            .path_progress(noq::PathId::ZERO)
+            .unwrap()
+            .on_path_responses
+    };
+    let earlier = direct_replies();
+    carrier.set_packet_demand(local_only);
+    timeout(
+        Duration::from_millis(500),
+        wait_until(|| direct_replies() > earlier, "local path revalidated"),
+    )
+    .await
+    .expect("a local route is sufficient");
+    checkpoint("local-only", std::time::Instant::now()).await;
     assert_eq!(joins.attempts.load(Ordering::Relaxed), before);
     carrier.set_packet_demand(demand.clone());
     carrier.set_packet_demand(demand.clone());
@@ -943,11 +965,28 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     let lost_primary = std::time::Instant::now();
     drop_primary.send(()).unwrap();
     blocked.await.unwrap();
+    let direct_challenges = || {
+        conn.quic_connection()
+            .path_stats(noq::PathId::ZERO)
+            .unwrap()
+            .frame_tx
+            .path_challenge
+    };
+    let prior = direct_challenges();
+    demand.network += 1;
     carrier.set_packet_demand(PacketDemand {
         standby: RelayStandby::Disabled,
         ..demand.clone()
     });
-    sleep(Duration::from_millis(20)).await;
+    timeout(
+        Duration::from_millis(500),
+        wait_until(
+            || direct_challenges() > prior,
+            "direct challenge while reproving",
+        ),
+    )
+    .await
+    .expect("a blocked relay proof must not block a network change");
     resume.send(()).unwrap();
     timeout(TEST_TIMEOUT, async {
         loop {

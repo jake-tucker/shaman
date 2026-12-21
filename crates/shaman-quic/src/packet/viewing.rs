@@ -32,20 +32,65 @@ async fn prepare(paths: &ClientPaths, demand: &PacketDemand, relay: String) -> O
     paths.install(leg).await.ok()
 }
 
+/// Network recovery cannot wait for a relay's single-use proof to finish.
+/// A newer report cancels the lookup without cancelling that proof.
+pub(crate) async fn follow_network(
+    paths: ClientPaths,
+    mut demand: watch::Receiver<Option<PacketDemand>>,
+) {
+    loop {
+        let current = demand.borrow_and_update().clone();
+        if let Some(report) =
+            current.filter(|r| r.foreground && paths.handle.needs_resume(r.network))
+        {
+            let resume = async {
+                let promoted = paths.handle.observed.borrow().relay_primary;
+                let addresses = if promoted {
+                    None
+                } else {
+                    super::shared::sources::local_addresses().await
+                };
+                let outcome = paths
+                    .handle
+                    .resume_network(report.network, addresses)
+                    .await?;
+                if outcome == crate::NetworkResume::Applied
+                    && promoted
+                    && report.upgrades
+                    && let Ok(snapshot) = paths.handle.snapshot().await
+                    && let Some(direct) = snapshot
+                        .routes
+                        .iter()
+                        .find(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
+                {
+                    let _ = paths
+                        .handle
+                        .revalidate_and_switch_back(direct.route_id)
+                        .await;
+                }
+                Ok::<_, crate::MultipathError>(())
+            };
+            tokio::select! {
+                biased;
+                changed = demand.changed() => if changed.is_err() { return; } else { continue; },
+                result = resume => if result.is_err() { return; }
+            }
+        }
+        if demand.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 pub(crate) async fn follow_viewing(
     paths: ClientPaths,
     mut demand: watch::Receiver<Option<PacketDemand>>,
-    mut upgrades: watch::Receiver<Option<PacketDemand>>,
     mut lease: Option<PacketPath>,
 ) {
     let mut observed = paths.handle.observed.clone();
-    let mut network = None;
     loop {
         let current = {
-            // The adapter publishes both reports under the demand write
-            // lock. Observe the matching upgrade generation before awaiting.
             let report = demand.borrow_and_update();
-            upgrades.mark_unchanged();
             if let Some(active) = report.as_ref().filter(|r| r.foreground) {
                 paths.observe_network(active);
             }
@@ -58,46 +103,6 @@ pub(crate) async fn follow_viewing(
         {
             lease = None;
             notify(&current);
-        }
-        // The adapter has already invalidated old evidence. A later demand
-        // can supersede either the lookup or the command to resume.
-        if let Some(report) = &current
-            && network != Some(report.network)
-            && paths.handle.latest_network_change() == Some(report.network)
-            && report.foreground
-        {
-            let resume = async {
-                let addresses = if promoted {
-                    None
-                } else {
-                    super::shared::sources::local_addresses().await
-                };
-                paths.handle.resume_network(report.network, addresses).await
-            };
-            tokio::select! {
-                biased;
-                changed = upgrades.changed() => if changed.is_err() { return; } else { continue; },
-                result = resume => match result {
-                    Err(_) => return,
-                    Ok(false) => continue,
-                    Ok(true) => {}
-                },
-            }
-            network = Some(report.network);
-            if promoted
-                && report.upgrades
-                && let Ok(snapshot) = paths.handle.snapshot().await
-                && let Some(direct) = snapshot
-                    .routes
-                    .iter()
-                    .find(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
-            {
-                tokio::select! {
-                    biased;
-                    changed = upgrades.changed() => if changed.is_err() { return; } else { continue; },
-                    _ = paths.handle.revalidate_and_switch_back(direct.route_id) => {},
-                }
-            }
         }
         if !promoted
             && lease.is_none()

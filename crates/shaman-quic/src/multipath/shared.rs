@@ -54,10 +54,11 @@ impl PathLiveness {
 
     /// Restart the silence window only once the route returns. Require a
     /// new answer before a standby can compete for promotion.
-    pub(crate) fn network_changed(&mut self, now: Instant, standby: bool) {
+    pub(crate) fn invalidate_proof(&mut self, suspect_since: Option<Instant>) {
         self.probe_confirmed = false;
         self.probe_waiting_ack = false;
-        self.suspect_since = standby.then_some(now);
+        self.organic_doubt_probed = false;
+        self.suspect_since = suspect_since;
     }
 
     pub(crate) fn reset_healthy(&mut self, now: Instant, progress: Option<PathProgress>) {
