@@ -306,7 +306,38 @@ async fn an_acceptance_with_the_offerer_connected_forms_the_second_pairing_at_on
 async fn an_acceptance_with_the_offerer_away_waits_and_forms_on_its_next_connection() {
     let (workstation, laptop) = offered_directly("away").await;
 
-    workstation.accept_offer().await;
+    let id = workstation.held_offer().await.id;
+    let accept = || {
+        workstation.client.answer_offer(
+            id,
+            AnswerOfferRequest::Accept {
+                name: LAPTOP.into(),
+                network_sharing: None,
+            },
+        )
+    };
+    let (a, b) = tokio::join!(accept(), accept());
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(
+        workstation
+            .client
+            .answer_offer(id, AnswerOfferRequest::Decline)
+            .await
+            .is_err()
+    );
+    assert!(
+        workstation
+            .client
+            .answer_offer(
+                id,
+                AnswerOfferRequest::Rename {
+                    expected: "stale".into(),
+                    name: "other".into()
+                }
+            )
+            .await
+            .is_err()
+    );
     let waiting = workstation.held_offer().await;
     assert_eq!(
         waiting.answer.as_ref().map(|answer| answer.name.as_str()),
@@ -657,9 +688,9 @@ async fn a_failed_redemption_says_why_there_and_is_tried_again_at_a_bounded_pace
         .client
         .answer_offer(
             offer.id,
-            AnswerOfferRequest::Accept {
+            AnswerOfferRequest::Rename {
                 name: "free-name".to_owned(),
-                network_sharing: None,
+                expected: offer.answer.unwrap().name,
             },
         )
         .await

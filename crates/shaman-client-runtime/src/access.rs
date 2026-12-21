@@ -214,22 +214,27 @@ pub fn spawn_offer_notice_claim<A: Send + 'static>(
 ) {
     let channel = answers.clone();
     tokio::spawn(async move {
+        let claim = || async {
+            // The claim reply can arrive after another client answered.
+            // Read back before interrupting, then check the live stream too.
+            let claim = match commands.claim_offer_notice(id, claimant).await {
+                Ok(true) => commands.list_offers().await.map(|offers| {
+                    offers
+                        .held
+                        .iter()
+                        .any(|o| shaman_client_model::access::pending_notice(o, id))
+                }),
+                other => other,
+            };
+            if let Ok(claimed) = claim {
+                let _ = answers.send(answer(id, claimed));
+            }
+            Told::of(&claim)
+        };
         tokio::select! {
             _ = channel.closed() => {}
-            _ = tell_until_heard(
-            move || {
-                let commands = commands.clone();
-                let answers = answers.clone();
-                async move {
-                    let claim = commands.claim_offer_notice(id, claimant).await;
-                    if let Ok(claimed) = claim {
-                        let _ = answers.send(answer(id, claimed));
-                    }
-                    Told::of(&claim)
-                }
-            },
-            TELLING_PACE,
-        ) => {} }
+            _ = tell_until_heard(claim, TELLING_PACE) => {}
+        }
     });
 }
 

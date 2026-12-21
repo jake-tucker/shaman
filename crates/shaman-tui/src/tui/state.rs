@@ -580,13 +580,7 @@ pub struct TuiState {
     /// found. It is a Notice, not state the run depends on: the reader's next
     /// interaction takes it away for good.
     pub(super) application_notice: ApplicationNotice,
-    /// The offers to pair back whose Notice this Client has heard asked of a
-    /// Client, so each is claimed once however often it is told.
-    offer_notices_heard: HashSet<uuid::Uuid>,
-    /// Those yet to be claimed of the Server.
-    offer_notice_claims: Vec<uuid::Uuid>,
-    /// Those claimed, whose answer is awaited.
-    offer_notices_claiming: HashSet<uuid::Uuid>,
+    offer_notices: shaman_client_model::access::OfferNotices,
     pub(super) transcript_cache: TranscriptCache,
     /// Thumbnails of the open Session's Attachments, and what each frame
     /// wanted, reserved, and drew of them (ADR 0038).
@@ -844,10 +838,7 @@ impl TuiState {
             questionnaires: super::questionnaire::QuestionnairePanels::default(),
             session_interactions: HashMap::new(),
             application_notice: ApplicationNotice::default(),
-            offer_notices_heard: HashSet::new(),
-            offer_notice_claims: Vec::new(),
-            offer_notices_claiming: HashSet::new(),
-
+            offer_notices: Default::default(),
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
             visual_previews: VisualPreviews::default(),
@@ -2274,15 +2265,16 @@ impl TuiState {
     /// raised by the one Client the Server gives it, as a Relay coming to need
     /// a login is; one gone before that says nothing.
     fn receive_offers(&mut self, offers: crate::protocol::PairBackOffers) {
-        for offer in offers.held.iter().filter(|offer| offer.notice) {
-            if self.offer_notices_heard.insert(offer.id) {
-                self.offer_notice_claims.push(offer.id);
-                self.notice_presentable.set(false);
-            }
+        self.offer_notices.observe(&offers.held);
+        if self.offer_notices.next_claim().is_some() {
+            self.notice_presentable.set(false);
         }
-        let standing = |id: uuid::Uuid| offers.held.iter().any(|offer| offer.id == id);
-        self.offer_notice_claims.retain(|id| standing(*id));
-        self.offer_notices_claiming.retain(|id| standing(*id));
+        let standing = |id: uuid::Uuid| {
+            offers
+                .held
+                .iter()
+                .any(|offer| shaman_client_model::access::pending_notice(offer, id))
+        };
         self.application_notice
             .withdraw_unshown_pair_back_offered(|id| !standing(id));
         self.connect_overlay.take_offers(offers);
@@ -2833,9 +2825,7 @@ impl TuiState {
                 self.connect_overlay.close(&mut self.model.discovery);
                 self.relay_overlay = Default::default();
                 self.remote_connectivity.clear();
-                self.offer_notice_claims.clear();
-                self.offer_notices_claiming.clear();
-                self.offer_notices_heard.clear();
+                self.offer_notices = Default::default();
                 self.model.reset_login_recovery();
             }
             ManagedEvent::RemoteRecovered | ManagedEvent::RemoteForbidden(_) => {}
@@ -7259,18 +7249,11 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::OfferNoticeClaimed { id, claimed } => {
-                let awaited = self.state.offer_notices_claiming.remove(&id);
-                if claimed
-                    && awaited
-                    && let Some(offer) = self
-                        .state
-                        .model
-                        .access_reading()
-                        .offers
-                        .held
-                        .iter()
-                        .find(|offer| offer.id == id)
-                {
+                if let Some(offer) = self.state.offer_notices.claimed(
+                    id,
+                    claimed,
+                    &self.state.model.access_reading().offers.held,
+                ) {
                     let peer = offer.peer.clone();
                     self.state
                         .application_notice
@@ -12426,15 +12409,8 @@ impl Application {
                 {
                     return Ok(ApplicationTransition::PrepareInvite { request, prepare });
                 }
-                if let Some((id, name, network_sharing)) = self.state.connect_overlay.accept_offer()
-                {
-                    return Ok(ApplicationTransition::AnswerOffer {
-                        id,
-                        answer: crate::protocol::AnswerOfferRequest::Accept {
-                            name,
-                            network_sharing,
-                        },
-                    });
+                if let Some((id, answer)) = self.state.connect_overlay.accept_offer() {
+                    return Ok(ApplicationTransition::AnswerOffer { id, answer });
                 }
                 if self.state.connect_overlay.accepting().is_some() {
                     return Ok(ApplicationTransition::Continue);
@@ -12618,15 +12594,13 @@ impl Application {
                 self.state.connect_overlay.begin_accepting();
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ConnectDeclineOffer => {
-                Ok(self.state.connect_overlay.decline_selected().map_or(
-                    ApplicationTransition::Continue,
-                    |id| ApplicationTransition::AnswerOffer {
-                        id,
-                        answer: crate::protocol::AnswerOfferRequest::Decline,
-                    },
-                ))
-            }
+            SemanticCommandId::ConnectDeclineOffer => Ok(self
+                .state
+                .connect_overlay
+                .decline_selected()
+                .map_or(ApplicationTransition::Continue, |(id, answer)| {
+                    ApplicationTransition::AnswerOffer { id, answer }
+                })),
             SemanticCommandId::ConnectEditRemote => {
                 if let Some(super::pair_back::PickerRow::Remote(remote)) =
                     self.state.connect_overlay.selected_row()
@@ -15698,11 +15672,7 @@ impl Application {
         if !self.state.notice_presentable.get() {
             return Vec::new();
         }
-        let claims = std::mem::take(&mut self.state.offer_notice_claims);
-        self.state
-            .offer_notices_claiming
-            .extend(claims.iter().copied());
-        claims
+        self.state.offer_notices.take_claims()
     }
 
     /// The lapses of a Relay's Login whose Notice this Client has heard asked

@@ -64,6 +64,7 @@ pub struct HeldOffer {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OfferAcceptance {
+    pub redeeming: bool,
     /// The name the reader gave the Remote.
     pub name: String,
     /// Why the Pairing has not formed since, where that is known.
@@ -165,6 +166,13 @@ pub enum AnswerOfferRequest {
         network_sharing: Option<bool>,
     },
     Decline,
+    Rename {
+        expected: String,
+        name: String,
+    },
+    Cancel {
+        expected: String,
+    },
 }
 
 /// Claims of the Server the Notice of an offer, for the Client run `claimant`.

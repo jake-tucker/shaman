@@ -29,6 +29,7 @@ pub(crate) const DISMISS_NOTICE: &str = "Dismiss notice";
 /// older active Notice of the same kind.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StripNoticeKind {
+    Offer(uuid::Uuid),
     Model(NoticeKind),
     Login(String, uuid::Uuid),
     ShellEnvironment,
@@ -42,6 +43,7 @@ pub(crate) enum StripNoticeKind {
 /// does not return during the run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StripNoticeId {
+    Offer(uuid::Uuid),
     Model(NoticeIdentity),
     Login(uuid::Uuid),
     ShellEnvironment(u64),
@@ -54,6 +56,7 @@ pub(crate) enum StripNoticeId {
 /// The at-most-one action a Notice in the strip may offer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NoticeAction {
+    Offer(uuid::Uuid),
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
     Login(String),
@@ -79,6 +82,7 @@ pub(crate) enum NoticeAction {
 impl NoticeAction {
     fn label(&self) -> &'static str {
         match self {
+            NoticeAction::Offer(_) => "Review offer",
             NoticeAction::Identity => "Remote access",
             NoticeAction::Login(_) => "Log in",
             NoticeAction::ShowLog | NoticeAction::ShowNoticeLog(_) => "Show log",
@@ -105,6 +109,7 @@ pub(crate) struct StripNotice {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NoticeStrip {
     stack: Vec<StripNotice>,
+    claims: shaman_client_model::access::OfferNotices,
     dismissed: Vec<StripNoticeId>,
     #[cfg(test)]
     pub(crate) triggered: Vec<&'static str>,
@@ -229,11 +234,56 @@ impl Window {
         });
     }
 
+    pub(crate) fn pending_offer_claim(&self) -> Option<uuid::Uuid> {
+        let flow = self.model.access_reading();
+        if flow.ready {
+            self.notices.claims.next_claim()
+        } else {
+            None
+        }
+    }
+    pub(crate) fn claim_offer(&mut self, id: uuid::Uuid) {
+        if self.pending_offer_claim() == Some(id) {
+            let asks = self
+                .notices
+                .claims
+                .take_claims()
+                .into_iter()
+                .map(|id| crate::run::Ask::Own(crate::run::OwnRequest::ClaimOffer(id)))
+                .collect();
+            self.reply(asks);
+        }
+    }
+    pub(crate) fn offer_claimed(&mut self, id: uuid::Uuid, won: bool) {
+        if let Some(o) =
+            self.notices
+                .claims
+                .claimed(id, won, &self.model.access_reading().offers.held)
+        {
+            self.notices.raise(StripNotice {
+                kind: StripNoticeKind::Offer(id),
+                id: StripNoticeId::Offer(id),
+                severity: NoticeSeverity::Info,
+                text: format!("{} offered to let this machine connect.", o.peer),
+                action: Some(NoticeAction::Offer(id)),
+            });
+        }
+    }
     /// Synchronises the notice strip with the model.
     pub(crate) fn sync_notices(&mut self) {
         self.model.observe_local_relays();
         let has_log = self.server_log.is_some();
         self.notices.sync_from_model(&self.model, has_log);
+        let held = &self.model.access_reading().offers.held;
+        let pending = |id| {
+            held.iter()
+                .any(|o| shaman_client_model::access::pending_notice(o, id))
+        };
+        self.notices.claims.observe(held);
+        self.notices
+            .stack
+            .retain(|n| !matches!(n.id,StripNoticeId::Offer(id) if !pending(id)));
+        self.settings.peers.follow_offer(held);
     }
 
     /// Updates the notice strip for the outcome of a shell environment read.
@@ -287,6 +337,13 @@ impl Window {
             return;
         };
         match action {
+            NoticeAction::Offer(id) => {
+                use shaman_client_model::commands::SemanticCommandId as Id;
+                if self.run_command(Id::RemoteAccessOpen, tx) {
+                    self.offer_action(id, Id::ConnectAcceptOffer, tx);
+                    self.notices.withdraw_kind(&StripNoticeKind::Offer(id));
+                }
+            }
             NoticeAction::Identity => {
                 if self.settings.is_open() {
                     self.show_settings_group(

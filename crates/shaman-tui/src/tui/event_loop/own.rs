@@ -8,7 +8,7 @@
 //! out here with what the runtime reaches, and comes back as an own answer.
 
 use shaman_client_model::access::PeerAnswer;
-use shaman_client_runtime::access::{answer_peer, spawn_offer_notice_claim};
+use shaman_client_runtime::access::answer_peer;
 use std::{collections::HashMap, future::Future};
 
 use anyhow::Result;
@@ -50,9 +50,6 @@ pub(super) struct TuiClient {
     /// Reads the host clipboard for pastes, off the loop's thread.
     clipboard_reader: ClipboardReader,
     pub(super) listing_models: Option<(ModelListRequest, JoinHandle<()>)>,
-    /// Which Client run this is, as it claims Notices of the Server: one for
-    /// the whole run, so a claim asked again is known for the same one.
-    notice_claimant: uuid::Uuid,
     /// The Title proposal the rename dialog waits on, by the request it
     /// answers, so stopping the wait abandons the request — and the Errand
     /// behind it — rather than letting it run on unheard.
@@ -77,7 +74,6 @@ impl TuiClient {
             clipboard_reader: ClipboardReader::new(native_clipboard_source),
             listing_models: None,
 
-            notice_claimant: uuid::Uuid::new_v4(),
             title_proposal: None,
             interactive_desktop: None,
             interactive_laptop: None,
@@ -196,15 +192,9 @@ impl Client for TuiClient {
     fn carry_out(&mut self, request: TuiRequest, context: OwnRequestContext<'_, TuiAnswer>) {
         match request {
             TuiRequest::Transition(transition) => self.transition(transition, &context),
-            TuiRequest::ClaimOfferNotice(id) => spawn_offer_notice_claim(
-                context.access_commands(),
-                id,
-                self.notice_claimant,
-                context.access_answers(),
-                |id, claimed| {
-                    TuiAnswer::Relay(ApplicationEvent::OfferNoticeClaimed { id, claimed })
-                },
-            ),
+            TuiRequest::ClaimOfferNotice(id) => context.claim_offer_notice(id, |id, claimed| {
+                TuiAnswer::Relay(ApplicationEvent::OfferNoticeClaimed { id, claimed })
+            }),
             TuiRequest::ClaimRelayNotice { address, lapse } => {
                 context.claim_login_notice(address, lapse, |address, lapse, claimed| {
                     TuiAnswer::Relay(ApplicationEvent::RelayLoginNeededNoticeClaimed {
@@ -566,12 +556,9 @@ impl TuiClient {
                 spawn_check_connectivity(context.access_commands(), name, id, pairing());
             }
             ApplicationTransition::AnswerOffer { id, answer } => {
-                let commands = context.access_commands();
-                spawn_offer_act(
-                    async move { commands.answer_offer(id, answer).await },
-                    move |error| ApplicationEvent::OfferAnswered { id, error },
-                    relays(),
-                );
+                context.answer_offer(id, answer, |id, error| {
+                    TuiAnswer::Relay(ApplicationEvent::OfferAnswered { id, error })
+                });
             }
             ApplicationTransition::WithdrawOffer(id) => {
                 let commands = context.access_commands();

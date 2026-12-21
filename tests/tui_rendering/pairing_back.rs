@@ -459,6 +459,7 @@ fn an_offer_held_stands_in_connect_until_answered_and_accepting_names_the_remote
         vec![held(
             "laptop",
             Some(OfferAcceptance {
+                redeeming: false,
                 name: "lapto2".to_owned(),
                 held_up: None,
                 network_sharing: None,
@@ -572,6 +573,7 @@ fn it_says_why_an_accepted_offer_has_not_formed_in_words_of_its_own() {
             vec![held(
                 "laptop",
                 Some(OfferAcceptance {
+                    redeeming: false,
                     name: "laptop".to_owned(),
                     held_up: Some(held_up),
                     network_sharing: None,
@@ -1037,6 +1039,7 @@ fn paused_reverse_offer_is_visible_and_cancellable_without_accepting_again() {
         vec![held(
             "desk",
             Some(OfferAcceptance {
+                redeeming: false,
                 name: "desk".into(),
                 network_sharing: None,
                 held_up: Some(OfferHeldUp::RedemptionFailed {
@@ -1057,7 +1060,9 @@ fn paused_reverse_offer_is_visible_and_cancellable_without_accepting_again() {
         press(&mut app, KeyCode::Char('x')),
         ApplicationTransition::AnswerOffer {
             id: OFFER,
-            answer: AnswerOfferRequest::Decline
+            answer: AnswerOfferRequest::Cancel {
+                expected: "desk".into()
+            }
         }
     );
 }

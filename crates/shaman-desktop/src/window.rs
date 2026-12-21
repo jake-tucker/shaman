@@ -911,6 +911,19 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 crate::update::applying_view(window, kit, &mut layer);
                 return rune_kit::root(root.child(canvas), layer);
             }
+            let root = if !window.overlay_open()
+                && let Some(id) = window.pending_offer_claim()
+            {
+                root.child(
+                    rune::el()
+                        .key(format!("offer-claim-{id}"))
+                        .a11y_hidden()
+                        .h(0.)
+                        .on_layout(move |w: &mut Window, _| w.claim_offer(id)),
+                )
+            } else {
+                root
+            };
             // A new marker gets a layout callback even if the viewport did not change.
             let root = if !window.overlay_open()
                 && let Some(id) = window.model.pending_login_claim()
