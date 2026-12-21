@@ -120,6 +120,8 @@ pub struct AccessFlow {
     pub offers: shaman_protocol::PairBackOffers,
     pub relays: Option<shaman_protocol::RelayListing>,
     pub editor: crate::remote_edit::Editor,
+    next_check: u64,
+    checks: Vec<Check>,
     pub entries: crate::relays::Entries,
     pub ready: bool,
     run: Option<uuid::Uuid>,
@@ -127,7 +129,47 @@ pub struct AccessFlow {
     remotes_received: bool,
 }
 
+#[derive(Clone, Debug)]
+struct Check {
+    id: u64,
+    name: String,
+    fingerprint: String,
+    ways: Vec<shaman_protocol::Way>,
+}
+
 impl AccessFlow {
+    pub fn checking(&self) -> impl Iterator<Item = &str> {
+        self.checks.iter().map(|c| c.name.as_str())
+    }
+
+    pub fn check_target(&self, id: u64) -> Option<&str> {
+        self.checks
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.name.as_str())
+    }
+
+    pub(crate) fn begin_check(&mut self, remote: &Remote) -> Option<u64> {
+        if self
+            .checks
+            .iter()
+            .any(|c| c.fingerprint == remote.fingerprint)
+        {
+            return None;
+        }
+        self.next_check = self.next_check.wrapping_add(1);
+        self.checks.push(Check {
+            id: self.next_check,
+            name: remote.name.clone(),
+            fingerprint: remote.fingerprint.clone(),
+            ways: remote.ways.clone(),
+        });
+        Some(self.next_check)
+    }
+    pub(crate) fn finish_check(&mut self, name: &str) {
+        self.checks.retain(|c| c.name != name);
+    }
+
     /// Return true when a new attachment invalidates private work. Empty
     /// lists count, but neither list from a previous attachment counts.
     pub(crate) fn hear(&mut self, event: &ManagedEvent) -> bool {
@@ -146,6 +188,7 @@ impl AccessFlow {
                 self.editor.close();
                 self.entries.reset();
                 *self = Self {
+                    next_check: self.next_check,
                     run: self.run,
                     editor: std::mem::take(&mut self.editor),
                     entries: std::mem::take(&mut self.entries),
@@ -155,6 +198,16 @@ impl AccessFlow {
             }
             ManagedEvent::Peers(_) => self.peers_received = true,
             ManagedEvent::Remotes(remotes) => {
+                self.checks.retain_mut(|check| {
+                    let Some(remote) = remotes
+                        .iter()
+                        .find(|r| r.fingerprint == check.fingerprint && r.ways == check.ways)
+                    else {
+                        return false;
+                    };
+                    check.name.clone_from(&remote.name);
+                    true
+                });
                 self.editor.observe(remotes);
                 self.entries.machines_changed(remotes);
                 self.remotes_received = true;

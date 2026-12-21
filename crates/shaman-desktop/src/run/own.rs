@@ -101,7 +101,6 @@ pub enum OwnAnswer {
     },
     RemoteConnectivityChecked {
         request_id: u64,
-        remote: String,
         result: Result<RemoteHealth, ProviderFailure>,
     },
     PassiveServingDiagnosticsRead {
@@ -310,11 +309,7 @@ pub(crate) fn carry_out(
                     shaman_client_runtime::access::check_connectivity(&administration, &remote)
                         .await
                         .map_err(failure);
-                let _ = answers.send(OwnAnswer::RemoteConnectivityChecked {
-                    request_id,
-                    remote,
-                    result,
-                });
+                let _ = answers.send(OwnAnswer::RemoteConnectivityChecked { request_id, result });
                 if let Ok(local_snapshot) = administration.local_connectivity_snapshot().await {
                     let connectivity = local_snapshot.remotes.clone();
                     let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {

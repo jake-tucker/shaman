@@ -6366,7 +6366,6 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
         &mut rt,
         OwnAnswer::RemoteConnectivityChecked {
             request_id: check_asks[0].0,
-            remote: "studio".to_owned(),
             result: Ok(RemoteHealth {
                 protocol_version: None,
                 status: RemoteStatus::Unavailable,
@@ -6408,7 +6407,6 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
         &mut rt,
         OwnAnswer::RemoteConnectivityChecked {
             request_id: second_check_asks[0].0,
-            remote: "studio".to_owned(),
             result: Ok(RemoteHealth {
                 protocol_version: None,
                 status: RemoteStatus::Unavailable,
@@ -6445,7 +6443,6 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
         &mut rt,
         OwnAnswer::RemoteConnectivityChecked {
             request_id: third_check_asks[0].0,
-            remote: "studio".to_owned(),
             result: Ok(RemoteHealth {
                 protocol_version: None,
                 status: RemoteStatus::Unavailable,
@@ -6621,6 +6618,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
                 attempts: vec![RemoteAttemptDetail {
                     label: "Trying direct HTTP/3".to_owned(),
                 }],
+                way_checks: Vec::new(),
                 last_check_age_ms: Some(12_000),
                 udp_suppressed: true,
                 diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
@@ -6663,6 +6661,22 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
     assert!(history.contains("UDP didn't answer"), "{history}");
     assert!(!history.contains("studio"), "{history}");
     assert!(!history.contains("192.168."), "{history}");
+}
+
+#[test]
+fn connection_details_ignore_a_reused_name() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-connection-details");
+    settled(&mut rt);
+    let key = super::serving::remote_part_key("studio", "connections");
+    assert_eq!(text_of(&rt, &key).matches("Unknown").count(), 2);
+    rt.update(|w, _| {
+        let mut replacement = w.model.remotes().named("studio").unwrap().clone();
+        let id = w.model.begin_connectivity_check(&replacement).unwrap();
+        replacement.fingerprint = "different-pin".into();
+        fixtures::remotes(w, vec![replacement]);
+        assert!(w.model.access_reading().check_target(id).is_none());
+    });
 }
 
 #[test]

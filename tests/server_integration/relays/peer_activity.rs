@@ -106,6 +106,18 @@ async fn paired_at_rest(channel: &str, timings: ServerTimings) -> (TestServer, T
         TestServer::with_timings(&format!("{channel}-workstation"), timings).await;
     workstation.serve().await;
     let laptop = peer_at_rest(&workstation, &format!("{channel}-laptop")).await;
+    // The first authenticated request can persist newly learned sharing
+    // support. Establish it before measuring ordinary last-seen updates.
+    let mut initial = hostile(&laptop, &workstation).await;
+    assert_eq!(initial.health().await.unwrap(), StatusCode::OK);
+    drop(initial);
+    timeout(PROGRESS_DEADLINE, async {
+        while workstation.its_peer().await.connected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial health connection closed");
     let last = PeerCapability::UsageRead;
     workstation.allow_its_peer(last).await;
     loop {

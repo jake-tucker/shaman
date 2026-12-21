@@ -4576,6 +4576,12 @@ async fn probe_remote(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if query.diagnostic {
+        return match state.serving.redeemer().check_connectivity(&name).await {
+            Ok(health) => Json(health).into_response(),
+            Err(error) => pairing_error_response(error),
+        };
+    }
     let demand = if query.wake {
         crate::wsl::WakeDemand::ExplicitUser
     } else {

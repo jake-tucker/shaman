@@ -498,6 +498,8 @@ fn peer_details_reveal_full_fingerprint_and_attributed_storage_claim_without_lis
     );
 
     // Expanding Details on a peer after an unsupported proof attempt preserves and labels the saved pairing.
+    crate::settings::tests::scroll_list_to(&mut rt, &part_key(&preserved_peer.id, "details"));
+    settled(&mut rt);
     press(&mut rt, &part_key(&preserved_peer.id, "details"));
     settled(&mut rt);
     assert_eq!(

@@ -1082,6 +1082,17 @@ impl NetworkReport {
     }
 }
 
+/// Outcome for a single offered way in the local diagnostic snapshot.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WayCheck {
+    Answered,
+    NoAnswer,
+    WrongIdentity,
+    Skipped,
+}
+
 /// Passive local connectivity observation snapshot for one paired remote,
 /// strictly separating the path carrying selected work, overlapping
 /// connections, validated backups, attempts in progress, check age, repeated
@@ -1110,6 +1121,9 @@ pub struct RemoteConnectivitySnapshot {
     /// `None` when not checked or after network/pairing/way changes expired it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check_age_ms: Option<u64>,
+    /// In the order of the reviewed offers. Expired together with the age.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub way_checks: Vec<WayCheck>,
     /// `true` when per-network/per-destination UDP suppression is active after
     /// consecutive UDP reachability failures with TCP working.
     #[serde(default)]
@@ -1173,11 +1187,8 @@ impl RemoteConnectivitySnapshot {
 
     /// Single source of truth for the clipboard/CLI redacted history text.
     pub fn effective_redacted_history_copy(&self) -> String {
-        if self.redacted_history_copy.is_empty() {
-            Self::format_redacted_history_copy(&self.history)
-        } else {
-            self.redacted_history_copy.clone()
-        }
+        // Clipboard output is always reconstructed from allowlisted fields.
+        Self::format_redacted_history_copy(&self.history)
     }
 
     /// Whether more than one active connection exists for this remote

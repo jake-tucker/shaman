@@ -2225,7 +2225,16 @@ impl RunLoop {
                 login_needed_at,
                 identity_problem,
             },
-            PairingResult::RemoteProbed { name, result } => {
+            PairingResult::RemoteProbed { id, result } => {
+                let Some(name) = self
+                    .application
+                    .client_model()
+                    .access_reading()
+                    .check_target(id)
+                    .map(str::to_owned)
+                else {
+                    return Ok(());
+                };
                 ApplicationEvent::RemoteProbed { name, result }
             }
             PairingResult::RemoteConnectivityUpdated(snapshots) => {

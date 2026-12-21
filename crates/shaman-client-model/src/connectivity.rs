@@ -1567,6 +1567,59 @@ pub struct PassiveRemoteDetails {
 /// Cost of maintaining a live standby, even for a settled session.
 pub const BACKUP_COST: &str = "Keeping a backup uses data and battery, including on cellular. The relay can see when it is active.";
 
+pub fn incoming_details(
+    peer_id: &str,
+    live: &[shaman_protocol::LiveConnectionRecord],
+    history: &[RedactedHistoryEntry],
+) -> String {
+    let mut lines = vec!["Incoming connections".to_owned()];
+    for connection in live
+        .iter()
+        .filter(|c| c.peer_id.as_deref() == Some(peer_id))
+    {
+        lines.push(format!(
+            "{} · {}",
+            connection.primary_label(),
+            connection.work_state.detail_label()
+        ));
+        if let Some((here, there)) = connection
+            .primary
+            .as_ref()
+            .and_then(|p| p.relay_leg_labels("Relay"))
+        {
+            lines.extend([here, there]);
+        }
+        lines.push(connection.backup_summary_label());
+    }
+    if lines.len() == 1 {
+        lines.push("No live connection observed".into());
+    }
+    lines.push("Recent history".into());
+    lines.extend(history.iter().map(RedactedHistoryEntry::format_line));
+    if history.is_empty() {
+        lines.push(PassiveRemoteDetails::empty_history_message().into());
+    }
+    lines.join("\n")
+}
+
+/// Each relay leg can change carrier independently.
+pub fn connection_label(connection: &ActiveConnectionDetail) -> String {
+    let mut label = connection.label();
+    if connection.path == ServingPathKind::RelayQuic {
+        if connection
+            .this_device_carrier
+            .and_then(|c| c.label())
+            .is_none()
+        {
+            label.push_str(" · This device: Unknown");
+        }
+        if connection.remote_carrier.and_then(|c| c.label()).is_none() {
+            label.push_str(" · Remote: Unknown");
+        }
+    }
+    label
+}
+
 impl PassiveRemoteDetails {
     pub fn validated_backup_label(&self) -> Option<String> {
         self.validated_backup
@@ -1581,7 +1634,20 @@ impl PassiveRemoteDetails {
         self.connections = obs.connections.clone();
         self.validated_backup = obs.validated_backup;
         self.attempts = obs.attempts.clone();
-        self.last_check_age = obs.last_check_age_ms.map(format_check_age);
+        self.last_check_age = obs.last_check_age_ms.map(|age| {
+            use shaman_protocol::WayCheck;
+            let mut summary = format_check_age(age);
+            for (index, check) in obs.way_checks.iter().enumerate() {
+                let outcome = match check {
+                    WayCheck::Answered => "Answered",
+                    WayCheck::NoAnswer => "No answer",
+                    WayCheck::WrongIdentity => "Different identity",
+                    WayCheck::Skipped => "Not attempted",
+                };
+                summary.push_str(&format!("\nWay {} · {outcome}", index + 1));
+            }
+            summary
+        });
         self.udp_suppressed = obs.udp_suppressed;
         self.diagnostic_note = obs.diagnostic_note();
         self.history = obs.history.clone();
@@ -2103,6 +2169,7 @@ mod tests {
             attempts: vec![RemoteAttemptDetail {
                 label: "Trying direct HTTP/3".to_owned(),
             }],
+            way_checks: Vec::new(),
             last_check_age_ms: Some(15_000),
             udp_suppressed: true,
             network_report: None,
@@ -2182,6 +2249,20 @@ mod tests {
         assert_eq!(access.network_read, ReceivedNetworkReadGrant::Paused);
         assert_eq!(access.network_read_status, "Network read: paused");
         assert!(access.paused);
+    }
+
+    #[test]
+    fn unknown_relay_legs_are_not_inferred_from_a_quic_path() {
+        let path = ActiveConnectionDetail {
+            path: ServingPathKind::RelayQuic,
+            connections: 1,
+            carrying_selected_work: true,
+            this_device_carrier: None,
+            remote_carrier: None,
+        };
+        let label = connection_label(&path);
+        assert_eq!(label.matches("Unknown").count(), 2);
+        assert!(!label.contains("WebSocket"));
     }
 
     #[test]
