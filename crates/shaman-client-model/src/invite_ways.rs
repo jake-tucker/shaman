@@ -18,6 +18,7 @@ pub enum Source {
     Network,
     Wsl,
     Relay(String),
+    Added(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +26,9 @@ pub struct Choices {
     pub network: bool,
     pending_listener: bool,
     pub mapping_changed: bool,
+    last_tcp: Option<u16>,
+    last_udp: Option<u16>,
+    pub extras: Extras,
     pub expanded: bool,
     pub wsl: bool,
     pub relays: BTreeSet<String>,
@@ -63,6 +67,12 @@ impl Choices {
             network: false,
             pending_listener: false,
             mapping_changed: false,
+            last_tcp: None,
+            last_udp: None,
+            extras: Extras {
+                names: Vec::new(),
+                manual: Vec::new(),
+            },
             expanded: false,
             wsl: false,
             relays: BTreeSet::new(),
@@ -80,6 +90,12 @@ impl Choices {
             network,
             pending_listener: false,
             mapping_changed: false,
+            last_tcp: None,
+            last_udp: None,
+            extras: Extras {
+                names: Vec::new(),
+                manual: Vec::new(),
+            },
             expanded: false,
             wsl: host && !network && relays.is_empty(),
             relays,
@@ -99,9 +115,25 @@ impl Choices {
             self.network = true;
         }
     }
+    pub(crate) fn observe_ports(&mut self, listener: &ListenerState, sources: &InviteSources) {
+        if let ListenerState::Open { address } = listener
+            && listener.reachable_by_others()
+        {
+            let tcp = address.port();
+            self.mapping_changed |= self.last_tcp.replace(tcp).is_some_and(|p| p != tcp);
+        }
+        if let Some(u) = sources.udp {
+            let udp = u.address.port();
+            self.mapping_changed |= self.last_udp.replace(udp).is_some_and(|p| p != udp);
+        }
+    }
+    pub fn includes_direct(&self) -> bool {
+        self.network || !self.extras.is_empty()
+    }
     pub fn toggle(&mut self, source: Source) {
         self.pending_listener = false;
         match source {
+            Source::Added(entry) => self.extras.remove(&entry),
             Source::Network => self.network = !self.network,
             Source::Wsl => self.wsl = !self.wsl,
             Source::Relay(a) => {
@@ -234,6 +266,25 @@ pub struct Extras {
     pub manual: Vec<shaman_protocol::ManualIpEndpoint>,
 }
 
+pub fn issued_details(invite: &shaman_protocol::IssuedInvite) -> String {
+    invite
+        .direct
+        .iter()
+        .map(|way| {
+            let origin = match way {
+                shaman_protocol::StagedDirectWay::Hostname(_) if way.is_manual() => {
+                    "Invite-only hostname"
+                }
+                shaman_protocol::StagedDirectWay::Hostname(_) => "Configured hostname",
+                shaman_protocol::StagedDirectWay::Ip(_) if way.is_manual() => "Manual address",
+                shaman_protocol::StagedDirectWay::Ip(_) => "Network address",
+            };
+            format!("{origin} · {way}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub const MAPPING_CHANGED: &str =
     "Local listener ports changed. External ports stay as entered. Check your router forwarding.";
 
@@ -242,6 +293,9 @@ pub fn port_details(
     sources: &InviteSources,
     explicit: Option<shaman_protocol::DirectPorts>,
 ) -> String {
+    if !listener.reachable_by_others() {
+        return "Listener unavailable · direct address suspended".into();
+    }
     let ListenerState::Open { address } = listener else {
         return "Listener closed · direct address suspended".into();
     };
@@ -261,7 +315,80 @@ pub fn port_details(
 
 pub const FORWARDING: &str = "Port forwarding · A bare hostname follows the listener. For external TCP use host:443, 192.0.2.1:443 or [2001:db8::1]:443. For UDP too, use host:443 (udp 8443). If local ports change, check your router forwarding. Shaman cannot verify it.";
 
+pub fn configured_details(name: &str, listener: &ListenerState, sources: &InviteSources) -> String {
+    let ports = shaman_protocol::HostnameSpec::parse(name)
+        .ok()
+        .and_then(|s| s.resolve_effective(None));
+    let mut detail = format!("{name} · {}", port_details(listener, sources, ports));
+    if ports.is_some() {
+        detail.push_str(" · Check router forwarding for these ports.");
+    }
+    detail
+}
+
+/// The terminal can constrain entry to one kind. The desktop accepts either.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectExtraKind {
+    Hostname,
+    ManualIp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectExtraPrompt {
+    pub original: Option<String>,
+    pub sharing: bool,
+    pub kind: DirectExtraKind,
+    pub buffer: String,
+}
+
 impl Extras {
+    /// Start an edit only for the address the reader selected.
+    pub fn review(
+        &self,
+        command: crate::commands::SemanticCommandId,
+        entry: &str,
+    ) -> Result<DirectExtraPrompt, String> {
+        use crate::commands::SemanticCommandId as Id;
+        let kind = if self.names.iter().any(|n| n.to_string() == entry) {
+            DirectExtraKind::Hostname
+        } else if self.manual.iter().any(|ip| ip.to_string() == entry) {
+            DirectExtraKind::ManualIp
+        } else {
+            return Err("Review the address again.".into());
+        };
+        let sharing = match command {
+            Id::ServeEditAddress => false,
+            Id::ServeShareHostname if kind == DirectExtraKind::Hostname => true,
+            _ => return Err("Only hostnames can be shared with all paired devices.".into()),
+        };
+        Ok(DirectExtraPrompt {
+            original: Some(entry.into()),
+            sharing,
+            kind,
+            buffer: entry.into(),
+        })
+    }
+    pub fn save_as(
+        &mut self,
+        original: Option<&str>,
+        input: &str,
+        kind: DirectExtraKind,
+    ) -> Result<(), String> {
+        use shaman_protocol::{HostnameSpec, ManualEndpoint, ManualIpEndpoint};
+        let endpoint = match kind {
+            DirectExtraKind::Hostname => HostnameSpec::parse(input).map(ManualEndpoint::Hostname),
+            DirectExtraKind::ManualIp => {
+                ManualIpEndpoint::parse(input, DirectAddressPolicy::STANDARD)
+                    .map(ManualEndpoint::Ip)
+            }
+        }
+        .map_err(|e| e.to_string())?;
+        self.save_parsed(original, endpoint)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.manual.is_empty()
+    }
     pub fn entries(&self) -> impl Iterator<Item = String> + '_ {
         self.names
             .iter()
@@ -272,11 +399,15 @@ impl Extras {
         self.names.retain(|x| x.to_string() != entry);
         self.manual.retain(|x| x.to_string() != entry);
     }
-    pub fn save(
+    pub fn save_endpoint(&mut self, original: Option<&str>, input: &str) -> Result<(), String> {
+        let endpoint = shaman_protocol::ManualEndpoint::parse(input, DirectAddressPolicy::STANDARD)
+            .map_err(|e| e.to_string())?;
+        self.save_parsed(original, endpoint)
+    }
+    fn save_parsed(
         &mut self,
         original: Option<&str>,
-        input: &str,
-        hostname: bool,
+        endpoint: shaman_protocol::ManualEndpoint,
     ) -> Result<(), String> {
         let mut next = self.clone();
         if let Some(old) = original {
@@ -290,10 +421,9 @@ impl Extras {
             manual_ips: next.manual,
             ..Default::default()
         };
-        if hostname {
-            draft.add_invite_only_hostname(input)?;
-        } else {
-            draft.add_manual_ip(input)?;
+        match endpoint {
+            shaman_protocol::ManualEndpoint::Hostname(spec) => draft.insert_hostname(spec)?,
+            shaman_protocol::ManualEndpoint::Ip(ip) => draft.insert_ip(ip)?,
         }
         self.names = draft.invite_only_hostnames;
         self.manual = draft.manual_ips;
@@ -430,6 +560,34 @@ impl ClientModel {
             },
         )
     }
+    pub fn invite_extras_mut(&mut self) -> Result<&mut Extras, String> {
+        if self.issuance.pending() {
+            return Err("Wait for invite creation to finish.".into());
+        }
+        self.invite_choices
+            .as_mut()
+            .map(|c| &mut c.extras)
+            .ok_or_else(|| "Review invite ways first.".into())
+    }
+    pub fn hear_invite_udp(&mut self, status: shaman_protocol::UdpBindStatus) {
+        if matches!(status, shaman_protocol::UdpBindStatus::Failed { .. }) {
+            self.invite_sources.udp = None;
+        }
+        self.invite_udp = status;
+    }
+    pub fn invite_udp_failure(&self) -> Option<String> {
+        if let shaman_protocol::UdpBindStatus::Failed {
+            requested_port,
+            reason,
+        } = &self.invite_udp
+            && self.serving_listener().reachable_by_others()
+            && self.invite_sources.udp.is_none()
+        {
+            let port = requested_port.map_or_else(String::new, |p| format!(" on port {p}"));
+            return Some(format!("TCP available · UDP unavailable{port} · {reason}"));
+        }
+        None
+    }
     pub fn invite_way_command(
         &mut self,
         command: crate::commands::SemanticCommandId,
@@ -443,7 +601,7 @@ impl ClientModel {
             {
                 self.begin_invite_ways()
             }
-            Id::SettingsRowOpen if source == Some(Source::Network) => {
+            Id::ServeNetworkDetails | Id::SettingsRowOpen if source == Some(Source::Network) => {
                 if let Some(c) = &mut self.invite_choices {
                     c.expanded = !c.expanded
                 }
@@ -458,11 +616,13 @@ impl ClientModel {
     }
     fn initial_choices(&self, held: &[Relay]) -> Choices {
         let (ips, names) = self.network_group();
-        Choices::enter(
+        let mut choices = Choices::enter(
             !ips.is_empty() || !names.is_empty(),
             self.invite_sources.wsl_port.is_some(),
             held,
-        )
+        );
+        choices.observe_ports(self.serving_listener(), &self.invite_sources);
+        choices
     }
     pub fn begin_invite_ways(&mut self) {
         self.invite_choices = Some(self.initial_choices(self.invite_relays()));
@@ -476,14 +636,16 @@ impl ClientModel {
             .is_standing()
             .then_some(self.access_reading.invite.serial);
         if let Some(saved) = &self.issuance.saved {
-            self.invite_choices = Some(saved.choices.clone());
+            let mut choices = saved.choices.clone();
+            choices.observe_ports(self.serving_listener(), &self.invite_sources);
+            self.invite_choices = Some(choices);
             self.issuance.grant = saved.grant.clone();
             self.issuance.sharing = saved.sharing;
             self.issuance.read_explicit = saved.read_explicit;
         }
     }
-    pub fn saved_invite_extras(&self) -> Option<&Extras> {
-        self.issuance.saved.as_ref().map(|s| &s.extras)
+    pub fn has_saved_invite_draft(&self) -> bool {
+        self.issuance.saved.is_some()
     }
     pub fn invite_ways(&self) -> Option<Review> {
         let c = self.invite_choices.as_ref()?;
@@ -517,7 +679,9 @@ impl ClientModel {
                     "addresses",
                     ips.iter()
                         .map(ToString::to_string)
-                        .chain(names.iter().cloned())
+                        .chain(names.iter().map(|n| {
+                            configured_details(n, self.serving_listener(), &self.invite_sources)
+                        }))
                         .collect::<Vec<_>>()
                         .join(", "),
                 );
@@ -575,8 +739,11 @@ impl ClientModel {
                 recovery,
             });
         }
-        let extras = &self.issuance.extras;
-        let added = extras.entries().next().is_some();
+        let extras = &c.extras;
+        let added = !extras.is_empty();
+        if let Some(reason) = self.invite_udp_failure() {
+            notice("udp-failed", reason);
+        }
         if c.mapping_changed && (added || c.network) {
             notice("mapping", MAPPING_CHANGED.into());
         }
@@ -734,7 +901,6 @@ struct SavedDraft {
     grant: GrantDraft,
     sharing: Option<bool>,
     read_explicit: bool,
-    extras: Extras,
 }
 
 #[derive(Clone, Debug)]
@@ -750,7 +916,6 @@ pub struct Issuance {
     saved: Option<SavedDraft>,
     reviewing: Option<u64>,
     attachment: Attachment,
-    pub extras: Extras,
     pub grant: GrantDraft,
     pub expanded: bool,
     pub sharing: Option<bool>,
@@ -765,7 +930,6 @@ pub struct Issuance {
 impl Default for Issuance {
     fn default() -> Self {
         Self {
-            extras: Extras::default(),
             grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
             expanded: false,
             sharing: None,
@@ -1017,21 +1181,6 @@ impl ClientModel {
                 .network_sharing
                 .filter(|_| request.network_sharing_explicit),
             read_explicit: request.network_read_explicit,
-            extras: Extras {
-                names: request
-                    .invite_only_hostnames
-                    .iter()
-                    .filter_map(|s| shaman_protocol::HostnameSpec::parse(s).ok())
-                    .collect(),
-                manual: request
-                    .manual_addresses
-                    .iter()
-                    .filter_map(|s| {
-                        shaman_protocol::ManualIpEndpoint::parse(s, DirectAddressPolicy::STANDARD)
-                            .ok()
-                    })
-                    .collect(),
-            },
         });
         self.issuance.pending = Some(Box::new(PendingInvite {
             id,
@@ -1157,6 +1306,7 @@ mod tests {
             let request = IssueInviteRequest::offering(vec![Way::Wsl { port: 123 }]);
             let id = uuid::Uuid::new_v4();
             let issued = IssuedInvite {
+                direct: vec![],
                 serial: 7,
                 expires_at: now + std::time::Duration::from_secs(60),
                 ways: request.ways.clone(),
@@ -1289,6 +1439,7 @@ mod tests {
         assert!(m.finish_issuance(
             id,
             Ok(IssuedInvite {
+                direct: vec![],
                 serial: 8,
                 ways: request.ways,
                 invite: "replacement".into(),
@@ -1315,6 +1466,48 @@ mod tests {
     }
 
     #[test]
+    fn replacement_restores_invite_addresses_and_rechecks_listener_ports() {
+        let mut m = model();
+        let now = SystemTime::UNIX_EPOCH;
+        let open = |port| ListenerState::Open {
+            address: format!("10.0.0.1:{port}").parse().unwrap(),
+        };
+        m.hear_serving_listener(open(7443));
+        m.begin_invite_ways();
+        let extras = m.invite_extras_mut().unwrap();
+        extras
+            .save_endpoint(None, "edge.example:443 (udp 444)")
+            .unwrap();
+        extras.save_endpoint(None, "[2001:db8::1]:443").unwrap();
+        let review = m.invite_ways().unwrap().request.unwrap();
+        let (id, _) = m.start_issuance(&review, now).unwrap();
+        assert!(m.finish_issuance(
+            id,
+            Ok(IssuedInvite {
+                direct: vec![],
+                serial: 1,
+                ways: vec![],
+                invite: "first".into(),
+                expires_at: now + std::time::Duration::from_secs(60),
+            })
+        ));
+        m.cancel_invite_ways();
+        m.hear_serving_listener(open(8443));
+        m.begin_invite_ways();
+        let replacement = m.invite_ways().unwrap();
+        assert!(
+            replacement
+                .notices
+                .iter()
+                .any(|n| n.text == MAPPING_CHANGED)
+        );
+        let request = replacement.request.unwrap();
+        assert_eq!(request.invite_only_hostnames, review.invite_only_hostnames);
+        assert_eq!(request.manual_addresses, review.manual_addresses);
+        assert_eq!(request.reviewed_network.unwrap().listener.port(), 8443);
+    }
+
+    #[test]
     fn changed_ways_and_failed_replacement_leave_the_original_copy_alone() {
         use crate::events::ManagedEvent;
         let mut m = model();
@@ -1326,6 +1519,7 @@ mod tests {
             .start_issuance(&m.invite_ways().unwrap().request.unwrap(), now)
             .unwrap();
         let issued = IssuedInvite {
+            direct: vec![],
             serial: 7,
             expires_at,
             ways: ways.clone(),
@@ -1380,6 +1574,7 @@ mod tests {
             .start_issuance(&review, SystemTime::UNIX_EPOCH)
             .unwrap();
         let issued = IssuedInvite {
+            direct: vec![],
             invite: "private-value".into(),
             serial: 1,
             expires_at,
@@ -1412,6 +1607,7 @@ mod tests {
         assert!(m.finish_issuance(
             id,
             Ok(IssuedInvite {
+                direct: vec![],
                 invite: "old".into(),
                 serial: 1,
                 expires_at: SystemTime::UNIX_EPOCH,
@@ -1446,11 +1642,10 @@ mod tests {
         };
         m.hear_serving_listener(listener(443));
         m.begin_invite_ways();
-        m.edit_issuance(|i| {
-            i.extras
-                .save(None, "edge.example:80 (udp 81)", true)
-                .unwrap()
-        });
+        m.invite_extras_mut()
+            .unwrap()
+            .save_endpoint(None, "edge.example:80 (udp 81)")
+            .unwrap();
         let external = shaman_protocol::DirectPorts::from_dual(80, 81).unwrap();
         assert!(
             port_details(m.serving_listener(), m.invite_sources(), Some(external))
@@ -1486,6 +1681,64 @@ mod tests {
     }
 
     #[test]
+    fn added_addresses_and_names_share_the_automatic_limits() {
+        let mut c = Choices::enter(true, false, &[]);
+        let listener = ListenerState::Open {
+            address: "10.0.0.1:443".parse().unwrap(),
+        };
+        let mut e = Extras::default();
+        for i in 1..=shaman_protocol::MAX_DIRECT_ADDRESSES {
+            e.save_endpoint(None, &format!("192.0.2.{i}:443")).unwrap();
+        }
+        assert!(e.save_endpoint(None, "192.0.2.100:443").is_err());
+        let sources = InviteSources {
+            addresses: vec!["10.0.0.1:443".parse().unwrap()],
+            ..Default::default()
+        };
+        assert!(c.request(&listener, &sources, &[], &[], &e).is_err());
+        c.network = false;
+        assert!(c.request(&listener, &sources, &[], &[], &e).is_ok());
+        c.network = true;
+        e = Extras::default();
+        for i in 0..shaman_protocol::MAX_DIRECT_HOSTNAMES {
+            e.save_endpoint(None, &format!("host{i}.test")).unwrap();
+        }
+        assert!(
+            c.request(&listener, &sources, &["persistent.test".into()], &[], &e)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn observed_ports_survive_gaps_and_ignore_initial_arrivals() {
+        let mut c = Choices::default();
+        let open = |port| ListenerState::Open {
+            address: format!("10.0.0.1:{port}").parse().unwrap(),
+        };
+        let udp = |port| InviteSources {
+            udp: Some(shaman_protocol::InviteUdp {
+                address: format!("10.0.0.1:{port}").parse().unwrap(),
+                dual_stack: false,
+            }),
+            ..Default::default()
+        };
+        c.observe_ports(&open(443), &udp(444));
+        c.observe_ports(&ListenerState::Off, &InviteSources::default());
+        c.observe_ports(&open(443), &udp(444));
+        assert!(!c.mapping_changed);
+        c.observe_ports(&ListenerState::Off, &InviteSources::default());
+        let mut changed = c.clone();
+        changed.observe_ports(&open(445), &udp(444));
+        assert!(changed.mapping_changed);
+        c.observe_ports(&open(443), &udp(445));
+        assert!(c.mapping_changed);
+        let local = ListenerState::Open {
+            address: "127.0.0.1:443".parse().unwrap(),
+        };
+        assert!(port_details(&local, &udp(444), None).contains("suspended"));
+    }
+
+    #[test]
     fn extras_round_trip_and_survive_listener_changes() {
         let mut e = Extras::default();
         for bad in [
@@ -1495,7 +1748,7 @@ mod tests {
             "host:80 (udp 65536)",
             "host:80 (udp 1) (udp 2)",
         ] {
-            assert!(e.save(None, bad, true).is_err(), "{bad}");
+            assert!(e.save_endpoint(None, bad).is_err(), "{bad}");
         }
         for bad in [
             "192.0.2.1",
@@ -1504,12 +1757,13 @@ mod tests {
             "[2001:db8::1]",
             "192.0.2.1:1 (udp 0)",
         ] {
-            assert!(e.save(None, bad, false).is_err(), "{bad}");
+            assert!(e.save_endpoint(None, bad).is_err(), "{bad}");
         }
-        e.save(None, "desk.example", true).unwrap();
-        e.save(None, "edge.example:443 (udp 443)", true).unwrap();
-        e.save(None, "[2001:db8::1]:443 (udp 444)", false).unwrap();
-        assert!(e.save(Some("desk.example"), "bad:0", true).is_err());
+        e.save_endpoint(None, "desk.example").unwrap();
+        e.save_endpoint(None, "edge.example:443 (udp 443)").unwrap();
+        e.save_endpoint(None, "[2001:db8::1]:443 (udp 444)")
+            .unwrap();
+        assert!(e.save_endpoint(Some("desk.example"), "bad:0").is_err());
         let c = Choices::default();
         let sources = InviteSources::default();
         for port in [1234, 5678] {
@@ -1530,10 +1784,11 @@ mod tests {
         );
         e.remove("desk.example");
         for i in 1..shaman_protocol::MAX_DIRECT_HOSTNAMES {
-            e.save(None, &format!("host{i}.example"), true).unwrap();
+            e.save_endpoint(None, &format!("host{i}.example")).unwrap();
         }
-        assert!(e.save(None, "overflow.example", true).is_err());
-        e.save(Some("host1.example"), "new.example", true).unwrap();
+        assert!(e.save_endpoint(None, "overflow.example").is_err());
+        e.save_endpoint(Some("host1.example"), "new.example")
+            .unwrap();
     }
     #[test]
     fn preparation_before_listener_never_adds_host_only_to_a_network_invite() {

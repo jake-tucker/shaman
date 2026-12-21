@@ -384,24 +384,7 @@ pub(super) enum ServeInputMode {
     Waiting,
 }
 
-/// Which one-invite direct extra the reader is adding in `/serve`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DirectExtraKind {
-    /// An invite-only direct hostname (`HOST` or `HOST:PORT`).
-    Hostname,
-    /// A manual direct IP endpoint (`IP:PORT` or `[IPv6]:PORT`).
-    ManualIp,
-}
-
-/// Inline prompt state for adding an invite-only hostname or manual IP
-/// endpoint in `/serve`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct DirectExtraPrompt {
-    original: Option<String>,
-    pub(super) sharing: bool,
-    pub(super) kind: DirectExtraKind,
-    pub(super) buffer: String,
-}
+pub(super) use shaman_client_model::invite_ways::{DirectExtraKind, DirectExtraPrompt};
 
 /// What stands in place of the overlay while the reader has the Invite shown
 /// as a QR code.
@@ -496,13 +479,6 @@ pub(super) enum CandidateKind {
 struct Choice {
     drawn: RefCell<Option<DrawnSources>>,
 
-    /// Explicit invite-only direct hostnames (`HOST` or `HOST:PORT`) added to
-    /// this invite in staged mode.
-    invite_only_hostnames: Vec<crate::protocol::HostnameSpec>,
-    /// Explicit manual direct IP endpoints (`IP:PORT` or `[IPV6]:PORT`) added
-    /// to this invite in staged mode.
-    manual_ips: Vec<crate::protocol::ManualIpEndpoint>,
-
     /// The row the keys are on, once they have moved.
     focus: Option<CandidateFocus>,
     /// Where among the ways the keys last stood, for them to stand by its
@@ -533,9 +509,6 @@ impl Default for Choice {
     fn default() -> Self {
         Self {
             drawn: RefCell::default(),
-
-            invite_only_hostnames: Vec::new(),
-            manual_ips: Vec::new(),
 
             focus: None,
             at: Cell::default(),
@@ -656,7 +629,24 @@ impl Choice {
                 }
                 if !configured_hostnames.is_empty() {
                     notes.push(ListNote {
-                        text: format!("configured hostnames: {}", configured_hostnames.join(", ")),
+                        text: if ways.selected.expanded {
+                            configured_hostnames
+                                .iter()
+                                .map(|name| {
+                                    invite_ways::configured_details(
+                                        name,
+                                        ways.listener,
+                                        ways.sources,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        } else {
+                            format!(
+                                "configured hostnames: {} · d ports",
+                                configured_hostnames.join(", ")
+                            )
+                        },
                         failed: false,
                     });
                 }
@@ -691,7 +681,7 @@ impl Choice {
             automatic.push(missing(Source::Network))
         }
         if staged_direct_ways {
-            for manual in &self.manual_ips {
+            for manual in &ways.selected.extras.manual {
                 automatic.push(CandidateWay {
                     kind: CandidateKind::StagedExtra {
                         kind: DirectExtraKind::ManualIp,
@@ -710,7 +700,7 @@ impl Choice {
                     }],
                 });
             }
-            for spec in &self.invite_only_hostnames {
+            for spec in &ways.selected.extras.names {
                 automatic.push(CandidateWay {
                     kind: CandidateKind::StagedExtra {
                         kind: DirectExtraKind::Hostname,
@@ -787,7 +777,7 @@ impl Choice {
         }
         if let Some(warning) = ways.selected.warning(
             ways.relays.held_relays(),
-            !self.manual_ips.is_empty() || !self.invite_only_hostnames.is_empty(),
+            !ways.selected.extras.manual.is_empty() || !ways.selected.extras.names.is_empty(),
         ) && let Some(row) = rows.iter_mut().find(|r| r.chosen)
         {
             row.notes.push(ListNote {
@@ -821,8 +811,8 @@ impl Choice {
             automatic_ips: self.live_addresses(ways),
             configured_hostnames,
             omit_automatic_direct: !ways.selected.network,
-            invite_only_hostnames: self.invite_only_hostnames.clone(),
-            manual_ips: self.manual_ips.clone(),
+            invite_only_hostnames: ways.selected.extras.names.clone(),
+            manual_ips: ways.selected.extras.manual.clone(),
             relays,
             wsl_port,
             wsl_choice: Some(ways.selected.wsl),
@@ -887,6 +877,7 @@ impl CandidateWay {
         match &self.kind {
             CandidateKind::AutomaticDirect { .. } => CandidateFocus::AutomaticDirect,
             CandidateKind::StagedExtra { label, .. } => CandidateFocus::StagedExtra(label.clone()),
+            CandidateKind::Unavailable(Source::Added(a)) => CandidateFocus::StagedExtra(a.clone()),
             CandidateKind::Unavailable(Source::Network) => CandidateFocus::AutomaticDirect,
             CandidateKind::Unavailable(Source::Relay(a)) => {
                 CandidateFocus::Way(Way::Relay(a.clone()))
@@ -945,7 +936,7 @@ impl CandidateWay {
                 match source {
                     Source::Network => "Network addresses",
                     Source::Wsl => "Windows and WSL",
-                    Source::Relay(a) => a,
+                    Source::Added(a) | Source::Relay(a) => a,
                 }
             ),
             CandidateKind::Way(way) => way.to_string(),
@@ -1434,25 +1425,21 @@ impl ServeOverlay {
         });
     }
 
-    pub(super) fn edit_direct_extra(&mut self, ways: ServeWays<'_>, sharing: bool) {
+    pub(super) fn edit_direct_extra(&mut self, ways: ServeWays<'_>, command: SemanticCommandId) {
         let ServeOverlayState::Choosing(choice) = &mut self.state else {
             return;
         };
         let rows = choice.candidates(ways, self.staged_direct_ways);
-        if let Some(CandidateKind::StagedExtra { kind, label }) =
+        if let Some(CandidateKind::StagedExtra { label, .. }) =
             rows.get(choice.focused(&rows)).map(|r| &r.kind)
         {
-            if sharing && *kind != DirectExtraKind::Hostname {
-                choice.error = Some("Only hostnames can be shared with all paired devices.".into());
-                return;
+            match ways.selected.extras.review(command, label) {
+                Ok(prompt) => {
+                    choice.error = None;
+                    choice.adding_extra = Some(prompt);
+                }
+                Err(error) => choice.error = Some(error),
             }
-            choice.error = None;
-            choice.adding_extra = Some(DirectExtraPrompt {
-                sharing,
-                kind: *kind,
-                buffer: label.clone(),
-                original: Some(label.clone()),
-            });
         }
     }
 
@@ -1502,6 +1489,7 @@ impl ServeOverlay {
     pub(super) fn confirm_direct_extra(
         &mut self,
         existing: &[String],
+        extras: &mut invite_ways::Extras,
     ) -> Option<shaman_protocol::SettingMutation> {
         let ServeOverlayState::Choosing(choice) = &mut self.state else {
             return None;
@@ -1529,56 +1517,14 @@ impl ServeOverlay {
                 }
             };
         }
-        let mut extras = invite_ways::Extras {
-            names: choice.invite_only_hostnames.clone(),
-            manual: choice.manual_ips.clone(),
-        };
-        match extras.save(
-            prompt.original.as_deref(),
-            &prompt.buffer,
-            prompt.kind == DirectExtraKind::Hostname,
-        ) {
+        match extras.save_as(prompt.original.as_deref(), &prompt.buffer, prompt.kind) {
             Ok(()) => {
-                choice.invite_only_hostnames = extras.names;
-                choice.manual_ips = extras.manual;
                 choice.adding_extra = None;
                 choice.error = None;
             }
             Err(e) => choice.error = Some(e),
         }
         None
-    }
-
-    /// Adds a validated invite-only hostname to the active staged `/serve`
-    /// choice.
-    pub(super) fn add_staged_invite_hostname(&mut self, raw: &str) -> Result<(), String> {
-        let ServeOverlayState::Choosing(choice) = &mut self.state else {
-            return Err("Open invite creation before adding a hostname.".to_owned());
-        };
-        let mut draft = StagedInviteDraft {
-            invite_only_hostnames: choice.invite_only_hostnames.clone(),
-            ..Default::default()
-        };
-        draft.add_invite_only_hostname(raw)?;
-        choice.invite_only_hostnames = draft.invite_only_hostnames;
-        choice.error = None;
-        Ok(())
-    }
-
-    /// Adds a validated manual IP endpoint to the active staged `/serve`
-    /// choice.
-    pub(super) fn add_staged_manual_ip(&mut self, raw: &str) -> Result<(), String> {
-        let ServeOverlayState::Choosing(choice) = &mut self.state else {
-            return Err("Open invite creation before adding a manual address.".to_owned());
-        };
-        let mut draft = StagedInviteDraft {
-            manual_ips: choice.manual_ips.clone(),
-            ..Default::default()
-        };
-        draft.add_manual_ip(raw)?;
-        choice.manual_ips = draft.manual_ips;
-        choice.error = None;
-        Ok(())
     }
 
     /// Returns the active [`StagedInviteDraft`] when `/serve` is choosing ways.
@@ -1651,15 +1597,13 @@ impl ServeOverlay {
 
     pub(super) fn restore_choices(&mut self, model: &ClientModel) {
         if let ServeOverlayState::Choosing(choice) = &mut self.state
-            && let Some(extras) = model.saved_invite_extras()
+            && model.has_saved_invite_draft()
         {
             let draft = model.issuance();
             choice.grant = draft.grant.clone();
             choice.network_sharing = draft.sharing.unwrap_or(true);
             choice.network_sharing_explicit = draft.sharing.is_some();
             choice.network_read_explicit = draft.read_explicit;
-            choice.invite_only_hostnames.clone_from(&extras.names);
-            choice.manual_ips.clone_from(&extras.manual);
         }
     }
 
@@ -2110,21 +2054,7 @@ impl ServeOverlay {
         choice.error = None;
         match &candidate.kind {
             CandidateKind::AutomaticDirect { .. } => Some(Source::Network),
-            CandidateKind::StagedExtra { kind, label } => {
-                match kind {
-                    DirectExtraKind::Hostname => {
-                        choice
-                            .invite_only_hostnames
-                            .retain(|spec| spec.to_string() != *label);
-                    }
-                    DirectExtraKind::ManualIp => {
-                        choice
-                            .manual_ips
-                            .retain(|manual| manual.to_string() != *label);
-                    }
-                }
-                None
-            }
+            CandidateKind::StagedExtra { label, .. } => Some(Source::Added(label.clone())),
             CandidateKind::Way(Way::Wsl { .. }) => Some(Source::Wsl),
             CandidateKind::Unavailable(source) => Some(source.clone()),
             CandidateKind::Way(Way::Relay(a)) => Some(Source::Relay(a.clone())),
@@ -2203,9 +2133,7 @@ impl ServeOverlay {
         if choice.drawn.borrow().as_ref().is_some_and(|last| {
             (ways.selected.network
                 && (last.addresses != observed.addresses || last.names != observed.names))
-                || ((ways.selected.network
-                    || !choice.invite_only_hostnames.is_empty()
-                    || !choice.manual_ips.is_empty())
+                || (ways.selected.includes_direct()
                     && (last.listener != observed.listener || last.udp != observed.udp))
                 || (ways.selected.wsl && last.host != observed.host)
                 || ways
@@ -2218,17 +2146,17 @@ impl ServeOverlay {
                 Some("The selected ways changed. Review them before creating the invite.".into());
             return None;
         }
-        let mut extras = invite_ways::Extras::default();
-        if self.staged_direct_ways {
-            extras.names.clone_from(&choice.invite_only_hostnames);
-            extras.manual.clone_from(&choice.manual_ips);
-        }
+        let extras = if self.staged_direct_ways {
+            &ways.selected.extras
+        } else {
+            &Choices::empty().extras
+        };
         let offer = match ways.selected.request(
             ways.listener,
             ways.sources,
             ways.configured_hostnames,
             ways.relays.held_relays(),
-            &extras,
+            extras,
         ) {
             Ok(request) => request,
             Err(reason) => {
@@ -2740,21 +2668,34 @@ mod tests {
         let mut overlay = ServeOverlay::default();
         let req = overlay.begin_invite(false);
         overlay.choose(req, None);
-        overlay
-            .add_staged_invite_hostname("edge.example:443")
+        let mut draft = Choices::default();
+        draft
+            .extras
+            .save_endpoint(None, "edge.example:443")
             .unwrap();
-        overlay.edit_direct_extra(ways, false);
+        overlay.edit_direct_extra(ways.selecting(&draft), SemanticCommandId::ServeEditAddress);
         overlay.insert_direct_extra(" (udp 444)");
-        assert!(overlay.confirm_direct_extra(&[]).is_none());
-        overlay.edit_direct_extra(ways, true);
+        assert!(
+            overlay
+                .confirm_direct_extra(&[], &mut draft.extras)
+                .is_none()
+        );
+        overlay.edit_direct_extra(
+            ways.selecting(&draft),
+            SemanticCommandId::ServeShareHostname,
+        );
         overlay.cancel_direct_extra();
-        overlay.edit_direct_extra(ways, true);
+        overlay.edit_direct_extra(
+            ways.selecting(&draft),
+            SemanticCommandId::ServeShareHostname,
+        );
         assert_eq!(
-            overlay.confirm_direct_extra(&[]),
+            overlay.confirm_direct_extra(&[], &mut draft.extras),
             Some(shaman_protocol::SettingMutation::ServingHostnames {
                 value: Some(vec!["edge.example:443 (udp 444)".into()])
             })
         );
+        let ways = ways.selecting(&draft);
         assert_eq!(
             overlay
                 .staged_draft(ways)
@@ -2811,10 +2752,16 @@ mod tests {
         // Phase 1 direct ways are enabled by default in `/serve`: configured
         // hostnames, invite-only hostnames, and manual IP endpoints flow into
         // both the `StagedInviteDraft` and live `IssueInviteRequest` (#1177).
-        overlay
-            .add_staged_invite_hostname("edge.example:443")
+        let mut selection = selection.clone();
+        selection
+            .extras
+            .save_endpoint(None, "edge.example:443")
             .unwrap();
-        overlay.add_staged_manual_ip("198.51.100.10:8443").unwrap();
+        selection
+            .extras
+            .save_endpoint(None, "198.51.100.10:8443")
+            .unwrap();
+        let ways = ways.selecting(&selection);
         let draft = overlay.staged_draft(ways).unwrap();
         let offered = draft.materialize_ways().unwrap();
         assert!(

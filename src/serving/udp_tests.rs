@@ -211,6 +211,7 @@ async fn explicit_serving_udp_port_failure_keeps_tcp_open_with_no_alternate_and_
             listener: true,
             port: 0,
             udp_port: ServingUdpPort::Fixed(blocked_port),
+            hostnames: vec!["dual.example:443 (udp 444)".into()],
             bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             ..ServingSettings::default()
         })
@@ -249,12 +250,14 @@ async fn explicit_serving_udp_port_failure_keeps_tcp_open_with_no_alternate_and_
     // is NEVER advertised!
     serving.set_advertise_direct_quic(true);
     assert!(serving.advertised_udp_listener().is_none());
+    let mut request =
+        IssueInviteRequest::offering(vec![shaman_protocol::Way::Direct(tcp_addr)]).granting(
+            PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask),
+        );
+    request.configured_hostnames = vec!["dual.example:443 (udp 444)".into()];
+    request.manual_addresses = vec!["198.51.100.77:443 (udp 444)".into()];
     let issued = serving
-        .issue_invite(
-            IssueInviteRequest::offering(vec![shaman_protocol::Way::Direct(tcp_addr)]).granting(
-                PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask),
-            ),
-        )
+        .issue_invite(request)
         .await
         .unwrap_or_else(|e| panic!("issue_invite failed: {}", e.message));
     let parsed = parse_invite(&issued.invite)
@@ -267,6 +270,22 @@ async fn explicit_serving_udp_port_failure_keeps_tcp_open_with_no_alternate_and_
         "explicit UDP bind failure must advertise zero QUIC ports"
     );
 
+    assert_eq!(
+        serving.configured_hostnames.borrow()[0].to_string(),
+        "dual.example:443 (udp 444)"
+    );
+    assert!(
+        issued
+            .direct
+            .iter()
+            .any(|d| d.to_string() == "dual.example:443")
+    );
+    assert!(
+        issued
+            .direct
+            .iter()
+            .any(|d| d.to_string() == "198.51.100.77:443")
+    );
     // Release the occupied port and rebind UDP ONLY (TCP keeps the same port!).
     drop(blocker);
     serving

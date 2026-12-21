@@ -433,6 +433,7 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: INVITE.into(),
                 serial: 1,
@@ -835,6 +836,7 @@ fn a_late_invite_is_retained_privately_and_blocks_a_second_submission() {
         .handle_event(ApplicationEvent::InviteIssued {
             request: earlier,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v1-superseded".into(),
                 serial: 1,
@@ -2925,6 +2927,7 @@ fn a_adds_a_relay_only_from_the_picker() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: INVITE.into(),
                 serial: 1,

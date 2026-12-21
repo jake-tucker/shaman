@@ -252,6 +252,7 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                direct: vec![],
                 expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v1-example".into(),
                 serial: 1,

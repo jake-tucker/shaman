@@ -6996,6 +6996,118 @@ fn serving_scenes_distinguish_an_accepted_start_from_a_partial_start() {
 }
 
 #[test]
+fn invite_address_validation_rebinding_and_cancel_are_accessible() {
+    for platform in Platform::ALL {
+        let mut rt = Opening::new().open().rt;
+        let mut replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-address-error");
+        rt.update(|w, _| {
+            w.platform = platform;
+            w.model
+                .hear_invite_udp(shaman_protocol::UdpBindStatus::Failed {
+                    requested_port: Some(444),
+                    reason: "address in use".into(),
+                });
+        });
+        settled(&mut rt);
+        let check = |rt: &Runtime<Window>, key: &str, role: &str, label: &str| {
+            let e = element(rt, key);
+            assert_eq!(e.role, role, "{key}");
+            assert_eq!(e.label.as_deref(), Some(label), "{key}");
+        };
+        check(&rt, "invite-address", "textbox", "Address for this invite");
+        check(
+            &rt,
+            "invite-address-cancel",
+            "button",
+            "Cancel address edit",
+        );
+        check(
+            &rt,
+            "invite-way-note-mapping",
+            "status",
+            shaman_client_model::invite_ways::MAPPING_CHANGED,
+        );
+        check(
+            &rt,
+            "invite-way-note-udp-failed",
+            "status",
+            "TCP available · UDP unavailable on port 444 · address in use",
+        );
+        for input in ["host:0", "example.org (udp 80)"] {
+            rt.update(|w, _| sync_edit(w.settings.list_input_mut("invite-address"), input));
+            settled(&mut rt);
+            scroll_list_to(&mut rt, "invite-address-save");
+            press(&mut rt, "invite-address-save");
+            settled(&mut rt);
+            check(
+                &rt,
+                "invite-address-error",
+                "alert",
+                &shaman_protocol::EndpointParseError::InvalidPort.to_string(),
+            );
+        }
+        scroll_list_to(&mut rt, "invite-address-cancel");
+        press(&mut rt, "invite-address-cancel");
+        settled(&mut rt);
+        assert!(find(&rt, "invite-address-error").is_none());
+        assert!(
+            rt.state
+                .settings
+                .list_input("invite-address")
+                .text
+                .is_empty()
+        );
+        let key = "invite-edit-edge.example:443 (udp 444)";
+        scroll_list_to(&mut rt, key);
+        press(&mut rt, key);
+        rt.update(|w, _| {
+            sync_edit(
+                w.settings.list_input_mut("invite-address"),
+                "new.example:444",
+            )
+        });
+        settled(&mut rt);
+        scroll_list_to(&mut rt, "invite-address-save");
+        press(&mut rt, "invite-address-save");
+        settled(&mut rt);
+        let extras = &rt.state.model.invite_choices().unwrap().extras;
+        assert_eq!(extras.names[0].to_string(), "new.example:444");
+        assert_eq!(extras.manual.len(), 2);
+        for ip in ["198.51.100.10:8443", "[2001:db8::1]:443 (udp 443)"] {
+            let key = format!("invite-details-{ip}");
+            let e = element(&rt, &key);
+            assert_eq!(e.role, "status");
+            assert!(e.label.as_deref().unwrap().contains("UDP unavailable"));
+        }
+        rt.update(|w, _| {
+            let extras = w.model.invite_extras_mut().unwrap();
+            for i in 1..=shaman_protocol::MAX_DIRECT_ADDRESSES - 2 {
+                extras
+                    .save_endpoint(None, &format!("192.0.2.{i}:443"))
+                    .unwrap();
+            }
+            sync_edit(
+                w.settings.list_input_mut("invite-address"),
+                "192.0.2.99:443",
+            );
+        });
+        settled(&mut rt);
+        scroll_list_to(&mut rt, "invite-address-save");
+        press(&mut rt, "invite-address-save");
+        settled(&mut rt);
+        check(
+            &rt,
+            "invite-address-error",
+            "alert",
+            "Add at most 64 entries of this kind.",
+        );
+        assert!(setting_mutations(&mut replies).is_empty());
+    }
+}
+
+#[test]
 fn address_edit_and_share_require_separate_confirmation() {
     for platform in Platform::ALL {
         let mut rt = Opening::new().open().rt;
@@ -7013,7 +7125,7 @@ fn address_edit_and_share_require_separate_confirmation() {
         for (key, label) in [
             ("invite-address-save", "Add address"),
             (
-                "invite-Edit-edge.example:443 (udp 444)",
+                "invite-edit-edge.example:443 (udp 444)",
                 "Edit edge.example:443 (udp 444)",
             ),
             ("invite-address-save", "Save address"),
@@ -7034,10 +7146,24 @@ fn address_edit_and_share_require_separate_confirmation() {
             rt.state.settings.list_input("serving.hostnames").text,
             "edge.example:443 (udp 444)"
         );
-        let key = "invite-Remove-edge.example:443 (udp 444)";
+        let key = "invite-remove-edge.example:443 (udp 444)";
+        let remove = element(&rt, key);
+        assert_eq!(remove.role, "button");
+        assert_eq!(
+            remove.label.as_deref(),
+            Some("Remove edge.example:443 (udp 444)")
+        );
         scroll_list_to(&mut rt, key);
         press(&mut rt, key);
-        assert!(rt.state.model.issuance().extras.names.is_empty());
+        assert!(
+            rt.state
+                .model
+                .invite_choices()
+                .unwrap()
+                .extras
+                .names
+                .is_empty()
+        );
     }
 }
 
@@ -7287,6 +7413,7 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
             OwnAnswer::InviteIssued(
                 id,
                 Ok(IssuedInvite {
+                    direct: vec![],
                     serial: 7,
                     invite: secret.clone().into(),
                     ways: request.ways,
@@ -7416,6 +7543,7 @@ fn an_invite_refusal_preserves_the_review_and_a_late_success_survives_closing_se
             OwnAnswer::InviteIssued(
                 id,
                 Ok(IssuedInvite {
+                    direct: vec![],
                     serial: 1,
                     invite: "private".into(),
                     ways: review.ways,

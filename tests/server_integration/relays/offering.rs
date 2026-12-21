@@ -225,6 +225,62 @@ async fn a_pairing_formed_directly_gains_a_relay_way_and_is_reached_through_it_o
     paired.shutdown().await;
 }
 
+#[tokio::test]
+async fn closing_the_listener_suspends_invite_only_dual_ports_without_unpairing() {
+    use shaman::protocol::{IssueInviteRequest, PeerGrantPreset};
+    let relay = TestRelay::start().await;
+    let workstation = TestServer::start("invite-ports-studio").await;
+    let laptop = TestServer::start("invite-ports-desk").await;
+    workstation.serve().await;
+    let address = workstation.serving_address();
+    let mut request = IssueInviteRequest::offering(vec![]).granting(PeerGrantPreset::Full.grant());
+    request
+        .manual_addresses
+        .push(format!("{address} (udp 8444)"));
+    request
+        .invite_only_hostnames
+        .push("edge.invalid:443 (udp 444)".into());
+    let issued = workstation.client.issue_invite(request).await.unwrap();
+    assert_eq!(issued.direct.len(), 2);
+    assert!(
+        issued
+            .direct
+            .iter()
+            .all(|d| d.is_manual() && d.ports().has_udp())
+    );
+    laptop.redeem_as(issued.invite, REMOTE).await.unwrap();
+    workstation.log_in(&relay, "583231", "octocat").await;
+    laptop.log_in(&relay, "583231", "octocat").await;
+    let mut catalog = laptop
+        .client
+        .outlook(Outlook::Remote(REMOTE.into()))
+        .subscribe_catalog();
+    assert!(matches!(
+        next_catalog_event(&mut catalog).await,
+        Some(ManagedEvent::SessionCatalogReconciled(_))
+    ));
+    workstation.serve_through(&relay, true).await;
+    let relayed = Way::Relay(relay.address());
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let ways = laptop.remote_ways().await;
+            if ways.contains(&relayed) {
+                assert!(ways.contains(&Way::Direct(address)));
+                assert!(ways.iter().any(|w| matches!(w, Way::Hostname { .. })));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    workstation.listen(false).await.unwrap();
+    laptop.wait_for_remote_ways(&[relayed]).await;
+    drop(catalog);
+    laptop.shutdown().await;
+    workstation.shutdown().await;
+}
+
 /// A laptop paired with a workstation by its listener alone, and carried
 /// directly, loses that connection as the workstation's listener is turned
 /// off, and is carried on its own through the Relay it learned the

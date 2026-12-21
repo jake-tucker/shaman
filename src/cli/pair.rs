@@ -1116,6 +1116,7 @@ mod tests {
                 Ok(InviteOfferAnswer::Issued(Box::new(
                     crate::protocol::OfferedInvite {
                         issued: IssuedInvite {
+                            direct: vec![],
                             expires_at: std::time::SystemTime::now()
                                 + std::time::Duration::from_secs(600),
                             invite: InviteText("shaman-v2-SYNTHETICINVITE".to_owned()),

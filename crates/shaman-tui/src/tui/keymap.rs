@@ -805,6 +805,9 @@ pub(super) fn command_for_serve_overlay_event(
             }
             moved.or_else(of_the_key).or(match pressed {
                 (KeyCode::Char(' '), KeyModifiers::NONE) => action.map(WayAction::command),
+                (KeyCode::Char('d'), KeyModifiers::NONE) => {
+                    Some(SemanticCommandId::ServeNetworkDetails)
+                }
                 (KeyCode::Char('p'), KeyModifiers::NONE)
                     if action == Some(WayAction::RemoveExtra) =>
                 {

@@ -249,6 +249,7 @@ pub struct ClientModel {
     /// How this machine's own Server's Serving TCP listener stands, as its
     /// lifecycle stream last said.
     serving_listener: shaman_protocol::ListenerState,
+    invite_udp: shaman_protocol::UdpBindStatus,
     invite_sources: shaman_protocol::InviteSources,
     issuance: invite_ways::Issuance,
     invite_choices: Option<crate::invite_ways::Choices>,
@@ -378,6 +379,7 @@ impl ClientModel {
             replacement_sequence: 0,
             identity_standing: None,
             serving_listener: shaman_protocol::ListenerState::Off,
+            invite_udp: Default::default(),
             invite_sources: Default::default(),
             issuance: Default::default(),
             invite_choices: None,
@@ -1691,13 +1693,7 @@ impl ClientModel {
 
     pub(crate) fn hear_serving_listener(&mut self, state: shaman_protocol::ListenerState) {
         if let Some(c) = &mut self.invite_choices {
-            if let (
-                shaman_protocol::ListenerState::Open { address: a },
-                shaman_protocol::ListenerState::Open { address: b },
-            ) = (&self.serving_listener, &state)
-            {
-                c.mapping_changed |= a.port() != b.port();
-            }
+            c.observe_ports(&state, &self.invite_sources);
             c.listener_observed(state.reachable_by_others());
         }
         self.serving_listener = state;
@@ -1714,8 +1710,7 @@ impl ClientModel {
         addresses: shaman_protocol::InviteSources,
     ) {
         if let Some(c) = &mut self.invite_choices {
-            c.mapping_changed |= self.invite_sources.udp.map(|u| u.address.port())
-                != addresses.udp.map(|u| u.address.port());
+            c.observe_ports(&self.serving_listener, &addresses);
         }
         self.invite_sources = addresses;
     }

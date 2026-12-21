@@ -957,6 +957,9 @@ impl StagedInviteDraft {
     /// Parses and adds an invite-only direct hostname (`HOST` or `HOST:PORT`).
     pub fn add_invite_only_hostname(&mut self, raw: &str) -> Result<(), String> {
         let spec = HostnameSpec::parse(raw).map_err(|err| err.to_string())?;
+        self.insert_hostname(spec)
+    }
+    pub(crate) fn insert_hostname(&mut self, spec: HostnameSpec) -> Result<(), String> {
         if self
             .invite_only_hostnames
             .iter()
@@ -978,6 +981,9 @@ impl StagedInviteDraft {
     pub fn add_manual_ip(&mut self, raw: &str) -> Result<(), String> {
         let ep = ManualIpEndpoint::parse(raw, DirectAddressPolicy::STANDARD)
             .map_err(|err| err.to_string())?;
+        self.insert_ip(ep)
+    }
+    pub(crate) fn insert_ip(&mut self, ep: ManualIpEndpoint) -> Result<(), String> {
         if self
             .manual_ips
             .iter()
