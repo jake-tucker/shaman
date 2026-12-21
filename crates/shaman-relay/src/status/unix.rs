@@ -26,8 +26,27 @@ fn path(database: &Path) -> PathBuf {
     }
 }
 
+// Tokio also asks for the peer PID on macOS. That lookup fails with
+// ENOTCONN once the writer closes, even with its reply still buffered.
+// The kernel retains the effective IDs we need on the connected socket.
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let (mut user, mut group) = (0, 0);
+    // SAFETY: the borrowed stream keeps the fd open and both outputs are valid.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut user, &mut group) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(user)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    Ok(stream.peer_cred()?.uid())
+}
+
 fn authorize(stream: UnixStream, expected: u32) -> io::Result<UnixStream> {
-    if stream.peer_cred()?.uid() != expected {
+    if peer_uid(&stream)? != expected {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(stream)
@@ -78,10 +97,13 @@ async fn status_requires_the_same_user_even_with_an_open_socket() {
     let key = dir.path().join("relay.db");
     let mut listener = Listener::bind(&key).unwrap();
     assert_eq!(fs::metadata(&listener.path).unwrap().mode() & 0o777, 0o600);
-    let _client = connect(&key).await.unwrap();
+    let client = connect(&key).await.unwrap();
     let stream = listener.accept().await.unwrap();
     assert_eq!(
         authorize(stream, uid().wrapping_add(1)).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
+    // The relay can finish its entire response before the status reader
+    // gets scheduled to check the peer's credentials.
+    authorize(client, uid()).unwrap();
 }
