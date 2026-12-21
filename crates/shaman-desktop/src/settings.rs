@@ -2657,6 +2657,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     || key.starts_with(peers::KEY_PREFIX)
                     || key.starts_with(identity::KEY_PREFIX)
                     || key.starts_with("invite-")
+                    || key.starts_with("interactive-")
                     || key == serving::STOP_KEY
                     || key == serving::RETRY_KEY
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)

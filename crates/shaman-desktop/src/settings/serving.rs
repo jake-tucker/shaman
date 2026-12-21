@@ -2011,6 +2011,7 @@ impl Window {
     }
     pub(crate) fn poll_invite(&mut self, tx: &mut Tx) -> bool {
         self.reconcile_interactive();
+        let exchange_changed = self.poll_exchange(tx);
         let now = self.invite_now();
         let second = if self.settings.open
             && self.settings.group == shaman_protocol::settings::SettingGroup::RemoteAccess
@@ -2042,7 +2043,7 @@ impl Window {
             self.settings.serving.forget_invite_qr();
         }
         let previous = std::mem::replace(&mut self.settings.serving.invite_second, second);
-        previous != second
+        exchange_changed || previous != second
     }
     pub(super) fn edit_invite_grant(
         &mut self,
@@ -2055,6 +2056,16 @@ impl Window {
     }
     fn issue_invite_action(&mut self, action: InviteAction, tx: &mut Tx) {
         let now = self.invite_now();
+        if matches!(action, InviteAction::Review(_) | InviteAction::Cancel(_))
+            && self.interactive.as_ref().is_some_and(|a| a.uncertain())
+        {
+            self.end_interactive();
+            if matches!(action, InviteAction::Review(_)) && self.model.invite_choices().is_none() {
+                self.serving_command(Id::ServeIssueInvite, tx);
+                tx.focus_when_shown("invite-ways", true);
+                return;
+            }
+        }
         let model = &mut self.model;
         match (action.command(), action) {
             (Id::ServeConfirm, InviteAction::Create(review)) => {
@@ -2260,6 +2271,27 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
     if let Some(invite) = model.private_invite(now) {
         card = card.child(invite_note("invite-time", lifetime(invite, now), kit));
         card = crate::interactive::controls(window, kit, card, Some(invite.serial));
+        if window
+            .interactive
+            .as_ref()
+            .is_some_and(|a| a.serial == Some(invite.serial) && a.uncertain())
+        {
+            return card
+                .child(invite_button(
+                    kit,
+                    "interactive-replace",
+                    "Create replacement",
+                    InviteAction::Review(Some(invite.serial)),
+                    false,
+                ))
+                .child(invite_button(
+                    kit,
+                    "invite-cancel",
+                    "Cancel invite…",
+                    InviteAction::Cancel(invite.serial),
+                    false,
+                ));
+        }
         if window
             .interactive
             .as_ref()
