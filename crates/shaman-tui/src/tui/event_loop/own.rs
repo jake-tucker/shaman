@@ -332,9 +332,7 @@ impl Client for TuiClient {
     }
 
     fn open_link(&mut self, target: &str) {
-        if let Err(error) = super::super::hyperlink::open(target) {
-            tracing::warn!("could not open hyperlink: {error}");
-        }
+        super::super::hyperlink::open(target, || {});
     }
 
     fn drawable(at: &ThumbnailAsk, bytes: Vec<u8>) -> Result<crate::tui::Thumbnail> {
@@ -383,6 +381,12 @@ impl TuiClient {
             );
         };
         match transition {
+            ApplicationTransition::OpenRelayBrowser { target, attempt } => {
+                let answers = relays();
+                super::super::hyperlink::open(&target, move || {
+                    let _ = answers.send(ApplicationEvent::RelayBrowserFailed(attempt));
+                });
+            }
             ApplicationTransition::SubmitQuestionnaire {
                 session,
                 id,

@@ -315,6 +315,14 @@ pub struct RelayMachine {
     pub remote: Option<String>,
 }
 
+/// The listing on which a client chose a login action.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelayLoginReview {
+    pub instance: Uuid,
+    pub revision: u64,
+}
+
 /// A login asked for at a Relay. Whatever is asked, one under way there is left
 /// to go on and answered, so no Client's asking ever ends another's. `afresh`
 /// asks for one where a Login stands, as a reader does who would stand under
@@ -324,7 +332,7 @@ pub struct RelayMachine {
 pub struct RelayLoginRequest {
     pub afresh: bool,
     /// The run and revision seen when choosing a login action in a client.
-    pub reviewed: Option<(Uuid, u64)>,
+    pub reviewed: Option<RelayLoginReview>,
 }
 
 /// Where logging in at a Relay got to, as [`RelayLoginRequest`] asked: the Server
@@ -404,6 +412,13 @@ impl RelayReview {
     }
 }
 impl RelayListing {
+    pub fn login_review(&self) -> RelayLoginReview {
+        RelayLoginReview {
+            instance: self.instance,
+            revision: self.revision,
+        }
+    }
+
     pub fn review(&self) -> RelayReview {
         RelayReview {
             instance: self.instance,

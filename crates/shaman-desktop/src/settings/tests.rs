@@ -3212,6 +3212,26 @@ fn expired_renewal_preserves_the_working_account_and_offers_no_automatic_retry()
 }
 
 #[test]
+fn unreachable_relay_has_no_renewal_button() {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-relays");
+    let mut listing = rt.state.model.access_reading().relays.clone().unwrap();
+    listing.revision += 1;
+    listing.relays[0].state = shaman_protocol::RelayState::Unreachable;
+    land(&mut rt, server(ManagedEvent::Relays(listing)));
+    settled(&mut rt);
+    assert!(find(&rt, "relay-login-https://relay.example").is_none());
+    assert!(find(&rt, "relay-login-https://west.example").is_some());
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::RelayEntries(_))))
+    );
+}
+
+#[test]
 fn a_login_started_elsewhere_needs_a_press_and_settlement_retires_late_replies() {
     use shaman_client_model::relays::{Answer, LoginAnswer, Operation, Outcome};
     use shaman_protocol::{

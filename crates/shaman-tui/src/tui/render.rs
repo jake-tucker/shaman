@@ -1014,11 +1014,16 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         };
         let lines = match step {
             LoginStep::Waiting(login) => relay_login_lines(
+                state
+                    .model
+                    .access_reading()
+                    .entries
+                    .browser_failed(login.attempt),
                 relay,
                 login,
                 Some(&format!(
                     "{CONTEXT}. {}",
-                    shaman_client_model::relays::APPROVAL
+                    shaman_client_model::relays::LOGIN_CAUTION
                 )),
                 content_width,
                 theme,
@@ -2122,6 +2127,11 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         ));
     } else if let Some((address, login)) = overlay.login_display() {
         lines.extend(relay_login_lines(
+            state
+                .model
+                .access_reading()
+                .entries
+                .browser_failed(login.attempt),
             address,
             login,
             overlay
@@ -2292,6 +2302,7 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
 /// the code they enter there, each copyable, beneath what the login is for
 /// where `context` says.
 fn relay_login_lines(
+    browser_failed: bool,
     address: &str,
     login: &crate::protocol::RelayLogin,
     context: Option<&str>,
@@ -2322,6 +2333,13 @@ fn relay_login_lines(
     ));
     lines.push(Line::styled("and enter this code", theme.text.subdued));
     lines.push(Line::styled(login.user_code.clone(), heading));
+    if browser_failed {
+        lines.extend(wrapped_lines(
+            shaman_client_model::relays::BROWSER_FAILED,
+            width,
+            theme.feedback.error,
+        ));
+    }
     lines.push(Line::styled("Waiting for the login…", theme.text.subdued));
     lines.extend(wrapped_lines(
         "o open browser · a copy address · c copy code · Esc back",
