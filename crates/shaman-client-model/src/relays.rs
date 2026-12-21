@@ -1157,7 +1157,7 @@ mod tests {
         client.review_serving(RequestingOverlay::Settings);
         let answer = crate::identity_step::IdentityAnswer {
             id: ask.id,
-            result: crate::identity_step::IdentityResult::ServingChanged("late".into()),
+            result: crate::identity_step::IdentityResult::ServingChanged(Err("late".into())),
         };
         assert_eq!(
             client.identity_step.receive(answer),

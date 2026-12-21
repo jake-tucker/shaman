@@ -1914,7 +1914,7 @@ async fn a_client_is_told_of_an_invite_replaced_or_expired_by_any_hand() {
     assert_eq!(told.state, InviteState::Standing);
     assert_eq!(
         serde_json::to_value(&told).unwrap(),
-        json!({ "serial": first.serial, "state": "standing" }),
+        json!({ "bound": [], "serial": first.serial, "state": "standing" }),
         "no token and no code"
     );
 
@@ -1992,6 +1992,10 @@ async fn a_client_is_told_of_an_invite_spent_or_discarded() {
     })
     .await;
     assert_eq!(told.state, InviteState::Discarded);
+    let saved = workstation.client.list_peers().await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, paired[0].id);
+    assert_eq!(saved[0].grant, paired[0].grant);
     laptop.shutdown().await;
     workstation.shutdown().await;
 }
@@ -2623,6 +2627,33 @@ async fn picker_and_cli_preserve_wsl_and_relays_on_overflow_and_first_scan_failu
 }
 
 #[tokio::test]
+async fn reviewed_serving_reports_an_unreadable_key_without_persisting_activation() {
+    let mut server = TestServer::start("reviewed-serving-key").await;
+    let snapshot = server.listen(false).await.unwrap();
+    std::fs::write(
+        server
+            .state
+            .path()
+            .join(&server.channel)
+            .join("server-identity.json"),
+        b"{corrupt json",
+    )
+    .unwrap();
+    server.restart().await;
+    let local = server.client.administration();
+    let review = shaman::protocol::ServingReview::new(
+        &snapshot.settings.serving,
+        &server.client.list_relays().await.unwrap(),
+        None,
+    );
+    let refusal = local.prepare_reviewed_serving(&review).await.unwrap_err();
+    let failure = refusal.downcast_ref::<SessionError>().unwrap();
+    assert!(failure.identity_problem.is_some(), "{failure:?}");
+    assert!(!server.client.serving_standing().await.unwrap().enabled);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn reviewed_serving_serializes_competing_clients_and_rejects_preparation_after_stop() {
     let server = TestServer::start("reviewed-serving").await;
     let local = server.client.administration();
@@ -2647,6 +2678,21 @@ async fn reviewed_serving_serializes_competing_clients_and_rejects_preparation_a
         local.prepare_reviewed_serving(&review)
     );
     assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+    // The listener is disabled and there are no relays to offer.
+    let offer = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            hostnames: vec![],
+            manual_addresses: vec![],
+            relays: InviteRelays::Every,
+            wsl: None,
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(offer, InviteOfferAnswer::NothingToOffer { .. }));
+    assert!(server.client.serving_standing().await.unwrap().enabled);
     let mut running = review;
     running.settings.enabled = true;
     server.stop_serving().await;

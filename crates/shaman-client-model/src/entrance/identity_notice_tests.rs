@@ -296,3 +296,38 @@ fn voluntary_upgrade_notice_is_keyed_per_fingerprint_and_best_available_upgrade(
         })
     );
 }
+
+#[test]
+fn serving_retries_a_damaged_identity_before_confirming() {
+    use crate::identity_step::{IdentityStepAction, IdentityUse, RequestingOverlay, StepPhase};
+    use shaman_protocol::LocalIdentityRecordState;
+    for record in [
+        LocalIdentityRecordState::Unreadable {
+            detail: "Locked".into(),
+        },
+        LocalIdentityRecordState::Unusable {
+            detail: "Locked".into(),
+            storage: None,
+            algorithm: None,
+            fingerprint: None,
+        },
+    ] {
+        let mut model = crate::fixtures::model();
+        let mut saved = standing(IdentityBacking::None);
+        saved.record = Some(record);
+        hear(&mut model, saved);
+        assert!(model.needs_first_use_identity());
+        assert_eq!(
+            model.start_identity_step(RequestingOverlay::Settings, IdentityUse::EnableServing),
+            IdentityStepAction::Nothing
+        );
+        assert!(
+            matches!(model.identity_step.phase(), Some(StepPhase::Blocked {cause,..}) if cause == "Locked")
+        );
+        assert!(model.identity_step.ask().is_none());
+        assert_eq!(
+            model.identity_step.retry_probe(false),
+            IdentityStepAction::RetryProbe
+        );
+    }
+}

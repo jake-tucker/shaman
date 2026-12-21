@@ -179,6 +179,10 @@ pub enum FirstUseProbeResult {
 /// Action returned by key handling inside [`IdentityStep`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IdentityStepAction {
+    ServingChanged {
+        overlay: RequestingOverlay,
+        result: Result<(), String>,
+    },
     Activate,
     PrepareInvite(Box<shaman_protocol::ServingReview>),
     Completed(IdentityStepCompleted),
@@ -271,7 +275,7 @@ struct ActiveStep {
     resume: IdentityUse,
     serving: bool,
     turned_off: bool,
-    release: bool,
+    probe_storage: bool,
     phase: StepPhase,
 }
 
@@ -288,7 +292,7 @@ impl ActiveStep {
     }
     fn check_storage(&mut self) -> IdentityStepAction {
         self.id = uuid::Uuid::new_v4();
-        if !self.release {
+        if !self.probe_storage {
             let target = FirstUseTarget::DevelopmentDefault;
             self.phase = StepPhase::PreparingChosen {
                 target,
@@ -319,7 +323,7 @@ impl IdentityStep {
             resume,
             serving: false,
             turned_off: false,
-            release: true,
+            probe_storage: true,
             phase: StepPhase::Probing {
                 checklist,
                 elapsed: Duration::ZERO,
@@ -749,10 +753,10 @@ impl IdentityStep {
         overlay: RequestingOverlay,
         resume: IdentityUse,
         serving: bool,
-        release: bool,
+        probe_storage: bool,
     ) -> IdentityStepAction {
         self.begin_probing(overlay, resume, default_probe_checklist());
-        self.active.as_mut().unwrap().release = release;
+        self.active.as_mut().unwrap().probe_storage = probe_storage;
         self.retry_probe(serving)
     }
 
@@ -781,11 +785,10 @@ impl IdentityStep {
             IdentityResult::ServingChanged(message) => {
                 if matches!(self.phase(), Some(StepPhase::Activating(_))) {
                     let active = self.active.take().unwrap();
-                    return IdentityStepAction::Completed(IdentityStepCompleted {
+                    return IdentityStepAction::ServingChanged {
                         overlay: active.overlay,
-                        resume: IdentityUse::Create,
-                        notice: message,
-                    });
+                        result: message,
+                    };
                 }
             }
             IdentityResult::ServingOff => {
@@ -1020,7 +1023,7 @@ pub struct IdentityAnswer {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IdentityResult {
-    ServingChanged(String),
+    ServingChanged(Result<(), String>),
     ServingOff,
     Progress(Duration),
     Probed(FirstUseProbeResult),
@@ -1045,7 +1048,7 @@ pub const TURN_ON: &str = "Turn on serving";
 pub const TURN_OFF: &str = "Turn off serving";
 
 impl crate::client::ClientModel {
-    pub fn needs_first_use_identity(&self) -> bool {
+    pub fn identity_absent(&self) -> bool {
         self.identity_standing().is_some_and(|s| {
             matches!(
                 s.record,
@@ -1054,19 +1057,47 @@ impl crate::client::ClientModel {
         })
     }
 
+    pub fn needs_first_use_identity(&self) -> bool {
+        self.identity_absent()
+            || self
+                .identity_standing()
+                .is_some_and(|s| s.saved_key_problem().is_some())
+    }
+
     pub fn start_identity_step(
         &mut self,
         overlay: RequestingOverlay,
         resume: IdentityUse,
     ) -> IdentityStepAction {
-        let release = self.identity_standing().is_some_and(|s| s.release_build);
-        self.identity_step
-            .start(overlay, resume, self.settings().serving.enabled, release)
+        let problem = self
+            .identity_standing()
+            .and_then(shaman_protocol::IdentityStanding::saved_key_problem);
+        // Even a development build must retry reading a saved key before
+        // attempting to create one with its development defaults.
+        let probe = problem.is_some() || self.identity_standing().is_some_and(|s| s.release_build);
+        let action =
+            self.identity_step
+                .start(overlay, resume, self.settings().serving.enabled, probe);
+        if let Some(problem) = problem {
+            self.identity_step
+                .preparation_failed(problem.cause, problem.remediation);
+            return IdentityStepAction::Nothing;
+        }
+        action
     }
 
     pub fn stop_serving(&self) -> Option<shaman_protocol::SettingMutation> {
         (self.access_reading.ready && self.settings().serving.enabled)
             .then_some(shaman_protocol::SettingMutation::ServingEnabled { value: Some(false) })
+    }
+
+    pub fn serving_needs_retry(&self) -> bool {
+        self.settings().serving.enabled
+            && (self.access_reading().running == Some(false)
+                || matches!(
+                    self.serving_listener(),
+                    shaman_protocol::ListenerState::Failed { .. }
+                ))
     }
 
     pub fn serving_status(&self) -> String {
@@ -1150,7 +1181,7 @@ impl crate::client::ClientModel {
             resume: IdentityUse::EnableServing,
             serving: false,
             turned_off: false,
-            release: false,
+            probe_storage: true,
             phase: StepPhase::ConfirmServing(detail, Box::new(self.serving_review())),
         });
     }

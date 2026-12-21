@@ -652,7 +652,7 @@ fn a_refused_change_of_serving_is_said_on_the_option_that_asked_for_it() {
     application
         .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
             id: application.identity_attempt().unwrap(),
-            result: IdentityResult::ServingChanged("the listener could not bind".into()),
+            result: IdentityResult::ServingChanged(Err("the listener could not bind".into())),
         }))
         .unwrap();
     assert!(prose(&application).contains("the listener could not bind"));

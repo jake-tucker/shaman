@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 174;
+pub const PROTOCOL_VERSION: u32 = 175;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3487,6 +3487,13 @@ pub enum InviteState {
     /// Serving stopped, its listener moved, or every Peer was removed at once,
     /// each of which discards every Invite.
     Discarded,
+}
+
+/// Loopback listener updates distinguish a failed bind from serving being stopped.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ServingListener {
+    pub listener: ListenerState,
+    pub running: bool,
 }
 
 /// Whether a Server is Serving, and how its listener stands, as its user's own

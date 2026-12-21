@@ -3117,6 +3117,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeRetry,
+        over_issues: OverIssues::Leaves,
+        title: "Retry serving",
+        reach: SemanticReach::Client,
+        description: "Review and retry starting serving or its listener",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeIssueInvite,
         over_issues: OverIssues::Leaves,
         title: "Issue invite",

@@ -142,18 +142,22 @@ pub(crate) struct SettingChanged {
 /// Settings no Sidekick may read — so it has no `Display` and no `Debug` that
 /// shows it: only the user's own surfaces and the Log read [`Self::detail`],
 /// and anything answering a Sidekick words the failure itself.
-pub(crate) struct ServingNotAdopted(anyhow::Error);
+pub(crate) struct ServingNotAdopted {
+    error: anyhow::Error,
+    /// A failed bind can leave serving running through other ways.
+    pub(crate) running: bool,
+}
 
 impl ServingNotAdopted {
     /// What went wrong, for the user's own surfaces alone.
     pub(crate) fn detail(&self) -> String {
-        self.0.to_string()
+        self.error.to_string()
     }
 
     /// Why the identity key could not be got, where Serving could not start
     /// for want of it.
     pub(crate) fn identity_problem(&self) -> Option<crate::protocol::IdentityKeyProblem> {
-        crate::serving::IdentityKeyUnavailable::within(&self.0)
+        crate::serving::IdentityKeyUnavailable::within(&self.error)
             .map(crate::serving::IdentityKeyUnavailable::problem)
     }
 
@@ -161,7 +165,10 @@ impl ServingNotAdopted {
     /// one.
     #[cfg(test)]
     pub(crate) fn because(error: anyhow::Error) -> Self {
-        Self(error)
+        Self {
+            error,
+            running: false,
+        }
     }
 }
 
@@ -469,7 +476,10 @@ impl SettingsAdoption {
         // are reconciled either way.
         let serving = self.adopt(&snapshot).await.err().map(|error| {
             tracing::error!("could not adopt Serving settings: {error:#}");
-            ServingNotAdopted(error)
+            ServingNotAdopted {
+                error,
+                running: self.serving.is_serving(),
+            }
         });
         let changed = sessions.reconcile_approval_postures(&snapshot.settings);
         crate::server::apply_live_posture_updates(providers, changed).await;

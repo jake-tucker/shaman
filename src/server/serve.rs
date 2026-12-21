@@ -337,15 +337,9 @@ async fn turn_serving_on(
     state: &AppState,
     review: Option<crate::protocol::ServingReview>,
 ) -> Result<Prepared, Response> {
-    let enabled = state.settings.borrow().settings.serving.enabled;
-    let failed = matches!(
-        *state.serving.listener().borrow(),
-        ListenerState::Failed { .. }
-    );
-    let wsl_failed = matches!(
-        *state.serving.wsl_listener().borrow(),
-        crate::serving::WslListenerState::Failed { .. }
-    );
+    // Carry the serialized decision back with the adoption result. A later
+    // settings change may already be in force when this request resumes.
+    let (decision, decided) = tokio::sync::oneshot::channel();
     let relays = state.relays.clone();
     let controller = state.serving.clone();
     let identity = state.identity.standing();
@@ -354,6 +348,12 @@ async fn turn_serving_on(
         .change_settings_as(move |current| {
             let settings = &current.settings.serving;
             let standing = identity.borrow();
+            if review.is_some()
+                && let Some(problem) = standing.saved_key_problem()
+            {
+                let _ = decision.send(Err(problem));
+                return Ok(vec![]);
+            }
             if let Some(review) = review
                 && (!matches!(
                     standing.record,
@@ -371,6 +371,22 @@ async fn turn_serving_on(
                         .into(),
                 });
             }
+            let failed = matches!(
+                *controller.listener().borrow(),
+                ListenerState::Failed { .. }
+            );
+            let wsl_failed = matches!(
+                *controller.wsl_listener().borrow(),
+                crate::serving::WslListenerState::Failed { .. }
+            );
+            let change = if !settings.enabled {
+                Some(ServingChange::TurnedOn)
+            } else if failed {
+                Some(ServingChange::Recovered)
+            } else {
+                None
+            };
+            let _ = decision.send(Ok(change));
             if settings.enabled && !failed && !wsl_failed && controller.is_serving() {
                 return Ok(vec![]);
             }
@@ -378,6 +394,23 @@ async fn turn_serving_on(
         })
         .await
         .map_err(|error| settings_mutation_response(&error))?;
+    let change = decided
+        .await
+        .expect("settings decision completed")
+        .map_err(|problem| {
+            super::error_response(
+                StatusCode::CONFLICT,
+                crate::protocol::SessionError {
+                    identity_problem: Some(
+                        state.identity.for_own_clients(Box::new(problem.clone())),
+                    ),
+                    ..crate::protocol::SessionError::new(
+                        SessionErrorCode::ServingListenerFailed,
+                        problem.cause,
+                    )
+                },
+            )
+        })?;
     let Some(SettingChanged { snapshot, serving }) = changed else {
         return Ok(Prepared {
             change: None,
@@ -385,21 +418,12 @@ async fn turn_serving_on(
             not_adopted: None,
         });
     };
-    let still_failed = matches!(
-        *state.serving.listener().borrow(),
-        ListenerState::Failed { .. }
-    );
-    let change = if !state.serving.is_serving() {
-        Some(ServingChange::CouldNotStart)
-    } else if !enabled {
-        Some(ServingChange::TurnedOn)
-    } else if failed && !still_failed {
-        Some(ServingChange::Recovered)
-    } else {
-        None
-    };
     Ok(Prepared {
-        change,
+        change: match &serving {
+            Some(failure) if !failure.running => Some(ServingChange::CouldNotStart),
+            Some(_) if change == Some(ServingChange::Recovered) => None,
+            _ => change,
+        },
         settings: Some(snapshot),
         not_adopted: serving,
     })
