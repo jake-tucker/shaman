@@ -33,7 +33,7 @@ Three operations can look identical in the UI. [One relay leg can switch from UD
 
 ## Where the designs diverge
 
-iroh races addresses inside a single QUIC handshake. Shaman races ways to reach the application, including transports that cannot share a QUIC handshake. A useful test to borrow from iroh is to deliberately fill the relay send queue and prove that direct setup still completes. Keep the test independent of which route wins under ordinary conditions.
+iroh races addresses inside a single QUIC handshake. Shaman races ways to reach the application, including transports that cannot share a QUIC handshake. The [queue pressure test](../crates/shaman-quic/tests/common/packet_replacement.rs) reserves every transmit slot on a live relay leg and waits for a rejected QUIC packet. An authenticated direct connection on that same endpoint completed in all 20 runs while the queue remained full.
 
 The two projects also put traversal at different layers. iroh uses noq’s extension. Shaman exchanges candidates inside an [enrolled pairing](adr/0122-forward-quic-packets-and-help-peers-open-a-direct-path.md), where listener state, proxy rules, network generation and the lifetime of each offer are already available. Before moving that exchange down into QUIC, we would need to show that those checks still apply to every outgoing probe and that closing the listener cuts existing punched paths. I would keep the current exchange unless that work delivers a measured improvement.
 
@@ -111,3 +111,16 @@ The counts use 20 runs per fixture. A run counts once if the pair ever appeared.
 ## Local results for silent loss
 
 Twenty runs of `udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replacement` on the unchanged `18b60dfd5` build measured p95 of 26 ms to output and 920 ms to control during active one-way loss. The 500 ms investigation threshold still warrants attention for control. The loss did not trigger a network notification.
+
+## Local results for router mapping
+
+The [namespace lab](validation/phase-4-udp-traversal.md#4-reproducible-commands-placeholders) put the serving listener behind a simulated IPv4 gateway. The standalone datagrams and the authenticated HTTP/3 stream test agreed in all four cases. The session continued over the relay whenever the direct path failed.
+
+| Gateway behaviour | Result |
+| --- | --- |
+| Different source port per destination and restricted inbound traffic | Relay |
+| Same translation with inbound forwarding to the listener | Relay |
+| Inbound forwarding and a stable source port matching reflection | Direct |
+| Stable port with traffic blocked in one direction | Relay |
+
+The gateway rules model the effect of a lease on new flows. They do not exercise a gateway discovery protocol or estimate how many routers provide that behaviour. Opening the inbound port allowed a test datagram from a third party through even when it did nothing for Shaman. This is a reason to keep mapping off by default and protect explicit external UDP configuration. No host router was queried or changed.

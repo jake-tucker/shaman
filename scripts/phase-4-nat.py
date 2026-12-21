@@ -168,7 +168,22 @@ def reflect_checks(client, reflectors, blocked):
                 break
 
 
-def scenario(name, mode=Mode.STANDALONE):
+def simulate_lease(lease, client, stranger, public, restricted):
+    # This is a private namespace's forwarding policy. Neither a gateway
+    # discovery protocol nor the host router is involved.
+    check(lease in ("inbound", "stable"), "unknown mapping behaviour")
+    if restricted:
+        run("nft insert rule ip lab filter_in ip daddr 10.0.1.2 udp dport 4000 accept")
+        stranger.sendto(b"inbound", (public, 6001))
+        check(receive(client)[0] == b"inbound", "inbound forwarding")
+    if lease == "stable":
+        # Apply to new destinations only. Established flows keep their
+        # current conntrack entry, as does the approved reflector.
+        run(f"nft insert rule ip lab outbound ip saddr 10.0.1.2 udp sport 4000 snat to {public}:6001")
+
+
+def scenario(case, mode=Mode.STANDALONE):
+    name, _, lease = case.partition("+")
     router = namespace()
     a, control = host(router, 1)
     reporting = mode in (Mode.REPORT, Mode.REFLECT)
@@ -245,6 +260,8 @@ table ip lab {{
     check((receive(a)[0] is None) == (restricted or name == "expiry"), "filter")
     a.sendto(marker, alternate.getsockname())
     check(receive(alternate)[1] == (public, 7001 if dependent else 6001), "mapping")
+    if lease and lease != "off":
+        simulate_lease(lease, a, stranger, public, restricted)
     if name == "rebind":
         # Use a new external port and retire the old port before the next probe.
         run(f"nft insert rule ip lab outbound ip saddr 10.0.1.2 udp sport 4000 snat to {public}:7002")
@@ -267,8 +284,14 @@ table ip lab {{
             # reverse packet can create a conntrack entry using the old port
             # before the first outbound probe, bypassing the SNAT rule.
             a.sendto(b"map", (other, 6002))
-            check(receive(b) == (b"map", (public, 7001)), "peer mapping")
-        bridge(a, b, (public, 6001), (other, 6002), mtu)
+            port = 6001 if lease == "stable" else 7001
+            check(receive(b) == (b"map", (public, port)), "peer mapping")
+        if lease:
+            # The gateway trial always puts the serving listener behind
+            # the changing NAT, including the no-lease control.
+            bridge(b, a, (other, 6002), (public, 6001), mtu)
+        else:
+            bridge(a, b, (public, 6001), (other, 6002), mtu)
         return
     count = 100 if name == "netem" else 1
     start = time.monotonic()
@@ -295,16 +318,22 @@ table ip lab {{
     if mtu or name == "one-way":
         check(not arrivals and back, "asymmetric delivery")
     usable = any(source == (public, 6001) for _, source, _ in arrivals) and back
-    check(usable == (name in ("independent", "filter", "hairpin-on", "expiry", "netem")), "same tuples")
+    expected = name in ("independent", "filter", "hairpin-on", "expiry", "netem")
+    check(usable == (expected or case == "mapping-filter+stable"), "same tuples")
     # Verify progress on the TCP stream opened before the impairment.
     control.sendall(b"control")
     check(channel.recv(7, socket.MSG_WAITALL) == b"control", "request")
     channel.sendall(b"output")
     check(control.recv(6, socket.MSG_WAITALL) == b"output", "response")
-    print(name, "bidirectional" if usable else "fallback", "TCP OK")
+    print(case, "bidirectional" if usable else "fallback", "TCP OK")
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--port-mapping"]:
+        for case in ("mapping-filter+off", "mapping-filter+inbound", "mapping-filter+stable",
+                     "one-way+stable"):
+            scenario(case)
+        sys.exit()
     if len(sys.argv) == 3:
         scenario(sys.argv[2], Mode(sys.argv[1]))
         sys.exit()

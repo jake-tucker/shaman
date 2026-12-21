@@ -42,6 +42,7 @@ cargo nextest run --locked --test strategy_suite_matrix --stress-count 100 -E 't
 cargo nextest run --locked --test h3_pairing_application --stress-count 100 --success-output immediate -E 'test(packet_pairing_enrolment_health_and_stream_handoff) | test(udp_and_framed)'
 # Standalone packet checks from a Linux shell
 unshare -Urn python3 scripts/phase-4-nat.py
+unshare -Urn python3 scripts/phase-4-nat.py --port-mapping
 for case in independent mapping blocked; do
   unshare -Urn python3 scripts/phase-4-nat.py --report "$case"
 done
