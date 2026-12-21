@@ -35,9 +35,17 @@ async fn surviving_standby_preserves_in_flight_action_and_publisher_over_fresh_d
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_speculative_standby_waits_for_capacity_before_joining_the_relay() {
+    timeout(TEST_TIMEOUT, phone(Scenario::ReservedOnly))
+        .await
+        .unwrap();
+}
+
 #[derive(PartialEq)]
 enum Scenario {
     Viewing,
+    ReservedOnly,
     LoseDirect,
     LoseBoth,
 }
@@ -79,12 +87,15 @@ async fn phone(scenario: Scenario) {
         MultipathTimings::default().probe_interval,
         Duration::from_secs(15)
     );
-    let config = MultipathConfig::default().with_timings(
+    let mut config = MultipathConfig::default().with_timings(
         MultipathTimings::default()
             .with_suspect_silence_timeout(SILENCE)
             .with_probe_interval(INTERVAL)
             .with_poll_tick(Duration::from_millis(5)),
     );
+    if scenario == Scenario::ReservedOnly {
+        config.reserved_spare_paths = config.max_concurrent_paths.get() - 1;
+    }
     let bind = |tls| {
         PacketRoutes::bind(
             std::net::UdpSocket::bind(loopback_v4()).unwrap(),
@@ -161,6 +172,34 @@ async fn phone(scenario: Scenario) {
         peer: peer.clone(),
         attempts: AtomicUsize::new(0),
     });
+    if scenario == Scenario::ReservedOnly {
+        let carrier = DirectH3Carrier::new(conn.clone());
+        carrier.set_packet_demand(shaman_pairing::PacketDemand {
+            relay: Some(fixture.address.clone()),
+            ways: joins.clone(),
+            server: harness.server_pin,
+            upgrades: false,
+            standby: shaman_pairing::RelayStandby::Proactive,
+            foreground: true,
+            network: 1,
+            observations: Default::default(),
+            changes: Arc::new(watch::Sender::new(0)),
+        });
+        assert!(timeout(INTERVAL, wait.reach()).await.is_err());
+        assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            conn.check_health().await.unwrap(),
+            H3HealthCheckOutcome::Compatible(_)
+        ));
+        drop((carrier, conn, wait));
+        tunnel.abort();
+        direct.abort();
+        handle.shutdown_abrupt().await;
+        fixture.listener.abort();
+        fixture.relay.shutdown().await.unwrap();
+        harness.shutdown().await;
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let redeemer = Redeemer::new(
         dir.path(),

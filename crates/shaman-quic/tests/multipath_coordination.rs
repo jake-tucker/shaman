@@ -1009,6 +1009,58 @@ async fn a_new_route_waits_for_resume_and_cannot_outlive_its_network() {
 }
 
 #[tokio::test]
+async fn a_relay_demotion_cannot_send_the_server_back_to_an_unreachable_direct_path() {
+    let relay = RouteOwner::Relay {
+        association_id: 90,
+        generation: 1,
+    };
+    let direct = RouteOwner::PunchedDirect;
+    let rig = LiveH3MultipathRig::start(
+        3,
+        fast_config(5)
+            .with_timings(fast_timings().with_suspect_silence_timeout(Duration::from_millis(500))),
+        RouteOwner::Direct,
+        &[(1, relay), (2, direct)],
+    )
+    .await;
+    let (route, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    rig.router.cut_both(0);
+    rig.client_coord.promote_route(route).await.unwrap();
+    wait_async_until(Duration::from_millis(300), || async {
+        rig.server_coord.snapshot().await.unwrap().active_primary == Some(standby)
+    })
+    .await;
+    let (upgrade, punched) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(direct, rig.router.addr(2)))
+        .await
+        .unwrap();
+    // Backup(relay) arrives before Available(punch). The original
+    // direct path could never deliver its own demotion.
+    rig.router.set_gates(2, Gate::Hold, Gate::Open);
+    rig.client_coord.promote_route(upgrade).await.unwrap();
+    wait_async_until(Duration::from_millis(250), || async {
+        let s = rig.server_coord.snapshot().await.unwrap();
+        s.routes
+            .iter()
+            .any(|r| r.path_id == standby && r.remote_status == Some(PathStatus::Backup))
+    })
+    .await;
+    let s = rig.server_coord.snapshot().await.unwrap();
+    assert_eq!(s.active_primary, Some(standby));
+    rig.router.release_held(2).await;
+    wait_async_until(Duration::from_millis(300), || async {
+        rig.server_coord.snapshot().await.unwrap().active_primary == Some(punched)
+    })
+    .await;
+    assert_eq!(rig.server_coord.snapshot().await.unwrap().promotions, 2);
+}
+
+#[tokio::test]
 async fn peer_removal_fences_a_route_waiting_for_network_resume() {
     let relay = RouteOwner::Relay {
         association_id: 89,

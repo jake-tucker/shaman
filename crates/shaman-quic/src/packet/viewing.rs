@@ -74,6 +74,14 @@ pub(crate) async fn follow_network(
     }
 }
 
+fn attach_current_report(paths: &ClientPaths, demand: &watch::Receiver<Option<PacketDemand>>) {
+    // A new leg may already have completed its first size check. Hold the
+    // current demand through attachment so a roam cannot reassign it.
+    if let Some(active) = demand.borrow().as_ref().filter(|d| d.foreground) {
+        paths.attach_report(active);
+    }
+}
+
 pub(crate) async fn follow_viewing(
     paths: ClientPaths,
     mut demand: watch::Receiver<Option<PacketDemand>>,
@@ -82,7 +90,10 @@ pub(crate) async fn follow_viewing(
     let mut observed = paths.handle.observed.clone();
     loop {
         let current = demand.borrow_and_update().clone();
-        let promoted = observed.borrow_and_update().relay_primary;
+        let (promoted, standby_credit) = {
+            let status = observed.borrow_and_update();
+            (status.relay_primary, status.standby_credit)
+        };
         if lease
             .as_ref()
             .is_some_and(|path| !permitted(&current, &path.relay, promoted))
@@ -91,6 +102,9 @@ pub(crate) async fn follow_viewing(
             notify(&current);
         }
         if !promoted
+            // Wait for both a path ID and a peer CID before spending a
+            // relay join. The coordinator still checks at allocation.
+            && standby_credit
             && lease.is_none()
             && !paths.has_validated_backup()
             && let Some(report) = &current
@@ -104,11 +118,7 @@ pub(crate) async fn follow_viewing(
                 result = prepare(&paths, report, addr) => lease = result,
             }
         }
-        // Newly installed legs may already have received a size check.
-        // Bind while holding the current demand so a roam cannot reassign it.
-        if let Some(active) = demand.borrow().as_ref().filter(|d| d.foreground) {
-            paths.attach_report(active);
-        }
+        attach_current_report(&paths, &demand);
         let loss = async {
             match &mut lease {
                 Some(path) => (&mut path.loss).await.ok(),
@@ -138,9 +148,7 @@ pub(crate) async fn follow_viewing(
                     let recover = async {
                         let leg = lost.reprove().await.ok()?;
                         path.replace(leg).ok()?;
-                        if let Some(active) = recovery_demand.borrow().as_ref().filter(|d| d.foreground) {
-                            paths.attach_report(active);
-                        }
+                        attach_current_report(&paths, &recovery_demand);
                         if paths.handle.observed.borrow().relay_primary {
                             let (id,_) = paths.open_replacement(&path, true).await.ok()?;
                             paths.handle.wait_validated_both_ends(id).await.ok()?;

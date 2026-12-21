@@ -131,6 +131,7 @@ pub(crate) struct ObservedBackupPath {
 pub(crate) struct PacketStatus {
     closed: bool,
     resumed: Option<u64>,
+    pub standby_credit: bool,
     pub relay_primary: bool,
     pub primary_route_id: Option<u64>,
     pub primary_path_id: Option<PathId>,
@@ -942,6 +943,10 @@ impl ClientMultipathDriver {
             .map(|e| e.meta.owner);
         let backup = relay.filter(|_| !relay_primary).map(|e| e.meta.owner);
         let backup_response = relay.and_then(|e| Some((e.meta.owner, e.standby_response?)));
+        let standby_credit = !closed
+            && self.last_capacity.is_some_and(|capacity| {
+                capacity.usable_replacement_paths > self.config.reserved_spare_paths
+            });
         self.observed.send_if_modified(|old| {
             // Updating transport evidence alone need not wake the UI, unless
             // primary/backup membership or readiness changed.
@@ -951,6 +956,7 @@ impl ClientMultipathDriver {
                 });
             let changed = old.closed != closed
                 || old.resumed != self.resumed
+                || old.standby_credit != standby_credit
                 || old.punch_from != punch_from
                 || old.relay_primary != relay_primary
                 || old.primary_route_id != primary_route_id
@@ -959,6 +965,7 @@ impl ClientMultipathDriver {
             *old = PacketStatus {
                 closed,
                 resumed: self.resumed,
+                standby_credit,
                 relay_primary,
                 primary_route_id,
                 primary_path_id,
@@ -1137,6 +1144,9 @@ impl ClientMultipathDriver {
         };
         self.routes.insert(path_id, entry);
         self.route_to_path.insert(route_id, path_id);
+        // Record the spent credit immediately so the next replenishment
+        // wakes a viewer even if it arrives before the next tick.
+        self.last_capacity = self.conn.multipath_capacity();
         self.prune_retired_routes();
 
         // Cancel only *other unvalidated* older-generation candidates for the same relay

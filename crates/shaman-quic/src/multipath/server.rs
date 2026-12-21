@@ -1013,6 +1013,9 @@ impl ServerMultipathDriver {
             .filter(|e| {
                 Some(e.path_id) != exclude
                     && e.is_validated_permitted_survivor(false)
+                    // Backup(old) may beat Available(new). A lost path
+                    // can still carry a cached pre-demotion Available.
+                    && !self.demoted_awaiting_revalidation.contains(&e.path_id)
                     && e.remote_status == Some(PathStatus::Available)
             })
             .max_by_key(|e| (e.preference, e.path_id))
