@@ -964,6 +964,12 @@ impl StagedInviteDraft {
         {
             return Err(format!("{spec} is already listed in this invite."));
         }
+        if self.invite_only_hostnames.len() >= shaman_protocol::MAX_DIRECT_HOSTNAMES {
+            return Err(format!(
+                "Add at most {} entries of this kind.",
+                shaman_protocol::MAX_DIRECT_HOSTNAMES
+            ));
+        }
         self.invite_only_hostnames.push(spec);
         Ok(())
     }
@@ -978,6 +984,12 @@ impl StagedInviteDraft {
             .any(|existing| existing.key() == ep.key())
         {
             return Err(format!("{ep} is already listed in this invite."));
+        }
+        if self.manual_ips.len() >= shaman_protocol::MAX_DIRECT_ADDRESSES {
+            return Err(format!(
+                "Add at most {} entries of this kind.",
+                shaman_protocol::MAX_DIRECT_ADDRESSES
+            ));
         }
         self.manual_ips.push(ep);
         Ok(())

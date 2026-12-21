@@ -79,6 +79,8 @@ struct ExpandedRemote {
 pub(crate) struct ServingView {
     invite_second: Option<u64>,
     dismissed_pairing: Option<(u64, String)>,
+    editing_address: Option<String>,
+    address_error: Option<String>,
     /// Remote whose passive details drawer is expanded.
     expanded_remote: Option<ExpandedRemote>,
     /// Latest Check connectivity result per remote, expired automatically
@@ -965,6 +967,7 @@ impl Window {
             command,
             super::SemanticCommandId::ServeIssueInvite | super::SemanticCommandId::ServeClose
         ) {
+            self.clear_invite_address();
             self.model.invite_way_command(command, None);
             if command == Id::ServeIssueInvite {
                 let now = self.invite_now();
@@ -1205,6 +1208,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                         .wrap(),
                 );
             }
+            card = invite_addresses(card, window, kit);
             card = review_access(card, window, kit, review.request);
         }
     }
@@ -2234,6 +2238,177 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
         && !(show_paired.is_some() && note == shaman_client_model::invite_ways::INVITE_USED)
     {
         card = card.child(invite_note("invite-result", note, kit));
+    }
+    card
+}
+
+const ADDRESS: &str = "invite-address";
+impl Window {
+    fn clear_invite_address(&mut self) {
+        self.settings.list_inputs.remove(ADDRESS);
+        self.settings.serving.editing_address = None;
+        self.settings.serving.address_error = None;
+    }
+    fn address_action(&mut self, command: super::SemanticCommandId, entry: &str, tx: &mut Tx) {
+        use super::SemanticCommandId as Id;
+        if self.model.issuance().pending() {
+            return;
+        }
+        match command {
+            Id::ServeEditAddress => {
+                self.settings.serving.editing_address = Some(entry.into());
+                self.settings.serving.address_error = None;
+                *self.settings.list_input_mut(ADDRESS) = super::TextEdit::new(entry);
+            }
+            Id::ServeToggleAddress => {
+                self.model.edit_issuance(|i| i.extras.remove(entry));
+                if self.settings.serving.editing_address.as_deref() == Some(entry) {
+                    self.clear_invite_address();
+                }
+            }
+            Id::ServeShareHostname => {
+                let key = shaman_protocol::settings::keys::SERVING_HOSTNAMES;
+                if let Some(index) = super::group_rows(self.settings.schema, self.settings.group)
+                    .iter()
+                    .position(|r| r.key == key)
+                {
+                    if !self.settings.list_input(key).text.is_empty()
+                        && self.settings.list_input(key).text != entry
+                    {
+                        self.settings.serving.address_error = Some(
+                            "Finish the pending hostname in settings before sharing another."
+                                .into(),
+                        );
+                        return;
+                    }
+                    if self.settings.list_input(key).text.is_empty() {
+                        *self.settings.list_input_mut(key) = super::TextEdit::new(entry);
+                    }
+                    self.focus_text_list_input(index, key, true, tx);
+                }
+                return;
+            }
+            Id::ServeDirectExtraCancel => self.clear_invite_address(),
+            Id::ServeDirectExtraConfirm => {
+                let raw = &self.settings.list_input(ADDRESS).text;
+                let original = self.settings.serving.editing_address.as_deref();
+                let hostname = matches!(
+                    shaman_protocol::ManualEndpoint::parse(
+                        raw,
+                        shaman_protocol::DirectAddressPolicy::STANDARD
+                    ),
+                    Ok(shaman_protocol::ManualEndpoint::Hostname(_))
+                );
+                let mut error = None;
+                self.model
+                    .edit_issuance(|i| error = i.extras.save(original, raw, hostname).err());
+                self.clear_invite_address_if_valid(error);
+            }
+            _ => unreachable!(),
+        }
+        tx.focus_when_shown(ADDRESS, true);
+    }
+    fn clear_invite_address_if_valid(&mut self, error: Option<String>) {
+        if error.is_none() {
+            self.clear_invite_address();
+        }
+        self.settings.serving.address_error = error;
+    }
+}
+
+fn invite_addresses(mut card: El, window: &Window, kit: &Kit) -> El {
+    use super::SemanticCommandId as Id;
+    let issuance = window.model.issuance();
+    let editing = window.settings.serving.editing_address.is_some();
+    let button = |key: String, label: String, id, entry: String| {
+        Button::new(label.clone())
+            .disabled(issuance.pending())
+            .on_press(move |w: &mut Window, tx: &mut Tx| w.address_action(id, &entry, tx))
+            .build(kit)
+            .key(key)
+            .label(label)
+            .tab_index(super::MAIN_TAB_INDEX)
+            .press_on_return()
+    };
+    let note = |key: &str, value: &str| {
+        text(value.to_owned())
+            .key(key.to_owned())
+            .font(kit.ty.small)
+            .color(kit.c.text_base)
+            .wrap()
+    };
+    card = card.child(note(
+        "invite-forwarding",
+        shaman_client_model::invite_ways::FORWARDING,
+    ));
+    let extras = &issuance.extras;
+    let names = extras
+        .names
+        .iter()
+        .map(|n| (n.to_string(), n.resolve_effective(None), true));
+    let ips = extras
+        .manual
+        .iter()
+        .map(|ip| (ip.to_string(), Some(ip.ports), false));
+    for (entry, ports, hostname) in names.chain(ips) {
+        card = card.child(note(
+            &format!("invite-details-{entry}"),
+            &format!(
+                "{entry} · {}",
+                shaman_client_model::invite_ways::port_details(
+                    window.model.serving_listener(),
+                    window.model.invite_sources(),
+                    ports
+                )
+            ),
+        ));
+        for (action, id) in [
+            ("Edit", Id::ServeEditAddress),
+            ("Remove", Id::ServeToggleAddress),
+        ] {
+            card = card.child(button(
+                format!("invite-{action}-{entry}"),
+                format!("{action} {entry}"),
+                id,
+                entry.clone(),
+            ));
+        }
+        if hostname {
+            card=card.child(note(&format!("invite-persist-{entry}"),"Saving in hostname settings shares this name with all paired devices, including paused devices, while the listener is open. Review it there and choose Add to confirm."))
+            .child(button(format!("invite-share-{entry}"),format!("Share {entry} with all paired devices"),Id::ServeShareHostname,entry));
+        }
+    }
+    card = card
+        .child(
+            rune_kit::TextInput::new(window.settings.list_input(ADDRESS))
+                .label("Address for this invite")
+                .placeholder("host.example:443 (udp 8443)")
+                .width(None)
+                .on_edit(|w: &mut Window| w.settings.list_input_mut(ADDRESS))
+                .build(kit)
+                .key(ADDRESS),
+        )
+        .child(button(
+            "invite-address-save".into(),
+            if editing {
+                "Save address"
+            } else {
+                "Add address"
+            }
+            .into(),
+            Id::ServeDirectExtraConfirm,
+            String::new(),
+        ));
+    if editing {
+        card = card.child(button(
+            "invite-address-cancel".into(),
+            "Cancel address edit".into(),
+            Id::ServeDirectExtraCancel,
+            String::new(),
+        ));
+    }
+    if let Some(error) = &window.settings.serving.address_error {
+        card = card.child(note("invite-address-error", error));
     }
     card
 }

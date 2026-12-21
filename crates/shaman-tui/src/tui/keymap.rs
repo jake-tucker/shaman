@@ -805,6 +805,16 @@ pub(super) fn command_for_serve_overlay_event(
             }
             moved.or_else(of_the_key).or(match pressed {
                 (KeyCode::Char(' '), KeyModifiers::NONE) => action.map(WayAction::command),
+                (KeyCode::Char('p'), KeyModifiers::NONE)
+                    if action == Some(WayAction::RemoveExtra) =>
+                {
+                    Some(SemanticCommandId::ServeShareHostname)
+                }
+                (KeyCode::Char('e'), KeyModifiers::NONE)
+                    if action == Some(WayAction::RemoveExtra) =>
+                {
+                    Some(SemanticCommandId::ServeEditAddress)
+                }
                 (KeyCode::Char('x') | KeyCode::Backspace, KeyModifiers::NONE)
                     if action == Some(WayAction::RemoveExtra) =>
                 {

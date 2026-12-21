@@ -1652,7 +1652,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "↑↓ choose · Enter name & accept · x decline · Esc close"
         }
         (false, _, true) => {
-            "↑↓ choose · c check · a pair another · w withdraw offer · e edit · x remove · Esc close"
+            "↑↓ choose · c check · a pair another · w withdraw offer · e edit · x remove · p share hostname · Esc close"
         }
         (false, Some(PickerRow::Remote(_)), false) => {
             "↑↓ choose · c check · v details · a pair another · e edit · x remove · Esc close"
@@ -3150,8 +3150,23 @@ fn serve_picker_lines(
         .iter()
         .flat_map(|note| wrapped_lines(&note.text, content_width, note_style(note, theme)))
         .collect::<Vec<_>>();
+    if ways.selected.mapping_changed {
+        said.extend(wrapped_lines(
+            shaman_client_model::invite_ways::MAPPING_CHANGED,
+            content_width,
+            theme.feedback.error,
+        ));
+    }
     if let Some(prompt) = overlay.direct_extra_prompt() {
+        said.extend(wrapped_lines(
+            shaman_client_model::invite_ways::FORWARDING,
+            content_width,
+            theme.text.primary,
+        ));
         let heading = match prompt.kind {
+            _ if prompt.sharing => {
+                "Share with all paired devices? Enter saves this hostname in settings for existing and future devices, including paused devices. Esc cancels."
+            }
             super::serve_overlay::DirectExtraKind::Hostname => {
                 "Add invite-only hostname (HOST or HOST:PORT):"
             }
@@ -3189,7 +3204,7 @@ fn serve_picker_lines(
     // The keys are taught for the way the reader is on, and not offered where
     // what would make them safe to press cannot be shown.
     let direct_extras_keys = if ways.listener.reachable_by_others() {
-        " · n hostname · m manual IP"
+        " · n hostname · m manual IP · e edit · x remove"
     } else {
         ""
     };

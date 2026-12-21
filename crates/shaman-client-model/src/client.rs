@@ -1691,6 +1691,13 @@ impl ClientModel {
 
     pub(crate) fn hear_serving_listener(&mut self, state: shaman_protocol::ListenerState) {
         if let Some(c) = &mut self.invite_choices {
+            if let (
+                shaman_protocol::ListenerState::Open { address: a },
+                shaman_protocol::ListenerState::Open { address: b },
+            ) = (&self.serving_listener, &state)
+            {
+                c.mapping_changed |= a.port() != b.port();
+            }
             c.listener_observed(state.reachable_by_others());
         }
         self.serving_listener = state;
@@ -1706,6 +1713,10 @@ impl ClientModel {
         &mut self,
         addresses: shaman_protocol::InviteSources,
     ) {
+        if let Some(c) = &mut self.invite_choices {
+            c.mapping_changed |= self.invite_sources.udp.map(|u| u.address.port())
+                != addresses.udp.map(|u| u.address.port());
+        }
         self.invite_sources = addresses;
     }
 

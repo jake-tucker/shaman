@@ -12541,7 +12541,7 @@ mod tests {
                 reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(active_ip, port))],
                 configured_hostnames: vec!["home.example".to_owned()],
-                invite_only_hostnames: vec!["edge.example:8443".to_owned()],
+                invite_only_hostnames: vec!["edge.example:8443 (udp 8444)".to_owned()],
                 manual_addresses: vec!["198.51.100.77:9443".to_owned()],
                 grant: Default::default(),
                 network_sharing_reviewed: false,
@@ -12639,7 +12639,7 @@ mod tests {
                 StagedWay::Direct(StagedDirectWay::Hostname(ep))
                     if ep.host.display() == "edge.example"
                         && ep.ports.tcp.get() == 8443
-                        && ep.ports.udp.is_none()
+                        && ep.ports.udp.map(std::num::NonZeroU16::get)==Some(8444)
                         && ep.provenance == HostnameProvenance::InviteOnly
                         && !ep.follows_listener
             )),

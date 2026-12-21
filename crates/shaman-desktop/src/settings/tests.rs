@@ -6996,6 +6996,52 @@ fn serving_scenes_distinguish_an_accepted_start_from_a_partial_start() {
 }
 
 #[test]
+fn address_edit_and_share_require_separate_confirmation() {
+    for platform in Platform::ALL {
+        let mut rt = Opening::new().open().rt;
+        let mut replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-ways");
+        rt.update(|w, _| {
+            w.platform = platform;
+            sync_edit(
+                w.settings.list_input_mut("invite-address"),
+                "edge.example:443 (udp 444)",
+            );
+        });
+        settled(&mut rt);
+        for (key, label) in [
+            ("invite-address-save", "Add address"),
+            (
+                "invite-Edit-edge.example:443 (udp 444)",
+                "Edit edge.example:443 (udp 444)",
+            ),
+            ("invite-address-save", "Save address"),
+            (
+                "invite-share-edge.example:443 (udp 444)",
+                "Share edge.example:443 (udp 444) with all paired devices",
+            ),
+        ] {
+            scroll_list_to(&mut rt, key);
+            let e = element(&rt, key);
+            assert_eq!(e.role, "button");
+            assert_eq!(e.label.as_deref(), Some(label));
+            press(&mut rt, key);
+            settled(&mut rt);
+        }
+        assert!(setting_mutations(&mut replies).is_empty());
+        assert_eq!(
+            rt.state.settings.list_input("serving.hostnames").text,
+            "edge.example:443 (udp 444)"
+        );
+        let key = "invite-Remove-edge.example:443 (udp 444)";
+        scroll_list_to(&mut rt, key);
+        press(&mut rt, key);
+        assert!(rt.state.model.issuance().extras.names.is_empty());
+    }
+}
+
+#[test]
 fn invite_review_keeps_choices_and_cancels_without_editing_settings() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);

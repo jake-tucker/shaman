@@ -24,6 +24,7 @@ pub enum Source {
 pub struct Choices {
     pub network: bool,
     pending_listener: bool,
+    pub mapping_changed: bool,
     pub expanded: bool,
     pub wsl: bool,
     pub relays: BTreeSet<String>,
@@ -61,6 +62,7 @@ impl Choices {
         static EMPTY: Choices = Choices {
             network: false,
             pending_listener: false,
+            mapping_changed: false,
             expanded: false,
             wsl: false,
             relays: BTreeSet::new(),
@@ -77,6 +79,7 @@ impl Choices {
         Self {
             network,
             pending_listener: false,
+            mapping_changed: false,
             expanded: false,
             wsl: host && !network && relays.is_empty(),
             relays,
@@ -229,6 +232,73 @@ impl Choices {
 pub struct Extras {
     pub names: Vec<shaman_protocol::HostnameSpec>,
     pub manual: Vec<shaman_protocol::ManualIpEndpoint>,
+}
+
+pub const MAPPING_CHANGED: &str =
+    "Local listener ports changed. External ports stay as entered. Check your router forwarding.";
+
+pub fn port_details(
+    listener: &ListenerState,
+    sources: &InviteSources,
+    explicit: Option<shaman_protocol::DirectPorts>,
+) -> String {
+    let ListenerState::Open { address } = listener else {
+        return "Listener closed · direct address suspended".into();
+    };
+    let local_udp = sources.udp.map(|u| u.address.port());
+    let tcp = explicit.map_or(address.port(), |p| p.tcp.get());
+    let udp = local_udp.and_then(|u| match explicit {
+        None => Some(u),
+        Some(p) => p.udp.map(|n| n.get()),
+    });
+    let offered = udp.map_or_else(
+        || format!("TCP {tcp} only"),
+        |u| format!("TCP {tcp} · UDP {u}"),
+    );
+    let local = local_udp.map_or_else(|| "UDP unavailable".to_owned(), |u| format!("UDP {u}"));
+    format!("{offered} · Local TCP {address} · {local}")
+}
+
+pub const FORWARDING: &str = "Port forwarding · A bare hostname follows the listener. For external TCP use host:443, 192.0.2.1:443 or [2001:db8::1]:443. For UDP too, use host:443 (udp 8443). If local ports change, check your router forwarding. Shaman cannot verify it.";
+
+impl Extras {
+    pub fn entries(&self) -> impl Iterator<Item = String> + '_ {
+        self.names
+            .iter()
+            .map(ToString::to_string)
+            .chain(self.manual.iter().map(ToString::to_string))
+    }
+    pub fn remove(&mut self, entry: &str) {
+        self.names.retain(|x| x.to_string() != entry);
+        self.manual.retain(|x| x.to_string() != entry);
+    }
+    pub fn save(
+        &mut self,
+        original: Option<&str>,
+        input: &str,
+        hostname: bool,
+    ) -> Result<(), String> {
+        let mut next = self.clone();
+        if let Some(old) = original {
+            if !next.entries().any(|e| e == old) {
+                return Err("Review the address again.".into());
+            }
+            next.remove(old);
+        }
+        let mut draft = crate::connectivity::StagedInviteDraft {
+            invite_only_hostnames: next.names,
+            manual_ips: next.manual,
+            ..Default::default()
+        };
+        if hostname {
+            draft.add_invite_only_hostname(input)?;
+        } else {
+            draft.add_manual_ip(input)?;
+        }
+        self.names = draft.invite_only_hostnames;
+        self.manual = draft.manual_ips;
+        Ok(())
+    }
 }
 
 pub struct Row {
@@ -505,7 +575,19 @@ impl ClientModel {
                 recovery,
             });
         }
-        if let Some(w) = c.warning(held, false) {
+        let extras = &self.issuance.extras;
+        let added = extras.entries().next().is_some();
+        if c.mapping_changed && (added || c.network) {
+            notice("mapping", MAPPING_CHANGED.into());
+        }
+        if added && let ListenerState::Open { address } = self.serving_listener() {
+            let udp = self.invite_sources.udp.map_or_else(
+                || "UDP unavailable · offering TCP only".to_owned(),
+                |u| format!("UDP {}", u.address),
+            );
+            notice("forwarding", format!("Local TCP {address} · {udp}"));
+        }
+        if let Some(w) = c.warning(held, added) {
             notice("relay", w.into())
         }
         let request = match c.request(
@@ -513,7 +595,7 @@ impl ClientModel {
             &self.invite_sources,
             &names,
             held,
-            &Extras::default(),
+            extras,
         ) {
             Ok(r) if self.access_reading().ready && self.access_reading().running == Some(true) => {
                 let mut r = r;
@@ -668,6 +750,7 @@ pub struct Issuance {
     saved: Option<SavedDraft>,
     reviewing: Option<u64>,
     attachment: Attachment,
+    pub extras: Extras,
     pub grant: GrantDraft,
     pub expanded: bool,
     pub sharing: Option<bool>,
@@ -682,6 +765,7 @@ pub struct Issuance {
 impl Default for Issuance {
     fn default() -> Self {
         Self {
+            extras: Extras::default(),
             grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
             expanded: false,
             sharing: None,
@@ -1353,6 +1437,103 @@ mod tests {
         assert_eq!(m.issuance().sharing, Some(false));
         assert!(m.pending_grant(id).is_some());
         assert!(m.issuance().private.is_none());
+    }
+    #[test]
+    fn forwarding_changes_only_implicit_ports_and_warns_on_rebind() {
+        let mut m = model();
+        let listener = |port| ListenerState::Open {
+            address: format!("10.0.0.1:{port}").parse().unwrap(),
+        };
+        m.hear_serving_listener(listener(443));
+        m.begin_invite_ways();
+        m.edit_issuance(|i| {
+            i.extras
+                .save(None, "edge.example:80 (udp 81)", true)
+                .unwrap()
+        });
+        let external = shaman_protocol::DirectPorts::from_dual(80, 81).unwrap();
+        assert!(
+            port_details(m.serving_listener(), m.invite_sources(), Some(external))
+                .starts_with("TCP 80 only")
+        );
+        m.hear_serving_listener(listener(444));
+        m.hear_serving_direct_addresses(InviteSources {
+            udp: Some(shaman_protocol::InviteUdp {
+                address: "10.0.0.1:445".parse().unwrap(),
+                dual_stack: false,
+            }),
+            ..Default::default()
+        });
+        assert!(
+            m.invite_ways()
+                .unwrap()
+                .notices
+                .iter()
+                .any(|n| n.text == MAPPING_CHANGED)
+        );
+        for (ports, expected) in [
+            (None, "TCP 444 · UDP 445"),
+            (Some(external), "TCP 80 · UDP 81"),
+            (
+                Some(shaman_protocol::DirectPorts::from_tcp(80).unwrap()),
+                "TCP 80 only",
+            ),
+        ] {
+            assert!(
+                port_details(m.serving_listener(), m.invite_sources(), ports).starts_with(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn extras_round_trip_and_survive_listener_changes() {
+        let mut e = Extras::default();
+        for bad in [
+            "example.org (udp 80)",
+            "host:0",
+            "host:80 (udp 0)",
+            "host:80 (udp 65536)",
+            "host:80 (udp 1) (udp 2)",
+        ] {
+            assert!(e.save(None, bad, true).is_err(), "{bad}");
+        }
+        for bad in [
+            "192.0.2.1",
+            "192.0.2.1:0",
+            "2001:db8::1:443",
+            "[2001:db8::1]",
+            "192.0.2.1:1 (udp 0)",
+        ] {
+            assert!(e.save(None, bad, false).is_err(), "{bad}");
+        }
+        e.save(None, "desk.example", true).unwrap();
+        e.save(None, "edge.example:443 (udp 443)", true).unwrap();
+        e.save(None, "[2001:db8::1]:443 (udp 444)", false).unwrap();
+        assert!(e.save(Some("desk.example"), "bad:0", true).is_err());
+        let c = Choices::default();
+        let sources = InviteSources::default();
+        for port in [1234, 5678] {
+            let listener = ListenerState::Open {
+                address: format!("10.0.0.1:{port}").parse().unwrap(),
+            };
+            let r = c.request(&listener, &sources, &[], &[], &e).unwrap();
+            assert_eq!(r.reviewed_network.unwrap().listener.port(), port);
+            assert_eq!(
+                r.invite_only_hostnames,
+                ["desk.example", "edge.example:443 (udp 443)"]
+            );
+            assert_eq!(r.manual_addresses, ["[2001:db8::1]:443 (udp 444)"]);
+        }
+        assert!(
+            c.request(&ListenerState::Off, &sources, &[], &[], &e)
+                .is_err()
+        );
+        e.remove("desk.example");
+        for i in 1..shaman_protocol::MAX_DIRECT_HOSTNAMES {
+            e.save(None, &format!("host{i}.example"), true).unwrap();
+        }
+        assert!(e.save(None, "overflow.example", true).is_err());
+        e.save(Some("host1.example"), "new.example", true).unwrap();
     }
     #[test]
     fn preparation_before_listener_never_adds_host_only_to_a_network_invite() {
