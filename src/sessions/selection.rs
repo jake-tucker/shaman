@@ -351,6 +351,7 @@ impl SessionStore {
                 approval_posture: None,
                 author: restored.author,
                 origin: PromptOrigin::Admission(restored.delivery),
+                admitted_here: true,
             },
         );
         Ok(update)

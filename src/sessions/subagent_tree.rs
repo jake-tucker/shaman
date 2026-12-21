@@ -95,6 +95,17 @@ impl SubagentTreePublisher {
             .get(&head)
             .is_some_and(|channel| channel.updates.receiver_count() > 0)
     }
+
+    /// Drops every tree channel whose subscribers have all disconnected.
+    pub(super) fn drop_unsubscribed(&mut self) {
+        self.trees
+            .retain(|_, channel| channel.updates.receiver_count() > 0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn channel_count(&self) -> usize {
+        self.trees.len()
+    }
 }
 
 impl TreeChannel {
@@ -134,7 +145,11 @@ impl SessionStore {
                 channel.announce_change(change);
                 true
             }
-            _ => false,
+            Some(_) => {
+                state.subagent_trees.trees.remove(&top_level);
+                false
+            }
+            None => false,
         }
     }
 

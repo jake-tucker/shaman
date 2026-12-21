@@ -1531,3 +1531,292 @@ async fn deferred_session_records_stay_compact_and_preserve_summary_metadata() {
     assert_eq!(unreadable.workspace, Some(before.session.workspace));
     writer.shutdown().await.unwrap();
 }
+
+/// Eviction sweeps prune unsubscribed subagent tree channels (and any cached
+/// deferred subagent rows belonging to those trees), even when the session
+/// itself stays held and is not evicted.
+#[tokio::test]
+async fn eviction_sweep_prunes_unsubscribed_subagent_trees_and_stored_rows() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store(data_dir.path()).await;
+    let (root_id, child_id) = settled_tree(&store, workspace.path());
+    writer.shutdown().await.unwrap();
+
+    let (_repository, writer, restarted) = store_over(repository).await;
+    let held = restarted.hydrate(root_id).await.unwrap();
+    // Simulate deferred subagent rows cached for a tree member alongside an
+    // active tree subscription.
+    restarted
+        .state
+        .lock()
+        .unwrap()
+        .stored_subagent_rows
+        .insert(child_id, Vec::new());
+    let feed = restarted
+        .subscribe_subagent_tree(root_id)
+        .expect("subscribe to subagent tree");
+    assert_eq!(restarted.subagent_tree_channel_count(), 1);
+    assert_eq!(restarted.stored_subagent_rows_count(), 1);
+
+    // While subscribed, sweep keeps both the channel and cached rows.
+    assert_eq!(
+        restarted.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        []
+    );
+    assert_eq!(restarted.subagent_tree_channel_count(), 1);
+    assert_eq!(restarted.stored_subagent_rows_count(), 1);
+
+    // Once the subscriber drops, the eviction sweep prunes the dead tree
+    // channel and its cached deferred rows even though `held` prevents
+    // evicting the session tree itself.
+    drop(feed);
+    assert_eq!(
+        restarted.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        []
+    );
+    assert_eq!(restarted.subagent_tree_channel_count(), 0);
+    assert_eq!(restarted.stored_subagent_rows_count(), 0);
+
+    // Re-subscribing after pruning works and delivers subsequent updates.
+    let mut second_feed = restarted
+        .subscribe_subagent_tree(root_id)
+        .expect("re-subscribe to subagent tree");
+    assert_eq!(restarted.subagent_tree_channel_count(), 1);
+    restarted
+        .set_title(root_id, "Retitled after tree prune")
+        .expect("rename triggers tree update");
+    let update = second_feed
+        .updates
+        .try_recv()
+        .expect("re-subscribed tree receives update");
+    assert!(matches!(
+        update.change,
+        crate::protocol::SubagentTreeChange::TopLevelRetitled { ref title, .. }
+            if title == "Retitled after tree prune"
+    ));
+    drop(second_feed);
+    drop(held);
+    writer.shutdown().await.unwrap();
+}
+
+/// Evicting an idle tree releases reloadable per-session live state
+/// (`resume_states`, `subagent_identity`, `context_breakdown`) so both roots
+/// and native subagents compact `live` back to `None`, and drops restored
+/// historical `PromptOwner` entries while keeping prompts admitted by this
+/// process (ADR-0022).
+#[tokio::test]
+async fn evicting_idle_tree_releases_reloadable_live_state_and_restored_prompt_owners() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store(data_dir.path()).await;
+    let (root_id, child_id) = settled_tree(&store, workspace.path());
+    let historical_prompt_id = snapshot(&store, root_id).prompts[0].id;
+    let provider = crate::protocol::ProviderId::new("codex");
+    let resume =
+        crate::provider::ProviderResumeState::new(serde_json::json!({ "thread": "evict-me" }));
+    store
+        .save_resume_state(root_id, provider.clone(), resume.clone())
+        .unwrap();
+    let breakdown = crate::protocol::ContextBreakdown {
+        fill: crate::protocol::ContextFill {
+            occupied_tokens: 1_000,
+            capacity_tokens: Some(100_000),
+        },
+        reserved_tokens: None,
+        parts: vec![crate::protocol::ContextPart {
+            source: crate::protocol::ContextSource::Messages,
+            tokens: 1_000,
+            items: Vec::new(),
+        }],
+        recorded: false,
+    };
+    let last_turn_id = snapshot(&store, root_id).turns.last().map(|turn| turn.id);
+    store.record_context_breakdown(root_id, last_turn_id, breakdown.clone());
+    writer.shutdown().await.unwrap();
+
+    // Restart into deferred mode, hydrate, read breakdown, and admit one new
+    // prompt in this process so ADR-0022 retention is tested alongside pruning.
+    let (_repository, writer, restarted) = store_over(repository).await;
+    let guard = restarted.hydrate(root_id).await.unwrap();
+    assert!(restarted.has_allocated_live_state(root_id));
+    assert!(restarted.has_allocated_live_state(child_id));
+    assert_eq!(
+        restarted.recorded_context_breakdown(root_id).await.unwrap(),
+        Some(breakdown.clone())
+    );
+    assert!(restarted.has_indexed_prompt(historical_prompt_id));
+
+    let admitted_prompt_id = PromptId::new();
+    restarted
+        .admit(
+            root_id,
+            AdmitPromptRequest {
+                delivery: PromptDelivery::Queue,
+                prompt: InitialPrompt {
+                    id: admitted_prompt_id,
+                    text: "Admitted in this process".to_owned(),
+                    references: Vec::new(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+            },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    let turn_id = restarted
+        .deliver_prompt(
+            root_id,
+            admitted_prompt_id,
+            None,
+            DeliveredTurnStatus::Active,
+        )
+        .unwrap()
+        .unwrap()
+        .turn_id;
+    settle(&restarted, root_id, turn_id);
+    assert!(restarted.has_indexed_prompt(admitted_prompt_id));
+    drop(guard);
+
+    // Evict the idle tree: both root and native child compact `live` to None,
+    // restored historical prompt owners are pruned, and the in-process
+    // admitted prompt owner stays indexed.
+    assert_eq!(
+        restarted.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![root_id]
+    );
+    assert!(
+        !restarted.has_allocated_live_state(root_id),
+        "evicted root frees reloadable live state"
+    );
+    assert!(
+        !restarted.has_allocated_live_state(child_id),
+        "evicted native child frees reloadable subagent_identity live state"
+    );
+    assert!(
+        !restarted.has_indexed_prompt(historical_prompt_id),
+        "restored historical prompt owner is pruned on eviction"
+    );
+    assert!(
+        restarted.has_indexed_prompt(admitted_prompt_id),
+        "in-process admitted prompt owner stays indexed across eviction (ADR-0022)"
+    );
+
+    // Rehydrating via the historical prompt owner resolves through SQLite and
+    // reloads resume_state, context_breakdown, and native subagent_identity.
+    let owner_guard = restarted
+        .hydrate_prompt_owner(historical_prompt_id)
+        .await
+        .unwrap();
+    assert_eq!(restarted.resume_state(root_id, &provider), Some(resume));
+    assert_eq!(
+        restarted.recorded_context_breakdown(root_id).await.unwrap(),
+        Some(breakdown)
+    );
+    assert!(
+        restarted.has_indexed_prompt(historical_prompt_id),
+        "rehydrating restores the historical prompt index entry"
+    );
+    assert!(
+        restarted
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&child_id)
+            .and_then(|record| record.live())
+            .and_then(|live| live.subagent_identity.as_ref())
+            .is_some(),
+        "rehydrating reloads native subagent_identity from storage"
+    );
+    drop(owner_guard);
+    writer.shutdown().await.unwrap();
+}
+
+/// Brokered event logs allocate their broadcast follower channel lazily on
+/// subscription and release it when unsubscribed, while keeping `last_seq` and
+/// buffered events intact for reconnecting peers.
+#[tokio::test]
+async fn brokered_event_logs_allocate_follower_channels_lazily_and_release_when_unsubscribed() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_repository, writer, store) = store(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+    settle(&store, session_id, turn_id);
+    store
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&session_id)
+        .unwrap()
+        .snapshot
+        .session
+        .remote_parent = Some(crate::protocol::RemoteParent {
+        peer_fingerprint: "peer-fp".to_owned(),
+        peer_name: "remote".to_owned(),
+        parent_session_id: SessionId::new(),
+        root_session_id: SessionId::new(),
+        delegator_name: None,
+        subagent_name: Some("worker".to_owned()),
+        ancestor_depth: 1,
+        origin_max_depth: 3,
+        origin_max_concurrent: 4,
+        forge: Box::default(),
+    });
+
+    // Telling an event before any peer follows buffers it without allocating a
+    // broadcast follower channel.
+    assert!(store.tell_owning_peer(
+        session_id,
+        crate::protocol::BrokeredSubagentEvent::DelegationStarted {
+            act_id: crate::protocol::ActId::new(),
+            turn_id,
+        },
+    ));
+    assert!(
+        !store.has_allocated_brokered_event_channel(session_id),
+        "unfollowed brokered event log allocates no follower channel"
+    );
+
+    // Following allocates the channel and delivers buffered + live events.
+    let mut feed = store
+        .follow_brokered_events(session_id, None)
+        .expect("follow peer-owned subagent");
+    assert!(store.has_allocated_brokered_event_channel(session_id));
+    assert_eq!(feed.snapshot.buffered_events.len(), 1);
+    let first_seq = feed.snapshot.seq;
+
+    assert!(store.tell_owning_peer(
+        session_id,
+        crate::protocol::BrokeredSubagentEvent::DelegationStarted {
+            act_id: crate::protocol::ActId::new(),
+            turn_id,
+        },
+    ));
+    let live = feed
+        .told
+        .try_recv()
+        .expect("follower receives live brokered event");
+    assert!(live.seq > first_seq);
+
+    // Dropping the follower and sweeping releases the broadcast channel while
+    // keeping buffered events and monotonic sequence numbers for reconnects.
+    drop(feed);
+    let held = store.hydrate(session_id).await.unwrap();
+    assert_eq!(store.evict_idle_trees(Duration::ZERO, &NoActors).await, []);
+    assert!(
+        !store.has_allocated_brokered_event_channel(session_id),
+        "eviction sweep releases unsubscribed brokered event follower channel"
+    );
+
+    let reconnected = store
+        .follow_brokered_events(session_id, Some(first_seq))
+        .expect("reconnect receives missed buffered event");
+    assert_eq!(reconnected.snapshot.buffered_events.len(), 1);
+    assert_eq!(reconnected.snapshot.buffered_events[0].seq, live.seq);
+    drop(reconnected);
+    drop(held);
+    writer.shutdown().await.unwrap();
+}

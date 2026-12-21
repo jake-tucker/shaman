@@ -117,16 +117,22 @@ impl SessionStore {
                 .state
                 .lock()
                 .expect("Session store lock is not poisoned");
-            // Release update channels whose subscribers have all disconnected,
-            // even for deferred or still-held sessions that won't be evicted.
+            let judged_at = Instant::now();
+            // Release broadcast channels whose subscribers have all
+            // disconnected, even for deferred or still-held sessions that
+            // won't be evicted.
             for record in state.sessions.values_mut() {
                 record.updates.drop_if_unsubscribed();
             }
+            for log in state.brokered_event_logs.values_mut() {
+                log.drop_if_unsubscribed();
+            }
+            state.subagent_trees.drop_unsubscribed();
+            state.prune_stored_subagent_rows(idle, judged_at);
             if state.deferred.is_none() {
                 // Nothing could read an evicted history back.
                 return Vec::new();
             }
-            let judged_at = Instant::now();
             let candidates = state.idle_trees(idle, judged_at, true);
             if candidates.is_empty() {
                 return Vec::new();
@@ -438,6 +444,36 @@ impl SessionStoreState {
                 && self.owes_continuation_to_brokered_subagents(session_id))
     }
 
+    /// Prunes cached deferred Subagent rows whose tree is no longer watched
+    /// and has gone idle for `idle`, so one-off reads or closed subagent-tree
+    /// subscriptions do not keep decoded Activity rows pinned indefinitely
+    /// while a concurrent `prepare_subagent_tree` -> `subscribe_subagent_tree`
+    /// is never raced.
+    fn prune_stored_subagent_rows(&mut self, idle: Duration, judged_at: Instant) {
+        if self.stored_subagent_rows.is_empty() {
+            return;
+        }
+        let cached_ids: Vec<SessionId> = self.stored_subagent_rows.keys().copied().collect();
+        for cached_id in cached_ids {
+            let Some(top_level) = self.top_level_of(cached_id) else {
+                self.stored_subagent_rows.remove(&cached_id);
+                continue;
+            };
+            if self.subagent_trees.is_watched(top_level) {
+                continue;
+            }
+            let tree = self.subtree(top_level);
+            let tree_idle = tree.iter().all(|id| {
+                self.sessions.get(id).is_none_or(|record| {
+                    judged_at.saturating_duration_since(record.used_at) >= idle
+                })
+            });
+            if tree_idle {
+                self.stored_subagent_rows.remove(&cached_id);
+            }
+        }
+    }
+
     /// Drops the histories of `tree`, whose saves have all landed, leaving
     /// each Session as one whose history waits in storage: its listing, its
     /// Turns, and its derived readings stay, as at startup.
@@ -446,15 +482,35 @@ impl SessionStoreState {
             let Some(record) = self.sessions.get_mut(&session_id) else {
                 continue;
             };
+            // Prompts admitted by this process stay indexed per ADR-0022;
+            // historical Prompt owners decoded from storage on hydration are
+            // pruned here and reloaded through storage on demand.
+            for prompt in &record.snapshot.prompts {
+                if self
+                    .prompts
+                    .get(&prompt.id)
+                    .is_some_and(|owner| !owner.admitted_here)
+                {
+                    self.prompts.remove(&prompt.id);
+                }
+            }
             let snapshot = &mut record.snapshot;
             snapshot.prompts = Vec::new();
             snapshot.messages = Vec::new();
             snapshot.activities = Vec::new();
             snapshot.transcript = Vec::new();
             snapshot.attachments = Vec::new();
-            // Saved by now, and read from storage once asked for.
+            // Saved or reloadable from storage; clearing these lets clean
+            // records drop their boxed `SessionLiveState` back to `None`.
+            // `lapse_rates` stays so in-flight price lookups answered while
+            // deferred still apply on the next hydration.
             if let Some(live) = record.live.as_deref_mut() {
                 live.file_diffs = Default::default();
+                live.resume_states = Default::default();
+                live.subagent_identity = None;
+                live.context_breakdown = super::HeldContextBreakdown::Unloaded;
+                live.context_breakdown_order = None;
+                live.context_fill_order = None;
             }
             record.compact_live();
             record.unsaved = Unsaved::unheld();
@@ -465,10 +521,6 @@ impl SessionStoreState {
             }
             let parent = record.snapshot.session.parent;
             let child = record.snapshot.session.is_subagent();
-            // Its Prompts' owners stay indexed as this process admitted them:
-            // a retry of the request that created the Session or admitted one
-            // of them is answered as it would have been before the eviction,
-            // once the history it reads is read back in.
             let deferred = self
                 .deferred
                 .as_mut()

@@ -576,6 +576,7 @@ pub(super) fn restored_record(
             approval_posture: None,
             author: prompt.author.clone(),
             origin: PromptOrigin::Admission(prompt.delivery),
+            admitted_here: false,
         });
     }
     let live =

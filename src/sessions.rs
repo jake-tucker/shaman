@@ -1127,6 +1127,43 @@ impl SessionStore {
             .and_then(|record| record.summary.checkout_state.clone())
     }
 
+    #[cfg(test)]
+    pub(super) fn subagent_tree_channel_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .subagent_trees
+            .channel_count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn stored_subagent_rows_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .stored_subagent_rows
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_indexed_prompt(&self, prompt_id: PromptId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .prompts
+            .contains_key(&prompt_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_allocated_brokered_event_channel(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .brokered_event_logs
+            .get(&session_id)
+            .is_some_and(brokered_events::BrokeredEventLog::has_allocated_channel)
+    }
+
     /// Ensures `session_id` (and any unsaved ancestor Sessions) have landed in
     /// durable storage so session-owned rows with foreign keys to `sessions(id)`
     /// — such as published visuals — can commit synchronously before returning.

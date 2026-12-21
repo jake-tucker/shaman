@@ -164,6 +164,11 @@ pub(super) struct PromptOwner {
     /// alike to be the same Prompt.
     pub(super) author: Option<Author>,
     pub(super) origin: PromptOrigin,
+    /// Whether this process admitted the Prompt (rather than merely decoding it
+    /// from storage on hydration). Admitted Prompt owners stay indexed across
+    /// eviction per ADR-0022; storage-decoded owners are pruned on eviction and
+    /// reloaded from storage on demand.
+    pub(super) admitted_here: bool,
 }
 
 pub(super) enum PromptOrigin {
@@ -706,6 +711,7 @@ impl SessionStore {
                     requested_execution_directory: request.execution_directory.path,
                     canonical_execution_directory: execution_path,
                 },
+                admitted_here: true,
             },
         );
         state.sessions.insert(
@@ -920,6 +926,7 @@ impl SessionStore {
                 approval_posture: None,
                 author,
                 origin: PromptOrigin::Admission(request.delivery),
+                admitted_here: true,
             },
         );
         if let Some(change) = reactivation {
