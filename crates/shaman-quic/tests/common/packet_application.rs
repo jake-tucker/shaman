@@ -38,7 +38,7 @@ async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_sh
 #[cfg(feature = "test-support")]
 use super::nat_lab;
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires unprivileged Linux user namespaces, nftables and netem (WSL on Windows)"]
 async fn linux_nat_stream_handoffs() {

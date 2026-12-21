@@ -43,6 +43,7 @@ fn lab(mode: &str, case: &str) -> Command {
     command
 }
 
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 #[ignore = "requires Linux user namespaces and nftables (WSL on Windows)"]
 async fn linux_nat_local_report() {

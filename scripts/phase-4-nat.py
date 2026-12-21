@@ -112,15 +112,36 @@ def bridge(a, b, left, right, mtu):
                     sys.stdout.buffer.flush()
 
 
-def scenario(name, tunnel=False, report=False):
+def report_observations(name, a, relay, alternate, marker):
+    # Use one socket for both approved lab destinations. Output only
+    # verified pairs or an explicit timeout for the local report.
+    if name == "blocked":
+        run("nft insert rule ip lab ingress ip saddr 10.0.1.2 udp sport 4000 drop")
+    for reflector in (relay, alternate):
+        destination = reflector.getsockname()
+        a.sendto(marker, destination)
+        data, observed = receive(reflector)
+        if name == "blocked":
+            check(data is None, "outbound UDP block")
+            print(f"{destination[0]}:{destination[1]} -")
+            continue
+        check(data == marker, "full-size request")
+        reflector.sendto(data, observed)
+        check(receive(a) == (marker, destination), "full-size echo")
+        print(f"{destination[0]}:{destination[1]} {observed[0]}:{observed[1]}")
+
+
+def scenario(name, mode=None):
     router = namespace()
     a, control = host(router, 1)
-    b, _ = host(router, 2)
+    if mode != "--report":
+        b, _ = host(router, 2)
     relay, listener = host(router, 3)
     alternate = udp("10.0.3.2", 4001)
-    stranger = udp("10.0.3.2", 4002)
-    listener.bind(("10.0.3.2", 5000))
-    listener.listen()
+    if mode != "--report":
+        stranger = udp("10.0.3.2", 4002)
+        listener.bind(("10.0.3.2", 5000))
+        listener.listen()
     os.setns(router)
     os.close(router)
     Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
@@ -163,30 +184,14 @@ table ip lab {{
         Path("/proc/sys/net/netfilter/nf_conntrack_udp_timeout").write_text("1")
         rules = rules.replace(f"ip daddr {public} udp dport 6001 dnat to 10.0.1.2:4000", "")
     run("nft -f -", rules)
+    marker = bytes(1232)
+    if mode == "--report":
+        return report_observations(name, a, relay, alternate, marker)
     control.settimeout(1)
     listener.settimeout(1)
     control.connect(listener.getsockname())
     channel, _ = listener.accept()
     channel.settimeout(1)
-    marker = bytes(1232)
-    if report:
-        # Use one socket for both approved lab destinations. Output only
-        # verified pairs or an explicit timeout for the local report.
-        if name == "blocked":
-            run("nft insert rule ip lab ingress ip saddr 10.0.1.2 udp sport 4000 drop")
-        for reflector in (relay, alternate):
-            destination = reflector.getsockname()
-            a.sendto(marker, destination)
-            data, observed = receive(reflector)
-            if name == "blocked":
-                check(data is None, "outbound UDP block")
-                print(f"{destination[0]}:{destination[1]} -")
-                continue
-            check(data == marker, "full-size request")
-            reflector.sendto(data, observed)
-            check(receive(a) == (marker, destination), "full-size echo")
-            print(f"{destination[0]}:{destination[1]} {observed[0]}:{observed[1]}")
-        return
     for sock, expected in [(a, (public, 6001)), (b, (other, 6002))]:
         sock.sendto(marker, relay.getsockname())
         data, observed = receive(relay)
@@ -215,7 +220,7 @@ table ip lab {{
         before = fragmentation_failures()
     if name == "netem":
         run("tc qdisc add dev lan2 root netem delay 10ms loss 10% reorder 50%")
-    if tunnel:
+    if mode == "--bridge":
         if dependent:
             # Allocate the destination-specific mapping first. Otherwise a
             # reverse packet can create a conntrack entry using the old port
@@ -259,11 +264,8 @@ table ip lab {{
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--report":
-        scenario(sys.argv[2], report=True)
-        sys.exit()
-    if len(sys.argv) == 3 and sys.argv[1] == "--bridge":
-        scenario(sys.argv[2], tunnel=True)
+    if len(sys.argv) == 3 and sys.argv[1] in ("--bridge", "--report"):
+        scenario(sys.argv[2], sys.argv[1])
         sys.exit()
     for case in ("independent", "filter", "mapping", "mapping-filter", "hairpin-on",
                  "hairpin-off", "expiry", "rebind", "netem", "mtu", "relay-mtu", "one-way"):
