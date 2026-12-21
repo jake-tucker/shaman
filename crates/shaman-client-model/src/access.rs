@@ -165,23 +165,15 @@ impl PendingOffer {
     }
 
     pub fn guidance(self, route: OfferRoute) -> String {
-        let action = match self {
-            Self::Paused(reason) => {
-                return format!(
-                    "{reason} Cancel acceptance in {}.",
-                    match route {
-                        OfferRoute::Terminal => "/connect",
-                        OfferRoute::Desktop => "/connect in the TUI",
-                    }
-                );
-            }
-            Self::Held => "Answer",
-            Self::Made => "Withdraw",
-            Self::Accepted | Self::Withdrawing => "Check progress",
-        };
         let destination = match route {
             OfferRoute::Terminal => "/connect",
             OfferRoute::Desktop => "/connect in the TUI",
+        };
+        let action = match self {
+            Self::Paused(reason) => return format!("{reason} Cancel acceptance in {destination}."),
+            Self::Held => "Answer",
+            Self::Made => "Withdraw",
+            Self::Accepted | Self::Withdrawing => "Check progress",
         };
         format!("{action} in {destination}.")
     }
@@ -381,7 +373,12 @@ impl AccessFlow {
             let pin = short_fingerprint(&offer.fingerprint);
             lines.push((
                 format!("held-{}", offer.id),
-                if offer.answer.is_some() {
+                if offer.is_paused() {
+                    format!(
+                        "Pairing back with {} · {pin} is paused. {guidance}",
+                        offer.peer
+                    )
+                } else if offer.answer.is_some() {
                     format!("Pairing back with {} · {pin}. {guidance}", offer.peer)
                 } else {
                     format!("{} · {pin} offered to pair back. {guidance}", offer.peer)

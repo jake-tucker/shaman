@@ -794,22 +794,44 @@ pub(super) async fn reverse_invite(laptop: &TestServer, address: SocketAddr) -> 
 
 #[tokio::test]
 async fn a_different_grant_pauses_before_commit() {
-    let (workstation, laptop) = offered_directly("different-grant").await;
-    workstation.accept_offer().await;
-    let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![laptop.way()]).await;
-    assert_eq!(
-        saying(&laptop, &workstation, invite, offer.id)
-            .await
-            .await
-            .unwrap(),
-        "not_formed"
+    use shaman::protocol::{IssueInviteRequest, PeerGrant, PostureCeiling};
+    let private = shaman::protocol::pair_back_terms(false);
+    let ceiling_only = PeerGrant::new(private.capabilities().iter().copied(), PostureCeiling::Ask);
+    let capabilities_only = PeerGrant::new(
+        private
+            .capabilities()
+            .iter()
+            .copied()
+            .filter(|c| *c != shaman::protocol::PeerCapability::UsageRead),
+        private.posture_ceiling(),
     );
-    assert_eq!(held_up(&workstation).await, Some(OfferHeldUp::TermsChanged));
-    assert_eq!(laptop.peer_count().await, 0);
-    assert_eq!(workstation.peer_count().await, 1);
-    workstation.shutdown().await;
-    laptop.shutdown().await;
+    for (channel, grant) in [
+        ("different-grant", capabilities_only),
+        ("different-ceiling", ceiling_only),
+    ] {
+        let (workstation, laptop) = offered_directly(channel).await;
+        workstation.accept_offer().await;
+        let offer = workstation.held_offer().await;
+        let invite = laptop
+            .client
+            .issue_invite(IssueInviteRequest::offering(vec![laptop.way()]).granting(grant))
+            .await
+            .unwrap()
+            .invite
+            .0;
+        assert_eq!(
+            saying(&laptop, &workstation, invite, offer.id)
+                .await
+                .await
+                .unwrap(),
+            "not_formed"
+        );
+        assert_eq!(held_up(&workstation).await, Some(OfferHeldUp::TermsChanged));
+        assert_eq!(laptop.peer_count().await, 0);
+        assert_eq!(workstation.peer_count().await, 1);
+        workstation.shutdown().await;
+        laptop.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -861,36 +883,47 @@ async fn a_commit_that_landed_with_its_answer_lost_is_not_replayed() {
 /// Pairing stands as an ordinary one, and what the offering side held is swept.
 #[tokio::test]
 async fn a_withdrawal_losing_the_race_to_a_landed_commit_leaves_an_ordinary_pairing() {
-    let (workstation, laptop) = offered_directly("withdraw-race").await;
-    let route = HoldingRoute::to(laptop.serving_address(), 2).await;
-    workstation.accept_offer().await;
-    let offer = workstation.held_offer().await;
-    let invite = reverse_invite(&laptop, route.address).await;
-    let told = saying(&laptop, &workstation, invite, offer.id).await;
-    route.holds_someone().await;
-    timeout(PROGRESS_DEADLINE, async {
-        while laptop.peer_count().await == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the commit lands");
-
-    laptop
-        .client
-        .withdraw_offer(offer.id)
+    for (channel, decline) in [("withdraw-race", false), ("decline-race", true)] {
+        let (workstation, laptop) = offered_directly(channel).await;
+        let route = HoldingRoute::to(laptop.serving_address(), 2).await;
+        workstation.accept_offer().await;
+        let offer = workstation.held_offer().await;
+        let invite = reverse_invite(&laptop, route.address).await;
+        let told = saying(&laptop, &workstation, invite, offer.id).await;
+        route.holds_someone().await;
+        timeout(PROGRESS_DEADLINE, async {
+            while laptop.peer_count().await == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
-        .expect("withdraw");
-    route.release();
+        .expect("the commit lands");
 
-    assert_eq!(told.await.unwrap(), "formed");
-    workstation.remote_comes_to_be(LAPTOP).await;
-    laptop.looks_at_remote().await;
-    laptop.offers_clear().await;
-    assert_eq!(laptop.peer_count().await, 1, "listed in /serve, to remove");
+        if decline {
+            workstation
+                .client
+                .answer_offer(offer.id, AnswerOfferRequest::Decline)
+                .await
+                .unwrap();
+        } else {
+            laptop
+                .client
+                .withdraw_offer(offer.id)
+                .await
+                .expect("withdraw");
+        }
+        route.release();
 
-    workstation.shutdown().await;
-    laptop.shutdown().await;
+        assert_eq!(told.await.unwrap(), "formed");
+        workstation.remote_comes_to_be(LAPTOP).await;
+        laptop.looks_at_remote().await;
+        laptop.offers_clear().await;
+        assert_eq!(laptop.peer_count().await, 1, "listed in /serve, to remove");
+
+        assert_eq!(workstation.peer_count().await, 1);
+        workstation.shutdown().await;
+        laptop.shutdown().await;
+    }
 }
 
 /// A way that has gone stale says so in the accepting Server's own words, and
@@ -934,6 +967,7 @@ async fn a_code_the_offering_machine_refuses_with_picks_no_sentence() {
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
     for code in [
+        "pair_back_not_offerable",
         "relay_login_needed",
         "relay_different_accounts",
         "relay_cap_reached",

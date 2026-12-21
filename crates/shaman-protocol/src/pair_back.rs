@@ -236,15 +236,30 @@ impl InboundReview {
     }
 }
 
+impl HeldOffer {
+    pub fn is_paused(&self) -> bool {
+        self.answer
+            .as_ref()
+            .and_then(OfferAcceptance::pause_reason)
+            .is_some()
+    }
+}
+
 impl OfferAcceptance {
     pub fn pause_reason(&self) -> Option<&'static str> {
-        match self.held_up {
-            Some(OfferHeldUp::TermsChanged) => Some(
+        self.held_up.as_ref()?.pause_reason()
+    }
+}
+
+impl OfferHeldUp {
+    pub fn pause_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::TermsChanged => Some(
                 "Permissions or ceiling changed. Use a fresh ordinary invite and review access.",
             ),
-            Some(OfferHeldUp::RedemptionFailed {
+            Self::RedemptionFailed {
                 why: RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut,
-            }) => Some(
+            } => Some(
                 "Check pairing first. The other machine may already have granted access. If unresolved, review a fresh ordinary invite.",
             ),
             _ => None,
@@ -269,4 +284,18 @@ pub fn pair_back_terms(network_read: bool) -> crate::PeerGrant {
         .chain(network_read.then_some(NetworkRead)),
         crate::PostureCeiling::Routine,
     )
+}
+
+impl crate::StatedGrant {
+    /// Evidence of a review must contain both fields exactly as saved.
+    /// Never apply the compatibility defaults used for live peer readings.
+    pub fn reviewed_grant(&self) -> Option<crate::PeerGrant> {
+        let ceiling = self.posture_ceiling?;
+        if ceiling == crate::PostureCeiling::Unknown {
+            return None;
+        }
+        let capabilities = self.capabilities.as_deref()?;
+        let grant = crate::PeerGrant::new(capabilities.iter().copied(), ceiling);
+        (grant.capabilities() == capabilities).then_some(grant)
+    }
 }

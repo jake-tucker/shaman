@@ -1177,10 +1177,8 @@ impl PairBack {
         let grant = match &made_offer.grant {
             None if !made_offer.reviewed => crate::protocol::pair_back_terms(false),
             Some(terms) => {
-                let grant = terms.grant().ok_or_else(invalid)?;
-                if &crate::protocol::StatedGrant::from(grant.clone()) != terms
-                    || (!made_offer.reviewed && grant != crate::protocol::pair_back_terms(false))
-                {
+                let grant = terms.reviewed_grant().ok_or_else(invalid)?;
+                if !made_offer.reviewed && grant != crate::protocol::pair_back_terms(false) {
                     return Err(invalid());
                 }
                 grant
@@ -1434,16 +1432,19 @@ impl PairBack {
                 "This machine holds that one as a Remote already, so the offer has ended",
             ));
         }
-        let accepted = self
-            .change_held(redeemer, id, |offer| {
-                let offer = offer.as_mut()?;
-                // The Remote coming of a redemption goes by the name it began
-                // under, and is known by it should this Server stop midway.
-                if matches!(
-                    offer.standing,
-                    Standing::Redeeming { .. } | Standing::Paused { .. }
-                ) {
-                    return None;
+        self.change_held(redeemer, id, |offer| {
+                let offer = offer.as_mut().ok_or_else(offer_not_found)?;
+                match &offer.standing {
+                    Standing::Paused { reason, .. } => {
+                        let why = reason.pause_reason().unwrap_or("Review a fresh ordinary invite.");
+                        return Err(PairingFailure::new(SessionErrorCode::PairBackNotOfferable,
+                            format!("This offer is paused. {why} You can cancel acceptance.")));
+                    }
+                    Standing::Redeeming { .. } => return Err(PairingFailure::new(
+                        SessionErrorCode::OfferBeingRedeemed,
+                        "This machine is pairing with that one right now, under the name it was given. Look again in a moment",
+                    )),
+                    Standing::Waiting | Standing::Accepted { .. } => {}
                 }
                 let network_sharing = offer.reviewed.and(accepted_network_sharing);
                 if offer.standing == Standing::Waiting {
@@ -1461,16 +1462,9 @@ impl PairBack {
                 if offer.notice == Notice::Untold {
                     offer.notice = Notice::Passed;
                 }
-                Some(())
+                Ok(())
             })?
-            .ok_or_else(offer_not_found)?;
-        if accepted.is_none() {
-            return Err(PairingFailure::new(
-                SessionErrorCode::OfferBeingRedeemed,
-                "This machine is pairing with that one right now, under the name it was given. \
-                 Look again in a moment",
-            ));
-        }
+            .ok_or_else(offer_not_found)??;
         self.start_afresh(id);
         self.offers_changed(redeemer);
         Ok(())
@@ -1648,7 +1642,14 @@ impl PairBack {
                     OfferAnswer::Gone
                 };
             }
-            Ok(Err(error)) if error.code == SessionErrorCode::PairBackNotOfferable => {
+            _ if redeemer.holds_remote_of(pin) => {
+                self.settle_held(redeemer, id, None);
+                return OfferAnswer::Formed;
+            }
+            Ok(Err(error))
+                if !error.said_by_the_other
+                    && error.code == SessionErrorCode::PairBackNotOfferable =>
+            {
                 self.settle_held(
                     redeemer,
                     id,
@@ -1662,10 +1663,6 @@ impl PairBack {
             Ok(Err(failure)) => redemption_failure_of(&failure),
             Err(_) => RedemptionFailure::TimedOut,
         };
-        if redeemer.holds_remote_of(pin) {
-            self.settle_held(redeemer, id, None);
-            return OfferAnswer::Formed;
-        }
         let next = match failure {
             RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut => Standing::Paused {
                 name,
@@ -1839,7 +1836,13 @@ pub(super) fn recover_offers(
                         },
                     };
                 }
-                Standing::Accepted { .. } if offer.approved.is_none() => {
+                Standing::Accepted { .. }
+                    if offer
+                        .approved
+                        .as_ref()
+                        .and_then(crate::protocol::StatedGrant::reviewed_grant)
+                        .is_none() =>
+                {
                     offer.standing = Standing::Waiting;
                     offer.notice = Notice::Untold;
                 }
@@ -2414,37 +2417,101 @@ mod tests {
 
     #[tokio::test]
     async fn upgrade_preserves_waiting_requires_review_and_never_replays_interrupted_offers() {
-        for (standing, paused) in [
-            (serde_json::json!("waiting"), false),
-            (serde_json::json!({"accepted":{"name":"desk"}}), false),
-            (serde_json::json!({"redeeming":{"name":"desk"}}), true),
+        use serde_json::json;
+        let peer = shaman_pairing::EnrollmentStandIn::start("desk").await;
+        let pin = peer.pin();
+        let (_, invite) = peer.issue_invite(vec![Way::Direct(peer.primary_addr())]);
+        let claimant = Uuid::new_v4();
+        let unrelated = Fingerprint::from_bytes([0xbb; 32]);
+        let original = crate::protocol::PeerGrantPreset::Observe.grant();
+        let check_access = |server: &ServingController| {
+            let peers = server.list_peers();
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].fingerprint, pin.to_hex());
+            assert_eq!(peers[0].grant.grant(), Some(original.clone()));
+            assert!(server.redeemer().holds_remote_of(unrelated));
+            assert!(!server.redeemer().holds_remote_of(pin));
+        };
+        let accepted = json!({"accepted":{"name":"desk"}});
+        for (standing, approved, claimed) in [
+            (json!("waiting"), json!(null), false),
+            (json!("waiting"), json!(null), true),
+            (accepted.clone(), json!(null), false),
+            (
+                accepted.clone(),
+                json!({"capabilities":["sessions:read"]}),
+                false,
+            ),
+            (
+                accepted.clone(),
+                json!({"posture_ceiling":"routine"}),
+                false,
+            ),
+            (
+                accepted.clone(),
+                json!({"capabilities":["future"],"posture_ceiling":"routine"}),
+                false,
+            ),
+            (
+                accepted.clone(),
+                json!({"capabilities":["sessions:read"],"posture_ceiling":"future"}),
+                false,
+            ),
+            (
+                accepted,
+                json!({"capabilities":["sessions:read","sessions:read"],"posture_ceiling":"routine"}),
+                false,
+            ),
+            (json!({"redeeming":{"name":"desk"}}), json!(null), false),
         ] {
+            let paused = standing.get("redeeming").is_some();
             let data = tempfile::tempdir().unwrap();
             let id = Uuid::new_v4();
-            let pin = Fingerprint::from_bytes([0xaa; 32]);
             let file = data.path().join(PEERS_FILE);
-            let notice = if standing == "waiting" {
-                "untold"
+            let notice = if claimed {
+                json!({"given":claimant})
+            } else if standing == "waiting" {
+                json!("untold")
             } else {
-                "passed"
+                json!("passed")
             };
-            let fixture = serde_json::json!([{"id":pin.to_hex(),"pin":pin.to_hex(),"name":"desk",
+            let mut fixture = json!([{"id":pin.to_hex(),"pin":pin.to_hex(),"name":"desk",
+                "capabilities":original.capabilities(), "posture_ceiling":original.posture_ceiling(),
                 "offer":{"id":id,"made_at":0,"standing":standing,"notice":notice}}]);
+            if !approved.is_null() {
+                fixture[0]["offer"]["approved"] = approved;
+            }
             std::fs::write(&file, fixture.to_string()).unwrap();
+            let remotes = json!([{"name":"other","fingerprint":unrelated.to_hex(),"ways":[],"status":"available","server_pin":unrelated.to_hex()}]);
+            std::fs::write(data.path().join("remotes.json"), remotes.to_string()).unwrap();
             for _ in 0..2 {
                 let started = server(&data);
+                check_access(&started);
                 let offers = started.offers().borrow().clone();
                 assert_eq!(offers.held[0].id, id);
-                assert_eq!(offers.held[0].notice, !paused);
-                assert_eq!(
-                    offers.held[0]
-                        .answer
-                        .as_ref()
-                        .and_then(|a| a.pause_reason())
-                        .is_some(),
-                    paused
-                );
+                assert_eq!(offers.held[0].notice, !paused && !claimed);
+                assert_eq!(offers.held[0].is_paused(), paused);
+                if claimed {
+                    assert!(matches!(
+                        started.claim_offer_notice(id, Uuid::new_v4()),
+                        Ok(false)
+                    ));
+                    assert!(matches!(started.claim_offer_notice(id, claimant), Ok(true)));
+                }
                 assert!(!started.pair_back.told_offer(pin).unwrap().accepted);
+                let answer = started
+                    .pair_back
+                    .take_word(
+                        started.redeemer(),
+                        pin,
+                        OfferWord::Invite {
+                            id,
+                            invite: invite.clone().into(),
+                        },
+                    )
+                    .await;
+                assert_eq!(answer, OfferAnswer::NotAccepted);
+                assert_eq!(peer.commits(), 0);
                 started.shutdown().await;
             }
             let started = server(&data);
@@ -2455,14 +2522,26 @@ mod tests {
                     network_sharing: None,
                 },
             );
-            assert_eq!(accepted.is_err(), paused);
+            if paused {
+                let refusal = accepted.unwrap_err();
+                assert_eq!(refusal.code, SessionErrorCode::PairBackNotOfferable);
+                assert!(
+                    refusal.message.contains("paused") && refusal.message.contains("Check pairing")
+                );
+                started
+                    .answer_offer(id, AnswerOfferRequest::Decline)
+                    .unwrap_or_else(|e| panic!("{}", e.message));
+                check_access(&started);
+            } else {
+                accepted.unwrap_or_else(|e| panic!("{}", e.message));
+            }
             started.shutdown().await;
             let reopened = server(&data);
-            assert_eq!(
-                reopened.pair_back.told_offer(pin).unwrap().accepted,
-                !paused
-            );
-            if !paused {
+            check_access(&reopened);
+            if paused {
+                assert!(reopened.pair_back.told_offer(pin).is_none());
+            } else {
+                assert!(reopened.pair_back.told_offer(pin).unwrap().accepted);
                 let stored = super::super::read_peers(&file).unwrap();
                 assert_eq!(
                     stored[0].offer.as_ref().unwrap().approved,
@@ -2474,6 +2553,43 @@ mod tests {
                 );
             }
             reopened.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrading_made_offers_only_issues_for_exact_terms_or_legacy_private_access() {
+        use crate::protocol::{StatedGrant, pair_back_terms};
+        let private = StatedGrant::from(pair_back_terms(false));
+        let partial = StatedGrant {
+            posture_ceiling: None,
+            ..private.clone()
+        };
+        for (reviewed, grant, sharing, allowed) in [
+            (false, None, None, true),
+            (false, Some(pair_back_terms(true).into()), None, false),
+            (true, None, Some(false), false),
+            (true, Some(partial), Some(false), false),
+            (true, Some(private.clone()), None, false),
+            (true, Some(private), Some(false), true),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let pin = Fingerprint::from_bytes([0xbb; 32]);
+            let mut offer = made(1, false);
+            offer.reviewed = reviewed;
+            offer.grant = grant;
+            offer.network_sharing = sharing;
+            let records = serde_json::json!([{"name":"desk","fingerprint":pin.to_hex(),"ways":[],"status":"available","server_pin":pin.to_hex(),"offer":offer}]);
+            std::fs::write(data.path().join("remotes.json"), records.to_string()).unwrap();
+            let started = server(&data);
+            let way = serving(&started).await;
+            let result = started
+                .pair_back
+                .issue_bound_invite(started.redeemer(), pin, offer.id, &[way])
+                .await;
+            assert_eq!(result.is_ok(), allowed, "{offer:?}");
+            assert!(started.redeemer().holds_remote_of(pin));
+            assert_eq!(started.redeemer().offers_made_to(pin), vec![offer]);
+            started.shutdown().await;
         }
     }
 

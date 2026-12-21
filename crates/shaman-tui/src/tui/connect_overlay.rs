@@ -1157,15 +1157,8 @@ impl ConnectOverlay {
             Some(prepared) => {
                 let reviewed = prepared.supports_network_sharing_review;
                 let pb_reviewed = draft.pair_back.chosen() && reviewed;
-                let pb_grant = pb_reviewed.then(|| {
-                    if draft.pair_back_network_read {
-                        crate::protocol::PeerGrantPreset::Operate.grant().into()
-                    } else {
-                        crate::protocol::PeerGrantPreset::Operate
-                            .unreviewed_grant()
-                            .into()
-                    }
-                });
+                let pb_grant = pb_reviewed
+                    .then(|| crate::protocol::pair_back_terms(draft.pair_back_network_read).into());
                 (
                     reviewed.then_some(draft.network_sharing),
                     reviewed,
@@ -1722,12 +1715,15 @@ impl ConnectOverlay {
     /// answer is awaited, that answer says.
     pub(super) fn take_offers(&mut self, offers: PairBackOffers) {
         self.offers.take(offers);
-        let gone = matches!(
-            &self.state,
-            ConnectOverlayState::Accepting(accepting)
-                if !accepting.asked() && !self.offers.holds(accepting.offer().id)
-        );
-        if gone {
+        let exit = match &self.state {
+            ConnectOverlayState::Accepting(form) => match self.offers.held(form.offer().id) {
+                Some(offer) if offer.is_paused() => Some("This offer is paused"),
+                None if !form.asked() => Some("That offer no longer stands"),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(message) = exit {
             let ConnectOverlayState::Accepting(accepting) = std::mem::take(&mut self.state) else {
                 return;
             };
@@ -1735,7 +1731,7 @@ impl ConnectOverlay {
                 selected: accepting.selected(),
                 armed: false,
                 note: Some(PickerNote {
-                    text: "That offer no longer stands".to_owned(),
+                    text: message.to_owned(),
                     failed: true,
                 }),
             };
@@ -1782,12 +1778,7 @@ impl ConnectOverlay {
         let Some(PickerRow::Offer(offer)) = self.selected_row() else {
             return;
         };
-        if offer
-            .answer
-            .as_ref()
-            .and_then(|a| a.pause_reason())
-            .is_some()
-        {
+        if offer.is_paused() {
             return;
         }
         let offer = offer.clone();

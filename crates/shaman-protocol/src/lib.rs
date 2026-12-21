@@ -3900,12 +3900,11 @@ pub struct RedeemInviteRequest {
     /// on `Commit` so mutual agreement confirms only if it has not changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked_serving_share: Option<bool>,
-    /// Independently chosen reverse grant for a pair-back offer (`None` uses
-    /// `Operate.unreviewed_grant()`).
+    /// A reviewed offer requires explicit capabilities and a posture ceiling.
+    /// An unreviewed offer uses fixed private terms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_back_grant: Option<StatedGrant>,
-    /// Independently chosen reverse local sharing preference for a pair-back
-    /// offer (`None` stays private).
+    /// A reviewed offer requires an explicit reverse sharing choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_back_network_sharing: Option<bool>,
     /// Whether the reverse pair-back choices were explicitly reviewed.

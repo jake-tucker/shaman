@@ -170,8 +170,8 @@ impl OfferBook {
         self.offers = PairBackOffers::default();
     }
 
-    pub(super) fn holds(&self, id: uuid::Uuid) -> bool {
-        self.offers.held.iter().any(|offer| offer.id == id)
+    pub(super) fn held(&self, id: uuid::Uuid) -> Option<&HeldOffer> {
+        self.offers.held.iter().find(|offer| offer.id == id)
     }
 
     /// The offer the Remote `name` was made, where one stands.
@@ -455,8 +455,8 @@ pub(super) fn held_row(offer: &HeldOffer, now: SessionTimestamp) -> String {
 
 /// Why a redemption failed, in this machine's own words: `peer` is the one name
 /// in them that came from elsewhere, and that as can be shown.
-fn failure_said(why: RedemptionFailure, peer: &str) -> String {
-    match why {
+fn failure_said(why: RedemptionFailure, peer: &str) -> Option<String> {
+    Some(match why {
         RedemptionFailure::NotReached => format!("no way {peer} offers answered"),
         RedemptionFailure::RelayLoginNeeded => {
             format!("{peer} offers only a relay this machine is not logged in at; see /relay")
@@ -477,13 +477,9 @@ fn failure_said(why: RedemptionFailure, peer: &str) -> String {
         RedemptionFailure::TooManyWays => {
             format!("{peer} offered more ways than this machine tries")
         }
-        RedemptionFailure::TimedOut => format!("{peer} did not finish pairing in time"),
-        RedemptionFailure::OutcomeUnknown => format!(
-            "pairing confirmation may have reached {peer}, and its answer was lost; waiting for a \
-             fresh invite"
-        ),
+        RedemptionFailure::TimedOut | RedemptionFailure::OutcomeUnknown => return None,
         RedemptionFailure::Refused => format!("{peer} refused it"),
-    }
+    })
 }
 
 /// What is said of an offer this Server holds, its row selected.
@@ -495,32 +491,38 @@ pub(super) fn held_detail(offer: &HeldOffer) -> Vec<String> {
              it does not already have"
         )];
     };
-    if let Some(reason) = answer.pause_reason() {
-        return vec![format!(
+    let paused = || {
+        let reason = answer
+            .pause_reason()
+            .expect("paused offer has recovery guidance");
+        vec![format!(
             "Paused. {reason} Cancel acceptance to end this offer. Original access stays."
-        )];
-    }
+        )]
+    };
     let waiting = format!(
         "Accepted as {}. Waiting on {peer}: it pairs once someone on that machine opens /connect \
          or looks at this one",
         said_name(&answer.name)
     );
-    let held_up = answer.held_up.as_ref().map(|why| match why {
-        OfferHeldUp::TermsChanged => "Review a fresh ordinary invite.".to_owned(),
+    let Some(why) = &answer.held_up else {
+        return vec![waiting];
+    };
+    let detail = match why {
+        OfferHeldUp::TermsChanged => return paused(),
         OfferHeldUp::ServingOff => format!("{peer} is not serving, so it has no way to offer yet"),
         OfferHeldUp::NoWay => format!("{peer} serves, and has no way to offer yet"),
         OfferHeldUp::RedemptionFailed { why } => {
-            format!(
-                "The last try failed, and is tried again by itself: {}",
-                failure_said(*why, &peer)
-            )
+            let Some(message) = failure_said(*why, &peer) else {
+                return paused();
+            };
+            format!("The last try failed, and is tried again by itself: {message}")
         }
         OfferHeldUp::NotRedeemed => "The last try failed; it is tried again by itself".to_owned(),
         OfferHeldUp::CannotAssemble { reason } => {
             format!("Could not assemble an invite for this offer: {reason}")
         }
-    });
-    std::iter::once(waiting).chain(held_up).collect()
+    };
+    vec![waiting, detail]
 }
 
 /// What is said of an offer this Server made, the Remote's row selected.

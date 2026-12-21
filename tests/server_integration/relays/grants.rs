@@ -2570,22 +2570,34 @@ async fn pairing_review_reverse_pair_back_independent_across_restart_and_legacy_
         })
         .await
         .unwrap();
-    let forward_remote = mac
-        .client
-        .redeem_invite(RedeemInviteRequest {
-            invite: issued.invite,
-            name: Some("studio".to_owned()),
-            ways: Vec::new(),
-            pair_back: true,
-            network_sharing: Some(true),
-            network_sharing_reviewed: true,
-            acked_serving_share: prepared.serving_share,
-            pair_back_grant: Some(PeerGrantPreset::Operate.unreviewed_grant().into()),
-            pair_back_network_sharing: Some(false),
-            pair_back_reviewed: true,
-        })
-        .await
-        .unwrap();
+    let reviewed = RedeemInviteRequest {
+        invite: issued.invite,
+        name: Some("studio".to_owned()),
+        ways: Vec::new(),
+        pair_back: true,
+        network_sharing: Some(true),
+        network_sharing_reviewed: true,
+        acked_serving_share: prepared.serving_share,
+        pair_back_grant: Some(PeerGrantPreset::Operate.unreviewed_grant().into()),
+        pair_back_network_sharing: Some(false),
+        pair_back_reviewed: true,
+    };
+    let incomplete = shaman::protocol::StatedGrant {
+        capabilities: Some(vec![shaman::protocol::PeerCapability::SessionsRead]),
+        posture_ceiling: None,
+    };
+    for grant in [None, Some(incomplete)] {
+        let result = mac
+            .client
+            .redeem_invite(RedeemInviteRequest {
+                pair_back_grant: grant,
+                ..reviewed.clone()
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(studio.client.list_peers().await.unwrap().is_empty());
+    }
+    let forward_remote = mac.client.redeem_invite(reviewed).await.unwrap();
     assert!(forward_remote.network_sharing.is_confirmed_shared(false));
 
     // Restart BOTH servers before Studio reviews and accepts the reverse offer!
@@ -2801,6 +2813,11 @@ async fn pairing_review_unreviewed_v162_legacy_offer_upgrade_and_one_sided_retai
             .await
             .unwrap();
 
+        let made = mac.client.list_offers().await.unwrap().made.pop().unwrap();
+        assert_eq!(
+            made.grant,
+            Some(shaman::protocol::pair_back_terms(false).into())
+        );
         // Upgrade legacy Studio to v162 and restart before accepting.
         studio.timings.pairing_protocol = PairingProtocol::CURRENT;
         studio.restart().await;
