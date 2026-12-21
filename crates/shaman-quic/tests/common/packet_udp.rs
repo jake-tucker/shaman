@@ -88,7 +88,9 @@ impl PacketPort for Observed {
                 self.1.checks.lock().unwrap().received_bytes += wire.len();
             }
             if self.1.short_return.load(Ordering::Acquire) && wire.len() >= FULL_UDP_LEN {
-                if !data {
+                if data {
+                    self.1.timeline.lock().unwrap().lost_data();
+                } else {
                     self.1.timeline.lock().unwrap().lost();
                     self.1.blocked.notify_one();
                 }
@@ -480,11 +482,55 @@ async fn hostname_udp_resolves_both_families_with_a_proxied_websocket() {
     }
 }
 
-pub(super) async fn exercise(_linux_mtu: bool) {
-    exercise_with_phase(_linux_mtu, None).await;
+struct LiveLeg {
+    carrier: shaman_pairing::relay::PacketCarrier,
+    port: Port,
+    traffic: Arc<Traffic>,
 }
 
-async fn exercise_with_phase(_linux_mtu: bool, profile: Option<loss::Cut>) {
+struct Subscription<'a> {
+    harness: &'a RealPairingHarness,
+    fixture: &'a super::packet_fixture::PacketFixture,
+    peer: Fingerprint,
+    conn: &'a H3PairingConnection,
+    updates: Box<
+        shaman_pairing::PairingUpdateStream<
+            shaman_pairing::compression::Gunzipped<shaman_quic::H3PairingAnswerBody>,
+        >,
+    >,
+    viewer: Arc<shaman_quic::DirectH3Carrier>,
+    demand: shaman_pairing::PacketDemand,
+    caller: LiveLeg,
+    server: LiveLeg,
+}
+
+impl Subscription<'_> {
+    async fn usage_update(&mut self) {
+        self.harness
+            .update_peer(
+                self.peer,
+                UpdatePeerRequest::holding([PeerCapability::UsageRead]),
+            )
+            .await;
+        assert_eq!(
+            self.updates.next().await.unwrap().grant.capabilities,
+            Some(vec![PeerCapability::UsageRead])
+        );
+    }
+}
+
+async fn health(conn: &H3PairingConnection) {
+    assert!(matches!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
+}
+
+async fn with_subscription(
+    check_interval: Duration,
+    size_recheck: Duration,
+    run: impl AsyncFnOnce(Subscription<'_>),
+) {
     let harness = RealPairingHarness::start("packet-udp").await;
     let signer = harness.seam.identity_signer().await.unwrap();
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [42; 32]);
@@ -500,15 +546,9 @@ async fn exercise_with_phase(_linux_mtu: bool, profile: Option<loss::Cut>) {
         super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
     let addr = fixture.udp.unwrap();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
-    let packets = if profile.is_some() {
-        packets
-            .with_udp_check_interval(loss::CHECK)
-            .with_udp_size_recheck(loss::FULL_CHECK)
-    } else {
-        packets
-            .with_udp_check_interval(Duration::from_millis(260))
-            .with_udp_size_recheck(Duration::from_millis(220))
-    };
+    let packets = packets
+        .with_udp_check_interval(check_interval)
+        .with_udp_size_recheck(size_recheck);
     let mut wait = packets.wait(&signer).await.unwrap();
     let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
         packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -573,7 +613,7 @@ async fn exercise_with_phase(_linux_mtu: bool, profile: Option<loss::Cut>) {
     };
     updates.next().await.unwrap();
     let viewer = shaman_quic::DirectH3Carrier::new(conn.clone());
-    let mut demand = shaman_pairing::PacketDemand {
+    let demand = shaman_pairing::PacketDemand {
         relay: Some(fixture.address.clone()),
         ways: super::packet_application::test_joins(&peer),
         server: harness.server_pin,
@@ -587,176 +627,176 @@ async fn exercise_with_phase(_linux_mtu: bool, profile: Option<loss::Cut>) {
     viewer.set_packet_demand(demand.clone());
     // This fixture owns its ports. Don't start actual direct traversal.
     assert!(viewer.start_traversal(Default::default(), |_| std::future::pending()));
-    if let Some(cut) = profile {
-        cut.measure(
-            &c,
-            &s,
-            async || {
-                harness
-                    .update_peer(
-                        peer.fingerprint(),
-                        UpdatePeerRequest::holding([PeerCapability::UsageRead]),
-                    )
-                    .await;
-                assert_eq!(
-                    updates.next().await.unwrap().grant.capabilities,
-                    Some(vec![PeerCapability::UsageRead])
-                );
-            },
-            async || {
-                assert!(matches!(
-                    conn.check_health().await.unwrap(),
-                    H3HealthCheckOutcome::Compatible(_)
-                ));
-            },
-        )
-        .await;
-    } else {
-        for (i, (left, right)) in [
-            (true, true),
-            (false, true),
-            (false, false),
-            (true, false),
-            (true, true),
-            (true, true),
-            (true, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let start = std::time::Instant::now();
-            match i {
-                0 => (),
-                1 => {
-                    c.blackhole.store(true, Ordering::Relaxed);
-                    c.wait_for_losses(3).await;
-                    // Establish framed ingress before measuring replies.
-                    conn.check_health().await.unwrap();
-                }
-                2 => assert!(serve.replace(None).await),
-                3 => {
-                    // Rotate while suspect. New keys still need their own full proof.
-                    c.standby.store(true, Ordering::Relaxed);
-                    c.rotate.store(true, Ordering::Relaxed);
-                    c.rebound.notified().await;
-                    c.wait_for_losses(6).await;
-                    // No further check once the round closes on an inactive leg.
-                    assert!(
-                        timeout(Duration::from_millis(850), c.wait_for_losses(7))
-                            .await
-                            .is_err()
-                    );
-                    c.standby.store(false, Ordering::Relaxed);
-                    demand.upgrades = true;
-                    viewer.set_packet_demand(demand.clone());
-                    timeout(Duration::from_secs(2), c.rebound.notified())
-                        .await
-                        .expect("app demand wakes idle recovery");
-                    // Drain the last successful observation before restoring the link.
-                    c.reflected.notified().await;
-                    c.blackhole.store(false, Ordering::Relaxed);
-                    c.reflected.notified().await;
-                }
-                4 => assert!(serve.replace(Some(observe(&served, &s))).await),
-                6 => {
-                    // A reduced MTU on just the return path still passes small echoes.
-                    // A replacement has dropped the original observer already.
-                    s.retired.notified().await;
-                    if _linux_mtu {
-                        #[cfg(feature = "test-support")]
-                        super::nat_lab::reject_oversized_return(&serve, addr).await;
-                    } else {
-                        s.short_return.store(true, Ordering::Relaxed);
-                        s.wait_for_return_loss().await;
-                    }
-                }
-                _ => {
-                    assert!(serve.replace(Some(observe(&served, &s))).await);
-                    assert!(call.replace(Some(observe(&caller, &c))).await);
-                }
-            }
-            let counts = || {
-                [&c, &s].map(|leg| {
-                    [
-                        leg.sent.load(Ordering::Relaxed),
-                        leg.received.load(Ordering::Relaxed),
-                    ]
-                })
-            };
-            let before = counts();
-            let cap = if i % 2 == 0 {
-                PeerCapability::SessionsRead
-            } else {
-                PeerCapability::UsageRead
-            };
-            harness
-                .update_peer(peer.fingerprint(), UpdatePeerRequest::holding([cap]))
-                .await;
-            let load = async {
-                for result in
-                    futures_util::future::join_all((0..8).map(|_| conn.check_health())).await
-                {
-                    assert!(matches!(
-                        result.unwrap(),
-                        H3HealthCheckOutcome::Compatible(_)
-                    ));
-                }
-            };
-            let (update, control) = tokio::join!(
-                async {
-                    let update = updates.next().await;
-                    (update, start.elapsed().as_micros())
-                },
-                async {
-                    load.await;
-                    start.elapsed().as_micros()
-                }
-            );
-            let (update, output) = update;
-            eprintln!("transition-{i} control_us={control} output_us={output}");
-            assert_eq!(update.unwrap().grant.capabilities, Some(vec![cap]));
-            for ((old, new), enabled) in before.into_iter().zip(counts()).zip([left, right]) {
-                for (a, b) in old.into_iter().zip(new) {
-                    assert_eq!(b > a, enabled, "transition {i}, counts {old:?} -> {new:?}");
-                }
-            }
-            assert_eq!(id, conn.stable_id());
-            assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
-        }
-        // Now interrupt the remaining UDP leg while issuing real work. Do
-        // not wait for the driver to detect loss before asking for output.
-        c.blackhole.store(true, Ordering::Relaxed);
-        let interrupted = std::time::Instant::now();
-        let output = async {
-            harness
-                .update_peer(
-                    peer.fingerprint(),
-                    UpdatePeerRequest::holding([PeerCapability::UsageRead]),
-                )
-                .await;
-            assert_eq!(
-                updates.next().await.unwrap().grant.capabilities,
-                Some(vec![PeerCapability::UsageRead])
-            );
-            interrupted.elapsed().as_micros()
-        };
-        let control = async {
-            assert!(matches!(
-                conn.check_health().await.unwrap(),
-                H3HealthCheckOutcome::Compatible(_)
-            ));
-            interrupted.elapsed().as_micros()
-        };
-        let (output, control) = tokio::join!(output, control);
-        eprintln!("active-loss control_us={control} output_us={output}");
-    }
+    run(Subscription {
+        harness: &harness,
+        fixture: &fixture,
+        peer: peer.fingerprint(),
+        conn: &conn,
+        updates,
+        viewer,
+        demand,
+        caller: LiveLeg {
+            carrier: call,
+            port: caller,
+            traffic: c,
+        },
+        server: LiveLeg {
+            carrier: serve,
+            port: served,
+            traffic: s,
+        },
+    })
+    .await;
     assert_eq!(id, conn.stable_id());
     assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
-    drop((updates, conn, outgoing, _incoming, wait));
+    drop((conn, outgoing, _incoming, wait));
     handle.shutdown_abrupt().await;
     fixture.listener.abort();
     fixture.relay.shutdown().await.unwrap();
     harness.shutdown().await;
+}
+
+pub(super) async fn exercise(linux_mtu: bool) {
+    with_subscription(
+        Duration::from_millis(260),
+        Duration::from_millis(220),
+        async |sub| transitions(sub, linux_mtu).await,
+    )
+    .await;
+}
+
+async fn transitions(mut sub: Subscription<'_>, _linux_mtu: bool) {
+    let conn = sub.conn;
+    let id = conn.stable_id();
+    let (call, serve) = (&sub.caller.carrier, &sub.server.carrier);
+    let (c, s) = (&sub.caller.traffic, &sub.server.traffic);
+    for (i, (left, right)) in [
+        (true, true),
+        (false, true),
+        (false, false),
+        (true, false),
+        (true, true),
+        (true, true),
+        (true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = std::time::Instant::now();
+        match i {
+            0 => (),
+            1 => {
+                c.blackhole.store(true, Ordering::Relaxed);
+                c.wait_for_losses(3).await;
+                // Establish framed ingress before measuring replies.
+                conn.check_health().await.unwrap();
+            }
+            2 => assert!(serve.replace(None).await),
+            3 => {
+                // Rotate while suspect. New keys still need their own full proof.
+                c.standby.store(true, Ordering::Relaxed);
+                c.rotate.store(true, Ordering::Relaxed);
+                c.rebound.notified().await;
+                c.wait_for_losses(6).await;
+                // No further check once the round closes on an inactive leg.
+                assert!(
+                    timeout(Duration::from_millis(850), c.wait_for_losses(7))
+                        .await
+                        .is_err()
+                );
+                c.standby.store(false, Ordering::Relaxed);
+                sub.demand.upgrades = true;
+                sub.viewer.set_packet_demand(sub.demand.clone());
+                timeout(Duration::from_secs(2), c.rebound.notified())
+                    .await
+                    .expect("app demand wakes idle recovery");
+                // Drain the last successful observation before restoring the link.
+                c.reflected.notified().await;
+                c.blackhole.store(false, Ordering::Relaxed);
+                c.reflected.notified().await;
+            }
+            4 => assert!(serve.replace(Some(observe(&sub.server.port, s))).await),
+            6 => {
+                // A reduced MTU on just the return path still passes small echoes.
+                // A replacement has dropped the original observer already.
+                s.retired.notified().await;
+                if _linux_mtu {
+                    #[cfg(feature = "test-support")]
+                    super::nat_lab::reject_oversized_return(serve, sub.fixture.udp.unwrap()).await;
+                } else {
+                    s.short_return.store(true, Ordering::Relaxed);
+                    s.wait_for_return_loss().await;
+                }
+            }
+            _ => {
+                assert!(serve.replace(Some(observe(&sub.server.port, s))).await);
+                assert!(call.replace(Some(observe(&sub.caller.port, c))).await);
+            }
+        }
+        let counts = || {
+            [c, s].map(|leg| {
+                [
+                    leg.sent.load(Ordering::Relaxed),
+                    leg.received.load(Ordering::Relaxed),
+                ]
+            })
+        };
+        let before = counts();
+        let cap = if i % 2 == 0 {
+            PeerCapability::SessionsRead
+        } else {
+            PeerCapability::UsageRead
+        };
+        sub.harness
+            .update_peer(sub.peer, UpdatePeerRequest::holding([cap]))
+            .await;
+        let load = async {
+            for result in futures_util::future::join_all((0..8).map(|_| conn.check_health())).await
+            {
+                assert!(matches!(
+                    result.unwrap(),
+                    H3HealthCheckOutcome::Compatible(_)
+                ));
+            }
+        };
+        let (update, control) = tokio::join!(
+            async {
+                let update = sub.updates.next().await;
+                (update, start.elapsed().as_micros())
+            },
+            async {
+                load.await;
+                start.elapsed().as_micros()
+            }
+        );
+        let (update, output) = update;
+        eprintln!("transition-{i} control_us={control} output_us={output}");
+        assert_eq!(update.unwrap().grant.capabilities, Some(vec![cap]));
+        for ((old, new), enabled) in before.into_iter().zip(counts()).zip([left, right]) {
+            for (a, b) in old.into_iter().zip(new) {
+                assert_eq!(b > a, enabled, "transition {i}, counts {old:?} -> {new:?}");
+            }
+        }
+        assert_eq!(id, conn.stable_id());
+        assert_eq!(
+            sub.fixture.relay.workload_metrics().unwrap().active_joins,
+            1
+        );
+    }
+    // Interrupt the remaining UDP leg while issuing real work.
+    c.blackhole.store(true, Ordering::Relaxed);
+    let interrupted = std::time::Instant::now();
+    let (output, control) = tokio::join!(
+        async {
+            sub.usage_update().await;
+            interrupted.elapsed().as_micros()
+        },
+        async {
+            health(conn).await;
+            interrupted.elapsed().as_micros()
+        }
+    );
+    eprintln!("active-loss control_us={control} output_us={output}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
