@@ -1061,6 +1061,73 @@ async fn a_relay_demotion_cannot_send_the_server_back_to_an_unreachable_direct_p
 }
 
 #[tokio::test]
+async fn fresh_path_proof_does_not_renew_the_old_primary_choice() {
+    let relay = RouteOwner::Relay {
+        association_id: 91,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), relay, &[(1, RouteOwner::Direct)]).await;
+    let (_, direct) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(
+            RouteOwner::Direct,
+            rig.router.addr(1),
+        ))
+        .await
+        .unwrap();
+
+    // Drive the client announcements independently. The relay's demotion
+    // never arrives, though its socket still answers a fresh challenge.
+    rig.client_coord.shutdown().await;
+    let announce = |id, status| {
+        rig.client_conn
+            .path(id)
+            .unwrap()
+            .announce_status(status)
+            .unwrap()
+    };
+    let bound = Duration::from_millis(300);
+    announce(direct, PathStatus::Available);
+    wait_async_until(bound, || async {
+        rig.server_coord.snapshot().await.unwrap().active_primary == Some(direct)
+    })
+    .await;
+    rig.server_conn.path(PathId::ZERO).unwrap().probe().unwrap();
+    let observed = rig.server_coord.observed_paths();
+    wait_until(bound, || {
+        observed
+            .borrow()
+            .validated_backups
+            .iter()
+            .any(|(_, owner)| *owner == relay)
+    })
+    .await;
+
+    // Backup(direct) can precede the next choice. A PATH_RESPONSE
+    // establishes reachability but does not express a scheduling decision.
+    announce(direct, PathStatus::Backup);
+    wait_async_until(bound, || async {
+        rig.server_coord
+            .snapshot()
+            .await
+            .unwrap()
+            .routes
+            .iter()
+            .any(|r| r.path_id == direct && r.remote_status == Some(PathStatus::Backup))
+    })
+    .await;
+    assert_eq!(
+        rig.server_coord.snapshot().await.unwrap().active_primary,
+        Some(direct)
+    );
+    announce(PathId::ZERO, PathStatus::Available);
+    wait_async_until(bound, || async {
+        rig.server_coord.snapshot().await.unwrap().active_primary == Some(PathId::ZERO)
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn peer_removal_fences_a_route_waiting_for_network_resume() {
     let relay = RouteOwner::Relay {
         association_id: 89,

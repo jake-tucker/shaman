@@ -355,6 +355,9 @@ pub struct ServerMultipathDriver {
     /// Paths demoted from `Primary` during promotion; excluded from ready
     /// backups until fresh post-demotion validation succeeds (`#1279`).
     demoted_awaiting_revalidation: HashSet<PathId>,
+    /// Available arrived before establishment while another primary
+    /// was still healthy. Only that primary's demotion can act on it.
+    deferred_available: HashSet<PathId>,
     pending_remote_status: BoundedPendingRemoteStatus,
     last_capacity: Option<MultipathCapacity>,
     fresh_recovery: Option<FreshRecoveryNeed>,
@@ -468,6 +471,7 @@ impl ServerMultipathCoordinator {
             active_primary: Some(PathId::ZERO),
             routes,
             demoted_awaiting_revalidation: HashSet::new(),
+            deferred_available: HashSet::new(),
             pending_remote_status: BoundedPendingRemoteStatus::new(pending_cap),
             last_capacity,
             fresh_recovery: None,
@@ -762,6 +766,9 @@ impl ServerMultipathDriver {
             // the prior primary is silently dead).
             e.local_status = PathStatus::Backup;
             e.role = PathRole::Standby;
+            if remote_status == Some(PathStatus::Available) {
+                self.deferred_available.insert(id);
+            }
         }
     }
 
@@ -772,6 +779,7 @@ impl ServerMultipathDriver {
             return;
         };
 
+        self.deferred_available.remove(&id);
         entry.remote_status = Some(status);
         entry.remote_validated = true;
 
@@ -798,7 +806,7 @@ impl ServerMultipathDriver {
             }
             PathStatus::Backup => {
                 if self.active_primary == Some(id) {
-                    if let Some(target) = self.best_client_available_survivor(Some(id)) {
+                    if let Some(target) = self.deferred_primary() {
                         self.promote_path(target, PromotionReason::PeerStatusCoordination, false);
                     }
                 } else if let Some(path) = self.conn.path(id) {
@@ -993,6 +1001,7 @@ impl ServerMultipathDriver {
         };
 
         self.active_primary = Some(target_id);
+        self.deferred_available.clear();
         shaman_pairing::traversal_event!(
             "server QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"
         );
@@ -1007,17 +1016,13 @@ impl ServerMultipathDriver {
         });
     }
 
-    fn best_client_available_survivor(&self, exclude: Option<PathId>) -> Option<PathId> {
-        self.routes
-            .values()
-            .filter(|e| {
-                Some(e.path_id) != exclude
-                    && e.is_validated_permitted_survivor(false)
-                    // Backup(old) may beat Available(new). A lost path
-                    // can still carry a cached pre-demotion Available.
-                    && !self.demoted_awaiting_revalidation.contains(&e.path_id)
-                    && e.remote_status == Some(PathStatus::Available)
-            })
+    fn deferred_primary(&self) -> Option<PathId> {
+        // A fresh PATH_RESPONSE can make a demoted path a ready backup,
+        // but cannot renew a scheduling decision from before the switch.
+        self.deferred_available
+            .iter()
+            .filter_map(|id| self.routes.get(id))
+            .filter(|e| e.is_validated_permitted_survivor(false))
             .max_by_key(|e| (e.preference, e.path_id))
             .map(|e| e.path_id)
     }
@@ -1241,6 +1246,8 @@ impl ServerMultipathDriver {
                 break;
             };
             self.routes.remove(&pid);
+            self.demoted_awaiting_revalidation.remove(&pid);
+            self.deferred_available.remove(&pid);
         }
     }
 
