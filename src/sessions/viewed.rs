@@ -28,24 +28,25 @@ impl SessionStore {
         if record.snapshot.session.is_subagent() {
             return Err(ViewSessionError::SubagentSession);
         }
-        if record
-            .live()
-            .is_some_and(|live| live.viewed_operations.contains(&request.operation_id))
+        if state
+            .viewed_operations
+            .contains(&(session_id, request.operation_id))
         {
             return Ok(record.summary());
         }
         let viewed_at = state.next_timestamp();
-        let record = state
-            .sessions
-            .get_mut(&session_id)
-            .expect("Session existence was checked while holding the store lock");
-        record.summary.standing_inputs.viewed_at = Some(viewed_at);
-        record
-            .live_mut()
+        let summary = {
+            let record = state
+                .sessions
+                .get_mut(&session_id)
+                .expect("Session existence was checked while holding the store lock");
+            record.summary.standing_inputs.viewed_at = Some(viewed_at);
+            record.unsaved.note_summary();
+            record.summary()
+        };
+        state
             .viewed_operations
-            .insert(request.operation_id);
-        record.unsaved.note_summary();
-        let summary = record.summary();
+            .insert((session_id, request.operation_id), ());
         state.publish_catalog_change(SessionCatalogChange::StandingInputsChanged {
             session_id,
             inputs: summary.standing_inputs.clone(),

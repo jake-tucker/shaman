@@ -177,6 +177,76 @@ use prompts::PromptOwner;
 
 const SESSION_UPDATE_CAPACITY: usize = 256;
 
+/// How many answered per-process idempotency operations (`view` and
+/// `agent_selection`) are kept store-wide, oldest evicted first (ADR-0022).
+const KEPT_ANSWERED_OPERATIONS: usize = 4_096;
+
+/// Bounded FIFO map of recent answered operations, preventing unbounded
+/// growth over server uptime and keeping idle session records free of
+/// per-record operation maps.
+struct AnsweredOperations<K, V> {
+    entries: HashMap<K, V>,
+    order: VecDeque<K>,
+    limit: usize,
+}
+
+impl<K, V> Default for AnsweredOperations<K, V> {
+    fn default() -> Self {
+        Self::with_limit(KEPT_ANSWERED_OPERATIONS)
+    }
+}
+
+impl<K, V> AnsweredOperations<K, V> {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            limit,
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> AnsweredOperations<K, V> {
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.limit == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.entries.len() >= self.limit {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        let before = self.entries.len();
+        self.entries.retain(|key, _| keep(key));
+        if self.entries.len() != before {
+            self.order.retain(|key| self.entries.contains_key(key));
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// The Server's Sessions, their histories and everything derived from them,
 /// behind one lock.
 ///
@@ -397,6 +467,14 @@ struct SessionStoreState {
     /// The brokered Subagents this Server's Sessions spawned on Remotes, and
     /// what their Remotes last said of each (ADR-0095).
     remote_subagents: remote_subagents::RemoteSubagents,
+    /// Recent answered `view` operations kept store-wide for retry idempotency,
+    /// bounded by [`KEPT_ANSWERED_OPERATIONS`] (ADR-0022).
+    viewed_operations: AnsweredOperations<(SessionId, ViewSessionOperationId), ()>,
+    /// Recent answered `agent_selection` operations kept store-wide for retry
+    /// idempotency and conflict detection, bounded by
+    /// [`KEPT_ANSWERED_OPERATIONS`] (ADR-0022).
+    selection_operations:
+        AnsweredOperations<(SessionId, AgentSelectionOperationId), AgentSelection>,
     /// What the Agents of each top-level Session here may change on a Forge,
     /// and of every Subagent beneath it: the remotes its Repository had before
     /// its first Turn (ADR-0112). Stored as each is pinned, and never moved.
@@ -542,8 +620,6 @@ struct SessionLiveState {
     /// reaches the actor after the Continuation it was admitted during has
     /// settled.
     turn_start_admissions: HashMap<PromptId, SessionTimestamp>,
-    selection_operations: HashMap<AgentSelectionOperationId, AgentSelection>,
-    viewed_operations: HashSet<ViewSessionOperationId>,
     selection_retry_prompt: Option<PromptId>,
     resume_states: HashMap<ProviderId, ProviderResumeState>,
     /// The Provider's own identity for the Subagent this Session is, on a
@@ -636,8 +712,6 @@ impl SessionLiveState {
             carried_steers,
             steered_since,
             turn_start_admissions,
-            selection_operations,
-            viewed_operations,
             selection_retry_prompt,
             resume_states,
             subagent_identity,
@@ -664,8 +738,6 @@ impl SessionLiveState {
             && carried_steers.is_none()
             && steered_since.is_empty()
             && turn_start_admissions.is_empty()
-            && selection_operations.is_empty()
-            && viewed_operations.is_empty()
             && selection_retry_prompt.is_none()
             && resume_states.is_empty()
             && subagent_identity.is_none()
@@ -691,36 +763,38 @@ impl SessionLiveState {
     ///   semantics; a failed best-effort write is not held past eviction).
     /// - `context_fill_order`, `context_breakdown_order`: actor-scoped turn
     ///   sequence counters; all actors for an evicted tree have stopped.
-    /// - `lapse_rates`: retained so in-flight price lookups answered while
-    ///   deferred still apply on the next hydration.
-    /// - `selection_operations`, `viewed_operations`, `work_interrupted_at`,
-    ///   `stopped_by_ancestor`: per-process state retained across eviction
-    ///   (ADR-0022).
+    /// - `steered_since`: only orders pending steers; evicted sessions have
+    ///   none.
+    /// - `lapse_rates`: retained only while a price lookup is still in flight
+    ///   so answers arriving while deferred apply on the next hydration;
+    ///   already-resolved rates are dropped and re-forecast on hydration.
+    /// - `work_interrupted_at`, `stopped_by_ancestor`: cleared when the tree
+    ///   contains no brokered subagent; retained when a brokered subagent is
+    ///   present so `owes_continuation_to_brokered_subagents` does not misread
+    ///   an interrupted subagent stretch after rehydration.
     /// - Remaining active-work fields are empty whenever a tree is eligible
     ///   for eviction.
-    fn release_on_eviction(&mut self) {
+    fn release_on_eviction(&mut self, has_brokered_subagent: bool) {
         let Self {
             context_fill_order,
             context_breakdown_order,
             context_breakdown,
             prompt_cache_write: _,
             unstaged_declarations: _,
-            lapse_rates: _,
+            lapse_rates,
             file_diffs,
             steer_targets: _,
             carried_steers: _,
-            steered_since: _,
+            steered_since,
             turn_start_admissions: _,
-            selection_operations: _,
-            viewed_operations: _,
             selection_retry_prompt: _,
             resume_states,
             subagent_identity,
             watches: _,
             subagent_waits: _,
             visual_preview_progress: _,
-            work_interrupted_at: _,
-            stopped_by_ancestor: _,
+            work_interrupted_at,
+            stopped_by_ancestor,
             held_reports: _,
             pull_request_closings: _,
             sidekick_work: _,
@@ -732,8 +806,19 @@ impl SessionLiveState {
         *context_breakdown_order = None;
         *context_breakdown = HeldContextBreakdown::Unloaded;
         *file_diffs = HashMap::new();
+        *steered_since = HashMap::new();
         *resume_states = HashMap::new();
         *subagent_identity = None;
+        if lapse_rates
+            .as_ref()
+            .is_some_and(|rates| !rates.is_in_flight())
+        {
+            *lapse_rates = None;
+        }
+        if !has_brokered_subagent {
+            *work_interrupted_at = None;
+            *stopped_by_ancestor = None;
+        }
     }
 }
 
@@ -1050,6 +1135,8 @@ impl SessionStore {
             brokered_event_logs: Default::default(),
             peer_acts: Default::default(),
             remote_subagents: Default::default(),
+            viewed_operations: Default::default(),
+            selection_operations: Default::default(),
             forge_pins,
             remote_notices: Default::default(),
         };
@@ -1739,6 +1826,12 @@ impl SessionStore {
         state
             .prompts
             .retain(|_, owner| !doomed.contains(&owner.session_id));
+        state
+            .viewed_operations
+            .retain(|(session_id, _)| !doomed.contains(session_id));
+        state
+            .selection_operations
+            .retain(|(session_id, _)| !doomed.contains(session_id));
         for doomed_id in &doomed {
             state.stored_subagent_rows.remove(doomed_id);
         }

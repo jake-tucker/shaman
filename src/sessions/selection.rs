@@ -173,9 +173,9 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .ok_or(AgentSelectionMutationError::SessionNotFound)?;
-        if let Some(previous) = record
-            .live()
-            .and_then(|live| live.selection_operations.get(&request.operation_id))
+        if let Some(previous) = state
+            .selection_operations
+            .get(&(session_id, request.operation_id))
         {
             return if previous == &request.selection {
                 Ok(AgentSelectionMutation {
@@ -228,17 +228,18 @@ impl SessionStore {
                 )));
             }
         }
-        let record = state
+        let retry_prompt_id = state
             .sessions
-            .get_mut(&session_id)
-            .expect("Session existence was checked while holding the store lock");
-        record
-            .live_mut()
-            .selection_operations
-            .insert(request.operation_id, request.selection.clone());
+            .get(&session_id)
+            .expect("Session existence was checked while holding the store lock")
+            .pending_selection_retry_prompt();
+        state.selection_operations.insert(
+            (session_id, request.operation_id),
+            request.selection.clone(),
+        );
         Ok(AgentSelectionMutation {
             selection: request.selection,
-            retry_prompt_id: record.pending_selection_retry_prompt(),
+            retry_prompt_id,
         })
     }
 

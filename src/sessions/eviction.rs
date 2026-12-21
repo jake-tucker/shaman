@@ -447,6 +447,11 @@ impl SessionStoreState {
     /// each Session as one whose history waits in storage: its listing, its
     /// Turns, and its derived readings stay, as at startup.
     fn evict_tree(&mut self, tree: &[SessionId]) {
+        let has_brokered_subagent = tree.iter().any(|session_id| {
+            self.sessions
+                .get(session_id)
+                .is_some_and(|record| record.is_brokered_subagent())
+        });
         for &session_id in tree {
             let Some(record) = self.sessions.get_mut(&session_id) else {
                 continue;
@@ -470,7 +475,7 @@ impl SessionStoreState {
             snapshot.transcript = Vec::new();
             snapshot.attachments = Vec::new();
             if let Some(live) = record.live.as_deref_mut() {
-                live.release_on_eviction();
+                live.release_on_eviction(has_brokered_subagent);
             }
             record.compact_live();
             record.unsaved = Unsaved::unheld();

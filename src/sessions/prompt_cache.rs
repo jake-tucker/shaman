@@ -490,6 +490,14 @@ pub(super) struct LapseRates {
     owed: bool,
 }
 
+impl LapseRates {
+    /// Whether an async price lookup is still awaited; resolved rates can be
+    /// dropped on eviction and re-forecast on the next hydration.
+    pub(super) fn is_in_flight(&self) -> bool {
+        matches!(self.answer, RatesAnswer::Awaited)
+    }
+}
+
 impl SessionStore {
     /// The Model the owning Session's Turn `turn_id` selected, or the
     /// Session's own Agent Selection where the Turn names none yet.
@@ -997,6 +1005,7 @@ impl SessionRecord {
         else {
             return false;
         };
+        rates.owed = matches!(found, RatesAnswer::Awaited);
         rates.answer = found;
         true
     }

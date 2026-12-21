@@ -1115,6 +1115,14 @@ impl SessionRecord {
         if let Some(live) = self.live.as_deref_mut() {
             live.steer_targets
                 .retain(|_, turn_id| !revision.terminal_turns.contains(turn_id));
+            if !live.steered_since.is_empty() {
+                let prompts = &self.snapshot.prompts;
+                live.steered_since.retain(|prompt_id, _| {
+                    prompts.iter().any(|prompt| {
+                        prompt.id == *prompt_id && prompt.status == PromptStatus::Pending
+                    })
+                });
+            }
         }
         // A wait on Subagents that reached the Broker before its Turn did is
         // spent in the Turn this revision begins, told in the same revision.

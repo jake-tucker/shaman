@@ -2241,3 +2241,252 @@ fn prompt_hashes_cover_every_identity_field_and_match_same_references() {
         "every distinct Author value must produce a distinct PromptAuthorHash"
     );
 }
+
+/// Viewing a session, updating its agent selection, promoting a queued prompt
+/// to steer, interrupting a non-brokered session, and resolving prompt-cache
+/// pricing must not leave `Box<SessionLiveState>` pinned on the record after
+/// eviction, while recent view/selection operation retries remain idempotent.
+#[tokio::test]
+async fn viewed_selected_steered_interrupted_and_priced_sessions_compact_live_state_on_eviction() {
+    use crate::protocol::{
+        AgentSelection, AgentSelectionOperationId, ModelId, ProviderId,
+        UpdateAgentSelectionRequest, ViewSessionOperationId, ViewSessionRequest,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store(data_dir.path()).await;
+    let (session_id, first_turn) = working(&store, workspace.path());
+
+    // Queue a follow-up prompt while Turn 1 is active, then promote it to steer
+    // so `steered_since` is populated, then deliver it as a steer.
+    let promoted_id = PromptId::new();
+    store
+        .admit(
+            session_id,
+            AdmitPromptRequest {
+                delivery: PromptDelivery::Queue,
+                prompt: InitialPrompt {
+                    id: promoted_id,
+                    text: "Promote me to steer".to_owned(),
+                    references: Vec::new(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+            },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    store
+        .promote(session_id, promoted_id, super::SteerSupport::Supported)
+        .unwrap();
+    store
+        .deliver_steer(session_id, first_turn, promoted_id)
+        .unwrap();
+
+    // Interrupt the turn (sets `work_interrupted_at`), then settle it.
+    let _ = store.interrupt_or_withdraw(session_id).unwrap();
+    store
+        .finish_provider_turn(
+            session_id,
+            first_turn,
+            ProviderTurnOutcome::Interrupted {
+                trailing_output: Default::default(),
+            },
+        )
+        .unwrap();
+
+    // Record a view operation and an agent-selection operation.
+    let view_op = ViewSessionOperationId::new();
+    store
+        .view(
+            session_id,
+            ViewSessionRequest {
+                operation_id: view_op,
+            },
+        )
+        .unwrap();
+    let selection_op = AgentSelectionOperationId::new();
+    let selection = AgentSelection {
+        provider: ProviderId::new("codex"),
+        model: ModelId::new("gpt-5.5"),
+        options: Vec::new(),
+    };
+    store
+        .apply_agent_selection_command(
+            session_id,
+            UpdateAgentSelectionRequest {
+                operation_id: selection_op,
+                selection: selection.clone(),
+            },
+            None,
+        )
+        .unwrap();
+
+    // Resolve prompt-cache pricing so `lapse_rates` holds a resolved `Priced`
+    // entry (no lookup in flight).
+    let turn_id = {
+        let next_prompt = PromptId::new();
+        store
+            .admit(
+                session_id,
+                AdmitPromptRequest {
+                    delivery: PromptDelivery::Queue,
+                    prompt: InitialPrompt {
+                        id: next_prompt,
+                        text: "Cache write".to_owned(),
+                        references: Vec::new(),
+                        skill_invocations: Vec::new(),
+                        attachments: Vec::new(),
+                    },
+                },
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        store
+            .deliver_prompt(session_id, next_prompt, None, DeliveredTurnStatus::Active)
+            .unwrap()
+            .unwrap()
+            .turn_id
+    };
+    store.note_prompt_cache_turn(
+        session_id,
+        turn_id,
+        crate::provider::CacheLifetime::Assumed(Duration::from_secs(600)),
+        false,
+    );
+    store.note_prompt_cache_output(
+        session_id,
+        turn_id,
+        crate::provider::CacheLifetime::Assumed(Duration::from_secs(600)),
+        crate::protocol::SessionTimestamp(1_000),
+        super::prompt_cache::CacheOutput::Written,
+    );
+    settle(&store, session_id, turn_id);
+    let written_by = snapshot(&store, session_id)
+        .session
+        .prompt_cache
+        .expect("cache written")
+        .written_by;
+    store
+        .price_prompt_cache(
+            session_id,
+            &super::prompt_cache::RatesFor {
+                selection: selection.clone(),
+                written_by,
+            },
+            super::prompt_cache::RatesAnswer::Priced(crate::pricing::PromptRates::flat(
+                crate::pricing::CacheRates {
+                    input: 3.0,
+                    cache_read: Some(0.3),
+                    cache_write: Some(3.75),
+                },
+            )),
+        )
+        .unwrap();
+
+    assert!(store.has_allocated_live_state(session_id));
+
+    // Evicting the idle tree must compact `live` all the way back to `None`.
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![session_id]
+    );
+    assert!(
+        !store.has_allocated_live_state(session_id),
+        "evicting a viewed, selected, steered, interrupted, and priced session compacts live state to None"
+    );
+
+    // Retrying the view operation on the deferred session stays idempotent and
+    // does NOT allocate `Box<SessionLiveState>`.
+    let viewed_again = store
+        .view(
+            session_id,
+            ViewSessionRequest {
+                operation_id: view_op,
+            },
+        )
+        .unwrap();
+    assert!(viewed_again.standing_inputs.viewed_at.is_some());
+    assert!(
+        !store.has_allocated_live_state(session_id),
+        "viewing a deferred session must not allocate SessionLiveState"
+    );
+
+    // Retrying the selection operation after rehydration stays idempotent and
+    // still rejects conflicting selections.
+    let _guard = store.hydrate(session_id).await.unwrap();
+    let retried = store
+        .apply_agent_selection_command(
+            session_id,
+            UpdateAgentSelectionRequest {
+                operation_id: selection_op,
+                selection: selection.clone(),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(retried.selection, selection);
+    let conflicting = AgentSelection {
+        provider: ProviderId::new("codex"),
+        model: ModelId::new("gpt-5.4"),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        store.apply_agent_selection_command(
+            session_id,
+            UpdateAgentSelectionRequest {
+                operation_id: selection_op,
+                selection: conflicting,
+            },
+            None,
+        ),
+        Err(super::AgentSelectionMutationError::OperationConflict)
+    ));
+    drop(_guard);
+    writer.shutdown().await.unwrap();
+
+    // Viewing a freshly restarted deferred session with a brand new operation
+    // also must not allocate `Box<SessionLiveState>`.
+    let (_repository, writer, restarted) = store_over(repository).await;
+    restarted
+        .view(
+            session_id,
+            ViewSessionRequest {
+                operation_id: ViewSessionOperationId::new(),
+            },
+        )
+        .unwrap();
+    assert!(
+        !restarted.has_allocated_live_state(session_id),
+        "viewing a deferred session after restart must not allocate SessionLiveState"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// Store-wide answered-operation rings cap memory in FIFO order and drop
+/// entries for deleted sessions.
+#[test]
+fn answered_operations_ring_evicts_oldest_and_retains_by_predicate() {
+    let mut ring = super::AnsweredOperations::with_limit(2);
+    ring.insert((1u8, 10u8), "a");
+    ring.insert((1u8, 20u8), "b");
+    assert_eq!(ring.len(), 2);
+    // Re-inserting an existing key updates in place without evicting.
+    ring.insert((1u8, 10u8), "a2");
+    assert_eq!(ring.len(), 2);
+    assert_eq!(ring.get(&(1, 10)), Some(&"a2"));
+    // Inserting past the cap evicts the oldest key `(1, 10)`.
+    ring.insert((2u8, 30u8), "c");
+    assert_eq!(ring.len(), 2);
+    assert!(!ring.contains(&(1, 10)));
+    assert_eq!(ring.get(&(1, 20)), Some(&"b"));
+    assert_eq!(ring.get(&(2, 30)), Some(&"c"));
+    // Retaining drops matching session entries cleanly.
+    ring.retain(|(session, _)| *session != 1);
+    assert_eq!(ring.len(), 1);
+    assert!(!ring.contains(&(1, 20)));
+    assert_eq!(ring.get(&(2, 30)), Some(&"c"));
+}
