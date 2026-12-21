@@ -1643,10 +1643,19 @@ impl<C: Client> Runtime<C> {
                     impl ReviewLease for Lease {}
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let id = ask.id;
-                    let result = commands
-                        .verify_invite(ask.prepare)
-                        .await
-                        .map_err(|e| e.to_string());
+                    let result = commands.verify_invite(ask.prepare).await;
+                    if let Err(error) = &result
+                        && let Some(e) = error.downcast_ref::<shaman_protocol::SessionError>()
+                        && e.code == shaman_protocol::SessionErrorCode::RelayLoginNeeded
+                        && let Some(address) =
+                            e.unreachable.as_ref().and_then(|r| r.relay_login_needed())
+                    {
+                        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::InviteVerification(
+                            Answer::LoginNeeded(id, address.to_owned()),
+                        )));
+                        return;
+                    }
+                    let result = result.map_err(|e| e.to_string());
                     let reference = result.as_ref().ok().map(|v| v.reference);
                     let result = result.map(|review| Verified {
                         review,

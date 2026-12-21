@@ -40,6 +40,10 @@ impl Window {
     }
     pub(crate) fn invite_action(&mut self, command: Command, index: usize, tx: &mut Tx) {
         match command {
+            Command::PairOpen if index == 1 => {
+                self.model.expect_selected_machine();
+                tx.focus_when_shown("invite-retry", true);
+            }
             Command::PairOpen => {
                 self.model.open_invite_entry();
                 self.present_invite();
@@ -123,6 +127,13 @@ impl Window {
                     }
                     self.turn_outlook(outlook);
                 }
+            }
+            Command::ConnectConfirm if self.model.retarget_warning().is_some() => {
+                self.model.accept_invite_target()
+            }
+            Command::ConnectConfirm if self.model.invite_login_text().is_some() => {
+                self.model.begin_invite_login();
+                self.reply(Vec::new());
             }
             Command::ConnectConfirm
                 if self.model.pairing().needs_save() || self.model.verified_invite().is_some() =>
@@ -213,6 +224,14 @@ fn discovery_body(w: &Window, kit: &Kit, mut body: El, line: impl Fn(String, Str
             format!("candidate-details-{}", machine.fingerprint),
             machine.details(found, &saved),
         ));
+        if found.selected().is_some() {
+            body = body.child(action(
+                kit,
+                "Paste invite from this machine",
+                Command::PairOpen,
+                1,
+            ));
+        }
         if found.missing().is_none() && machine.saved_remote(&saved).is_some() {
             body = body.child(action(kit, "Manage remote", Command::RemoteAccessOpen, 0));
         }
@@ -503,7 +522,16 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     Command::ConnectCopyFingerprint,
                     0,
                 ));
-            if w.model.invite_name_error().is_none() {
+            if let Some(warning) = w.model.retarget_warning() {
+                body = body
+                    .child(line("invite-mismatch".into(), warning))
+                    .child(action(
+                        kit,
+                        "Continue with the invite’s machine",
+                        Command::ConnectConfirm,
+                        0,
+                    ));
+            } else if w.model.invite_name_error().is_none() {
                 body = body.child(action(kit, "Verify machine", Command::ConnectConfirm, 0));
             }
             for (i, value) in w.model.review_lines().into_iter().enumerate() {
@@ -621,7 +649,14 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             "Pairing in progress. Closing lets accepted work finish.".into(),
         ))
     } else if verified {
-        let panel = if refused {
+        let panel = if let Some(message) = w.model.invite_login_text() {
+            let panel = panel.child(line("invite-login".into(), message));
+            if let Some(label) = w.model.invite_login_action() {
+                panel.child(action(kit, label, Command::ConnectConfirm, 0))
+            } else {
+                panel
+            }
+        } else if refused {
             panel
                 .child(action(kit, "Try again", Command::ConnectConfirm, 0))
                 .child(action(kit, "Use another invite", Command::PairOpen, 0))

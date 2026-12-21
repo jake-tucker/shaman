@@ -294,10 +294,16 @@ pub fn summary(entry: &Relay, global: Option<bool>) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    Surface(u64),
+    Invite,
+}
+
 #[derive(Clone, Debug)]
 struct Pending {
     ticket: Ticket,
-    caller: u64,
+    caller: Caller,
     operation: Operation,
     observed: bool,
     invalidated: bool,
@@ -863,6 +869,9 @@ impl ClientModel {
     /// The caller number routes the accepted answer to a particular terminal surface.
     /// The ticket is local to this model and remains unique across reattachments.
     pub fn ask_relay(&mut self, operation: Operation, caller: u64) {
+        self.queue_relay(operation, Caller::Surface(caller));
+    }
+    pub(crate) fn queue_relay(&mut self, operation: Operation, caller: Caller) -> Ticket {
         let instance = self
             .access_reading
             .relays
@@ -888,7 +897,7 @@ impl ClientModel {
                 invalidated: false,
             });
             entries.queued = Some(Request { ticket, operation });
-            return;
+            return ticket;
         }
         if !matches!(operation, Operation::Serve(..)) {
             entries.display = None;
@@ -905,11 +914,22 @@ impl ClientModel {
             invalidated: false,
         });
         entries.queued = Some(Request { ticket, operation });
+        ticket
     }
     pub fn take_relay_request(&mut self) -> Option<Request> {
         self.access_reading.entries.queued.take()
     }
     pub fn take_relay_answer(&mut self, answer: Answer) -> Option<(u64, Outcome)> {
+        let ticket = answer.ticket;
+        match self.accept_relay_answer(answer)? {
+            (Caller::Surface(id), outcome) => Some((id, outcome)),
+            (Caller::Invite, outcome) => {
+                self.invite_relay_answer(ticket, outcome);
+                None
+            }
+        }
+    }
+    fn accept_relay_answer(&mut self, answer: Answer) -> Option<(Caller, Outcome)> {
         let entries = &mut self.access_reading.entries;
         if let Outcome::Followed { result, refreshed } = &answer.outcome {
             let index = entries
@@ -1055,6 +1075,9 @@ impl ClientModel {
                             entries.notice = progress
                                 .and_then(|l| login_ended(&reply.address, &l.outcome))
                                 .map_or_else(|| CHANGED.into(), |l| l.text);
+                            if caller == Caller::Invite {
+                                return Some((caller, answer.outcome));
+                            }
                             let mut ended = reply.clone();
                             ended.result = Err(entries.notice.clone());
                             return Some((caller, Outcome::Login(ended)));
@@ -1503,6 +1526,181 @@ mod tests {
                 client.access_reading().relays,
                 Some(listing.public_progress())
             );
+        }
+    }
+    fn refuse_invite(client: &mut ClientModel, address: &str) -> Uuid {
+        use crate::invite::VerificationAnswer;
+        let id = client
+            .verify_request(
+                shaman_protocol::PrepareInviteRequest {
+                    invite: shaman_protocol::InviteText("private".into()),
+                    ways: vec![shaman_protocol::Way::Relay(address.into())],
+                },
+                "issuer".into(),
+                "studio".into(),
+            )
+            .id;
+        client
+            .receive_verification(VerificationAnswer::LoginNeeded(id, address.into()))
+            .unwrap()
+            .unwrap_err();
+        id
+    }
+    fn resume(client: &mut ClientModel, list: &RelayListing) -> bool {
+        client.take_invite_resume(
+            "studio",
+            &[shaman_protocol::Way::Relay(list.relays[0].address.clone())],
+        )
+    }
+    fn complete_login(list: &mut RelayListing) {
+        list.revision += 1;
+        let row = &mut list.relays[0];
+        let account = RelayAccount {
+            username: "alex".into(),
+            provider: "github".into(),
+        };
+        row.account = Some(account.clone());
+        row.state = RelayState::LoggedIn;
+        row.login.as_mut().unwrap().outcome = RelayLoginOutcome::Done { account };
+    }
+    #[test]
+    fn invite_login_requires_consent_then_follows_only_the_matching_attempt() {
+        let (mut list, login) = example();
+        let mut client = crate::fixtures::model();
+        let row = list.relays.pop().unwrap();
+        client.relay_listing(&list);
+        refuse_invite(&mut client, &row.address);
+        assert_eq!(client.invite_login_action(), Some("Add and log in"));
+        assert!(client.invite_login_text().unwrap().contains(&row.address));
+        assert!(client.take_relay_request().is_none());
+        client.begin_invite_login();
+        let request = client.take_relay_request().unwrap();
+        assert_eq!(request.operation, Operation::Add(row.address.clone()));
+        list.revision += 1;
+        list.relays.push(row.clone());
+        client.take_relay_answer(Answer {
+            ticket: request.ticket,
+            outcome: Outcome::Added(Ok(Box::new(row.clone())), Some(list.clone())),
+        });
+        let request = client.take_relay_request().unwrap();
+        assert!(matches!(
+            request.operation,
+            Operation::Login { afresh: false, .. }
+        ));
+        list.revision += 1;
+        list.relays[0].login = Some(login.clone());
+        client.take_relay_answer(Answer {
+            ticket: request.ticket,
+            outcome: Outcome::Login(Box::new(LoginAnswer {
+                address: row.address.clone(),
+                problem: None,
+                refreshed: Some(list.public_progress()),
+                result: Ok(RelayLoginStanding::Begun {
+                    login: login.clone(),
+                }),
+            })),
+        });
+        assert!(client.invite_login_text().unwrap().contains("PRIVATE"));
+        let follow = client.take_relay_request().unwrap();
+        assert_eq!(
+            follow.operation,
+            Operation::Follow(row.address, login.attempt)
+        );
+        complete_login(&mut list);
+        let answer = Answer {
+            ticket: follow.ticket,
+            outcome: Outcome::Followed {
+                result: Ok(list.relays[0].login.clone().unwrap()),
+                refreshed: Some(list.public_progress()),
+            },
+        };
+        client.take_relay_answer(answer.clone());
+        assert!(resume(&mut client, &list));
+        client.take_relay_answer(answer);
+        assert!(!resume(&mut client, &list));
+        assert!(client.take_relay_request().is_none());
+        assert!(!client.pairing().busy());
+        assert!(!client.access_reading().relays.as_ref().unwrap().relays[0].serve_through);
+        list.revision += 1;
+        list.relays[0].address = "https://second.example.org".into();
+        list.relays[0].state = RelayState::LoginNeeded;
+        list.relays[0].login = Some(login);
+        client.relay_listing(&list);
+        refuse_invite(&mut client, &list.relays[0].address);
+        assert_eq!(client.invite_login_action(), Some("Show login"));
+        assert!(client.take_relay_request().is_none());
+        client.begin_invite_login();
+        complete_login(&mut list);
+        client.relay_listing(&list);
+        assert!(!resume(&mut client, &list));
+        assert!(client.verification_error().unwrap().contains("Verify"));
+    }
+    #[test]
+    fn invite_login_in_another_client_resumes_only_the_unchanged_open_review() {
+        for change in [
+            "none",
+            "back",
+            "closed",
+            "expired",
+            "records",
+            "superseded",
+            "removed",
+            "new invite",
+            "name",
+            "ways",
+        ] {
+            let mut client = crate::fixtures::model();
+            let (mut list, login) = example();
+            let address = list.relays[0].address.clone();
+            list.relays[0].login = Some(login.clone());
+            client.relay_listing(&list.public_progress());
+            let id = refuse_invite(&mut client, &address);
+            assert!(client.take_relay_request().is_none());
+            assert_eq!(client.invite_login_action(), Some("Show login"));
+            client.begin_invite_login();
+            let request = client.take_relay_request().unwrap();
+            match change {
+                "back" => client.leave_verification(),
+                "closed" => client.close_invite(),
+                "expired" => {
+                    client.receive_verification(crate::invite::VerificationAnswer::Expired(id));
+                }
+                "records" => client.observe_review(&[crate::fixtures::paired("new", "issuer")]),
+                "superseded" => list.relays[0].login.as_mut().unwrap().attempt = Uuid::new_v4(),
+                "removed" => {
+                    list.revision += 1;
+                    let mut empty = list.clone();
+                    empty.relays.clear();
+                    client.relay_listing(&empty);
+                    assert!(!resume(&mut client, &list));
+                }
+                "new invite" => client.open_invite_entry(),
+                _ => {}
+            }
+            complete_login(&mut list);
+            client.relay_listing(&list.public_progress());
+            let resumed = match change {
+                "name" => client
+                    .take_invite_resume("renamed", &[shaman_protocol::Way::Relay(address.clone())]),
+                "ways" => client.take_invite_resume("studio", &[]),
+                _ => resume(&mut client, &list),
+            };
+            assert_eq!(resumed, change == "none", "{change}");
+            client.take_relay_answer(Answer {
+                ticket: request.ticket,
+                outcome: Outcome::Login(Box::new(LoginAnswer {
+                    address,
+                    problem: None,
+                    refreshed: None,
+                    result: Ok(RelayLoginStanding::UnderWay { login }),
+                })),
+            });
+            assert!(!resume(&mut client, &list));
+            assert!(client.invite_login_text().is_none());
+            assert!(client.access_reading().entries.display().is_none());
+            assert!(client.take_relay_request().is_none());
+            assert!(!client.pairing().busy());
+            assert_eq!(client.access_reading().relays, Some(list.public_progress()));
         }
     }
 }

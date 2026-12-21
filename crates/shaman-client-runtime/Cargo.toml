@@ -29,6 +29,7 @@ uuid = { version = "1.18.1", features = ["v4"] }
 zeroize = "1.9.0"
 
 [dev-dependencies]
+shaman-invite = { path = "../shaman-invite" }
 # What the fake GitHub Shaman's own suites share is served with, and what it digests a Git LFS
 # object by.
 axum = "0.8.4"

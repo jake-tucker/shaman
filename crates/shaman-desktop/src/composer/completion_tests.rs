@@ -2215,3 +2215,151 @@ mod discovery {
         assert!(asked(&mut replies).is_empty());
     }
 }
+
+#[test]
+fn selected_machine_paste_needs_retargeting_and_login_needs_consent() {
+    use shaman_client_model::invite::VerificationAnswer;
+    for platform in Platform::ALL {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+        rt.use_clipboard(&rune::clipboard::memory());
+        crate::testing::pose(&mut rt, "invite-discovery");
+        let _ = asked(&mut replies);
+        press(&mut rt, &format!("candidate-select-{}", "ab".repeat(32)));
+        let paste = find(&rt, "invite-pair.open-1").unwrap();
+        assert_eq!(paste.role, "button");
+        assert_eq!(
+            paste.label.as_deref(),
+            Some("Paste invite from this machine")
+        );
+        press(&mut rt, "invite-pair.open-1");
+        rt.paste(crate::invite::example());
+        settle(&mut rt);
+        assert!(text_of(&rt, "invite-mismatch").contains(&"ab".repeat(32)));
+        let confirm = "invite-connect.confirm-0";
+        let button = find(&rt, confirm).unwrap();
+        assert_eq!(button.role, "button");
+        assert_eq!(
+            button.label.as_deref(),
+            Some("Continue with the invite’s machine")
+        );
+        press(&mut rt, confirm);
+        assert_eq!(
+            find(&rt, confirm).unwrap().label.as_deref(),
+            Some("Verify machine")
+        );
+        assert!(asked(&mut replies).is_empty());
+        rt.update(|w, _| {
+            let mut list =
+                w.model
+                    .access_reading()
+                    .relays
+                    .clone()
+                    .unwrap_or(shaman_protocol::RelayListing {
+                        instance: Default::default(),
+                        revision: 0,
+                        relays: vec![],
+                    });
+            list.revision += 1;
+            list.relays.clear();
+            w.model.relay_listing(&list);
+            let ask = w.model.verify_draft().unwrap();
+            w.model
+                .receive_verification(VerificationAnswer::LoginNeeded(
+                    ask.id,
+                    "https://relay.example.org".into(),
+                ));
+        });
+        settle(&mut rt);
+        let add = find(&rt, confirm).unwrap();
+        assert_eq!(add.role, "button");
+        assert_eq!(add.label.as_deref(), Some("Add and log in"));
+        assert!(text_of(&rt, "invite-login").contains("saves the address"));
+        assert!(asked(&mut replies).is_empty());
+        press(&mut rt, "invite-connect.review.back-0");
+        assert_eq!(text_of(&rt, "invite-pin"), "42".repeat(32));
+        assert!(asked(&mut replies).is_empty());
+    }
+}
+
+#[test]
+fn another_window_finishing_login_can_only_repeat_verification_once() {
+    use shaman_client_model::invite::VerificationAnswer;
+    use shaman_protocol::{
+        Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginOutcome, RelayState,
+    };
+    for platform in Platform::ALL {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+        let address = "https://relay.example.org";
+        let mut list = RelayListing {
+            instance: Default::default(),
+            revision: 1,
+            relays: vec![Relay {
+                address: address.into(),
+                state: RelayState::LoginNeeded,
+                account: None,
+                serve_through: false,
+                unreachable: None,
+                pinned_in: None,
+                login_needed_notice: None,
+                login: Some(RelayLogin {
+                    attempt: uuid::Uuid::new_v4(),
+                    outcome: RelayLoginOutcome::Pending,
+                    instructions: None,
+                }),
+            }],
+        };
+        let mut first = None;
+        rt.update(|w, _| {
+            w.model.relay_listing(&list);
+            w.model.review_raw(&crate::invite::example());
+            w.model.set_invite_name("office");
+            w.model.move_invite_way(Some(0), 1);
+            w.present_invite();
+            first = w.model.verify_draft();
+        });
+        let first = first.unwrap();
+        let _ = asked(&mut replies);
+        hand(
+            &mut rt,
+            RuntimeEvent::InviteVerification(VerificationAnswer::LoginNeeded(
+                first.id,
+                address.into(),
+            )),
+        );
+        settle(&mut rt);
+        let show = find(&rt, "invite-connect.confirm-0").unwrap();
+        assert_eq!(show.role, "button");
+        assert_eq!(show.label.as_deref(), Some("Show login"));
+        assert!(asked(&mut replies).is_empty());
+        list.revision += 1;
+        let account = RelayAccount {
+            provider: "git".into(),
+            username: "alex".into(),
+        };
+        list.relays[0].state = RelayState::LoggedIn;
+        list.relays[0].account = Some(account.clone());
+        list.relays[0].login.as_mut().unwrap().outcome = RelayLoginOutcome::Done { account };
+        let done =
+            || RuntimeEvent::Lifecycle(shaman_managed_client::ManagedEvent::Relays(list.clone()));
+        hand(&mut rt, done());
+        settle(&mut rt);
+        let calls = asked(&mut replies);
+        let [Ask::Runtime(RuntimeRequest::VerifyInvite(retry))] = calls.as_slice() else {
+            panic!("Expected verification alone")
+        };
+        assert_ne!(retry.id, first.id);
+        assert_eq!(retry.prepare, first.prepare);
+        hand(&mut rt, done());
+        hand(
+            &mut rt,
+            RuntimeEvent::InviteVerification(VerificationAnswer::LoginNeeded(
+                first.id,
+                address.into(),
+            )),
+        );
+        settle(&mut rt);
+        assert!(asked(&mut replies).is_empty());
+        assert!(rt.state.model.verification_error().is_none());
+        assert!(!rt.state.model.pairing().busy());
+    }
+}

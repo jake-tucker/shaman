@@ -385,14 +385,18 @@ impl ConnectOverlay {
     /// Chooses the machine Row Focus stands on at Invite entry when
     /// `interactive_pairing` is off: explains how to pair by pasting a full
     /// invite or enabling experimental interactive pairing.
-    pub(super) fn choose_machine(&mut self, machines: &mut FoundMachines) -> bool {
+    pub(super) fn choose_machine(
+        &mut self,
+        model: &mut shaman_client_model::client::ClientModel,
+    ) -> bool {
         let ConnectOverlayState::InviteEntry { error, .. } = &mut self.state else {
             return false;
         };
-        match machines.choose() {
+        match model.discovery.choose() {
             MachineChoice::Nothing => false,
             MachineChoice::Told => true,
             MachineChoice::AsksForItsCode(_) => {
+                model.expect_selected_machine();
                 *error = Some(
                     "Paste an invite from /serve on that machine, or turn on interactive pairing \
                      in Experimental settings"
@@ -907,12 +911,12 @@ impl ConnectOverlay {
         self.begin_prepare(Some((draft.invite.clone(), preview, draft.name.clone())))
     }
 
-    pub(super) fn preparing(&self) -> Option<(ConnectRequest, String)> {
+    pub(super) fn preparing(&self) -> Option<(ConnectRequest, &InvitePreview)> {
         if let ConnectOverlayState::Preparing {
             request, preview, ..
         } = &self.state
         {
-            Some((*request, preview.fingerprint.clone()))
+            Some((*request, preview))
         } else {
             None
         }
@@ -1435,22 +1439,6 @@ impl ConnectOverlay {
             } => Some((relay, login)),
             _ => None,
         }
-    }
-
-    /// The address the login a redemption waits on has its reader visit.
-    pub(super) fn copy_login_address(&self) -> Option<String> {
-        self.awaited_login().and_then(|(_, login)| {
-            login
-                .instructions
-                .as_ref()
-                .map(|i| i.verification_uri.clone())
-        })
-    }
-
-    /// The code the login a redemption waits on has its reader enter.
-    pub(super) fn copy_login_code(&self) -> Option<String> {
-        self.awaited_login()
-            .and_then(|(_, login)| login.instructions.as_ref().map(|i| i.user_code.clone()))
     }
 
     /// The Relay a redemption waits on a login at, and where that login

@@ -1670,3 +1670,75 @@ async fn pairing_dismissal_and_replacement_refresh_both_clients_without_switchin
     client.stop().await;
     other.stop().await;
 }
+
+#[tokio::test]
+async fn invite_verification_reports_a_missing_relay_only_after_other_ways_fail() {
+    use shaman_client_runtime::{Ask, RuntimeRequest};
+    use shaman_invite::invite_v2::{encode_invite_v2_with_policy, parse_invite_v2};
+    use shaman_protocol::{IssueInviteRequest, Way};
+    let local = TestServer::start("runtime-login-local").await;
+    local.serve().await;
+    let studio = TestServer::start("runtime-login-studio").await;
+    let address = studio.serve().await;
+    let user = studio.connect().await;
+    let issued = user
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
+        .await
+        .unwrap();
+    let mut invite = parse_invite_v2(&issued.invite.0).unwrap();
+    invite
+        .ways
+        .insert(0, Way::Relay("https://relay.example.org".into()));
+    let holder = tempfile::tempdir().unwrap();
+    let client = TestClient::start(local.connect().await, &workspace(&holder));
+    client
+        .until("attached", |h| h.model.access_reading().ready.then_some(()))
+        .await;
+    for fallback in [true, false] {
+        if !fallback {
+            invite.ways.truncate(1);
+        }
+        let policy = shaman_protocol::DirectAddressPolicy::ALLOWING_LOOPBACK;
+        let text = encode_invite_v2_with_policy(&invite, policy).unwrap();
+        let preview = invite.preview_with_policy(false, policy);
+        client
+            .act(move |h| {
+                h.model.review_preview(text, preview);
+                h.model.set_invite_name("studio");
+                vec![Ask::Runtime(RuntimeRequest::VerifyInvite(
+                    h.model.verify_draft().unwrap(),
+                ))]
+            })
+            .await;
+        client
+            .until("verification answer", move |h| {
+                if let Some(message) = h.model.verification_error() {
+                    assert!(!fallback, "{message}");
+                    assert_eq!(
+                        h.model.invite_login_action(),
+                        Some("Add and log in"),
+                        "{message}"
+                    );
+                } else {
+                    h.model.verified_invite()?;
+                    assert!(fallback);
+                }
+                assert!(!h.model.pairing().busy());
+                Some(())
+            })
+            .await;
+    }
+    assert!(user.list_peers().await.unwrap().is_empty());
+    assert!(
+        local
+            .connect()
+            .await
+            .administration()
+            .list_relays()
+            .await
+            .unwrap()
+            .relays
+            .is_empty()
+    );
+    client.stop().await;
+}

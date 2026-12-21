@@ -618,8 +618,12 @@ impl RunLoop {
             Transition::Continue => {}
             Transition::PrepareInvite { prepare, .. } => {
                 let state = &mut self.application.state;
-                if let Some((_, pin)) = state.connect_overlay.preparing() {
-                    let ask = state.model.verify_request(prepare, pin);
+                if let Some((_, preview)) = state.connect_overlay.preparing() {
+                    let ask = state.model.verify_request(
+                        prepare,
+                        preview.fingerprint.clone(),
+                        preview.hostname.clone(),
+                    );
                     asks.push(runtime(RuntimeRequest::VerifyInvite(ask)));
                 }
             }
@@ -1082,6 +1086,9 @@ impl RunLoop {
             }
             own => asks.push(Ask::Own(TuiRequest::Transition(own))),
         }
+        if let Some(request) = self.application.state.model.take_relay_request() {
+            asks.push(runtime(RuntimeRequest::RelayEntries(request)));
+        }
     }
 
     /// The listing a Sidebar left pending across an Outlook turn.
@@ -1365,6 +1372,19 @@ impl RunLoop {
                 self.asks_for(transition, &mut asks);
             }
             Event::Own(answer) => self.receive_own(answer, &mut asks)?,
+        }
+        let state = &mut self.application.state;
+        if let Some(draft) = state.connect_overlay.details()
+            && state.model.take_invite_resume(draft.name, draft.ways)
+            && let Some((request, prepare)) = state.connect_overlay.retry_prepare()
+        {
+            self.asks_for(
+                ApplicationTransition::PrepareInvite { request, prepare },
+                &mut asks,
+            );
+        }
+        if let Some(request) = self.application.state.model.take_relay_request() {
+            asks.push(Ask::Runtime(RuntimeRequest::RelayEntries(request)));
         }
         let whereabouts = whereabouts_of(&self.application);
         let reply = match ticket {
@@ -1786,6 +1806,7 @@ impl RunLoop {
                 self.needs_redraw = true;
             }
             RuntimeEvent::RelayEntries(answer) => {
+                self.needs_redraw = true;
                 use shaman_client_model::relays::Outcome;
                 if let Some((caller, outcome)) =
                     self.application.state.model.take_relay_answer(answer)

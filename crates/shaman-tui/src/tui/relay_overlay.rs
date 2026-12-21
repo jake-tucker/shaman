@@ -1103,22 +1103,6 @@ impl RelayOverlay {
         matches!(&self.state, RelayOverlayState::LoginDisplay { address: shown, .. } if shown == address)
     }
 
-    /// The address the login on display has its user visit.
-    pub(super) fn copy_address(&self) -> Option<String> {
-        self.login_display().and_then(|(_, login)| {
-            login
-                .instructions
-                .as_ref()
-                .map(|i| i.verification_uri.clone())
-        })
-    }
-
-    /// The code the login on display has its user enter.
-    pub(super) fn copy_code(&self) -> Option<String> {
-        self.login_display()
-            .and_then(|(_, login)| login.instructions.as_ref().map(|i| i.user_code.clone()))
-    }
-
     /// Project the shared review into the terminal list.
     pub(super) fn remove_selected(
         &mut self,

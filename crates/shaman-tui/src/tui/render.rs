@@ -850,6 +850,45 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 vec![]
             }
         });
+    if let Some((message, keys)) = state
+        .model
+        .retarget_warning()
+        .map(|warning| {
+            (
+                warning,
+                "Enter to continue with the invite’s machine · Esc cancel".to_owned(),
+            )
+        })
+        .or_else(|| {
+            state.model.invite_login_text().map(|message| {
+                let action = state
+                    .model
+                    .invite_login_action()
+                    .map(|a| format!("Enter · {a} · "))
+                    .unwrap_or_default();
+                let shortcuts = if state.model.invite_login_display().is_some() {
+                    "o open browser · a copy website · c copy code · "
+                } else {
+                    ""
+                };
+                (message, format!("{action}{shortcuts}Esc back"))
+            })
+        })
+    {
+        let width = area.width.saturating_sub(2);
+        let mut lines = wrapped_lines(&message, width, theme.text.primary);
+        lines.extend(wrapped_lines(&keys, width, theme.text.subdued));
+        render_overlay_box(
+            frame,
+            state,
+            SelectionSurface::Connect,
+            area,
+            lines,
+            " Pair ",
+            theme,
+        );
+        return;
+    }
     if let Some(label) = overlay.loading_label() {
         let mut lines = step_notice;
         lines.extend(wrapped_lines(
@@ -11341,6 +11380,45 @@ mod tests {
     }
 
     #[test]
+    fn pairing_login_explains_the_saved_entry_before_asking_to_add_it() {
+        use shaman_client_model::invite::VerificationAnswer;
+        let mut app = Application::default();
+        let address = "https://relay.example.org";
+        let state = &mut app.state;
+        state.model.relay_listing(&shaman_protocol::RelayListing {
+            instance: Uuid::new_v4(),
+            revision: 1,
+            relays: vec![],
+        });
+        let preview = shaman_protocol::InvitePreview {
+            hostname: "studio".into(),
+            fingerprint: "issuer".into(),
+            ways: vec![shaman_protocol::Way::Relay(address.into())],
+            reaches_here: false,
+        };
+        let (request, prepare) = state
+            .connect_overlay
+            .begin_prepare(Some(("private".into(), preview, "studio".into())))
+            .unwrap();
+        let ask = state
+            .model
+            .verify_request(prepare, "issuer".into(), "studio".into());
+        let message = state
+            .model
+            .receive_verification(VerificationAnswer::LoginNeeded(ask.id, address.into()))
+            .unwrap()
+            .unwrap_err();
+        state.connect_overlay.fail_prepare(request, message);
+        let screen = rendered_rows(&app).join("\n");
+        assert!(
+            screen.contains(address) && screen.contains("Add and log in"),
+            "{screen}"
+        );
+        assert!(!screen.contains("private"));
+        assert!(app.state.model.take_relay_request().is_none());
+    }
+
+    #[test]
     fn fatal_protocol_error_is_rendered_visibly_with_the_last_known_state() {
         let instance_id = Uuid::parse_str("c2f03bd2-b177-4e73-b33a-1fb4f3a8d002")
             .expect("parse fixture instance ID");
@@ -11659,6 +11737,7 @@ mod pairing_tests {
                     ways: vec![],
                 },
                 "issuer".into(),
+                "studio".into(),
             );
             let review = InviteVerification {
                 reference: uuid::Uuid::new_v4(),
