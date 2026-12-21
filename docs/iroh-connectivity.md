@@ -140,7 +140,7 @@ Run `cargo nextest run --locked --test h3_pairing_application --run-ignored only
 
 **Yes, when the sender has outstanding stream data.** In one trace without a concurrent health request, five QUIC probe timeouts had expired by the time the relay replied, 1,004 ms after the cut. QUIC waited another 723 ms for the next probe. The peer acknowledged a newer packet, [loss detection](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1) requeued the missing stream bytes and the update arrived less than 3 ms after the probe. In separate runs, a ping from the sender cut the wait after the relay reply to 1 ms. A ping from the receiver left an 820 ms wait.
 
-An isolated build of `136360c40` on macOS arm64 tried four actions at the [relay reply](../crates/shaman-relay-protocol/unstable-3.md#L217-L224). That reply acknowledges the request for framed returns. Older relays can echo the request without acting on it. Only the peer can acknowledge a QUIC packet.
+An isolated build of `136360c40` on macOS arm64 tried four actions at the [relay reply](../crates/shaman-relay-protocol/unstable-3.md#L217-L224). That reply acknowledges the request for framed returns. Older relays can echo the request without acting on it. Only the peer can acknowledge a QUIC packet. All runs used one QUIC path on loopback. They do not measure other paths sharing the connection, internet latency or mobile networks.
 
 Each trial kept [one authenticated HTTP/3 connection](../crates/shaman-quic/tests/common/packet_udp.rs#L529-L655) open. The active cases used the manual profile’s requests and offsets, rotating the order of the methods. The two extra cases cut server sends at 0 and 250 ms, ten trials per offset, without a concurrent health request. The last case discarded the first outgoing QUIC datagram after the relay reply, before the WebSocket queue. Each cell gives nearest-rank p95 **milliseconds from the relay reply**, calculated from individual waits.
 
@@ -155,9 +155,15 @@ The prototype checked that the sending path was validated and available, with un
 
 The guard acted in 152 of the 160 active trials. The table includes all 160. It skipped all eight idle trials and all 16 quiet-receiver trials with the guard enabled. In the latter, the missing data was at the other end.
 
+**When to signal.** The comparison waited for the relay reply so a relay supporting framed returns could redirect the peer’s ACK first. A missed check alone cannot tell which direction failed. A separate 64-trial test sent one ping either at the local switch or after the reply. From the local switch, median time to live output was 1.11 versus 1.31 ms respectively. For health responses it was 1.48 versus 1.71 ms. There were 16 runs per timing and direction. The relay replied in just 0.37 ms at the median. Waiting can cost a relay round trip on a real link.
+
 **Keep the signal local to the sending path.** A plain ping can [wait behind a full congestion window](../patches/noq-proto/src/connection/mod.rs#L2439-L2479). A lost ping can postpone the next probe. The network-change call marked all paths recoverable, cleared local addresses across the connection, reset backoff and could rotate connection IDs. One trace showed six immediate ACK requests before the peer replied. Switching one relay leg needs none of those address changes.
 
-The earlier deadline is experimental. Before using a signal in production, recheck the current relay association, grant, permission and path, allow for a slower WebSocket path and preserve [QUIC backoff](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1). No production code or timers changed. **From the cut**, the guarded probe reduced p95 to live output from 1,808 to 1,012 ms and to a health response from 1,751 to 1,011 ms. Detection alone still took about a second at p95 on loopback.
+**The earlier deadline can fire too soon.** A separate test held each outgoing WebSocket datagram on the server leg until 80 ms after enqueue. It added no delay to relay control or the other direction. Each action got eight trials with a small update and no health request. The guard intervened seven times. In all seven, the old path’s timing estimate caused a timeout and two extra immediate ACK requests before the first ping left the queue. In all eight plain ping trials, the peer answered before the next timeout.
+
+The [relay reply hook](../crates/shaman-pairing/src/relay/packet.rs#L662-L672) is test-only. A production signal should recheck the relay association, UDP grant, route permission and active path, then [release the route table before calling QUIC](../crates/shaman-quic/src/packet/automatic.rs#L256-L281). Keep [QUIC backoff](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1) and [congestion limits](https://www.rfc-editor.org/rfc/rfc9002.html#section-7) intact. The earlier deadline remains experimental. No production code or timers changed.
+
+**From the cut**, the guarded probe reduced p95 to live output from 1,808 to 1,012 ms and to a health response from 1,751 to 1,011 ms in the active cases. Detection alone still took about a second at p95 on loopback.
 
 ## Local results for router mapping
 
