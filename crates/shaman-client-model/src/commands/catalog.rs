@@ -3193,6 +3193,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeInvitePhone,
+        over_issues: OverIssues::Leaves,
+        title: "Invite a phone",
+        reach: SemanticReach::Client,
+        description: "Review access and ways, then show the invite as a QR code",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeInviteGrant,
         over_issues: OverIssues::Leaves,
         title: "Choose invite access",

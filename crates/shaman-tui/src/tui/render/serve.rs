@@ -516,6 +516,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (peers.len() > 1, "↑↓ choose peer"),
         (!peers.is_empty(), "Enter edit access"),
         (serving, "i issue invite"),
+        (true, "m invite a phone"),
         (serving, "o turn off serving"),
         (!serving, "i review serving and invite"),
         (stale, "r regenerate invite"),

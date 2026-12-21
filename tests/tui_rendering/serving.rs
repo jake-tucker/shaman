@@ -697,7 +697,29 @@ fn showing_a_long_invite(theme: Option<(&str, AppearanceMode)>) -> Application {
 /// `/serve` showing `invite_text`, issued as serial 7, in the theme `theme`
 /// asks for, where it asks for one.
 fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -> Application {
-    let mut application = super::support::access_application();
+    delivered(invite_text, theme, 'i')
+}
+
+#[test]
+fn phone_delivery_uses_the_same_review_then_shows_the_complete_code() {
+    let mut app = delivered(SYNTHETIC_V2_LAN_RELAY, None, 'm');
+    let frame = rendered_application_buffer(&app, 80, 24);
+    assert_eq!(
+        read_back_compact(&drawn_code(&frame)).as_deref(),
+        Some(SYNTHETIC_V2_LAN_RELAY)
+    );
+    assert!(
+        buffer_rows(&frame)
+            .join(" ")
+            .contains("Confirm on your phone")
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(drawn_code(&rendered_application_buffer(&app, 80, 24)).is_empty());
+}
+
+fn delivered(invite_text: &str, theme: Option<(&str, AppearanceMode)>, key: char) -> Application {
+    let mut application = super::support::access_application()
+        .with_session_clock(|| shaman::protocol::SessionTimestamp(0));
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7777;
@@ -711,7 +733,7 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
     }
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
-    let request = begin_invite(&mut application);
+    let request = super::support::begin_delivery(&mut application, key);
     let way = Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 7777)));
     application
         .handle_event(ApplicationEvent::ServingPrepared {
@@ -730,7 +752,7 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
             request,
             invite: IssuedInvite {
                 direct: vec![],
-                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+                expires_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(600),
                 invite: invite_text.into(),
                 serial: 7,
                 ways: vec![way],
@@ -834,7 +856,10 @@ fn q_draws_the_invite_as_a_qr_code_in_place_of_the_overlay_whatever_the_theme() 
             "in place of the overlay: {text}"
         );
         assert!(!text.contains(LONG_INVITE), "never as text");
-        assert!(text.contains("Scan it with Shaman on your phone"), "{text}");
+        assert!(
+            text.contains("Scan it with Shaman. Confirm on your phone"),
+            "{text}"
+        );
         let code = drawn_code(&frame);
         let (columns, rows) = code_size();
         assert_eq!(code.len(), usize::from(rows - 1), "{theme:?}");
@@ -1207,7 +1232,9 @@ fn eighty_by_twenty_four_layout_and_resize_between_code_and_copy_fallback() {
         );
         let text = buffer_rows(&frame).join("\n");
         assert!(
-            text.contains("Scan it with Shaman on your phone · c copy invite · q or Esc back"),
+            text.contains(
+                "Scan it with Shaman. Confirm on your phone · c copy invite · q or Esc back"
+            ),
             "{name} full caption fits in 80 × 24: {text}"
         );
     }
@@ -1278,7 +1305,10 @@ fn invite_above_qr_capacity_offers_copy_fallback_and_ended_invite_refuses_copy()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(text.contains("No QR code is drawn"), "{text}");
+    assert!(
+        text.contains("No QR code is drawn") && text.contains("review fewer ways"),
+        "{text}"
+    );
     assert!(text.contains("c copy invite"), "{text}");
     assert_eq!(
         press(&mut application, KeyCode::Char('c')),

@@ -6,6 +6,7 @@ publish = false
 
 # Pure encoding, decoding and offline readings shared by pairing and the client model.
 [dependencies]
+qrcode = { version = "0.15.0", optional = true, default-features = false, features = ["std"] }
 base64 = "0.22.1"
 shaman-identity = { path = "../shaman-identity" }
 shaman-protocol = { path = "../shaman-protocol" }

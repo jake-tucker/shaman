@@ -628,6 +628,30 @@ pub(crate) fn network_map_kit(kit: &Kit) -> Kit {
     graph_kit
 }
 
+/// Four white modules on every edge, with whole pixels per module at native scale.
+pub(crate) fn invite_pixels(invite: &str) -> Option<(f32, rune::Pixels)> {
+    let code = shaman_invite::qr::encode_qr(invite).ok()?;
+    let width = code.width();
+    let modules = width + 8;
+    let scale = 320 / modules;
+    let side = modules * scale;
+    let mut bytes = Vec::with_capacity(side * side * 4);
+    for y in 0..side {
+        for x in 0..side {
+            let inside = 4..4 + width;
+            let ink = inside.contains(&(x / scale))
+                && inside.contains(&(y / scale))
+                && code[(x / scale - 4, y / scale - 4)].select(true, false);
+            let value = if ink { 0 } else { 255 };
+            bytes.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    Some((
+        side as f32,
+        rune::Pixels::from_rgba(side as u32, side as u32, bytes),
+    ))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use rune::color::hex;
@@ -685,6 +709,23 @@ pub(crate) mod tests {
     ];
 
     const FORMS: [Form; 2] = [Form::Light, Form::Dark];
+
+    #[test]
+    fn invite_pixels_decode_to_the_complete_copyable_text_or_report_overflow() {
+        for payload in ["ABCD2345".repeat(24), "Z".repeat(1000)] {
+            let invite = format!("shaman-v2-{payload}");
+            let (_, pixels) = invite_pixels(&invite).unwrap();
+            let (w, h, bytes) = pixels.to_rgba().unwrap();
+            let mut image =
+                rqrr::PreparedImage::prepare_from_greyscale(w as usize, h as usize, |x, y| {
+                    bytes[4 * (y * w as usize + x)]
+                });
+            let grids = image.detect_grids();
+            assert_eq!(grids.len(), 1);
+            assert_eq!(grids[0].decode().unwrap().1, invite);
+        }
+        assert!(invite_pixels(&format!("shaman-v2-{}", "A".repeat(5548))).is_none());
+    }
 
     #[test]
     fn each_theme_is_told_from_every_other() {

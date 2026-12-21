@@ -10,6 +10,7 @@ publish = false
 # `--package shaman` build none of Rune. `AGENTS.md` here says how it is checked.
 
 [dependencies]
+shaman-invite = { path = "../shaman-invite", features = ["qrcode"] }
 # Every Rune line here and every Rune git `[patch.crates-io]` entry in the workspace root names one revision, Rune's
 # pin, which `ci/check-rune-pins.sh` holds them to. Rune's `tooling` feature stays off, so a release build takes none
 # of Rune's flags; a debug build always has it.
@@ -79,6 +80,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [dev-dependencies]
+rqrr = { version = "0.11.0", default-features = false }
 shaman-relay = { path = "../shaman-relay" }
 # Present a real terminal frame alongside the desktop when racing notice claims.
 ratatui = "0.29.0"

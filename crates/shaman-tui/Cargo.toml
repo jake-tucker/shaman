@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+shaman-invite = { path = "../shaman-invite", features = ["qrcode"] }
 shaman-client = { path = "../shaman-client" }
 shaman-client-model = { path = "../shaman-client-model" }
 shaman-client-runtime = { path = "../shaman-client-runtime" }

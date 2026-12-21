@@ -828,3 +828,46 @@ async fn what_bounds_a_peer_holds_together_from_the_invite_it_redeems_to_its_rem
         .a_pairing_ended_from_either_side_lets_its_key_in_no_more(work)
         .await;
 }
+
+#[tokio::test]
+async fn scanned_invite_grants_only_reviewed_access_until_the_phone_is_removed() {
+    let mut serving = HostedServer::start("qr-serving", timings()).await;
+    let peer = HostedServer::start("qr-phone", timings()).await;
+    serving.serve().await;
+    let invite = serving.invite_granting(routine_work()).await;
+    // Redeem only what a scanner reads, then exercise the grant and removal below.
+    let code = shaman::tui::InviteQrCode::of(&invite).unwrap();
+    let cells =
+        crate::support::qr_code::parse_compact_ansi_lines(&code.compact_ansi_lines()).unwrap();
+    let scanned = crate::support::qr_code::read_back_compact(&cells).unwrap();
+    assert_eq!(scanned, invite);
+    let remote = peer.redeem(scanned, REMOTE).await;
+
+    assert_eq!(remote.grant(), Some(routine_work()));
+    let sessions = peer
+        .ask_remote(REMOTE, Method::GET, "/v1/sessions", None)
+        .await;
+    assert_eq!(sessions.status(), StatusCode::OK);
+    let files = peer
+        .ask_remote(REMOTE, Method::GET, "/v1/workspaces/directory", None)
+        .await;
+    let denied = refused_as(files, SessionErrorCode::PeerCapabilityRequired).await;
+    assert_eq!(denied.required_capability, Some(FilesystemRead));
+
+    let key = KeyHolder::of(&peer, &serving);
+    assert_eq!(key.asks_its_health().await.unwrap(), StatusCode::OK);
+    let enrolled = serving.peers().await.remove(0);
+    serving
+        .client()
+        .await
+        .remove_peer(&enrolled.id)
+        .await
+        .unwrap();
+    assert!(serving.peers().await.is_empty());
+    assert_eq!(
+        key.asks_its_health().await.unwrap(),
+        StatusCode::UNAUTHORIZED
+    );
+    peer.shutdown().await;
+    serving.shutdown().await;
+}

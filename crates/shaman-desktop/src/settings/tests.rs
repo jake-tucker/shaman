@@ -7386,6 +7386,13 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
             assert_eq!(e.role, "button");
             assert_eq!(e.label.as_deref(), Some(label));
         };
+        scroll_list_to(&mut rt, "invite-ways");
+        press(&mut rt, "invite-ways");
+        settled(&mut rt);
+        button(&rt, "invite-phone", "Invite a phone");
+        scroll_list_to(&mut rt, "invite-phone");
+        press(&mut rt, "invite-phone");
+        settled(&mut rt);
         button(&rt, "invite-share", "Share connection details · On");
         scroll_list_to(&mut rt, "invite-share");
         press(&mut rt, "invite-share");
@@ -7423,6 +7430,10 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
             ),
         );
         settled(&mut rt);
+        let qr = element(&rt, "invite-qr");
+        assert_eq!(qr.role, "image");
+        assert_eq!(qr.label.as_deref(), Some("One-use invite QR code"));
+        button(&rt, "invite-toggle-qr", "Hide QR code");
         button(&rt, "invite-copy", "Copy invite");
         button(&rt, "invite-reveal", "Show invite");
         assert_eq!(focused(&rt).as_deref(), Some("invite-copy"));
@@ -7453,6 +7464,14 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
         assert_eq!(shown.label.as_deref(), Some("Complete invite"));
         assert_eq!(text_of(&rt, "invite-secret"), secret);
         button(&rt, "invite-reveal", "Hide invite");
+        scroll_list_to(&mut rt, "invite-toggle-qr");
+        press(&mut rt, "invite-toggle-qr");
+        settled(&mut rt);
+        assert!(find(&rt, "invite-qr").is_none());
+        button(&rt, "invite-toggle-qr", "Show QR code");
+        press(&mut rt, "invite-toggle-qr");
+        settled(&mut rt);
+        assert!(find(&rt, "invite-qr").is_some());
         assert!(text_of(&rt, "invite-time").contains("10:00"));
         rt.update(|w, tx| w.show_settings_group(SettingGroup::General, true, tx));
         settled(&mut rt);
@@ -7467,6 +7486,7 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
         now.set(crate::testing::NOW + 600_000);
         rt.frame(1.1);
         settled(&mut rt);
+        assert!(find(&rt, "invite-qr").is_none());
         assert!(find(&rt, "invite-secret").is_none());
         assert!(find(&rt, "invite-copy").is_none());
         assert!(find(&rt, "invite-cancel").is_none());

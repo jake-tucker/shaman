@@ -472,6 +472,7 @@ pub enum SemanticCommandId {
     /// Begins a fresh Invite: the ways it offers, and what it lets whoever
     /// redeems it do.
     ServeIssueInvite,
+    ServeInvitePhone,
     /// Opens the editor of what the Invite being begun lets its Peer do.
     ServeInviteGrant,
     /// Opens the editor of what the selected Peer may do here.
@@ -1221,6 +1222,7 @@ impl SemanticCommandId {
             Self::ServeOpen => "serve.open",
             Self::ServeTurnOff => "serve.off",
             Self::ServeRetry => "serve.retry",
+            Self::ServeInvitePhone => "serve.invite.phone",
             Self::ServeIssueInvite => "serve.invite.begin",
             Self::ServeInviteGrant => "serve.invite.grant",
             Self::ServeEditPeer => "serve.peer.edit",

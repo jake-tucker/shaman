@@ -6608,6 +6608,7 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "ring",
+ "rqrr",
  "rune",
  "rune-kit",
  "rune-notify",
@@ -6618,6 +6619,7 @@ dependencies = [
  "shaman-client-model",
  "shaman-client-runtime",
  "shaman-icons",
+ "shaman-invite",
  "shaman-managed-client",
  "shaman-pairing",
  "shaman-protocol",
@@ -6666,6 +6668,7 @@ name = "shaman-invite"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "qrcode",
  "serde_json",
  "shaman-identity",
  "shaman-protocol",
@@ -6989,6 +6992,7 @@ dependencies = [
  "shaman-client-model",
  "shaman-client-runtime",
  "shaman-icons",
+ "shaman-invite",
  "shaman-managed-client",
  "shaman-pairing",
  "shaman-protocol",
