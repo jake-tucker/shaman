@@ -1234,7 +1234,6 @@ impl ServeOverlay {
     }
 
     pub(super) fn disconnect(&mut self) {
-        self.invite = None;
         self.close();
     }
 
@@ -1651,6 +1650,20 @@ impl ServeOverlay {
             ..Choice::default()
         });
         self.window.open();
+    }
+
+    pub(super) fn restore_choices(&mut self, model: &ClientModel) {
+        if let ServeOverlayState::Choosing(choice) = &mut self.state
+            && let Some(extras) = model.saved_invite_extras()
+        {
+            let draft = model.issuance();
+            choice.grant = draft.grant.clone();
+            choice.network_sharing = draft.sharing.unwrap_or(true);
+            choice.network_sharing_explicit = draft.sharing.is_some();
+            choice.network_read_explicit = draft.read_explicit;
+            choice.invite_only_hostnames.clone_from(&extras.names);
+            choice.manual_ips.clone_from(&extras.manual);
+        }
     }
 
     /// The ways the picker lists, as `ways` stand now.
@@ -2332,6 +2345,11 @@ impl ServeOverlay {
     /// Peer that paired.
     pub(super) fn reconcile_handoff(&mut self, model: &ClientModel) {
         use invite_ways::InviteEnd;
+        if let Some(view) = self.view_mut()
+            && matches!(view.armed, Some(Removal::Invite(serial)) if Some(serial) != model.live_serial())
+        {
+            view.armed = None;
+        }
         let open = self.is_open();
         let Some(shown) = &mut self.invite else {
             return;

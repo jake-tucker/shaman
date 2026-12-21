@@ -1349,9 +1349,13 @@ impl InviteLedger {
     }
 
     /// Takes that an Invite to be shown is issued, lasting until `expires_at`,
-    /// answering which it is. Its serial goes on from wherever a run before this
-    /// one got to.
-    fn issuing(&self, expires_at: tokio::time::Instant) -> u64 {
+    /// answering which it is within this server run.
+    fn issuing(
+        &self,
+        expires_at: tokio::time::Instant,
+        ledger: std::sync::Weak<StdMutex<Self>>,
+        live: crate::protocol::LiveInvite,
+    ) -> u64 {
         let since_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -1362,24 +1366,32 @@ impl InviteLedger {
             serial,
             state: InviteState::Standing,
             redeemed_by: None,
+            live: Some(Box::new(live)),
         });
         self.notify_changed();
-        let standing = self.standing.clone();
-        let changes = self.changes.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until(expires_at).await;
-            let expired = standing.send_if_modified(|standing| {
-                let news = standing.serial == serial && standing.state == InviteState::Standing;
-                if news {
-                    standing.state = InviteState::Expired;
+            if let Some(ledger) = ledger.upgrade() {
+                let ledger = ledger.lock().expect("Invite ledger lock is not poisoned");
+                if ledger.standing.borrow().serial == serial {
+                    ledger.expire_due();
                 }
-                news
-            });
-            if expired {
-                changes.send_modify(|n| *n = n.wrapping_add(1));
             }
         });
         serial
+    }
+
+    // A timer may be late. Serialize expiry with commit, cancellation and spend.
+    fn expire_due(&self) {
+        if self.standing.borrow().is_standing()
+            && self.issued.iter().any(|i| {
+                i.bound_to.is_none()
+                    && matches!(i.state, TokenState::Outstanding)
+                    && i.expires_at <= tokio::time::Instant::now()
+            })
+        {
+            self.ended(InviteState::Expired);
+        }
     }
 
     /// Takes that the latest Invite ended as `state` says, where it stood,
@@ -1401,6 +1413,7 @@ impl InviteLedger {
             let news = standing.is_standing();
             if news {
                 standing.state = state;
+                standing.live = None;
                 standing.redeemed_by = redeemed_by;
             }
             news
@@ -3009,12 +3022,14 @@ impl ServingController {
             None
         };
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
+        let expiry = std::time::SystemTime::now() + self.invite_ttl;
         let serial = {
             let mut invites = self
                 .invites
                 .lock()
                 .expect("Invite ledger lock is not poisoned");
             self.check_invite_sources(request)?;
+            invites.expire_due();
             if let Some(expected) = request.reviewed_invite {
                 let standing = invites.standing.borrow();
                 let live = if standing.is_standing() {
@@ -3042,12 +3057,29 @@ impl ServingController {
                 grant: grant.clone(),
                 sharing,
             });
-            invites.issuing(expires_at)
+            invites.issuing(
+                expires_at,
+                Arc::downgrade(&self.invites),
+                crate::protocol::LiveInvite {
+                    expires_at: expiry,
+                    grant: grant.clone(),
+                    ways: ways.clone(),
+                    network: request.reviewed_network.clone(),
+                    configured_hostnames: request.configured_hostnames.clone(),
+                    automatic_addresses: request
+                        .ways
+                        .iter()
+                        .filter_map(|w| match w {
+                            Way::Direct(a) => Some(*a),
+                            _ => None,
+                        })
+                        .collect(),
+                },
+            )
         };
         Ok((
             IssuedInvite {
-                expires_at: std::time::SystemTime::now()
-                    + expires_at.saturating_duration_since(tokio::time::Instant::now()),
+                expires_at: expiry,
                 invite,
                 serial,
                 ways,
@@ -4566,6 +4598,7 @@ impl ServingController {
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned");
+        ledger.expire_due();
         let current = ledger.standing.borrow().serial;
         if current != serial || !ledger.ended(InviteState::Discarded) {
             return false;

@@ -2438,6 +2438,8 @@ mod tests {
             .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
+        let live = a.invite_standing().borrow().live.clone();
+        assert_eq!(live.as_ref().unwrap().ways, later.ways);
         b.redeemer()
             .redeem_invite(redeeming(&first))
             .await
@@ -2448,6 +2450,7 @@ mod tests {
                 bound: vec![],
                 serial: later.serial,
                 state: crate::protocol::InviteState::Standing,
+                live,
                 redeemed_by: None,
             },
             "and spending it says nothing of the Invite shown"

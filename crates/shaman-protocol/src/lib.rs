@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 183;
+pub const PROTOCOL_VERSION: u32 = 184;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3482,12 +3482,26 @@ pub struct BoundInvite {
     pub issuance: uuid::Uuid,
 }
 
+/// Public terms of a live ordinary invite. The encoded invite stays private.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LiveInvite {
+    pub expires_at: std::time::SystemTime,
+    pub grant: PeerGrant,
+    pub ways: Vec<Way>,
+    pub network: Option<ReviewedNetwork>,
+    pub configured_hostnames: Vec<String>,
+    pub automatic_addresses: Vec<std::net::SocketAddr>,
+}
+
 /// How the latest ordinary invite stands, plus the bound invites affected by
 /// bulk removal (ADR-0066). Bound invites never supersede the ordinary invite.
 /// No token or code is included.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InviteStanding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<Box<LiveInvite>>,
     /// Bound key and public issuance identifier, never the redemption secret.
     #[serde(default)]
     pub bound: Vec<BoundInvite>,

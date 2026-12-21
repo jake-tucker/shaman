@@ -95,6 +95,7 @@ impl ClientModel {
         if let ManagedEvent::Relays(list) = event {
             self.discovery.observe(list);
         }
+        let previous_run = self.access_reading.run;
         if self.access_reading.hear(event) {
             self.reset_pairing();
             self.identity_step = Default::default();
@@ -107,7 +108,7 @@ impl ClientModel {
             self.replacement_request = None;
             self.invite_sources = Default::default();
             self.invite_choices = None;
-            self.issuance = Default::default();
+            self.issuance.detach(previous_run, event);
             self.serving_listener = Default::default();
         }
         if let ManagedEvent::InviteStanding(standing) = event {
@@ -485,7 +486,9 @@ impl ClientModel {
                 self.hear_identity_standing(standing.clone());
             }
             ManagedEvent::ServingListener(state, running) => {
-                if !running && !self.issuance.pending() {
+                if !running {
+                    self.issuance.stop();
+                    self.access_reading.invite = Default::default();
                     self.cancel_invite_ways();
                 }
                 self.access_reading.running = Some(*running);

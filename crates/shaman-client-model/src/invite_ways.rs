@@ -282,6 +282,8 @@ impl ClientModel {
         // Leaving a form abandons its edits, never the reply to a confirmed issue.
         self.issuance = Issuance {
             private: self.issuance.private.take(),
+            attachment: self.issuance.attachment,
+            saved: self.issuance.saved.take(),
             pending: self.issuance.pending.take(),
             ended: self.issuance.ended.take(),
             ..Default::default()
@@ -316,6 +318,7 @@ impl ClientModel {
         let pending = !self.invite_sources.addresses.is_empty()
             && !matches!(self.serving_listener(), ListenerState::Open { .. });
         self.invite_choices = Some(self.initial_choices(held).awaiting_listener(pending));
+        self.restore_invite_draft();
     }
     pub fn begin_with_relays(&mut self, held: &[Relay]) {
         self.invite_choices = Some(self.initial_choices(held));
@@ -393,6 +396,20 @@ impl ClientModel {
     }
     pub fn begin_invite_ways(&mut self) {
         self.invite_choices = Some(self.initial_choices(self.invite_relays()));
+        self.restore_invite_draft();
+    }
+    fn restore_invite_draft(&mut self) {
+        self.issuance.revealed = false;
+        self.issuance.reviewing = self.live_serial();
+        if let Some(saved) = &self.issuance.saved {
+            self.invite_choices = Some(saved.choices.clone());
+            self.issuance.grant = saved.grant.clone();
+            self.issuance.sharing = saved.sharing;
+            self.issuance.read_explicit = saved.read_explicit;
+        }
+    }
+    pub fn saved_invite_extras(&self) -> Option<&Extras> {
+        self.issuance.saved.as_ref().map(|s| &s.extras)
     }
     pub fn invite_ways(&self) -> Option<Review> {
         let c = self.invite_choices.as_ref()?;
@@ -495,6 +512,8 @@ impl ClientModel {
             &Extras::default(),
         ) {
             Ok(r) if self.access_reading().ready && self.access_reading().running == Some(true) => {
+                let mut r = r;
+                r.reviewed_invite = Some(self.issuance.reviewing.unwrap_or_default());
                 Some(review_grant(
                     r,
                     &self.issuance.grant,
@@ -587,13 +606,39 @@ pub enum InviteEnd {
     Discarded,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Attachment {
+    Current,
+    Disconnected,
+    AwaitingStanding,
+}
+
+#[derive(Clone, Debug)]
+struct SavedDraft {
+    choices: Choices,
+    grant: GrantDraft,
+    sharing: Option<bool>,
+    read_explicit: bool,
+    extras: Extras,
+}
+
+#[derive(Clone, Debug)]
+struct PendingInvite {
+    id: uuid::Uuid,
+    grant: shaman_protocol::PeerGrant,
+    draft: Option<SavedDraft>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Issuance {
+    saved: Option<SavedDraft>,
+    reviewing: Option<u64>,
+    attachment: Attachment,
     pub grant: GrantDraft,
     pub expanded: bool,
     pub sharing: Option<bool>,
     pub read_explicit: bool,
-    pending: Option<(uuid::Uuid, shaman_protocol::PeerGrant)>,
+    pending: Option<Box<PendingInvite>>,
     private: Option<IssuedInvite>,
     pub revealed: bool,
     pub message: Option<String>,
@@ -607,6 +652,9 @@ impl Default for Issuance {
             expanded: false,
             sharing: None,
             read_explicit: false,
+            saved: None,
+            reviewing: None,
+            attachment: Attachment::Current,
             pending: None,
             private: None,
             revealed: false,
@@ -619,10 +667,58 @@ impl Issuance {
     pub fn pending(&self) -> bool {
         self.pending.is_some()
     }
+    // The ordered attach snapshot includes an empty standing. Only a matching
+    // snapshot from the original run may unlock a retained copy.
+    pub(crate) fn detach(
+        &mut self,
+        previous: Option<uuid::Uuid>,
+        event: &crate::events::ManagedEvent,
+    ) {
+        use crate::events::ManagedEvent::*;
+        let retain = match event {
+            Connected(health) => previous == Some(health.instance_id),
+            Recovering(_) | Connecting => previous.is_some(),
+            _ => false,
+        };
+        if !retain {
+            *self = Self::default();
+            return;
+        }
+        *self = Self {
+            private: self.private.take(),
+            saved: self.saved.take(),
+            attachment: if matches!(event, Connected(_)) {
+                Attachment::AwaitingStanding
+            } else {
+                Attachment::Disconnected
+            },
+            ..Default::default()
+        };
+    }
+    pub(crate) fn stop(&mut self) {
+        let ended = self
+            .private
+            .as_ref()
+            .map(|i| (i.serial, InviteEnd::Discarded))
+            .or(self.ended);
+        *self = Self {
+            ended,
+            ..Default::default()
+        };
+    }
     pub(crate) fn observe(&mut self, standing: &shaman_protocol::InviteStanding) {
+        if self.attachment == Attachment::Disconnected {
+            return;
+        }
+        let reconciling = self.attachment == Attachment::AwaitingStanding;
+        self.attachment = Attachment::Current;
         let Some(i) = self.private.as_ref() else {
             return;
         };
+        if reconciling && standing.serial < i.serial {
+            self.stop();
+            return;
+        }
         if standing.serial < i.serial {
             return;
         }
@@ -639,8 +735,17 @@ impl Issuance {
         };
         self.ended = Some((i.serial, reason));
         self.private = None;
+        self.saved = None;
         self.revealed = false;
-        self.message = None;
+        self.message = Some(
+            match reason {
+                InviteEnd::Replaced => "Your invite was replaced.",
+                InviteEnd::Expired => "Your invite expired.",
+                InviteEnd::Discarded => "Your invite was cancelled.",
+                InviteEnd::Spent => "Your invite was used.",
+            }
+            .into(),
+        );
     }
     pub fn ended(&self, serial: u64) -> Option<InviteEnd> {
         self.ended.filter(|(s, _)| *s == serial).map(|(_, end)| end)
@@ -668,31 +773,133 @@ impl ClientModel {
         }
     }
     pub fn reveal_invite(&mut self, reveal: bool) {
-        self.issuance.revealed = reveal && self.issuance.private.is_some()
+        self.issuance.revealed = reveal
+            && self.issuance.attachment == Attachment::Current
+            && self.issuance.private.is_some()
     }
     pub fn invite_copied(&mut self, serial: u64, ok: bool) {
         self.issuance.copy_result(serial, ok)
     }
     /// The direct reply is authoritative even when the standing stream lags.
-    /// Loss of the local connection clears this state in take_lifecycle_event.
+    /// A reconnect requires fresh standing before the copy is available.
     pub fn private_invite(&self, now: SystemTime) -> Option<&IssuedInvite> {
         self.issuance
             .private
             .as_ref()
-            .filter(|i| now < i.expires_at)
+            .filter(|i| self.issuance.attachment == Attachment::Current && now < i.expires_at)
+    }
+    pub fn live_terms(&self, now: SystemTime) -> Option<String> {
+        let live = self.access_reading.invite.live.as_ref()?;
+        if now >= live.expires_at {
+            return None;
+        }
+        let ways = live
+            .ways
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "{} · {} · {ways}",
+            live.grant.summary(),
+            permissions(&live.grant)
+        ))
+    }
+
+    pub fn invite_warning(&self) -> Option<&'static str> {
+        let live = self.access_reading.invite.live.as_ref()?;
+        let (ips, names) = self.network_group();
+        let sources = self.invite_sources();
+        let open = self.serving_listener().reachable_by_others();
+        let reliable = sources.scan_error.is_none() && !sources.scan_overflow;
+        let mut changed = live.network.as_ref().is_some_and(|network| {
+            self.serving_listener()
+                != &ListenerState::Open {
+                    address: network.listener,
+                }
+                || sources.udp != network.udp
+                || network.automatic
+                    && ((reliable && ips != live.automatic_addresses)
+                        || names != live.configured_hostnames)
+        });
+        let mut unavailable = 0;
+        for way in &live.ways {
+            let gone = match way {
+                Way::Direct(a) => {
+                    !open || reliable && live.automatic_addresses.contains(a) && !ips.contains(a)
+                }
+                Way::Hostname { host, .. } => {
+                    !open
+                        || live.configured_hostnames.iter().any(|name| {
+                            name.split(':').next() == Some(host.as_str()) && !names.contains(name)
+                        })
+                }
+                Way::Relay(a) => {
+                    self.access_reading.relays.is_some()
+                        && !self.invite_relays().iter().any(|r| {
+                            &r.address == a && eligible(r) && r.state != RelayState::Unreachable
+                        })
+                }
+                Way::Wsl { port } => sources.wsl_port != Some(*port),
+                Way::Unknown => false,
+            };
+            changed |= gone;
+            unavailable += usize::from(gone);
+        }
+        if unavailable > 0 && unavailable == live.ways.len() {
+            Some("All offered ways are unavailable. Create a replacement with current ways.")
+        } else {
+            changed.then_some("Some ways changed. The original invite is unchanged and other ways may still work.")
+        }
+    }
+
+    pub fn live_serial(&self) -> Option<u64> {
+        let s = &self.access_reading.invite;
+        s.is_standing()
+            .then_some(s.serial)
+            .into_iter()
+            .chain(
+                self.issuance
+                    .private
+                    .as_ref()
+                    .filter(|_| self.issuance.attachment == Attachment::Current)
+                    .map(|i| i.serial),
+            )
+            .max()
     }
     /// Register either renderer's confirmed request before dispatch.
     pub fn track_issuance(&mut self, id: uuid::Uuid, request: &IssueInviteRequest) -> bool {
         if self.issuance.pending() {
             return false;
         }
-        self.issuance.pending = Some((
-            id,
-            request
-                .grant
-                .grant()
-                .unwrap_or_else(|| PeerGrantPreset::Operate.unreviewed_grant()),
-        ));
+        let grant = request
+            .grant
+            .grant()
+            .unwrap_or_else(|| PeerGrantPreset::Operate.unreviewed_grant());
+        let draft = self.invite_choices.clone().map(|choices| SavedDraft {
+            choices,
+            grant: GrantDraft::new(grant.clone()),
+            sharing: request
+                .network_sharing
+                .filter(|_| request.network_sharing_explicit),
+            read_explicit: request.network_read_explicit,
+            extras: Extras {
+                names: request
+                    .invite_only_hostnames
+                    .iter()
+                    .filter_map(|s| shaman_protocol::HostnameSpec::parse(s).ok())
+                    .collect(),
+                manual: request
+                    .manual_addresses
+                    .iter()
+                    .filter_map(|s| {
+                        shaman_protocol::ManualIpEndpoint::parse(s, DirectAddressPolicy::STANDARD)
+                            .ok()
+                    })
+                    .collect(),
+            },
+        });
+        self.issuance.pending = Some(Box::new(PendingInvite { id, grant, draft }));
         self.issuance.message = None;
         true
     }
@@ -701,8 +908,8 @@ impl ClientModel {
         reviewed: &IssueInviteRequest,
     ) -> Option<(uuid::Uuid, IssueInviteRequest)> {
         if self.issuance.pending()
-            || self.issuance.private.is_some()
-            || self.access_reading().invite.is_standing()
+            || self.issuance.attachment != Attachment::Current
+            || self.issuance.reviewing != self.live_serial()
         {
             return None;
         }
@@ -719,14 +926,14 @@ impl ClientModel {
         self.issuance
             .pending
             .as_ref()
-            .filter(|(key, _)| *key == id)
-            .map(|(_, grant)| grant)
+            .filter(|pending| pending.id == id)
+            .map(|pending| &pending.grant)
     }
     pub fn finish_issuance(&mut self, id: uuid::Uuid, result: IssueResult) -> bool {
         if self.pending_grant(id).is_none() {
             return false;
         }
-        self.issuance.pending = None;
+        let pending = self.issuance.pending.take().expect("matching issuance");
         let i = match result {
             Err(reason) => {
                 self.issuance.message = Some(reason.message());
@@ -734,6 +941,7 @@ impl ClientModel {
             }
             Ok(invite) => invite,
         };
+        self.issuance.saved = pending.draft;
         self.cancel_invite_ways();
         self.issuance.ended = None;
         self.issuance.private = Some(i);
@@ -742,11 +950,10 @@ impl ClientModel {
     }
 }
 pub fn lifetime(invite: &shaman_protocol::IssuedInvite, now: std::time::SystemTime) -> String {
-    let seconds = invite
-        .expires_at
-        .duration_since(now)
-        .unwrap_or_default()
-        .as_secs();
+    remaining(invite.expires_at, now)
+}
+pub fn remaining(expires_at: SystemTime, now: SystemTime) -> String {
+    let seconds = expires_at.duration_since(now).unwrap_or_default().as_secs();
     format!(
         "Anyone can use this once · {}:{:02} left of ten minutes",
         seconds / 60,
@@ -766,6 +973,120 @@ mod tests {
     fn event(m: &mut ClientModel, event: crate::events::ManagedEvent) {
         let _ = m.take_lifecycle_event(&event, std::time::Instant::now());
     }
+    #[test]
+    fn only_a_matching_reattachment_unlocks_the_original_bytes() {
+        use crate::events::{ManagedEvent::*, RecoveryStatus};
+        use shaman_protocol::SessionId;
+        let run = SessionId::new();
+        let now = SystemTime::UNIX_EPOCH;
+        for (instance, serial, restored) in [
+            (run, 7, true),
+            (run, 0, false),
+            (run, 8, false),
+            (SessionId::new(), 7, false),
+        ] {
+            let mut m = model();
+            event(&mut m, Connected(crate::fixtures::health(run)));
+            let request = IssueInviteRequest::offering(vec![Way::Wsl { port: 123 }]);
+            let id = uuid::Uuid::new_v4();
+            let issued = IssuedInvite {
+                serial: 7,
+                expires_at: now + std::time::Duration::from_secs(60),
+                ways: request.ways.clone(),
+                invite: "original".into(),
+            };
+            assert!(m.track_issuance(id, &request));
+            assert!(m.finish_issuance(id, Ok(issued.clone())));
+            m.reveal_invite(true);
+            let lost = uuid::Uuid::new_v4();
+            assert!(m.track_issuance(lost, &request));
+            event(
+                &mut m,
+                Recovering(RecoveryStatus {
+                    attempt: 1,
+                    retry_in: std::time::Duration::from_millis(1),
+                    unreachable: None,
+                }),
+            );
+            assert!(m.private_invite(now).is_none());
+            event(
+                &mut m,
+                InviteStanding(shaman_protocol::InviteStanding {
+                    serial: 7,
+                    ..Default::default()
+                }),
+            );
+            assert!(m.private_invite(now).is_none());
+            event(&mut m, Connected(crate::fixtures::health(instance)));
+            assert!(m.private_invite(now).is_none());
+            assert!(!m.finish_issuance(lost, Ok(issued.clone())));
+            event(
+                &mut m,
+                InviteStanding(shaman_protocol::InviteStanding {
+                    serial,
+                    ..Default::default()
+                }),
+            );
+            assert!(!m.issuance.revealed);
+            assert_eq!(m.private_invite(now), restored.then_some(&issued));
+            assert!(!m.issuance.pending());
+        }
+    }
+
+    #[test]
+    fn changed_ways_and_failed_replacement_leave_the_original_copy_alone() {
+        use crate::events::ManagedEvent;
+        let mut m = model();
+        let now = SystemTime::UNIX_EPOCH;
+        let expires_at = now + std::time::Duration::from_secs(60);
+        let ways = vec![Way::Wsl { port: 123 }];
+        m.prepare_invite_ways(ways.clone(), None, &[]);
+        let (id, request) = m
+            .start_issuance(&m.invite_ways().unwrap().request.unwrap())
+            .unwrap();
+        let issued = IssuedInvite {
+            serial: 7,
+            expires_at,
+            ways: ways.clone(),
+            invite: "unchanged".into(),
+        };
+        assert!(m.finish_issuance(id, Ok(issued.clone())));
+        let live = shaman_protocol::LiveInvite {
+            ways,
+            grant: request.grant.grant().unwrap(),
+            expires_at,
+            network: None,
+            configured_hostnames: vec![],
+            automatic_addresses: vec![],
+        };
+        event(
+            &mut m,
+            ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                serial: 7,
+                live: Some(Box::new(live)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(m.invite_warning(), None);
+        m.invite_sources.wsl_port = Some(124);
+        assert!(m.invite_warning().unwrap().contains("All offered ways"));
+        m.begin_invite_ways();
+        let review = m.invite_ways().unwrap().request.unwrap();
+        assert_eq!(review.reviewed_invite, Some(7));
+        let (id, _) = m.start_issuance(&review).unwrap();
+        assert!(!m.finish_issuance(id, Err(IssueFailure::Unconfirmed)));
+        assert_eq!(m.private_invite(now), Some(&issued));
+        event(
+            &mut m,
+            ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                serial: 8,
+                ..Default::default()
+            }),
+        );
+        assert!(m.start_issuance(&review).is_none());
+        assert!(m.private_invite(now).is_none());
+    }
+
     #[test]
     fn direct_reply_precedes_standing_and_only_the_issuer_can_copy_before_expiry() {
         let mut issuer = model();

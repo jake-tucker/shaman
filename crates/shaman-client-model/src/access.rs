@@ -211,7 +211,7 @@ pub struct AccessFlow {
     incoming: Option<Box<shaman_protocol::LocalConnectivitySnapshot>>,
     pub entries: crate::relays::Entries,
     pub ready: bool,
-    run: Option<uuid::Uuid>,
+    pub(crate) run: Option<uuid::Uuid>,
     peers_received: bool,
     remotes_received: bool,
 }

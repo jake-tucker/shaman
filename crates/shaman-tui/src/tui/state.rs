@@ -6749,6 +6749,7 @@ impl Application {
                     self.state.relay_overlay.held_relays(),
                 );
                 self.state.serve_overlay.choose(request, None);
+                self.state.serve_overlay.restore_choices(&self.state.model);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ServingPreparationFailed {
@@ -8161,8 +8162,7 @@ impl Application {
         } else if self.state.needs_first_use_identity() {
             self.setup_identity(RequestingOverlay::Serve, action)
         } else if action == IdentityUse::IssueInvite {
-            let standing = &self.state.model.access_reading().invite;
-            let live = standing.is_standing().then_some(standing.serial);
+            let live = self.state.model.live_serial();
             self.state
                 .with_serve_ways(|overlay, ways| overlay.reviewed_request(ways, live))
                 .map_or(ApplicationTransition::Continue, |(request, issuance)| {
@@ -12578,10 +12578,7 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if matches!(command, SemanticCommandId::ServeRegenerateInvite)
-                    && !self
-                        .state
-                        .serve_overlay
-                        .is_invite_stale(self.state.serve_ways())
+                    && self.state.model.live_serial().is_none()
                 {
                     return Ok(ApplicationTransition::Continue);
                 }
@@ -12887,7 +12884,7 @@ impl Application {
             SemanticCommandId::ServeEndInvite => {
                 let invite = &self.state.model.access_reading().invite;
                 let serial = invite.serial;
-                if invite.state != shaman_protocol::InviteState::Standing {
+                if !invite.is_standing() {
                     return Ok(ApplicationTransition::Continue);
                 }
                 Ok(self.state.serve_overlay.end_invite(serial).map_or(

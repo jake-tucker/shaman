@@ -87,7 +87,7 @@ impl Window {
         );
     }
 
-    pub(super) fn review_removal(
+    pub(crate) fn review_removal(
         &mut self,
         command: SemanticCommandId,
         target: Target,

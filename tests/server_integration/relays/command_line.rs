@@ -1912,14 +1912,36 @@ async fn a_client_is_told_of_an_invite_replaced_or_expired_by_any_hand() {
         .unwrap();
     let told = told_invite(&mut server, |told| told.serial == first.serial).await;
     assert_eq!(told.state, InviteState::Standing);
+    let live = told.live.as_ref().unwrap();
+    assert_eq!(live.ways, first.ways);
+    assert_eq!(live.expires_at, first.expires_at);
+    assert!(
+        !serde_json::to_string(&told)
+            .unwrap()
+            .contains(&first.invite.0)
+    );
     assert_eq!(
         serde_json::to_value(&told).unwrap(),
-        json!({ "bound": [], "serial": first.serial, "state": "standing" }),
+        json!({ "bound": [], "serial": first.serial, "state": "standing", "live": {
+            "expires_at": first.expires_at, "ways": first.ways, "grant": live.grant,
+            "network": null,"configured_hostnames": [],"automatic_addresses":[server.listening_at().unwrap()]
+        }}),
         "no token and no code"
     );
 
     // By whichever hand: this one is the route `shaman serve invite` comes to.
-    let second = server.client.issue_invite(issue(vec![at])).await.unwrap();
+    let mut checked = issue(vec![at]);
+    checked.reviewed_invite = Some(first.serial);
+    let second = server.client.issue_invite(checked.clone()).await.unwrap();
+    assert!(server.client.issue_invite(checked).await.is_err());
+    assert!(
+        server
+            .client
+            .administration()
+            .end_invite(first.serial)
+            .await
+            .is_err()
+    );
     assert!(second.serial > first.serial);
     told_invite(&mut server, |told| told.serial == second.serial).await;
 
@@ -1930,6 +1952,7 @@ async fn a_client_is_told_of_an_invite_replaced_or_expired_by_any_hand() {
             bound: vec![],
             serial: second.serial,
             state: InviteState::Expired,
+            live: None,
             redeemed_by: None,
         }
     );
