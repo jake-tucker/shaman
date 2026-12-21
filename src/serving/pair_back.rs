@@ -3489,6 +3489,7 @@ mod tests {
         .await
         .unwrap();
         let first_port = a.address().unwrap().port();
+        let first_udp = a.advertised_udp_listener().unwrap().address.port();
         let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
         let c_pin = c.identity_key().fingerprint_pin().await.unwrap();
         let id_b = offered_to(&a, b_pin);
@@ -3522,13 +3523,13 @@ mod tests {
         let _ = a.refresh_direct_addresses().await;
 
         // Already-issued strings remain FIXED to what was offered at issuance
-        // (Phase 2 emits actual matching TCP and UDP ports by default).
+        // UDP may have fallen back to a different port at bind time.
         let decoded_bound_v1 = parse_staged_invite_v2(&bound_v1).unwrap();
         assert_eq!(
             decoded_bound_v1.ways[0],
             StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
                 ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-                ports: DirectPorts::from_dual(first_port, first_port).unwrap(),
+                ports: DirectPorts::from_dual(first_port, first_udp).unwrap(),
                 provenance: IpProvenance::Automatic,
             }))
         );
@@ -3556,7 +3557,7 @@ mod tests {
             decoded_bound_v2.ways[0],
             StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
                 ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
-                ports: DirectPorts::from_dual(first_port, first_port).unwrap(),
+                ports: DirectPorts::from_dual(first_port, first_udp).unwrap(),
                 provenance: IpProvenance::Automatic,
             }))
         );
