@@ -294,6 +294,11 @@ impl Window {
         self.sync_diffs();
         self.sync_questionnaire_input();
         self.sync_notices();
+        if let Some(ask) = self.model.resume_invite_draft() {
+            asks.push(Ask::Runtime(
+                shaman_client_runtime::RuntimeRequest::VerifyInvite(ask),
+            ));
+        }
         for origin in self.model.take_login_retries() {
             let request = self.model.sidebar_mut().retry_origin(origin);
             asks.push(Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(request)));

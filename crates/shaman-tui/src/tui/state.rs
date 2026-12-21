@@ -2424,6 +2424,7 @@ impl TuiState {
             .login_display()
             .or_else(|| self.connect_overlay.awaited_login())
             .map(|(_, login)| login)
+            .or_else(|| self.model.invite_login_display().map(|d| &d.login))
     }
 
     /// Opens the identity modal over `problem`, where the refusal of
@@ -12387,6 +12388,14 @@ impl Application {
                 Ok(ApplicationTransition::BeginPairing(machines))
             }
             SemanticCommandId::ConnectConfirm => {
+                if self.state.model.retarget_warning().is_some() {
+                    self.state.model.accept_invite_target();
+                    return Ok(ApplicationTransition::Continue);
+                }
+                if self.state.model.invite_login_text().is_some() {
+                    self.state.model.begin_invite_login();
+                    return Ok(ApplicationTransition::Continue);
+                }
                 if self.state.connect_overlay.invite_entry().is_some() {
                     let found = &self.state.model.discovery;
                     if found.missing().is_some() {
@@ -12474,7 +12483,7 @@ impl Application {
                 } else if self
                     .state
                     .connect_overlay
-                    .choose_machine(&mut self.state.model.discovery)
+                    .choose_machine(&mut self.state.model)
                 {
                     return Ok(ApplicationTransition::Continue);
                 }
@@ -12683,6 +12692,14 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectReviewBack | SemanticCommandId::ConnectClose => {
+                if self.state.model.invite_login_text().is_some() {
+                    self.state.model.hide_relay_login();
+                    self.state.model.leave_verification();
+                    self.state
+                        .connect_overlay
+                        .expire_review("Login step closed. Verify again when ready.".into());
+                    return Ok(ApplicationTransition::Continue);
+                }
                 self.state.model.remote_editor().close();
                 self.state.model.hide_relay_login();
                 if let Some(live_owner) = self.state.connect_overlay.leave_interactive() {
@@ -13331,19 +13348,17 @@ impl Application {
                 .unwrap_or(ApplicationTransition::Continue)),
             SemanticCommandId::RelayCopyAddress => Ok(self
                 .state
-                .relay_overlay
-                .copy_address()
-                .or_else(|| self.state.connect_overlay.copy_login_address())
-                .map_or(ApplicationTransition::Continue, |address| {
-                    ApplicationTransition::CopyToClipboard(address.into())
+                .visible_relay_login()
+                .and_then(|login| login.instructions.as_ref())
+                .map_or(ApplicationTransition::Continue, |i| {
+                    ApplicationTransition::CopyToClipboard(i.verification_uri.clone().into())
                 })),
             SemanticCommandId::RelayCopyCode => Ok(self
                 .state
-                .relay_overlay
-                .copy_code()
-                .or_else(|| self.state.connect_overlay.copy_login_code())
-                .map_or(ApplicationTransition::Continue, |code| {
-                    ApplicationTransition::CopyToClipboard(code.into())
+                .visible_relay_login()
+                .and_then(|login| login.instructions.as_ref())
+                .map_or(ApplicationTransition::Continue, |i| {
+                    ApplicationTransition::CopyToClipboard(i.user_code.clone().into())
                 })),
             SemanticCommandId::RelayRemove => Ok(self
                 .state
@@ -16013,7 +16028,13 @@ impl Application {
                     }
                     return command_for_connect_overlay_event(
                         event,
-                        self.state.connect_overlay.input_mode(),
+                        if self.state.model.invite_login_text().is_some()
+                            || self.state.model.retarget_warning().is_some()
+                        {
+                            super::connect_overlay::ConnectInputMode::Login
+                        } else {
+                            self.state.connect_overlay.input_mode()
+                        },
                         self.state.model.editing_invite_name(),
                     );
                 }

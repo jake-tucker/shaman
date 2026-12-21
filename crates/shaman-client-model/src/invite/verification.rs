@@ -28,6 +28,7 @@ impl std::fmt::Debug for Verified {
 #[derive(Debug)]
 pub enum VerificationAnswer {
     Prepared(Uuid, Box<Result<Verified, String>>),
+    LoginNeeded(Uuid, String),
     Expired(Uuid),
 }
 pub const REVIEW_CHANGED: &str = "This pairing changed. Verify the machine again.";
@@ -37,8 +38,10 @@ pub struct Verification {
     offer: OfferChoice,
     id: Uuid,
     fingerprint: String,
+    name: String,
     ways: Vec<shaman_protocol::Way>,
     previous: Vec<shaman_protocol::Remote>,
+    login: Option<InviteLogin>,
     result: Option<Box<Result<Verified, String>>>,
 }
 /// Shared disclosure for the fixed reverse grant and the ways rebuilt at delivery.
@@ -147,11 +150,17 @@ impl ClientModel {
         ))
     }
     pub fn verify_draft(&mut self) -> Option<Verify> {
-        if self.invite_name_error().is_some() || self.verification.is_some() {
+        if self.retarget_warning().is_some()
+            || self.invite_name_error().is_some()
+            || self.verification.is_some()
+        {
             return None;
         }
         let Review::Ready {
-            invite, preview, ..
+            invite,
+            preview,
+            name,
+            ..
         } = self.invite_review()?
         else {
             return None;
@@ -162,9 +171,16 @@ impl ClientModel {
                 ways: preview.ways.clone(),
             },
             preview.fingerprint.clone(),
+            name.clone(),
         ))
     }
-    pub fn verify_request(&mut self, prepare: PrepareInviteRequest, fingerprint: String) -> Verify {
+    pub fn verify_request(
+        &mut self,
+        prepare: PrepareInviteRequest,
+        fingerprint: String,
+        name: String,
+    ) -> Verify {
+        self.abandon_invite_login();
         self.pairing.dismiss();
         let id = Uuid::new_v4();
         self.verification = Some(Verification {
@@ -178,7 +194,9 @@ impl ClientModel {
                 .cloned()
                 .collect(),
             fingerprint,
+            name,
             ways: prepare.ways.clone(),
+            login: None,
             result: None,
         });
         Verify { id, prepare }
@@ -197,9 +215,13 @@ impl ClientModel {
     }
     pub(crate) fn invalidate_review(&mut self) {
         if let Some(v) = self.verification.as_mut()
-            && !matches!(v.result.as_deref(), Some(Err(_)))
+            && (v.login.is_some() || !matches!(v.result.as_deref(), Some(Err(_))))
         {
+            let waiting = v.login.take().is_some();
             v.result = Some(Box::new(Err(REVIEW_CHANGED.into())));
+            if waiting {
+                self.hide_relay_login();
+            }
         }
     }
     pub(crate) fn observe_review(&mut self, records: &[shaman_protocol::Remote]) {
@@ -241,6 +263,7 @@ impl ClientModel {
         self.verification.is_some()
     }
     pub fn leave_verification(&mut self) {
+        self.abandon_invite_login();
         self.verification = None
     }
     pub fn receive_verification(
@@ -271,6 +294,25 @@ impl ClientModel {
                     *result = Err(REVIEW_CHANGED.into())
                 }
                 v.result = Some(result);
+            }
+            VerificationAnswer::LoginNeeded(id, address) if id == v.id && v.result.is_none() => {
+                let message = format!("Login needed at {address}.");
+                v.result = Some(Box::new(Err(message.clone())));
+                if v.ways
+                    .contains(&shaman_protocol::Way::Relay(address.clone()))
+                    && shaman_protocol::holdable_relay_address(&address).as_ref() == Some(&address)
+                    && let Some(list) = &self.access_reading.relays
+                {
+                    v.login = Some(InviteLogin::new(address, list));
+                    // Follow public progress immediately. Only “Show login”
+                    // asks the server for private instructions.
+                }
+                return Some(Err(message));
+            }
+            VerificationAnswer::Expired(id) if id == v.id && v.login.is_some() => {
+                let message = "Invite expired. Ask for a fresh invite.".to_owned();
+                self.stop_invite_login(message.clone());
+                return Some(Err(message));
             }
             VerificationAnswer::Expired(id)
                 if id == v.id && matches!(v.result.as_deref(), Some(Ok(_))) =>
@@ -399,6 +441,8 @@ pub struct PairingProgress {
     saved: Option<Box<shaman_protocol::Remote>>,
     draft: Option<Box<Review>>,
     dismissed: bool,
+    pub(super) resumed: bool,
+    pub(super) expected: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairCommand {
@@ -587,3 +631,7 @@ impl ClientModel {
         true
     }
 }
+
+mod login;
+
+use login::InviteLogin;

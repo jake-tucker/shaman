@@ -2465,9 +2465,13 @@ fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_re
             })),
         )
     };
-    let abandoned = client.verify_request(request(), "issuer".into()).id;
+    let abandoned = client
+        .verify_request(request(), "issuer".into(), "studio".into())
+        .id;
     client.close_invite();
-    let id = client.verify_request(request(), "issuer".into()).id;
+    let id = client
+        .verify_request(request(), "issuer".into(), "studio".into())
+        .id;
     assert!(other.receive_verification(reply(id)).is_none());
     assert!(client.receive_verification(reply(abandoned)).is_none());
     assert!(client.receive_verification(reply(id)).unwrap().is_ok());
@@ -2480,7 +2484,9 @@ fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_re
     assert!(client.verified_invite().is_some());
     client.observe_review(&[crate::fixtures::paired("different", "issuer")]);
     assert!(client.verified_invite().is_none());
-    let id = client.verify_request(request(), "issuer".into()).id;
+    let id = client
+        .verify_request(request(), "issuer".into(), "studio".into())
+        .id;
     client.receive_verification(reply(id));
     client.receive_verification(Answer::Expired(id));
     assert!(client.verified_invite().is_none());
@@ -2495,7 +2501,9 @@ fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_re
             },
         );
     };
-    let id = client.verify_request(request(), "issuer".into()).id;
+    let id = client
+        .verify_request(request(), "issuer".into(), "studio".into())
+        .id;
     hear(
         &mut client,
         ManagedEvent::OwnFingerprint("new-local".into()),
@@ -2503,12 +2511,18 @@ fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_re
     assert!(client.receive_verification(reply(id)).is_none());
     let mut remote = crate::fixtures::paired("studio", "issuer");
     remote.capabilities = Some(vec![]);
-    let id = client.verify_request(request(), "issuer".into()).id;
+    let id = client
+        .verify_request(request(), "issuer".into(), "studio".into())
+        .id;
     hear(&mut client, ManagedEvent::Remotes(vec![remote.clone()]));
     assert!(client.receive_verification(reply(id)).is_none());
-    let id = client.verify_request(request(), "issuer".into()).id;
+    let id = client
+        .verify_request(request(), "issuer".into(), "studio".into())
+        .id;
     assert!(client.receive_verification(reply(id)).unwrap().is_err());
-    let id = client.verify_request(request(), "issuer".into()).id;
+    let id = client
+        .verify_request(request(), "issuer".into(), "studio".into())
+        .id;
     let Answer::Prepared(_, mut result) = reply(id) else {
         unreachable!()
     };

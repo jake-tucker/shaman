@@ -126,13 +126,15 @@ impl ClientModel {
         self.invite_review = Some(Review::Entry);
     }
     pub fn close_invite(&mut self) {
+        self.pairing.expected = None;
+        self.pairing.resumed = false;
         self.pairing.dismiss();
-        self.verification = None;
+        self.leave_verification();
         self.discovery.end();
         self.invite_review = None;
     }
     pub fn take_invite_for_verification(&mut self) -> Option<(InviteText, InvitePreview, String)> {
-        if self.invite_name_error().is_some() {
+        if self.retarget_warning().is_some() || self.invite_name_error().is_some() {
             return None;
         }
         let Review::Ready {
@@ -211,6 +213,23 @@ impl ClientModel {
         }
     }
 
+    pub fn expect_selected_machine(&mut self) {
+        self.pairing.expected = self.discovery.selected_fingerprint().map(str::to_owned);
+        self.discovery.focus_invite();
+    }
+    pub fn retarget_warning(&self) -> Option<String> {
+        let Review::Ready { preview, .. } = self.invite_review()? else {
+            return None;
+        };
+        let pin = self.pairing.expected.as_ref()?;
+        Some(format!(
+            "This invite names a different machine. Selected {pin}. Invite {}.",
+            preview.fingerprint
+        ))
+    }
+    pub fn accept_invite_target(&mut self) {
+        self.pairing.expected = None;
+    }
     pub fn review_preview(&mut self, invite: InviteText, preview: InvitePreview) {
         self.review_with_listing(invite, preview, &[]);
     }
@@ -221,7 +240,9 @@ impl ClientModel {
         mut preview: InvitePreview,
         listing: &[shaman_protocol::Remote],
     ) {
+        let expected = self.pairing.expected.take();
         self.close_invite();
+        self.pairing.expected = expected.filter(|pin| *pin != preview.fingerprint);
         let listed: Vec<_> = listing
             .iter()
             .map(|r| ListedRemote {
@@ -359,7 +380,7 @@ impl ClientModel {
         // Drop any earlier secret or verification, keeping the open search
         // and its selection in place for another paste.
         self.pairing.dismiss();
-        self.verification = None;
+        self.leave_verification();
         self.invite_review = Some(Review::Error(message));
     }
     pub fn review_raw(&mut self, raw: &str) {
