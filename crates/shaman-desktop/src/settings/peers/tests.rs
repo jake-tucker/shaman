@@ -1181,16 +1181,39 @@ fn manage_tracks_a_held_offer_before_and_after_acceptance_without_claiming_it() 
         supports_network_sharing_review: false,
     });
     let key = |part: &str| part_key(&peer.fingerprint, part);
-    for (summary, guidance) in [
+    let accepted = OfferAcceptance {
+        name: "studio".into(),
+        held_up: None,
+        network_sharing: None,
+    };
+    let paused = OfferAcceptance {
+        held_up: Some(shaman_protocol::OfferHeldUp::TermsChanged),
+        ..accepted.clone()
+    };
+    for (answer, summary, guidance) in [
         (
+            None,
             "Offer pending · no access",
             "Answer in /connect in the TUI.",
         ),
         (
+            Some(accepted),
             "Pairing back pending · no access",
             "Check progress in /connect in the TUI.",
         ),
+        (
+            Some(paused),
+            "Pairing back paused",
+            "Permissions or ceiling changed. Use a fresh ordinary invite and review access. Cancel acceptance in /connect in the TUI.",
+        ),
+        (
+            None,
+            "Offer pending · no access",
+            "Answer in /connect in the TUI.",
+        ),
     ] {
+        offers.held[0].notice = answer.is_none();
+        offers.held[0].answer = answer;
         land(&mut rt, server(ManagedEvent::PairBack(offers.clone())));
         settled(&mut rt);
         assert_eq!(text_of(&rt, &key("outbound")), summary);
@@ -1211,12 +1234,18 @@ fn manage_tracks_a_held_offer_before_and_after_acceptance_without_claiming_it() 
             )),
             "{asks:?}"
         );
-        offers.held[0].notice = false;
-        offers.held[0].answer = Some(OfferAcceptance {
-            name: "studio".into(),
-            held_up: None,
-            network_sharing: None,
-        });
+        if offers.held[0].is_paused() {
+            let remove = part_key(&peer.id, "remove");
+            rt.update(|_, tx| {
+                tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, remove.clone());
+            });
+            settled(&mut rt);
+            press(&mut rt, &remove);
+            settled(&mut rt);
+            assert!(text_of(&rt, removal::EFFECTS_KEY).contains("The offer to pair back ends."));
+            press(&mut rt, removal::CANCEL_KEY);
+            settled(&mut rt);
+        }
     }
     land(
         &mut rt,

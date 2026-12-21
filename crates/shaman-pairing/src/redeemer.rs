@@ -70,9 +70,9 @@ use crate::protocol::{
     IdentityAlgorithmTag, IdentityStrategyTag, NETWORK_SHARING_SINCE,
     NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
     NetworkSharingState, NetworkTopologyEvent, NetworkTopologySnapshot,
-    PAIRING_SHARING_REVIEW_SINCE, PeerCapability, PeerGrant, PeerGrantPreset, PrepareInviteRequest,
-    PreparedInvite, RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus,
-    SavedIdentityDetails, SessionError, SessionErrorCode, SessionTimestamp, StatedGrant, Way,
+    PAIRING_SHARING_REVIEW_SINCE, PeerCapability, PeerGrant, PrepareInviteRequest, PreparedInvite,
+    RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, SavedIdentityDetails,
+    SessionError, SessionErrorCode, SessionTimestamp, StatedGrant, Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.
@@ -4427,25 +4427,29 @@ impl Redeemer {
             validate_remote_name(name)?;
             self.ensure_remote_name_free(name, Some(invite.server_pin))?;
         }
-        let mut offer = request
-            .pair_back
-            .then(|| {
-                self.new_offer(invite.server_pin, &ways).map(|mut offer| {
-                    if request.pair_back_reviewed {
-                        let reverse_grant = request
-                            .pair_back_grant
-                            .as_ref()
-                            .and_then(StatedGrant::grant)
-                            .unwrap_or_else(|| PeerGrantPreset::Operate.grant());
-                        offer.grant = Some(reverse_grant.into());
-                        offer.network_sharing =
-                            Some(request.pair_back_network_sharing.unwrap_or(true));
-                        offer.reviewed = true;
-                    }
-                    offer
-                })
-            })
-            .transpose()?;
+        let mut offer = if request.pair_back {
+            let mut offer = self.new_offer(invite.server_pin, &ways)?;
+            if request.pair_back_reviewed {
+                let invalid = || {
+                    PairingFailure::new(
+                        SessionErrorCode::PairBackNotOfferable,
+                        "Review reverse permissions and sharing before offering access.",
+                    )
+                };
+                let grant = request
+                    .pair_back_grant
+                    .as_ref()
+                    .and_then(StatedGrant::reviewed_grant)
+                    .ok_or_else(invalid)?;
+                offer.grant = Some(grant.into());
+                offer.network_sharing =
+                    Some(request.pair_back_network_sharing.ok_or_else(invalid)?);
+                offer.reviewed = true;
+            }
+            Some(offer)
+        } else {
+            None
+        };
         // Taken before the key is, so a key given up from here on ends this
         // redemption rather than leaving a record made under it.
         let epoch = self.identity_epoch.load(Ordering::Acquire);
@@ -4501,7 +4505,7 @@ impl Redeemer {
         if let Some(made_offer) = offer.as_mut()
             && !supports_review
         {
-            made_offer.grant = None;
+            made_offer.grant = Some(crate::protocol::pair_back_terms(false).into());
             made_offer.network_sharing = None;
             made_offer.reviewed = false;
         }
@@ -8496,6 +8500,7 @@ fn parse_topology_sse_frame(frame: &[u8]) -> Option<NetworkTopologyStreamItem> {
 
 #[cfg(test)]
 mod tests {
+    use crate::protocol::PeerGrantPreset;
     use std::{net::SocketAddr, sync::atomic::AtomicUsize, time::Duration};
 
     use futures_util::{TryStreamExt as _, stream};

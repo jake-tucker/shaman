@@ -1637,13 +1637,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         selected_row,
         overlay.offer_to_withdraw().is_some(),
     ) {
-        (true, Some(PickerRow::Offer(offer)), _)
-            if offer
-                .answer
-                .as_ref()
-                .and_then(|a| a.pause_reason())
-                .is_some() =>
-        {
+        (true, Some(PickerRow::Offer(offer)), _) if offer.is_paused() => {
             "x end offer and keep original access · any other key cancels"
         }
         (true, Some(PickerRow::Offer(_)), _) => "x confirm declining · any other key cancels",
@@ -1653,13 +1647,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "x confirm removal, which ends the offer too · any other key cancels"
         }
         (true, _, _) => "x confirm removal · any other key cancels",
-        (false, Some(PickerRow::Offer(offer)), _)
-            if offer
-                .answer
-                .as_ref()
-                .and_then(|a| a.pause_reason())
-                .is_some() =>
-        {
+        (false, Some(PickerRow::Offer(offer)), _) if offer.is_paused() => {
             "↑↓ choose · x cancel acceptance · Esc close"
         }
         (false, Some(PickerRow::Offer(_)), _) => {
@@ -1746,8 +1734,8 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     if let Some(rows) = overlay.picker_rows() {
         remote_rows.extend(rows.offers().map(|(index, offer)| {
             let selected = index == overlay.selected();
-            let answered = offer.answer.as_ref().map_or("", |a| {
-                if a.pause_reason().is_some() {
+            let answered = offer.answer.as_ref().map_or("", |_| {
+                if offer.is_paused() {
                     " · paused"
                 } else {
                     " · waiting on it"

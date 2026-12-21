@@ -940,6 +940,11 @@ fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
 #[test]
 fn paused_reverse_offer_is_visible_and_cancellable_without_accepting_again() {
     let mut app = super::support::access_application();
+    offers(&mut app, vec![held("desk", None)], Vec::new());
+    connect(&mut app, Vec::new());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(prose(&app).contains("Reach desk from this machine?"));
     offers(
         &mut app,
         vec![held(
@@ -954,8 +959,6 @@ fn paused_reverse_offer_is_visible_and_cancellable_without_accepting_again() {
         )],
         Vec::new(),
     );
-    connect(&mut app, Vec::new());
-    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     let shown = prose(&app);
     assert!(

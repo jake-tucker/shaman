@@ -786,7 +786,7 @@ fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
     });
     assert!(flow.machines(&[], &[]).is_empty());
     assert_eq!(
-        flow.machines(&[peer], &[])[0].outbound(),
+        flow.machines(std::slice::from_ref(&peer), &[])[0].outbound(),
         "Offer pending · no access"
     );
     assert!(
@@ -800,6 +800,34 @@ fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
             .ends_with("Answer in /connect in the TUI.")
     );
     assert!(flow.offers.held[0].notice);
+
+    use crate::access::{OfferRoute, PendingOffer};
+    flow.offers.held[0].notice = false;
+    flow.offers.held[0].answer = Some(shaman_protocol::OfferAcceptance {
+        name: "studio".into(),
+        network_sharing: None,
+        held_up: Some(shaman_protocol::OfferHeldUp::TermsChanged),
+    });
+    let peers = [peer];
+    let rows = flow.machines(&peers, &[]);
+    let pending = rows[0].pending_outbound().unwrap();
+    assert!(matches!(pending, PendingOffer::Paused(_)));
+    assert_eq!(pending.summary(), "Pairing back paused");
+    assert!(
+        rows[0]
+            .removal_effects("Desk")
+            .contains("The offer to pair back ends.")
+    );
+    for (route, destination) in [
+        (OfferRoute::Terminal, "/connect"),
+        (OfferRoute::Desktop, "/connect in the TUI"),
+    ] {
+        let guidance = pending.guidance(route);
+        assert!(guidance.contains("fresh ordinary invite"));
+        assert!(guidance.ends_with(&format!("Cancel acceptance in {destination}.")));
+        let outstanding = &flow.outstanding(route)[0].1;
+        assert!(outstanding.contains("is paused") && outstanding.ends_with(&guidance));
+    }
 }
 
 #[test]
