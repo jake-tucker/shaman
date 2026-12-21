@@ -8,8 +8,9 @@
 //! wait on Subagents, a Report waiting to be told or owed to a Sidekick of it
 //! — nothing reading it back would move, and everything it owed storage
 //! landed. Reading it in again then changes nothing it held: its history is
-//! what storage holds, and what this process knew of it beyond its history
-//! stays on the record that remains (see `SessionRecord::keep_runtime_of`).
+//! what storage holds, recent answered operations stay store-wide in bounded
+//! rings, and the remaining per-record runtime state stays on the record that
+//! remains (see `SessionRecord::keep_runtime_of`).
 //!
 //! A Provider actor outlives the Turns it runs, idle — connected, unless its
 //! Provider's process for the Session alone was stopped for waiting idle with

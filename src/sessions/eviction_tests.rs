@@ -2258,32 +2258,64 @@ async fn viewed_selected_steered_interrupted_and_priced_sessions_compact_live_st
     let (repository, writer, store) = store(data_dir.path()).await;
     let (session_id, first_turn) = working(&store, workspace.path());
 
-    // Queue a follow-up prompt while Turn 1 is active, then promote it to steer
-    // so `steered_since` is populated, then deliver it as a steer.
+    // Queue two follow-up prompts while Turn 1 is active, promote both to
+    // steer so `steered_since` is populated, deliver the first, and confirm
+    // `close_revision` prunes the delivered steer while keeping the pending
+    // one before eviction.
     let promoted_id = PromptId::new();
-    store
-        .admit(
-            session_id,
-            AdmitPromptRequest {
-                delivery: PromptDelivery::Queue,
-                prompt: InitialPrompt {
-                    id: promoted_id,
-                    text: "Promote me to steer".to_owned(),
-                    references: Vec::new(),
-                    skill_invocations: Vec::new(),
-                    attachments: Vec::new(),
+    let still_pending_id = PromptId::new();
+    for (id, text) in [
+        (promoted_id, "Promote me to steer"),
+        (still_pending_id, "Keep me pending"),
+    ] {
+        store
+            .admit(
+                session_id,
+                AdmitPromptRequest {
+                    delivery: PromptDelivery::Queue,
+                    prompt: InitialPrompt {
+                        id,
+                        text: text.to_owned(),
+                        references: Vec::new(),
+                        skill_invocations: Vec::new(),
+                        attachments: Vec::new(),
+                    },
                 },
-            },
-            Vec::new(),
-            None,
-        )
-        .unwrap();
-    store
-        .promote(session_id, promoted_id, super::SteerSupport::Supported)
-        .unwrap();
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        store
+            .promote(session_id, id, super::SteerSupport::Supported)
+            .unwrap();
+    }
+    let steered_since_contains = |id: PromptId| {
+        store
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&session_id)
+            .and_then(|record| record.live())
+            .is_some_and(|live| live.steered_since.contains_key(&id))
+    };
+    assert!(steered_since_contains(promoted_id));
+    assert!(steered_since_contains(still_pending_id));
     store
         .deliver_steer(session_id, first_turn, promoted_id)
         .unwrap();
+    assert!(
+        !steered_since_contains(promoted_id),
+        "delivering a promoted steer prunes its steered_since entry immediately"
+    );
+    assert!(
+        steered_since_contains(still_pending_id),
+        "a still-pending promoted steer keeps its steered_since entry"
+    );
+    store
+        .deliver_steer(session_id, first_turn, still_pending_id)
+        .unwrap();
+    assert!(!steered_since_contains(still_pending_id));
 
     // Interrupt the turn (sets `work_interrupted_at`), then settle it.
     let _ = store.interrupt_or_withdraw(session_id).unwrap();
@@ -2299,14 +2331,17 @@ async fn viewed_selected_steered_interrupted_and_priced_sessions_compact_live_st
 
     // Record a view operation and an agent-selection operation.
     let view_op = ViewSessionOperationId::new();
-    store
+    let first_viewed_at = store
         .view(
             session_id,
             ViewSessionRequest {
                 operation_id: view_op,
             },
         )
-        .unwrap();
+        .unwrap()
+        .standing_inputs
+        .viewed_at
+        .expect("first view stamps viewed_at");
     let selection_op = AgentSelectionOperationId::new();
     let selection = AgentSelection {
         provider: ProviderId::new("codex"),
@@ -2399,8 +2434,9 @@ async fn viewed_selected_steered_interrupted_and_priced_sessions_compact_live_st
         "evicting a viewed, selected, steered, interrupted, and priced session compacts live state to None"
     );
 
-    // Retrying the view operation on the deferred session stays idempotent and
-    // does NOT allocate `Box<SessionLiveState>`.
+    // Retrying the view operation on the deferred session stays idempotent
+    // (preserves the exact original `viewed_at` timestamp) and does NOT
+    // allocate `Box<SessionLiveState>`.
     let viewed_again = store
         .view(
             session_id,
@@ -2409,26 +2445,19 @@ async fn viewed_selected_steered_interrupted_and_priced_sessions_compact_live_st
             },
         )
         .unwrap();
-    assert!(viewed_again.standing_inputs.viewed_at.is_some());
+    assert_eq!(
+        viewed_again.standing_inputs.viewed_at,
+        Some(first_viewed_at)
+    );
     assert!(
         !store.has_allocated_live_state(session_id),
         "viewing a deferred session must not allocate SessionLiveState"
     );
 
-    // Retrying the selection operation after rehydration stays idempotent and
-    // still rejects conflicting selections.
-    let _guard = store.hydrate(session_id).await.unwrap();
-    let retried = store
-        .apply_agent_selection_command(
-            session_id,
-            UpdateAgentSelectionRequest {
-                operation_id: selection_op,
-                selection: selection.clone(),
-            },
-            None,
-        )
-        .unwrap();
-    assert_eq!(retried.selection, selection);
+    // Send the conflicting selection FIRST after eviction & rehydration so the
+    // assertion genuinely proves the ring retained `selection_op` across
+    // eviction, then verify the matching replay returns the stored selection.
+    let guard = store.hydrate(session_id).await.unwrap();
     let conflicting = AgentSelection {
         provider: ProviderId::new("codex"),
         model: ModelId::new("gpt-5.4"),
@@ -2445,23 +2474,152 @@ async fn viewed_selected_steered_interrupted_and_priced_sessions_compact_live_st
         ),
         Err(super::AgentSelectionMutationError::OperationConflict)
     ));
-    drop(_guard);
+    let retried = store
+        .apply_agent_selection_command(
+            session_id,
+            UpdateAgentSelectionRequest {
+                operation_id: selection_op,
+                selection: selection.clone(),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(retried.selection, selection);
+    drop(guard);
     writer.shutdown().await.unwrap();
 
     // Viewing a freshly restarted deferred session with a brand new operation
-    // also must not allocate `Box<SessionLiveState>`.
+    // also must not allocate `Box<SessionLiveState>`, and deleting the session
+    // removes its entries from both store-wide operation rings.
     let (_repository, writer, restarted) = store_over(repository).await;
+    let restarted_view_op = ViewSessionOperationId::new();
     restarted
         .view(
             session_id,
             ViewSessionRequest {
-                operation_id: ViewSessionOperationId::new(),
+                operation_id: restarted_view_op,
             },
         )
         .unwrap();
     assert!(
         !restarted.has_allocated_live_state(session_id),
         "viewing a deferred session after restart must not allocate SessionLiveState"
+    );
+    let restarted_sel_op = AgentSelectionOperationId::new();
+    let guard = restarted.hydrate(session_id).await.unwrap();
+    restarted
+        .apply_agent_selection_command(
+            session_id,
+            UpdateAgentSelectionRequest {
+                operation_id: restarted_sel_op,
+                selection,
+            },
+            None,
+        )
+        .unwrap();
+    drop(guard);
+    assert!(
+        restarted
+            .state
+            .lock()
+            .unwrap()
+            .viewed_operations
+            .contains(&(session_id, restarted_view_op))
+    );
+    assert!(
+        restarted
+            .state
+            .lock()
+            .unwrap()
+            .selection_operations
+            .contains(&(session_id, restarted_sel_op))
+    );
+    restarted.delete(session_id).unwrap();
+    assert!(
+        !restarted
+            .state
+            .lock()
+            .unwrap()
+            .viewed_operations
+            .contains(&(session_id, restarted_view_op)),
+        "deleting a session drops its viewed_operations ring entries"
+    );
+    assert!(
+        !restarted
+            .state
+            .lock()
+            .unwrap()
+            .selection_operations
+            .contains(&(session_id, restarted_sel_op)),
+        "deleting a session drops its selection_operations ring entries"
+    );
+    writer.shutdown().await.unwrap();
+}
+
+/// Evicting a tree that contains a brokered subagent retains
+/// `work_interrupted_at` and `stopped_by_ancestor` across eviction so
+/// `owes_continuation_to_brokered_subagents` stays false after rehydration.
+#[tokio::test]
+async fn evicted_tree_with_brokered_subagent_retains_interrupt_marks_across_rehydration() {
+    use crate::protocol::{AgentSelection, ModelId, ProviderId};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_repository, writer, store) = store(data_dir.path()).await;
+    let (parent_id, parent_turn) = working(&store, workspace.path());
+    let spawned = store
+        .spawn_brokered_subagent(
+            parent_id,
+            super::BrokeredSpawn {
+                selection: AgentSelection {
+                    provider: ProviderId::new("codex"),
+                    model: ModelId::new("gpt-5.5"),
+                    options: Vec::new(),
+                },
+                name: "worker".to_owned(),
+                description: "Inspect module".to_owned(),
+                delegation: crate::ansi::NormalizedText {
+                    content: "Inspect module".to_owned(),
+                    truncated: false,
+                },
+                location: None,
+            },
+        )
+        .unwrap();
+    let child_id = spawned.session_id;
+    let child_turn = spawned.turn_id;
+
+    // Parent turn settles while the brokered subagent is still running, then
+    // the parent is interrupted from above (setting `work_interrupted_at` on
+    // the parent and `stopped_by_ancestor` on the brokered child), and the
+    // brokered child settles as Interrupted AFTER the interrupt timestamp.
+    settle(&store, parent_id, parent_turn);
+    let _ = store.interrupt_or_withdraw(parent_id).unwrap();
+    store.mark_stopped_by_ancestor(&[child_id]);
+    store
+        .finish_provider_turn(
+            child_id,
+            child_turn,
+            ProviderTurnOutcome::Interrupted {
+                trailing_output: Default::default(),
+            },
+        )
+        .unwrap();
+    assert!(
+        !store.owes_continuation_to_brokered_subagents(parent_id),
+        "interrupted brokered child owes no continuation before eviction"
+    );
+
+    // Evict and rehydrate: interrupt marks must survive so the brokered child's
+    // stretch still does not owe a continuation.
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![parent_id]
+    );
+    let _guard = store.hydrate(parent_id).await.unwrap();
+    assert!(
+        !store.owes_continuation_to_brokered_subagents(parent_id),
+        "rehydrated brokered tree still owes no continuation after eviction"
     );
     writer.shutdown().await.unwrap();
 }

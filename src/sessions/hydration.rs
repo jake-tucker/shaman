@@ -607,13 +607,14 @@ pub(super) fn restored_record(
 impl SessionRecord {
     /// Takes over what `held`, the record this one's history was read in
     /// over, kept of this process's own dealings with the Session, which no
-    /// history holds: the operations it already answered, how far its Prompt
-    /// admissions reached, the interrupts that stood its work down, its
-    /// in-flight prompt-cache pricing, and its subscribers' channel. A record
-    /// read in for the first time takes over only defaults; one read in again
-    /// after eviction takes over everything retained across eviction (while
-    /// storage-backed and actor-scoped fields cleared by
-    /// [`SessionLiveState::release_on_eviction`] start from storage or empty).
+    /// history holds: how far its Prompt admissions reached, brokered-tree
+    /// interrupt marks, awaited prompt-cache pricing, and its subscribers'
+    /// channel (recent answered `view` and `agent_selection` operations live
+    /// store-wide in bounded rings). A record read in for the first time takes
+    /// over only defaults; one read in again after eviction takes over
+    /// everything retained across eviction (while storage-backed and
+    /// actor-scoped fields cleared by [`SessionLiveState::release_on_eviction`]
+    /// start from storage or empty).
     fn keep_runtime_of(&mut self, held: SessionRecord) {
         let SessionRecord {
             snapshot: _,

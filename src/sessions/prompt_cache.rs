@@ -491,9 +491,9 @@ pub(super) struct LapseRates {
 }
 
 impl LapseRates {
-    /// Whether an async price lookup is still awaited; resolved rates can be
-    /// dropped on eviction and re-forecast on the next hydration.
-    pub(super) fn is_in_flight(&self) -> bool {
+    /// Whether no pricing answer is held yet (`RatesAnswer::Awaited`); resolved
+    /// rates can be dropped on eviction and re-forecast on the next hydration.
+    pub(super) fn is_awaited(&self) -> bool {
         matches!(self.answer, RatesAnswer::Awaited)
     }
 }
@@ -1005,7 +1005,6 @@ impl SessionRecord {
         else {
             return false;
         };
-        rates.owed = matches!(found, RatesAnswer::Awaited);
         rates.answer = found;
         true
     }

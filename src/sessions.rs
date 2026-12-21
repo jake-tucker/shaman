@@ -576,8 +576,8 @@ impl SummaryMetadata {
 /// Live-only and hydrated runtime bookkeeping for a Session, kept behind an
 /// `Option<Box<...>>` on [`SessionRecord`] so deferred sessions allocate none
 /// of these maps, queues, or staging structs while waiting in storage; once
-/// allocated, retained per-process records (such as answered operations kept
-/// per ADR-0022) may keep the box alive until empty.
+/// allocated, only awaited prompt-cache pricing or brokered-tree interrupt
+/// marks keep the box alive across eviction.
 #[derive(Default)]
 struct SessionLiveState {
     context_fill_order: Option<(TurnId, u64)>,
@@ -765,9 +765,10 @@ impl SessionLiveState {
     ///   sequence counters; all actors for an evicted tree have stopped.
     /// - `steered_since`: only orders pending steers; evicted sessions have
     ///   none.
-    /// - `lapse_rates`: retained only while a price lookup is still in flight
-    ///   so answers arriving while deferred apply on the next hydration;
-    ///   already-resolved rates are dropped and re-forecast on hydration.
+    /// - `lapse_rates`: retained only while no pricing answer is held yet
+    ///   (`RatesAnswer::Awaited`) so answers arriving while deferred apply on
+    ///   the next hydration; already-resolved rates are dropped and re-forecast
+    ///   on hydration.
     /// - `work_interrupted_at`, `stopped_by_ancestor`: cleared when the tree
     ///   contains no brokered subagent; retained when a brokered subagent is
     ///   present so `owes_continuation_to_brokered_subagents` does not misread
@@ -811,7 +812,7 @@ impl SessionLiveState {
         *subagent_identity = None;
         if lapse_rates
             .as_ref()
-            .is_some_and(|rates| !rates.is_in_flight())
+            .is_some_and(|rates| !rates.is_awaited())
         {
             *lapse_rates = None;
         }

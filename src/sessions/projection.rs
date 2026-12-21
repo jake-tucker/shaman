@@ -1115,7 +1115,14 @@ impl SessionRecord {
         if let Some(live) = self.live.as_deref_mut() {
             live.steer_targets
                 .retain(|_, turn_id| !revision.terminal_turns.contains(turn_id));
-            if !live.steered_since.is_empty() {
+            let prompt_status_moved = revision.changes.iter().any(|change| {
+                matches!(
+                    change,
+                    SessionChange::PromptStatusChanged { .. }
+                        | SessionChange::PromptWithdrawn { .. }
+                )
+            });
+            if prompt_status_moved && !live.steered_since.is_empty() {
                 let prompts = &self.snapshot.prompts;
                 live.steered_since.retain(|prompt_id, _| {
                     prompts.iter().any(|prompt| {
