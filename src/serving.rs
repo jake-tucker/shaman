@@ -2599,7 +2599,10 @@ impl ServingController {
                 })
             || self
                 .advertised_udp_listener()
-                .map(|u| (u.address, u.dual_stack))
+                .map(|u| crate::protocol::InviteUdp {
+                    address: u.address,
+                    dual_stack: u.dual_stack,
+                })
                 != review.udp
         {
             return Err(changed("Network listener or ports"));
@@ -12220,6 +12223,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invite_review_rechecks_selected_sources_without_dialling_or_replacing_on_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        struct Network(AtomicU8);
+        impl InterfaceScanner for Network {
+            fn scan(
+                &self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send,
+                >,
+            > {
+                let state = self.0.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    match state {
+                        0 => Ok(vec![]),
+                        255 => Err(std::io::Error::other("scan failed")),
+                        ip => Ok(vec![InterfaceAddress {
+                            name: "lan".into(),
+                            ip: std::net::Ipv4Addr::new(10, 1, 1, ip).into(),
+                            is_up: true,
+                            scope_id: None,
+                        }]),
+                    }
+                })
+            }
+        }
+        struct Login(AtomicBool);
+        impl RelayWays for Login {
+            fn served_through(&self, relay: &str) -> Option<String> {
+                self.0.load(Ordering::SeqCst).then(|| relay.to_owned())
+            }
+            fn chosen(&self, _: &str) -> bool {
+                true
+            }
+            fn join(
+                &self,
+                _: String,
+                _: shaman_identity::Fingerprint,
+                _: shaman_pairing::Wanted,
+            ) -> shaman_pairing::RelayJoin {
+                panic!("review and issuance must not probe a relay")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let network = Arc::new(Network(AtomicU8::new(1)));
+        let login = Arc::new(Login(AtomicBool::new(true)));
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        )
+        .with_direct_address_scanner(network.clone());
+        serving.reach_relays_through(login.clone());
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: std::net::Ipv4Addr::UNSPECIFIED.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ListenerState::Open { address } = *serving.listener().borrow() else {
+            panic!("listener")
+        };
+        let mut direct = IssueInviteRequest::offering(serving.offered_direct_ways().unwrap());
+        direct.reviewed_network = Some(crate::protocol::ReviewedNetwork {
+            listener: address,
+            udp: serving
+                .advertised_udp_listener()
+                .map(|u| crate::protocol::InviteUdp {
+                    address: u.address,
+                    dual_stack: u.dual_stack,
+                }),
+            automatic: true,
+        });
+        let relay = IssueInviteRequest::offering(vec![Way::Relay("https://relay.example".into())]);
+        assert!(serving.check_invite_sources(&relay).is_ok());
+        login.0.store(false, Ordering::SeqCst);
+        let live = serving
+            .issue_invite(direct.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(serving.issue_invite(relay.clone()).await.is_err());
+        network.0.store(255, Ordering::SeqCst);
+        assert!(matches!(
+            serving.refresh_direct_addresses().await,
+            DirectAddressSnapshot::Open {
+                last_error: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(serving.offered_direct_ways().unwrap(), direct.ways);
+        network.0.store(0, Ordering::SeqCst);
+        assert!(serving.issue_invite(direct.clone()).await.is_err());
+        assert!(serving.offered_direct_ways().unwrap().is_empty());
+        network.0.store(2, Ordering::SeqCst);
+        assert!(serving.issue_invite(direct).await.is_err());
+        assert_eq!(
+            serving.offered_direct_ways().unwrap(),
+            [Way::Direct(SocketAddr::from((
+                [10, 1, 1, 2],
+                address.port()
+            )))]
+        );
+        assert_eq!(serving.invite_standing().borrow().serial, live.serial);
+        login.0.store(true, Ordering::SeqCst);
+        network.0.store(3, Ordering::SeqCst);
+        serving.refresh_direct_addresses().await;
+        assert!(serving.issue_invite(relay).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn issue_invite_granting_encodes_hostnames_manual_ips_automatic_provenance_and_refuses_overflow()
      {
         use std::net::{IpAddr, Ipv4Addr};
@@ -12299,7 +12416,10 @@ mod tests {
             listener: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
             udp: serving
                 .advertised_udp_listener()
-                .map(|u| (u.address, u.dual_stack)),
+                .map(|u| crate::protocol::InviteUdp {
+                    address: u.address,
+                    dual_stack: u.dual_stack,
+                }),
             automatic: true,
         });
         assert!(
@@ -12319,8 +12439,10 @@ mod tests {
         reviewed.configured_hostnames.clear();
         assert!(serving.check_invite_sources(&reviewed).is_ok());
         let mut stale_udp = reviewed.clone();
-        stale_udp.reviewed_network.as_mut().unwrap().udp =
-            Some(("0.0.0.0:0".parse().unwrap(), false));
+        stale_udp.reviewed_network.as_mut().unwrap().udp = Some(crate::protocol::InviteUdp {
+            address: "0.0.0.0:0".parse().unwrap(),
+            dual_stack: false,
+        });
         assert!(serving.issue_invite_granting(stale_udp).await.is_err());
         let mut stale_host = reviewed.clone();
         stale_host.ways.push(Way::Wsl { port: 50100 });

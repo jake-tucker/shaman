@@ -742,6 +742,9 @@ pub(crate) struct SettingsView {
     /// `serving.bindAddress`, `serving.relays`) stand unclipped in static snapshots.
     #[cfg(any(debug_assertions, test))]
     pub(crate) preview_scroll_bottom: bool,
+    /// Put the serving summary first for single-frame invite scenes.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) preview_serving: bool,
 }
 
 impl Default for SettingsView {
@@ -780,6 +783,8 @@ impl Default for SettingsView {
             preview_width: None,
             #[cfg(any(debug_assertions, test))]
             preview_scroll_bottom: false,
+            #[cfg(any(debug_assertions, test))]
+            preview_serving: false,
         }
     }
 }
@@ -1508,7 +1513,7 @@ impl Window {
     }
 
     pub(crate) fn dismiss_settings(&mut self) {
-        self.model.invite_choices = None;
+        self.model.cancel_invite_ways();
         self.model.identity_step = Default::default();
         self.settings.close();
     }
@@ -3436,6 +3441,13 @@ fn group_content(
         group == SettingGroup::RemoteAccess && window.settings.peers.preview_editor;
     #[cfg(not(any(debug_assertions, test)))]
     let preview_editor = false;
+    #[cfg(any(debug_assertions, test))]
+    let preview_serving = group == SettingGroup::RemoteAccess && window.settings.preview_serving;
+    #[cfg(not(any(debug_assertions, test)))]
+    let preview_serving = false;
+    if preview_serving {
+        scroll = scroll.child(serving::summary_section(window, stacked, kit));
+    }
     if preview_editor {
         scroll = scroll.child(peers::section(window, stacked, kit));
     } else {
@@ -3449,8 +3461,10 @@ fn group_content(
             kit,
         ));
         if group == SettingGroup::RemoteAccess {
+            if !preview_serving {
+                scroll = scroll.child(serving::summary_section(window, stacked, kit));
+            }
             scroll = scroll
-                .child(serving::summary_section(window, stacked, kit))
                 .child(identity::section(window, stacked, kit))
                 .child(relays::section(window, kit))
                 .child(peers::section(window, stacked, kit))

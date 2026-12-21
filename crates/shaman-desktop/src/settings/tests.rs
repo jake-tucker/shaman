@@ -7003,12 +7003,129 @@ fn invite_review_keeps_choices_and_cancels_without_editing_settings() {
     crate::testing::pose(&mut rt, "settings-invite-ways");
     settled(&mut rt);
     assert!(find(&rt, "invite-wsl").is_some());
-    assert!(!rt.state.model.invite_choices.as_ref().unwrap().wsl);
+    assert!(!rt.state.model.invite_choices().unwrap().wsl);
     scroll_list_to(&mut rt, "invite-network");
     press(&mut rt, "invite-network");
-    assert!(!rt.state.model.invite_choices.as_ref().unwrap().network);
+    assert!(!rt.state.model.invite_choices().unwrap().network);
     press(&mut rt, "invite-ways");
-    assert!(rt.state.model.invite_choices.is_none());
+    assert!(rt.state.model.invite_choices().is_none());
     assert!(rt.state.model.settings().serving.enabled);
     assert!(setting_mutations(&mut replies).is_empty());
+}
+
+#[test]
+fn invite_refresh_keeps_focus_and_choices_without_probing_or_selecting_new_relays() {
+    use crate::run::own::OwnRequest;
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-invite-expanded");
+    settled(&mut rt);
+    assert!(text_of(&rt, "invite-way-note-addresses").contains("192.168.1.5"));
+    scroll_list_to(&mut rt, "invite-network");
+    press(&mut rt, "invite-network");
+    settled(&mut rt);
+    assert!(find(&rt, "invite-way-note-addresses").is_none());
+    assert!(find(&rt, "invite-way-note-omitted").is_some());
+    rt.update(|_, tx| tx.focus_when_shown("invite-network", true));
+    settled(&mut rt);
+    let mut listing = rt.state.model.access_reading().relays.clone().unwrap();
+    listing.revision += 1;
+    listing.relays[1].state = shaman_protocol::RelayState::LoggedIn;
+    listing.relays[1].serve_through = true;
+    land(&mut rt, server(ManagedEvent::Relays(listing)));
+    land(
+        &mut rt,
+        server(ManagedEvent::ServingDirectAddresses(
+            shaman_protocol::InviteSources {
+                addresses: vec!["192.168.1.6:8443".parse().unwrap()],
+                wsl_port: Some(50100),
+                ..Default::default()
+            },
+        )),
+    );
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("invite-network"));
+    let choices = rt.state.model.invite_choices().unwrap();
+    assert!(!choices.network && !choices.wsl);
+    assert!(!choices.relays.contains("https://west.example"));
+    assert!(find(&rt, "invite-relay-https://west.example").is_some());
+    send_key(&mut rt, Key::Escape, BARE);
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("invite-ways"));
+    assert!(rt.state.model.invite_choices().is_none());
+    assert!(
+        asked(&mut replies)
+            .iter()
+            .all(|ask| !matches!(ask, Ask::Own(OwnRequest::CheckRemoteConnectivity { .. })))
+    );
+}
+
+#[test]
+fn invite_lapsed_relay_exposes_login_and_clear() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-invite-lapsed");
+    settled(&mut rt);
+    let key = "invite-relay-https://relay.example";
+    scroll_list_to(&mut rt, key);
+    let tree = rt.accessibility_json();
+    let clear = a11y_node(&tree, key).unwrap();
+    assert_eq!(clear["role"], "button");
+    assert!(clear["name"].as_str().unwrap().contains("Login needed"));
+    let login = a11y_node(&tree, &format!("invite-recover-{key}")).unwrap();
+    assert_eq!(login["role"], "button");
+    assert_eq!(login["name"], "Log in");
+    press(&mut rt, key);
+    settled(&mut rt);
+    assert!(rt.state.model.invite_choices().unwrap().relays.is_empty());
+    assert!(find(&rt, key).is_none());
+}
+
+#[test]
+fn invite_empty_review_has_accessible_remedies_and_does_not_select_new_wsl() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-invite-empty");
+    settled(&mut rt);
+    for (key, label) in [
+        ("invite-configure-hostname", "Configure a hostname"),
+        ("invite-add-relay", "Add a relay"),
+    ] {
+        scroll_list_to(&mut rt, key);
+        let tree = rt.accessibility_json();
+        let node = a11y_node(&tree, key).unwrap();
+        assert_eq!(node["role"], "button");
+        assert_eq!(node["name"], label);
+    }
+    land(
+        &mut rt,
+        server(ManagedEvent::ServingDirectAddresses(
+            shaman_protocol::InviteSources {
+                wsl_port: Some(50100),
+                ..Default::default()
+            },
+        )),
+    );
+    settled(&mut rt);
+    assert!(!rt.state.model.invite_choices().unwrap().wsl);
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-invite-wsl");
+    settled(&mut rt);
+    assert!(rt.state.model.invite_choices().unwrap().wsl);
+    assert!(text_of(&rt, "invite-way-note-host").contains("phone"));
+}
+
+#[test]
+fn invite_sole_unreachable_relay_warns_but_stays_selected() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-invite-unreachable");
+    settled(&mut rt);
+    assert!(text_of(&rt, "invite-way-note-relay").contains("unreachable"));
+    assert!(
+        rt.state
+            .model
+            .invite_choices()
+            .unwrap()
+            .relays
+            .contains("https://relay.example")
+    );
 }

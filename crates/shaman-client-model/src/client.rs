@@ -63,6 +63,8 @@ mod capability_tests;
 mod composing;
 mod disclosing;
 mod file_diffs;
+#[path = "invite_ways.rs"]
+pub mod invite_ways;
 mod landing;
 mod losing;
 mod pull_request_work;
@@ -245,8 +247,8 @@ pub struct ClientModel {
     /// How this machine's own Server's Serving TCP listener stands, as its
     /// lifecycle stream last said.
     serving_listener: shaman_protocol::ListenerState,
-    pub invite_sources: shaman_protocol::InviteSources,
-    pub invite_choices: Option<crate::invite_ways::Choices>,
+    invite_sources: shaman_protocol::InviteSources,
+    invite_choices: Option<crate::invite_ways::Choices>,
     /// The per-tree Subagent subscription followed for the open Session.
     pub(crate) subagent_tree: SubagentTreeFollow,
     /// The Subagent Picker's selection state.
@@ -1680,10 +1682,8 @@ impl ClientModel {
     }
 
     pub(crate) fn hear_serving_listener(&mut self, state: shaman_protocol::ListenerState) {
-        if state.reachable_by_others()
-            && let Some(c) = &mut self.invite_choices
-        {
-            c.listener_opened();
+        if let Some(c) = &mut self.invite_choices {
+            c.listener_observed(state.reachable_by_others());
         }
         self.serving_listener = state;
     }
@@ -1771,6 +1771,9 @@ impl ClientModel {
         // grew it is off.
         let previous_fold_posture = self.settings.transcript.default_fold_posture;
         let previous_groups = self.settings.transcript.groups;
+        if self.settings.serving.enabled && !snapshot.settings.serving.enabled {
+            self.cancel_invite_ways();
+        }
         self.settings = snapshot.settings;
         self.settings_received = true;
         self.pinned_settings = snapshot.pinned.keys().cloned().collect();

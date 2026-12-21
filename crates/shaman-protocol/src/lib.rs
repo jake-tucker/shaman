@@ -3340,12 +3340,21 @@ impl PartialEq<&str> for InviteText {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InviteUdp {
+    pub address: std::net::SocketAddr,
+    pub dual_stack: bool,
+}
+
 /// Passive loopback observations. A failed scan retains the last good addresses.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct InviteSources {
     pub addresses: Vec<std::net::SocketAddr>,
     pub scan_error: Option<String>,
-    pub udp: Option<(std::net::SocketAddr, bool)>,
+    /// A failed scan can keep its last good set. An oversized set must be omitted as a whole.
+    pub scan_overflow: bool,
+    pub udp: Option<InviteUdp>,
     pub wsl_port: Option<u32>,
 }
 
@@ -3354,7 +3363,7 @@ pub struct InviteSources {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReviewedNetwork {
     pub listener: std::net::SocketAddr,
-    pub udp: Option<(std::net::SocketAddr, bool)>,
+    pub udp: Option<InviteUdp>,
     pub automatic: bool,
 }
 

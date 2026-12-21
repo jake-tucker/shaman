@@ -3142,7 +3142,7 @@ fn serve_picker_lines(
             theme.selection.focused,
         ));
     }
-    if let Some(error) = overlay.error() {
+    if let Some(error) = overlay.error().or(ways.sources.scan_error.as_deref()) {
         said.extend(wrapped_lines(error, content_width, theme.feedback.error));
     }
     if let Some(last_invite) = overlay.last_invite_said(&state.model.access_reading().invite) {
@@ -3336,8 +3336,8 @@ fn serve_candidate_lines(
     theme: &Theme,
 ) -> ServeRowLines {
     let marker = match (candidate.withheld, candidate.chosen) {
-        (Some(_), _) => "[-] ",
-        (None, true) => "[x] ",
+        (_, true) => "[x] ",
+        (Some(_), false) => "[-] ",
         (None, false) => "[ ] ",
     };
     let style = if selected {
