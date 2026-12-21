@@ -150,7 +150,10 @@ async fn attempt(
 ) -> Result<(), Failure> {
     let paths = conn.paths().ok_or(Failure::Denied)?;
     let mut observed = paths.handle.observed.clone();
-    observed.borrow_and_update();
+    let initial_primary = {
+        let status = observed.borrow_and_update();
+        (status.relay_primary, status.primary_route_id)
+    };
     if !paths.has_live_leg(relay) || !demand.borrow().as_ref().is_some_and(eligible) {
         return Err(Failure::Superseded);
     }
@@ -168,11 +171,17 @@ async fn attempt(
                 let packet = packet.ok_or(Failure::Punch)?;
                 if let Some((tuple, permitted)) = probes.candidate(&paths.routes, &packet, Instant::now().into_std()) {
                     let owner = paths.clone();
-                    let live = move || matches!(demand.has_changed(), Ok(false))
-                        && matches!(observed.has_changed(), Ok(false))
-                        && observed.borrow().punch_from == Some(relay)
-                        && demand.borrow().as_ref().is_some_and(eligible) && owner.has_live_leg(relay)
-                        && probes.live() && permitted();
+                    let live = move || {
+                        let status = observed.borrow();
+                        matches!(demand.has_changed(), Ok(false))
+                            && status.relay_primary == initial_primary.0
+                            && status.primary_route_id == initial_primary.1
+                            && status.punch_from == Some(relay)
+                            && demand.borrow().as_ref().is_some_and(eligible)
+                            && owner.has_live_leg(relay)
+                            && probes.live()
+                            && permitted()
+                    };
                     traversal_event!("client authenticated probe reply from {tuple}, starting QUIC validation");
                     let result = paths.handle.punch(tuple, Box::new(live)).await;
                     traversal_event!("client bilateral QUIC validation tuple={tuple} result={result:?}");
@@ -310,11 +319,25 @@ pub(crate) async fn follow<F, T>(
                 };
             attempt(&conn, generation, probes, input, relay).await
         };
+        let primary_changed = async {
+            loop {
+                if observed.changed().await.is_err() {
+                    return false;
+                }
+                let next = observed.borrow_and_update();
+                if next.relay_primary != status.relay_primary
+                    || next.primary_route_id != status.primary_route_id
+                    || next.punch_from != status.punch_from
+                {
+                    return true;
+                }
+            }
+        };
         tokio::select! {
             biased;
             _ = conn.quic_connection().closed() => return,
             changed = demand.changed() => if changed.is_err() { return; },
-            changed = observed.changed() => if changed.is_err() { return; },
+            changed = primary_changed => if !changed { return; },
             _ = tokio::time::sleep(delay), if relay.is_some() && !delay.is_zero() => {
                 retry.remaining = Duration::ZERO;
                 continue;
