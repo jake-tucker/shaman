@@ -157,13 +157,20 @@ impl ConsentMarker {
     }
 }
 
+#[derive(Clone, Debug)]
+enum WslReturn {
+    Surface(KeySurface),
+    Settings(String),
+    Sidebar,
+}
+
 /// Desktop-only transient view state held on [`Window`] beside [`shaman_client_model::wsl::WslFlow`].
 #[derive(Clone, Debug)]
 pub(crate) struct WslView {
     pub(crate) remote_name_input: TextEdit,
     pub(crate) windows_remote_name_input: TextEdit,
     synced_distro: Option<String>,
-    return_to: Option<KeySurface>,
+    return_to: Option<WslReturn>,
     announced_consent: Option<ConsentMarker>,
     announced_handoff: Option<String>,
 }
@@ -1205,6 +1212,17 @@ impl Window {
 
     /// Opens the WSL2 modal dialog (Windows only; no-op on macOS and Linux).
     pub(crate) fn open_wsl_dialog(&mut self, tx: &mut Tx) -> bool {
+        let opener = self.settings.is_open().then(|| {
+            tx.focused()
+                .filter(|_| tx.focus_within(crate::settings::SETTINGS_SHEET_KEY))
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::settings::nav_key(self.settings.group))
+        });
+        self.open_wsl_from(opener, tx)
+    }
+
+    // Capture the settings control before a discard confirmation takes focus.
+    pub(crate) fn open_wsl_from(&mut self, opener: Option<String>, tx: &mut Tx) -> bool {
         if self.platform != Platform::Windows
             || !matches!(self.server, ServerStanding::Attached)
             || self.reconnect_overlay_open()
@@ -1213,10 +1231,14 @@ impl Window {
         {
             return false;
         }
-        if self.guard_access_switch(crate::settings::switch::Destination::Wsl, tx) {
+        if self.guard_access_switch(
+            crate::settings::switch::Destination::Wsl(opener.clone()),
+            tx,
+        ) {
             return true;
         }
-        self.leave_look_into();
+        let sidebar = self.sidebar.choosing_scope;
+        let previous = self.leave_look_into();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         if self.model.command_palette().is_open() {
@@ -1224,7 +1246,13 @@ impl Window {
         }
         // Keep settings beneath this modal to preserve selection, scroll and opener.
         let picker_asks = self.close_all_pickers();
-        self.wsl.return_to = Some(self.model.key_surface());
+        self.wsl.return_to = Some(if let Some(key) = opener {
+            WslReturn::Settings(key)
+        } else if sidebar && previous.is_none() {
+            WslReturn::Sidebar
+        } else {
+            WslReturn::Surface(previous.unwrap_or_else(|| self.model.key_surface()))
+        });
         self.composer.focused = false;
         self.sidebar.search.focused = false;
         self.aside_focused = false;
@@ -1253,17 +1281,27 @@ impl Window {
             return;
         }
         let return_to = self.wsl.return_to.take();
-        self.model.wsl_mut().close();
-        self.wsl.announced_consent = None;
-        self.wsl.announced_handoff = None;
-        self.wsl.reset_inputs();
+        self.close_wsl_quietly();
         self.synced_surface = None;
-        if self.settings.is_open() {
-            tx.focus_when_shown(crate::settings::WSL_KEY, true);
-            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, crate::settings::WSL_KEY);
-        } else if !self.overlay_open() {
-            let target = return_to.unwrap_or_else(|| self.model.key_surface());
-            self.restore_focus_to(target, tx);
+        match return_to {
+            Some(WslReturn::Settings(key)) if self.settings.is_open() => {
+                if key == crate::settings::WSL_KEY {
+                    tx.scroll_into_view_in(
+                        crate::settings::SETTINGS_LIST_KEY,
+                        crate::settings::WSL_KEY,
+                    );
+                }
+                tx.focus_when_shown(key, true);
+            }
+            _ if self.overlay_open() => {}
+            Some(WslReturn::Sidebar)
+                if self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking() =>
+            {
+                self.synced_surface = Some(self.model.key_surface());
+                tx.focus_when_shown("sidebar-scope", true);
+            }
+            Some(WslReturn::Surface(target)) => self.restore_focus_to(target, tx),
+            _ => self.restore_focus_to(self.model.key_surface(), tx),
         }
     }
 
@@ -1440,7 +1478,7 @@ impl Window {
         self.model.wsl_mut().dismiss_handoff();
         self.close_wsl_quietly();
         if self.settings.is_open() {
-            self.settings.close();
+            self.close_settings(tx);
         }
         self.turn_outlook(Outlook::Remote(remote_name));
         self.synced_surface = None;

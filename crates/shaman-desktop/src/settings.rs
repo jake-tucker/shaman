@@ -3381,7 +3381,7 @@ fn group_content(
             .gap(8.0)
             .child(heading.grow(1.0).min_w(0.0).wrap())
             .child(
-                Button::new(window.model.wsl().menu_label())
+                Button::new(window.model.wsl().entry_label())
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(|window: &mut Window, tx: &mut Tx| {

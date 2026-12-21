@@ -1726,6 +1726,7 @@ pub(super) fn command_for_model_options_event(event: InputEvent) -> Option<Comma
 pub(super) fn command_for_settings_panel_event(
     event: InputEvent,
     keys: PanelKeys,
+    platform: shaman_client_model::chord::Platform,
     lists_providers: bool,
     software_update_focused: bool,
 ) -> Option<CommandId> {
@@ -1753,6 +1754,12 @@ pub(super) fn command_for_settings_panel_event(
         }
         (KeyCode::Esc | KeyCode::Left | KeyCode::Tab, KeyModifiers::NONE) if within => {
             SemanticCommandId::SettingsProviderLeave
+        }
+        (KeyCode::Char('w'), KeyModifiers::NONE)
+            if keys == PanelKeys::RemoteAccess
+                && platform == shaman_client_model::chord::Platform::Windows =>
+        {
+            SemanticCommandId::WslOpen
         }
         (KeyCode::Char('p'), KeyModifiers::NONE) if keys == PanelKeys::RemoteAccess => {
             SemanticCommandId::ServeOpen
@@ -2401,6 +2408,7 @@ mod tests {
         command_for_settings_panel_event(
             InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)),
             keys,
+            shaman_client_model::chord::Platform::Linux,
             true,
             false,
         )

@@ -243,7 +243,12 @@ fn remote_access_returns_to_the_windows_wsl_button_after_escape() {
     let (mut rt, mut replies, _) = attached_on(Platform::Windows);
     crate::testing::pose(&mut rt, "settings-wsl");
     let key = "settings-wsl";
-    assert!(find(&rt, key).is_some());
+    let button = element(&rt, key);
+    assert_eq!(button.role, "button");
+    assert_eq!(
+        button.label.as_deref(),
+        Some("Set up or manage WSL distributions")
+    );
     press(&mut rt, key);
     assert!(find(&rt, WSL_DIALOG_KEY).is_some());
     assert!(wsl_asks_from(&mut replies).contains(&WslAsk::Read { refresh: true }));
