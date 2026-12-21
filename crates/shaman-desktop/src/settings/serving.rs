@@ -2271,33 +2271,39 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
     if let Some(invite) = model.private_invite(now) {
         card = card.child(invite_note("invite-time", lifetime(invite, now), kit));
         card = crate::interactive::controls(window, kit, card, Some(invite.serial));
-        if window
+        if let Some(a) = window
             .interactive
             .as_ref()
-            .is_some_and(|a| a.serial == Some(invite.serial) && a.uncertain())
+            .filter(|a| a.serial == Some(invite.serial))
         {
-            return card
-                .child(invite_button(
-                    kit,
-                    "interactive-replace",
-                    "Create replacement",
-                    InviteAction::Review(Some(invite.serial)),
-                    false,
-                ))
-                .child(invite_button(
-                    kit,
-                    "invite-cancel",
-                    "Cancel invite…",
-                    InviteAction::Cancel(invite.serial),
-                    false,
-                ));
-        }
-        if window
-            .interactive
-            .as_ref()
-            .is_some_and(|a| a.serial == Some(invite.serial))
-        {
-            return card;
+            if a.uncertain() {
+                let serial = invite.serial;
+                return card
+                    .child(
+                        Button::new("Create replacement")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                w.issue_invite_action(InviteAction::Review(Some(serial)), tx)
+                            })
+                            .build(kit)
+                            .key("interactive-replace")
+                            .tab_index(super::MAIN_TAB_INDEX)
+                            .role("button")
+                            .label("Create replacement")
+                            .press_on_return(),
+                    )
+                    .child(invite_button(
+                        kit,
+                        "invite-cancel",
+                        "Cancel invite…",
+                        InviteAction::Cancel(serial),
+                        false,
+                    ))
+                    .child(crate::interactive::keep_invite(kit, a.id));
+            }
+            if !a.sent() {
+                return card;
+            }
         }
         let shown = model.issuance().revealed;
         card = card

@@ -172,6 +172,18 @@ impl RenderExchange for DesktopInteractiveSession {
                     theme.feedback.error
                 };
                 lines.extend(wrapped_lines(notice, width, style));
+                if !self.sent() {
+                    lines.extend(wrapped_lines(
+                        shaman_client_model::interactive::FRESH_CODES,
+                        width,
+                        theme.text.primary,
+                    ));
+                    lines.extend(key_lines(
+                        &["r Start new attempt"],
+                        width,
+                        theme.text.subdued,
+                    ));
+                }
                 lines.extend(key_lines(&["Esc back"], width, theme.text.subdued));
             }
         }
@@ -248,6 +260,11 @@ impl RenderExchange for LaptopInteractiveSession {
                 submitting,
                 ..
             } => {
+                lines.extend(wrapped_lines(
+                    shaman_client_model::interactive::EARLY_EXPIRY,
+                    width,
+                    theme.text.subdued,
+                ));
                 let left = deadline.saturating_duration_since(now);
                 let remaining = format_countdown(left);
                 if let Some(warning) = time_warning(left) {
@@ -292,6 +309,11 @@ impl RenderExchange for LaptopInteractiveSession {
                 deadline,
                 ..
             } => {
+                lines.extend(wrapped_lines(
+                    shaman_client_model::interactive::EARLY_EXPIRY,
+                    width,
+                    theme.text.subdued,
+                ));
                 let left = deadline.saturating_duration_since(now);
                 let remaining = format_countdown(left);
                 if let Some(warning) = time_warning(left) {
@@ -327,6 +349,14 @@ impl RenderExchange for LaptopInteractiveSession {
                     theme.feedback.error
                 };
                 lines.extend(wrapped_lines(notice, width, style));
+                if *reason != InteractiveLaptopCloseReason::Delivered {
+                    lines.extend(wrapped_lines(
+                        shaman_client_model::interactive::FRESH_CODES,
+                        width,
+                        theme.text.primary,
+                    ));
+                    lines.extend(key_lines(&["r Try again"], width, theme.text.subdued));
+                }
                 if self.can_choose_another_relay() {
                     lines.extend(key_lines(
                         &["Ctrl+Y Choose another relay"],

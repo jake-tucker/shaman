@@ -1218,8 +1218,20 @@ impl ServeOverlay {
         }
     }
 
-    pub(super) fn disconnect(&mut self) {
+    pub(super) fn disconnect(&mut self, now: std::time::Instant) {
+        // Keep only a code-free warning for this same server's invite.
+        if let Some(session) = &mut self.interactive
+            && session.releasing()
+        {
+            use crate::protocol::interactive_pairing::InteractiveDesktopCloseReason;
+            session.interrupt(now, InteractiveDesktopCloseReason::Disconnected);
+        }
+        let warning = self
+            .interactive
+            .take()
+            .filter(|s| s.is_uncertain_delivery());
         self.close();
+        self.interactive = warning;
     }
 
     fn close(&mut self) {
@@ -2409,6 +2421,41 @@ impl ServeOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_disconnect_retains_only_the_warning_after_possible_release() {
+        use crate::protocol::interactive_pairing::*;
+        let now = std::time::Instant::now();
+        for releasing in [true, false] {
+            let mut session = DesktopInteractiveSession::opening(Uuid::new_v4(), vec![]);
+            session.apply_state(
+                InteractiveDesktopState::ShowingFirstCode {
+                    role: InteractivePairingRole::DesktopServer,
+                    selected_relay: "https://relay.example".into(),
+                    d_to_l_code: RedactedInteractiveCode::new("K7QF-2MXP"),
+                    remaining_ms: 60_000,
+                },
+                now,
+            );
+            session.insert_text("WXYZ2345");
+            if releasing {
+                assert!(session.submit_code().is_some());
+            }
+            let mut overlay = ServeOverlay {
+                interactive: Some(session),
+                ..Default::default()
+            };
+            overlay.disconnect(now);
+            overlay.disconnect(now);
+            overlay.open();
+            assert_eq!(overlay.interactive().is_some(), releasing);
+            if releasing {
+                assert!(overlay.interactive().unwrap().is_uncertain_delivery());
+            }
+            overlay.server_replaced();
+            assert!(overlay.interactive().is_none());
+        }
+    }
 
     fn entries(rows: &[usize]) -> Vec<WindowEntry> {
         rows.iter()

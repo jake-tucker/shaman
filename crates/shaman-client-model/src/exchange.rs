@@ -201,6 +201,15 @@ impl DesktopInteractiveSession {
         };
         self.apply_state(InteractiveDesktopState::Closed { reason }, now);
     }
+    pub fn sent(&self) -> bool {
+        matches!(
+            self.phase,
+            DesktopInteractivePhase::Closed {
+                reason: InteractiveDesktopCloseReason::Delivered,
+                ..
+            }
+        )
+    }
     pub fn releasing(&self) -> bool {
         matches!(
             self.phase,
@@ -630,6 +639,15 @@ impl LaptopInteractiveSession {
         )
     }
 
+    pub fn retry(&mut self) -> bool {
+        if matches!(self.phase,LaptopInteractivePhase::Closed{reason,..} if reason!=InteractiveLaptopCloseReason::Delivered)
+        {
+            self.phase = LaptopInteractivePhase::ChoosingRelay;
+            true
+        } else {
+            false
+        }
+    }
     pub fn can_choose_another_relay(&self) -> bool {
         self.available_relays.len() > 1
             && matches!(self.phase,LaptopInteractivePhase::Closed{reason,..} if reason!=InteractiveLaptopCloseReason::Delivered)
