@@ -323,15 +323,20 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
     let ApplicationTransition::BeginPairing(find_req) = press(&mut app, KeyCode::Enter) else {
         panic!("/pair must begin pairing");
     };
-    app.handle_event(ApplicationEvent::MachineRelaysKnown {
-        request: find_req,
-        relays: vec![RELAY_A.to_owned(), RELAY_B.to_owned()],
-    })
+    app.handle_event(ApplicationEvent::Discovery(
+        find_req,
+        shaman_client_model::discovery::Answer::Listing(
+            shaman_client_model::discovery::LoginSnapshot::logged_in(vec![
+                RELAY_A.to_owned(),
+                RELAY_B.to_owned(),
+            ]),
+        ),
+    ))
     .unwrap();
     for relay in [RELAY_A, RELAY_B] {
-        app.handle_event(ApplicationEvent::RelayMachinesAnswered {
-            request: find_req,
-            machines: RelayMachines {
+        app.handle_event(ApplicationEvent::Discovery(
+            find_req,
+            shaman_client_model::discovery::Answer::Report(RelayMachines {
                 address: relay.to_owned(),
                 answer: RelayMachinesAnswer::Listed {
                     machines: vec![RelayMachine {
@@ -342,8 +347,8 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
                     }],
                     cut_short: false,
                 },
-            },
-        })
+            }),
+        ))
         .unwrap();
     }
 
@@ -492,14 +497,16 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
     let ApplicationTransition::BeginPairing(find_req) = press(&mut app, KeyCode::Enter) else {
         panic!("begin pairing");
     };
-    app.handle_event(ApplicationEvent::MachineRelaysKnown {
-        request: find_req,
-        relays: vec![RELAY_A.to_owned()],
-    })
+    app.handle_event(ApplicationEvent::Discovery(
+        find_req,
+        shaman_client_model::discovery::Answer::Listing(
+            shaman_client_model::discovery::LoginSnapshot::logged_in(vec![RELAY_A.to_owned()]),
+        ),
+    ))
     .unwrap();
-    app.handle_event(ApplicationEvent::RelayMachinesAnswered {
-        request: find_req,
-        machines: RelayMachines {
+    app.handle_event(ApplicationEvent::Discovery(
+        find_req,
+        shaman_client_model::discovery::Answer::Report(RelayMachines {
             address: RELAY_A.to_owned(),
             answer: RelayMachinesAnswer::Listed {
                 machines: vec![RelayMachine {
@@ -510,8 +517,8 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
                 }],
                 cut_short: false,
             },
-        },
-    })
+        }),
+    ))
     .unwrap();
 
     press(&mut app, KeyCode::Down);
@@ -639,14 +646,16 @@ fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note
     let ApplicationTransition::BeginPairing(find_req) = press(&mut app, KeyCode::Enter) else {
         panic!("begin pairing");
     };
-    app.handle_event(ApplicationEvent::MachineRelaysKnown {
-        request: find_req,
-        relays: vec![RELAY_A.to_owned()],
-    })
+    app.handle_event(ApplicationEvent::Discovery(
+        find_req,
+        shaman_client_model::discovery::Answer::Listing(
+            shaman_client_model::discovery::LoginSnapshot::logged_in(vec![RELAY_A.to_owned()]),
+        ),
+    ))
     .unwrap();
-    app.handle_event(ApplicationEvent::RelayMachinesAnswered {
-        request: find_req,
-        machines: RelayMachines {
+    app.handle_event(ApplicationEvent::Discovery(
+        find_req,
+        shaman_client_model::discovery::Answer::Report(RelayMachines {
             address: RELAY_A.to_owned(),
             answer: RelayMachinesAnswer::Listed {
                 machines: vec![RelayMachine {
@@ -657,8 +666,8 @@ fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note
                 }],
                 cut_short: false,
             },
-        },
-    })
+        }),
+    ))
     .unwrap();
 
     press(&mut app, KeyCode::Down);

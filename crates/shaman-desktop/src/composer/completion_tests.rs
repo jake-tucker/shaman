@@ -1911,13 +1911,286 @@ fn discovery_scenes_keep_missing_selection_separate_from_a_namesake() {
     assert!(text_of(&rt, &format!("candidate-details-{pin}")).contains(&pin));
     assert!(find(&rt, "invite-retry").is_some());
     crate::testing::pose(&mut rt, "invite-missing");
-    assert!(text_of(&rt, "discovery-missing").contains(&pin));
-    assert!(find(&rt, &format!("candidate-details-{pin}")).is_none());
+    assert!(text_of(&rt, "discovery-missing").contains("No longer listed"));
+    assert!(text_of(&rt, &format!("candidate-details-{pin}")).contains(&pin));
     // Posing a working session also asks for its ordinary session data.
     let _ = asked(&mut replies);
     let other = "43".repeat(32);
-    press(&mut rt, &format!("connect.focus.next-{other}"));
+    press(&mut rt, &format!("candidate-select-{other}"));
     assert!(text_of(&rt, &format!("candidate-details-{other}")).contains(&other));
     assert!(find(&rt, "discovery-missing").is_none());
     assert!(asked(&mut replies).is_empty());
+}
+
+mod discovery {
+    use super::*;
+    use shaman_client_model::discovery::{Answer, ConnectRequest, LoginSnapshot};
+    use shaman_protocol::{RelayMachine, RelayMachines, RelayMachinesAnswer};
+    const HOME: &str = "https://home.example";
+    const OFFICE: &str = "https://office.example";
+
+    fn start(
+        rt: &mut Runtime<Window>,
+        replies: &mut Replies,
+        addresses: &[&str],
+    ) -> ConnectRequest {
+        rt.update(|w, tx| w.run_menu_command(SemanticCommandId::PairOpen, tx));
+        settle(rt);
+        let asks = asked(replies);
+        let [Ask::Runtime(RuntimeRequest::Discover(id))] = asks.as_slice() else {
+            panic!("{asks:?}")
+        };
+        hand(
+            rt,
+            RuntimeEvent::Discovery(
+                *id,
+                Answer::Listing(LoginSnapshot::logged_in(
+                    addresses.iter().map(|s| s.to_string()).collect(),
+                )),
+            ),
+        );
+        settle(rt);
+        let calls = asked(replies);
+        assert_eq!(calls.len(), addresses.len());
+        for (call, address) in calls.iter().zip(addresses) {
+            assert!(
+                matches!(call,Ask::Runtime(RuntimeRequest::SearchRelay(ticket,a)) if ticket==id && a==address)
+            );
+        }
+        *id
+    }
+    fn report(
+        rt: &mut Runtime<Window>,
+        id: ConnectRequest,
+        address: &str,
+        answer: RelayMachinesAnswer,
+    ) {
+        hand(
+            rt,
+            RuntimeEvent::Discovery(
+                id,
+                Answer::Report(RelayMachines {
+                    address: address.into(),
+                    answer,
+                }),
+            ),
+        );
+        settle(rt);
+    }
+    fn listed(pin: &str, name: &str) -> RelayMachinesAnswer {
+        RelayMachinesAnswer::Listed {
+            cut_short: false,
+            machines: vec![RelayMachine {
+                fingerprint: pin.into(),
+                hostname: name.into(),
+                waiting: true,
+                remote: None,
+            }],
+        }
+    }
+    #[test]
+    fn a_late_timeout_cannot_disturb_paste_or_preview() {
+        for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+            let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+            rt.use_clipboard(&rune::clipboard::memory());
+            let id = start(&mut rt, &mut replies, &[HOME, OFFICE, "slow"]);
+            let pin = "42".repeat(32);
+            report(&mut rt, id, OFFICE, listed(&pin, "office"));
+            report(&mut rt, id, HOME, listed(&pin, "home"));
+            assert_eq!(rt.state.model.discovery.machines().count(), 1);
+            assert_eq!(text_of(&rt, &format!("candidate-select-{pin}")), "home");
+            assert!(element(&rt, "invite-retry").focused);
+            rt.paste(crate::invite::example());
+            settle(&mut rt);
+            report(
+                &mut rt,
+                id,
+                "slow",
+                RelayMachinesAnswer::Unreachable {
+                    message: "timeout".into(),
+                },
+            );
+            assert_eq!(text_of(&rt, "invite-pin"), pin);
+            assert!(asked(&mut replies).is_empty());
+        }
+    }
+    #[test]
+    fn empty_search_and_paste_error_keep_the_pairing_heading_until_disconnect() {
+        let (mut rt, mut replies, _) =
+            open_session(&session("Studio", 1, false), Platform::Windows);
+        rt.use_clipboard(&rune::clipboard::memory());
+        start(&mut rt, &mut replies, &[]);
+        assert!(find(&rt, "invite-connect.look-again-0").is_none());
+        assert!(find(&rt, "invite-relay.open-0").is_some());
+        rt.paste("bad invite");
+        settle(&mut rt);
+        assert_eq!(text_of(&rt, "invite-title"), "Pair with a machine");
+        hand(
+            &mut rt,
+            RuntimeEvent::Lifecycle(shaman_managed_client::ManagedEvent::Recovering(
+                shaman_managed_client::RecoveryStatus {
+                    attempt: 1,
+                    retry_in: std::time::Duration::from_millis(5),
+                    unreachable: None,
+                },
+            )),
+        );
+        settle(&mut rt);
+        assert!(rt.state.model.discovery.request().is_none());
+        assert!(rt.state.model.invite_review().is_none());
+        assert!(find(&rt, "invite-retry").is_none());
+    }
+    #[test]
+    fn manage_uses_the_matching_saved_record() {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), Platform::Mac);
+        let pin = "42".repeat(32);
+        rt.update(|w, _| {
+            fixtures::remotes(
+                w,
+                vec![
+                    fixtures::remote(
+                        "other",
+                        &"ab".repeat(32),
+                        shaman_protocol::RemoteStatus::Available,
+                    ),
+                    fixtures::remote(
+                        "saved",
+                        &"42".repeat(32),
+                        shaman_protocol::RemoteStatus::Available,
+                    ),
+                ],
+            )
+        });
+        settle(&mut rt);
+        let _ = asked(&mut replies);
+        let id = start(&mut rt, &mut replies, &[HOME]);
+        report(&mut rt, id, HOME, listed(&pin, "alias"));
+        press(&mut rt, &format!("candidate-select-{pin}"));
+        assert!(
+            text_of(&rt, &format!("candidate-details-{pin}"))
+                .contains("You can access this machine")
+        );
+        rt.update(|_, tx| tx.scroll_into_view_in("invite-body", "invite-remote-access.open-0"));
+        settle(&mut rt);
+        press(&mut rt, "invite-remote-access.open-0");
+        settle(&mut rt);
+        assert!(rt.state.settings.is_open());
+        assert!(rt.state.model.invite_review().is_none());
+        assert!(element(&rt, &crate::settings::peers::part_key(&pin, "manage")).focused);
+    }
+
+    #[test]
+    fn only_the_selected_fingerprint_restores_the_last_report() {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), Platform::Linux);
+        let id = start(&mut rt, &mut replies, &[HOME]);
+        let pin = "42".repeat(32);
+        let other = "43".repeat(32);
+        report(&mut rt, id, HOME, listed(&pin, "studio"));
+        let row = format!("candidate-select-{pin}");
+        press(&mut rt, &row);
+        for replacement in [&other, &pin] {
+            press(&mut rt, "invite-connect.look-again-0");
+            let asks = asked(&mut replies);
+            let [Ask::Runtime(RuntimeRequest::Discover(ticket))] = asks.as_slice() else {
+                panic!("{asks:?}")
+            };
+            assert!(text_of(&rt, &format!("discovery-relay-{HOME}")).contains("Refreshing"));
+            hand(
+                &mut rt,
+                RuntimeEvent::Discovery(
+                    *ticket,
+                    Answer::Listing(LoginSnapshot::logged_in(vec![HOME.into()])),
+                ),
+            );
+            let _ = asked(&mut replies);
+            report(&mut rt, *ticket, HOME, listed(replacement, "studio"));
+            assert_eq!(
+                find(&rt, "discovery-missing").is_some(),
+                replacement != &pin
+            );
+            let details = text_of(&rt, &format!("candidate-details-{pin}"));
+            assert!(details.contains("studio") && details.contains(HOME));
+        }
+        let list = shaman_protocol::RelayListing {
+            instance: Default::default(),
+            revision: 1,
+            relays: vec![shaman_protocol::Relay {
+                address: HOME.into(),
+                state: shaman_protocol::RelayState::LoggedIn,
+                account: Some(shaman_protocol::RelayAccount {
+                    provider: "git".into(),
+                    username: "new".into(),
+                }),
+                login: None,
+                serve_through: false,
+                unreachable: None,
+                pinned_in: None,
+                login_needed_notice: None,
+            }],
+        };
+        hand(
+            &mut rt,
+            RuntimeEvent::Lifecycle(shaman_managed_client::ManagedEvent::Relays(list)),
+        );
+        settle(&mut rt);
+        assert!(find(&rt, "discovery-missing").is_some());
+        let calls = asked(&mut replies);
+        let [Ask::Runtime(RuntimeRequest::SearchRelay(ticket, address))] = calls.as_slice() else {
+            panic!("{calls:?}")
+        };
+        assert_eq!(address, HOME);
+        report(
+            &mut rt,
+            *ticket,
+            HOME,
+            RelayMachinesAnswer::Unreachable {
+                message: "timeout".into(),
+            },
+        );
+        assert!(text_of(&rt, &format!("discovery-relay-{HOME}")).contains("Couldn’t search"));
+    }
+
+    #[test]
+    fn namesakes_remain_distinct_beside_relays_with_no_candidates() {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), Platform::Linux);
+        let id = start(
+            &mut rt,
+            &mut replies,
+            &[HOME, OFFICE, "empty", "older", "expired"],
+        );
+        let first = "42".repeat(32);
+        let second = "43".repeat(32);
+        report(&mut rt, id, OFFICE, listed(&second, "studio"));
+        report(&mut rt, id, HOME, listed(&first, "studio"));
+        report(
+            &mut rt,
+            id,
+            "empty",
+            RelayMachinesAnswer::Listed {
+                machines: vec![],
+                cut_short: false,
+            },
+        );
+        report(&mut rt, id, "older", RelayMachinesAnswer::NotListed);
+        report(&mut rt, id, "expired", RelayMachinesAnswer::LoginNeeded);
+        for (address, expected) in [
+            (HOME, "Unverified"),
+            ("empty", "No other machines"),
+            ("older", "doesn’t support discovery"),
+            ("expired", "Log in to search"),
+        ] {
+            assert!(text_of(&rt, &format!("discovery-relay-{address}")).contains(expected));
+        }
+        for pin in [first, second] {
+            let key = format!("candidate-select-{pin}");
+            rt.update(move |_, tx| tx.scroll_into_view_in("invite-body", &key));
+            settle(&mut rt);
+            let label = text_of(&rt, &format!("candidate-select-{pin}"));
+            assert!(
+                label.contains("studio") && label.contains(&pin[..2]),
+                "{label}"
+            );
+        }
+        assert!(asked(&mut replies).is_empty());
+    }
 }

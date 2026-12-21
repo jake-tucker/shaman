@@ -44,7 +44,24 @@ impl Window {
 
                 tx.focus_when_shown("invite-retry", true);
             }
-            Command::ConnectLookAgain if !self.model.discovery.is_looking() => self.discover(true),
+            Command::ConnectLookAgain if self.model.discovery.can_refresh() => self.discover(true),
+            Command::RemoteAccessOpen => {
+                if let Some(name) = self
+                    .model
+                    .discovery
+                    .selected()
+                    .and_then(|m| m.saved_remote(&self.model.machines()).map(str::to_owned))
+                {
+                    self.close_invite();
+                    self.open_remote_access(
+                        shaman_client_model::access::AccessTarget::Session(
+                            &shaman_protocol::Outlook::Remote(name),
+                        ),
+                        crate::settings::AccessOpener::Surface(self.model.key_surface()),
+                        tx,
+                    );
+                }
+            }
             Command::RelayOpen => {
                 self.close_invite();
                 self.run_command(Command::RelayOpen, tx);
@@ -118,6 +135,88 @@ fn action(kit: &Kit, label: impl Into<String>, command: Command, index: usize) -
         .label(label)
 }
 
+fn discovery_body(w: &Window, kit: &Kit, mut body: El, line: impl Fn(String, String) -> El) -> El {
+    use shaman_client_model::discovery::{GroupState, waiting_label};
+    let found = &w.model.discovery;
+    if found.request().is_none() {
+        return body;
+    }
+    let saved = w.model.machines();
+    if let Some(status) = found.status() {
+        body = body.child(line("discovery-status".into(), status.into()).role("status"));
+    }
+    if found.can_refresh() {
+        body = body.child(action(kit, "Refresh", Command::ConnectLookAgain, 0));
+    }
+    if !found.any_relays()
+        || found
+            .groups()
+            .iter()
+            .any(|g| g.state == GroupState::LoginNeeded)
+    {
+        body = body.child(action(kit, "Log in to a relay", Command::RelayOpen, 0));
+    }
+    for group in found.groups() {
+        body = body.child(
+            line(
+                format!("discovery-relay-{}", group.address),
+                format!("{} · {}", group.address, group.status(found)),
+            )
+            .role("status"),
+        );
+    }
+    if found.missing().is_some() {
+        body =
+            body.child(line("discovery-missing".into(), "No longer listed".into()).role("status"));
+    }
+    if let Some(machine) = found.details() {
+        body = body.child(line(
+            format!("candidate-details-{}", machine.fingerprint),
+            machine.details(found, &saved),
+        ));
+        if found.missing().is_none() && machine.saved_remote(&saved).is_some() {
+            body = body.child(action(kit, "Manage remote", Command::RemoteAccessOpen, 0));
+        }
+    }
+    for waiting in [true, false] {
+        let mut rows = found.section(waiting).peekable();
+        if rows.peek().is_none() {
+            continue;
+        }
+        body = body.child(
+            line(
+                format!("discovery-section-{waiting}"),
+                format!("{} · Unverified", waiting_label(waiting)),
+            )
+            .role("heading"),
+        );
+        for machine in rows {
+            let pin = machine.fingerprint.clone();
+            let label = if found.stale(machine) {
+                format!("Refreshing… · {}", machine.shown_name())
+            } else {
+                machine.shown_name()
+            };
+            let key = format!("candidate-select-{pin}");
+            body = body.child(
+                Button::new(label.clone())
+                    .on_press(move |w: &mut Window| w.model.discovery.select(&pin))
+                    .build(kit)
+                    .key(key)
+                    .role("button")
+                    .label(label),
+            );
+            let access = machine.access(&saved);
+            if !access.is_empty() {
+                body = body.child(line(
+                    format!("candidate-access-{}", machine.fingerprint),
+                    access,
+                ));
+            }
+        }
+    }
+    body
+}
 pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let Some(review) = w.model.invite_review() else {
         return;
@@ -132,6 +231,10 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let refused = w.model.verification_error().is_some();
     let title = if matches!(review, Review::Completion(_)) {
         "Pairing"
+    } else if matches!(review, Review::Entry | Review::Error(_))
+        && w.model.discovery.request().is_some()
+    {
+        "Pair with a machine"
     } else if refused {
         "Could not verify machine"
     } else if verified {
@@ -194,79 +297,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     }),
             );
 
-            let found = &w.model.discovery;
-            if found.request().is_some() {
-                let saved = w.model.machines();
-                if let Some(status) = found.status() {
-                    body = body.child(line("discovery-status".into(), status.into()));
-                }
-                if !found.is_looking() {
-                    body = body.child(action(kit, "Refresh", Command::ConnectLookAgain, 0));
-                }
-                if !found.any_relays()
-                    || found.groups().iter().any(|g| {
-                        matches!(
-                            g.state,
-                            shaman_client_model::discovery::GroupState::LoginNeeded
-                        )
-                    })
-                {
-                    body = body.child(action(kit, "Log in to a relay", Command::RelayOpen, 0));
-                }
-                for group in found.groups() {
-                    body = body.child(line(
-                        format!("discovery-relay-{}", group.address),
-                        format!("{} · {}", group.address, group.status()),
-                    ));
-                }
-                if let Some(pin) = found.missing() {
-                    body = body.child(line(
-                        "discovery-missing".into(),
-                        format!("No longer listed · {pin}"),
-                    ));
-                }
-                for waiting in [true, false] {
-                    let mut rows = found
-                        .machines()
-                        .filter(|m| m.waiting_at.is_empty() != waiting)
-                        .peekable();
-                    if rows.peek().is_none() {
-                        continue;
-                    }
-                    body = body.child(line(
-                        format!("discovery-section-{waiting}"),
-                        format!(
-                            "{} · Unverified",
-                            shaman_client_model::discovery::waiting_label(waiting)
-                        ),
-                    ));
-                    for machine in rows {
-                        let pin = machine.fingerprint.clone();
-                        let label = machine.shown_name();
-                        let key = format!("{}-{pin}", Command::ConnectFocusNext.as_str());
-                        body = body.child(
-                            Button::new(label.clone())
-                                .on_press(move |w: &mut Window| w.model.discovery.select(&pin))
-                                .build(kit)
-                                .key(key)
-                                .label(label),
-                        );
-                        let access = machine.access(&saved);
-                        if !access.is_empty() {
-                            body = body.child(line(
-                                format!("candidate-access-{}", machine.fingerprint),
-                                access,
-                            ));
-                        }
-                        if found.selected_fingerprint() == Some(machine.fingerprint.as_str()) {
-                            body = body.child(line(
-                                format!("candidate-details-{}", machine.fingerprint),
-                                machine.details(),
-                            ));
-                        }
-                    }
-                }
-            }
+            body = discovery_body(w, kit, body, line);
         }
         Review::Ready { preview, name, .. } if verified => {
             for (i, value) in w.model.verification_lines(name).into_iter().enumerate() {
@@ -404,11 +435,6 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             }
         }
     }
-    let title = if matches!(review, Review::Entry) && w.model.discovery.request().is_some() {
-        "Pair with a machine"
-    } else {
-        "Review invite offline"
-    };
     let panel = col()
         .key("invite-dialog")
         .role("dialog")
@@ -533,7 +559,16 @@ pub(crate) fn pose_discovery(w: &mut Window, missing: bool) {
         let req = w.model.start_discovery(iteration != 0);
         let found = &mut w.model.discovery;
         let address = "https://home.example".to_owned();
-        found.relays_known(req, vec![address.clone(), "https://office.example".into()]);
+        found.receive(
+            req,
+            shaman_client_model::discovery::Answer::Listing(
+                shaman_client_model::discovery::LoginSnapshot::logged_in(vec![
+                    address.clone(),
+                    "https://office.example".into(),
+                ]),
+            ),
+        );
+        let _ = found.take_searches();
         found.answered(
             req,
             RelayMachines {

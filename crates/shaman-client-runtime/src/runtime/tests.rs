@@ -535,3 +535,15 @@ async fn pairing_local_pre_send_failure_is_not_issuer_uncertainty_and_save_remai
         matches!(super::complete_pairing(&local,retry,interval).await.unwrap(),InviteCompletion::RetrySaving(saved) if saved==remote)
     );
 }
+
+#[tokio::test]
+async fn discovery_cannot_cross_a_server_run() {
+    let mut runtime = whereabouts_as(Whereabouts::default());
+    let ticket = shaman_client_model::discovery::ConnectRequest(42);
+    runtime.server_run = Some(uuid::Uuid::new_v4());
+    runtime.runtime(crate::RuntimeRequest::Discover(ticket));
+    let arrival = runtime.arrived.recv().await.unwrap();
+    assert!(
+        matches!(handed(&mut runtime,arrival),Some(RuntimeEvent::Discovery(id,shaman_client_model::discovery::Answer::Offline)) if id==ticket)
+    );
+}

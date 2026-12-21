@@ -253,6 +253,7 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.relay_asks());
+        asks.extend(Ask::discovery(&mut self.model.discovery));
         asks.extend(self.remote_edit_ask());
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
@@ -302,6 +303,7 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.relay_asks());
+        asks.extend(Ask::discovery(&mut self.model.discovery));
         asks.extend(self.remote_edit_ask());
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
@@ -906,6 +908,7 @@ impl Window {
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_)
         ) {
+            self.close_invite();
             self.settings.clear_transient();
             self.settings.serving.reset_passive_connectivity();
             self.reset_remote_topology_epoch();

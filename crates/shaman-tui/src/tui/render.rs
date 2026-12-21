@@ -54,7 +54,7 @@ use super::{
     context_overlay::{ContextOverlayView, ContextRow},
     directory_browser::{DirectoryBrowserRow, DirectoryBrowserRowKind},
     drawn_pane::DrawnPane,
-    found_machines::{FoundMachine, FoundMachines, GroupState, MachineGroup, MachineState},
+    found_machines::{FoundMachine, FoundMachines, MachineState},
     icon_picker,
     identity_modal::{CANCEL, IdentityButtons},
     identity_step::{RenderStep, RequestingOverlay},
@@ -1910,19 +1910,18 @@ fn invite_entry_lines(
     }
     let mut below = Vec::new();
     let mut wsl_row_in_below = None;
-    if let Some(machine) = machines.selected() {
-        below.extend(found_machine_detail(machine, width, theme));
-        let access = machine.access(&state.model.machines());
-        if !access.is_empty() {
-            below.extend(wrapped_lines(&access, width, theme.text.subdued));
-        }
+    let saved = state.model.machines();
+    let manage = machines
+        .selected()
+        .and_then(|m| m.saved_remote(&saved))
+        .is_some();
+    if machines.missing().is_some() {
+        below.extend(wrapped_lines("No longer listed", width, theme.text.subdued));
     }
-    if let Some(pin) = machines.missing() {
-        below.extend(wrapped_lines(
-            &format!("No longer listed · {pin}"),
-            width,
-            theme.text.subdued,
-        ));
+    if let Some(machine) = machines.details() {
+        for text in machine.details(machines, &saved).lines() {
+            below.extend(wrapped_lines(text, width, theme.text.subdued));
+        }
     }
     if let Some(status) = machines.status() {
         let text = if !machines.any_relays() && !machines.is_looking() {
@@ -1949,12 +1948,14 @@ fn invite_entry_lines(
         ));
     }
     let walking = match (on_the_field, machines.any_relays()) {
+        (false, _) if machines.missing().is_some() => "Tab invite · ",
+        (false, _) if manage => "Enter Manage remote · Tab invite · ",
         (false, _) => "↑↓ choose · Enter choose · Tab invite · ",
         (true, true) => "↑↓ machines · Enter inspect · ",
         (true, false) => "Enter inspect · ",
     };
     let again = if machines.can_refresh() {
-        "Ctrl+R look again · "
+        "Ctrl+R Refresh · "
     } else {
         ""
     };
@@ -2010,42 +2011,41 @@ fn found_machine_lines(
     let mut focus = None;
     for group in machines.groups() {
         let host = relay_heading(&group.address);
-        let saying = match &group.state {
-            GroupState::Asking => Some("looking…".to_owned()),
-            GroupState::Listed { .. } if !group.machines.is_empty() => None,
-            GroupState::Listed { elsewhere: 0 } => Some("no other machines".to_owned()),
-            GroupState::Listed { .. } => Some("none but those under another relay".to_owned()),
-            GroupState::NotListed => Some("cannot list machines; paste an invite".to_owned()),
-            GroupState::LoginNeeded => {
-                Some("login needed; log in from /relay or /serve".to_owned())
-            }
-            GroupState::Unreachable(why) => Some(format!("Unreachable · {why}")),
-        };
-        let heading = match saying {
-            Some(saying) => format!("On {host}: {saying}"),
-            None => format!("On {host} · Unverified"),
-        };
-        let heading = wrapped_lines(&heading, width, theme.text.subdued);
+        let heading = wrapped_lines(
+            &format!("On {host} · {}", group.status(machines)),
+            width,
+            theme.text.subdued,
+        );
         entries.push(WindowEntry::passive(heading.len()));
         lines.push(heading);
-        for machine in &group.machines {
+    }
+    for waiting in [true, false] {
+        let mut rows = machines.section(waiting).peekable();
+        if rows.peek().is_none() {
+            continue;
+        }
+        entries.push(WindowEntry::passive(1));
+        lines.push(vec![Line::styled(
+            format!(
+                "{} · Unverified",
+                super::found_machines::waiting_label(waiting)
+            ),
+            theme.text.subdued,
+        )]);
+        for machine in rows {
             let chosen = selected == Some(machine.fingerprint.as_str());
             if chosen {
                 focus = Some(entries.len());
             }
             entries.push(WindowEntry::ROW);
             lines.push(vec![found_machine_row(
-                machine, group, chosen, name_width, row_width, theme,
+                machine,
+                machines.stale(machine),
+                chosen,
+                name_width,
+                row_width,
+                theme,
             )]);
-        }
-        if group.cut_short {
-            let more = wrapped_lines(
-                "…and more this relay did not list",
-                width,
-                theme.text.subdued,
-            );
-            entries.push(WindowEntry::passive(more.len()));
-            lines.push(more);
         }
     }
     window.reveal();
@@ -2063,7 +2063,7 @@ fn found_machine_lines(
 /// any other Relay that lists it.
 fn found_machine_row(
     machine: &FoundMachine,
-    group: &MachineGroup,
+    refreshing: bool,
     chosen: bool,
     name_width: usize,
     width: usize,
@@ -2080,25 +2080,18 @@ fn found_machine_row(
     };
     let name = truncate_to_width(&name, name_width);
     let padding = " ".repeat(name_width.saturating_sub(name.width()));
-    let state = match &machine.state {
-        MachineState::Serving => super::found_machines::waiting_label(true),
-        MachineState::RemoteAlready(_) => "Possible match · Already a remote",
-        MachineState::NotServing => super::found_machines::waiting_label(false),
-    };
-    let others = machine
-        .waiting_at
-        .iter()
-        .chain(&machine.also_at)
-        .filter(|relay| **relay != group.address)
-        .map(|relay| relay_heading(relay))
-        .collect::<Vec<_>>();
-    let also = if others.is_empty() {
-        String::new()
+    let state = super::found_machines::waiting_label(!machine.waiting_at.is_empty());
+    let also = if matches!(machine.state, MachineState::RemoteAlready(_)) {
+        " · Possible match · Already a remote"
     } else {
-        format!(" · also on {}", others.join(", "))
+        ""
     };
+    let badge = if refreshing { "Refreshing… · " } else { "" };
     Line::styled(
-        truncate_to_width(&format!("{marker}{name}{padding}  {state}{also}"), width),
+        truncate_to_width(
+            &format!("{marker}{name}{padding}  {badge}{state}{also}"),
+            width,
+        ),
         if chosen {
             theme.selection.focused
         } else if machine.state == MachineState::NotServing {
@@ -2107,44 +2100,6 @@ fn found_machine_row(
             theme.text.primary
         },
     )
-}
-
-/// What the selected machine's row has no room for: the fingerprint it is
-/// known by, the Relays it stands at where there are several, and what else it
-/// is called.
-fn found_machine_detail(machine: &FoundMachine, width: u16, theme: &Theme) -> Vec<Line<'static>> {
-    let mut detail = wrapped_lines(
-        &format!("Fingerprint {} · Unverified", machine.fingerprint),
-        width,
-        theme.text.subdued,
-    );
-    if !machine.waiting_at.is_empty() || !machine.also_at.is_empty() {
-        let hosts = |relays: &[String]| {
-            relays
-                .iter()
-                .map(|relay| relay_heading(relay))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let saying = match (machine.waiting_at.is_empty(), machine.also_at.is_empty()) {
-            (false, false) => format!(
-                "Waiting at {}; logged in and not waiting at {}",
-                hosts(&machine.waiting_at),
-                hosts(&machine.also_at)
-            ),
-            (false, true) => format!("Waiting at {}", hosts(&machine.waiting_at)),
-            (true, _) => format!("Logged in and not waiting at {}", hosts(&machine.also_at)),
-        };
-        detail.extend(wrapped_lines(&saying, width, theme.text.subdued));
-    }
-    if !machine.also_named.is_empty() {
-        detail.extend(wrapped_lines(
-            &format!("It also calls itself {}", machine.also_named.join(", ")),
-            width,
-            theme.text.subdued,
-        ));
-    }
-    detail
 }
 
 /// The Client's own Server's Relays, the entry a Relay is added from, and the

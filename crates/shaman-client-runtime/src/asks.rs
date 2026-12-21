@@ -249,6 +249,17 @@ pub enum Ask<C: Client> {
     Exit,
 }
 
+impl<C: Client> Ask<C> {
+    /// Drain the relay searches scheduled by a listing or a login change.
+    pub fn discovery(found: &mut shaman_client_model::discovery::FoundMachines) -> Vec<Self> {
+        found
+            .take_searches()
+            .into_iter()
+            .map(|(ticket, address)| Self::Runtime(RuntimeRequest::SearchRelay(ticket, address)))
+            .collect()
+    }
+}
+
 impl<C: Client> std::fmt::Debug for Ask<C>
 where
     C::Request: std::fmt::Debug,
@@ -311,6 +322,7 @@ pub enum RuntimeRequest {
     Wsl(shaman_client_model::wsl::WslAsk),
     RemoteEdit(shaman_protocol::RemoteEdit),
     Discover(shaman_client_model::discovery::ConnectRequest),
+    SearchRelay(shaman_client_model::discovery::ConnectRequest, String),
     RelayEntries(shaman_client_model::relays::Request),
     Pair(shaman_client_model::invite::PairCommand),
     VerifyInvite(shaman_client_model::invite::Verify),

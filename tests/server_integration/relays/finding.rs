@@ -738,13 +738,18 @@ async fn a_hostname_carrying_terminal_escapes_is_drawn_safely() {
         other => panic!("/pair looks for machines, not {other:?}"),
     };
     application
-        .handle_event(shaman::tui::ApplicationEvent::MachineRelaysKnown {
+        .handle_event(shaman::tui::ApplicationEvent::Discovery(
             request,
-            relays: vec![lying.clone()],
-        })
+            shaman_client_model::discovery::Answer::Listing(
+                shaman_client_model::discovery::LoginSnapshot::logged_in(vec![lying.clone()]),
+            ),
+        ))
         .unwrap();
     application
-        .handle_event(shaman::tui::ApplicationEvent::RelayMachinesAnswered { request, machines })
+        .handle_event(shaman::tui::ApplicationEvent::Discovery(
+            request,
+            shaman_client_model::discovery::Answer::Report(machines),
+        ))
         .unwrap();
     let drawn =
         crate::support::drawn::rendered_application_rows_at(&application, 100, 40).join("\n");

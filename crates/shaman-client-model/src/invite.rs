@@ -355,11 +355,17 @@ impl ClientModel {
                 .any(|r| r.name == *name && r.fingerprint != preview.fingerprint);
         conflict.then_some("A different machine uses this name. Choose another name.")
     }
+    fn reject_input(&mut self, message: &'static str) {
+        // Drop any earlier secret or verification, keeping the open search
+        // and its selection in place for another paste.
+        self.pairing.dismiss();
+        self.verification = None;
+        self.invite_review = Some(Review::Error(message));
+    }
     pub fn review_raw(&mut self, raw: &str) {
-        self.close_invite();
         match decode(raw) {
             Ok(p) => self.review_preview(InviteText(raw.trim().to_owned()), p),
-            Err(error) => self.invite_review = Some(Review::Error(error)),
+            Err(error) => self.reject_input(error),
         }
     }
     pub fn review_input(&mut self, input: &str) -> bool {
@@ -369,8 +375,7 @@ impl ClientModel {
             return false;
         };
         if input.len() > MAX_INVITE_ENCODED_BYTES {
-            self.close_invite();
-            self.invite_review = Some(Review::Error(TOO_LONG))
+            self.reject_input(TOO_LONG)
         } else {
             self.review_raw(raw)
         }
@@ -384,8 +389,7 @@ impl ClientModel {
         {
             if written.len().saturating_add(text.len()) > MAX_INVITE_ENCODED_BYTES {
                 self.drafts_mut().draft_mut(key).clear_private();
-                self.close_invite();
-                self.invite_review = Some(Review::Error(TOO_LONG));
+                self.reject_input(TOO_LONG);
                 return true;
             }
             let line = Zeroizing::new(format!("{written}{text}"));
@@ -413,6 +417,21 @@ pub use verification::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_input_leaves_the_explicit_search_in_place() {
+        let mut model = crate::fixtures::model();
+        model.open_invite_entry();
+        let request = model.start_discovery(false);
+        for input in [
+            "shaman-v2-@@@@".to_owned(),
+            "shaman-v".repeat(MAX_INVITE_ENCODED_BYTES / 8 + 1),
+        ] {
+            assert!(model.review_input(&input));
+            assert!(matches!(model.invite_review(), Some(Review::Error(_))));
+            assert_eq!(model.discovery.request(), Some(request));
+        }
+    }
+
     #[test]
     fn preview_refuses_before_trimming_and_never_echoes() {
         assert_eq!(

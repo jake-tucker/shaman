@@ -1721,13 +1721,13 @@ impl TuiState {
             Some(Review::Ready { .. }) => self.connect_overlay.reviewing(),
             Some(Review::Completion(_)) => (),
             Some(Review::Entry) => {
-                self.connect_overlay
-                    .open_invite_entry(&mut self.model.discovery);
+                self.model.discovery.end();
+                self.connect_overlay.open_invite_entry();
             }
             Some(Review::Error(error)) => {
                 let error = *error;
-                self.connect_overlay
-                    .open_invite_entry(&mut self.model.discovery);
+                self.model.discovery.end();
+                self.connect_overlay.open_invite_entry();
                 self.connect_overlay.fail_invite_entry(error.into());
                 self.model.close_invite();
             }
@@ -2707,7 +2707,7 @@ impl TuiState {
             if self.connect_overlay.details().is_some()
                 || self.connect_overlay.preparing().is_some()
             {
-                self.connect_overlay.close()
+                self.connect_overlay.close(&mut self.model.discovery)
             }
         } else if let Some(error) = self.model.verification_error() {
             if let Some((request, _)) = self.connect_overlay.preparing() {
@@ -4605,16 +4605,7 @@ pub enum ApplicationEvent {
         request: EverywhereListRequest,
         error: String,
     },
-    /// The Relays the asking `request` goes to, as the Server holds them.
-    MachineRelaysKnown {
-        request: ConnectRequest,
-        relays: Vec<String>,
-    },
-    /// What one Relay answered the asking `request`.
-    RelayMachinesAnswered {
-        request: ConnectRequest,
-        machines: crate::protocol::RelayMachines,
-    },
+    Discovery(ConnectRequest, shaman_client_model::discovery::Answer),
     /// Live state update from `D`'s interactive pairing SSE stream.
     InteractiveDesktopUpdated {
         owner_id: uuid::Uuid,
@@ -5465,9 +5456,9 @@ pub enum ApplicationTransition {
     /// does, and look for machines as [`Self::FindMachines`] does.
     BeginPairing(ConnectRequest),
     /// Ask the local Server which Relays it holds, answering with
-    /// [`ApplicationEvent::MachineRelaysKnown`], and ask each which machines are
+    /// [`ApplicationEvent::Discovery`], and ask each which machines are
     /// logged in there, each answering by itself with
-    /// [`ApplicationEvent::RelayMachinesAnswered`], all naming the request.
+    /// [`ApplicationEvent::Discovery`], all naming the request.
     FindMachines(ConnectRequest),
     /// Ask the local Server for paired Remotes without opening or refreshing
     /// the Connect overlay.
@@ -6855,12 +6846,8 @@ impl Application {
                 self.state.connect_overlay.fail_invite_entry(error);
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::MachineRelaysKnown { request, relays } => {
-                self.state.model.discovery.relays_known(request, relays);
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::RelayMachinesAnswered { request, machines } => {
-                self.state.model.discovery.answered(request, machines);
+            ApplicationEvent::Discovery(request, answer) => {
+                self.state.model.discovery.receive(request, answer);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::EverywhereRemotesListed { request, remotes } => {
@@ -12367,14 +12354,29 @@ impl Application {
                 Ok(ApplicationTransition::BeginConnecting)
             }
             SemanticCommandId::PairOpen => {
-                let machines = self
-                    .state
-                    .connect_overlay
-                    .open_invite_entry(&mut self.state.model.discovery);
+                self.state.connect_overlay.open_invite_entry();
+                let machines = self.state.model.start_discovery(false);
                 self.state.close_composer_mode();
                 Ok(ApplicationTransition::BeginPairing(machines))
             }
             SemanticCommandId::ConnectConfirm => {
+                if self.state.connect_overlay.invite_entry().is_some() {
+                    let found = &self.state.model.discovery;
+                    if found.missing().is_some() {
+                        return Ok(ApplicationTransition::Continue);
+                    }
+                    if let Some(name) = found.selected().and_then(|machine| {
+                        machine
+                            .saved_remote(&self.state.model.machines())
+                            .map(str::to_owned)
+                    }) {
+                        self.state
+                            .connect_overlay
+                            .open_for(&mut self.state.model.discovery, Outlook::Remote(name));
+                        return Ok(ApplicationTransition::BeginConnecting);
+                    }
+                }
+
                 if self.state.connect_overlay.details().is_some()
                     && let Some((request, prepare)) = self.state.connect_overlay.retry_prepare()
                 {
@@ -12539,22 +12541,25 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ConnectPairAnother => Ok(self
-                .state
-                .connect_overlay
-                .pair_another(&mut self.state.model.discovery)
-                .map_or(
-                    ApplicationTransition::Continue,
-                    ApplicationTransition::FindMachines,
-                )),
-            SemanticCommandId::ConnectLookAgain => Ok(self
-                .state
-                .connect_overlay
-                .look_again(&mut self.state.model.discovery)
-                .map_or(
-                    ApplicationTransition::Continue,
-                    ApplicationTransition::FindMachines,
-                )),
+            SemanticCommandId::ConnectPairAnother => {
+                if self.state.connect_overlay.picker_rows().is_none() {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                self.state.connect_overlay.open_invite_entry();
+                Ok(ApplicationTransition::FindMachines(
+                    self.state.model.start_discovery(false),
+                ))
+            }
+            SemanticCommandId::ConnectLookAgain => {
+                if self.state.connect_overlay.invite_entry().is_none()
+                    || !self.state.model.discovery.can_refresh()
+                {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                Ok(ApplicationTransition::FindMachines(
+                    self.state.model.start_discovery(true),
+                ))
+            }
             SemanticCommandId::ConnectAcceptOffer => {
                 self.state.connect_overlay.begin_accepting();
                 Ok(ApplicationTransition::Continue)

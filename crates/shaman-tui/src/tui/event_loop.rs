@@ -1187,6 +1187,10 @@ impl RunLoop {
         self.sync_wsl();
         self.sync_forge();
         self.sync_issues();
+        let searches = Ask::discovery(&mut self.application.state.model.discovery);
+        if !searches.is_empty() {
+            let _ = self.carry_out(searches);
+        }
     }
 
     fn sync_serving_standing(&mut self) {
@@ -1755,11 +1759,7 @@ impl RunLoop {
                 self.needs_redraw = true;
             }
             RuntimeEvent::Discovery(request, answer) => {
-                self.application
-                    .state
-                    .model
-                    .discovery
-                    .receive(request, answer);
+                self.apply(ApplicationEvent::Discovery(request, answer), asks)?;
                 self.needs_redraw = true;
             }
             RuntimeEvent::RelayEntries(answer) => {

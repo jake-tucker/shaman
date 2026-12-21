@@ -1430,6 +1430,19 @@ impl<C: Client> Runtime<C> {
         );
     }
 
+    fn discover(
+        &self,
+        ticket: shaman_client_model::discovery::ConnectRequest,
+        address: Option<String>,
+    ) {
+        let local = self.managed.attached_administration(self.server_run);
+        let arrivals = self.arrivals.clone();
+        tokio::spawn(async move {
+            let answer = crate::relays::discover(local, address).await;
+            let _ = arrivals.send(Arrival::Answer(RuntimeEvent::Discovery(ticket, answer)));
+        });
+    }
+
     fn runtime(&mut self, request: RuntimeRequest) {
         match request {
             RuntimeRequest::EndSubscription => self.tasks.end_subscription(),
@@ -1591,14 +1604,8 @@ impl<C: Client> Runtime<C> {
                     let _ = arrivals.send(Arrival::Answer(event));
                 });
             }
-            RuntimeRequest::Discover(request) => {
-                let local = self.managed.attached_administration(self.server_run);
-                let arrivals = self.arrivals.clone();
-                tokio::spawn(crate::relays::discover(local, move |answer| {
-                    let _ =
-                        arrivals.send(Arrival::Answer(RuntimeEvent::Discovery(request, answer)));
-                }));
-            }
+            RuntimeRequest::Discover(ticket) => self.discover(ticket, None),
+            RuntimeRequest::SearchRelay(ticket, address) => self.discover(ticket, Some(address)),
             RuntimeRequest::RelayEntries(request) => {
                 let local = self.managed.attached_administration(self.server_run);
                 let arrivals = self.arrivals.clone();
