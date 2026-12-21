@@ -8576,10 +8576,8 @@ mod tests {
         TlsAcceptor::from(pq.config)
     }
 
-    /// Relays that join this Server, each time, to a stand-in Serving Server
-    /// that finishes the pinned-key TLS handshake as `tls` accepts it and
-    /// then says nothing, holding the connection open — or, where it
-    /// `hangs_up`, ending it there and then.
+    /// A relay fixture whose serving server completes pinned TLS without
+    /// sending an HTTP/2 preface. It can stay silent or signal EOF immediately.
     struct SilentServing {
         tls: TlsAcceptor,
         hangs_up: bool,
@@ -8598,10 +8596,15 @@ mod tests {
             let (near, far) = tokio::io::duplex(64 * 1024);
             let (tls, hangs_up) = (self.tls.clone(), self.hangs_up);
             tokio::spawn(async move {
-                let _accepted = tls.accept(far).await;
-                if !hangs_up {
-                    std::future::pending::<()>().await;
+                let mut accepted = tls.accept(far).await.expect("accept paired TLS");
+                if hangs_up {
+                    // Keep the read side open so the client's preface write
+                    // cannot race a dropped duplex stream and fail with BrokenPipe.
+                    tokio::io::AsyncWriteExt::shutdown(&mut accepted)
+                        .await
+                        .expect("close the server's sending side");
                 }
+                std::future::pending::<()>().await;
             });
             Box::pin(async move { Ok(Box::new(near) as Box<dyn ByteStream>) })
         }
@@ -8683,10 +8686,11 @@ mod tests {
         )
         .await
         .expect("it is settled as it ends, and not by any timeout");
+        let error = joined.err();
         assert_eq!(
-            joined.err().map(|error| error.io_kind()),
+            error.as_ref().map(ConnectFailure::io_kind),
             Some(std::io::ErrorKind::ConnectionAborted),
-            "it is given up for having ended, and for nothing else"
+            "the connection should have ended before HTTP/2 began, got {error:?}"
         );
     }
 
