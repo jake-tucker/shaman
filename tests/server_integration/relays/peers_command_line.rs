@@ -346,11 +346,7 @@ async fn peers_are_listed_meant_by_name_or_fingerprint_and_removed() {
         .zip(spelled_out["peers"].as_array().unwrap())
     {
         assert_eq!(
-            peer.as_object()
-                .unwrap()
-                .keys()
-                .filter(|key| key.as_str() != "active_paths")
-                .collect::<Vec<_>>(),
+            peer.as_object().unwrap().keys().collect::<Vec<_>>(),
             [
                 "name",
                 "fingerprint",
@@ -363,9 +359,6 @@ async fn peers_are_listed_meant_by_name_or_fingerprint_and_removed() {
             ],
             "the shape the docs show"
         );
-        if let Some(paths) = peer.get("active_paths") {
-            assert!(!strings(paths).is_empty());
-        }
         assert_eq!(peer["fingerprint"], again["fingerprint"]);
         assert_eq!(peer["behind"], false);
         assert_eq!(strings(&peer["capabilities"]), OPERATE);
