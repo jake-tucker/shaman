@@ -29,6 +29,22 @@ use crate::{
 
 const READ_ONLY: &str = "Read-only access on studio — ask its owner to allow operating sessions";
 
+#[test]
+fn reverse_wsl_pairing_has_no_windows_supervision_to_remove() {
+    use crate::access::{RemoteTarget, RemovalTarget};
+
+    let mut model = crate::fixtures::model();
+    let mut windows = paired("windows", "windows-fp");
+    windows.ways = vec![shaman_protocol::Way::Wsl { port: 1234 }];
+    own_lifecycle(&mut model, ManagedEvent::Remotes(vec![windows.clone()]));
+    let target = RemoteTarget::from(&windows);
+    let words = target.words();
+    let effects = model.removal_effects(&RemovalTarget::Remote(target), "Ubuntu", &words);
+    assert!(effects.contains("Ubuntu loses access to windows"));
+    assert!(!effects.contains("supervising"));
+    assert!(!effects.contains("distribution"));
+}
+
 fn granting(grant: PeerGrant) -> Remote {
     Remote {
         capabilities: Some(grant.capabilities().to_vec()),

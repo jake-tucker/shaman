@@ -601,8 +601,18 @@ impl WslFlow {
                 .any(|distro| distro.wsl_version == 2)
     }
 
+    /// A WSL way also exists on the Linux side of a reverse pairing.
+    /// Only the supervising host has the distribution association.
+    pub fn distro_for_remote(&self, name: &str) -> Option<&str> {
+        self.snapshot()?
+            .distros
+            .iter()
+            .find(|d| d.remote_name.as_deref() == Some(name))
+            .map(|d| d.name.as_str())
+    }
+
     /// Shared entry point in Look into and Remote access.
-    pub fn menu_label(&self) -> &'static str {
+    pub fn entry_label(&self) -> &'static str {
         if self.paired_wsl_remote_count() == 0 {
             "Set up WSL…"
         } else {

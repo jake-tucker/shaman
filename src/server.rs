@@ -4776,28 +4776,27 @@ fn apply_remote_edit(
     new_name: &str,
     edit: Option<&crate::protocol::RemoteEdit>,
 ) -> Result<(), crate::pairing::PairingFailure> {
-    match state
-        .serving
-        .redeemer()
-        .edit_remote_before_notify(name, new_name, edit, || {
-            state.sessions.rename_remote(name, new_name);
-        }) {
-        Ok(()) => {
-            if name == new_name {
-                return Ok(());
-            }
-            if let Err(error) = state.wsl.on_remote_renamed(name, new_name) {
-                tracing::warn!(
-                    old = %name,
-                    new = %new_name,
-                    "could not update WSL distro record after remote rename: {error:#}"
-                );
-            }
-            state.operations.finish_rename_remote(name, new_name);
-            Ok(())
-        }
-        Err(error) => Err(error),
+    // A concurrent discovery must see the listing and the distribution record
+    // on the same side of the rename.
+    state.wsl_service.with_stable_listing(|| {
+        state
+            .serving
+            .redeemer()
+            .edit_remote_before_notify(name, new_name, edit, || {
+                if let Err(error) = state.wsl.on_remote_renamed(name, new_name) {
+                    tracing::warn!(
+                        old = %name,
+                        new = %new_name,
+                        "could not update WSL distro record after remote rename: {error:#}"
+                    );
+                }
+                state.sessions.rename_remote(name, new_name);
+            })
+    })?;
+    if name != new_name {
+        state.operations.finish_rename_remote(name, new_name);
     }
+    Ok(())
 }
 
 /// Sets the Icon the user chose for one of this Server's Remotes, refused
@@ -4873,21 +4872,18 @@ async fn remove_remote(
     // `WSL2 -> Windows` Pairing.
     // Once accepted, finish withdrawal and local cleanup even if the client closes.
     let outcome = tokio::spawn(async move {
-        match state
-            .serving
-            .redeemer()
-            .remove_reviewed_remote(&name, review.fingerprint.as_deref())
-            .await
-        {
-            Ok(removal) => {
-                if let Err(error) = state.wsl.on_remote_removed(&name).await {
-                    tracing::warn!(
-                        remote = %name,
-                        "could not clear WSL distro record after remote removal: {error:#}"
-                    );
-                }
-                Json(removal).into_response()
-            }
+        let pin = review.fingerprint.as_deref();
+        let result = if state.wsl.records().by_remote(&name).is_some() {
+            state.wsl_service.remove_reviewed_distro(&name, pin).await
+        } else {
+            state
+                .serving
+                .redeemer()
+                .remove_reviewed_remote(&name, pin)
+                .await
+        };
+        match result {
+            Ok(removal) => Json(removal).into_response(),
             Err(error) => pairing_error_response(error),
         }
     })
