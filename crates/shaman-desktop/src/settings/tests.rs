@@ -6930,6 +6930,7 @@ fn serving_review_and_stop_are_keyboard_actions() {
     crate::testing::pose(&mut rt, "settings-serving-confirm");
     settled(&mut rt);
     assert!(text_of(&rt, "identity-setup-detail").contains("VPN"));
+    assert!(find(&rt, "identity-setup-purpose").is_none());
     send_key(&mut rt, Key::Escape, BARE);
     settled(&mut rt);
     assert!(find(&rt, "identity-setup").is_none());
@@ -6944,11 +6945,20 @@ fn serving_review_and_stop_are_keyboard_actions() {
         matches!(ask, Ask::Runtime(RuntimeRequest::Identity(request))
             if matches!(request.operation, shaman_client_model::identity_step::IdentityOperation::Activate(_)))
     }));
-    send_key(&mut rt, Key::Escape, BARE);
-    crate::testing::pose(&mut rt, "settings-serving-running");
+    use shaman_client_model::identity_step::{IdentityAnswer, IdentityResult};
+    let id = rt.state.model.identity_step.id().unwrap();
+    land(&mut rt, settings_as(|s| s.serving.enabled = true));
+    crate::testing::hand(
+        &mut rt,
+        RuntimeEvent::Identity(IdentityAnswer {
+            id,
+            result: IdentityResult::ServingChanged(Ok(())),
+        }),
+    );
     settled(&mut rt);
-    scroll_list_to(&mut rt, "settings-serving-stop");
-    rt.update(|_, tx| tx.focus("settings-serving-stop", true));
+    assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(focused(&rt).as_deref(), Some(serving::STOP_KEY));
     send_key(&mut rt, Key::Enter, BARE);
     assert!(matches!(
         setting_mutations(&mut replies).as_slice(),
@@ -6967,4 +6977,20 @@ fn serving_scenes_distinguish_an_accepted_start_from_a_partial_start() {
     settled(&mut rt);
     assert!(text_of(&rt, "settings-serving-summary-state").contains("running without TCP"));
     assert!(text_of(&rt, "settings-serving-summary-ways").contains("https://relay.example"));
+    scroll_list_to(&mut rt, serving::RETRY_KEY);
+    press(&mut rt, serving::RETRY_KEY);
+    settled(&mut rt);
+    press(&mut rt, "identity-setup-accept");
+    use shaman_client_model::identity_step::{IdentityAnswer, IdentityResult};
+    let id = rt.state.model.identity_step.id().unwrap();
+    crate::testing::hand(
+        &mut rt,
+        RuntimeEvent::Identity(IdentityAnswer {
+            id,
+            result: IdentityResult::ServingChanged(Err("Port already in use".into())),
+        }),
+    );
+    settled(&mut rt);
+    assert!(text_of(&rt, &row_error_key("serving.enabled")).contains("Port already in use"));
+    assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
 }

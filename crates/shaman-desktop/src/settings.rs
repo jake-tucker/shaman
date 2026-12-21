@@ -1501,6 +1501,11 @@ impl Window {
         tx.focus_when_shown(focus_target, false);
     }
 
+    pub(crate) fn dismiss_settings(&mut self) {
+        self.model.identity_step = Default::default();
+        self.settings.close();
+    }
+
     /// Shuts the settings view, resets per-group row memory, and returns keyboard focus to the main view's foot.
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
         self.model.remote_editor().close();
@@ -1513,8 +1518,7 @@ impl Window {
             return;
         }
         let opener = self.settings.access_opener.take();
-        self.model.identity_step = Default::default();
-        self.settings.close();
+        self.dismiss_settings();
         match opener {
             Some(AccessOpener::Sidebar)
                 if self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking() =>
@@ -2624,6 +2628,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     || key.starts_with(peers::KEY_PREFIX)
                     || key.starts_with(identity::KEY_PREFIX)
                     || key == serving::STOP_KEY
+                    || key == serving::RETRY_KEY
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)
                     || key.starts_with(ROW_LIST_INPUT_KEY_PREFIX)
                     || key.starts_with(text_setting::ROW_TEXT_INPUT_KEY_PREFIX)
