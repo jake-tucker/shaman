@@ -345,29 +345,6 @@ impl RemoteDiscoveryStore {
         }
     }
 
-    /// Removes every entry matching `(server_pin, remote_name)` (used by startup
-    /// `take_back`).
-    pub(crate) fn remove_by_pin_and_name(&mut self, server_pin: Fingerprint, remote_name: &str) {
-        let matching_keys: Vec<PairingKey> = self
-            .entries
-            .iter()
-            .filter(|(key, entry)| key.0 == server_pin && entry.remote_name == remote_name)
-            .map(|(k, _)| *k)
-            .collect();
-        if matching_keys.is_empty() {
-            return;
-        }
-        for key in matching_keys {
-            self.entries.remove(&key);
-            self.last_seq.remove(&key);
-        }
-        if let Err(err) = self.persist() {
-            tracing::warn!(
-                "could not persist remote discovery take_back (in-memory cleared): {err:#}"
-            );
-        }
-    }
-
     /// Updates `remote_name` on any entry belonging to `old_name`, preserving
     /// its discovery secret across rename.
     pub(crate) fn rename_best_effort(&mut self, old_name: &str, new_name: &str) {

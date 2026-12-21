@@ -102,6 +102,8 @@ pub struct MadeOffer {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OfferHeldUp {
+    /// The prepared reverse permissions differed from the saved approval.
+    TermsChanged,
     /// The machine that made it is not Serving, so it offers nothing.
     ServingOff,
     /// The machine that made it Serves, and has no way to offer.
@@ -232,4 +234,39 @@ impl InboundReview {
             && self.invite.is_none()
             && self.bound.is_empty()
     }
+}
+
+impl OfferAcceptance {
+    pub fn pause_reason(&self) -> Option<&'static str> {
+        match self.held_up {
+            Some(OfferHeldUp::TermsChanged) => Some(
+                "Permissions or ceiling changed. Use a fresh ordinary invite and review access.",
+            ),
+            Some(OfferHeldUp::RedemptionFailed {
+                why: RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut,
+            }) => Some(
+                "Check pairing first. The other machine may already have granted access. If unresolved, review a fresh ordinary invite.",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed reverse terms. Preset changes must never silently change a standing
+/// offer, including the private grant of legacy issuers.
+pub fn pair_back_terms(network_read: bool) -> crate::PeerGrant {
+    use crate::PeerCapability::*;
+    crate::PeerGrant::new(
+        [
+            SessionsRead,
+            SessionsOperate,
+            FilesystemRead,
+            UsageRead,
+            ForgeRead,
+            ForgeWrite,
+        ]
+        .into_iter()
+        .chain(network_read.then_some(NetworkRead)),
+        crate::PostureCeiling::Routine,
+    )
 }

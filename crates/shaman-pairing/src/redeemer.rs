@@ -4317,7 +4317,7 @@ impl Redeemer {
                         ..Default::default()
                     },
                     Some(review),
-                    false,
+                    None,
                 )
                 .await?;
             redeemer.hooked(|hooks| hooks.redeemed(&redeemer, &remote));
@@ -4370,7 +4370,7 @@ impl Redeemer {
         request: RedeemInviteRequest,
         redemption: Redemption,
     ) -> std::result::Result<Remote, PairingFailure> {
-        self.redeem_checked(invite, request, redemption, None, false)
+        self.redeem_checked(invite, request, redemption, None, None)
             .await
             .map(|(remote, _)| remote)
     }
@@ -4379,8 +4379,9 @@ impl Redeemer {
         invite: ParsedInvite,
         request: RedeemInviteRequest,
         redemption: Redemption,
+        expected: StatedGrant,
     ) -> Result<Remote, PairingFailure> {
-        self.redeem_checked(invite, request, redemption, None, true)
+        self.redeem_checked(invite, request, redemption, None, Some(expected))
             .await
             .map(|(remote, _)| remote)
     }
@@ -4390,8 +4391,9 @@ impl Redeemer {
         request: RedeemInviteRequest,
         redemption: Redemption,
         review: Option<PrivateReview>,
-        for_offer: bool,
+        expected: Option<StatedGrant>,
     ) -> Result<(Remote, bool), PairingFailure> {
+        let for_offer = expected.is_some();
         let policy = self.timings.direct_address_policy;
         let offered = policy.sanitize_ways(&invite.ways);
         if offered.is_empty() {
@@ -4504,6 +4506,15 @@ impl Redeemer {
             made_offer.reviewed = false;
         }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
+        if expected
+            .as_ref()
+            .is_some_and(|terms| terms != &enrolled.grant)
+        {
+            return Err(PairingFailure::new(
+                SessionErrorCode::PairBackNotOfferable,
+                "Reverse permissions changed. Review a fresh invite.",
+            ));
+        }
         if let Some(review) = &review {
             let terms = &review.verified.terms;
             if review.expires <= tokio::time::Instant::now()
@@ -4599,6 +4610,17 @@ impl Redeemer {
             review: review.as_ref(),
         })?;
 
+        // Dropping the future on timeout must remove only this provisional
+        // generation. A manual pairing may already have won under the same name.
+        struct PendingCommit<'a>(&'a Redeemer, Option<u64>);
+        impl Drop for PendingCommit<'_> {
+            fn drop(&mut self) {
+                if let Some(generation) = self.1 {
+                    self.0.rollback_remote(generation);
+                }
+            }
+        }
+        let mut pending = PendingCommit(self, Some(generation));
         let send_share = redeemer_reviewed || reviewed_sharing == Some(false);
         let commit = EnrollmentRequest {
             protocol_version: self.protocol.version,
@@ -4628,7 +4650,7 @@ impl Redeemer {
         {
             Ok(enrolled) => enrolled,
             Err(error) => {
-                self.rollback_remote(generation);
+                drop(pending);
                 if error.code == SessionErrorCode::PairingOutcomeUnknown
                     && let Some(old) = review.as_ref().and_then(|v| v.verified.previous.first())
                 {
@@ -4642,6 +4664,7 @@ impl Redeemer {
                 return Err(error);
             }
         };
+        pending.1 = None;
         // Install the exact confirmed grant, identity and sharing agreement
         // together. A failed write must leave all three available for retry.
         remote.hear_grant(enrolled.grant.grant_spoken_at(enrolled.protocol_version));
@@ -7322,34 +7345,6 @@ impl Redeemer {
             .expect("Remote client lock is not poisoned")
             .get(name)
             .and_then(Weak::upgrade)
-    }
-
-    /// Forgets, as a Server starts, the Remote `name` of `pin`, where
-    /// one is: what a redemption its stopping caught midway may have left.
-    /// Nothing is attached yet to hear of it, and a failure to store it says
-    /// why, file and all, as a Server that cannot start tells its user.
-    pub fn take_back(&self, pin: Fingerprint, name: &str) -> anyhow::Result<()> {
-        let mut remotes = self
-            .remotes
-            .write()
-            .expect("Remote record lock is not poisoned");
-        let before = remotes.len();
-        remotes.retain(|stored| stored.server_pin != pin || stored.remote.name != name);
-        if remotes.len() != before {
-            write_private_json(&self.data_dir.join(REMOTES_FILE), &*remotes)?;
-            self.discovery
-                .lock()
-                .expect("Remote discovery store lock is not poisoned")
-                .remove_by_pin_and_name(pin, name);
-            self.lan_discovery_cache.on_server_pin_removed(pin);
-            self.udp_suppression.clear_for_server(pin);
-            self.recovered_lan_clients
-                .lock()
-                .expect("recovered LAN clients lock is not poisoned")
-                .retain(|key, _| key.0 != pin);
-            self.note_discovery_eligibility_change();
-        }
-        Ok(())
     }
 
     /// Asks the Remote `remote` through `client`, using the shared staged

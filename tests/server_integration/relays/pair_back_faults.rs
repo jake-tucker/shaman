@@ -512,7 +512,7 @@ async fn an_acceptance_cannot_change_while_it_is_being_redeemed() {
     let route = HoldingRoute::to(laptop.serving_address(), 1).await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![Way::Direct(route.address)]).await;
+    let invite = reverse_invite(&laptop, route.address).await;
     let told = saying(&laptop, &workstation, invite, offer.id).await;
     route.holds_someone().await;
 
@@ -547,7 +547,7 @@ async fn pairing_by_hand_during_a_redemption_is_not_ended_by_it() {
     let route = HoldingRoute::to(laptop.serving_address(), 2).await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![Way::Direct(route.address)]).await;
+    let invite = reverse_invite(&laptop, route.address).await;
     let told = saying(&laptop, &workstation, invite, offer.id).await;
     // Its commit has landed there; its answer is held.
     route.holds_someone().await;
@@ -758,7 +758,7 @@ async fn a_redemption_given_up_on_a_silent_machine_leaves_nothing_and_says_so() 
         let route = HoldingRoute::to(laptop.serving_address(), step).await;
         workstation.accept_offer().await;
         let offer = workstation.held_offer().await;
-        let invite = laptop.invite(vec![Way::Direct(route.address)]).await;
+        let invite = reverse_invite(&laptop, route.address).await;
 
         let told = saying(&laptop, &workstation, invite, offer.id)
             .await
@@ -778,16 +778,47 @@ async fn a_redemption_given_up_on_a_silent_machine_leaves_nothing_and_says_so() 
     }
 }
 
-/// A commit that landed with its answer lost: the accepting machine takes its
-/// Remote back, and the next Invite forms the one Pairing, the other machine
-/// enrolling it again over the Peer it already holds.
+// Stand in for the private token with the exact private Operate grant.
+pub(super) async fn reverse_invite(laptop: &TestServer, address: SocketAddr) -> String {
+    laptop
+        .client
+        .issue_invite(
+            shaman::protocol::IssueInviteRequest::offering(vec![Way::Direct(address)])
+                .granting(shaman::protocol::PeerGrantPreset::Operate.unreviewed_grant()),
+        )
+        .await
+        .unwrap()
+        .invite
+        .0
+}
+
 #[tokio::test]
-async fn a_commit_that_landed_with_its_answer_lost_comes_to_one_pairing() {
+async fn a_different_grant_pauses_before_commit() {
+    let (workstation, laptop) = offered_directly("different-grant").await;
+    workstation.accept_offer().await;
+    let offer = workstation.held_offer().await;
+    let invite = laptop.invite(vec![laptop.way()]).await;
+    assert_eq!(
+        saying(&laptop, &workstation, invite, offer.id)
+            .await
+            .await
+            .unwrap(),
+        "not_formed"
+    );
+    assert_eq!(held_up(&workstation).await, Some(OfferHeldUp::TermsChanged));
+    assert_eq!(laptop.peer_count().await, 0);
+    assert_eq!(workstation.peer_count().await, 1);
+    workstation.shutdown().await;
+    laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_commit_that_landed_with_its_answer_lost_is_not_replayed() {
     let (workstation, laptop) = offered_directly("commit-lost").await;
     let route = HoldingRoute::to(laptop.serving_address(), 2).await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![Way::Direct(route.address)]).await;
+    let invite = reverse_invite(&laptop, route.address).await;
     let told = saying(&laptop, &workstation, invite, offer.id).await;
     route.holds_someone().await;
     timeout(PROGRESS_DEADLINE, async {
@@ -809,18 +840,18 @@ async fn a_commit_that_landed_with_its_answer_lost_comes_to_one_pairing() {
     );
     assert!(workstation.held_offer().await.answer.is_some());
 
-    // Its next connection puts that right, with no step from anyone.
-    timeout(PROGRESS_DEADLINE, async {
-        while workstation.remote_named(LAPTOP).await.is_none() {
-            laptop.looks_at_remote().await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the next try forms it");
-    laptop.offers_clear().await;
-    assert_eq!(workstation.client.list_remotes().await.unwrap().len(), 1);
-    assert_eq!(laptop.peer_count().await, 1, "one Peer, enrolled again");
+    laptop.looks_at_remote().await;
+    let next = reverse_invite(&laptop, laptop.serving_address()).await;
+    assert_eq!(
+        saying(&laptop, &workstation, next, offer.id)
+            .await
+            .await
+            .unwrap(),
+        "not_accepted"
+    );
+    assert!(workstation.client.list_remotes().await.unwrap().is_empty());
+    assert_eq!(laptop.peer_count().await, 1);
+    assert_eq!(workstation.peer_count().await, 1);
 
     workstation.shutdown().await;
     laptop.shutdown().await;
@@ -834,7 +865,7 @@ async fn a_withdrawal_losing_the_race_to_a_landed_commit_leaves_an_ordinary_pair
     let route = HoldingRoute::to(laptop.serving_address(), 2).await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![Way::Direct(route.address)]).await;
+    let invite = reverse_invite(&laptop, route.address).await;
     let told = saying(&laptop, &workstation, invite, offer.id).await;
     route.holds_someone().await;
     timeout(PROGRESS_DEADLINE, async {
@@ -965,7 +996,7 @@ async fn a_failed_redemption_that_cannot_be_stored_does_not_stick() {
     let route = HoldingRoute::to(laptop.serving_address(), 1).await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![Way::Direct(route.address)]).await;
+    let invite = reverse_invite(&laptop, route.address).await;
     let told = saying(&laptop, &workstation, invite, offer.id).await;
     route.holds_someone().await;
     let put_back = peers_cannot_be_stored(&workstation);
@@ -1026,7 +1057,7 @@ async fn a_formed_pairing_whose_offer_cannot_be_cleared_from_store_does_not_stic
     let route = HoldingRoute::to(laptop.serving_address(), 2).await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![Way::Direct(route.address)]).await;
+    let invite = reverse_invite(&laptop, route.address).await;
     let told = saying(&laptop, &workstation, invite.clone(), offer.id).await;
     route.holds_someone().await;
     let put_back = peers_cannot_be_stored(&workstation);

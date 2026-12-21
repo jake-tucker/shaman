@@ -1782,6 +1782,14 @@ impl ConnectOverlay {
         let Some(PickerRow::Offer(offer)) = self.selected_row() else {
             return;
         };
+        if offer
+            .answer
+            .as_ref()
+            .and_then(|a| a.pause_reason())
+            .is_some()
+        {
+            return;
+        }
         let offer = offer.clone();
         self.state = ConnectOverlayState::Accepting(Accepting::of(offer, self.selected()));
     }

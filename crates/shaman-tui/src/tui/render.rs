@@ -1339,7 +1339,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         ));
         lines.extend(wrapped_lines(
             &format!(
-                "{} · {}",
+                "Operate · routine ceiling · {} · {}",
                 review.proposed_read_access, review.other_sharing_line
             ),
             content_width,
@@ -1637,6 +1637,15 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         selected_row,
         overlay.offer_to_withdraw().is_some(),
     ) {
+        (true, Some(PickerRow::Offer(offer)), _)
+            if offer
+                .answer
+                .as_ref()
+                .and_then(|a| a.pause_reason())
+                .is_some() =>
+        {
+            "x end offer and keep original access · any other key cancels"
+        }
         (true, Some(PickerRow::Offer(_)), _) => "x confirm declining · any other key cancels",
         (true, Some(PickerRow::Remote(remote)), _)
             if overlay.offers().made_to(&remote.name).is_some() =>
@@ -1644,6 +1653,15 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "x confirm removal, which ends the offer too · any other key cancels"
         }
         (true, _, _) => "x confirm removal · any other key cancels",
+        (false, Some(PickerRow::Offer(offer)), _)
+            if offer
+                .answer
+                .as_ref()
+                .and_then(|a| a.pause_reason())
+                .is_some() =>
+        {
+            "↑↓ choose · x cancel acceptance · Esc close"
+        }
         (false, Some(PickerRow::Offer(_)), _) => {
             "↑↓ choose · Enter name & accept · x decline · Esc close"
         }
@@ -1728,7 +1746,13 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     if let Some(rows) = overlay.picker_rows() {
         remote_rows.extend(rows.offers().map(|(index, offer)| {
             let selected = index == overlay.selected();
-            let answered = offer.answer.as_ref().map_or("", |_| " · waiting on it");
+            let answered = offer.answer.as_ref().map_or("", |a| {
+                if a.pause_reason().is_some() {
+                    " · paused"
+                } else {
+                    " · waiting on it"
+                }
+            });
             Line::styled(
                 format!(
                     "{}{}{answered}",

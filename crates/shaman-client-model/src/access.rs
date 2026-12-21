@@ -148,6 +148,7 @@ pub enum OfferRoute {
 pub enum PendingOffer {
     Held,
     Accepted,
+    Paused(&'static str),
     Made,
     Withdrawing,
 }
@@ -155,6 +156,7 @@ pub enum PendingOffer {
 impl PendingOffer {
     pub fn summary(self) -> &'static str {
         match self {
+            Self::Paused(_) => "Pairing back paused",
             Self::Held => "Offer pending · no access",
             Self::Accepted => "Pairing back pending · no access",
             Self::Made => "Offer sent · no access",
@@ -164,6 +166,15 @@ impl PendingOffer {
 
     pub fn guidance(self, route: OfferRoute) -> String {
         let action = match self {
+            Self::Paused(reason) => {
+                return format!(
+                    "{reason} Cancel acceptance in {}.",
+                    match route {
+                        OfferRoute::Terminal => "/connect",
+                        OfferRoute::Desktop => "/connect in the TUI",
+                    }
+                );
+            }
             Self::Held => "Answer",
             Self::Made => "Withdraw",
             Self::Accepted | Self::Withdrawing => "Check progress",
@@ -176,8 +187,8 @@ impl PendingOffer {
     }
 
     fn held(offer: &shaman_protocol::HeldOffer) -> Self {
-        if offer.answer.is_some() {
-            Self::Accepted
+        if let Some(answer) = &offer.answer {
+            answer.pause_reason().map_or(Self::Accepted, Self::Paused)
         } else {
             Self::Held
         }

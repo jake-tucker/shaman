@@ -936,3 +936,38 @@ fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
     assert!(!legacy_text.to_ascii_lowercase().contains("version"));
     assert!(!legacy_text.to_ascii_lowercase().contains("floor"));
 }
+
+#[test]
+fn paused_reverse_offer_is_visible_and_cancellable_without_accepting_again() {
+    let mut app = super::support::access_application();
+    offers(
+        &mut app,
+        vec![held(
+            "desk",
+            Some(OfferAcceptance {
+                name: "desk".into(),
+                network_sharing: None,
+                held_up: Some(OfferHeldUp::RedemptionFailed {
+                    why: RedemptionFailure::OutcomeUnknown,
+                }),
+            }),
+        )],
+        Vec::new(),
+    );
+    connect(&mut app, Vec::new());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let shown = prose(&app);
+    assert!(
+        shown.contains("Check pairing first") && shown.contains("x cancel acceptance"),
+        "{shown}"
+    );
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(
+        press(&mut app, KeyCode::Char('x')),
+        ApplicationTransition::AnswerOffer {
+            id: OFFER,
+            answer: AnswerOfferRequest::Decline
+        }
+    );
+}

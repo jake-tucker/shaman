@@ -1176,7 +1176,7 @@ async fn a_delivery_whose_answer_was_lost_is_settled_by_the_next_telling_with_on
     let (workstation, laptop) = offered_directly("answer-lost").await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = laptop.invite(vec![laptop.way()]).await;
+    let invite = super::pair_back_faults::reverse_invite(&laptop, laptop.serving_address()).await;
 
     // The workstation is sent what the laptop's Server would send, and redeems
     // it, while the laptop's Server has no idea: as if the answer never came.

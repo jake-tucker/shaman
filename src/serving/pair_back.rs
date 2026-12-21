@@ -151,6 +151,8 @@ pub(super) struct StoredHeldOffer {
     /// When this Server took it, by its own clock.
     made_at: SessionTimestamp,
     standing: Standing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved: Option<crate::protocol::StatedGrant>,
     notice: Notice,
     /// Independently reviewed reverse network choices when offered by a
     /// supporting peer (`None` for legacy/unreviewed offers, which start
@@ -170,6 +172,10 @@ enum Standing {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_sharing: Option<bool>,
+    },
+    Paused {
+        name: String,
+        reason: OfferHeldUp,
     },
     /// That, with a redemption under way as this was last stored: one found so
     /// as the Server starts was caught midway by its stopping. Only what makes
@@ -203,6 +209,7 @@ impl StoredHeldOffer {
             id,
             made_at: SessionTimestamp::now(),
             standing: Standing::Waiting,
+            approved: None,
             notice: Notice::Untold,
             reviewed: None,
         }
@@ -219,6 +226,7 @@ impl StoredHeldOffer {
             id,
             made_at: SessionTimestamp::now(),
             standing: Standing::Waiting,
+            approved: None,
             notice: Notice::Untold,
             reviewed: Some(ReviewedPairBackOffer {
                 proposed_network_read,
@@ -231,7 +239,10 @@ impl StoredHeldOffer {
     fn told(&self) -> ToldOffer {
         ToldOffer {
             id: self.id,
-            accepted: !matches!(self.standing, Standing::Waiting),
+            accepted: matches!(
+                self.standing,
+                Standing::Accepted { .. } | Standing::Redeeming { .. }
+            ),
         }
     }
 }
@@ -591,6 +602,11 @@ impl PairBack {
                 let offer = peer.offer.as_ref()?;
                 let answer = match &offer.standing {
                     Standing::Waiting => None,
+                    Standing::Paused { name, reason } => Some(OfferAcceptance {
+                        name: name.clone(),
+                        held_up: Some(reason.clone()),
+                        network_sharing: None,
+                    }),
                     Standing::Accepted {
                         name,
                         network_sharing,
@@ -683,7 +699,7 @@ impl PairBack {
             id: Uuid::new_v4(),
             made_at: SessionTimestamp::now(),
             withdrawn: false,
-            grant: None,
+            grant: Some(crate::protocol::pair_back_terms(false).into()),
             network_sharing: None,
             reviewed: false,
         })
@@ -1152,28 +1168,34 @@ impl PairBack {
         let Some(made_offer) = standing_offer() else {
             return Err(offer_not_found());
         };
-        let (grant, sharing) = if made_offer.reviewed {
-            let grant = made_offer
-                .grant
-                .as_ref()
-                .and_then(|g| g.grant())
-                .unwrap_or_else(|| crate::protocol::PeerGrantPreset::Operate.grant());
-            (
-                grant,
-                InviteSharingPolicy {
-                    reviewed: true,
-                    local_share: Some(made_offer.network_sharing.unwrap_or(true)),
-                    network_sharing_explicit: true,
-                    network_read_explicit: true,
-                },
+        let invalid = || {
+            PairingFailure::new(
+                SessionErrorCode::PairBackNotOfferable,
+                "Reverse permissions need review. Use a fresh ordinary invite.",
             )
+        };
+        let grant = match &made_offer.grant {
+            None if !made_offer.reviewed => crate::protocol::pair_back_terms(false),
+            Some(terms) => {
+                let grant = terms.grant().ok_or_else(invalid)?;
+                if &crate::protocol::StatedGrant::from(grant.clone()) != terms
+                    || (!made_offer.reviewed && grant != crate::protocol::pair_back_terms(false))
+                {
+                    return Err(invalid());
+                }
+                grant
+            }
+            None => return Err(invalid()),
+        };
+        let sharing = if made_offer.reviewed {
+            InviteSharingPolicy {
+                reviewed: true,
+                local_share: Some(made_offer.network_sharing.ok_or_else(invalid)?),
+                network_sharing_explicit: true,
+                network_read_explicit: true,
+            }
         } else {
-            // Unreviewed or legacy pair-back offer stays private even after
-            // both endpoints upgrade (#1274, #1290, #1292).
-            (
-                crate::protocol::PeerGrantPreset::Operate.unreviewed_grant(),
-                InviteSharingPolicy::default(),
-            )
+            InviteSharingPolicy::default()
         };
         {
             let mut invites = self
@@ -1417,10 +1439,21 @@ impl PairBack {
                 let offer = offer.as_mut()?;
                 // The Remote coming of a redemption goes by the name it began
                 // under, and is known by it should this Server stop midway.
-                if matches!(offer.standing, Standing::Redeeming { .. }) {
+                if matches!(
+                    offer.standing,
+                    Standing::Redeeming { .. } | Standing::Paused { .. }
+                ) {
                     return None;
                 }
                 let network_sharing = offer.reviewed.and(accepted_network_sharing);
+                if offer.standing == Standing::Waiting {
+                    offer.approved = Some(
+                        crate::protocol::pair_back_terms(
+                            offer.reviewed.is_some_and(|r| r.proposed_network_read),
+                        )
+                        .into(),
+                    );
+                }
                 offer.standing = Standing::Accepted {
                     name,
                     network_sharing,
@@ -1503,7 +1536,7 @@ impl PairBack {
                 }
             }
             OfferWord::CannotOffer { why, .. } => {
-                if offer.standing == Standing::Waiting {
+                if !offer.told().accepted {
                     return OfferAnswer::NotAccepted;
                 }
                 if !self.may_say_why(id) {
@@ -1513,7 +1546,7 @@ impl PairBack {
                 OfferAnswer::Noted
             }
             OfferWord::Invite { invite, .. } => {
-                if offer.standing == Standing::Waiting {
+                if !offer.told().accepted {
                     return OfferAnswer::NotAccepted;
                 }
                 // Run apart from what asked, so the Peer hanging up does not
@@ -1562,13 +1595,14 @@ impl PairBack {
             let name = name.clone();
             let network_sharing = *network_sharing;
             let peer_network_sharing = offer.reviewed.map(|r| r.peer_network_sharing);
+            let approved = offer.approved.clone()?;
             offer.standing = Standing::Redeeming {
                 name: name.clone(),
                 network_sharing,
             };
-            Some((name, network_sharing, peer_network_sharing))
+            Some((name, network_sharing, peer_network_sharing, approved))
         });
-        let (name, accepted_network_sharing, peer_network_sharing) = match begun {
+        let (name, accepted_network_sharing, peer_network_sharing, approved) = match begun {
             Ok(Some(Some(accepted))) => accepted,
             Ok(Some(None)) => return OfferAnswer::Busy,
             Ok(None) => return OfferAnswer::Gone,
@@ -1597,31 +1631,52 @@ impl PairBack {
                     acked_serving_share: peer_network_sharing,
                     ..Default::default()
                 },
+                approved,
             ),
         )
         .await;
         let failure = match redeemed {
-            Ok(Ok(remote)) => return self.redeemed_for_offer(redeemer, id, &remote, pin).await,
-            Ok(Err(failure)) => redemption_failure_of(&failure),
-            Err(_) => {
-                // Given up midway, where it may have left its Remote to commit.
-                if redeemer
-                    .stored_remote(&name)
-                    .is_ok_and(|stored| stored.server_pin == pin)
+            Ok(Ok(remote)) => {
+                self.settle_held(redeemer, id, None);
+                return if redeemer
+                    .committed_remotes()
+                    .iter()
+                    .any(|r| r.edit_revision == remote.edit_revision)
                 {
-                    let _ = redeemer.delete_remote(&name);
-                }
-                RedemptionFailure::TimedOut
+                    OfferAnswer::Formed
+                } else {
+                    OfferAnswer::Gone
+                };
             }
+            Ok(Err(error)) if error.code == SessionErrorCode::PairBackNotOfferable => {
+                self.settle_held(
+                    redeemer,
+                    id,
+                    Some(&Standing::Paused {
+                        name,
+                        reason: OfferHeldUp::TermsChanged,
+                    }),
+                );
+                return OfferAnswer::NotFormed;
+            }
+            Ok(Err(failure)) => redemption_failure_of(&failure),
+            Err(_) => RedemptionFailure::TimedOut,
         };
-        self.settle_held(
-            redeemer,
-            id,
-            Some(&Standing::Accepted {
+        if redeemer.holds_remote_of(pin) {
+            self.settle_held(redeemer, id, None);
+            return OfferAnswer::Formed;
+        }
+        let next = match failure {
+            RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut => Standing::Paused {
+                name,
+                reason: OfferHeldUp::RedemptionFailed { why: failure },
+            },
+            _ => Standing::Accepted {
                 name,
                 network_sharing: accepted_network_sharing,
-            }),
-        );
+            },
+        };
+        self.settle_held(redeemer, id, Some(&next));
         self.not_redeemed(redeemer, id, failure)
     }
 
@@ -1630,8 +1685,8 @@ impl PairBack {
     /// no write would take leaves nothing waiting on a redemption long over, and
     /// the next write of the Peers stores it with them. Answers whether the offer
     /// stood. Should the Server stop before that write, what it left stored says a
-    /// redemption was caught midway, which it takes back as it starts: a Remote
-    /// formed so is formed again, or ends as the Peer next says.
+    /// redemption was caught midway. Startup checks for a committed remote
+    /// before pausing any unresolved offer.
     fn settle_held(&self, redeemer: &Redeemer, id: Uuid, standing: Option<&Standing>) -> bool {
         let settle = |offer: &mut Option<StoredHeldOffer>| match (standing, offer.as_mut()) {
             (Some(standing), Some(offer)) => offer.standing = standing.clone(),
@@ -1664,48 +1719,6 @@ impl PairBack {
         self.came_to_nothing(id);
         self.note_held_up(redeemer, id, OfferHeldUp::RedemptionFailed { why });
         OfferAnswer::NotFormed
-    }
-
-    /// The Remote `remote` stands by redeeming what was sent for the offer `id`,
-    /// which ends with it. Where the offer went meanwhile, declined or its Peer
-    /// gone, the Remote goes too. The Peer is told so only where nothing else
-    /// here rests on what it holds for this key: a Remote of that key paired by
-    /// hand meanwhile reaches it by that very Peer.
-    async fn redeemed_for_offer(
-        &self,
-        redeemer: &Redeemer,
-        id: Uuid,
-        remote: &Remote,
-        pin: Fingerprint,
-    ) -> OfferAnswer {
-        // A manual pairing may have overtaken this redemption even under
-        // the very same name. Its record must never be taken back here.
-        if !redeemer
-            .committed_remotes()
-            .iter()
-            .any(|r| r.edit_revision == remote.edit_revision)
-        {
-            return OfferAnswer::Gone;
-        }
-        if self.settle_held(redeemer, id, None) {
-            return OfferAnswer::Formed;
-        }
-        let another_stands = redeemer
-            .records()
-            .iter()
-            .any(|stored| stored.server_pin == pin && stored.remote.name != remote.name);
-        let taken_back = if another_stands {
-            redeemer.delete_remote(&remote.name)
-        } else {
-            redeemer.remove_remote(&remote.name).await.map(|_| ())
-        };
-        if let Err(error) = taken_back {
-            tracing::warn!(
-                "could not take back a Pairing no longer wanted: {}",
-                error.message
-            );
-        }
-        OfferAnswer::Gone
     }
 }
 
@@ -1804,7 +1817,7 @@ pub(super) async fn take_offer_word(
     .into_response()
 }
 
-pub(super) fn take_back_redemptions_caught_midway(
+pub(super) fn recover_offers(
     data_dir: &std::path::Path,
     peers: &mut [StoredPeer],
     redeemer: &Redeemer,
@@ -1814,20 +1827,25 @@ pub(super) fn take_back_redemptions_caught_midway(
         let Some(offer) = peer.offer.as_mut() else {
             continue;
         };
-        let Standing::Redeeming {
-            name,
-            network_sharing,
-        } = &offer.standing
-        else {
-            continue;
-        };
-        let name = name.clone();
-        let network_sharing = *network_sharing;
-        redeemer.take_back(peer.pin, &name)?;
-        offer.standing = Standing::Accepted {
-            name,
-            network_sharing,
-        };
+        if redeemer.holds_remote_of(peer.pin) {
+            peer.offer = None;
+        } else {
+            match &offer.standing {
+                Standing::Redeeming { name, .. } => {
+                    offer.standing = Standing::Paused {
+                        name: name.clone(),
+                        reason: OfferHeldUp::RedemptionFailed {
+                            why: RedemptionFailure::OutcomeUnknown,
+                        },
+                    };
+                }
+                Standing::Accepted { .. } if offer.approved.is_none() => {
+                    offer.standing = Standing::Waiting;
+                    offer.notice = Notice::Untold;
+                }
+                _ => continue,
+            }
+        }
         changed_peers = true;
     }
     if changed_peers {
@@ -2394,10 +2412,73 @@ mod tests {
         a.shutdown().await;
     }
 
-    /// A Server stopped with a redemption under way starts with it taken back,
-    /// holding the offer accepted, so the next Invite forms one Pairing.
     #[tokio::test]
-    async fn a_redemption_a_crash_caught_midway_is_taken_back_as_the_server_starts() {
+    async fn upgrade_preserves_waiting_requires_review_and_never_replays_interrupted_offers() {
+        for (standing, paused) in [
+            (serde_json::json!("waiting"), false),
+            (serde_json::json!({"accepted":{"name":"desk"}}), false),
+            (serde_json::json!({"redeeming":{"name":"desk"}}), true),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let id = Uuid::new_v4();
+            let pin = Fingerprint::from_bytes([0xaa; 32]);
+            let file = data.path().join(PEERS_FILE);
+            let notice = if standing == "waiting" {
+                "untold"
+            } else {
+                "passed"
+            };
+            let fixture = serde_json::json!([{"id":pin.to_hex(),"pin":pin.to_hex(),"name":"desk",
+                "offer":{"id":id,"made_at":0,"standing":standing,"notice":notice}}]);
+            std::fs::write(&file, fixture.to_string()).unwrap();
+            for _ in 0..2 {
+                let started = server(&data);
+                let offers = started.offers().borrow().clone();
+                assert_eq!(offers.held[0].id, id);
+                assert_eq!(offers.held[0].notice, !paused);
+                assert_eq!(
+                    offers.held[0]
+                        .answer
+                        .as_ref()
+                        .and_then(|a| a.pause_reason())
+                        .is_some(),
+                    paused
+                );
+                assert!(!started.pair_back.told_offer(pin).unwrap().accepted);
+                started.shutdown().await;
+            }
+            let started = server(&data);
+            let accepted = started.answer_offer(
+                id,
+                AnswerOfferRequest::Accept {
+                    name: "desk".into(),
+                    network_sharing: None,
+                },
+            );
+            assert_eq!(accepted.is_err(), paused);
+            started.shutdown().await;
+            let reopened = server(&data);
+            assert_eq!(
+                reopened.pair_back.told_offer(pin).unwrap().accepted,
+                !paused
+            );
+            if !paused {
+                let stored = super::super::read_peers(&file).unwrap();
+                assert_eq!(
+                    stored[0].offer.as_ref().unwrap().approved,
+                    Some(
+                        crate::protocol::PeerGrantPreset::Operate
+                            .unreviewed_grant()
+                            .into()
+                    )
+                );
+            }
+            reopened.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_committed_reverse_remote_survives_interrupted_offer_cleanup() {
         let data = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
         let pin_a = Fingerprint::from_bytes([0xaa; 32]).to_hex();
@@ -2441,23 +2522,11 @@ mod tests {
                 .iter()
                 .map(|remote| remote.name.clone())
                 .collect::<Vec<_>>(),
-            ["other"],
-            "what it left is gone, and nothing else"
+            ["a", "other"],
+            "both committed relationships survive"
         );
         let offers = started.offers().borrow().clone();
-        assert_eq!(offers.held.len(), 1);
-        assert_eq!(offers.held[0].answer.as_ref().unwrap().name, "a");
-        assert!(
-            !std::fs::read_to_string(data.path().join(PEERS_FILE))
-                .unwrap()
-                .contains("redeeming"),
-            "nor is it taken back twice"
-        );
-        assert!(
-            !std::fs::read_to_string(data.path().join("remotes.json"))
-                .unwrap()
-                .contains("abcdef"),
-        );
+        assert!(offers.held.is_empty());
     }
 
     #[test]
@@ -2638,7 +2707,7 @@ mod tests {
     /// A Server restarted after stopping mid-Commit discards every provisional
     /// uncommitted remote and any provisional pair-back offer attached to it,
     /// while preserving previously committed pairings and resetting any
-    /// `Standing::Redeeming` held offer back to `Accepted`.
+    /// interrupted redemption into a durable pause.
     #[tokio::test]
     async fn server_restart_discards_provisional_remote_and_pair_back_offer_preserving_previous() {
         let data = tempfile::tempdir().unwrap();
@@ -2725,7 +2794,7 @@ mod tests {
         assert_eq!(
             offers.held[0].answer.as_ref().unwrap().name,
             "pair-back-a",
-            "held pair-back offer reverts from Redeeming to Accepted"
+            "interrupted offer keeps the reviewed name"
         );
         assert_eq!(offers.made.len(), 1);
         assert_eq!(
@@ -2924,8 +2993,7 @@ mod tests {
 
     /// A lost Commit reply during bound pair-back redemption records
     /// `RedemptionFailure::OutcomeUnknown` (never `Refused`), submits Commit
-    /// once across all ways, and reverts the offer from `Redeeming` back to
-    /// `Accepted` so a fresh bound invite can complete it.
+    /// once across all ways, then pauses the offer across restarts.
     #[tokio::test]
     async fn pair_back_lost_commit_reply_reports_outcome_unknown_not_refused() {
         assert_eq!(
@@ -2949,6 +3017,7 @@ mod tests {
                     offer: Some(StoredHeldOffer {
                         id: offer_id,
                         made_at: SessionTimestamp::now(),
+                        approved: Some(crate::protocol::PeerGrantPreset::Full.grant().into()),
                         standing: Standing::Accepted {
                             name: "peer-a".to_owned(),
                             network_sharing: None,
@@ -3005,6 +3074,18 @@ mod tests {
             "lost Commit reply must surface OutcomeUnknown, not Refused"
         );
         b.shutdown().await;
+        let restarted = server(&b_data);
+        assert!(!restarted.pair_back.told_offer(pin_a).unwrap().accepted);
+        assert!(
+            restarted.offers().borrow().held[0]
+                .answer
+                .as_ref()
+                .unwrap()
+                .pause_reason()
+                .is_some()
+        );
+        assert_eq!(peer_a.commits(), 1);
+        restarted.shutdown().await;
     }
 
     /// When a live direct-address scan publishes a new eligible address while

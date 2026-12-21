@@ -1,5 +1,9 @@
 # Offer to pair back by a standing record, and a token bound to one key
 
+_Amended by #1339._ The following replaces the reverse retry and cancellation rules below. Keep unanswered offers and their notice claims. An acceptance without recorded capabilities and a posture ceiling needs fresh review. Save the exact grant on approval and compare it before reverse commit. A mismatch stops delivery until the user pairs with a fresh ordinary invite.
+
+On restart check the full pinned identity against committed remotes. A completed pairing survives late cancellation and ends the pending offer. An interrupted redemption without that evidence, a timeout or a lost commit reply leaves a durable pause. Tell the offering peer that the offer is unaccepted so it sends no more invites. The user can cancel the acceptance without losing the original direction. If the reverse pairing remains uncertain, require a fresh ordinary invite and review. Ordinary invite recovery stays unchanged.
+
 _Amended by #1318._ When reviewing removal of all inbound access, local clients show which keys have a bound invite outstanding. The server shares only the key fingerprint and a fresh, non-secret issuance identifier so replacing one bound invite with another invalidates the review even at the same count. The token and invite text remain confined to the pairing ceremony. Issuing or retiring a bound invite does not change which ordinary invite stands.
 
 _Under ADR-0115 the binding is to the answering identity's full fingerprint, including both keys of a hybrid._
