@@ -163,9 +163,9 @@ pub(crate) struct Window {
     pub(crate) titled: bool,
     /// The window's asking its Server where its Landing stands, which the model holds.
     pub(crate) resolution: Resolution,
+    pub(crate) exchange_epoch: std::time::Instant,
     /// The wall clock the open Session's own moments are read against: how long the work its Working Indicator
     /// stands for has been under way.
-    pub(crate) exchange_epoch: std::time::Instant,
     pub(crate) session_clock: SessionClock,
     /// How long the Working Indicator last said its work had been under way, so the window is drawn again as that
     /// moves and not otherwise.

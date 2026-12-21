@@ -698,9 +698,6 @@ pub(super) fn command_for_serve_overlay_event(
     identity: ServeIdentityKeys,
 ) -> Option<CommandId> {
     let key = match event {
-        InputEvent::Paste(text) if mode == ServeInputMode::InteractiveCode => {
-            return Some(CommandId::InsertServeInteractiveText(text));
-        }
         InputEvent::Paste(text) if matches!(mode, ServeInputMode::DirectExtraEntry(_)) => {
             return Some(CommandId::InvokeSemanticText(
                 SemanticCommandId::ServeDirectExtraInsert,
@@ -769,6 +766,9 @@ pub(super) fn command_for_serve_overlay_event(
             _ => None,
         },
         ServeInputMode::InteractiveWaiting => match pressed {
+            (KeyCode::Char('r'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeInteractivePair)
+            }
             (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
             _ => None,
         },
@@ -987,16 +987,12 @@ pub(super) fn command_for_connect_overlay_event(
     editing_invite_name: bool,
 ) -> Option<CommandId> {
     let key = match event {
+        InputEvent::Paste(_) if mode == ConnectInputMode::InteractiveCode => return None,
         InputEvent::Paste(text) if editing_invite_name => {
             return Some(CommandId::InsertConnectText(text));
         }
         InputEvent::Paste(text)
-            if matches!(
-                mode,
-                ConnectInputMode::Invite
-                    | ConnectInputMode::InteractiveCode
-                    | ConnectInputMode::Name
-            ) =>
+            if matches!(mode, ConnectInputMode::Invite | ConnectInputMode::Name) =>
         {
             return Some(CommandId::InsertConnectText(text));
         }
@@ -1081,6 +1077,9 @@ pub(super) fn command_for_connect_overlay_event(
             KeyCode::Char('n'),
             KeyModifiers::CONTROL,
         ) => Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectNext)),
+        (ConnectInputMode::InteractiveWaiting, KeyCode::Char('r'), KeyModifiers::NONE) => {
+            Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectConfirm))
+        }
         (ConnectInputMode::Invite, KeyCode::Tab, KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectFocusNext),
         ),

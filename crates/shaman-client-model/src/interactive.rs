@@ -5,6 +5,11 @@ use shaman_protocol::{Way, interactive_pairing::*};
 use std::time::Instant;
 use uuid::Uuid;
 
+const FIRST_STEP: &str =
+    "Receiving invite · Step 1 of 2. Enter the first code from the sending machine.";
+const SECOND_STEP: &str = "Receiving invite · Step 2 of 2. Enter this code on the sending machine.";
+pub const FRESH_CODES: &str = "Start again on both machines with new codes.";
+pub const EARLY_EXPIRY: &str = "The invite may expire sooner.";
 pub const UNCERTAIN: &str = "The other machine may have received the invite. Delivery is uncertain. The invite remains usable until redeemed, cancelled, replaced or expired.";
 pub const OFF: &str = "Interactive pairing is off in Experimental settings. You can still copy, scan or paste an invite.";
 pub const BUSY: &str = "Interactive pairing is in progress in another window or terminal.";
@@ -133,7 +138,7 @@ pub enum Side {
 }
 pub struct Attempt {
     pub side: Side,
-    pub seconds: Option<u64>,
+    pub countdown: Option<(u64, Option<&'static str>)>,
     pub id: Uuid,
     pub serial: Option<u64>,
     pub status: String,
@@ -153,7 +158,7 @@ impl Attempt {
         };
         Self {
             id: start.owner(),
-            seconds: None,
+            countdown: None,
             side: match start {
                 Start::Send(r) => Side::Sender(DesktopInteractiveSession::opening(
                     r.owner_id,
@@ -169,6 +174,29 @@ impl Attempt {
                 Start::Receive(request) => Some(request.expected_serving_pin.clone()),
             },
         }
+    }
+    pub fn selected_relay(&self) -> Option<&str> {
+        use DesktopInteractivePhase as D;
+        use LaptopInteractivePhase as L;
+        match &self.side {
+            Side::Sender(x) => match &x.phase {
+                D::Handshaking { selected_relay, .. }
+                | D::ShowingFirstCode { selected_relay, .. } => Some(selected_relay),
+                _ => None,
+            },
+            Side::Receiver(x) => match &x.phase {
+                L::Handshaking { selected_relay, .. }
+                | L::AwaitingFirstCode { selected_relay, .. }
+                | L::ShowingSecondCode { selected_relay, .. } => Some(selected_relay),
+                _ => None,
+            },
+        }
+    }
+    pub fn sent(&self) -> bool {
+        matches!(&self.side,Side::Sender(x) if x.sent())
+    }
+    pub fn can_retry(&self) -> bool {
+        self.ended && !self.sent() && !self.uncertain()
     }
     pub fn deadline(&self) -> Option<Instant> {
         match &self.side {
@@ -232,15 +260,19 @@ impl Attempt {
                         invite,
                         preview,
                         ..
-                    }) if matches!(x.phase, L::ShowingSecondCode {deadline,..} if now<deadline) => {
-                        x.apply_state(
-                            InteractiveLaptopState::Closed {
-                                reason: InteractiveLaptopCloseReason::Delivered,
-                            },
-                            now,
-                        );
-                        self.ended = true;
-                        return Some((invite, preview));
+                    }) => {
+                        let reason = if x.deadline().is_some_and(|deadline| now >= deadline) {
+                            InteractiveLaptopCloseReason::TimedOut
+                        } else if matches!(x.phase, L::ShowingSecondCode { .. }) {
+                            InteractiveLaptopCloseReason::Delivered
+                        } else {
+                            InteractiveLaptopCloseReason::ProtocolError
+                        };
+                        x.apply_state(InteractiveLaptopState::Closed { reason }, now);
+                        if reason == InteractiveLaptopCloseReason::Delivered {
+                            self.ended = true;
+                            return Some((invite, preview));
+                        }
                     }
                     Update::Receiving(state) => x.apply_state(state, now),
                     Update::ReceiverAnswer(answer) => x.apply_submit_answer(answer),
@@ -249,12 +281,16 @@ impl Attempt {
                 }
                 self.ended = !x.is_live();
                 self.status = match &x.phase {
-                    L::AwaitingFirstCode{..} => { "Receiving invite · Step 1 of 2. Enter the first code from the sending machine." },
-                    L::ShowingSecondCode{..} => { "Receiving invite · Step 2 of 2. Enter this code on the sending machine." },
-                    L::Closed{reason:InteractiveLaptopCloseReason::HandshakeFailed,..} => CHECK,
-                    L::Closed{notice,..} => notice,
+                    L::AwaitingFirstCode { .. } => FIRST_STEP,
+                    L::ShowingSecondCode { .. } => SECOND_STEP,
+                    L::Closed {
+                        reason: InteractiveLaptopCloseReason::HandshakeFailed,
+                        ..
+                    } => CHECK,
+                    L::Closed { notice, .. } => notice,
                     _ => return None,
-}.to_owned();
+                }
+                .to_owned();
             }
         }
         None
@@ -369,5 +405,63 @@ mod tests {
         attempt.apply(start.owner(), disconnected(), Instant::now());
         assert!(attempt.ended);
         assert_eq!(attempt.status, CHECK);
+    }
+
+    #[test]
+    fn interactive_delivery_requires_a_live_second_code_before_deadline() {
+        let now = Instant::now();
+        let relay = "https://relay.example".to_owned();
+        for (showing, elapsed) in [(false, 9), (false, 10), (true, 10)] {
+            let id = Uuid::new_v4();
+            let mut a = Attempt::opening(
+                &Start::Receive(StartInteractiveLaptopRequest {
+                    owner_id: id,
+                    expected_serving_pin: "42".repeat(32),
+                    selected_relay: relay.clone(),
+                }),
+                None,
+            );
+            let state = if showing {
+                InteractiveLaptopState::ShowingSecondCode {
+                    role: InteractivePairingRole::LaptopClient,
+                    selected_relay: relay.clone(),
+                    l_to_d_code: RedactedInteractiveCode::new("K7QF-2MXP"),
+                    remaining_ms: 10,
+                }
+            } else {
+                InteractiveLaptopState::AwaitingFirstCode {
+                    role: InteractivePairingRole::LaptopClient,
+                    selected_relay: relay.clone(),
+                    remaining_ms: 10,
+                }
+            };
+            a.apply(id, Update::Receiving(state), now);
+            let result = a.apply(
+                id,
+                Update::Receiving(InteractiveLaptopState::Delivered {
+                    invite: shaman_protocol::InviteText("fixture".into()),
+                    preview: shaman_protocol::InvitePreview {
+                        hostname: "Studio".into(),
+                        fingerprint: "42".repeat(32),
+                        ways: vec![Way::Relay(relay.clone())],
+                        reaches_here: false,
+                    },
+                    selected_relay: relay.clone(),
+                }),
+                now + Duration::from_millis(elapsed),
+            );
+            assert!(result.is_none() && a.ended);
+            let expected = if elapsed == 10 {
+                InteractiveLaptopCloseReason::TimedOut
+            } else {
+                InteractiveLaptopCloseReason::ProtocolError
+            };
+            let Side::Receiver(session) = a.side else {
+                unreachable!()
+            };
+            assert!(
+                matches!(session.phase, LaptopInteractivePhase::Closed { reason, .. } if reason == expected)
+            );
+        }
     }
 }

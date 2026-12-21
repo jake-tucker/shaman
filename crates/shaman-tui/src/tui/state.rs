@@ -2780,7 +2780,7 @@ impl TuiState {
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_) => {
                 self.model.identity_step = Default::default();
                 self.identity_step_notice = None;
-                self.serve_overlay.disconnect();
+                self.serve_overlay.disconnect(self.interactive_now());
                 self.model.close_invite();
                 self.connect_overlay.close(&mut self.model.discovery);
                 self.relay_overlay = Default::default();
@@ -12345,6 +12345,14 @@ impl Application {
                 {
                     return Ok(self.start_interactive_receiver());
                 }
+                if self
+                    .state
+                    .connect_overlay
+                    .interactive_mut()
+                    .is_some_and(|s| s.retry())
+                {
+                    return Ok(self.start_interactive_receiver());
+                }
                 self.expire_exchange();
                 if let Some(session) = self.state.connect_overlay.interactive_mut() {
                     if let Some(code_req) = session.submit_code() {
@@ -13079,17 +13087,25 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ServeInteractivePair => Ok(
-                if self.state.serve_overlay.can_open_interactive(
-                    self.state.settings().interactive_pairing,
-                    self.state.invite_now(),
-                    &self.state.model,
-                ) {
-                    self.start_serve_action(IdentityUse::InteractiveDesktop)
-                } else {
-                    self.use_identity_again(IdentityUse::InteractiveDesktop)
-                },
-            ),
+            SemanticCommandId::ServeInteractivePair => {
+                if let Some(session) = self.state.serve_overlay.interactive() {
+                    if session.is_live() || session.is_uncertain_delivery() || session.sent() {
+                        return Ok(ApplicationTransition::Continue);
+                    }
+                    self.state.serve_overlay.dismiss_interactive();
+                }
+                Ok(
+                    if self.state.serve_overlay.can_open_interactive(
+                        self.state.settings().interactive_pairing,
+                        self.state.invite_now(),
+                        &self.state.model,
+                    ) {
+                        self.start_serve_action(IdentityUse::InteractiveDesktop)
+                    } else {
+                        self.use_identity_again(IdentityUse::InteractiveDesktop)
+                    },
+                )
+            }
             SemanticCommandId::ServeInteractiveReplace => {
                 if self
                     .state
@@ -13108,7 +13124,12 @@ impl Application {
                 if let Some(session) = self.state.serve_overlay.interactive_mut() {
                     if session.is_live() {
                         let owner_id = session.owner_id();
-                        session.interrupt(now,crate::protocol::interactive_pairing::InteractiveDesktopCloseReason::Cancelled);
+                        if session.releasing() {
+                            use crate::protocol::interactive_pairing::InteractiveDesktopCloseReason;
+                            session.interrupt(now, InteractiveDesktopCloseReason::Cancelled);
+                        } else {
+                            self.state.serve_overlay.dismiss_interactive();
+                        }
                         return Ok(ApplicationTransition::CancelInteractiveDesktop { owner_id });
                     }
                     let _ = self.state.serve_overlay.dismiss_interactive();

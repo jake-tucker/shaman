@@ -216,10 +216,7 @@ impl InteractiveDesktopCloseReason {
     /// Non-secret user-facing explanation shown after the display is cleared.
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::Delivered => {
-                "Invite delivered. Confirm on the other machine to finish pairing; delivery alone \
-                 grants no access."
-            }
+            Self::Delivered => "Invite sent. Continue on the other machine.",
             Self::UncertainDelivery => {
                 "Invite delivery is uncertain because transmission may have begun. The original \
                  invite remains valid until spent, replaced, withdrawn, or expired. Replace the \

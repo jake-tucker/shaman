@@ -219,8 +219,8 @@ fn explicit_pairing_leaves_a_configured_relay_without_login_untouched() {
 
 /// Reserve the public address before starting the relay, so the address it
 /// authenticates is also the one both servers actually dial.
-struct DiscoveryRelay {
-    address: String,
+pub(super) struct DiscoveryRelay {
+    pub(super) address: String,
     provider: Arc<shaman_relay::ScriptedProvider>,
     relay: shaman_relay::RunningRelay,
     route: tokio::task::JoinHandle<()>,
@@ -228,7 +228,7 @@ struct DiscoveryRelay {
 }
 
 impl DiscoveryRelay {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         use shaman_relay::{Admission, AdmissionRule, RelayConfig, ScriptedProvider};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -259,7 +259,7 @@ impl DiscoveryRelay {
             _db: db,
         }
     }
-    async fn login(&self, user: &ManagedClient) {
+    pub(super) async fn login(&self, user: &ManagedClient) {
         user.add_relay(&self.address).await.unwrap();
         let login = user.begin_relay_login(&self.address).await.unwrap();
         assert!(self.provider.approve(
@@ -271,7 +271,7 @@ impl DiscoveryRelay {
         ));
         user.follow_relay_login(&self.address).await.unwrap();
     }
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.route.abort();
         self.relay.shutdown().await.unwrap();
     }

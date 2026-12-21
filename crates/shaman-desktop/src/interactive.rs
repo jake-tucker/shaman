@@ -4,11 +4,8 @@ use rune::{El, Tx, text};
 use rune_kit::{Button, Kit};
 use shaman_client_model::{
     commands::SemanticCommandId as Id,
-    interactive::{Attempt, NO_WAITING, Start},
-};
-use shaman_client_model::{
     exchange::*,
-    interactive::{Side, Update},
+    interactive::{Attempt, EARLY_EXPIRY, FRESH_CODES, NO_WAITING, Side, Start, Update},
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::interactive_pairing::*;
@@ -162,7 +159,9 @@ impl Window {
         }
     }
     fn launch_interactive(&mut self, start: Start, serial: Option<u64>) {
-        if self.interactive.is_some() || !self.model.access_reading().ready {
+        if self.interactive.as_ref().is_some_and(|a| !a.can_retry())
+            || !self.model.access_reading().ready
+        {
             return;
         }
         if serial.is_some() {
@@ -189,6 +188,14 @@ impl Window {
             self.interactive = None;
             self.model.review_preview(invite, preview);
             self.present_invite();
+            if matches!(
+                self.model.invite_review(),
+                Some(shaman_client_model::invite::Review::Ready { .. })
+            ) {
+                tx.focus_when_shown(format!("invite-{}-0", Id::ConnectConfirm.as_str()), true);
+            }
+        } else if a.sent() {
+            tx.focus_when_shown("invite-copy", true);
         } else if a.uncertain() {
             tx.focus_when_shown("interactive-replace", true);
         } else if input {
@@ -223,8 +230,17 @@ impl Window {
             self.reply(vec![Ask::Runtime(RuntimeRequest::EndInteractive(id))]);
             return true;
         }
-        tx.wake_after(left.min(Duration::from_secs(1)));
-        a.seconds.replace(left.as_secs()) != Some(left.as_secs())
+        let fraction = left.subsec_nanos();
+        tx.wake_after(if fraction == 0 {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_nanos(u64::from(fraction))
+        });
+        let display = (
+            left.as_secs() + u64::from(fraction != 0),
+            time_warning(left),
+        );
+        a.countdown.replace(display) != Some(display)
     }
     pub(crate) fn end_interactive(&mut self) {
         let now = self.exchange_now();
@@ -245,12 +261,22 @@ impl Window {
         }
     }
     pub(crate) fn reconcile_interactive(&mut self) {
+        // Changing tabs and reconnecting must not dismiss the outcome.
+        // Retire the warning only once fresh standing retires its invite.
+        if let Some(a) = self.interactive.as_ref().filter(|a| a.uncertain()) {
+            if self.model.access_reading().ready
+                && self
+                    .model
+                    .private_invite(self.invite_now())
+                    .is_none_or(|i| Some(i.serial) != a.serial)
+            {
+                self.interactive = None;
+            }
+            return;
+        }
         if let Some(a) = &self.interactive
-            // A reconnect hides the private invite until standing is fresh.
-            // Preserve the code-free warning through that gap.
-            && (!a.uncertain() || self.model.access_reading().ready)
             && (!self.model.access_reading().ready
-                || (!a.uncertain() && !self.model.settings().interactive_pairing)
+                || !self.model.settings().interactive_pairing
                 || match a.serial {
                     Some(serial) => {
                         !self.settings.is_open()
@@ -314,9 +340,63 @@ pub(crate) fn controls(w: &Window, kit: &Kit, mut body: El, serial: Option<u64>)
                 .as_deref()
                 .is_some_and(|pin| w.model.discovery.waiting_relays(pin).len() > 1);
         body = body.child(note(kit, &a.status));
-        if a.deadline().is_some() {
+        if a.uncertain() {
+            return body;
+        }
+        if let Some(relay) = a.selected_relay() {
+            let label = format!("Relay: {relay}");
             body = body.child(
-                text("The invite may expire sooner.")
+                text(label.clone())
+                    .key("interactive-relay")
+                    .role("text")
+                    .label(label)
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_base)
+                    .wrap(),
+            );
+        }
+        if a.can_retry() {
+            let retry = match (&a.side, serial) {
+                (Side::Sender(_), Some(serial)) => {
+                    Some(("Start new attempt", Action::Send(serial)))
+                }
+                (Side::Receiver(x), None) => a
+                    .target
+                    .as_ref()
+                    .zip(x.available_relays.get(x.selected_relay_index))
+                    .map(|(pin, relay)| {
+                        (
+                            "Try again",
+                            Action::Receive {
+                                pin: pin.clone(),
+                                relay: relay.clone(),
+                            },
+                        )
+                    }),
+                _ => None,
+            };
+            if let Some((label, action)) = retry {
+                body = body
+                    .child(
+                        text(FRESH_CODES)
+                            .key("interactive-fresh")
+                            .role("text")
+                            .font(kit.ty.ui)
+                            .color(kit.c.text_base)
+                            .wrap(),
+                    )
+                    .child(button(
+                        kit,
+                        sending,
+                        "interactive-retry".into(),
+                        label.into(),
+                        action,
+                    ));
+            }
+        }
+        if !sending && a.deadline().is_some() {
+            body = body.child(
+                text(EARLY_EXPIRY)
                     .key("interactive-expiry")
                     .role("text")
                     .font(kit.ty.ui)
@@ -489,9 +569,7 @@ pub(crate) fn controls(w: &Window, kit: &Kit, mut body: El, serial: Option<u64>)
                 "interactive-receive-end"
             }
             .into(),
-            if a.uncertain() {
-                "Keep invite"
-            } else if choose {
+            if choose {
                 "Choose another relay"
             } else if a.ended {
                 "Back"
@@ -549,4 +627,14 @@ pub(crate) fn controls(w: &Window, kit: &Kit, mut body: El, serial: Option<u64>)
         ))
     }
     body
+}
+
+pub(crate) fn keep_invite(kit: &Kit, id: Uuid) -> El {
+    button(
+        kit,
+        true,
+        "interactive-send-end".into(),
+        "Keep invite".into(),
+        Action::End(id),
+    )
 }

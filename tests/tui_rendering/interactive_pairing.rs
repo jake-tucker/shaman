@@ -193,6 +193,9 @@ fn serve_interactive_pairing_guides_desktop_screen_keeps_malformed_local_and_cle
     assert!(!screen.to_lowercase().contains("approve"), "{screen}");
     assert!(!screen.to_lowercase().contains("codes match"), "{screen}");
 
+    app.handle_terminal_event(InputEvent::Paste("WXYZ2345".into()))
+        .unwrap();
+    assert!(!shown(&app).contains("WXYZ2345"));
     // Advance 10s and submit malformed look-alike: stays local, never echoes, never extends countdown!
     app.set_interactive_now_for_tests(now + Duration::from_secs(10));
     type_terminal_text(&mut app, "07QF-2MXP");
@@ -238,6 +241,17 @@ fn serve_interactive_pairing_guides_desktop_screen_keeps_malformed_local_and_cle
         "stale verification code must never stay displayed: {after_wrong}"
     );
     assert!(after_wrong.contains("did not match"), "{after_wrong}");
+    assert!(after_wrong.contains("Start new attempt"));
+    let ApplicationTransition::OpenInteractiveDesktop(next) = press(&mut app, KeyCode::Char('r'))
+    else {
+        panic!("start again")
+    };
+    assert_ne!(next.owner_id, owner_id);
+    assert!(matches!(
+        press(&mut app, KeyCode::Esc),
+        ApplicationTransition::CancelInteractiveDesktop { .. }
+    ));
+    assert!(shown(&app).contains("q QR code"));
 }
 
 #[test]
@@ -265,6 +279,11 @@ fn serve_uncertain_delivery_explains_and_offers_replacement_review() {
     })
     .unwrap();
 
+    type_terminal_text(&mut app, "WXYZ2345");
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::SubmitInteractiveDesktopCode(_)
+    ));
     // Cancel racing release -> UncertainDelivery!
     let ApplicationTransition::CancelInteractiveDesktop {
         owner_id: cancelled,
@@ -429,11 +448,15 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
         "{step1}"
     );
     assert!(step1.contains(RELAY_B), "{step1}");
+    assert!(step1.contains("The invite may expire sooner."));
     assert!(step1.contains("02:00"), "{step1}");
     assert!(step1.contains("Step 1 of 2"), "{step1}");
     assert!(!step1.contains(HOSTILE_PEER_NAME), "{step1}");
     assert!(!step1.contains("WXYZ-2345"), "{step1}");
 
+    app.handle_terminal_event(InputEvent::Paste("WXYZ2345".into()))
+        .unwrap();
+    assert!(!shown(&app).contains("WXYZ2345"));
     // Malformed entry stays local without extending countdown.
     app.set_interactive_now_for_tests(now + Duration::from_secs(7));
     type_terminal_text(&mut app, "K7QF");
@@ -475,6 +498,7 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
     })
     .unwrap();
     let step2 = shown(&app);
+    assert!(step2.contains("The invite may expire sooner."));
     assert!(step2.contains("Step 2 of 2"), "{step2}");
     assert!(step2.contains("WXYZ-2345"), "{step2}");
     assert!(!step2.contains(HOSTILE_PEER_NAME), "{step2}");
@@ -558,7 +582,21 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
     else {
         panic!("single relay locks immediately");
     };
-    let owner_id = start_req.owner_id;
+    app.handle_event(ApplicationEvent::InteractiveLaptopUpdated {
+        owner_id: start_req.owner_id,
+        state: InteractiveLaptopState::Closed {
+            reason: InteractiveLaptopCloseReason::WrongCode,
+        },
+    })
+    .unwrap();
+    assert!(shown(&app).contains("Try again"));
+    let ApplicationTransition::StartInteractiveLaptop(retry) = press(&mut app, KeyCode::Char('r'))
+    else {
+        panic!("retry with the same selected relay")
+    };
+    assert_ne!(retry.owner_id, start_req.owner_id);
+    assert_eq!(retry.selected_relay, start_req.selected_relay);
+    let owner_id = retry.owner_id;
     app.handle_event(ApplicationEvent::InteractiveLaptopUpdated {
         owner_id,
         state: InteractiveLaptopState::ShowingSecondCode {

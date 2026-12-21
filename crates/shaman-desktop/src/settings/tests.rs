@@ -8308,6 +8308,14 @@ fn interactive_code_controls_require_explicit_submission_and_clear_on_timeout() 
                 tx.focus_when_shown("interactive-input", true);
             });
             settled(&mut rt);
+            assert_eq!(
+                text_of(&rt, "interactive-relay"),
+                "Relay: https://office.example"
+            );
+            assert_eq!(
+                find(&rt, "interactive-expiry").is_some(),
+                scene.contains("recipient")
+            );
             let input = element(&rt, "interactive-input");
             assert_eq!(input.role, "textbox");
             assert_eq!(
@@ -8348,6 +8356,13 @@ fn interactive_code_controls_require_explicit_submission_and_clear_on_timeout() 
                 find(&rt, "interactive-input").is_none() && find(&rt, "interactive-code").is_none()
             );
             for (ms, warning) in [(60000, "30"), (80000, "10")] {
+                clock.set(crate::testing::NOW + ms - 1);
+                rt.frame(1.1);
+                settled(&mut rt);
+                assert_eq!(
+                    text_of(&rt, "interactive-time"),
+                    if ms == 60000 { "00:31" } else { "00:11" }
+                );
                 clock.set(crate::testing::NOW + ms);
                 rt.frame(1.1);
                 settled(&mut rt);
@@ -8494,6 +8509,118 @@ fn interactive_contact_loss_while_sending_keeps_only_the_warning() {
         "invite-copy",
     ] {
         assert!(find(&rt, key).is_none());
+    }
+}
+
+#[test]
+fn interactive_releasing_retains_warning_across_tabs_and_sent_restores_controls() {
+    let (mut rt, _replies) = attached_window(Platform::Windows);
+    crate::testing::pose(&mut rt, "interactive-submitted");
+    settled(&mut rt);
+    for group in [SettingGroup::General, SettingGroup::RemoteAccess] {
+        rt.update(move |w, tx| w.show_settings_group(group, true, tx));
+        settled(&mut rt);
+        assert_eq!(rt.state.settings.group, group);
+        assert!(rt.state.interactive.as_ref().is_some_and(|a| a.uncertain()));
+    }
+    let order = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|k| {
+            matches!(
+                k.as_str(),
+                "interactive-replace" | "invite-cancel" | "interactive-send-end"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        [
+            "interactive-replace",
+            "invite-cancel",
+            "interactive-send-end"
+        ]
+    );
+    let (mut rt, _replies) = attached_window(Platform::Windows);
+    crate::testing::pose(&mut rt, "interactive-sent");
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, "interactive-send-status"),
+        "Invite sent. Continue on the other machine."
+    );
+    assert!(find(&rt, "invite-copy").is_some());
+    assert!(find(&rt, "interactive-retry").is_none());
+}
+#[test]
+fn interactive_retry_starts_a_fresh_owner_on_the_same_relay() {
+    use shaman_client_model::interactive::{Start, Update};
+    use shaman_protocol::interactive_pairing::*;
+    for sending in [true, false] {
+        let (mut rt, mut replies) = attached_window(Platform::Windows);
+        crate::testing::pose(
+            &mut rt,
+            if sending {
+                "interactive-sending"
+            } else {
+                "interactive-receiving"
+            },
+        );
+        settled(&mut rt);
+        let id = rt.state.interactive.as_ref().unwrap().id;
+        let relay = "https://office.example";
+        let update = if sending {
+            Update::Sending(InteractiveDesktopState::Handshaking {
+                role: InteractivePairingRole::DesktopServer,
+                selected_relay: relay.into(),
+                remaining_ms: 90_000,
+            })
+        } else {
+            Update::Receiving(InteractiveLaptopState::Handshaking {
+                role: InteractivePairingRole::LaptopClient,
+                selected_relay: relay.into(),
+            })
+        };
+        crate::testing::hand(&mut rt, RuntimeEvent::Interactive(id, update));
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "interactive-relay"), format!("Relay: {relay}"));
+        let close = if sending {
+            Update::Sending(InteractiveDesktopState::Closed {
+                reason: InteractiveDesktopCloseReason::WrongCode,
+            })
+        } else {
+            Update::Receiving(InteractiveLaptopState::Closed {
+                reason: InteractiveLaptopCloseReason::WrongCode,
+            })
+        };
+        crate::testing::hand(&mut rt, RuntimeEvent::Interactive(id, close));
+        settled(&mut rt);
+        let retry = element(&rt, "interactive-retry");
+        assert_eq!(retry.role, "button");
+        assert_eq!(
+            retry.label.as_deref(),
+            Some(if sending {
+                "Start new attempt"
+            } else {
+                "Try again"
+            })
+        );
+        if sending {
+            scroll_list_to(&mut rt, "interactive-retry");
+        }
+        press(&mut rt, "interactive-retry");
+        settled(&mut rt);
+        let start = asked(&mut replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::Interactive(start)) => Some(start),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(start.owner(), id);
+        if let Start::Receive(r) = start {
+            assert_eq!(r.selected_relay, relay);
+        }
     }
 }
 

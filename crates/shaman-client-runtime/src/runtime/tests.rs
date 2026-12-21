@@ -626,3 +626,149 @@ async fn interactive_stream_preserves_refusals_eof_and_owned_cancellation() {
     }).await.unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn interactive_verification_checks_ownership_and_preserves_cancel_racing_release() {
+    use crate::RuntimeRequest;
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use shaman_client_model::interactive::{Start, Update};
+    use shaman_protocol::interactive_pairing::*;
+    use tokio::sync::{mpsc, oneshot};
+    use uuid::Uuid;
+
+    async fn next(runtime: &mut Runtime<Nothing>, id: Uuid) -> Update {
+        let arrival = runtime.arrived.recv().await.unwrap();
+        let Some(RuntimeEvent::Interactive(owner, update)) = handed(runtime, arrival) else {
+            panic!("missing answer")
+        };
+        assert_eq!(owner, id);
+        update
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = ManagedClient::reaching(&format!("http://{}", listener.local_addr().unwrap()));
+    let run = local.fed_instance_id();
+    let mut runtime = Runtime::new(
+        local,
+        Nothing,
+        Whereabouts::default(),
+        RuntimeTimings::default(),
+    );
+    runtime.server_run = Some(run);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let verify = post(
+        async move |Json(request): Json<SubmitInteractiveCodeRequest>| {
+            let (answer, wait) = oneshot::channel::<Result<axum::response::Response, StatusCode>>();
+            tx.send((request, answer)).unwrap();
+            wait.await.unwrap()
+        },
+    );
+    let app = Router::new()
+        .route(
+            "/v1/pairing/interactive/desktop",
+            post(async || std::future::pending::<String>().await),
+        )
+        .route(
+            "/v1/pairing/interactive/laptop",
+            post(async || std::future::pending::<String>().await),
+        )
+        .route("/v1/pairing/interactive/desktop/code", verify.clone())
+        .route("/v1/pairing/interactive/laptop/code", verify)
+        .route(
+            "/v1/pairing/interactive/desktop/cancel",
+            post(async || {
+                Json(InteractiveDesktopCancelAnswer::Ok {
+                    outcome: InteractiveDesktopCancelOutcome::UncertainDelivery,
+                })
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let send = |id| {
+        RuntimeRequest::VerifyInteractive(SubmitInteractiveCodeRequest {
+            owner_id: id,
+            code: InteractiveCode::parse("K7QF-2MXP").unwrap(),
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        use axum::response::IntoResponse;
+        for sending in [false, true] {
+            let id = Uuid::new_v4();
+            let relay = "https://relay.example".to_owned();
+            let start = if sending {
+                Start::Send(OpenInteractiveDesktopRequest {
+                    owner_id: id,
+                    invite: shaman_protocol::InviteText("fixture".into()),
+                    offered_relays: vec![relay],
+                })
+            } else {
+                Start::Receive(StartInteractiveLaptopRequest {
+                    owner_id: id,
+                    expected_serving_pin: "42".repeat(32),
+                    selected_relay: relay,
+                })
+            };
+            runtime.runtime(RuntimeRequest::Interactive(start));
+            runtime.runtime(send(Uuid::new_v4()));
+            runtime.runtime(send(id));
+            let (request, answer) = rx.recv().await.unwrap();
+            assert_eq!(request.owner_id, id);
+            assert_eq!(request.code.canonical(), "K7QF2MXP");
+            answer.send(Err(StatusCode::BAD_GATEWAY)).unwrap();
+            let update = next(&mut runtime, id).await;
+            if sending {
+                assert!(matches!(
+                    update,
+                    Update::Sending(InteractiveDesktopState::Closed {
+                        reason: InteractiveDesktopCloseReason::UncertainDelivery
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    update,
+                    Update::Receiving(InteractiveLaptopState::Closed {
+                        reason: InteractiveLaptopCloseReason::Disconnected
+                    })
+                ));
+            }
+            runtime.runtime(send(id));
+            let (request, answer) = rx.recv().await.unwrap();
+            assert_eq!(request.owner_id, id);
+            if sending {
+                runtime.runtime(RuntimeRequest::EndInteractive(id));
+                assert!(matches!(
+                    next(&mut runtime, id).await,
+                    Update::Cancelled(InteractiveDesktopCancelAnswer::Ok {
+                        outcome: InteractiveDesktopCancelOutcome::UncertainDelivery
+                    })
+                ));
+                answer
+                    .send(Ok(Json(InteractiveDesktopSubmitAnswer::Ok {
+                        outcome: InteractiveDesktopSubmitOutcome::Delivered,
+                    })
+                    .into_response()))
+                    .unwrap();
+                assert!(matches!(
+                    next(&mut runtime, id).await,
+                    Update::SenderAnswer(InteractiveDesktopSubmitAnswer::Ok {
+                        outcome: InteractiveDesktopSubmitOutcome::Delivered
+                    })
+                ));
+            } else {
+                answer
+                    .send(Ok(Json(InteractiveLaptopSubmitAnswer::Ok {
+                        outcome: InteractiveLaptopSubmitOutcome::VerifiedRevealSecondCode,
+                    })
+                    .into_response()))
+                    .unwrap();
+                assert!(matches!(
+                    next(&mut runtime, id).await,
+                    Update::ReceiverAnswer(InteractiveLaptopSubmitAnswer::Ok { .. })
+                ));
+            }
+        }
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+    task.abort();
+}

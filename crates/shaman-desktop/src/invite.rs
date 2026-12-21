@@ -315,6 +315,7 @@ fn discovery_body(w: &Window, kit: &Kit, mut body: El, line: impl Fn(String, Str
                     .on_press(move |w: &mut Window| w.model.discovery.select(&pin))
                     .build(kit)
                     .key(key)
+                    .press_on_return()
                     .role("button")
                     .label(label),
             );

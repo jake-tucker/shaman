@@ -322,3 +322,224 @@ fn two_windows_pair_by_ordinary_invites_remove_independently_and_pair_again() {
     first.close();
     second.close();
 }
+
+/// Both management endpoints and the relay are real. Only the person reading
+/// the two screens and typing into the opposite client is simulated.
+#[test]
+fn interactive_terminal_to_desktop_uses_two_servers_and_waits_for_confirmation() {
+    use crate::served::relays::DiscoveryRelay;
+    use shaman::managed_client::ManagedEvent;
+    use shaman::tui::{
+        Application, ApplicationEvent as Event, ApplicationTransition as Transition, CommandId,
+    };
+    use shaman_protocol::{RelayMachinesAnswer, SettingMutation, interactive_pairing::*};
+    fn invoke(app: &mut Application, id: Id) -> Transition {
+        app.handle_event(Event::Command(CommandId::InvokeSemantic(id)))
+            .unwrap()
+    }
+    let rt = runtime();
+    let sender = rt.block_on(TestServer::start("code-sender"));
+    let receiver = rt.block_on(TestServer::start("code-receiver"));
+    let relay = rt.block_on(DiscoveryRelay::start());
+    let address = &relay.address;
+    rt.block_on(async {
+        for server in [&sender, &receiver] {
+            server
+                .user
+                .mutate_setting(SettingMutation::InteractivePairing { value: Some(true) })
+                .await
+                .unwrap();
+            relay.login(&server.user).await;
+        }
+        sender.enable_serving().await;
+        sender
+            .user
+            .set_relay_serve_through(address, true)
+            .await
+            .unwrap();
+    });
+    let mut app = Application::default();
+    app.set_interactive_now_for_tests(Instant::now());
+    let mut client = rt
+        .block_on(ManagedClient::connect(sender.client_config()))
+        .unwrap();
+    let open_sender = async {
+        while !app.client_model().access_reading().ready
+            || !app.client_model().settings().interactive_pairing
+            || app.client_model().access_reading().running != Some(true)
+        {
+            app.handle_event(Event::Managed(client.next().await.unwrap()))
+                .unwrap();
+        }
+        app.handle_event(Event::Managed(ManagedEvent::Relays(
+            client.list_relays().await.unwrap(),
+        )))
+        .unwrap();
+        invoke(&mut app, Id::ServeOpen);
+        let mut start = invoke(&mut app, Id::ServeIssueInvite);
+        if start == Transition::Continue {
+            start = invoke(&mut app, Id::ServeConfirm);
+        }
+        let Transition::BeginServing { request, .. } = start else {
+            panic!("prepare invite")
+        };
+        let preparation = client.prepare_serving().await.unwrap();
+        app.handle_event(Event::ServingPrepared {
+            request,
+            candidates: preparation.addresses,
+            addresses_unavailable: None,
+        })
+        .unwrap();
+        let Transition::IssueInvite { request, issuance } = invoke(&mut app, Id::ServeConfirm)
+        else {
+            panic!("issue invite")
+        };
+        let invite = client.issue_invite(issuance).await.unwrap();
+        let pin = shaman_client_model::invite::decode(&invite.invite.0)
+            .unwrap()
+            .fingerprint;
+        app.handle_event(Event::InviteIssued { request, invite })
+            .unwrap();
+        let Transition::OpenInteractiveDesktop(open) = invoke(&mut app, Id::ServeInteractivePair)
+        else {
+            panic!("start sending")
+        };
+        let owner_id = open.owner_id;
+        let mut stream = client.open_interactive_desktop(open).await.unwrap();
+        let state = stream.next().await.unwrap().unwrap();
+        assert!(matches!(
+            state,
+            InteractiveDesktopState::AwaitingPeer { .. }
+        ));
+        app.handle_event(Event::InteractiveDesktopUpdated { owner_id, state })
+            .unwrap();
+        // Registration can follow the local serving answer.
+        loop {
+            let report = receiver.user.list_relay_machines(address).await.unwrap();
+            if matches!(report.answer,RelayMachinesAnswer::Listed{machines,..} if machines.iter().any(|m|m.fingerprint==pin && m.waiting))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        (stream, owner_id, pin)
+    };
+    let (mut stream, owner_id, pin) = rt.block_on(async {
+        tokio::time::timeout(PROGRESS_DEADLINE, open_sender)
+            .await
+            .expect("sender waiting at the relay")
+    });
+    let (mut window, _holder) = open(&rt, &receiver);
+    command(&mut window, Id::PairOpen);
+    let candidate = format!("candidate-select-{pin}");
+    tab_to(&mut window, &candidate);
+    key(&mut window, Key::Enter);
+    let model = &window.rt.state.model;
+    model.interactive_available().unwrap();
+    assert_eq!(model.discovery.selected_fingerprint(), Some(pin.as_str()));
+    assert_eq!(model.discovery.waiting_relays(&pin), [address.as_str()]);
+    button(
+        &mut window,
+        &format!("interactive-receive-{address}"),
+        &format!("Pair interactively via {address}"),
+    );
+    identity(&mut window);
+    window.until("enter first code", |rt| {
+        find(rt, "interactive-input").filter(|e| e.focused)
+    });
+    let first = rt.block_on(async {
+        tokio::time::timeout(PROGRESS_DEADLINE, async {
+            loop {
+                let state = stream.next().await.unwrap().unwrap();
+                let first = match &state {
+                    InteractiveDesktopState::ShowingFirstCode { d_to_l_code, .. } => {
+                        Some(d_to_l_code.as_str().to_owned())
+                    }
+                    InteractiveDesktopState::Closed { reason } => {
+                        panic!("sender ended: {reason:?}")
+                    }
+                    _ => None,
+                };
+                app.handle_event(Event::InteractiveDesktopUpdated { owner_id, state })
+                    .unwrap();
+                if let Some(first) = first {
+                    break first;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains(&first)
+    );
+    for c in first.chars() {
+        key(&mut window, Key::Text(c.to_string()));
+    }
+    key(&mut window, Key::Enter);
+    let second = window.until("recipient shows second code", |rt| {
+        find(rt, "interactive-code").and_then(|e| e.text)
+    });
+    app.handle_event(Event::Command(CommandId::InsertServeInteractiveText(
+        second,
+    )))
+    .unwrap();
+    let Transition::SubmitInteractiveDesktopCode(request) =
+        invoke(&mut app, Id::VerifyInteractiveCode)
+    else {
+        panic!("verify second code")
+    };
+    let answer = rt
+        .block_on(client.submit_interactive_desktop_code(request))
+        .unwrap();
+    assert!(matches!(
+        answer,
+        InteractiveDesktopSubmitAnswer::Ok {
+            outcome: InteractiveDesktopSubmitOutcome::Delivered
+        }
+    ));
+    app.handle_event(Event::InteractiveDesktopCodeAnswered { owner_id, answer })
+        .unwrap();
+    drop(stream);
+    let unpaired = || {
+        assert!(rt.block_on(sender.user.list_peers()).unwrap().is_empty());
+        assert!(
+            rt.block_on(receiver.user.list_remotes())
+                .unwrap()
+                .is_empty()
+        );
+    };
+    const CONFIRM: &str = "invite-connect.confirm-0";
+    window.until("offline preview", |rt| {
+        find(rt, CONFIRM).filter(|e| e.focused && e.label.as_deref() == Some("Verify machine"))
+    });
+    assert!(find(&window.rt, "invite-pin").is_some());
+    unpaired();
+    button(&mut window, CONFIRM, "Verify machine");
+    identity(&mut window);
+    window.until("verified access", |rt| {
+        assert!(
+            rt.state.model.verification_error().is_none(),
+            "{:?}",
+            rt.state.model.verification_error()
+        );
+        find(rt, "invite-access-3")
+    });
+    unpaired();
+    button(&mut window, CONFIRM, "Pair");
+    identity(&mut window);
+    window.until("confirmed pairing", |rt| find(rt, "invite-result"));
+    assert_eq!(rt.block_on(sender.user.list_peers()).unwrap().len(), 1);
+    assert_eq!(rt.block_on(receiver.user.list_remotes()).unwrap().len(), 1);
+    window.close();
+    rt.block_on(relay.stop());
+}
