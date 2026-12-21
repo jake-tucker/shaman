@@ -1355,9 +1355,9 @@ impl InviteLedger {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
         let serial = since_epoch.max(self.standing.borrow().serial + 1);
-        let private = self.standing.borrow().private.clone();
+        let bound = self.standing.borrow().bound.clone();
         self.standing.send_replace(InviteStanding {
-            private,
+            bound,
             serial,
             state: InviteState::Standing,
             redeemed_by: None,
@@ -1397,7 +1397,7 @@ impl InviteLedger {
 
     fn end(&self, state: InviteState, redeemed_by: Option<Peer>) -> bool {
         self.standing.send_if_modified(|standing| {
-            let news = standing.serial > 0 && standing.state == InviteState::Standing;
+            let news = standing.is_standing();
             if news {
                 standing.state = state;
                 standing.redeemed_by = redeemed_by;
@@ -3125,43 +3125,41 @@ impl ServingController {
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned");
-        let mut withdrawn = Vec::new();
-        let removed = self.change_peers_removing(InvalidationReason::BulkRemoval, |peers| {
-            // Serialize the comparison with both record writers. Persist withdrawals
-            // first so a successful peer removal never leaves an issuing offer.
-            self.redeemer.change_remotes(|remotes| {
-                if let Some(expected) = review {
-                    let listed = peers
-                        .iter()
-                        .map(|p| p.listed(false, false))
-                        .collect::<Vec<_>>();
-                    let offers = self.pair_back.project_offers(peers, remotes);
-                    if remotes.iter().any(|r| r.uncommitted && r.offer.is_some())
-                        || *expected
-                            != crate::protocol::InboundReview::capture(
-                                &listed,
-                                &offers,
-                                &invites.standing.borrow(),
-                            )
-                    {
-                        return Err(PairingFailure::new(
-                            SessionErrorCode::PeerNotFound,
-                            "Access changed. Review it again before removing anything.",
-                        ));
-                    }
-                }
-                for remote in remotes {
-                    if let Some(offer) = &mut remote.offer
-                        && !offer.withdrawn
-                    {
-                        offer.withdrawn = true;
-                        withdrawn.push(offer.id);
-                    }
-                }
-                Ok(())
+        let ((removed, peers_changed), withdrawn) =
+            self.redeemer.withdraw_offers_with(|remotes, stage| {
+                self.peers.change_with_discovery_rotation(
+                    &self.discovery_secret,
+                    self.current_serving_pin(),
+                    InvalidationReason::BulkRemoval,
+                    |peers| {
+                        if let Some(expected) = review {
+                            let listed = peers
+                                .iter()
+                                .map(|p| p.listed(false, false))
+                                .collect::<Vec<_>>();
+                            let offers = self.pair_back.project_offers(peers, remotes);
+                            if remotes.iter().any(|r| r.uncommitted && r.offer.is_some())
+                                || *expected
+                                    != crate::protocol::InboundReview::capture(
+                                        &listed,
+                                        &offers,
+                                        &invites.standing.borrow(),
+                                    )
+                            {
+                                return Err(PairingFailure::new(
+                                    SessionErrorCode::PeerNotFound,
+                                    "Access changed. Review it again before removing anything.",
+                                ));
+                            }
+                        }
+                        stage()?;
+                        Ok(std::mem::take(peers))
+                    },
+                )
             })?;
-            Ok(std::mem::take(peers))
-        })?;
+        if peers_changed && withdrawn.is_empty() {
+            self.pair_back.offers_changed(&self.redeemer);
+        }
         let invite_discarded = self.discard_invites_of(&mut invites);
         drop(invites);
         for id in withdrawn {
@@ -4459,7 +4457,7 @@ impl ServingController {
     /// could still be redeemed.
     fn discard_invites_of(&self, invites: &mut InviteLedger) -> bool {
         invites.issued.clear();
-        invites.standing.send_modify(|s| s.private.clear());
+        invites.standing.send_modify(|s| s.bound.clear());
         invites.ended(InviteState::Discarded)
     }
 
@@ -4710,7 +4708,7 @@ impl ServingController {
         } else {
             invites
                 .standing
-                .send_modify(|s| s.private.retain(|(key, _)| *key != pin.to_hex()));
+                .send_modify(|s| s.bound.retain(|invite| invite.fingerprint != pin.to_hex()));
             invites.notify_changed();
         }
         Ok(EnrollmentOutcome {

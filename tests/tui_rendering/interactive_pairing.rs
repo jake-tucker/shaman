@@ -676,3 +676,55 @@ fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note
         "expected non-serving machine status note to remain visible: {screen}"
     );
 }
+
+#[test]
+fn bulk_removal_in_another_client_clears_interactive_codes_even_after_replacement() {
+    use shaman::protocol::{InviteStanding, InviteState};
+    for replaced in [false, true] {
+        let mut app = super::support::access_application();
+        open_serve_with_relay_invite(&mut app, true);
+        let ApplicationTransition::OpenInteractiveDesktop(request) =
+            press(&mut app, KeyCode::Char('p'))
+        else {
+            panic!("open interactive pairing")
+        };
+        let code = || ApplicationEvent::InteractiveDesktopUpdated {
+            owner_id: request.owner_id,
+            state: InteractiveDesktopState::ShowingFirstCode {
+                role: InteractivePairingRole::DesktopServer,
+                selected_relay: RELAY_A.to_owned(),
+                d_to_l_code: RedactedInteractiveCode::new("K7QF-2MXP"),
+                remaining_ms: 95_000,
+            },
+        };
+        app.handle_event(code()).unwrap();
+        assert!(shown(&app).contains("K7QF-2MXP"));
+        let standing = |state| {
+            ApplicationEvent::Managed(ManagedEvent::InviteStanding(InviteStanding {
+                serial: if replaced { 2 } else { 1 },
+                state,
+                ..Default::default()
+            }))
+        };
+        if replaced {
+            app.handle_event(standing(InviteState::Standing)).unwrap();
+        }
+        app.handle_event(standing(InviteState::Discarded)).unwrap();
+        app.handle_event(code()).unwrap();
+        let screen = shown(&app);
+        for hidden in [
+            "K7QF-2MXP",
+            "Ctrl+C copy invite",
+            "q QR code",
+            "p interactive pairing",
+            "shaman-v2-SYNTHETICTESTINVITE",
+        ] {
+            assert!(!screen.contains(hidden), "{screen}");
+        }
+        let copy = InputEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.take_terminal_event(copy).unwrap().transition,
+            ApplicationTransition::Continue
+        );
+    }
+}

@@ -822,14 +822,14 @@ impl PairBack {
             .expect("Invite ledger lock is not poisoned");
         ledger.issued.retain(keep);
         ledger.standing.send_if_modified(|s| {
-            let before = s.private.len();
-            s.private.retain(|(key, _)| {
+            let before = s.bound.len();
+            s.bound.retain(|invite| {
                 ledger.issued.iter().any(|i| {
-                    i.bound_to.is_some_and(|p| p.to_hex() == *key)
+                    i.bound_to.is_some_and(|p| p.to_hex() == invite.fingerprint)
                         && matches!(i.state, TokenState::Outstanding)
                 })
             });
-            before != s.private.len()
+            before != s.bound.len()
         });
     }
 
@@ -1186,17 +1186,20 @@ impl PairBack {
             }
             let issuance = Uuid::new_v4();
             invites.standing.send_modify(|s| {
-                s.private.retain(|(key, _)| *key != pin.to_hex());
-                s.private.push((pin.to_hex(), issuance));
+                s.bound.retain(|invite| invite.fingerprint != pin.to_hex());
+                s.bound.push(crate::protocol::BoundInvite {
+                    fingerprint: pin.to_hex(),
+                    issuance,
+                });
             });
             let standing = invites.standing.clone();
             let ttl = self.invite_ttl;
             tokio::spawn(async move {
                 tokio::time::sleep(ttl).await;
                 standing.send_if_modified(|s| {
-                    let before = s.private.len();
-                    s.private.retain(|(_, id)| *id != issuance);
-                    before != s.private.len()
+                    let before = s.bound.len();
+                    s.bound.retain(|invite| invite.issuance != issuance);
+                    before != s.bound.len()
                 });
             });
             invites.issued.retain(|issued| issued.bound_to != Some(pin));
@@ -2008,7 +2011,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{}", e.message));
         let current = review(&a);
-        assert_eq!(current.private.len(), 1);
+        assert_eq!(current.bound.len(), 1);
         assert_eq!(current.offers.made.len(), 1);
         let removed = a
             .remove_reviewed_peers(Some(&current))
@@ -2041,6 +2044,47 @@ mod tests {
                 .issue_bound_invite(restarted.redeemer(), pin, id, &[way])
                 .await
                 .is_err()
+        );
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_removal_rolls_back_withdrawal_if_peer_storage_fails() {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [a, b, c] = [&dirs[0], &dirs[1], &dirs[2]].map(server);
+        let way = serving(&a).await;
+        let issued = a
+            .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        b.redeemer()
+            .redeem_invite(redeeming(&issued.invite))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let pin = c.identity_key().fingerprint_pin().await.unwrap();
+        let id = offered_to(&a, pin);
+        a.issue_invite(IssueInviteRequest::offering(vec![way]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let before = review(&a);
+        let file = dirs[0].path().join(super::super::PEERS_FILE);
+        let saved = file.with_extension("saved");
+        std::fs::rename(&file, &saved).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(a.remove_reviewed_peers(Some(&before)).is_err());
+        assert_eq!(review(&a), before);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(saved, file).unwrap();
+        a.shutdown().await;
+        drop(a);
+        let restarted = server(&dirs[0]);
+        assert_eq!(restarted.list_peers().len(), 1);
+        assert!(
+            restarted
+                .redeemer()
+                .offers_made_to(pin)
+                .iter()
+                .any(|o| o.id == id && !o.withdrawn)
         );
         restarted.shutdown().await;
     }
@@ -2200,9 +2244,9 @@ mod tests {
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         let mut after = a.invite_standing().borrow().clone();
-        let private = std::mem::take(&mut after.private);
+        let private = std::mem::take(&mut after.bound);
         assert_eq!(private.len(), 1);
-        assert_eq!(private[0].0, b_pin.to_hex());
+        assert_eq!(private[0].fingerprint, b_pin.to_hex());
         assert_eq!(after, invite_standing, "the public invite is unchanged");
 
         let mut by_earlier = redeeming(&earlier.invite);
@@ -2244,7 +2288,7 @@ mod tests {
         assert_eq!(
             *a.invite_standing().borrow(),
             crate::protocol::InviteStanding {
-                private: vec![],
+                bound: vec![],
                 serial: later.serial,
                 state: crate::protocol::InviteState::Standing,
                 redeemed_by: None,

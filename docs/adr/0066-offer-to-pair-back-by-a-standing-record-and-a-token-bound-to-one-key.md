@@ -1,5 +1,7 @@
 # Offer to pair back by a standing record, and a token bound to one key
 
+_Amended by #1318._ When reviewing removal of all inbound access, local clients show which keys have a bound invite outstanding. The server shares only the key fingerprint and a fresh, non-secret issuance identifier so replacing one bound invite with another invalidates the review even at the same count. The token and invite text remain confined to the pairing ceremony. Issuing or retiring a bound invite does not change which ordinary invite stands.
+
 _Under ADR-0115 the binding is to the answering identity's full fingerprint, including both keys of a hybrid._
 
 _Amended by #1171 (Spec #1168, Phase 1): `A` writes its Remote and offer marked `uncommitted` ahead of Commit so in-flight pair-back tellings from `B` recognize the offer and never falsely withdraw it, while keeping it hidden from users and preserving any replaced Pairing. On Commit failure or uncertainty (lost reply after possible delivery), `A` rolls back the provisional Remote and offer without retrying and requires a fresh invite. On restart, every holder — Server and thin Client alike — discards any remaining `uncommitted` Remote and its provisional offer rather than leaving a phantom half-enrolled Remote on `A`; if `B` already committed, `B`'s stranded offer is visible and removable as below._

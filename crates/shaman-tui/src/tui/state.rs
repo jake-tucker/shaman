@@ -1948,6 +1948,7 @@ impl TuiState {
         if matches!(event, ManagedEvent::Peers(_)) {
             self.serve_overlay.hear_peers(self.model.peers());
         }
+        self.serve_overlay.reconcile_removal(&self.model);
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote

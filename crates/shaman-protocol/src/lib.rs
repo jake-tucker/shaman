@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 173;
+pub const PROTOCOL_VERSION: u32 = 174;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3439,17 +3439,23 @@ pub struct IssuedInvite {
 /// under: as a Client connects, once one has been issued, and as that changes.
 pub const INVITE_STANDING_EVENT: &str = "invite_standing";
 
-/// How the latest Invite this Server issued to be shown stands, so a Client
-/// showing an earlier one or this one knows it can no longer be redeemed, by
-/// whichever surface it came to that. It says nothing of an Invite bound to one
-/// key, which is shown nowhere and stands outside superseding (ADR-0066), and
-/// holds no token and no code.
+/// Non-secret local metadata for reviewing the removal of a bound invite.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BoundInvite {
+    pub fingerprint: String,
+    pub issuance: uuid::Uuid,
+}
+
+/// How the latest ordinary invite stands, plus the bound invites affected by
+/// bulk removal (ADR-0066). Bound invites never supersede the ordinary invite.
+/// No token or code is included.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InviteStanding {
     /// Bound key and public issuance identifier, never the redemption secret.
     #[serde(default)]
-    pub private: Vec<(String, uuid::Uuid)>,
+    pub bound: Vec<BoundInvite>,
     /// The Invite this says of; `0` before any was issued. A later one than a
     /// Client is showing has replaced the one it shows.
     pub serial: u64,
@@ -3458,6 +3464,12 @@ pub struct InviteStanding {
     /// surface showing it says who paired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redeemed_by: Option<Peer>,
+}
+
+impl InviteStanding {
+    pub fn is_standing(&self) -> bool {
+        self.serial != 0 && self.state == InviteState::Standing
+    }
 }
 
 /// Where the latest Invite has got to.

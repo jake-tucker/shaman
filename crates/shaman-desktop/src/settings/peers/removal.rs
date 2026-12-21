@@ -205,9 +205,16 @@ impl Window {
         };
         match result {
             Ok(()) => self.finish_removal(tx),
+            Err(failure) if matches!(dialog.target, Target::Every(_)) => {
+                // A refusal may precede the new listing. Never leave the old
+                // bulk confirmation available for a second submission.
+                self.finish_removal(tx);
+                self.model.report_removal(failure.message);
+            }
             Err(failure) => {
                 dialog.removing = None;
                 dialog.failure = Some(failure.message);
+                self.reconcile_removal(tx);
             }
         }
     }

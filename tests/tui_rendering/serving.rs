@@ -459,7 +459,7 @@ fn told_invite(application: &mut Application, serial: u64, state: InviteState) {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
-                private: vec![],
+                bound: vec![],
                 serial,
                 state,
                 redeemed_by: None,
@@ -882,7 +882,7 @@ fn a_redeemed_invite_closes_the_code_on_the_overlay_saying_which_peer_paired() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
-                private: vec![],
+                bound: vec![],
                 serial: 7,
                 state: InviteState::Spent,
                 redeemed_by: Some(peer("phone")),
@@ -988,7 +988,7 @@ fn a_peer_removed_after_it_paired_is_no_longer_said_to_have() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
-                private: vec![],
+                bound: vec![],
                 serial: 7,
                 state: InviteState::Spent,
                 redeemed_by: Some(peer("phone")),
@@ -1748,4 +1748,22 @@ fn disconnect_hides_an_invite_even_if_the_next_server_reuses_its_serial() {
         press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
         ApplicationTransition::CopyToClipboard(_)
     ));
+}
+
+#[test]
+fn bulk_removal_elsewhere_after_replacement_keeps_the_qr_and_copy_controls_down() {
+    let mut app = showing_a_long_invite(None);
+    press(&mut app, KeyCode::Char('q'));
+    assert!(!drawn_code(&rendered_application_buffer(&app, 120, 60)).is_empty());
+    told_invite(&mut app, 8, InviteState::Standing);
+    told_invite(&mut app, 8, InviteState::Discarded);
+    assert!(drawn_code(&rendered_application_buffer(&app, 120, 60)).is_empty());
+    press(&mut app, KeyCode::Esc);
+    let screen = buffer_rows(&rendered_application_buffer(&app, 120, 60)).join(" ");
+    assert!(!screen.contains("Ctrl+C copy invite"));
+    assert!(!screen.contains("q QR code"));
+    assert_eq!(
+        press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ApplicationTransition::Continue
+    );
 }

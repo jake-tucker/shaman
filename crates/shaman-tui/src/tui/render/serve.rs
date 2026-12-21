@@ -419,9 +419,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (live, "Ctrl+C copy invite"),
         (live, "q QR code"),
         (
-            state.model.access_reading().invite.serial != 0
-                && state.model.access_reading().invite.state
-                    == shaman_protocol::InviteState::Standing,
+            state.model.access_reading().invite.is_standing(),
             "d end invite",
         ),
         (

@@ -1780,7 +1780,7 @@ fn end_invite_cancels_invalidates_a_changed_serial_and_ends_only_the_reviewed_in
             rt,
             server(ManagedEvent::InviteStanding(
                 shaman_protocol::InviteStanding {
-                    private: vec![],
+                    bound: vec![],
                     serial,
                     state: shaman_protocol::InviteState::Standing,
                     ..Default::default()
@@ -1828,4 +1828,64 @@ fn end_invite_cancels_invalidates_a_changed_serial_and_ends_only_the_reviewed_in
     settled(&mut rt);
     assert!(find(&rt, removal::DIALOG_KEY).is_none());
     assert_eq!(rt.state.model.peers(), &[laptop()]);
+}
+
+#[test]
+fn bulk_removal_rechecks_equal_counts_before_and_during_confirmation() {
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
+    press(&mut rt, REMOVE_ALL_KEY);
+    settled(&mut rt);
+    assert!(find(&rt, removal::DIALOG_KEY).is_some());
+    tell(&mut rt, &[phone()]);
+    assert!(find(&rt, removal::DIALOG_KEY).is_none());
+    press(&mut rt, REMOVE_ALL_KEY);
+    settled(&mut rt);
+    press(&mut rt, removal::CONFIRM_KEY);
+    let asked_for = requests(&mut replies);
+    let [PeersRequest::RemoveEvery { request_id, review }] = &asked_for[..] else {
+        panic!("expected bulk removal")
+    };
+    assert_eq!(review.peers[0].id, phone().id);
+    tell(&mut rt, &[laptop()]);
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Removed {
+            request_id: *request_id,
+            result: Err(refusal("Access changed. Review again.")),
+        }),
+    );
+    settled(&mut rt);
+    assert!(find(&rt, removal::DIALOG_KEY).is_none());
+    assert!(requests(&mut replies).is_empty());
+}
+
+#[test]
+fn bulk_removal_with_no_peers_rechecks_a_replaced_outgoing_offer() {
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[]);
+    let mut offers = shaman_protocol::PairBackOffers::default();
+    offers.made.push(shaman_protocol::MadeOffer {
+        id: uuid::Uuid::nil(),
+        remote: "studio".into(),
+        made_at: shaman_protocol::SessionTimestamp(NOW),
+        withdrawn: false,
+        held_up: None,
+        grant: None,
+        network_sharing: None,
+    });
+    for id in [uuid::Uuid::nil(), uuid::Uuid::from_u128(1)] {
+        offers.made[0].id = id;
+        land(&mut rt, server(ManagedEvent::PairBack(offers.clone())));
+        settled(&mut rt);
+        assert!(find(&rt, removal::DIALOG_KEY).is_none());
+        press(&mut rt, REMOVE_ALL_KEY);
+        settled(&mut rt);
+        assert!(text_of(&rt, removal::EFFECTS_KEY).contains("Offer to studio"));
+    }
+    press(&mut rt, removal::CONFIRM_KEY);
+    let asked_for = requests(&mut replies);
+    let [PeersRequest::RemoveEvery { review, .. }] = &asked_for[..] else {
+        panic!("expected bulk removal")
+    };
+    assert!(review.peers.is_empty());
+    assert_eq!(review.offers, offers);
 }
