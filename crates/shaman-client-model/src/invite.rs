@@ -126,7 +126,6 @@ impl ClientModel {
         self.invite_review = Some(Review::Entry);
     }
     pub fn close_invite(&mut self) {
-        self.pairing.expected = None;
         self.pairing.resumed = false;
         self.pairing.dismiss();
         self.leave_verification();
@@ -134,7 +133,7 @@ impl ClientModel {
         self.invite_review = None;
     }
     pub fn take_invite_for_verification(&mut self) -> Option<(InviteText, InvitePreview, String)> {
-        if self.retarget_warning().is_some() || self.invite_name_error().is_some() {
+        if self.has_retarget_warning() || self.invite_name_error().is_some() {
             return None;
         }
         let Review::Ready {
@@ -214,21 +213,29 @@ impl ClientModel {
     }
 
     pub fn expect_selected_machine(&mut self) {
-        self.pairing.expected = self.discovery.selected_fingerprint().map(str::to_owned);
+        self.discovery.expected = self.discovery.selected_fingerprint().map(str::to_owned);
         self.discovery.focus_invite();
+    }
+    pub fn has_retarget_warning(&self) -> bool {
+        self.discovery.expected.is_some()
+            && matches!(self.invite_review(), Some(Review::Ready { .. }))
+    }
+    pub fn back_to_discovery(&mut self) {
+        self.discovery.expected = None;
+        self.invite_review = Some(Review::Entry);
     }
     pub fn retarget_warning(&self) -> Option<String> {
         let Review::Ready { preview, .. } = self.invite_review()? else {
             return None;
         };
-        let pin = self.pairing.expected.as_ref()?;
+        let pin = self.discovery.expected.as_ref()?;
         Some(format!(
             "This invite names a different machine. Selected {pin}. Invite {}.",
             preview.fingerprint
         ))
     }
     pub fn accept_invite_target(&mut self) {
-        self.pairing.expected = None;
+        self.discovery.end();
     }
     pub fn review_preview(&mut self, invite: InviteText, preview: InvitePreview) {
         self.review_with_listing(invite, preview, &[]);
@@ -240,9 +247,18 @@ impl ClientModel {
         mut preview: InvitePreview,
         listing: &[shaman_protocol::Remote],
     ) {
-        let expected = self.pairing.expected.take();
-        self.close_invite();
-        self.pairing.expected = expected.filter(|pin| *pin != preview.fingerprint);
+        if self
+            .discovery
+            .expected
+            .as_ref()
+            .is_some_and(|pin| *pin != preview.fingerprint)
+        {
+            self.pairing.dismiss();
+            self.pairing.resumed = false;
+            self.leave_verification();
+        } else {
+            self.close_invite();
+        }
         let listed: Vec<_> = listing
             .iter()
             .map(|r| ListedRemote {

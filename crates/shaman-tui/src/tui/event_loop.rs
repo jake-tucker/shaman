@@ -617,13 +617,7 @@ impl RunLoop {
         match transition {
             Transition::Continue => {}
             Transition::PrepareInvite { prepare, .. } => {
-                let state = &mut self.application.state;
-                if let Some((_, preview)) = state.connect_overlay.preparing() {
-                    let ask = state.model.verify_request(
-                        prepare,
-                        preview.fingerprint.clone(),
-                        preview.hostname.clone(),
-                    );
+                if let Some(ask) = self.application.verification_request(prepare) {
                     asks.push(runtime(RuntimeRequest::VerifyInvite(ask)));
                 }
             }
@@ -643,10 +637,6 @@ impl RunLoop {
                     self.application
                         .state
                         .relay_overlay
-                        .login_not_begun(request, shaman_client_model::relays::CHANGED);
-                    self.application
-                        .state
-                        .connect_overlay
                         .login_not_begun(request, shaman_client_model::relays::CHANGED);
                 }
             }
@@ -1086,7 +1076,7 @@ impl RunLoop {
             }
             own => asks.push(Ask::Own(TuiRequest::Transition(own))),
         }
-        if let Some(request) = self.application.state.model.take_relay_request() {
+        if let Some(request) = self.application.take_relay_request() {
             asks.push(runtime(RuntimeRequest::RelayEntries(request)));
         }
     }
@@ -1373,17 +1363,10 @@ impl RunLoop {
             }
             Event::Own(answer) => self.receive_own(answer, &mut asks)?,
         }
-        let state = &mut self.application.state;
-        if let Some(draft) = state.connect_overlay.details()
-            && state.model.take_invite_resume(draft.name, draft.ways)
-            && let Some((request, prepare)) = state.connect_overlay.retry_prepare()
-        {
-            self.asks_for(
-                ApplicationTransition::PrepareInvite { request, prepare },
-                &mut asks,
-            );
+        if let Some(resume) = self.application.take_invite_resume() {
+            self.asks_for(resume, &mut asks)
         }
-        if let Some(request) = self.application.state.model.take_relay_request() {
+        if let Some(request) = self.application.take_relay_request() {
             asks.push(Ask::Runtime(RuntimeRequest::RelayEntries(request)));
         }
         let whereabouts = whereabouts_of(&self.application);
@@ -1808,9 +1791,7 @@ impl RunLoop {
             RuntimeEvent::RelayEntries(answer) => {
                 self.needs_redraw = true;
                 use shaman_client_model::relays::Outcome;
-                if let Some((caller, outcome)) =
-                    self.application.state.model.take_relay_answer(answer)
-                {
+                if let Some((caller, outcome)) = self.application.receive_relay_answer(answer) {
                     let request = crate::tui::RelayRequest(caller);
                     let event = match outcome {
                         Outcome::Login(reply) => {
@@ -1900,7 +1881,6 @@ impl RunLoop {
                             ApplicationEvent::InviteRedemptionFailed {
                                 request,
                                 error: shaman_client_model::invite::UNSAVED.into(),
-                                login_needed_at: None,
                                 identity_problem: None,
                             }
                         }
@@ -1913,11 +1893,6 @@ impl RunLoop {
                         }
                         Err(error) => ApplicationEvent::InviteRedemptionFailed {
                             request,
-                            login_needed_at: error
-                                .unreachable
-                                .as_ref()
-                                .and_then(|why| why.relay_login_needed())
-                                .map(str::to_owned),
                             identity_problem: error.identity_problem,
                             error: error.message,
                         },
@@ -1926,24 +1901,8 @@ impl RunLoop {
                 }
             }
             RuntimeEvent::InviteVerification(answer) => {
-                let state = &mut self.application.state;
-                if let Some(result) = state.model.receive_verification(answer) {
-                    self.needs_redraw = true;
-                    if let Some((request, _)) = state.connect_overlay.preparing() {
-                        match result {
-                            Ok(prepared) => self.apply(
-                                ApplicationEvent::InvitePrepared { request, prepared },
-                                asks,
-                            )?,
-                            Err(error) => self.apply(
-                                ApplicationEvent::InvitePrepareFailed { request, error },
-                                asks,
-                            )?,
-                        }
-                    } else if let Err(error) = result {
-                        state.connect_overlay.expire_review(error)
-                    }
-                }
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::InviteVerification(answer), asks)?;
             }
             RuntimeEvent::Identity(answer) => {
                 self.needs_redraw = true;

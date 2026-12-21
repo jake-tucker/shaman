@@ -693,6 +693,22 @@ impl Window {
                 self.retry_unreachable_outlook(tx);
                 true
             }
+            SemanticCommandId::ConnectPasteSelected
+                if self.model.discovery.selected().is_some()
+                    && matches!(
+                        self.model.invite_review(),
+                        Some(
+                            shaman_client_model::invite::Review::Entry
+                                | shaman_client_model::invite::Review::Error(_)
+                        )
+                    ) =>
+            {
+                self.invite_action(id, 0, tx);
+                true
+            }
+            SemanticCommandId::RelayCopyAddress
+            | SemanticCommandId::RelayCopyCode
+            | SemanticCommandId::RelayOpenBrowser => self.relay_instruction(id, tx),
             SemanticCommandId::PairOpen => {
                 self.pair_with_machine(tx);
                 true

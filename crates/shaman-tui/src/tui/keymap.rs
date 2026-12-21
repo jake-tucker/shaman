@@ -960,9 +960,9 @@ pub(super) fn command_for_relay_overlay_event(
     Some(CommandId::InvokeSemantic(command))
 }
 
-/// The Connect overlay owns the keys while it is visible. The login a
-/// redemption waits on copies where to go and the code to enter with the
-/// Relay login's own keys, and Enter there tries a stopped redemption again.
+/// The Connect overlay owns the keys while it is visible. During invite
+/// verification the relay login uses the same browser and clipboard commands.
+/// Enter consents to the displayed action.
 /// At Invite entry the arrows walk the machines found, and whatever is typed or
 /// pasted goes to the Invite wherever Row Focus stands, so nothing the reader
 /// sends is lost to a list that landed under their hands.
@@ -1049,13 +1049,9 @@ pub(super) fn command_for_connect_overlay_event(
             KeyCode::Up,
             KeyModifiers::NONE,
         )
-        | (
-            ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
-            KeyCode::Char('p'),
-            KeyModifiers::CONTROL,
-        ) => Some(CommandId::InvokeSemantic(
-            SemanticCommandId::ConnectPrevious,
-        )),
+        | (ConnectInputMode::InteractiveRelay, KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectPrevious),
+        ),
         (
             ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
             KeyCode::Down,
@@ -1068,6 +1064,9 @@ pub(super) fn command_for_connect_overlay_event(
         ) => Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectNext)),
         (ConnectInputMode::Invite, KeyCode::Tab, KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectFocusNext),
+        ),
+        (ConnectInputMode::Invite, KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectPasteSelected),
         ),
         (ConnectInputMode::Invite, KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectLookAgain),

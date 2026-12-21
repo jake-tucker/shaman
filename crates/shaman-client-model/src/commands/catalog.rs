@@ -3045,6 +3045,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ConnectPasteSelected,
+        over_issues: OverIssues::Leaves,
+        title: "Paste invite from this machine",
+        reach: SemanticReach::Client,
+        description: "Check the next invite against the selected machine",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectLookAgain,
         over_issues: OverIssues::Leaves,
         title: "Look for machines again",

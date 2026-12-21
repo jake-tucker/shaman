@@ -168,6 +168,9 @@ impl Window {
     }
     pub(crate) fn relay_answer(&mut self, answer: Answer, tx: &mut Tx) {
         let Some((_, outcome)) = self.model.take_relay_answer(answer) else {
+            if let Some(problem) = self.model.take_invite_login_problem() {
+                self.recover_invite_identity(&problem);
+            }
             return;
         };
         if let Outcome::Login(reply) = &outcome
@@ -386,7 +389,8 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
                         .color(kit.c.text_base),
                 );
             }
-            if let Some(display) = entries.display().filter(|d| d.address == address)
+            if !window.model.invite_login_open()
+                && let Some(display) = entries.display().filter(|d| d.address == address)
                 && let Some(instructions) = &display.login.instructions
             {
                 row = row.child(login_panel(
@@ -514,83 +518,8 @@ fn login_panel(
                 .role("text")
                 .label(format!("Login code {}", instructions.user_code))
                 .color(kit.c.text_base),
-        )
-        .child(
-            Button::new("Open browser")
-                .on_press(move |w: &mut Window, tx: &mut Tx| {
-                    let Some(display) = w
-                        .model
-                        .access_reading()
-                        .entries
-                        .display()
-                        .filter(|d| d.login.attempt == attempt)
-                    else {
-                        return;
-                    };
-                    let Some(i) = &display.login.instructions else {
-                        return;
-                    };
-
-                    let failed = move |window: &mut Window| {
-                        if window
-                            .model
-                            .access_reading()
-                            .entries
-                            .display()
-                            .is_some_and(|d| d.login.attempt == attempt)
-                        {
-                            window.model.relay_browser_failed(attempt);
-                        }
-                    };
-                    if !w
-                        .services
-                        .links
-                        .try_open(tx, &i.verification_uri, Some(Box::new(failed)))
-                    {
-                        w.model.relay_browser_failed(attempt);
-                    }
-                })
-                .build(kit)
-                .key("relay-login-browser"),
         );
-    if browser_failed {
-        row = row.child(
-            text(relays::BROWSER_FAILED)
-                .wrap()
-                .key("relay-login-browser-error")
-                .role("alert")
-                .color(kit.c.text_base),
-        );
-    }
-    for (name, key, code) in [
-        ("Copy website", "relay-copy-website", false),
-        ("Copy code", "relay-copy-code", true),
-    ] {
-        row = row.child(
-            Button::new(name)
-                .on_press(move |w: &mut Window, tx: &mut Tx| {
-                    if let Some(i) = w
-                        .model
-                        .access_reading()
-                        .entries
-                        .display()
-                        .filter(|d| d.login.attempt == attempt)
-                        .and_then(|d| d.login.instructions.as_ref())
-                    {
-                        w.services.clipboard.copy(
-                            tx,
-                            if code {
-                                i.user_code.clone()
-                            } else {
-                                i.verification_uri.clone()
-                            },
-                        );
-                    }
-                })
-                .build(kit)
-                .key(key),
-        );
-    }
+    row = login_actions(row, attempt, browser_failed, kit);
     row = row.child(
         Button::new("Back")
             .on_press(move |w: &mut Window, tx: &mut Tx| {
@@ -609,4 +538,86 @@ fn login_panel(
             .key("relay-login-back"),
     );
     row
+}
+
+pub(crate) fn login_actions(
+    mut row: El,
+    attempt: uuid::Uuid,
+    browser_failed: bool,
+    kit: &Kit,
+) -> El {
+    use SemanticCommandId::{RelayCopyAddress, RelayCopyCode, RelayOpenBrowser};
+    for (name, key, command) in [
+        ("Open browser", "relay-login-browser", RelayOpenBrowser),
+        ("Copy website", "relay-copy-website", RelayCopyAddress),
+        ("Copy code", "relay-copy-code", RelayCopyCode),
+    ] {
+        row = row.child(
+            Button::new(name)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    if w.model
+                        .access_reading()
+                        .entries
+                        .display()
+                        .is_some_and(|d| d.login.attempt == attempt)
+                    {
+                        w.relay_instruction(command, tx);
+                    }
+                })
+                .build(kit)
+                .key(key),
+        );
+    }
+    if browser_failed {
+        let message = shaman_client_model::relays::BROWSER_FAILED;
+        row = row.child(
+            text(message)
+                .wrap()
+                .key("relay-login-browser-error")
+                .role("alert")
+                .label(message)
+                .color(kit.c.text_base),
+        );
+    }
+    row
+}
+
+impl Window {
+    pub(crate) fn relay_instruction(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
+        use SemanticCommandId::{RelayCopyAddress, RelayCopyCode, RelayOpenBrowser};
+        let Some(display) = self.model.access_reading().entries.display() else {
+            return false;
+        };
+        let Some(i) = &display.login.instructions else {
+            return false;
+        };
+        let attempt = display.login.attempt;
+        match command {
+            RelayCopyAddress => self.services.clipboard.copy(tx, i.verification_uri.clone()),
+            RelayCopyCode => self.services.clipboard.copy(tx, i.user_code.clone()),
+            RelayOpenBrowser => {
+                let failed = move |window: &mut Window| {
+                    if window
+                        .model
+                        .access_reading()
+                        .entries
+                        .display()
+                        .is_some_and(|d| d.login.attempt == attempt)
+                    {
+                        window.model.relay_browser_failed(attempt);
+                    }
+                };
+                if !self
+                    .services
+                    .links
+                    .try_open(tx, &i.verification_uri, Some(Box::new(failed)))
+                {
+                    self.model.relay_browser_failed(attempt);
+                }
+            }
+            _ => return false,
+        }
+
+        true
+    }
 }

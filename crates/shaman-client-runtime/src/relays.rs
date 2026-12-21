@@ -2,7 +2,7 @@
 use shaman_client_model::relays::{Answer, Operation, Outcome, Request};
 use shaman_managed_client::Administration;
 
-pub(crate) async fn run(local: Administration, request: Request) -> Answer {
+pub async fn run(local: Administration, request: Request) -> Answer {
     let outcome = match request.operation {
         Operation::Login {
             address,

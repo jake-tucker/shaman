@@ -513,6 +513,18 @@ impl Window {
         false
     }
 
+    pub(super) fn recover_invite_identity(
+        &mut self,
+        problem: &shaman_protocol::IdentityKeyProblem,
+    ) {
+        self.model.leave_verification();
+        if self.begin_identity(IdentityUse::PrepareInvite).is_some() {
+            self.model
+                .identity_step
+                .preparation_failed(problem.cause.clone(), problem.remediation.clone());
+        }
+    }
+
     pub(super) fn recover_login_identity(
         &mut self,
         address: &str,

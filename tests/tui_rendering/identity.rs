@@ -521,7 +521,7 @@ fn a_redemption_refused_for_want_of_the_key_is_redeemed_again_once_put_right() {
         .handle_event(ApplicationEvent::InviteRedemptionFailed {
             request,
             error: "this server's identity key could not be got".to_owned(),
-            login_needed_at: None,
+
             identity_problem: Some(Box::new(fallback(SoftwareFallbackTier::File))),
         })
         .unwrap();

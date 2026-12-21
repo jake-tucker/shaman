@@ -2975,6 +2975,18 @@ pub(crate) const SCENES: &[Scene] = &[
         working(w, Platform::Windows);
         crate::invite::pose_discovery(w, false);
     }),
+    ("invite-mismatch", |w| {
+        working(w, Platform::Windows);
+        crate::invite::pose_discovery(w, false);
+        w.model.discovery.select(&"ab".repeat(32));
+        w.model.expect_selected_machine();
+        w.model.review_raw(&crate::invite::example());
+        w.present_invite();
+    }),
+    ("invite-login", |w| {
+        working(w, Platform::Windows);
+        crate::invite::pose_login(w);
+    }),
     ("invite-missing", |w| {
         working(w, Platform::Windows);
         crate::invite::pose_discovery(w, true);

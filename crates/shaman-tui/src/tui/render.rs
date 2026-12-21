@@ -50,7 +50,7 @@ use super::{
     composer::{ComposerBindings, Composers, DraftKey},
     composer_menu::ComposerMenuGeometry,
     composer_top::{ComposerTop, ComposerTopLine},
-    connect_overlay::{ConnectDetails, LoginStep},
+    connect_overlay::ConnectDetails,
     context_overlay::{ContextOverlayView, ContextRow},
     directory_browser::{DirectoryBrowserRow, DirectoryBrowserRowKind},
     drawn_pane::DrawnPane,
@@ -856,7 +856,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         .map(|warning| {
             (
                 warning,
-                "Enter to continue with the invite’s machine · Esc cancel".to_owned(),
+                "Enter to continue with the invite’s machine · Esc back".to_owned(),
             )
         })
         .or_else(|| {
@@ -877,6 +877,19 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     {
         let width = area.width.saturating_sub(2);
         let mut lines = wrapped_lines(&message, width, theme.text.primary);
+        if let Some(d) = state.model.invite_login_display()
+            && state
+                .model
+                .access_reading()
+                .entries
+                .browser_failed(d.login.attempt)
+        {
+            lines.extend(wrapped_lines(
+                shaman_client_model::relays::BROWSER_FAILED,
+                width,
+                theme.feedback.error,
+            ));
+        }
         lines.extend(wrapped_lines(&keys, width, theme.text.subdued));
         render_overlay_box(
             frame,
@@ -1078,80 +1091,6 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         );
         return;
     }
-    if let Some((relay, step)) = overlay.login_step() {
-        let content_width = area.width.saturating_sub(2);
-        const CONTEXT: &str = "To pair through this relay, this server logs in there first";
-        let heading = || {
-            wrapped_lines(
-                &format!("Log in at {relay}"),
-                content_width,
-                theme.text.primary.add_modifier(Modifier::BOLD),
-            )
-        };
-        let lines = match step {
-            LoginStep::Waiting(login) => relay_login_lines(
-                state
-                    .model
-                    .access_reading()
-                    .entries
-                    .browser_failed(login.attempt),
-                relay,
-                login,
-                Some(&format!(
-                    "{CONTEXT}. {}",
-                    shaman_client_model::relays::LOGIN_CAUTION
-                )),
-                content_width,
-                theme,
-            ),
-            LoginStep::ConfirmAdd(_) => {
-                let mut lines = heading();
-                lines.extend(wrapped_lines(
-                    "This saves the relay on this machine. Enter add and log in · Esc back",
-                    content_width,
-                    theme.text.subdued,
-                ));
-                lines
-            }
-            LoginStep::Stopped(why) => {
-                let mut lines = heading();
-                lines.extend(wrapped_lines(CONTEXT, content_width, theme.text.subdued));
-                lines.extend(wrapped_lines(why, content_width, theme.feedback.error));
-                lines.extend(wrapped_lines(
-                    "Enter try again · Esc back",
-                    content_width,
-                    theme.text.subdued,
-                ));
-                lines
-            }
-            // Adding the Relay and beginning the login name it whole as they
-            // wait.
-            LoginStep::Adding(_) | LoginStep::Beginning(_) => {
-                let mut lines = heading();
-                lines.extend(wrapped_lines(CONTEXT, content_width, theme.text.subdued));
-                lines.push(Line::styled(
-                    if matches!(step, LoginStep::Adding(_)) {
-                        "Adding relay…"
-                    } else {
-                        "Beginning login…"
-                    },
-                    theme.text.subdued,
-                ));
-                lines.push(Line::styled("Esc back", theme.text.subdued));
-                lines
-            }
-        };
-        render_overlay_box(
-            frame,
-            state,
-            SelectionSurface::Connect,
-            area,
-            lines,
-            " Connect ",
-            theme,
-        );
-        return;
-    }
     if let Some(details) = overlay.details() {
         let content_width = area.width.saturating_sub(2);
         let mut lines = vec![Line::styled(
@@ -1242,10 +1181,10 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         // the keys are laid out first, wrapped whole, so the ways are given
         // only the Rows they leave; the ways keep at least the one the keys
         // are on, and a refusal longer than the rest scrolls.
-        let said = match (details.error, details.note.as_deref()) {
-            (Some(error), _) => wrapped_lines(error, content_width, theme.feedback.error),
-            (None, Some(note)) => wrapped_lines(note, content_width, theme.text.subdued),
-            (None, None) => step_notice,
+        let failure = state.model.verification_error().or(details.error);
+        let said = match failure {
+            Some(error) => wrapped_lines(error, content_width, theme.feedback.error),
+            None => step_notice,
         };
         let option = state.pair_back_option();
         let keys = wrapped_lines(
@@ -1978,14 +1917,6 @@ fn invite_entry_lines(
     if let Some(error) = error {
         field.extend(wrapped_lines(error, width, theme.feedback.error));
     }
-    // A login the reader left came to stand since: the Invite now pairs.
-    if let Some(relay) = overlay.logged_in_at() {
-        field.extend(wrapped_lines(
-            &format!("Logged in at {relay}; paste the invite again to pair through it"),
-            width,
-            theme.text.subdued,
-        ));
-    }
     let mut below = Vec::new();
     let mut wsl_row_in_below = None;
     let saved = state.model.machines();
@@ -2027,8 +1958,8 @@ fn invite_entry_lines(
     }
     let walking = match (on_the_field, machines.any_relays()) {
         (false, _) if machines.missing().is_some() => "Tab invite · ",
-        (false, _) if manage => "Enter Manage remote · Tab invite · ",
-        (false, _) => "↑↓ choose · Enter choose · Tab invite · ",
+        (false, _) if manage => "Enter Manage remote · Ctrl+P Pair again · Tab invite · ",
+        (false, _) => "↑↓ choose · Enter choose · Ctrl+P Paste invite · Tab invite · ",
         (true, true) => "↑↓ machines · Enter inspect · ",
         (true, false) => "Enter inspect · ",
     };

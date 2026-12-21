@@ -846,18 +846,6 @@ fn identity_refusal_said(error: &anyhow::Error) -> String {
     }
 }
 
-/// The Relay a refusal says a login is needed at, where that is why: what
-/// the Server's typed reason names, never what its words say.
-#[cfg(test)]
-fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
-    error
-        .downcast_ref::<crate::protocol::SessionError>()?
-        .unreachable
-        .as_ref()?
-        .relay_login_needed()
-        .map(str::to_owned)
-}
-
 fn spawn_interactive_desktop_stream(
     commands: Administration,
     request: crate::protocol::interactive_pairing::OpenInteractiveDesktopRequest,
@@ -1666,70 +1654,5 @@ mod remote_refusal_tests {
             results,
         );
         assert_eq!(told(answered).await, READ_ONLY);
-    }
-}
-
-#[cfg(test)]
-mod redemption_refusal_tests {
-    use crate::protocol::{SessionError, SessionErrorCode, UnreachableReason};
-
-    use super::relay_login_needed;
-
-    const RELAY: &str = "https://relay.company.example";
-
-    #[test]
-    fn a_redemption_refused_for_want_of_a_login_names_the_relay_by_its_typed_reason_alone() {
-        let refused = |code, unreachable| {
-            anyhow::Error::new(SessionError {
-                unreachable,
-                ..SessionError::new(
-                    code,
-                    format!("this server holds no login at the relay at {RELAY}"),
-                )
-            })
-        };
-        assert_eq!(
-            relay_login_needed(&refused(
-                SessionErrorCode::RelayLoginNeeded,
-                Some(UnreachableReason::RelayLoginNeeded {
-                    relay: RELAY.to_owned(),
-                }),
-            )),
-            Some(RELAY.to_owned())
-        );
-        // Words that name a Relay lead nowhere without the reason, and
-        // neither a Relay's cap nor Accounts that differ there is a login to
-        // begin: this Server already stands there.
-        assert_eq!(
-            relay_login_needed(&refused(SessionErrorCode::RelayLoginNeeded, None)),
-            None
-        );
-        assert_eq!(
-            relay_login_needed(&refused(
-                SessionErrorCode::RelayDifferentAccounts,
-                Some(UnreachableReason::RelayDifferentAccounts {
-                    relay: RELAY.to_owned(),
-                    account: Box::new(crate::protocol::RelayAccount {
-                        provider: "github".to_owned(),
-                        username: "octocat".to_owned(),
-                    }),
-                }),
-            )),
-            None
-        );
-        assert_eq!(
-            relay_login_needed(&refused(
-                SessionErrorCode::RelayCapReached,
-                Some(UnreachableReason::RelayCapReached {
-                    relay: RELAY.to_owned(),
-                    limit: 4,
-                }),
-            )),
-            None
-        );
-        assert_eq!(
-            relay_login_needed(&anyhow::anyhow!("Invite redemption failed with HTTP 502")),
-            None
-        );
     }
 }
