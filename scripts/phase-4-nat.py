@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import time
+from enum import Enum
 from pathlib import Path
 
 
@@ -121,47 +122,56 @@ def write_packet(packet):
     sys.stdout.buffer.flush()
 
 
-def report_observations(name, a, relay, alternate, mode):
-    # One local socket, two lab destinations. In bridge mode the caller
-    # and the real relay authenticate the opaque datagrams at either end.
-    live = mode == "--reflect"
-    if live:
-        print("ready", flush=True)
-    if name == "blocked":
-        run("nft insert rule ip lab ingress ip saddr 10.0.1.2 udp sport 4000 drop")
-    for reflector in (relay, alternate):
+class Mode(Enum):
+    STANDALONE = None
+    BRIDGE = "--bridge"
+    REPORT = "--report"
+    REFLECT = "--reflect"
+
+
+def exchange(client, reflector, packet, blocked, answer):
+    destination = reflector.getsockname()
+    check(len(packet) == 1232, "full-size request")
+    client.sendto(packet, destination)
+    data, observed = receive(reflector)
+    if blocked:
+        check(data is None, "outbound UDP block")
+        return None, b""
+    check(data == packet, "request survived NAT")
+    reply = answer(observed, data)
+    reflector.sendto(reply, observed)
+    check(receive(client) == (reply, destination), "full-size echo")
+    return observed, reply
+
+
+def report_observations(client, reflectors, blocked):
+    for reflector in reflectors:
         destination = reflector.getsockname()
-        # The authenticated size check has two round trips. The caller
-        # and relay handle the challenge and proof on the same tuple.
-        for _ in range(2 if live else 1):
-            packet = read_packet() if live else bytes(1232)
-            check(len(packet) == 1232, "full-size request")
-            a.sendto(packet, destination)
-            data, observed = receive(reflector)
-            if name == "blocked":
-                check(data is None, "outbound UDP block")
-                if live:
-                    write_packet(b"")
-                else:
-                    print(f"{destination[0]}:{destination[1]} -")
+        observed, _ = exchange(client, reflector, bytes(1232), blocked, lambda _, data: data)
+        result = f"{observed[0]}:{observed[1]}" if observed else "-"
+        print(f"{destination[0]}:{destination[1]} {result}")
+
+
+def reflect_checks(client, reflectors, blocked):
+    # Keep both round trips of the authenticated size check on the same
+    # tuple. Only the caller and the real relay interpret the datagrams.
+    def answer(observed, data):
+        write_packet(socket.inet_aton(observed[0]) + observed[1].to_bytes(2, "big") + data)
+        return read_packet()
+
+    print("ready", flush=True)
+    for reflector in reflectors:
+        for _ in range(2):
+            observed, echo = exchange(client, reflector, read_packet(), blocked, answer)
+            write_packet(echo)
+            if observed is None:
                 break
-            check(data == packet, "request survived NAT")
-            if live:
-                write_packet(socket.inet_aton(observed[0]) + observed[1].to_bytes(2, "big") + data)
-                data = read_packet()
-            reflector.sendto(data, observed)
-            echo, source = receive(a)
-            check((echo, source) == (data, destination), "full-size echo")
-            if live:
-                write_packet(echo)
-            else:
-                print(f"{destination[0]}:{destination[1]} {observed[0]}:{observed[1]}")
 
 
-def scenario(name, mode=None):
+def scenario(name, mode=Mode.STANDALONE):
     router = namespace()
     a, control = host(router, 1)
-    reporting = mode in ("--report", "--reflect")
+    reporting = mode in (Mode.REPORT, Mode.REFLECT)
     if not reporting:
         b, _ = host(router, 2)
     relay, listener = host(router, 3)
@@ -213,7 +223,10 @@ table ip lab {{
         rules = rules.replace(f"ip daddr {public} udp dport 6001 dnat to 10.0.1.2:4000", "")
     run("nft -f -", rules)
     if reporting:
-        return report_observations(name, a, relay, alternate, mode)
+        if name == "blocked":
+            run("nft insert rule ip lab ingress ip saddr 10.0.1.2 udp sport 4000 drop")
+        report = reflect_checks if mode == Mode.REFLECT else report_observations
+        return report(a, (relay, alternate), name == "blocked")
     marker = bytes(1232)
     control.settimeout(1)
     listener.settimeout(1)
@@ -248,7 +261,7 @@ table ip lab {{
         before = fragmentation_failures()
     if name == "netem":
         run("tc qdisc add dev lan2 root netem delay 10ms loss 10% reorder 50%")
-    if mode == "--bridge":
+    if mode == Mode.BRIDGE:
         if dependent:
             # Allocate the destination-specific mapping first. Otherwise a
             # reverse packet can create a conntrack entry using the old port
@@ -292,8 +305,8 @@ table ip lab {{
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("--bridge", "--report", "--reflect"):
-        scenario(sys.argv[2], sys.argv[1])
+    if len(sys.argv) == 3:
+        scenario(sys.argv[2], Mode(sys.argv[1]))
         sys.exit()
     for case in ("independent", "filter", "mapping", "mapping-filter", "hairpin-on",
                  "hairpin-off", "expiry", "rebind", "netem", "mtu", "relay-mtu", "one-way"):

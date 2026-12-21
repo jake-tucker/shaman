@@ -14,7 +14,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
-    process::Command,
+    process::{Child, ChildStdin, ChildStdout, Command},
     task::JoinSet,
 };
 
@@ -24,7 +24,7 @@ pub(super) struct Observations {
     pub dropped_size: AtomicUsize,
 }
 
-fn lab(mode: &str, case: &str) -> Command {
+async fn spawn_ready(mode: &str, case: &str) -> (Child, ChildStdin, ChildStdout) {
     let mut command = if cfg!(windows) {
         let mut wsl = Command::new("wsl.exe");
         wsl.args(["--", "unshare"]);
@@ -43,7 +43,17 @@ fn lab(mode: &str, case: &str) -> Command {
             case,
         ])
         .kill_on_drop(true);
-    command
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut ready = [0; 6];
+    output.read_exact(&mut ready).await.unwrap();
+    assert_eq!(&ready, b"ready\n");
+    (child, input, output)
 }
 
 struct ViaNat {
@@ -105,16 +115,7 @@ async fn report_through_nat(case: &str, expected: Option<bool>) {
     use shaman_pairing::{network_report::NetworkObservations, relay::PacketDialer};
     use std::{collections::HashMap, time::Duration};
 
-    let mut child = lab("--reflect", case)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
-    let mut ready = [0; 6];
-    output.read_exact(&mut ready).await.unwrap();
-    assert_eq!(&ready, b"ready\n");
+    let (mut child, mut input, mut output) = spawn_ready("--reflect", case).await;
 
     let observations = NetworkObservations::default();
     let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [53; 32]);
@@ -196,7 +197,7 @@ async fn report_through_nat(case: &str, expected: Option<bool>) {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-async fn write_packet(input: &mut tokio::process::ChildStdin, bytes: &[u8]) {
+async fn write_packet(input: &mut ChildStdin, bytes: &[u8]) {
     input
         .write_u16(bytes.len().try_into().unwrap())
         .await
@@ -205,7 +206,7 @@ async fn write_packet(input: &mut tokio::process::ChildStdin, bytes: &[u8]) {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-async fn read_packet(output: &mut tokio::process::ChildStdout) -> Vec<u8> {
+async fn read_packet(output: &mut ChildStdout) -> Vec<u8> {
     let mut bytes = vec![0; usize::from(output.read_u16().await.unwrap())];
     output.read_exact(&mut bytes).await.unwrap();
     bytes
@@ -216,16 +217,7 @@ pub(super) async fn start(
     endpoints: [SocketAddr; 2],
     tasks: &mut JoinSet<()>,
 ) -> ([SocketAddr; 2], Arc<Observations>) {
-    let mut child = lab("--bridge", case)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
-    let mut ready = [0; 6];
-    output.read_exact(&mut ready).await.unwrap();
-    assert_eq!(&ready, b"ready\n");
+    let (child, mut input, mut output) = spawn_ready("--bridge", case).await;
     let bind = async || Arc::new(UdpSocket::bind(super::loopback_v4()).await.unwrap());
     let aliases = [bind().await, bind().await];
     let addresses = aliases.each_ref().map(|s| s.local_addr().unwrap());
