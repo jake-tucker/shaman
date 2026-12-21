@@ -102,6 +102,16 @@ impl SubagentTreePublisher {
             .retain(|_, channel| channel.updates.receiver_count() > 0);
     }
 
+    /// Returns the live channel for `head`, removing it if all subscribers
+    /// have disconnected.
+    fn watched_mut(&mut self, head: SessionId) -> Option<&mut TreeChannel> {
+        if !self.is_watched(head) {
+            self.trees.remove(&head);
+            return None;
+        }
+        self.trees.get_mut(&head)
+    }
+
     #[cfg(test)]
     pub(super) fn channel_count(&self) -> usize {
         self.trees.len()
@@ -140,17 +150,11 @@ impl SessionStore {
         let Some(top_level) = state.top_level_of(session_id) else {
             return false;
         };
-        match state.subagent_trees.trees.get_mut(&top_level) {
-            Some(channel) if channel.updates.receiver_count() > 0 => {
-                channel.announce_change(change);
-                true
-            }
-            Some(_) => {
-                state.subagent_trees.trees.remove(&top_level);
-                false
-            }
-            None => false,
-        }
+        let Some(channel) = state.subagent_trees.watched_mut(top_level) else {
+            return false;
+        };
+        channel.announce_change(change);
+        true
     }
 
     /// The top-level Session heading the tree `session_id` stands in, itself
@@ -783,13 +787,9 @@ impl SubagentTreePublisher {
     /// subscriber reconnects to a snapshot that says it whole rather than
     /// holding a tree that has quietly drifted.
     fn announce(&mut self, top_level: SessionId, tree: SubagentTree) {
-        let Some(channel) = self.trees.get_mut(&top_level) else {
+        let Some(channel) = self.watched_mut(top_level) else {
             return;
         };
-        if channel.updates.receiver_count() == 0 {
-            self.trees.remove(&top_level);
-            return;
-        }
         if channel.announced == tree {
             return;
         }

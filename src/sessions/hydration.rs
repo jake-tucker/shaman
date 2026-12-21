@@ -611,12 +611,12 @@ impl SessionRecord {
     /// Takes over what `held`, the record this one's history was read in
     /// over, kept of this process's own dealings with the Session, which no
     /// history holds: the operations it already answered, how far its Prompt
-    /// admissions reached, the interrupts that stood its work down, and its
-    /// subscribers' channel. A record read in for the first time takes over
-    /// only defaults; one read in again after its tree was evicted for going
-    /// unused takes over everything as it stood, so reading the history in
-    /// again changes nothing this process knew of it. Everything a tree can
-    /// be evicted holding is carried here; what it cannot is empty in both.
+    /// admissions reached, the interrupts that stood its work down, its
+    /// in-flight prompt-cache pricing, and its subscribers' channel. A record
+    /// read in for the first time takes over only defaults; one read in again
+    /// after eviction takes over everything retained across eviction (while
+    /// storage-backed and actor-scoped fields cleared by
+    /// [`SessionLiveState::release_on_eviction`] start from storage or empty).
     fn keep_runtime_of(&mut self, held: SessionRecord) {
         let SessionRecord {
             snapshot: _,

@@ -481,7 +481,7 @@ impl SessionStore {
         let owner = state
             .prompts
             .get(&request.prompt.id)
-            .expect("Prompt owner remains indexed for the server lifetime");
+            .expect("caller's in-use hydration guard keeps the Prompt owner indexed");
         Ok(Some(snapshot_for_owner(&state, owner)))
     }
 

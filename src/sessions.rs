@@ -406,8 +406,9 @@ struct SessionStoreState {
 }
 
 /// A Session's recorded Context Breakdown as held in memory: unloaded until
-/// first read from storage, held once recorded in this process, or explicitly
-/// absent for a fresh Session or one whose Model changed.
+/// first read from storage (and reset to `Unloaded` when the tree is evicted,
+/// matching restart semantics), held while recorded in this process, or
+/// explicitly absent for a fresh Session or one whose Model changed.
 #[derive(Clone, Debug, Default)]
 enum HeldContextBreakdown {
     #[default]
@@ -416,50 +417,57 @@ enum HeldContextBreakdown {
     Absent,
 }
 
-/// A session's subscriber broadcast channel, allocated on first subscription
-/// and released at the next send or eviction sweep after the last subscriber
-/// leaves, so deferred or unwatched sessions do not keep a
+/// A broadcast channel allocated on first subscription and released at the
+/// next send or eviction sweep after the last subscriber leaves, so deferred
+/// or unwatched sessions and streams do not keep a
 /// [`SESSION_UPDATE_CAPACITY`]-slot ring buffer pinned in memory.
-#[derive(Default)]
-struct SessionUpdates {
-    channel: Option<broadcast::Sender<SessionUpdate>>,
+pub(super) struct LazyBroadcast<T> {
+    channel: Option<broadcast::Sender<T>>,
 }
 
-impl SessionUpdates {
-    fn subscribe(&mut self) -> broadcast::Receiver<SessionUpdate> {
+impl<T> Default for LazyBroadcast<T> {
+    fn default() -> Self {
+        Self { channel: None }
+    }
+}
+
+impl<T: Clone> LazyBroadcast<T> {
+    pub(super) fn subscribe(&mut self) -> broadcast::Receiver<T> {
         self.channel
             .get_or_insert_with(|| broadcast::channel(SESSION_UPDATE_CAPACITY).0)
             .subscribe()
     }
 
-    fn has_subscribers(&self) -> bool {
+    pub(super) fn has_subscribers(&self) -> bool {
         self.channel
             .as_ref()
             .is_some_and(|channel| channel.receiver_count() > 0)
     }
 
-    fn send(&mut self, update: SessionUpdate) {
-        self.send_with(|| update);
+    pub(super) fn send(&mut self, value: T) {
+        self.send_with(|| value);
     }
 
-    fn send_with(&mut self, build: impl FnOnce() -> SessionUpdate) {
+    pub(super) fn send_with(&mut self, build: impl FnOnce() -> T) {
         self.drop_if_unsubscribed();
         if let Some(channel) = &self.channel {
             let _ = channel.send(build());
         }
     }
 
-    fn drop_if_unsubscribed(&mut self) {
+    pub(super) fn drop_if_unsubscribed(&mut self) {
         if !self.has_subscribers() {
             self.channel = None;
         }
     }
 
     #[cfg(test)]
-    fn is_allocated(&self) -> bool {
+    pub(super) fn is_allocated(&self) -> bool {
         self.channel.is_some()
     }
 }
+
+type SessionUpdates = LazyBroadcast<SessionUpdate>;
 
 /// The fields of [`SessionSummary`] that [`SessionSnapshot`] does not already
 /// carry, kept beside the snapshot so a record never stores a second copy of
@@ -672,6 +680,60 @@ impl SessionLiveState {
             && sidekick_prompts.is_empty()
             && delegated_work.is_default()
             && !queued_delegations.holds_anything()
+    }
+
+    /// Releases storage-backed and actor-scoped runtime state when this
+    /// Session's tree is evicted. Every field is destructured exhaustively so
+    /// adding a new field forces an explicit eviction decision:
+    /// - `file_diffs`, `resume_states`, `subagent_identity`: durable in
+    ///   storage and reloaded on hydration.
+    /// - `context_breakdown`: unloaded back to `Unloaded` (matching restart
+    ///   semantics; a failed best-effort write is not held past eviction).
+    /// - `context_fill_order`, `context_breakdown_order`: actor-scoped turn
+    ///   sequence counters; all actors for an evicted tree have stopped.
+    /// - `lapse_rates`: retained so in-flight price lookups answered while
+    ///   deferred still apply on the next hydration.
+    /// - `selection_operations`, `viewed_operations`, `work_interrupted_at`,
+    ///   `stopped_by_ancestor`: per-process state retained across eviction
+    ///   (ADR-0022).
+    /// - Remaining active-work fields are empty whenever a tree is eligible
+    ///   for eviction.
+    fn release_on_eviction(&mut self) {
+        let Self {
+            context_fill_order,
+            context_breakdown_order,
+            context_breakdown,
+            prompt_cache_write: _,
+            unstaged_declarations: _,
+            lapse_rates: _,
+            file_diffs,
+            steer_targets: _,
+            carried_steers: _,
+            steered_since: _,
+            turn_start_admissions: _,
+            selection_operations: _,
+            viewed_operations: _,
+            selection_retry_prompt: _,
+            resume_states,
+            subagent_identity,
+            watches: _,
+            subagent_waits: _,
+            visual_preview_progress: _,
+            work_interrupted_at: _,
+            stopped_by_ancestor: _,
+            held_reports: _,
+            pull_request_closings: _,
+            sidekick_work: _,
+            sidekick_prompts: _,
+            delegated_work: _,
+            queued_delegations: _,
+        } = self;
+        *context_fill_order = None;
+        *context_breakdown_order = None;
+        *context_breakdown = HeldContextBreakdown::Unloaded;
+        *file_diffs = HashMap::new();
+        *resume_states = HashMap::new();
+        *subagent_identity = None;
     }
 }
 
@@ -1134,15 +1196,6 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .subagent_trees
             .channel_count()
-    }
-
-    #[cfg(test)]
-    pub(super) fn stored_subagent_rows_count(&self) -> usize {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .stored_subagent_rows
-            .len()
     }
 
     #[cfg(test)]

@@ -24,7 +24,7 @@ use crate::protocol::{
 };
 use crate::provider::{self, Report, SubagentReport, SubagentWorkEnded};
 
-use super::{SESSION_UPDATE_CAPACITY, SessionStore, SessionStoreState};
+use super::{LazyBroadcast, SessionStore, SessionStoreState};
 
 /// How many of its latest Reports, dequeued Delegations and Questionnaires
 /// a remote brokered Subagent's stream keeps for a Peer opening it again.
@@ -32,15 +32,10 @@ pub(super) const KEPT_EVENTS: usize = 64;
 
 /// One remote brokered Subagent's stream: the sequence number it stamped
 /// last, what it keeps of what it told, and its followers.
-///
-/// The broadcast follower channel is allocated lazily on the first subscription
-/// and released at the next event or eviction sweep after the last follower
-/// disconnects, so idle remote subagents do not pin a
-/// [`SESSION_UPDATE_CAPACITY`]-slot ring buffer in memory.
 pub(super) struct BrokeredEventLog {
     last_seq: u64,
     kept: VecDeque<SequencedBrokeredEvent>,
-    followers: Option<broadcast::Sender<SequencedBrokeredEvent>>,
+    followers: LazyBroadcast<SequencedBrokeredEvent>,
 }
 
 impl BrokeredEventLog {
@@ -50,24 +45,16 @@ impl BrokeredEventLog {
             // a restart stamps later numbers than any before it.
             last_seq: SessionTimestamp::now().0.saturating_mul(1_000),
             kept: VecDeque::new(),
-            followers: None,
+            followers: LazyBroadcast::default(),
         }
     }
 
     fn subscribe(&mut self) -> broadcast::Receiver<SequencedBrokeredEvent> {
-        self.followers
-            .get_or_insert_with(|| broadcast::channel(SESSION_UPDATE_CAPACITY).0)
-            .subscribe()
+        self.followers.subscribe()
     }
 
     pub(super) fn drop_if_unsubscribed(&mut self) {
-        if !self
-            .followers
-            .as_ref()
-            .is_some_and(|channel| channel.receiver_count() > 0)
-        {
-            self.followers = None;
-        }
+        self.followers.drop_if_unsubscribed();
     }
 
     fn stamp(&mut self, event: BrokeredSubagentEvent) -> SequencedBrokeredEvent {
@@ -85,16 +72,13 @@ impl BrokeredEventLog {
         if self.kept.len() == KEPT_EVENTS {
             self.kept.pop_front();
         }
-        self.drop_if_unsubscribed();
-        if let Some(followers) = &self.followers {
-            let _ = followers.send(event.clone());
-        }
+        self.followers.send_with(|| event.clone());
         self.kept.push_back(event);
     }
 
     #[cfg(test)]
     pub(super) fn has_allocated_channel(&self) -> bool {
-        self.followers.is_some()
+        self.followers.is_allocated()
     }
 }
 
