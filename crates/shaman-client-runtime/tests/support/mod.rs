@@ -607,6 +607,11 @@ impl Held {
                 self.listing.load(&request, sessions);
                 return Vec::new();
             }
+            RuntimeEvent::PairingFinished(id, result) => {
+                self.model
+                    .finish_pairing(id, result.as_ref().as_ref().map_err(|_| "Pairing failed"));
+                return vec![];
+            }
             RuntimeEvent::InviteVerification(answer) => {
                 self.model.receive_verification(answer);
                 return vec![];

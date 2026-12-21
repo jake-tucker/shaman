@@ -769,6 +769,13 @@ fn serving_requires_confirmation_and_can_be_stopped_from_the_keyboard() {
 
 #[test]
 fn window_verifies_a_real_invite_without_spending_it() {
+    review_real_invite(false)
+}
+#[test]
+fn only_pair_commits_and_refreshes_the_other_window() {
+    review_real_invite(true)
+}
+fn review_real_invite(pair: bool) {
     use shaman_protocol::{IssueInviteRequest, Way};
     let tokio = runtime();
     let local = tokio.block_on(TestServer::start("review-desk"));
@@ -804,6 +811,19 @@ fn window_verifies_a_real_invite_without_spending_it() {
     assert!(!second.rt.state.model.verification_open());
     assert!(second.rt.state.model.invite_review().is_none());
     assert!(window.rt.state.model.verified_invite().is_some());
+    if pair {
+        assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());
+        press(&mut window.rt, "invite-connect.confirm-1");
+        window.until("confirmed locally", |rt| find(rt, "invite-result"));
+        second.until("committed remote", |rt| {
+            (rt.state.model.remotes().listed().len() == 1).then_some(())
+        });
+        assert!(second.rt.state.model.invite_review().is_none());
+        assert_eq!(tokio.block_on(studio.user.list_peers()).unwrap().len(), 1);
+        second.close();
+        window.close();
+        return;
+    }
     second.close();
     assert_eq!(local.server.invite_requests(), 1);
     assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());

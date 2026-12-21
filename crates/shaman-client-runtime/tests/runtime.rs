@@ -1530,3 +1530,74 @@ async fn serving_invite_sources_arrive_on_the_loopback_event_stream() {
     assert!(!sources.scan_overflow && sources.scan_error.is_none());
     assert_eq!(server.invite_requests(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_dismissal_and_replacement_refresh_both_clients_without_switching() {
+    use shaman_client_runtime::{Ask, RuntimeRequest, RuntimeTimings};
+    use shaman_protocol::{IssueInviteRequest, Way};
+    let desk = TestServer::start("pairing-desk").await;
+    desk.serve().await;
+    let studio = TestServer::start("pairing-studio").await;
+    let address = studio.serve().await;
+    let user = studio.connect().await;
+    let holder = tempfile::tempdir().unwrap();
+    let client = TestClient::start_with(
+        desk.connect().await,
+        &workspace(&holder),
+        RuntimeTimings::default(),
+    );
+    let other = TestClient::start_with(
+        desk.connect().await,
+        &workspace(&holder),
+        RuntimeTimings::default(),
+    );
+    for reader in [&client, &other] {
+        reader
+            .until("attached", |h| h.model.access_reading().ready.then_some(()))
+            .await;
+    }
+    for (label, name) in [("Pair", "studio"), ("Pair again", "studio-renamed")] {
+        let invite = user
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
+            .await
+            .unwrap()
+            .invite;
+        client
+            .act(move |h| {
+                h.model.review_raw(&invite.0);
+                h.model.set_invite_name(name);
+                vec![Ask::Runtime(RuntimeRequest::VerifyInvite(
+                    h.model.verify_draft().unwrap(),
+                ))]
+            })
+            .await;
+        client
+            .until("review", move |h| {
+                (h.model.pair_label() == Some(label)).then_some(())
+            })
+            .await;
+        client
+            .act(|h| {
+                let command = h.model.pair_draft().unwrap();
+                assert!(h.model.pair_draft().is_none());
+                h.model.close_invite();
+                vec![Ask::Runtime(RuntimeRequest::Pair(command))]
+            })
+            .await;
+        for reader in [&client, &other] {
+            reader
+                .until("one current remote", move |h| {
+                    let remotes = h.model.remotes();
+                    (!h.model.pairing.busy()
+                        && remotes.listed().len() == 1
+                        && remotes.named(name).is_some()
+                        && h.model.invite_review().is_none())
+                    .then_some(())
+                })
+                .await;
+        }
+        assert_eq!(user.list_peers().await.unwrap().len(), 1);
+    }
+    client.stop().await;
+    other.stop().await;
+}

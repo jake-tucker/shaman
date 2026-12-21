@@ -1679,6 +1679,20 @@ fn offline_invite_scenes_copy_only_the_pin_and_dismiss() {
     assert!(rt.state.model.invite_review().is_none());
 }
 #[test]
+fn pairing_recovery_distinguishes_unknown_delivery_from_a_failed_save() {
+    for platform in Platform::ALL {
+        let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
+        crate::testing::pose(&mut rt, "invite-uncertain");
+        assert!(text_of(&rt, "invite-result").contains("fresh invite"));
+        assert!(!rt.state.model.pairing.needs_save());
+        crate::testing::pose(&mut rt, "invite-retry-saving");
+        assert!(text_of(&rt, "invite-save-warning").contains("restarting"));
+        press(&mut rt, "invite-connect.confirm-2");
+        assert!(rt.state.model.pairing.busy());
+    }
+}
+
+#[test]
 fn verifying_an_invite_only_reviews_access() {
     for platform in Platform::ALL {
         let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
@@ -1691,6 +1705,14 @@ fn verifying_an_invite_only_reviews_access() {
             crate::testing::pose(&mut rt, scene);
             assert_eq!(rt.state.platform, platform);
             assert!(text_of(&rt, "invite-access-0").contains(words));
+            assert_eq!(
+                rt.state.model.pair_label(),
+                match scene {
+                    "invite-verified" => Some("Pair"),
+                    "invite-replacement" => Some("Pair again"),
+                    _ => None,
+                }
+            );
             if scene == "invite-replacement" {
                 assert!(text_of(&rt, "invite-access-2").contains("Paused"));
                 assert!(text_of(&rt, "invite-access-4").contains("replaces all access"));

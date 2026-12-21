@@ -68,6 +68,7 @@ impl ConnectRequest {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ConnectOverlay {
+    pub(super) confirmation: Option<(uuid::Uuid, ConnectRequest)>,
     recovery_target: Option<Outlook>,
     state: ConnectOverlayState,
     known_names: Vec<String>,
@@ -536,7 +537,9 @@ impl ConnectOverlay {
             ConnectOverlayState::Loading => Some("Loading remotes…"),
             ConnectOverlayState::Inspecting { .. } => Some("Inspecting invite…"),
             ConnectOverlayState::Preparing { .. } => Some("Preparing pairing…"),
-            ConnectOverlayState::Redeeming { .. } => Some("Pairing remote…"),
+            ConnectOverlayState::Redeeming { .. } => {
+                Some("Closing lets accepted work finish. Pairing remote…")
+            }
             ConnectOverlayState::Removing { .. } => Some("Removing remote…"),
             ConnectOverlayState::Accepting(accepting) if accepting.asked() => {
                 Some("Accepting the offer…")
@@ -1151,7 +1154,9 @@ impl ConnectOverlay {
             draft.error = Some("Remote name cannot be empty".to_owned());
             return None;
         }
-        if self.known_names.iter().any(|known| known == &name) {
+        if self.known_remotes.iter().any(|known| {
+            known.name == name && known.fingerprint != draft.prepared.as_ref().unwrap().fingerprint
+        }) {
             draft.error = Some(format!("A remote named `{name}` already exists"));
             return None;
         }
@@ -1576,6 +1581,9 @@ impl ConnectOverlay {
         if !self.awaits_redemption(request) {
             return;
         }
+        self.known_remotes
+            .retain(|r| r.fingerprint != remote.fingerprint);
+        self.known_names = self.known_remotes.iter().map(|r| r.name.clone()).collect();
         self.known_names.push(remote.name.clone());
         self.remote_statuses
             .insert(remote.name.clone(), RemoteProbeStatus::Available);

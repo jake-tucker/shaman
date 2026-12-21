@@ -217,6 +217,7 @@ pub struct ClientModel {
     /// How this machine's Server's updater stands, whichever way the Outlook
     /// is turned.
     pub(crate) update: crate::update::UpdateStanding,
+    pub pairing: crate::invite::PairingProgress,
     pub(crate) verification: Option<crate::invite::Verification>,
     pub(crate) invite_review: Option<crate::invite::Review>,
     /// Shared pure Windows WSL2 management and bootstrap flow state, whichever
@@ -357,6 +358,7 @@ impl ClientModel {
             intervention_armed_until: None,
             notices: ModelNotices::default(),
             update: crate::update::UpdateStanding::default(),
+            pairing: Default::default(),
             verification: None,
             invite_review: None,
             wsl: crate::wsl::WslFlow::default(),

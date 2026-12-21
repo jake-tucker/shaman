@@ -2941,6 +2941,8 @@ pub(crate) const SCENES: &[Scene] = &[
     ("invite-replacement", |w| {
         invite_verification(w, InvitePose::Replacement)
     }),
+    ("invite-uncertain", |w| invite_completion(w, false)),
+    ("invite-retry-saving", |w| invite_completion(w, true)),
     ("invite-refused", |w| {
         invite_verification(w, InvitePose::Refused)
     }),
@@ -8885,6 +8887,24 @@ fn pose_serving(w: &mut Window, listener: Option<shaman_protocol::ListenerState>
             let _ = w.model.confirm_identity_step();
         }
     }
+}
+
+fn invite_completion(w: &mut Window, confirmed: bool) {
+    invite_verification(w, InvitePose::Verified);
+    let id = w.model.pair_draft().unwrap().reference();
+    w.model.show_pairing_progress();
+    let unsaved = shaman_protocol::InviteCompletion::RetrySaving(fixtures::granting(
+        "studio",
+        shaman_protocol::PeerGrantPreset::Operate.grant(),
+    ));
+    w.model.finish_pairing(
+        id,
+        if confirmed {
+            Ok(&unsaved)
+        } else {
+            Err(shaman_client_model::invite::UNCERTAIN)
+        },
+    );
 }
 
 enum InvitePose {

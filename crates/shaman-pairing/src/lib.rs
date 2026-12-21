@@ -894,6 +894,7 @@ pub fn author_header(author: &crate::protocol::Author) -> header::HeaderValue {
         .expect("base64 is a valid header value")
 }
 
+#[derive(Clone)]
 pub struct PairingFailure {
     pub code: SessionErrorCode,
     pub message: String,

@@ -96,11 +96,6 @@ impl TuiClient {
 pub(super) enum TuiRequest {
     /// A transition of a surface whose requests are still the TUI's.
     Transition(ApplicationTransition),
-    ConfirmInvite(
-        crate::tui::ConnectRequest,
-        crate::protocol::RedeemInviteRequest,
-        shaman_client_model::invite::Verified,
-    ),
     /// Claim of the Server the Notice of the offer to pair back `id`, once a
     /// frame that could show it is drawn.
     ClaimOfferNotice(uuid::Uuid),
@@ -200,13 +195,6 @@ impl Client for TuiClient {
 
     fn carry_out(&mut self, request: TuiRequest, context: OwnRequestContext<'_, TuiAnswer>) {
         match request {
-            TuiRequest::ConfirmInvite(request, redemption, review) => spawn_invite_redemption(
-                context.access_commands(),
-                request,
-                redemption,
-                review,
-                Answers::access(&context, TuiAnswer::Pairing),
-            ),
             TuiRequest::Transition(transition) => self.transition(transition, &context),
             TuiRequest::ClaimOfferNotice(id) => spawn_offer_notice_claim(
                 context.access_commands(),
@@ -853,16 +841,6 @@ pub(super) enum PairingResult {
         invite: crate::protocol::InviteText,
         error: String,
     },
-    RemoteRedeemed {
-        request: crate::tui::ConnectRequest,
-        remote: crate::protocol::Remote,
-    },
-    InviteRedemptionFailed {
-        request: crate::tui::ConnectRequest,
-        error: String,
-        login_needed_at: Option<String>,
-        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
-    },
     RemoteProbed {
         id: u64,
         result: Result<crate::protocol::RemoteHealth, String>,
@@ -870,30 +848,6 @@ pub(super) enum PairingResult {
     RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
     IncomingConnectivity(Box<crate::protocol::LocalConnectivitySnapshot>),
     ServingStandingRead(crate::protocol::ServingStanding),
-}
-
-fn spawn_invite_redemption(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    redemption: crate::protocol::RedeemInviteRequest,
-    review: shaman_client_model::invite::Verified,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands
-            .redeem_review(review.review.reference, redemption)
-            .await
-        {
-            Ok(remote) => PairingResult::RemoteRedeemed { request, remote },
-            Err(error) => PairingResult::InviteRedemptionFailed {
-                request,
-                login_needed_at: relay_login_needed(&error),
-                identity_problem: identity_problem(&error),
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
 }
 
 /// What the Server answered in refusing, wherever in `error`'s chain it is.
@@ -923,7 +877,7 @@ fn identity_refusal_said(error: &anyhow::Error) -> String {
 
 /// The Relay a refusal says a login is needed at, where that is why: what
 /// the Server's typed reason names, never what its words say.
-fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
+pub(super) fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
     error
         .downcast_ref::<crate::protocol::SessionError>()?
         .unreachable

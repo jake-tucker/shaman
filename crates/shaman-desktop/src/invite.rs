@@ -33,6 +33,20 @@ impl Window {
             }
             Command::ConnectClose => self.close_invite(),
             Command::ConnectReviewBack => self.model.leave_verification(),
+            Command::ConnectConfirm if index == 1 || index == 2 => {
+                let command = if index == 2 {
+                    self.model.pairing.retry()
+                } else {
+                    self.model.pair_draft()
+                };
+                if let Some(command) = command {
+                    self.close_invite();
+                    self.model.show_pairing_progress();
+                    self.reply(vec![crate::run::Ask::Runtime(
+                        shaman_client_runtime::RuntimeRequest::Pair(command),
+                    )]);
+                }
+            }
             Command::ConnectConfirm if self.model.invite_name_error().is_none() => {
                 if self.model.verification_error().is_some() {
                     self.model.leave_verification()
@@ -80,7 +94,9 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
     }
     let verified = w.model.verification_open();
     let refused = w.model.verification_error().is_some();
-    let title = if refused {
+    let title = if matches!(review, Review::Completion(_)) {
+        "Pairing"
+    } else if refused {
         "Could not verify machine"
     } else if verified {
         "Review offered access"
@@ -108,6 +124,11 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             stick_bottom: false,
         });
     match review {
+        Review::Completion(message) => {
+            if !w.model.pairing.needs_save() && !w.model.pairing.busy() {
+                body = body.child(line("invite-result".into(), message.clone()));
+            }
+        }
         Review::Entry | Review::Error(_) => {
             let label = if let Review::Error(message) = review {
                 body = body.child(line("invite-error".into(), (*message).into()));
@@ -162,6 +183,19 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 );
                 body = body
                     .child(line("invite-sharing".into(), review.other_sharing_line))
+                    .child(line(
+                        "invite-local-sharing".into(),
+                        format!(
+                            "{}: {}",
+                            review.local_sharing_label,
+                            if review.initial_local_share {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        ),
+                    ))
+                    .child(line("invite-disclosure".into(), review.disclosure.into()))
                     .child(line(
                         "invite-cancel-note".into(),
                         review.cancellation_note.into(),
@@ -283,11 +317,25 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .color(c.text_base),
         )
         .child(body);
-    let panel = if verified {
+    let panel = if w.model.pairing.needs_save() {
+        panel
+            .child(line(
+                "invite-save-warning".into(),
+                shaman_client_model::invite::UNSAVED.into(),
+            ))
+            .child(action(kit, "Retry saving", Command::ConnectConfirm, 2))
+    } else if w.model.pairing.busy() {
+        panel.child(line(
+            "invite-busy".into(),
+            "Pairing in progress. Closing lets accepted work finish.".into(),
+        ))
+    } else if verified {
         let panel = if refused {
             panel
                 .child(action(kit, "Try again", Command::ConnectConfirm, 0))
                 .child(action(kit, "Use another invite", Command::PairOpen, 0))
+        } else if let Some(label) = w.model.pair_label() {
+            panel.child(action(kit, label, Command::ConnectConfirm, 1))
         } else {
             panel
         };
@@ -298,7 +346,13 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let panel = panel
         .child(action(
             kit,
-            if verified { "Cancel" } else { "Close" },
+            if verified {
+                "Cancel"
+            } else if matches!(review, Review::Completion(_)) && !w.model.pairing.busy() {
+                "Done"
+            } else {
+                "Close"
+            },
             Command::ConnectClose,
             0,
         ))

@@ -1037,16 +1037,17 @@ impl RunLoop {
                 redemption,
             } => {
                 let state = &mut self.application.state;
-                let Some(review) = state.model.verified_invite().cloned() else {
-                    if let Some((request, prepare)) = state.connect_overlay.retry_prepare() {
-                        self.asks_for(Transition::PrepareInvite { request, prepare }, asks)
-                    }
-                    return;
-                };
-                state.model.leave_verification();
-                asks.push(Ask::Own(TuiRequest::ConfirmInvite(
-                    request, redemption, review,
-                )));
+                if let Some(command) = state
+                    .model
+                    .pairing
+                    .retry()
+                    .or_else(|| state.model.confirm_pairing(redemption))
+                {
+                    state.connect_overlay.confirmation = Some((command.reference(), request));
+                    asks.push(runtime(RuntimeRequest::Pair(command)));
+                } else if let Some((request, prepare)) = state.connect_overlay.retry_prepare() {
+                    self.asks_for(Transition::PrepareInvite { request, prepare }, asks)
+                }
             }
             own => asks.push(Ask::Own(TuiRequest::Transition(own))),
         }
@@ -1819,6 +1820,57 @@ impl RunLoop {
                     self.retries_waiting_on_relays(asks);
                 }
             }
+            RuntimeEvent::PairingFinished(id, result) => {
+                let state = &mut self.application.state;
+                if !state.model.finish_pairing(id, result.as_ref().as_ref()) {
+                    return Ok(());
+                }
+                self.needs_redraw = true;
+                if let Some((_, request)) = state
+                    .connect_overlay
+                    .confirmation
+                    .take()
+                    .filter(|(expected, _)| *expected == id)
+                {
+                    let event = match *result {
+                        Ok(crate::protocol::InviteCompletion::Saved(remote)) => {
+                            ApplicationEvent::RemoteRedeemed { request, remote }
+                        }
+                        Ok(crate::protocol::InviteCompletion::RetrySaving(_)) => {
+                            ApplicationEvent::InviteRedemptionFailed {
+                                request,
+                                error: shaman_client_model::invite::UNSAVED.into(),
+                                login_needed_at: None,
+                                identity_problem: None,
+                            }
+                        }
+                        Err(error)
+                            if error
+                                .downcast_ref::<crate::protocol::SessionError>()
+                                .is_some_and(|e| {
+                                    e.code
+                                        == crate::protocol::SessionErrorCode::PairingOutcomeUnknown
+                                }) =>
+                        {
+                            if state.connect_overlay.awaits_redemption(request) {
+                                state.connect_overlay.fail_invite_entry(
+                                    shaman_client_model::invite::UNCERTAIN.into(),
+                                );
+                            }
+                            return Ok(());
+                        }
+                        Err(error) => ApplicationEvent::InviteRedemptionFailed {
+                            request,
+                            login_needed_at: own::relay_login_needed(&error),
+                            identity_problem: error
+                                .downcast_ref::<crate::protocol::SessionError>()
+                                .and_then(|e| e.identity_problem.clone()),
+                            error: error.to_string(),
+                        },
+                    };
+                    self.apply(event, asks)?;
+                }
+            }
             RuntimeEvent::InviteVerification(answer) => {
                 let state = &mut self.application.state;
                 if let Some(result) = state.model.receive_verification(answer) {
@@ -2273,20 +2325,6 @@ impl RunLoop {
                 request,
                 invite,
                 error,
-            },
-            PairingResult::RemoteRedeemed { request, remote } => {
-                ApplicationEvent::RemoteRedeemed { request, remote }
-            }
-            PairingResult::InviteRedemptionFailed {
-                request,
-                error,
-                login_needed_at,
-                identity_problem,
-            } => ApplicationEvent::InviteRedemptionFailed {
-                request,
-                error,
-                login_needed_at,
-                identity_problem,
             },
             PairingResult::RemoteProbed { id, result } => {
                 let Some(name) = self

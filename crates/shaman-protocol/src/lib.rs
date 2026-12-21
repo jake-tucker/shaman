@@ -3863,6 +3863,14 @@ pub struct ConfirmInviteReview {
     pub request: RedeemInviteRequest,
 }
 
+/// Private loopback outcome. The review reference doubles as a one-use
+/// operation capability known to the initiator before dispatch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum InviteCompletion {
+    Saved(Remote),
+    RetrySaving(Remote),
+}
+
 pub const INVITE_REVIEW_SECONDS: u64 = 120;
 
 /// The connecting user's choices when redeeming an Invite. `ways` must be the

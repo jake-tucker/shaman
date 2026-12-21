@@ -50,6 +50,7 @@ pub struct ListedRemote {
 
 #[derive(Clone, Debug)]
 pub enum Review {
+    Completion(String),
     Entry,
     Error(&'static str),
     Ready {

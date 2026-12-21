@@ -1719,6 +1719,7 @@ impl TuiState {
         self.close_composer_mode();
         match self.model.invite_review() {
             Some(Review::Ready { .. }) => self.connect_overlay.reviewing(),
+            Some(Review::Completion(_)) => (),
             Some(Review::Entry) => {
                 self.connect_overlay.open_invite_entry();
             }

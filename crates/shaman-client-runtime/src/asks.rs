@@ -311,6 +311,7 @@ pub enum RuntimeRequest {
     Wsl(shaman_client_model::wsl::WslAsk),
     RemoteEdit(shaman_protocol::RemoteEdit),
     RelayEntries(shaman_client_model::relays::Request),
+    Pair(shaman_client_model::invite::PairCommand),
     VerifyInvite(shaman_client_model::invite::Verify),
     Identity(shaman_client_model::identity_step::IdentityAsk),
     /// Carry out what the model asks of a Forge: this machine's Server's

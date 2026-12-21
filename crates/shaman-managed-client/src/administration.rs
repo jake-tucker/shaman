@@ -384,15 +384,27 @@ impl Administration {
         Ok(review.terms)
     }
 
-    pub async fn redeem_review(
+    pub async fn accept_review(
         &self,
         reference: uuid::Uuid,
         request: RedeemInviteRequest,
-    ) -> Result<Remote> {
+    ) -> Result<bool> {
         self.post(
             &["pairing", "invites", "confirm"],
             &shaman_protocol::ConfirmInviteReview { reference, request },
             "Confirm invite review",
+        )
+        .await
+    }
+    pub async fn confirmation(
+        &self,
+        reference: uuid::Uuid,
+        save: bool,
+    ) -> Result<shaman_protocol::InviteCompletion> {
+        self.post(
+            &["pairing", "invites", if save { "save" } else { "status" }],
+            &reference,
+            "Pairing result",
         )
         .await
     }
