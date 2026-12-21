@@ -371,16 +371,15 @@ impl SessionStore {
     /// `subagent`'s work, telling no one, as Shaman stops: the queue is lost
     /// with the process, as a restart loses it.
     pub(crate) fn forget_queued_delegations(&self, subagent: SessionId) {
-        if let Some(record) = self
+        if let Some(live) = self
             .state
             .lock()
             .expect("Session store lock is not poisoned")
             .sessions
             .get_mut(&subagent)
+            .and_then(|record| record.live.as_deref_mut())
         {
-            if let Some(live) = record.live.as_deref_mut() {
-                live.queued_delegations = Default::default();
-            }
+            live.queued_delegations = Default::default();
         }
     }
 
