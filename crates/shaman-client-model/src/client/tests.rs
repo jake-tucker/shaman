@@ -2272,6 +2272,7 @@ fn two_clients_follow_renames_and_forget_absent_access_on_reattachment() {
         hear(
             client,
             ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                private: vec![],
                 serial: 1,
                 ..Default::default()
             }),

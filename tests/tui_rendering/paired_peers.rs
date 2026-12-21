@@ -270,6 +270,7 @@ fn stands(application: &mut Application, serial: u64, state: InviteState) {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
+                private: vec![],
                 serial,
                 state,
                 redeemed_by: None,
@@ -735,7 +736,7 @@ fn every_peer_is_removed_at_once_by_a_key_pressed_twice_naming_how_many() {
 
     press_each(&mut application, [KeyCode::Char('X')]);
     assert_says(&application, "Remove all 3 peers of this server?");
-    let ApplicationTransition::Peers(PeerAsk::RemoveEvery { request_id }) =
+    let ApplicationTransition::Peers(PeerAsk::RemoveEvery { request_id, .. }) =
         press(&mut application, KeyCode::Char('X'))
     else {
         panic!("second press removes all peers")
@@ -844,4 +845,23 @@ fn ending_an_invite_is_separate_and_a_replacement_needs_fresh_confirmation() {
         press(&mut application, KeyCode::Char('d')),
         ApplicationTransition::Peers(PeerAsk::EndInvite { serial: 42, .. })
     ));
+}
+
+#[test]
+fn bulk_removal_with_no_peers_rechecks_an_invite_of_the_same_count() {
+    let mut app = opened(true, vec![]);
+    stands(&mut app, 41, InviteState::Standing);
+    press_each(&mut app, [KeyCode::Char('X')]);
+    assert_says(&app, "no peers paired");
+    stands(&mut app, 42, InviteState::Standing);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('X')),
+        ApplicationTransition::Continue
+    );
+    let ApplicationTransition::Peers(PeerAsk::RemoveEvery { review, .. }) =
+        press(&mut app, KeyCode::Char('X'))
+    else {
+        panic!("fresh confirmation")
+    };
+    assert_eq!(review.invite, Some(42));
 }

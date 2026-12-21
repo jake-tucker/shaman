@@ -173,7 +173,10 @@ pub(super) fn pose_peer_edited(window: &mut Window) {
 pub(super) fn pose_peer_removal(window: &mut Window, every: bool) {
     pose_managed_peers(window);
     let one = &window.model.peers()[0];
-    window.settings.peers.pose_removal((!every).then_some(one));
+    window
+        .settings
+        .peers
+        .pose_removal((!every).then_some(one), window.model.inbound_review());
 }
 
 /// "Paired machines" with the inline connection-sharing expansion review open,

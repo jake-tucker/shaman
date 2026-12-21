@@ -305,7 +305,11 @@ fn held(peer: &str, answer: Option<OfferAcceptance>) -> HeldOffer {
 fn offers(application: &mut Application, held: Vec<HeldOffer>, made: Vec<MadeOffer>) {
     pushed(
         application,
-        ManagedEvent::PairBack(PairBackOffers { held, made }),
+        ManagedEvent::PairBack(PairBackOffers {
+            held,
+            made,
+            work: vec![],
+        }),
     );
 }
 

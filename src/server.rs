@@ -3830,6 +3830,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 direct_addresses: state.serving.subscribe_direct_addresses(),
                 interactive: state.interactive_activity.subscribe(),
                 invite: state.serving.invite_standing(),
+                work: state.sessions.inbound_work(),
                 offers: state.serving.offers(),
                 remotes: state.serving.redeemer().clone(),
                 peers: state.serving.peer_listing(),
@@ -3870,6 +3871,7 @@ struct ServingEvents {
     direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
     interactive: watch::Receiver<u32>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
+    work: watch::Receiver<Vec<crate::protocol::InboundWork>>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     /// The Remotes this Server is paired with, which its Clients are told of
     /// as they stand and then as each changes.
@@ -3906,6 +3908,7 @@ struct EventStreamState {
     pushed_direct_addresses: Vec<std::net::SocketAddr>,
     interactive: watch::Receiver<u32>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
+    work: watch::Receiver<Vec<crate::protocol::InboundWork>>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     onboarded: watch::Receiver<bool>,
     remotes: crate::pairing::Redeemer,
@@ -3953,7 +3956,12 @@ fn invite_standing_event(standing: &crate::protocol::InviteStanding) -> Event {
         .expect("how an Invite stands always serializes")
 }
 
-fn offers_event(offers: &crate::protocol::PairBackOffers) -> Event {
+fn offers_event(
+    offers: &crate::protocol::PairBackOffers,
+    work: &[crate::protocol::InboundWork],
+) -> Event {
+    let mut offers = offers.clone();
+    offers.work = work.to_vec();
     Event::default()
         .event(crate::protocol::PAIR_BACK_EVENT)
         .json_data(offers)
@@ -4028,6 +4036,7 @@ fn event_stream(
         mut direct_addresses,
         mut interactive,
         mut invite,
+        mut work,
         mut offers,
         remotes,
         peers,
@@ -4064,7 +4073,7 @@ fn event_stream(
     let initial_direct_addresses = serving_direct_addresses_event(&pushed_direct_addresses);
     // Empty readings replace anything a previous attachment held.
     let invite_standing = invite_standing_event(&invite.borrow_and_update());
-    let offering = offers_event(&offers.borrow_and_update());
+    let offering = offers_event(&offers.borrow_and_update(), &work.borrow_and_update());
     let busy = interactive_event(*interactive.borrow_and_update());
     // Whether the Server has been onboarded comes last, and then each change
     // of it. A Client read it in its health before the stream opened, so
@@ -4144,6 +4153,7 @@ fn event_stream(
         pushed_direct_addresses,
         interactive,
         invite,
+        work,
         offers,
         onboarded,
         remotes,
@@ -4219,11 +4229,17 @@ fn event_stream(
                     let event = relays_event(&state.relays.borrow_and_update());
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
+                changed = state.work.changed(), if state.work.has_changed().is_ok() => {
+                    if changed.is_ok(){
+                        let event=offers_event(&state.offers.borrow(),&state.work.borrow_and_update());
+                        return Some((Ok(event),state));
+                    }
+                }
                 changed = state.offers.changed() => {
                     if changed.is_err() {
                         return None;
                     }
-                    let event = offers_event(&state.offers.borrow_and_update());
+                    let event = offers_event(&state.offers.borrow_and_update(),&state.work.borrow());
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
                 changed = state.interactive.changed(), if state.interactive.has_changed().is_ok() => {
@@ -4903,11 +4919,27 @@ async fn remove_peer(
 }
 
 /// Removes every Peer at once, and whatever Invite stands.
-async fn remove_every_peer(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn remove_every_peer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    review: Option<Json<crate::protocol::InboundReview>>,
+) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match state.serving.remove_every_peer() {
+    let result = state.sessions.with_inbound_work(|work| {
+        let mut review = review.map(|r| r.0);
+        if let Some(expected) = &mut review
+            && std::mem::take(&mut expected.offers.work) != work
+        {
+            return Err(crate::pairing::PairingFailure::new(
+                crate::protocol::SessionErrorCode::PeerNotFound,
+                "Delegated work changed. Review access again.",
+            ));
+        }
+        state.serving.remove_reviewed_peers(review.as_ref())
+    });
+    match result {
         Ok(removed) => Json(removed).into_response(),
         Err(error) => pairing_error_response(error),
     }
@@ -4919,7 +4951,9 @@ async fn list_offers(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(state.serving.offers().borrow().clone()).into_response()
+    let mut offers = state.serving.offers().borrow().clone();
+    offers.work = state.sessions.with_inbound_work(std::convert::identity);
+    Json(offers).into_response()
 }
 
 /// This Server's user answers an offer a Peer made it.
@@ -8314,6 +8348,7 @@ mod tests {
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
+                work: watch::channel(Vec::new()).1,
                 offers: offers.subscribe(),
                 remotes,
                 peers: crate::serving::PeerListing::empty(),
@@ -8480,6 +8515,7 @@ mod tests {
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
+                work: watch::channel(Vec::new()).1,
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
                 peers: crate::serving::PeerListing::empty(),
@@ -8501,6 +8537,7 @@ mod tests {
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
+                work: watch::channel(Vec::new()).1,
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
                 peers: crate::serving::PeerListing::empty(),

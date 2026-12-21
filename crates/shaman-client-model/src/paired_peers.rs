@@ -1123,7 +1123,7 @@ impl RemovalWords {
     /// there is none.
     pub fn every(count: usize) -> Option<Self> {
         let question = match count {
-            0 => return None,
+            0 => "End all pending access with no peers paired?".to_owned(),
             1 => "Remove the 1 peer of this server?".to_owned(),
             _ => format!("Remove all {count} peers of this server?"),
         };

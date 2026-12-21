@@ -556,6 +556,31 @@ impl PairBack {
     pub(super) fn offers_changed(&self, redeemer: &Redeemer) {
         let peers = self.offering.peers.read().clone();
         let remotes = redeemer.records();
+        let PairBackOffers { held, made, .. } = self.project_offers(&peers, &remotes);
+        let standing = held
+            .iter()
+            .map(|offer| offer.id)
+            .chain(made.iter().map(|offer| offer.id))
+            .collect::<HashSet<_>>();
+        self.under_way().retain(|id, _| standing.contains(id));
+        self.offers.send_if_modified(|offers| {
+            let changed = offers.held != held || offers.made != made;
+            *offers = PairBackOffers {
+                held,
+                made,
+                work: vec![],
+            };
+            changed
+        });
+        self.tellings
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
+    }
+
+    pub(super) fn project_offers(
+        &self,
+        peers: &[StoredPeer],
+        remotes: &[StoredRemote],
+    ) -> PairBackOffers {
         let names = remotes
             .iter()
             .map(|stored| stored.remote.name.clone())
@@ -609,19 +634,11 @@ impl PairBack {
                 })
             })
             .collect::<Vec<_>>();
-        let standing = held
-            .iter()
-            .map(|offer| offer.id)
-            .chain(made.iter().map(|offer| offer.id))
-            .collect::<HashSet<_>>();
-        self.under_way().retain(|id, _| standing.contains(id));
-        self.offers.send_if_modified(|offers| {
-            let changed = offers.held != held || offers.made != made;
-            *offers = PairBackOffers { held, made };
-            changed
-        });
-        self.tellings
-            .send_modify(|changes| *changes = changes.wrapping_add(1));
+        PairBackOffers {
+            held,
+            made,
+            work: vec![],
+        }
     }
 
     // On the side that makes offers.
@@ -797,14 +814,28 @@ impl PairBack {
         Ok(offer)
     }
 
-    /// Ends every token bound to `pin`, however it stands.
-    pub(super) fn retire_bound_tokens(&self, pin: Fingerprint) {
-        self.offering
+    fn retain_tokens(&self, keep: impl FnMut(&IssuedToken) -> bool) {
+        let mut ledger = self
+            .offering
             .invites
             .lock()
-            .expect("Invite ledger lock is not poisoned")
-            .issued
-            .retain(|issued| issued.bound_to != Some(pin));
+            .expect("Invite ledger lock is not poisoned");
+        ledger.issued.retain(keep);
+        ledger.standing.send_if_modified(|s| {
+            let before = s.private.len();
+            s.private.retain(|(key, _)| {
+                ledger.issued.iter().any(|i| {
+                    i.bound_to.is_some_and(|p| p.to_hex() == *key)
+                        && matches!(i.state, TokenState::Outstanding)
+                })
+            });
+            before != s.private.len()
+        });
+    }
+
+    /// Ends every token bound to `pin`, however it stands.
+    pub(super) fn retire_bound_tokens(&self, pin: Fingerprint) {
+        self.retain_tokens(|issued| issued.bound_to != Some(pin));
     }
 
     /// This Server's user withdraws its offer `id`: it issues nothing for it
@@ -828,6 +859,18 @@ impl PairBack {
         // After the record, so a token issued against the record as it was is
         // one this ends, and none is issued against it as it is now.
         self.retire_bound_tokens(remote.server_pin);
+        self.tell_withdrawal(redeemer, id);
+        Ok(())
+    }
+
+    pub(super) fn tell_withdrawal(&self, redeemer: &Redeemer, id: Uuid) {
+        let Some(remote) = redeemer
+            .records()
+            .into_iter()
+            .find(|r| r.offer.as_ref().is_some_and(|o| o.id == id && o.withdrawn))
+        else {
+            return;
+        };
         if let Some(client) = redeemer.client_of(&remote.remote.name) {
             self.take_up_told_offer(
                 redeemer,
@@ -839,7 +882,6 @@ impl PairBack {
                 }),
             );
         }
-        Ok(())
     }
 
     /// Takes how the Remote `remote` says this Server's offer stands, over
@@ -1071,12 +1113,7 @@ impl PairBack {
         )
         .await;
         // It has done what it was for, whatever came of it.
-        self.offering
-            .invites
-            .lock()
-            .expect("Invite ledger lock is not poisoned")
-            .issued
-            .retain(|issued| issued.token != token);
+        self.retain_tokens(|issued| issued.token != token);
         match answer {
             Ok(Spoken::Answered(OfferAnswer::Formed | OfferAnswer::Gone)) => {
                 redeemer.keep_only_offer(pin, None);
@@ -1144,6 +1181,24 @@ impl PairBack {
                 .invites
                 .lock()
                 .expect("Invite ledger lock is not poisoned");
+            if standing_offer().is_none() {
+                return Err(offer_not_found());
+            }
+            let issuance = Uuid::new_v4();
+            invites.standing.send_modify(|s| {
+                s.private.retain(|(key, _)| *key != pin.to_hex());
+                s.private.push((pin.to_hex(), issuance));
+            });
+            let standing = invites.standing.clone();
+            let ttl = self.invite_ttl;
+            tokio::spawn(async move {
+                tokio::time::sleep(ttl).await;
+                standing.send_if_modified(|s| {
+                    let before = s.private.len();
+                    s.private.retain(|(_, id)| *id != issuance);
+                    before != s.private.len()
+                });
+            });
             invites.issued.retain(|issued| issued.bound_to != Some(pin));
             invites.issued.push(IssuedToken {
                 token: token.clone(),
@@ -1926,6 +1981,70 @@ mod tests {
         }
     }
 
+    fn review(server: &ServingController) -> crate::protocol::InboundReview {
+        crate::protocol::InboundReview::capture(
+            &server.list_peers(),
+            &server.offers().borrow(),
+            &server.invite_standing().borrow(),
+        )
+    }
+
+    #[tokio::test]
+    async fn bulk_removal_rechecks_issuance_and_withdraws_even_offline_after_restart() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [a, b] = [&dirs[0], &dirs[1]].map(server);
+        let way = serving(&a).await;
+        let pin = b.identity_key().fingerprint_pin().await.unwrap();
+        let id = offered_to(&a, pin);
+        let before = review(&a);
+        let (_, private) = a
+            .pair_back
+            .issue_bound_invite(a.redeemer(), pin, id, std::slice::from_ref(&way))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(a.remove_reviewed_peers(Some(&before)).is_err());
+        let ordinary = a
+            .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let current = review(&a);
+        assert_eq!(current.private.len(), 1);
+        assert_eq!(current.offers.made.len(), 1);
+        let removed = a
+            .remove_reviewed_peers(Some(&current))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(removed.removed, 0);
+        assert!(removed.invite_discarded);
+        assert!(review(&a).is_empty());
+        for invite in [&ordinary.invite, &private] {
+            assert!(b.redeemer().redeem_invite(redeeming(invite)).await.is_err());
+        }
+        assert!(
+            a.pair_back
+                .issue_bound_invite(a.redeemer(), pin, id, std::slice::from_ref(&way))
+                .await
+                .is_err()
+        );
+        a.shutdown().await;
+        drop(a);
+        let restarted = server(&dirs[0]);
+        assert!(
+            restarted
+                .redeemer()
+                .records()
+                .iter()
+                .any(|r| r.server_pin == pin && r.offer.as_ref().is_some_and(|o| o.withdrawn))
+        );
+        assert!(
+            restarted
+                .pair_back
+                .issue_bound_invite(restarted.redeemer(), pin, id, &[way])
+                .await
+                .is_err()
+        );
+        restarted.shutdown().await;
+    }
+
     /// Shared controllable `InterfaceScanner` for pair-back tests.
     struct TestInterfaceScanner(StdMutex<Vec<super::super::direct_addresses::InterfaceAddress>>);
 
@@ -2080,11 +2199,11 @@ mod tests {
             .issue_bound_invite(a.redeemer(), b_pin, id, std::slice::from_ref(&way))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
-        assert_eq!(
-            *a.invite_standing().borrow(),
-            invite_standing,
-            "an Invite shown nowhere is told of nowhere"
-        );
+        let mut after = a.invite_standing().borrow().clone();
+        let private = std::mem::take(&mut after.private);
+        assert_eq!(private.len(), 1);
+        assert_eq!(private[0].0, b_pin.to_hex());
+        assert_eq!(after, invite_standing, "the public invite is unchanged");
 
         let mut by_earlier = redeeming(&earlier.invite);
         by_earlier.ways = vec![
@@ -2125,6 +2244,7 @@ mod tests {
         assert_eq!(
             *a.invite_standing().borrow(),
             crate::protocol::InviteStanding {
+                private: vec![],
                 serial: later.serial,
                 state: crate::protocol::InviteState::Standing,
                 redeemed_by: None,

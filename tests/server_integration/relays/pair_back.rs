@@ -1255,3 +1255,104 @@ async fn a_relay_the_accepting_machine_holds_no_login_at_is_said_and_it_forms_on
     workstation.shutdown().await;
     laptop.shutdown().await;
 }
+
+async fn inbound_review(server: &TestServer) -> shaman::protocol::InboundReview {
+    shaman::protocol::InboundReview::capture(
+        &server.client.list_peers().await.unwrap(),
+        &server.offers().await,
+        &Default::default(),
+    )
+}
+
+#[tokio::test]
+async fn bulk_removal_with_no_peers_withdraws_an_offline_acceptance_across_restart() {
+    let (workstation, mut laptop) = offered_directly("bulk-away").await;
+    let review = inbound_review(&laptop).await;
+    workstation.accept_offer().await;
+    let removed = laptop
+        .client
+        .administration()
+        .remove_reviewed_peers(Some(&review))
+        .await
+        .unwrap();
+    assert_eq!(removed.removed, 0);
+    laptop.restart().await;
+    assert!(laptop.made_offer().await.withdrawn);
+    laptop.looks_at_remote().await;
+    workstation.offers_clear().await;
+    laptop.offers_clear().await;
+    assert!(workstation.remote_named(LAPTOP).await.is_none());
+    assert_eq!(laptop.peer_count().await, 0);
+    workstation.shutdown().await;
+    laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn bulk_removal_rechecks_acceptance_and_withdrawal_before_committing() {
+    let (workstation, laptop) = offered_directly("bulk-answer").await;
+    let before = inbound_review(&workstation).await;
+    let sent = inbound_review(&laptop).await;
+    workstation.accept_offer().await;
+    let local = workstation.client.administration();
+    assert!(local.remove_reviewed_peers(Some(&before)).await.is_err());
+    assert_eq!(workstation.peer_count().await, 1);
+    laptop
+        .client
+        .withdraw_offer(sent.offers.made[0].id)
+        .await
+        .unwrap();
+    assert!(
+        laptop
+            .client
+            .administration()
+            .remove_reviewed_peers(Some(&sent))
+            .await
+            .is_err()
+    );
+    let current = inbound_review(&workstation).await;
+    local.remove_reviewed_peers(Some(&current)).await.unwrap();
+    assert!(
+        workstation
+            .client
+            .answer_offer(
+                before.offers.held[0].id,
+                AnswerOfferRequest::Accept {
+                    name: LAPTOP.into(),
+                    network_sharing: None
+                }
+            )
+            .await
+            .is_err()
+    );
+    workstation.offers_clear().await;
+    workstation.shutdown().await;
+    laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn bulk_removal_and_enrollment_commit_in_either_order() {
+    let (workstation, laptop) = serving_directly("bulk-enroll").await;
+    let local = workstation.client.administration();
+    let issue = || local.issue_invite(IssueInviteRequest::offering(vec![workstation.way()]));
+    let first = issue().await.unwrap();
+    let mut review = inbound_review(&workstation).await;
+    review.invite = Some(first.serial);
+    let second = issue().await.unwrap();
+    assert!(local.remove_reviewed_peers(Some(&review)).await.is_err());
+    review.invite = Some(second.serial);
+    laptop.redeem_as(second.invite, REMOTE).await.unwrap();
+    assert!(local.remove_reviewed_peers(Some(&review)).await.is_err());
+    assert_eq!(workstation.peer_count().await, 1);
+    let third = issue().await.unwrap();
+    let mut current = inbound_review(&workstation).await;
+    current.invite = Some(third.serial);
+    local.remove_reviewed_peers(Some(&current)).await.unwrap();
+    let other = TestServer::start("bulk-other").await;
+    assert!(other.redeem_as(third.invite, REMOTE).await.is_err());
+    let fresh = issue().await.unwrap();
+    other.redeem_as(fresh.invite, REMOTE).await.unwrap();
+    assert_eq!(workstation.peer_count().await, 1);
+    other.shutdown().await;
+    workstation.shutdown().await;
+    laptop.shutdown().await;
+}

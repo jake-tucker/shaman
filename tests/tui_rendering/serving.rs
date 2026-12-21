@@ -459,6 +459,7 @@ fn told_invite(application: &mut Application, serial: u64, state: InviteState) {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
+                private: vec![],
                 serial,
                 state,
                 redeemed_by: None,
@@ -881,6 +882,7 @@ fn a_redeemed_invite_closes_the_code_on_the_overlay_saying_which_peer_paired() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
+                private: vec![],
                 serial: 7,
                 state: InviteState::Spent,
                 redeemed_by: Some(peer("phone")),
@@ -986,6 +988,7 @@ fn a_peer_removed_after_it_paired_is_no_longer_said_to_have() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::InviteStanding(
             InviteStanding {
+                private: vec![],
                 serial: 7,
                 state: InviteState::Spent,
                 redeemed_by: Some(peer("phone")),

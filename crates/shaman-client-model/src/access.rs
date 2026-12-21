@@ -42,6 +42,7 @@ pub enum PeerAsk<R> {
     /// `DELETE /v1/pairing/peers`, which discards whatever Invite stands too.
     RemoveEvery {
         request_id: R,
+        review: Box<shaman_protocol::InboundReview>,
     },
     RemoveRemote {
         request_id: R,
@@ -560,7 +561,7 @@ pub enum RemovalTarget {
     One(String, Option<shaman_protocol::SessionTimestamp>),
     Remote(RemoteTarget),
     Invite(u64),
-    Every,
+    Every(Box<shaman_protocol::InboundReview>),
 }
 
 impl RemovalTarget {
@@ -579,7 +580,10 @@ impl RemovalTarget {
                 request_id,
                 peer_id: peer_id.clone(),
             },
-            Self::Every => PeerAsk::RemoveEvery { request_id },
+            Self::Every(review) => PeerAsk::RemoveEvery {
+                request_id,
+                review: review.clone(),
+            },
         }
     }
 
@@ -591,12 +595,21 @@ impl RemovalTarget {
                 .iter()
                 .find(|peer| peer.id == *id)
                 .map(RemovalWords::of),
-            Self::Every => RemovalWords::every(peers.len()),
+            Self::Every(review) => RemovalWords::every(review.peers.len()),
         }
     }
 }
 
 impl crate::client::ClientModel {
+    pub fn inbound_review(&self) -> Box<shaman_protocol::InboundReview> {
+        let access = self.access_reading();
+        Box::new(shaman_protocol::InboundReview::capture(
+            self.peers(),
+            &access.offers,
+            &access.invite,
+        ))
+    }
+
     pub fn removal_current(&self, target: &RemovalTarget) -> bool {
         let reading = self.access_reading();
         reading.ready
@@ -614,7 +627,9 @@ impl crate::client::ClientModel {
                     .peers()
                     .iter()
                     .any(|p| p.id == *id && p.paired_at == *stamp),
-                RemovalTarget::Every => true,
+                RemovalTarget::Every(review) => {
+                    !review.is_empty() && **review == *self.inbound_review()
+                }
             }
     }
 
@@ -643,7 +658,43 @@ impl crate::client::ClientModel {
                     .any(|offer| offer.remote == target.name),
             ),
             RemovalTarget::Invite(_) => String::new(),
-            RemovalTarget::Every => MachineAccess::remove_all_effects(here),
+            RemovalTarget::Every(review) => {
+                let mut lines = vec![MachineAccess::remove_all_effects(here)];
+                for (id, _, name) in &review.peers {
+                    lines.push(format!(
+                        "{name} · {} loses access and its delegated work is deleted.",
+                        short_fingerprint(id)
+                    ));
+                }
+                for work in &review.offers.work {
+                    lines.push(format!(
+                        "Delete {} ({}) and its tree for {}.",
+                        work.name,
+                        work.session,
+                        short_fingerprint(&work.owner)
+                    ));
+                }
+                if review.invite.is_some() {
+                    lines.push("The standing invite ends.".into());
+                }
+                for (key, _) in &review.private {
+                    lines.push(format!(
+                        "Private invite for {} ends.",
+                        short_fingerprint(key)
+                    ));
+                }
+                for o in &review.offers.held {
+                    lines.push(format!("Offer from {} ends.", o.peer));
+                }
+                for o in &review.offers.made {
+                    lines.push(format!(
+                        "Offer to {} is withdrawn even if accepted offline.",
+                        o.remote
+                    ));
+                }
+                lines.push("Serving settings stay unchanged.".into());
+                lines.join(" ")
+            }
         };
         if effects.is_empty() {
             words.effects.to_owned()

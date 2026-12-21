@@ -1927,6 +1927,7 @@ async fn a_client_is_told_of_an_invite_replaced_or_expired_by_any_hand() {
     assert_eq!(
         expired,
         InviteStanding {
+            private: vec![],
             serial: second.serial,
             state: InviteState::Expired,
             redeemed_by: None,

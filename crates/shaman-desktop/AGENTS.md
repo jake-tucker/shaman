@@ -70,6 +70,8 @@ both).
 
 ## Scenes and pictures
 
+`settings-pending-removal` shows the removal review for a standing invite with no peers paired.
+
 A **scene** is a named state of the window: a function over [`Window`](src/window.rs), listed in `SCENES` in
 [`src/scenes.rs`](src/scenes.rs). The same scenes are what `--snap` pictures and what the tests draw, so a state worth
 looking at is a scene, and a test that draws it uses it by name (`scenes::scene("mac")`). The module is compiled into

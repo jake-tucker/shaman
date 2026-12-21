@@ -309,7 +309,12 @@ fn removing_peers_names_them_and_says_what_it_ends() {
     );
     assert_eq!(one.confirm, "Remove");
 
-    assert_eq!(RemovalWords::every(0), None);
+    assert!(
+        RemovalWords::every(0)
+            .unwrap()
+            .question
+            .contains("no peers paired")
+    );
     let single = RemovalWords::every(1).unwrap();
     assert_eq!(single.question, "Remove the 1 peer of this server?");
     let all = RemovalWords::every(3).unwrap();

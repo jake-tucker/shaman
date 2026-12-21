@@ -6318,6 +6318,7 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
         &mut rt,
         server(ManagedEvent::InviteStanding(
             shaman_protocol::InviteStanding {
+                private: vec![],
                 serial: 1,
                 state: shaman_protocol::InviteState::Standing,
                 ..Default::default()
