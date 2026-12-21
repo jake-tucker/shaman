@@ -400,7 +400,11 @@ impl ClientModel {
     }
     fn restore_invite_draft(&mut self) {
         self.issuance.revealed = false;
-        self.issuance.reviewing = self.live_serial();
+        self.issuance.reviewing = self
+            .access_reading
+            .invite
+            .is_standing()
+            .then_some(self.access_reading.invite.serial);
         if let Some(saved) = &self.issuance.saved {
             self.invite_choices = Some(saved.choices.clone());
             self.issuance.grant = saved.grant.clone();
@@ -570,6 +574,33 @@ pub fn review_grant(
     ))
 }
 
+pub fn grant_summary(grant: &shaman_protocol::PeerGrant) -> String {
+    let mut summary = grant.summary();
+    let details = permissions(grant);
+    if !details.is_empty() {
+        summary.push_str(" · ");
+        summary.push_str(&details);
+    }
+    summary
+}
+
+pub const ALL_UNAVAILABLE: &str =
+    "All offered ways are unavailable. Create a replacement with current ways.";
+
+fn hostname_endpoints(names: &[String], listener: Option<u16>) -> BTreeSet<(String, u16)> {
+    let ports = listener.and_then(|p| shaman_protocol::DirectPorts::from_tcp(p).ok());
+    names
+        .iter()
+        .filter_map(|name| {
+            let spec = shaman_protocol::HostnameSpec::parse(name).ok()?;
+            Some((
+                spec.canonical_key().0,
+                spec.resolve_effective(ports)?.tcp.get(),
+            ))
+        })
+        .collect()
+}
+
 pub fn permissions(grant: &shaman_protocol::PeerGrant) -> String {
     grant
         .capabilities()
@@ -627,6 +658,7 @@ struct PendingInvite {
     id: uuid::Uuid,
     grant: shaman_protocol::PeerGrant,
     draft: Option<SavedDraft>,
+    request: IssueInviteRequest,
 }
 
 #[derive(Clone, Debug)]
@@ -702,6 +734,9 @@ impl Issuance {
             .map(|i| (i.serial, InviteEnd::Discarded))
             .or(self.ended);
         *self = Self {
+            message: ended
+                .filter(|(_, reason)| *reason == InviteEnd::Discarded)
+                .map(|_| "Serving stopped and discarded your invite.".into()),
             ended,
             ..Default::default()
         };
@@ -788,30 +823,47 @@ impl ClientModel {
             .as_ref()
             .filter(|i| self.issuance.attachment == Attachment::Current && now < i.expires_at)
     }
-    pub fn live_terms(&self, now: SystemTime) -> Option<String> {
-        let live = self.access_reading.invite.live.as_ref()?;
-        if now >= live.expires_at {
-            return None;
+    pub fn acknowledge_invite(&mut self, now: SystemTime, seen: Option<u64>) {
+        if self.invite_choices.is_some()
+            && !self.issuance.pending()
+            && self.live_serial(now) == seen
+        {
+            self.issuance.reviewing = seen;
+            self.issuance.message = None;
         }
+    }
+
+    pub fn live_terms(&self, now: SystemTime) -> Option<String> {
+        self.live_serial(now)?;
+        let live = self.access_reading.invite.live.as_ref()?;
         let ways = live
             .ways
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        Some(format!(
-            "{} · {} · {ways}",
-            live.grant.summary(),
-            permissions(&live.grant)
-        ))
+        Some(format!("{} · {ways}", grant_summary(&live.grant)))
     }
 
-    pub fn invite_warning(&self) -> Option<&'static str> {
+    pub fn invite_warning(&self, now: SystemTime) -> Option<&'static str> {
+        self.live_serial(now)?;
         let live = self.access_reading.invite.live.as_ref()?;
         let (ips, names) = self.network_group();
         let sources = self.invite_sources();
         let open = self.serving_listener().reachable_by_others();
         let reliable = sources.scan_error.is_none() && !sources.scan_overflow;
+        let current = hostname_endpoints(
+            &names,
+            match self.serving_listener() {
+                ListenerState::Open { address } => Some(address.port()),
+                _ => None,
+            },
+        );
+        let original = hostname_endpoints(
+            &live.configured_hostnames,
+            live.network.as_ref().map(|n| n.listener.port()),
+        );
+        let addresses = |ips: &[SocketAddr]| ips.iter().copied().collect::<BTreeSet<_>>();
         let mut changed = live.network.as_ref().is_some_and(|network| {
             self.serving_listener()
                 != &ListenerState::Open {
@@ -819,8 +871,8 @@ impl ClientModel {
                 }
                 || sources.udp != network.udp
                 || network.automatic
-                    && ((reliable && ips != live.automatic_addresses)
-                        || names != live.configured_hostnames)
+                    && ((reliable && addresses(&ips) != addresses(&live.automatic_addresses))
+                        || current != original)
         });
         let mut unavailable = 0;
         for way in &live.ways {
@@ -828,11 +880,9 @@ impl ClientModel {
                 Way::Direct(a) => {
                     !open || reliable && live.automatic_addresses.contains(a) && !ips.contains(a)
                 }
-                Way::Hostname { host, .. } => {
-                    !open
-                        || live.configured_hostnames.iter().any(|name| {
-                            name.split(':').next() == Some(host.as_str()) && !names.contains(name)
-                        })
+                Way::Hostname { host, port } => {
+                    let endpoint = (host.to_ascii_lowercase(), *port);
+                    !open || original.contains(&endpoint) && !current.contains(&endpoint)
                 }
                 Way::Relay(a) => {
                     self.access_reading.relays.is_some()
@@ -847,25 +897,23 @@ impl ClientModel {
             unavailable += usize::from(gone);
         }
         if unavailable > 0 && unavailable == live.ways.len() {
-            Some("All offered ways are unavailable. Create a replacement with current ways.")
+            Some(ALL_UNAVAILABLE)
         } else {
             changed.then_some("Some ways changed. The original invite is unchanged and other ways may still work.")
         }
     }
 
-    pub fn live_serial(&self) -> Option<u64> {
+    pub fn live_serial(&self, now: SystemTime) -> Option<u64> {
         let s = &self.access_reading.invite;
-        s.is_standing()
-            .then_some(s.serial)
-            .into_iter()
-            .chain(
-                self.issuance
-                    .private
-                    .as_ref()
-                    .filter(|_| self.issuance.attachment == Attachment::Current)
-                    .map(|i| i.serial),
-            )
-            .max()
+        (self.issuance.attachment == Attachment::Current
+            && s.is_standing()
+            && s.live.as_ref().is_none_or(|live| live.expires_at > now)
+            && self
+                .issuance
+                .private
+                .as_ref()
+                .is_none_or(|i| i.expires_at > now))
+        .then_some(s.serial)
     }
     /// Register either renderer's confirmed request before dispatch.
     pub fn track_issuance(&mut self, id: uuid::Uuid, request: &IssueInviteRequest) -> bool {
@@ -899,17 +947,23 @@ impl ClientModel {
                     .collect(),
             },
         });
-        self.issuance.pending = Some(Box::new(PendingInvite { id, grant, draft }));
+        self.issuance.pending = Some(Box::new(PendingInvite {
+            id,
+            grant,
+            draft,
+            request: request.clone(),
+        }));
         self.issuance.message = None;
         true
     }
     pub fn start_issuance(
         &mut self,
         reviewed: &IssueInviteRequest,
+        now: SystemTime,
     ) -> Option<(uuid::Uuid, IssueInviteRequest)> {
         if self.issuance.pending()
             || self.issuance.attachment != Attachment::Current
-            || self.issuance.reviewing != self.live_serial()
+            || self.issuance.reviewing != self.live_serial(now)
         {
             return None;
         }
@@ -941,6 +995,33 @@ impl ClientModel {
             }
             Ok(invite) => invite,
         };
+        // The direct reply can overtake the ordered stream. Advance the whole
+        // ordinary standing together, leaving independent bound invites alone.
+        let standing = &mut self.access_reading.invite;
+        if standing.serial < i.serial {
+            let request = pending.request;
+            standing.serial = i.serial;
+            standing.state = shaman_protocol::InviteState::Standing;
+            standing.redeemed_by = None;
+            standing.live = Some(Box::new(shaman_protocol::LiveInvite {
+                expires_at: i.expires_at,
+                grant: pending.grant,
+                ways: i.ways.clone(),
+                network: request.reviewed_network,
+                configured_hostnames: request.configured_hostnames,
+                automatic_addresses: request
+                    .ways
+                    .iter()
+                    .filter_map(|w| {
+                        if let Way::Direct(a) = w {
+                            Some(*a)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            }));
+        }
         self.issuance.saved = pending.draft;
         self.cancel_invite_ways();
         self.issuance.ended = None;
@@ -1034,6 +1115,120 @@ mod tests {
     }
 
     #[test]
+    fn warning_compares_sets_and_effective_hostname_ports() {
+        let mut m = model();
+        let now = SystemTime::UNIX_EPOCH;
+        let listener = "0.0.0.0:7443".parse().unwrap();
+        let ips = vec![
+            "10.0.0.1:7443".parse().unwrap(),
+            "10.0.0.2:7443".parse().unwrap(),
+        ];
+        m.hear_serving_listener(ListenerState::Open { address: listener });
+        m.invite_sources.addresses = ips.clone();
+        m.settings.serving.hostnames = vec!["desk.example:8443".into(), "desk.example".into()];
+        let relay = "https://relay.example";
+        m.access_reading.relays = Some(shaman_protocol::RelayListing {
+            instance: uuid::Uuid::new_v4(),
+            revision: 1,
+            relays: vec![Relay {
+                address: relay.into(),
+                state: RelayState::LoggedIn,
+                serve_through: true,
+                unreachable: None,
+                account: None,
+                login: None,
+                login_needed_notice: None,
+                pinned_in: None,
+            }],
+        });
+        let live = shaman_protocol::LiveInvite {
+            expires_at: now + std::time::Duration::from_secs(1),
+            grant: PeerGrantPreset::Observe.grant(),
+            network: Some(ReviewedNetwork {
+                listener,
+                udp: None,
+                automatic: true,
+            }),
+            configured_hostnames: vec!["Desk.EXAMPLE".into(), "desk.example:8443".into()],
+            automatic_addresses: ips.iter().rev().copied().collect(),
+            ways: vec![
+                Way::Direct(ips[0]),
+                Way::Direct(ips[1]),
+                Way::Relay(relay.into()),
+                Way::Hostname {
+                    host: "desk.example".into(),
+                    port: 7443,
+                },
+                Way::Hostname {
+                    host: "desk.example".into(),
+                    port: 8443,
+                },
+            ],
+        };
+        m.access_reading.invite = shaman_protocol::InviteStanding {
+            serial: 1,
+            live: Some(Box::new(live)),
+            ..Default::default()
+        };
+        assert_eq!(m.invite_warning(now), None);
+        m.invite_sources.addresses.clear();
+        assert!(m.invite_warning(now).unwrap().contains("Some ways changed"));
+        m.access_reading.relays.as_mut().unwrap().relays.clear();
+        m.hear_serving_listener(ListenerState::Open {
+            address: "0.0.0.0:9443".parse().unwrap(),
+        });
+        assert_ne!(m.invite_warning(now), Some(ALL_UNAVAILABLE));
+        m.settings.serving.hostnames.remove(0);
+        assert_eq!(m.invite_warning(now), Some(ALL_UNAVAILABLE));
+        assert!(
+            m.live_serial(now + std::time::Duration::from_secs(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn direct_replacement_overtakes_standing_and_shutdown_explains_discard() {
+        use crate::events::ManagedEvent;
+        let mut m = model();
+        let now = SystemTime::UNIX_EPOCH;
+        let old = shaman_protocol::InviteStanding {
+            serial: 7,
+            ..Default::default()
+        };
+        event(&mut m, ManagedEvent::InviteStanding(old.clone()));
+        m.prepare_invite_ways(vec![Way::Wsl { port: 42 }], None, &[]);
+        let (id, request) = m
+            .start_issuance(&m.invite_ways().unwrap().request.unwrap(), now)
+            .unwrap();
+        assert!(m.finish_issuance(
+            id,
+            Ok(IssuedInvite {
+                serial: 8,
+                ways: request.ways,
+                invite: "replacement".into(),
+                expires_at: now + std::time::Duration::from_secs(2)
+            })
+        ));
+        event(&mut m, ManagedEvent::InviteStanding(old));
+        assert_eq!(m.live_serial(now), Some(8));
+        assert!(m.live_terms(now).unwrap().contains("42"));
+        event(
+            &mut m,
+            ManagedEvent::ServingListener(ListenerState::Off, false),
+        );
+        event(
+            &mut m,
+            ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                serial: 8,
+                state: shaman_protocol::InviteState::Discarded,
+                ..Default::default()
+            }),
+        );
+        assert!(m.private_invite(now).is_none() && m.live_serial(now).is_none());
+        assert!(m.issuance.message.as_ref().unwrap().contains("discarded"));
+    }
+
+    #[test]
     fn changed_ways_and_failed_replacement_leave_the_original_copy_alone() {
         use crate::events::ManagedEvent;
         let mut m = model();
@@ -1042,7 +1237,7 @@ mod tests {
         let ways = vec![Way::Wsl { port: 123 }];
         m.prepare_invite_ways(ways.clone(), None, &[]);
         let (id, request) = m
-            .start_issuance(&m.invite_ways().unwrap().request.unwrap())
+            .start_issuance(&m.invite_ways().unwrap().request.unwrap(), now)
             .unwrap();
         let issued = IssuedInvite {
             serial: 7,
@@ -1067,13 +1262,13 @@ mod tests {
                 ..Default::default()
             }),
         );
-        assert_eq!(m.invite_warning(), None);
+        assert_eq!(m.invite_warning(now), None);
         m.invite_sources.wsl_port = Some(124);
-        assert!(m.invite_warning().unwrap().contains("All offered ways"));
+        assert!(m.invite_warning(now).unwrap().contains("All offered ways"));
         m.begin_invite_ways();
         let review = m.invite_ways().unwrap().request.unwrap();
         assert_eq!(review.reviewed_invite, Some(7));
-        let (id, _) = m.start_issuance(&review).unwrap();
+        let (id, _) = m.start_issuance(&review, SystemTime::UNIX_EPOCH).unwrap();
         assert!(!m.finish_issuance(id, Err(IssueFailure::Unconfirmed)));
         assert_eq!(m.private_invite(now), Some(&issued));
         event(
@@ -1083,7 +1278,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        assert!(m.start_issuance(&review).is_none());
+        assert!(m.start_issuance(&review, SystemTime::UNIX_EPOCH).is_none());
         assert!(m.private_invite(now).is_none());
     }
 
@@ -1095,7 +1290,9 @@ mod tests {
         let expires_at = now + std::time::Duration::from_secs(600);
         issuer.prepare_invite_ways(vec![Way::Wsl { port: 1234 }], None, &[]);
         let review = issuer.invite_ways().unwrap().request.unwrap();
-        let (id, _) = issuer.start_issuance(&review).unwrap();
+        let (id, _) = issuer
+            .start_issuance(&review, SystemTime::UNIX_EPOCH)
+            .unwrap();
         let issued = IssuedInvite {
             invite: "private-value".into(),
             serial: 1,
@@ -1125,7 +1322,7 @@ mod tests {
         let mut m = model();
         m.prepare_invite_ways(vec![Way::Wsl { port: 1234 }], None, &[]);
         let review = m.invite_ways().unwrap().request.unwrap();
-        let (id, _) = m.start_issuance(&review).unwrap();
+        let (id, _) = m.start_issuance(&review, SystemTime::UNIX_EPOCH).unwrap();
         assert!(m.finish_issuance(
             id,
             Ok(IssuedInvite {

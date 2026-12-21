@@ -78,6 +78,7 @@ struct ExpandedRemote {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServingView {
     invite_second: Option<u64>,
+    dismissed_pairing: Option<(u64, String)>,
     /// Remote whose passive details drawer is expanded.
     expanded_remote: Option<ExpandedRemote>,
     /// Latest Check connectivity result per remote, expired automatically
@@ -190,6 +191,7 @@ impl ServingView {
 
     pub(super) fn clear(&mut self) {
         *self = Self {
+            dismissed_pairing: self.dismissed_pairing.take(),
             next_request_id: self.next_request_id,
             connectivity: std::mem::take(&mut self.connectivity),
             local_discovery: std::mem::take(&mut self.local_discovery),
@@ -964,6 +966,11 @@ impl Window {
             super::SemanticCommandId::ServeIssueInvite | super::SemanticCommandId::ServeClose
         ) {
             self.model.invite_way_command(command, None);
+            if command == Id::ServeIssueInvite {
+                let now = self.invite_now();
+                self.model
+                    .acknowledge_invite(now, self.model.live_serial(now));
+            }
             tx.focus_when_shown("invite-ways", true);
         } else if command == super::SemanticCommandId::ServeRetry
             && self.model.serving_needs_retry()
@@ -1067,14 +1074,23 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
         let review = window.model.invite_ways();
         let (label, command) = if review.is_some() {
             ("Cancel invite draft", SemanticCommandId::ServeClose)
-        } else if window.model.live_serial().is_some() {
+        } else if window.model.live_serial(window.invite_now()).is_some() {
             ("Create replacement", SemanticCommandId::ServeIssueInvite)
         } else {
             ("Review invite ways", SemanticCommandId::ServeIssueInvite)
         };
         card = card.child(
             Button::new(label)
-                .variant(ButtonVariant::Outline)
+                .variant(
+                    if review.is_none()
+                        && window.model.invite_warning(window.invite_now())
+                            == Some(shaman_client_model::invite_ways::ALL_UNAVAILABLE)
+                    {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                )
                 .disabled(
                     window.model.issuance().pending()
                         || review.is_none()
@@ -1869,6 +1885,9 @@ enum InviteAction {
     Share,
     Create(Box<IssueInviteRequest>),
     Cancel(u64),
+    Review(Option<u64>),
+    Manage(String),
+    Dismiss(u64, String),
     Copy(u64),
     Reveal(u64),
 }
@@ -1876,6 +1895,9 @@ impl InviteAction {
     fn command(&self) -> Id {
         match self {
             Self::Create(_) => Id::ServeConfirm,
+            Self::Review(_) => Id::ServeRegenerateInvite,
+            Self::Manage(_) => Id::PeersOpen,
+            Self::Dismiss(..) => Id::ServeClose,
             Self::Cancel(_) => Id::ServeEndInvite,
             Self::Copy(_) => Id::ServeCopyInvite,
             Self::Reveal(_) => Id::ServeRevealInvite,
@@ -1884,7 +1906,7 @@ impl InviteAction {
     }
 }
 impl Window {
-    fn invite_now(&self) -> SystemTime {
+    pub(crate) fn invite_now(&self) -> SystemTime {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(self.session_clock.now().0)
     }
     pub(crate) fn poll_invite(&mut self, tx: &mut Tx) -> bool {
@@ -1929,7 +1951,7 @@ impl Window {
         let model = &mut self.model;
         match (action.command(), action) {
             (Id::ServeConfirm, InviteAction::Create(review)) => {
-                if let Some((id, request)) = model.start_issuance(&review) {
+                if let Some((id, request)) = model.start_issuance(&review, now) {
                     self.reply(vec![Ask::Own(OwnRequest::IssueInvite(
                         id,
                         Box::new(request),
@@ -1937,11 +1959,20 @@ impl Window {
                 }
             }
             (Id::ServeEndInvite, InviteAction::Cancel(serial)) => {
-                self.review_removal(
-                    Id::ServeEndInvite,
-                    shaman_client_model::access::RemovalTarget::Invite(serial),
-                    tx,
-                );
+                if model.live_serial(now) == Some(serial) {
+                    self.review_invite_removal(serial, "invite-cancel", tx);
+                }
+            }
+            (Id::ServeRegenerateInvite, InviteAction::Review(seen)) => {
+                model.acknowledge_invite(now, seen);
+                tx.focus_when_shown("invite-ways", true);
+            }
+            (Id::PeersOpen, InviteAction::Manage(pin)) => {
+                self.focus_machine(Some(pin), true, tx);
+            }
+            (Id::ServeClose, InviteAction::Dismiss(serial, id)) => {
+                self.settings.serving.dismissed_pairing = Some((serial, id));
+                tx.focus_when_shown("invite-ways", true);
             }
             (Id::ServeCopyInvite, InviteAction::Copy(serial)) => {
                 if let Some(i) = model.private_invite(now).filter(|i| i.serial == serial)
@@ -2014,12 +2045,7 @@ fn review_access(
         model.remotes().listed(),
     );
     let busy = draft.pending();
-    let permissions = shaman_client_model::invite_ways::permissions(&grant);
-    let mut summary = grant.summary();
-    if !permissions.is_empty() {
-        summary.push_str(" · ");
-        summary.push_str(&permissions);
-    }
+    let summary = shaman_client_model::invite_ways::grant_summary(&grant);
     card = card
         .child(invite_note("invite-terms", TERMS, kit))
         .child(invite_note("invite-presets", PRESETS, kit))
@@ -2064,17 +2090,27 @@ fn review_access(
             busy,
         ));
     if let Some(request) = request {
-        let live = model.live_serial();
+        let live = model.live_serial(window.invite_now());
         if request.reviewed_invite != Some(live.unwrap_or_default()) {
             return card.child(invite_note(
                 "invite-changed",
-                "The invite changed. Close this draft and review the current invite.",
+                "The invite changed. Review the current state before continuing with your draft.",
                 kit,
-            ));
+            )).child(invite_button(
+ kit,
+ "invite-refresh",
+ "Review changes",
+ InviteAction::Review(live),
+ busy,
+ ));
         }
         if live.is_some() {
-            card = card.child(invite_note("invite-replace-warning",
-                "Replacing this invite stops every earlier copy from working. The current invite stays valid until replacement succeeds.",kit));
+            card = card.child(invite_note(
+                "invite-replace-warning",
+                "Replacing this invite stops every earlier copy from working. \
+                 The current invite stays valid until replacement succeeds.",
+                kit,
+            ));
         }
         card = card.child(invite_button(
             kit,
@@ -2096,9 +2132,10 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
     let model = &window.model;
     let now = window.invite_now();
     let standing = &model.access_reading().invite;
+    let standing_live = model.live_serial(now);
     if let Some(terms) = model.live_terms(now) {
         card = card.child(invite_note("invite-live-terms", terms, kit));
-        if let Some(warning) = model.invite_warning() {
+        if let Some(warning) = model.invite_warning(now) {
             card = card.child(invite_note("invite-warning", warning, kit));
         }
     }
@@ -2132,12 +2169,7 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
                     .wrap(),
             );
         }
-    } else if standing.is_standing()
-        && standing
-            .live
-            .as_ref()
-            .is_none_or(|live| live.expires_at > now)
-    {
+    } else if standing_live.is_some() {
         if let Some(live) = &standing.live {
             card = card.child(invite_note(
                 "invite-time",
@@ -2151,29 +2183,52 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
             kit,
         ));
     }
-    if standing.is_standing()
-        && standing
-            .live
-            .as_ref()
-            .is_none_or(|live| live.expires_at > now)
-    {
+    if let Some(serial) = standing_live {
         card = card.child(invite_button(
             kit,
             "invite-cancel",
             "Cancel invite…",
-            InviteAction::Cancel(standing.serial),
+            InviteAction::Cancel(serial),
             !model.access_reading().ready,
         ));
     }
-    if let Some(peer) = &standing.redeemed_by {
+    if let Some(peer) = &standing.redeemed_by
+        && model
+            .peers()
+            .iter()
+            .any(|p| p.id == peer.id && p.paired_at == peer.paired_at)
+        && !window
+            .settings
+            .serving
+            .dismissed_pairing
+            .as_ref()
+            .is_some_and(|(serial, id)| *serial == standing.serial && id == &peer.id)
+    {
         let grant = peer.grant.grant().map(|g| g.summary()).unwrap_or_default();
         card = card.child(invite_note(
             "invite-paired",
             format!("Paired with {} · {} · {grant}", peer.name, peer.fingerprint),
             kit,
         ));
+        card = card
+            .child(invite_button(
+                kit,
+                "invite-manage",
+                "Manage access",
+                InviteAction::Manage(peer.fingerprint.clone()),
+                false,
+            ))
+            .child(invite_button(
+                kit,
+                "invite-dismiss",
+                "Dismiss",
+                InviteAction::Dismiss(standing.serial, peer.id.clone()),
+                false,
+            ));
     }
-    if let Some(note) = model.issuance().message.as_deref() {
+    if let Some(note) = model.issuance().message.as_deref()
+        && standing.redeemed_by.is_none()
+    {
         card = card.child(invite_note("invite-result", note, kit));
     }
     card

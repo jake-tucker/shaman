@@ -3173,7 +3173,8 @@ fn serve_picker_lines(
     if let Some(error) = overlay.error().or(ways.sources.scan_error.as_deref()) {
         said.extend(wrapped_lines(error, content_width, theme.feedback.error));
     }
-    if let Some(last_invite) = overlay.last_invite_said(&state.model.access_reading().invite) {
+    if let Some(last_invite) = overlay.last_invite_said(state.model.live_serial(state.invite_now()))
+    {
         said.extend(wrapped_lines(
             &last_invite,
             content_width,

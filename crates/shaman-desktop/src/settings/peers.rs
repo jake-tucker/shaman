@@ -753,25 +753,22 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    if access.invite.is_standing() {
-        let serial = access.invite.serial;
+    if !window.model.settings().serving.enabled
+        && let Some(serial) = window.model.live_serial(window.invite_now())
+    {
         list = list.child(
             reached(
-                Button::new("End invite…")
+                Button::new("Cancel invite…")
                     .disabled(!access.ready)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |w: &mut Window, tx: &mut Tx| {
-                        w.review_removal(
-                            SemanticCommandId::ServeEndInvite,
-                            removal::Target::Invite(serial),
-                            tx,
-                        )
+                        w.review_invite_removal(serial, removal::END_INVITE_KEY, tx)
                     })
                     .build(kit)
                     .key(removal::END_INVITE_KEY),
             )
-            .label("End invite…"),
+            .label("Cancel invite…"),
         );
     }
     if machines.is_empty() {

@@ -1972,7 +1972,8 @@ impl TuiState {
             self.serve_overlay.hear_peers(self.model.peers());
             self.connect_overlay.observe_reverse(&self.model);
         }
-        self.serve_overlay.reconcile_handoff(&self.model);
+        self.serve_overlay
+            .reconcile_handoff(&self.model, self.invite_now());
         self.serve_overlay.reconcile_removal(&self.model);
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
@@ -2662,6 +2663,12 @@ impl TuiState {
         }
     }
     fn apply_managed_event(&mut self, event: ManagedEvent, applied: &Applied) {
+        if matches!(
+            event,
+            ManagedEvent::ServerShutdown(_) | ManagedEvent::Fatal(_)
+        ) {
+            self.serve_overlay.server_replaced();
+        }
         if matches!(
             event,
             ManagedEvent::Connecting
@@ -6797,12 +6804,11 @@ impl Application {
             ApplicationEvent::InviteIssued { request, invite } => {
                 let id = request.issuance_id();
                 if let Some(grant) = self.state.model.pending_grant(id).cloned() {
-                    self.state
-                        .with_serve_ways(|overlay, ways| overlay.show_invite(&invite, ways, grant));
+                    self.state.serve_overlay.show_invite(&invite, grant);
                     self.state.model.finish_issuance(id, Ok(invite));
                     self.state
                         .serve_overlay
-                        .reconcile_handoff(&self.state.model);
+                        .reconcile_handoff(&self.state.model, self.state.invite_now());
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -8188,7 +8194,7 @@ impl Application {
         } else if self.state.needs_first_use_identity() {
             self.setup_identity(RequestingOverlay::Serve, action)
         } else if action == IdentityUse::IssueInvite {
-            let live = self.state.model.live_serial();
+            let live = self.state.model.live_serial(self.state.invite_now());
             self.state
                 .with_serve_ways(|overlay, ways| overlay.reviewed_request(ways, live))
                 .map_or(ApplicationTransition::Continue, |(request, issuance)| {
@@ -12617,7 +12623,11 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if matches!(command, SemanticCommandId::ServeRegenerateInvite)
-                    && self.state.model.live_serial().is_none()
+                    && self
+                        .state
+                        .model
+                        .live_serial(self.state.invite_now())
+                        .is_none()
                 {
                     return Ok(ApplicationTransition::Continue);
                 }
@@ -12921,11 +12931,9 @@ impl Application {
                     ApplicationTransition::CopyToClipboard,
                 )),
             SemanticCommandId::ServeEndInvite => {
-                let invite = &self.state.model.access_reading().invite;
-                let serial = invite.serial;
-                if !invite.is_standing() {
+                let Some(serial) = self.state.model.live_serial(self.state.invite_now()) else {
                     return Ok(ApplicationTransition::Continue);
-                }
+                };
                 Ok(self.state.serve_overlay.end_invite(serial).map_or(
                     ApplicationTransition::Continue,
                     |request_id| {
@@ -13015,6 +13023,7 @@ impl Application {
                 if self.state.serve_overlay.can_open_interactive(
                     self.state.settings().interactive_pairing,
                     self.state.invite_now(),
+                    &self.state.model,
                 ) {
                     self.start_serve_action(IdentityUse::InteractiveDesktop)
                 } else {
