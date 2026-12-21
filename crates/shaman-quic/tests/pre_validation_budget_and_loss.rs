@@ -877,12 +877,17 @@ fn settle_paths(sim: &mut ProtoSim) {
 }
 
 fn established_backup() -> (ProtoSim, PathId) {
+    established_backup_with_rate_limit(None)
+}
+
+fn established_backup_with_rate_limit(bytes_per_second: Option<u64>) -> (ProtoSim, PathId) {
     use noq_proto::PathStatus::Backup;
 
     let (client, server) = make_pq_identities(19);
     let mut transport = make_transport(false, 20);
     Arc::get_mut(&mut transport)
         .unwrap()
+        .max_outgoing_bytes_per_second(bytes_per_second)
         .max_concurrent_multipath_paths(2)
         .default_incoming_path_status(Backup);
     let mut sim = ProtoSim::with_transport(
@@ -911,7 +916,10 @@ fn established_backup() -> (ProtoSim, PathId) {
 }
 
 fn stalled_sender() -> (ProtoSim, PathId, noq_proto::StreamId) {
-    let (mut sim, backup) = established_backup();
+    stall_stream(established_backup())
+}
+
+fn stall_stream((mut sim, backup): (ProtoSim, PathId)) -> (ProtoSim, PathId, noq_proto::StreamId) {
     let conn = sim.server_conn.as_mut().unwrap();
     assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
     let stream = conn.streams().open(noq_proto::Dir::Uni).unwrap();
@@ -921,7 +929,7 @@ fn stalled_sender() -> (ProtoSim, PathId, noq_proto::StreamId) {
     let conn = sim.server_conn.as_mut().unwrap();
     assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
 
-    // Discard the update and the first three rounds of loss probes.
+    // Discard the update and three bursts of ordinary loss probes.
     // The path now has a long backed-off timeout, even on loopback.
     for _ in 0..3 {
         let conn = sim.server_conn.as_mut().unwrap();
@@ -930,6 +938,7 @@ fn stalled_sender() -> (ProtoSim, PathId, noq_proto::StreamId) {
         assert!(!sim.drain_server_transmits().is_empty());
     }
     sim.now += Duration::from_millis(10);
+    sim.step_timers();
     (sim, backup, stream)
 }
 
@@ -983,6 +992,68 @@ fn a_transport_change_cannot_spend_an_exhausted_congestion_window() {
 }
 
 #[test]
+fn a_transport_probe_waits_for_pacing_credit_without_moving_the_timeout() {
+    // At 120 kB/s the pacer allows a single 1,200-byte datagram per
+    // burst. Spend that credit without exhausting the congestion window.
+    let (mut sim, _, _) = stall_stream(established_backup_with_rate_limit(Some(120_000)));
+    let conn = sim.server_conn.as_mut().unwrap();
+    conn.ping_path(PathId::ZERO).unwrap();
+    assert_eq!(sim.drain_server_transmits().len(), 1);
+    let conn = sim.server_conn.as_mut().unwrap();
+    let due = conn.poll_timeout().unwrap();
+    let before = conn.path_stats(PathId::ZERO).unwrap().frame_tx.ping;
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    assert!(sim.drain_server_transmits().is_empty());
+
+    let conn = sim.server_conn.as_mut().unwrap();
+    let paced = conn.poll_timeout().unwrap();
+    assert!(sim.now < paced && paced < due);
+    sim.now = paced;
+    sim.step_timers();
+    assert_eq!(sim.drain_server_transmits().len(), 1);
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert_eq!(
+        conn.path_stats(PathId::ZERO).unwrap().frame_tx.ping,
+        before + 1
+    );
+    assert_eq!(conn.poll_timeout(), Some(due));
+}
+
+#[test]
+fn a_late_ack_cancels_a_queued_transport_probe() {
+    let (mut sim, _, _) = stalled_sender();
+    // The peer is about to see an earlier packet that crossed the outage.
+    sim.server_conn
+        .as_mut()
+        .unwrap()
+        .ping_path(PathId::ZERO)
+        .unwrap();
+    let mut delayed = sim.drain_server_transmits();
+    assert_eq!(delayed.len(), 1);
+    let (tx, data) = delayed.pop().unwrap();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let before = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+
+    // Deliver and acknowledge it before polling the sender again.
+    sim.client_addr = tx.destination;
+    sim.deliver_to_client(SERVER_ADDR, data);
+    sim.now += Duration::from_millis(30);
+    sim.step_timers();
+    let acks = sim.drain_client_transmits();
+    assert!(!acks.is_empty());
+    for ack in acks {
+        assert!(sim.deliver_to_server(CLIENT_ADDR, ack).is_none());
+    }
+    assert!(!sim.drain_server_transmits().is_empty());
+    let conn = sim.server_conn.as_mut().unwrap();
+    let after = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert_eq!(after.ping, before.ping);
+    assert_eq!(after.immediate_ack, before.immediate_ack);
+    assert!(after.stream > before.stream);
+}
+
+#[test]
 fn demoting_the_sender_cancels_an_unsent_transport_probe() {
     use noq_proto::PathStatus::{Available, Backup};
 
@@ -1030,6 +1101,23 @@ fn a_transport_change_does_not_race_an_imminent_timeout() {
     assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
     assert_eq!(conn.poll_timeout(), Some(due));
     assert!(sim.drain_server_transmits().is_empty());
+}
+
+#[test]
+fn stream_data_sharing_the_probe_packet_gets_its_own_timeout() {
+    let (mut sim, _, _) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let due = conn.poll_timeout().unwrap();
+    let before = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    let next = conn.streams().open(noq_proto::Dir::Uni).unwrap();
+    conn.send_stream(next).write(b"next").unwrap();
+    assert_eq!(sim.drain_server_transmits().len(), 1);
+    let conn = sim.server_conn.as_mut().unwrap();
+    let after = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert_eq!(after.ping, before.ping + 1);
+    assert_eq!(after.stream, before.stream + 1);
+    assert!(conn.poll_timeout().unwrap() > due);
 }
 
 #[test]

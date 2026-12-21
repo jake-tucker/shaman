@@ -1,5 +1,6 @@
 //! Relay recovery on a live subscription. All events share a monotonic clock.
 use super::*;
+use futures_util::FutureExt as _;
 use std::time::Instant;
 
 pub(super) const CHECK: Duration = Duration::from_millis(500);
@@ -269,6 +270,18 @@ impl Cut {
     }
 }
 
+async fn expect_sender_probe(
+    leg: &Traffic,
+    pings: impl Fn() -> u64,
+    work: impl Future<Output = ()>,
+) {
+    leg.wait_echoes(1, |c| c.echoes).await;
+    let before = pings();
+    leg.blackhole.store(true, Ordering::Release);
+    tokio::join!(work, leg.framed.notified());
+    assert_eq!(pings(), before + 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn framed_fallback_probes_the_stalled_update_sender() {
     let interval = Duration::from_millis(150);
@@ -276,13 +289,9 @@ async fn framed_fallback_probes_the_stalled_update_sender() {
         TEST_TIMEOUT,
         with_subscription(interval, FULL_CHECK, async |mut sub| {
             let leg = sub.server.traffic.clone();
-            leg.wait_echoes(1, |c| c.echoes).await;
             let quic = sub.conn.quic_connection();
             let received = || quic.path_stats(noq::PathId::ZERO).unwrap().frame_rx.ping;
-            let before = received();
-            leg.blackhole.store(true, Ordering::Release);
-            sub.usage_update().await;
-            assert_eq!(received(), before + 1);
+            expect_sender_probe(&leg, received, sub.usage_update()).await;
         }),
     )
     .await
@@ -295,14 +304,32 @@ async fn framed_fallback_probes_the_stalled_request_sender() {
     timeout(
         TEST_TIMEOUT,
         with_subscription(interval, FULL_CHECK, async |sub| {
+            let quic = sub.conn.quic_connection();
+            let sent = || quic.path_stats(noq::PathId::ZERO).unwrap().frame_tx.ping;
+            expect_sender_probe(&sub.caller.traffic, sent, health(sub.conn)).await;
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_fallback_does_not_probe_a_quiet_receiver() {
+    let interval = Duration::from_millis(100);
+    timeout(
+        TEST_TIMEOUT,
+        with_subscription(interval, Duration::ZERO, async |sub| {
             let leg = &sub.caller.traffic;
-            leg.wait_echoes(1, |c| c.echoes).await;
+            leg.wait_echoes(1, |c| c.full_echoes).await;
             let quic = sub.conn.quic_connection();
             let sent = || quic.path_stats(noq::PathId::ZERO).unwrap().frame_tx.ping;
             let before = sent();
-            leg.blackhole.store(true, Ordering::Release);
+            leg.short_return.store(true, Ordering::Release);
+            leg.wait_for_return_loss().await;
+            // The receiver has no outstanding stream data. Its next
+            // ordinary request still completes over the same connection.
             health(sub.conn).await;
-            assert_eq!(sent(), before + 1);
+            assert_eq!(sent(), before);
         }),
     )
     .await
@@ -331,6 +358,109 @@ async fn framed_fallback_leaves_a_backgrounded_caller_to_normal_recovery() {
             };
             tokio::join!(health(sub.conn), pause);
             assert_eq!(sent(), before);
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_fallback_on_a_standby_cannot_probe_a_stalled_primary() {
+    check_other_relay(OtherRelay::Standby).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_fallback_on_a_revoked_association_cannot_probe_a_stalled_primary() {
+    check_other_relay(OtherRelay::Revoked).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_fallback_on_a_superseded_generation_cannot_probe_a_stalled_primary() {
+    check_other_relay(OtherRelay::Superseded).await;
+}
+
+enum OtherRelay {
+    Standby,
+    Revoked,
+    Superseded,
+}
+
+async fn check_other_relay(other: OtherRelay) {
+    use shaman_quic::PolicyCut;
+
+    timeout(
+        TEST_TIMEOUT,
+        with_subscription(Duration::from_millis(400), FULL_CHECK, async |mut sub| {
+            // Observe the second leg before ordinary silence failover can
+            // promote it. Keep checks on the primary within the relay budget.
+            sub.joins.packets = sub
+                .joins
+                .packets
+                .with_udp_check_interval(Duration::from_millis(75))
+                .with_udp_size_recheck(Duration::ZERO);
+            let (leg, peer) = sub.joins.open().await;
+            let second = Arc::new(Traffic::default());
+            assert!(
+                leg.carrier()
+                    .replace(Some(observe(&sub.caller.port, &second)))
+                    .await
+            );
+            let remote = sub.serving.install(peer).unwrap();
+            let paths = sub.conn.paths().unwrap();
+            let standby = paths.install(leg).await.unwrap();
+            let owner = standby.route().owner;
+            let association_id = owner.relay_association_id().unwrap();
+            let cut = match other {
+                OtherRelay::Standby => None,
+                OtherRelay::Revoked => Some(PolicyCut::RevokeRelayAssociation { association_id }),
+                OtherRelay::Superseded => Some(PolicyCut::SupersedeRelayGeneration {
+                    association_id,
+                    min_generation: owner.relay_generation().unwrap() + 1,
+                }),
+            };
+            let quic = sub.conn.quic_connection();
+            let primary_pings = || quic.path_stats(noq::PathId::ZERO).unwrap().frame_tx.ping;
+            second.wait_echoes(1, |c| c.echoes).await;
+            let before = primary_pings();
+
+            // Lose only application packets on the primary. Its UDP checks
+            // still work. Only the second association changes transport.
+            let primary = &sub.caller.traffic;
+            primary.drop_data.store(true, Ordering::Release);
+            second.blackhole.store(true, Ordering::Release);
+            let fallback = async {
+                primary.blocked.notified().await;
+                second.wait_for_losses(1).await;
+                if let Some(cut) = cut {
+                    let outcome = paths.handle.apply_policy_cut(cut).await.unwrap();
+                    assert_eq!(outcome.revoked_paths.len(), 1);
+                    assert_eq!(outcome.surviving_paths, [noq::PathId::ZERO]);
+                    assert!(second.framed.notified().now_or_never().is_none());
+                }
+                second.framed.notified().await;
+                second.wait_for_losses(3).await;
+                let snapshot = paths.handle.snapshot().await.unwrap();
+                assert_eq!(snapshot.active_primary, Some(noq::PathId::ZERO));
+                assert_eq!(
+                    snapshot.routes.iter().any(|route| {
+                        route.owner == owner && route.is_validated_permitted_survivor()
+                    }),
+                    cut.is_none()
+                );
+                assert!(
+                    quic.path_progress(noq::PathId::ZERO)
+                        .unwrap()
+                        .has_unacked_ack_eliciting()
+                );
+                primary.drop_data.store(false, Ordering::Release);
+            };
+            tokio::join!(health(sub.conn), fallback);
+            assert!(primary.framed.notified().now_or_never().is_none());
+            assert_eq!(primary_pings(), before);
+            drop((standby, remote));
+            while sub.fixture.relay.workload_metrics().unwrap().active_joins != 1 {
+                tokio::task::yield_now().await;
+            }
         }),
     )
     .await

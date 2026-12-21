@@ -22,6 +22,7 @@ struct Traffic {
     framed: tokio::sync::Notify,
     reflected: tokio::sync::Notify,
     blackhole: AtomicBool,
+    drop_data: AtomicBool,
     lost_check: tokio::sync::Notify,
     lost_checks: AtomicUsize,
     unanswered: AtomicUsize,
@@ -142,6 +143,10 @@ impl PacketPort for Observed {
                 return false;
             }
             self.1.sent.fetch_add(1, Ordering::Relaxed);
+            if self.1.drop_data.load(Ordering::Acquire) {
+                self.1.blocked.notify_one();
+                return true;
+            }
             if wire.len() == FULL_UDP_LEN {
                 self.1.full.fetch_add(1, Ordering::Relaxed);
             }
@@ -520,7 +525,30 @@ struct LiveLeg {
     traffic: Arc<Traffic>,
 }
 
+struct RelayJoins<'a> {
+    packets: PacketDialer<'a>,
+    wait: shaman_pairing::relay::PacketWait,
+    server: &'a IdentitySigner,
+    peer: &'a IdentitySigner,
+}
+
+impl RelayJoins<'_> {
+    async fn open(&mut self) -> (PacketLeg, PacketLeg) {
+        tokio::try_join!(
+            self.packets.join(self.peer, self.server.fingerprint()),
+            async {
+                self.packets
+                    .accept(self.server, self.wait.reach().await.unwrap())
+                    .await
+            }
+        )
+        .unwrap()
+    }
+}
+
 struct Subscription<'a> {
+    joins: RelayJoins<'a>,
+    serving: &'a shaman_quic::packet::PacketRoutes,
     harness: &'a RealPairingHarness,
     fixture: &'a super::packet_fixture::PacketFixture,
     peer: Fingerprint,
@@ -581,11 +609,13 @@ async fn with_subscription(
     let packets = packets
         .with_udp_check_interval(check_interval)
         .with_udp_size_recheck(size_recheck);
-    let mut wait = packets.wait(&signer).await.unwrap();
-    let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
-        packets.accept(&signer, wait.reach().await.unwrap()).await
-    })
-    .unwrap();
+    let mut joins = RelayJoins {
+        wait: packets.wait(&signer).await.unwrap(),
+        packets,
+        server: &signer,
+        peer: &peer,
+    };
+    let (left, right) = joins.open().await;
     let tls = QuicTlsServerConfig::new(
         &signer,
         harness.seam.client_eligibility(),
@@ -660,6 +690,8 @@ async fn with_subscription(
     // This fixture owns its ports. Don't start actual direct traversal.
     assert!(viewer.start_traversal(Default::default(), |_| std::future::pending()));
     run(Subscription {
+        joins,
+        serving: &serving,
         harness: &harness,
         fixture: &fixture,
         peer: peer.fingerprint(),
@@ -681,7 +713,7 @@ async fn with_subscription(
     .await;
     assert_eq!(id, conn.stable_id());
     assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
-    drop((conn, outgoing, _incoming, wait));
+    drop((conn, outgoing, _incoming));
     handle.shutdown_abrupt().await;
     fixture.listener.abort();
     fixture.relay.shutdown().await.unwrap();
