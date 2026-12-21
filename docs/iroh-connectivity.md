@@ -136,6 +136,29 @@ Each idle sample covered eight check exchanges on one verified leg, averaging 4.
 
 Run `cargo nextest run --locked --test h3_pairing_application --run-ignored only --success-output immediate -j 1 --stress-count 20 -E 'test(measure_silent_udp_loss) | test(measure_quiet_udp_loss)'`.
 
+### Can QUIC recover sooner when a relay switches to WebSocket?
+
+**Yes, when the sender has outstanding stream data.** In one trace without a concurrent health request, five QUIC probe timeouts had expired by the time the relay replied, 1,004 ms after the cut. QUIC waited another 723 ms for the next probe. The peer acknowledged a newer packet, [loss detection](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1) requeued the missing stream bytes and the update arrived less than 3 ms after the probe. In separate runs, a ping from the sender cut the wait after the relay reply to 1 ms. A ping from the receiver left an 820 ms wait.
+
+An isolated build of `136360c40` on macOS arm64 tried four actions at the [relay reply](../crates/shaman-relay-protocol/unstable-3.md#L217-L224). That reply acknowledges the request for framed returns. Older relays can echo the request without acting on it. Only the peer can acknowledge a QUIC packet.
+
+Each trial kept [one authenticated HTTP/3 connection](../crates/shaman-quic/tests/common/packet_udp.rs#L529-L655) open. The active cases used the manual profile’s requests and offsets, rotating the order of the methods. The two extra cases cut server sends at 0 and 250 ms, ten trials per offset, without a concurrent health request. The last case discarded the first outgoing QUIC datagram after the relay reply, before the WebSocket queue. Each cell gives nearest-rank p95 **milliseconds from the relay reply**, calculated from individual waits.
+
+| Loss and outcome | Trials per action | No signal | [Path ping](../patches/noq/src/path.rs#L323-L328) | [Network change](../patches/noq-proto/src/connection/mod.rs#L6628-L6768) | Guarded probe |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Server to relay, live update | 80 | 825 | 8 | 6 | 11 |
+| Caller to relay, health response | 80 | 817 | 7 | 9 | 11 |
+| Server to relay, final marker after a 24 KiB prompt | 20 | 823 | 803 | 41 | 48 |
+| Server to relay, live update with one extra drop | 20 | 823 | 856 | 58 | 56 |
+
+The prototype checked that the sending path was validated and available, with unacknowledged stream data on an established connection. It intervened only if QUIC had backed off, no time-based loss decision was pending and more than one ordinary probe interval remained. It requested a path ping and, where supported, an immediate ACK. It brought one timeout forward to one interval from the signal, using the path’s round-trip time, variation and ACK delay before backoff. It kept the backoff count and allowed no second intervention until a new ACK.
+
+The guard acted in 152 of the 160 active trials. The table includes all 160. It skipped all eight idle trials and all 16 quiet-receiver trials with the guard enabled. In the latter, the missing data was at the other end.
+
+**Keep the signal local to the sending path.** A plain ping can [wait behind a full congestion window](../patches/noq-proto/src/connection/mod.rs#L2439-L2479). A lost ping can postpone the next probe. The network-change call marked all paths recoverable, cleared local addresses across the connection, reset backoff and could rotate connection IDs. One trace showed six immediate ACK requests before the peer replied. Switching one relay leg needs none of those address changes.
+
+The earlier deadline is experimental. Before using a signal in production, recheck the current relay association, grant, permission and path, allow for a slower WebSocket path and preserve [QUIC backoff](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1). No production code or timers changed. **From the cut**, the guarded probe reduced p95 to live output from 1,808 to 1,012 ms and to a health response from 1,751 to 1,011 ms. Detection alone still took about a second at p95 on loopback.
+
 ## Local results for router mapping
 
 The [namespace lab](validation/phase-4-udp-traversal.md#4-reproducible-commands-placeholders) put the serving listener behind a simulated IPv4 gateway. The standalone datagrams and the authenticated HTTP/3 stream test agreed in all four cases. The session continued over the relay whenever the direct path failed.
