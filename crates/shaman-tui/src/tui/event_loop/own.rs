@@ -877,7 +877,8 @@ fn identity_refusal_said(error: &anyhow::Error) -> String {
 
 /// The Relay a refusal says a login is needed at, where that is why: what
 /// the Server's typed reason names, never what its words say.
-pub(super) fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
+#[cfg(test)]
+fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
     error
         .downcast_ref::<crate::protocol::SessionError>()?
         .unreachable

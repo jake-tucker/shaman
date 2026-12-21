@@ -1536,8 +1536,10 @@ async fn pairing_dismissal_and_replacement_refresh_both_clients_without_switchin
     use shaman_client_runtime::{Ask, RuntimeRequest, RuntimeTimings};
     use shaman_protocol::{IssueInviteRequest, Way};
     let desk = TestServer::start("pairing-desk").await;
-    desk.serve().await;
     let studio = TestServer::start("pairing-studio").await;
+    studio.pair_with(&desk, "desk").await;
+    let local = desk.connect().await;
+    let inbound = local.list_peers().await.unwrap()[0].id.clone();
     let address = studio.serve().await;
     let user = studio.connect().await;
     let holder = tempfile::tempdir().unwrap();
@@ -1556,7 +1558,19 @@ async fn pairing_dismissal_and_replacement_refresh_both_clients_without_switchin
             .until("attached", |h| h.model.access_reading().ready.then_some(()))
             .await;
     }
-    for (label, name) in [("Pair", "studio"), ("Pair again", "studio-renamed")] {
+    for (index, (label, name)) in [
+        ("Pair", "studio"),
+        ("Pair again", "studio-renamed"),
+        ("Pair again", "lost"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let gate = studio.transport().hold_commit_reply();
+        let before = local.list_remotes().await.unwrap();
+        if index == 0 {
+            desk.transport().truncate_next_confirmation_status();
+        }
         let invite = user
             .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
             .await
@@ -1577,18 +1591,49 @@ async fn pairing_dismissal_and_replacement_refresh_both_clients_without_switchin
             })
             .await;
         client
-            .act(|h| {
+            .act(move |h| {
                 let command = h.model.pair_draft().unwrap();
                 assert!(h.model.pair_draft().is_none());
-                h.model.close_invite();
+                if index == 2 {
+                    h.model.show_pairing_progress();
+                } else {
+                    h.model.close_invite();
+                }
                 vec![Ask::Runtime(RuntimeRequest::Pair(command))]
             })
             .await;
+        support::until("issuer received one commit", || {
+            (studio.transport().enrollment_commits() == index + 1).then_some(())
+        })
+        .await;
+        let names = |rows: &[shaman_protocol::Remote]| {
+            rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&local.list_remotes().await.unwrap()), names(&before));
+        assert_eq!(
+            other.read(move |h| names(h.model.remotes().listed())).await,
+            names(&before)
+        );
+        if index == 2 {
+            drop(gate);
+            client.until("issuer reply lost",|h|matches!(h.model.invite_review(),Some(shaman_client_model::invite::Review::Completion(message)) if message.contains("fresh invite")).then_some(())).await;
+            local.probe_remote("studio-renamed").await.unwrap();
+            assert_eq!(names(&local.list_remotes().await.unwrap()), names(&before));
+            assert!(
+                other
+                    .read(|h| h.model.invite_review().is_none() && !h.model.pairing().needs_save())
+                    .await
+            );
+            assert!(client.read(|h|matches!(h.model.invite_review(),Some(shaman_client_model::invite::Review::Completion(message)) if message.contains("fresh invite"))).await);
+            assert_eq!(studio.transport().enrollment_commits(), 3);
+            break;
+        }
+        gate.send(()).unwrap();
         for reader in [&client, &other] {
             reader
                 .until("one current remote", move |h| {
                     let remotes = h.model.remotes();
-                    (!h.model.pairing.busy()
+                    (!h.model.pairing().busy()
                         && remotes.listed().len() == 1
                         && remotes.named(name).is_some()
                         && h.model.invite_review().is_none())
@@ -1597,6 +1642,9 @@ async fn pairing_dismissal_and_replacement_refresh_both_clients_without_switchin
                 .await;
         }
         assert_eq!(user.list_peers().await.unwrap().len(), 1);
+        assert_eq!(local.list_peers().await.unwrap()[0].id, inbound);
+        assert_eq!(studio.transport().enrollment_commits(), index + 1);
+        assert_eq!(desk.transport().confirmation_status_requests(), index + 2);
     }
     client.stop().await;
     other.stop().await;

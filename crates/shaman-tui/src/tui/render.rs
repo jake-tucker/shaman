@@ -1210,13 +1210,12 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         };
         let option = state.pair_back_option();
         let keys = wrapped_lines(
-            &if state.model.pairing.needs_save() {
-                "Enter Retry saving / Esc close".into()
-            } else if state.model.pair_label() == Some("Pair again") {
-                pair_back_keys(&details, &option).replace("Enter pair", "Enter pair again")
-            } else {
-                pair_back_keys(&details, &option)
-            },
+            &pair_back_keys(
+                &details,
+                &option,
+                state.model.pair_label() == Some("Pair again"),
+                state.model.pairing().needs_save(),
+            ),
             content_width,
             theme.text.subdued,
         );
@@ -1770,12 +1769,21 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
 }
 
 /// What Configure Remote's keys say, the option to pair back having them or not.
-fn pair_back_keys(details: &ConnectDetails<'_>, option: &PairBackOption) -> String {
+fn pair_back_keys(
+    details: &ConnectDetails<'_>,
+    option: &PairBackOption,
+    replacing: bool,
+    retry: bool,
+) -> String {
+    if retry {
+        return "Enter retry saving · Esc close".into();
+    }
+    let action = if replacing { "pair again" } else { "pair" };
     if details.prepared.is_none() {
         return "Enter verify again · Esc cancel".into();
     }
     if !details.pair_back_focused {
-        return "↑↓ move · Shift+↑↓ reorder · Tab field · Enter pair · Esc cancel".to_owned();
+        return format!("↑↓ move · Shift+↑↓ reorder · Tab field · Enter {action} · Esc cancel");
     }
     let acting = match option {
         PairBackOption::Offerable => "Space toggle · ".to_owned(),
@@ -1786,7 +1794,7 @@ fn pair_back_keys(details: &ConnectDetails<'_>, option: &PairBackOption) -> Stri
             format!("{fix}a add a relay · ")
         }
     };
-    format!("{acting}↑↓ move · Tab field · Enter pair · Esc cancel")
+    format!("{acting}↑↓ move · Tab field · Enter {action} · Esc cancel")
 }
 
 /// Configure Remote's option to pair back, off by default, and all it says: why
@@ -11604,5 +11612,149 @@ mod tests {
             },
         );
         assert_eq!(footer.height(), 0);
+    }
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    use crate::protocol::{InvitePreview, PreparedInvite, Remote, RemoteStatus};
+    #[test]
+    fn pairing_dismissing_retry_saving_leaves_the_next_invite_independent() {
+        use crate::protocol::{
+            InviteCompletion, InviteVerification, PrepareInviteRequest, RedeemInviteRequest,
+        };
+        use shaman_client_model::invite::{PairCommand, ReviewLease, VerificationAnswer, Verified};
+        struct Lease;
+        impl ReviewLease for Lease {}
+        let mut app = crate::tui::Application::new(std::env::temp_dir(), Default::default());
+        for text in ["first", "another"] {
+            let model = &mut app.state.model;
+            let ask = model.verify_request(
+                PrepareInviteRequest {
+                    invite: text.into(),
+                    ways: vec![],
+                },
+                "issuer".into(),
+            );
+            let review = InviteVerification {
+                reference: uuid::Uuid::new_v4(),
+                previous: vec![],
+                replaces_offer: false,
+                terms: PreparedInvite {
+                    hostname: "studio".into(),
+                    fingerprint: "issuer".into(),
+                    grant: Default::default(),
+                    serving_share: None,
+                    supports_network_sharing_review: false,
+                    retained_identity: false,
+                    existing_local_share: None,
+                    initial_local_share: false,
+                },
+            };
+            model.receive_verification(VerificationAnswer::Prepared(
+                ask.id,
+                Box::new(Ok(Verified {
+                    review,
+                    lease: std::sync::Arc::new(Lease),
+                })),
+            ));
+            let command = model
+                .retry_pairing_save()
+                .or_else(|| {
+                    model.confirm_pairing(RedeemInviteRequest::unreviewed(
+                        text.into(),
+                        Some("studio".into()),
+                        vec![],
+                        false,
+                    ))
+                })
+                .unwrap();
+            assert!(matches!(command, PairCommand::Confirm(_)));
+            let remote = Remote {
+                edit_revision: uuid::Uuid::new_v4(),
+                name: "studio".into(),
+                fingerprint: "issuer".into(),
+                status: RemoteStatus::Available,
+                ways: vec![],
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+                network_sharing: Default::default(),
+            };
+            model.finish_pairing(
+                command.reference(),
+                Ok(&InviteCompletion::RetrySaving(remote)),
+            );
+            assert!(model.pairing().needs_save());
+            app.invoke_semantic(shaman_client_model::commands::SemanticCommandId::ConnectClose)
+                .unwrap();
+            assert!(!app.state.model.pairing().needs_save());
+        }
+    }
+
+    #[test]
+    fn pairing_labels_same_name_replacement_dismissal_and_uncertainty() {
+        let mut state = TuiState::new(std::env::temp_dir());
+        let overlay = &mut state.connect_overlay;
+        let remote = Remote {
+            edit_revision: uuid::Uuid::new_v4(),
+            name: "studio".into(),
+            fingerprint: "issuer".into(),
+            status: RemoteStatus::Available,
+            ways: vec![],
+            icon: None,
+            capabilities: None,
+            posture_ceiling: None,
+            identity: None,
+            network_sharing: Default::default(),
+        };
+        overlay.load_remotes(vec![remote.clone()], &crate::protocol::Outlook::Local);
+        for dismiss in [true, false] {
+            let preview = InvitePreview {
+                hostname: "studio".into(),
+                fingerprint: "issuer".into(),
+                ways: vec![],
+                reaches_here: false,
+            };
+            let (id, _) = overlay
+                .begin_prepare(Some(("private".into(), preview, "studio".into())))
+                .unwrap();
+            overlay.show_prepared(
+                id,
+                PreparedInvite {
+                    hostname: "studio".into(),
+                    fingerprint: "issuer".into(),
+                    grant: Default::default(),
+                    serving_share: None,
+                    supports_network_sharing_review: false,
+                    retained_identity: true,
+                    existing_local_share: None,
+                    initial_local_share: false,
+                },
+            );
+            let details = overlay.details().unwrap();
+            let keys = |replace, retry| {
+                pair_back_keys(&details, &PairBackOption::Offerable, replace, retry)
+            };
+            assert!(keys(false, false).contains("Enter pair ·"));
+            assert!(keys(true, false).contains("Enter pair again"));
+            assert_eq!(keys(true, true), "Enter retry saving · Esc close");
+            let (request, commit) = overlay.begin_redemption().unwrap();
+            assert_eq!(commit.name.as_deref(), Some("studio"));
+            if dismiss {
+                overlay.back();
+            }
+            overlay.pairing_uncertain(request);
+            if dismiss {
+                assert!(overlay.invite_entry().is_none());
+            } else {
+                assert_eq!(
+                    overlay.invite_entry(),
+                    Some(("", Some(shaman_client_model::invite::UNCERTAIN)))
+                );
+            }
+        }
     }
 }

@@ -948,6 +948,9 @@ impl<C: Client> Runtime<C> {
                 }
                 return None;
             }
+            Arrival::Answer(RuntimeEvent::PairingFinished(run, _, _)) if run != self.server_run => {
+                return None;
+            }
             Arrival::Answer(mut event) => {
                 match &mut event {
                     RuntimeEvent::WorkspaceDescriptionSaved { origin, .. }
@@ -1597,46 +1600,15 @@ impl<C: Client> Runtime<C> {
                 });
             }
             RuntimeRequest::Pair(command) => {
-                let commands = self.managed.attached_administration(self.server_run);
+                let run = self.server_run;
+                let commands = self.managed.attached_administration(run);
                 let arrivals = self.arrivals.clone();
+                let interval = self.timings.tick;
                 tokio::spawn(async move {
-                    use shaman_client_model::invite::{PairCommand, UNCERTAIN};
                     let id = command.reference();
-                    let save = matches!(command, PairCommand::Save(_));
-                    let mut refusal = None;
-                    if let PairCommand::Confirm(input) = command {
-                        let (_lease, request) = *input;
-                        // A missing acceptance reply never authorises another POST to confirm.
-                        refusal = commands
-                            .accept_review(id, request)
-                            .await
-                            .err()
-                            .filter(|error| {
-                                error
-                                    .downcast_ref::<shaman_protocol::SessionError>()
-                                    .is_some()
-                            });
-                    }
-                    let result = if let Some(error) = refusal {
-                        Err(error)
-                    } else {
-                        commands.confirmation(id, save).await
-                    }
-                    .map_err(|e| {
-                        match e.downcast_ref::<shaman_protocol::SessionError>() {
-                            Some(err)
-                                if err.code
-                                    != shaman_protocol::SessionErrorCode::PairingOutcomeUnknown =>
-                            {
-                                e
-                            }
-                            _ => anyhow::Error::new(shaman_protocol::SessionError::new(
-                                shaman_protocol::SessionErrorCode::PairingOutcomeUnknown,
-                                UNCERTAIN,
-                            )),
-                        }
-                    });
+                    let result = complete_pairing(&commands, command, interval).await;
                     let _ = arrivals.send(Arrival::Answer(RuntimeEvent::PairingFinished(
+                        run,
                         id,
                         Box::new(result),
                     )));
@@ -1958,3 +1930,56 @@ async fn next_session_event(
 
 #[cfg(test)]
 mod tests;
+
+/// Only the status lookup is repeatable after the local connection breaks.
+/// Hold the verification lease across acceptance, even after dialog dismissal.
+async fn complete_pairing(
+    commands: &shaman_managed_client::Administration,
+    command: shaman_client_model::invite::PairCommand,
+    interval: Duration,
+) -> Result<shaman_protocol::InviteCompletion, shaman_protocol::SessionError> {
+    use shaman_client_model::invite::PairCommand;
+    use shaman_protocol::{InviteCompletion, SessionError, SessionErrorCode};
+    let id = command.reference();
+    let local_error =
+        |message: &str| SessionError::new(SessionErrorCode::PairingConnectionFailed, message);
+    let retry = match command {
+        PairCommand::Confirm(input) => {
+            let (_lease, request) = *input;
+            if let Err(error) = commands.accept_review(id, request).await
+                && !shaman_managed_client::Administration::may_have_sent(&error)
+            {
+                return Err(error.downcast::<SessionError>().unwrap_or_else(|_| {
+                    local_error("Could not reach the local server. Verify the machine again.")
+                }));
+            }
+            None
+        }
+        PairCommand::Save(_, remote) => match commands.retry_save_confirmation(id).await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => match error.downcast::<SessionError>() {
+                Ok(refusal) => return Err(refusal),
+                Err(_) => Some(remote),
+            },
+        },
+    };
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(interval).await;
+        }
+        match commands.confirmation_status(id).await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => {
+                if let Ok(refusal) = error.downcast::<SessionError>() {
+                    return Err(refusal);
+                }
+            }
+        }
+    }
+    if let Some(remote) = retry {
+        return Ok(InviteCompletion::RetrySaving(*remote));
+    }
+    Err(local_error(
+        "Could not recover the result from the local server. Check paired machines before using a fresh invite.",
+    ))
+}

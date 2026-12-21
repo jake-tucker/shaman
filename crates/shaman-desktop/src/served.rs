@@ -287,21 +287,26 @@ impl TestServer {
             )
             .await
             .expect("issue Invite from serving Server");
-        self.user
-            .redeem_invite(RedeemInviteRequest {
-                invite: invite.invite,
-                name: Some(name.to_owned()),
-                ways: vec![Way::Direct(serving_address)],
-                pair_back: false,
-                network_sharing: None,
-                network_sharing_reviewed: false,
-                acked_serving_share: None,
-                pair_back_grant: None,
-                pair_back_network_sharing: None,
-                pair_back_reviewed: false,
+        let admin = self.user.administration();
+        let ways = vec![Way::Direct(serving_address)];
+        let review = admin
+            .verify_invite(shaman::protocol::PrepareInviteRequest {
+                invite: invite.invite.clone(),
+                ways: ways.clone(),
             })
             .await
-            .expect("redeem Invite on local Server");
+            .expect("verify invite");
+        admin
+            .accept_review(
+                review.reference,
+                RedeemInviteRequest::unreviewed(invite.invite, Some(name.to_owned()), ways, false),
+            )
+            .await
+            .expect("confirm pairing");
+        assert!(matches!(
+            admin.confirmation_status(review.reference).await.unwrap(),
+            shaman::protocol::InviteCompletion::Saved(_)
+        ));
     }
 
     /// What the window's start reaches this Server with.

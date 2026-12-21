@@ -1089,9 +1089,9 @@ async fn pairing_again_replaces_what_the_last_ceremony_offered_on_both() {
 
     // Another ceremony, by another of the workstation's user's Invites.
     let invite = workstation.invite(vec![workstation.way()]).await;
-    laptop
-        .client
-        .redeem_invite(RedeemInviteRequest {
+    super::super::confirm_replacement(
+        &laptop.client,
+        RedeemInviteRequest {
             invite: invite.into(),
             name: Some("second-name".to_owned()),
             ways: Vec::new(),
@@ -1102,9 +1102,10 @@ async fn pairing_again_replaces_what_the_last_ceremony_offered_on_both() {
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
-        })
-        .await
-        .expect("pair again");
+        },
+    )
+    .await
+    .expect("pair again");
     let second = workstation.held_offer().await.id;
     assert_ne!(first, second);
     assert_eq!(laptop.made_offer().await.id, second);
@@ -1112,10 +1113,12 @@ async fn pairing_again_replaces_what_the_last_ceremony_offered_on_both() {
 
     // And one with the option off leaves none on either.
     let invite = workstation.invite(vec![workstation.way()]).await;
-    laptop
-        .redeem_as(invite, "third-name")
-        .await
-        .expect("pair once more");
+    super::super::confirm_replacement(
+        &laptop.client,
+        RedeemInviteRequest::unreviewed(invite.into(), Some("third-name".into()), vec![], false),
+    )
+    .await
+    .expect("pair once more");
     assert_eq!(workstation.offers().await, PairBackOffers::default());
     assert_eq!(laptop.offers().await, PairBackOffers::default());
 

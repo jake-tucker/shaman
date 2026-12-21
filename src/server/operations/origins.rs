@@ -186,7 +186,7 @@ impl RemoteReach {
 
     /// The Remotes this Server is paired with, in the order paired.
     fn paired(&self) -> Vec<Remote> {
-        self.redeemer.list_remotes()
+        self.redeemer.committed_remotes()
     }
 
     /// The Remote paired as `name`.

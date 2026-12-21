@@ -126,6 +126,7 @@ impl ClientModel {
         self.invite_review = Some(Review::Entry);
     }
     pub fn close_invite(&mut self) {
+        self.pairing.dismiss();
         self.verification = None;
         self.invite_review = None;
     }

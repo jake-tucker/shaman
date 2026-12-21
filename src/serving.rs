@@ -204,6 +204,7 @@ type WakeInvalidationHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct ServingController {
+    replies: Arc<EnrollmentReplies>,
     data_dir: PathBuf,
     /// The Session API Peers' requests are carried on to: none for a Server
     /// at rest, which Serves nobody.
@@ -1909,6 +1910,7 @@ impl ServingController {
             offering,
         );
         let controller = Self {
+            replies: Arc::default(),
             local_api,
             active: Arc::new(Mutex::new(None)),
             unstarted: Arc::default(),
@@ -6129,7 +6131,17 @@ async fn enroll_peer(
         ));
     };
     let phase = request.phase;
-    match state.controller.enroll(
+    let gate = if phase == EnrollmentPhase::Commit {
+        state
+            .controller
+            .replies
+            .commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.controller.replies.gate.lock().unwrap().take()
+    } else {
+        None
+    };
+    let response = match state.controller.enroll(
         request,
         peer_pin,
         connection.peer_identity,
@@ -6144,7 +6156,14 @@ async fn enroll_peer(
         ))
         .into_response(),
         Err(error) => failure_response(error),
+    };
+    if let Some(gate) = gate
+        && gate.await.is_err()
+    {
+        // Simulate an interrupted success body after the issuer spent the token.
+        return StatusCode::OK.into_response();
     }
+    response
 }
 
 /// A Peer saying its user has removed this Server as their Remote. It is
@@ -6593,7 +6612,48 @@ pub struct ServingTransportSeam {
     controller: ServingController,
 }
 
+#[derive(Default)]
+struct EnrollmentReplies {
+    commits: std::sync::atomic::AtomicUsize,
+    gate: StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    lose_status: std::sync::atomic::AtomicBool,
+    statuses: std::sync::atomic::AtomicUsize,
+}
+impl ServingController {
+    pub(crate) fn lose_status_reply(&self) -> bool {
+        self.replies
+            .statuses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.replies
+            .lose_status
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+}
 impl ServingTransportSeam {
+    /// Hold one real issuer reply. Dropping the sender truncates the body.
+    pub fn hold_commit_reply(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.controller.replies.gate.lock().unwrap() = Some(rx);
+        tx
+    }
+    pub fn truncate_next_confirmation_status(&self) {
+        self.controller
+            .replies
+            .lose_status
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn confirmation_status_requests(&self) -> usize {
+        self.controller
+            .replies
+            .statuses
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn enrollment_commits(&self) -> usize {
+        self.controller
+            .replies
+            .commits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// Loads this Server's canonical post-quantum identity signer.
     pub async fn identity_signer(&self) -> Result<shaman_identity::IdentitySigner> {
         Ok(self.controller.identity().await?.signer)

@@ -2186,7 +2186,7 @@ struct CachedConnectivityRevision {
 
 /// The parts of a running Server its routes reach.
 struct ServerParts {
-    confirmations: std::sync::Mutex<std::collections::HashMap<Uuid, Confirmation>>,
+    confirmations: std::sync::Mutex<std::collections::VecDeque<(Uuid, Confirmation)>>,
     remote_edits: std::sync::Mutex<
         std::collections::VecDeque<(crate::protocol::RemoteEdit, Result<(), String>)>,
     >,
@@ -2900,7 +2900,7 @@ async fn started(
     // How far each Agent reaches a Forge is read as it asks (ADR-0112).
     let forge_standing = broker::ForgeStanding::new(pull_requests.clone(), sessions.clone(), {
         let redeemer = serving.redeemer().clone();
-        move || !redeemer.list_remotes().is_empty()
+        move || !redeemer.committed_remotes().is_empty()
     });
     // The Broker lives on this same loopback listener, and its endpoint is
     // handed only to Provider starts: never written into the runtime
@@ -4599,22 +4599,23 @@ async fn redeem_review(State(state): State<AppState>, request: Request) -> Respo
     let (tx, rx) = tokio::sync::watch::channel(None);
     {
         let mut operations = state.confirmations.lock().unwrap();
-        if operations.contains_key(&reference) {
-            return StatusCode::CONFLICT.into_response();
+        // Keep pending work and retryable saves. Only settled outcomes
+        // can be evicted, oldest first.
+        if operations.len() >= 512 {
+            let Some(position) = operations.iter().position(|(_, rx)| {
+                matches!(
+                    &*rx.borrow(),
+                    Some(Ok(crate::protocol::InviteCompletion::Saved(_)) | Err(_))
+                )
+            }) else {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            };
+            operations.remove(position);
         }
-        operations.insert(reference, rx);
+        operations.push_back((reference, rx));
     }
     tokio::spawn(async move {
-        use crate::protocol::InviteCompletion;
-        let redeemer = state.serving.redeemer();
-        let outcome = work.await.map(|remote| {
-            if !redeemer.records_dirty() {
-                InviteCompletion::Saved(remote)
-            } else {
-                InviteCompletion::RetrySaving(remote)
-            }
-        });
-        tx.send_replace(Some(outcome));
+        tx.send_replace(Some(work.await));
     });
     Json(true).into_response()
 }
@@ -4635,26 +4636,42 @@ async fn read_confirmation(state: AppState, request: Request, save: bool) -> Res
         Ok(id) => id,
         Err(e) => return e,
     };
-    let Some(mut result) = state.confirmations.lock().unwrap().get(&id).cloned() else {
+    let Some(mut result) = state
+        .confirmations
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, rx)| rx.clone())
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Ok(answer) = result.wait_for(Option::is_some).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if !save && state.serving.lose_status_reply() {
+        return StatusCode::OK.into_response();
+    }
     match answer.clone().unwrap() {
         Ok(InviteCompletion::RetrySaving(remote)) if save => {
-            if state
-                .serving
-                .redeemer()
-                .save_confirmed_remote(&remote)
-                .is_err()
+            let outcome = match state.serving.redeemer().save_confirmed_remote(&remote) {
+                Ok(()) => Ok(InviteCompletion::Saved(remote)),
+                Err(e) if e.code == SessionErrorCode::RemoteNameConflict => Err(e),
+                Err(_) => return Json(InviteCompletion::RetrySaving(remote)).into_response(),
+            };
+            if let Some((_, rx)) = state
+                .confirmations
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|(key, _)| *key == id)
             {
-                return Json(InviteCompletion::RetrySaving(remote)).into_response();
+                *rx = tokio::sync::watch::channel(Some(outcome.clone())).1;
             }
-            let saved = InviteCompletion::Saved(remote);
-            let (_, rx) = tokio::sync::watch::channel(Some(Ok(saved.clone())));
-            state.confirmations.lock().unwrap().insert(id, rx);
-            Json(saved).into_response()
+            match outcome {
+                Ok(done) => Json(done).into_response(),
+                Err(e) => own_pairing_error_response(&state, e),
+            }
         }
         Ok(done) => Json(done).into_response(),
         Err(e) => own_pairing_error_response(&state, e),
@@ -4780,7 +4797,7 @@ async fn list_remotes(State(state): State<AppState>, headers: HeaderMap) -> Resp
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json::<Vec<Remote>>(state.serving.redeemer().list_remotes()).into_response()
+    Json::<Vec<Remote>>(state.serving.redeemer().committed_remotes()).into_response()
 }
 
 async fn probe_remote(

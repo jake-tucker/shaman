@@ -18,6 +18,7 @@ use tokio::time::timeout;
 
 use shaman::managed_client::ManagedEvent;
 
+use super::super::confirm_replacement;
 use super::{
     NEWER_SPEAKING, TestServer, error_code,
     pair_back::{hostile, serving_directly},
@@ -773,11 +774,17 @@ async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
             .await
             .expect("issue an Invite")
             .invite;
-        servers
-            .laptop
-            .redeem_as(invite, &format!("{REMOTE}-{}", grant.summary().len()))
-            .await
-            .expect("pair again");
+        confirm_replacement(
+            &servers.laptop.client,
+            shaman::protocol::RedeemInviteRequest::unreviewed(
+                invite,
+                Some(format!("{REMOTE}-{}", grant.summary().len())),
+                vec![],
+                false,
+            ),
+        )
+        .await
+        .expect("pair again");
         let expected = PeerGrant::new(
             grant
                 .capabilities()
@@ -1905,10 +1912,9 @@ async fn one_sided_repairing_in_either_direction_resets_remote_agreement_and_pre
         )]))
         .await
         .unwrap();
-    servers
-        .laptop
-        .client
-        .redeem_invite(RedeemInviteRequest {
+    confirm_replacement(
+        &servers.laptop.client,
+        RedeemInviteRequest {
             invite: invite.invite,
             name: Some("workstation-repaired".to_owned()),
             ways: Vec::new(),
@@ -1919,9 +1925,10 @@ async fn one_sided_repairing_in_either_direction_resets_remote_agreement_and_pre
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await
+    .unwrap();
 
     // Laptop preserved local_share=true, but reset remote_share/remote_seq on
     // all aliases for workstation. On next connection, workstation's fresh
@@ -2258,7 +2265,7 @@ async fn pairing_review_prepare_cancel_and_commit_with_mutual_sharing() {
             .await
             .is_err()
     );
-    assert!(admin.confirmation(first.reference, false).await.is_err());
+    assert!(admin.confirmation_status(first.reference).await.is_err());
     assert!(workstation.client.list_peers().await.unwrap().is_empty());
     let descriptor = laptop.server.as_ref().unwrap().descriptor();
     // Discard the local reply without decoding even the acceptance bit.
@@ -2279,7 +2286,7 @@ async fn pairing_review_prepare_cancel_and_commit_with_mutual_sharing() {
     );
     // Recover from the private ID alone, through another HTTP request.
     let shaman::protocol::InviteCompletion::Saved(remote) =
-        admin.confirmation(fresh.reference, false).await.unwrap()
+        admin.confirmation_status(fresh.reference).await.unwrap()
     else {
         panic!("expected durable pairing")
     };
@@ -2289,7 +2296,7 @@ async fn pairing_review_prepare_cancel_and_commit_with_mutual_sharing() {
             .await
             .is_err()
     );
-    assert!(admin.confirmation(fresh.reference, false).await.is_ok());
+    assert!(admin.confirmation_status(fresh.reference).await.is_ok());
     assert!(!admin.release_invite(fresh.reference).await.unwrap());
     assert!(remote.grant().unwrap().reads_network());
     assert!(remote.network_sharing.is_confirmed_shared(false));
@@ -2378,9 +2385,9 @@ async fn pairing_review_retained_identity_and_paused_peer_gain_no_default_access
     );
 
     // 4. Commit without changing sharing -> ordinary Operate restored, no network:read, private.
-    let remote = laptop
-        .client
-        .redeem_invite(RedeemInviteRequest {
+    let remote = confirm_replacement(
+        &laptop.client,
+        RedeemInviteRequest {
             invite: second_invite.invite,
             name: Some("studio-2".to_owned()),
             ways: Vec::new(),
@@ -2391,9 +2398,10 @@ async fn pairing_review_retained_identity_and_paused_peer_gain_no_default_access
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await
+    .unwrap();
     assert!(remote.allows(shaman::protocol::PeerCapability::SessionsOperate));
     assert!(!remote.allows(shaman::protocol::PeerCapability::NetworkRead));
     assert!(!remote.network_sharing.local_share);
@@ -2903,9 +2911,9 @@ async fn pairing_review_unreviewed_v162_legacy_offer_upgrade_and_one_sided_retai
         assert!(!prepared.initial_local_share);
         assert!(!prepared.grant.grant().unwrap().reads_network());
 
-        let remote = mac
-            .client
-            .redeem_invite(RedeemInviteRequest {
+        let remote = confirm_replacement(
+            &mac.client,
+            RedeemInviteRequest {
                 invite: second.invite,
                 name: Some("studio-2".to_owned()),
                 ways: Vec::new(),
@@ -2916,9 +2924,10 @@ async fn pairing_review_unreviewed_v162_legacy_offer_upgrade_and_one_sided_retai
                 pair_back_grant: None,
                 pair_back_network_sharing: None,
                 pair_back_reviewed: false,
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert!(!remote.allows(shaman::protocol::PeerCapability::NetworkRead));
         assert!(!remote.network_sharing.local_share);
         let peer = studio.client.list_peers().await.unwrap().pop().unwrap();
@@ -3037,11 +3046,17 @@ async fn paused_terms_belong_only_to_one_enrolment_and_revision_alone_is_not_an_
             .await
             .unwrap()
             .invite;
-        servers
-            .laptop
-            .redeem_as(invite, if remove { "fresh" } else { "replacement" })
-            .await
-            .unwrap();
+        confirm_replacement(
+            &servers.laptop.client,
+            shaman::protocol::RedeemInviteRequest::unreviewed(
+                invite,
+                Some(if remove { "fresh" } else { "replacement" }.into()),
+                vec![],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
         let current = servers.peer().await;
         assert!(current.saved_grant.is_none());
         assert_ne!(current.grant_revision, prior.grant_revision);
@@ -3051,6 +3066,15 @@ async fn paused_terms_belong_only_to_one_enrolment_and_revision_alone_is_not_an_
 
 #[tokio::test]
 async fn pairing_review_retry_saving_after_confirmation_is_local_and_survives_restart() {
+    restart_after_confirmation(true).await;
+}
+
+#[tokio::test]
+async fn pairing_restart_without_retry_discards_unsaved_confirmation() {
+    restart_after_confirmation(false).await;
+}
+
+async fn restart_after_confirmation(save: bool) {
     use shaman::protocol::{InviteCompletion, PrepareInviteRequest, RedeemInviteRequest, Way};
     let studio = start_serving_server("save-studio").await;
     let mut desk = TestServer::start("save-desk").await;
@@ -3085,25 +3109,100 @@ async fn pairing_review_retry_saving_after_confirmation_is_local_and_survives_re
         .await
         .unwrap();
     assert!(matches!(
-        admin.confirmation(id, false).await.unwrap(),
+        admin.confirmation_status(id).await.unwrap(),
         InviteCompletion::RetrySaving(_)
     ));
     assert_eq!(studio.client.list_peers().await.unwrap().len(), 1);
     studio.shutdown().await;
-    redeemer.fail_confirmed_writes(false);
-    assert!(matches!(
-        admin.confirmation(id, true).await.unwrap(),
-        InviteCompletion::Saved(_)
-    ));
+    if save {
+        redeemer.fail_confirmed_writes(false);
+        assert!(matches!(
+            admin.retry_save_confirmation(id).await.unwrap(),
+            InviteCompletion::Saved(_)
+        ));
+    }
     drop(redeemer);
     desk.restart().await;
     assert!(
         desk.client
             .administration()
-            .confirmation(id, false)
+            .confirmation_status(id)
             .await
             .is_err()
     );
-    assert_eq!(desk.client.list_remotes().await.unwrap().len(), 1);
+    assert_eq!(
+        desk.client.list_remotes().await.unwrap().len(),
+        usize::from(save)
+    );
     desk.shutdown().await;
+}
+
+#[tokio::test]
+async fn pairing_concurrent_reviews_only_one_commits_and_unsaved_replacement_cannot_restore_a_renamed_remote()
+ {
+    use shaman::protocol::{InviteCompletion, PrepareInviteRequest, RedeemInviteRequest};
+    let studio = start_serving_server("race-studio").await;
+    let desk = TestServer::start("race-desk").await;
+    let issuer = studio.server.as_ref().unwrap().serving_transport_seam();
+    let local = desk
+        .server
+        .as_ref()
+        .unwrap()
+        .serving_transport_seam()
+        .redeemer();
+    let admin = desk.client.administration();
+    for prior in 0..2 {
+        let issued = studio
+            .client
+            .issue_invite(IssueInviteRequest::offering(vec![studio.way()]))
+            .await
+            .unwrap();
+        let request = PrepareInviteRequest {
+            invite: issued.invite.clone(),
+            ways: vec![],
+        };
+        let first = admin.verify_invite(request.clone()).await.unwrap();
+        let second = admin.verify_invite(request).await.unwrap();
+        assert_eq!(first.previous.len(), prior);
+        let commit =
+            RedeemInviteRequest::unreviewed(issued.invite, Some("studio".into()), vec![], false);
+        if prior == 1 {
+            assert!(admin.redeem_invite(commit.clone()).await.is_err());
+            local.fail_confirmed_writes(true);
+        }
+        let gate = issuer.hold_commit_reply();
+        admin
+            .accept_review(first.reference, commit.clone())
+            .await
+            .unwrap();
+        timeout(PROGRESS_DEADLINE, async {
+            while issuer.enrollment_commits() == prior {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(admin.list_remotes().await.unwrap().len(), prior);
+        admin.accept_review(second.reference, commit).await.unwrap();
+        assert!(admin.confirmation_status(second.reference).await.is_err());
+        gate.send(()).unwrap();
+        let answer = admin.confirmation_status(first.reference).await.unwrap();
+        assert_eq!(issuer.enrollment_commits(), prior + 1);
+        assert_eq!(admin.list_remotes().await.unwrap().len(), 1);
+        if prior == 1 {
+            assert!(matches!(answer, InviteCompletion::RetrySaving(_)));
+            local.fail_confirmed_writes(false);
+            admin.rename_remote("studio", "changed").await.unwrap();
+            assert!(
+                admin
+                    .retry_save_confirmation(first.reference)
+                    .await
+                    .is_err()
+            );
+            assert!(admin.confirmation_status(first.reference).await.is_err());
+            assert_eq!(admin.list_remotes().await.unwrap()[0].name, "changed");
+        }
+    }
+    desk.shutdown().await;
+    studio.shutdown().await;
 }

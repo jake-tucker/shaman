@@ -813,12 +813,21 @@ fn review_real_invite(pair: bool) {
     assert!(window.rt.state.model.verified_invite().is_some());
     if pair {
         assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());
-        press(&mut window.rt, "invite-connect.confirm-1");
+        press(&mut window.rt, "invite-connect.confirm-0");
         window.until("confirmed locally", |rt| find(rt, "invite-result"));
         second.until("committed remote", |rt| {
             (rt.state.model.remotes().listed().len() == 1).then_some(())
         });
         assert!(second.rt.state.model.invite_review().is_none());
+        let name = window.rt.state.model.paired_remote().unwrap().name.clone();
+        window.until("remote listed", |rt| {
+            rt.state.model.remotes().named(&name).map(|_| ())
+        });
+        press(&mut window.rt, "invite-outlook.select-0");
+        assert_eq!(
+            window.rt.state.model.outlook(),
+            &shaman_protocol::Outlook::Remote(name)
+        );
         assert_eq!(tokio.block_on(studio.user.list_peers()).unwrap().len(), 1);
         second.close();
         window.close();

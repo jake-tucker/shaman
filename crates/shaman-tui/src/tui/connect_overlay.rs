@@ -1251,6 +1251,12 @@ impl ConnectOverlay {
         matches!(self.state, ConnectOverlayState::Redeeming { request: awaited, .. } if awaited == request)
     }
 
+    pub(super) fn pairing_uncertain(&mut self, request: ConnectRequest) {
+        if self.awaits_redemption(request) {
+            self.fail_invite_entry(shaman_client_model::invite::UNCERTAIN.into());
+        }
+    }
+
     pub(super) fn redemption_failed(&mut self, request: ConnectRequest, error: String) {
         if !self.awaits_redemption(request) {
             return;

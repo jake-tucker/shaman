@@ -193,6 +193,7 @@ impl Window {
     /// again of the next run's Server. An instance the start asked for and no Server
     /// answered is asked for no longer.
     pub(crate) fn end_run(&mut self) {
+        self.model.reset_pairing();
         self.close_invite();
         self.replier = None;
         self.restart.clear();
@@ -589,7 +590,7 @@ impl Window {
                 self.relay_answer(answer, tx);
                 return Vec::new();
             }
-            RuntimeEvent::PairingFinished(id, result) => {
+            RuntimeEvent::PairingFinished(_, id, result) => {
                 self.model.finish_pairing(id, result.as_ref().as_ref());
                 return Vec::new();
             }

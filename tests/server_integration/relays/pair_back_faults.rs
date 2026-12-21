@@ -561,7 +561,7 @@ async fn pairing_by_hand_during_a_redemption_is_not_ended_by_it() {
 
     let by_hand = laptop.invite(vec![laptop.way()]).await;
     workstation
-        .redeem_as(by_hand, "studio")
+        .redeem_as(by_hand, LAPTOP)
         .await
         .expect("pair by hand");
     workstation.offers_clear().await;
@@ -569,11 +569,11 @@ async fn pairing_by_hand_during_a_redemption_is_not_ended_by_it() {
     route.release();
     assert_eq!(told.await.unwrap(), "gone");
 
-    assert!(workstation.remote_named(LAPTOP).await.is_none());
+    assert!(workstation.remote_named(LAPTOP).await.is_some());
     assert_eq!(laptop.peer_count().await, 1, "the Peer for this key stands");
     let health = workstation
         .client
-        .probe_remote("studio")
+        .probe_remote(LAPTOP)
         .await
         .expect("probe the Remote made by hand");
     assert_eq!(health.status, RemoteStatus::Available);
