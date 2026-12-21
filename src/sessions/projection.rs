@@ -960,7 +960,7 @@ impl SessionRecord {
                 ),
             }
         }
-        let _ = self.updates.send(update.clone());
+        self.updates.send_with(|| update.clone());
         Ok(update)
     }
 

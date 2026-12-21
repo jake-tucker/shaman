@@ -6,7 +6,6 @@ use std::{
 };
 
 use anyhow::anyhow;
-use tokio::sync::broadcast;
 
 use crate::protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection,
@@ -20,7 +19,7 @@ use crate::protocol::{
 use crate::storage::StorageSink;
 
 use super::{
-    SESSION_UPDATE_CAPACITY, SessionRecord, SessionStore, SessionStoreState, StoreOutcome,
+    SessionRecord, SessionStore, SessionStoreState, StoreOutcome,
     compactions::{held_prompt_withdrawal, holding_turn},
     posture::{Asker, PastCeiling, PeerBeginning},
     projection::{active_turn_id, owes_a_turn},
@@ -680,7 +679,6 @@ impl SessionStore {
             attachments,
             queued_delegations: 0,
         };
-        let (updates, _) = broadcast::channel(SESSION_UPDATE_CAPACITY);
         let summary = SessionSummary {
             linked_issues,
             linked_pull_requests,
@@ -728,7 +726,7 @@ impl SessionStore {
                 snapshot: snapshot.clone(),
                 file_diffs: HashMap::new(),
                 summary,
-                updates,
+                updates: Default::default(),
                 next_prompt_order: PromptOrder(2),
                 steer_targets: HashMap::new(),
                 carried_steers: None,

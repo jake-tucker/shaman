@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    SESSION_UPDATE_CAPACITY, SessionRecord, SessionStore, SessionStoreState,
+    SessionRecord, SessionStore, SessionStoreState,
     prompts::{PromptOrigin, PromptOwner},
 };
 use crate::{
@@ -579,7 +579,6 @@ pub(super) fn restored_record(
             origin: PromptOrigin::Admission(prompt.delivery),
         });
     }
-    let (updates, _) = tokio::sync::broadcast::channel(SESSION_UPDATE_CAPACITY);
     let record = SessionRecord {
         context_fill_order: None,
         context_breakdown_order: None,
@@ -596,7 +595,7 @@ pub(super) fn restored_record(
         // A brokered Subagent's Session keeps the actor of its own it was
         // spawned with, so a restart routes its Provider work as before.
         brokered: persisted.brokered,
-        updates,
+        updates: Default::default(),
         next_prompt_order,
         steer_targets: Default::default(),
         carried_steers: None,

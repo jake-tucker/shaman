@@ -1013,7 +1013,7 @@ impl SessionStore {
         record.moved_from = moved_from;
         record.summary.session = record.snapshot.session.clone();
         let summary = record.summary.clone();
-        let _ = record.updates.send(update);
+        record.updates.send(update);
         if !summary.session.is_subagent() {
             state.publish_catalog_change(crate::protocol::SessionCatalogChange::Invalidated {
                 session_id: id,

@@ -549,7 +549,7 @@ fn persist_checkout_association(
     )?;
     crate::session_projection::apply_update(&mut record.snapshot, &update)?;
     record.summary.session = record.snapshot.session.clone();
-    let _ = record.updates.send(update);
+    record.updates.send(update);
     Ok(())
 }
 

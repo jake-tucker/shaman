@@ -416,6 +416,53 @@ enum HeldContextBreakdown {
     Absent,
 }
 
+/// A session's subscriber broadcast channel, allocated only while at least one
+/// subscriber listens so deferred or unwatched sessions do not pin a 256-slot
+/// ring buffer in memory.
+#[derive(Default)]
+struct SessionUpdates {
+    channel: Option<broadcast::Sender<SessionUpdate>>,
+}
+
+impl SessionUpdates {
+    fn subscribe(&mut self) -> broadcast::Receiver<SessionUpdate> {
+        self.channel
+            .get_or_insert_with(|| broadcast::channel(SESSION_UPDATE_CAPACITY).0)
+            .subscribe()
+    }
+
+    fn has_subscribers(&self) -> bool {
+        self.channel
+            .as_ref()
+            .is_some_and(|channel| channel.receiver_count() > 0)
+    }
+
+    fn send(&mut self, update: SessionUpdate) {
+        self.send_with(|| update);
+    }
+
+    fn send_with(&mut self, build: impl FnOnce() -> SessionUpdate) {
+        if let Some(channel) = &self.channel {
+            if channel.receiver_count() > 0 {
+                let _ = channel.send(build());
+            } else {
+                self.channel = None;
+            }
+        }
+    }
+
+    fn drop_if_unsubscribed(&mut self) {
+        if !self.has_subscribers() {
+            self.channel = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_allocated(&self) -> bool {
+        self.channel.is_some()
+    }
+}
+
 struct SessionRecord {
     context_fill_order: Option<(TurnId, u64)>,
     context_breakdown_order: Option<(TurnId, u64)>,
@@ -438,7 +485,7 @@ struct SessionRecord {
     /// Session is evicted. Storage answers for the rest.
     file_diffs: HashMap<ActivityId, crate::storage::HeldDiffs>,
     summary: SessionSummary,
-    updates: broadcast::Sender<SessionUpdate>,
+    updates: SessionUpdates,
     next_prompt_order: PromptOrder,
     steer_targets: HashMap<PromptId, TurnId>,
     /// The steers a Turn that completed left waiting, which begin and steer
@@ -895,6 +942,16 @@ impl SessionStore {
             .contains_key(&session_id)
     }
 
+    #[cfg(test)]
+    pub(super) fn has_allocated_update_channel(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .get(&session_id)
+            .is_some_and(|record| record.updates.is_allocated())
+    }
+
     /// Ensures `session_id` (and any unsaved ancestor Sessions) have landed in
     /// durable storage so session-owned rows with foreign keys to `sessions(id)`
     /// — such as published visuals — can commit synchronously before returning.
@@ -981,7 +1038,7 @@ impl SessionStore {
             return None;
         }
         state.mark_used(session_id);
-        let record = state.sessions.get(&session_id)?;
+        let record = state.sessions.get_mut(&session_id)?;
         Some(SessionFeed {
             snapshot: record.snapshot.clone(),
             updates: record.updates.subscribe(),

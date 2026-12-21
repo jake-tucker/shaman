@@ -1282,3 +1282,78 @@ async fn the_tree_a_prompt_is_of_stays_until_the_act_asked_under_it_is_done() {
     held_for_the_act(&restarted).await;
     writer.shutdown().await.unwrap();
 }
+
+/// Update broadcast channels are allocated only while a subscriber listens, so
+/// deferred and unwatched sessions do not keep a 256-slot ring buffer pinned.
+#[tokio::test]
+async fn session_update_channel_is_allocated_lazily_and_released_when_unsubscribed() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store(data_dir.path()).await;
+    let (root_id, child_id) = settled_tree(&store, workspace.path());
+
+    assert!(
+        !store.has_allocated_update_channel(root_id),
+        "a freshly created session allocates no update channel without subscribers"
+    );
+    assert!(
+        !store.has_allocated_update_channel(child_id),
+        "a freshly created child session allocates no update channel without subscribers"
+    );
+
+    // Subscribing allocates the channel and delivers subsequent updates.
+    let mut feed = store
+        .subscribe(root_id)
+        .expect("hydrated session subscribes");
+    assert!(store.has_allocated_update_channel(root_id));
+    store
+        .set_title(root_id, "First title")
+        .expect("rename succeeds");
+    let update = feed.updates.try_recv().expect("subscriber receives update");
+    assert!(matches!(
+        update.changes.as_slice(),
+        [SessionChange::TitleChanged { title, .. }] if title == "First title"
+    ));
+
+    // Once the subscriber drops, a later commit releases the channel immediately.
+    drop(feed);
+    store
+        .set_title(root_id, "Second title")
+        .expect("rename without subscriber succeeds");
+    assert!(
+        !store.has_allocated_update_channel(root_id),
+        "a commit with no subscribers drops the idle channel"
+    );
+
+    // Re-subscribing allocates a fresh channel; dropping it and running
+    // eviction releases it even when no further commits land.
+    let mut second_feed = store.subscribe(root_id).expect("re-subscribe works");
+    assert!(store.has_allocated_update_channel(root_id));
+    store
+        .set_title(root_id, "Third title")
+        .expect("rename reaches re-subscribed reader");
+    let update = second_feed
+        .updates
+        .try_recv()
+        .expect("re-subscribed reader receives update");
+    assert!(matches!(
+        update.changes.as_slice(),
+        [SessionChange::TitleChanged { title, .. }] if title == "Third title"
+    ));
+    drop(second_feed);
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        [root_id]
+    );
+    assert!(
+        !store.has_allocated_update_channel(root_id),
+        "evicting an idle tree releases its unsubscribed update channel"
+    );
+    writer.shutdown().await.unwrap();
+
+    // Restored deferred sessions allocate no update channels at startup either.
+    let (_repository, writer, restarted) = store_over(repository).await;
+    assert!(!restarted.has_allocated_update_channel(root_id));
+    assert!(!restarted.has_allocated_update_channel(child_id));
+    writer.shutdown().await.unwrap();
+}

@@ -100,7 +100,7 @@ impl SessionStore {
         let reading = state.peer_owned_reading(session_id, SessionTimestamp::now())?;
         let interventions = state.peer_owned_interventions(session_id);
         let (tree, tree_updates) = state.subscribe_tree_headed_by(session_id)?;
-        let session = state.sessions.get(&session_id)?.updates.subscribe();
+        let session = state.sessions.get_mut(&session_id)?.updates.subscribe();
         let log = state
             .brokered_event_logs
             .entry(session_id)

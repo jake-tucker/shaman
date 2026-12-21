@@ -119,6 +119,11 @@ impl SessionStore {
                 .state
                 .lock()
                 .expect("Session store lock is not poisoned");
+            // Release update channels whose subscribers have all disconnected,
+            // even for deferred or still-held sessions that won't be evicted.
+            for record in state.sessions.values_mut() {
+                record.updates.drop_if_unsubscribed();
+            }
             if state.deferred.is_none() {
                 // Nothing could read an evicted history back.
                 return Vec::new();
@@ -336,7 +341,7 @@ impl SessionStoreState {
                 // An act upon it is under way.
                 || self.in_use.contains_key(session_id)
                 // A subscriber reads its updates.
-                || record.updates.receiver_count() > 0
+                || record.updates.has_subscribers()
                 || self.holds_work(*session_id, record)
         })
     }
@@ -447,6 +452,7 @@ impl SessionStoreState {
             snapshot.attachments = Vec::new();
             // Saved by now, and read from storage once asked for.
             record.file_diffs = Default::default();
+            record.updates.drop_if_unsubscribed();
             record.unsaved = Unsaved::unheld();
             // A deferred Session publishes nothing pending; it is judged
             // again once read back in.

@@ -8,7 +8,6 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
-use tokio::sync::broadcast;
 
 use crate::ansi::NormalizedText;
 use crate::protocol::{
@@ -21,7 +20,7 @@ use crate::provider::ProviderSubagentId;
 use crate::storage::{StorageSink, StoredSubagentIdentity};
 
 use super::{
-    SESSION_UPDATE_CAPACITY, SessionRecord, SessionStore, SessionStoreState,
+    SessionRecord, SessionStore, SessionStoreState,
     projection::active_turn_id,
     settlement::{OpenInterventions, TrailingCommandOutput, settle_in_flight_changes},
 };
@@ -666,7 +665,6 @@ impl SessionStoreState {
             SubagentRoute::Native(identity) => (Some(identity), false),
             SubagentRoute::Brokered => (None, true),
         };
-        let (updates, _) = broadcast::channel(SESSION_UPDATE_CAPACITY);
         self.sessions.insert(
             session_id,
             SessionRecord {
@@ -679,7 +677,7 @@ impl SessionStoreState {
                 snapshot,
                 file_diffs: HashMap::new(),
                 summary,
-                updates,
+                updates: Default::default(),
                 next_prompt_order: PromptOrder(1),
                 steer_targets: HashMap::new(),
                 carried_steers: None,
