@@ -1633,7 +1633,7 @@ fn switching_remote_workflows_asks_before_discarding_and_cancel_keeps_input() {
                         if destination == "computer" {
                             SemanticCommandId::InviteComputer
                         } else {
-                            SemanticCommandId::InvitePhone
+                            SemanticCommandId::ServeInvitePhone
                         },
                         tx
                     ));

@@ -701,6 +701,25 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
 }
 
 #[test]
+fn the_phone_command_starts_review_from_outside_the_serve_overlay() {
+    let mut app = super::support::access_application();
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = true;
+    settings.serving.port = 7777;
+    deliver_settings(&mut app, settings);
+    deliver_listener(&mut app, open_at(7777));
+    let transition = app
+        .handle_event(ApplicationEvent::Command(
+            shaman::tui::CommandId::InvokeSemantic(SemanticCommandId::ServeInvitePhone),
+        ))
+        .unwrap();
+    assert!(matches!(
+        transition,
+        ApplicationTransition::BeginServing { .. }
+    ));
+}
+
+#[test]
 fn phone_delivery_uses_the_same_review_then_shows_the_complete_code() {
     let mut app = delivered(SYNTHETIC_V2_LAN_RELAY, None, 'm');
     let frame = rendered_application_buffer(&app, 80, 24);

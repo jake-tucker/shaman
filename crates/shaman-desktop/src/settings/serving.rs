@@ -1004,12 +1004,16 @@ impl Window {
             } else {
                 let access = self.model.access_reading();
                 if command != Id::ServeOpen
-                    && self.model.invite_ways().is_none()
                     && !self.model.issuance().pending()
                     && access.ready
                     && access.running == Some(true)
                 {
-                    self.serving_command(Id::ServeIssueInvite, tx);
+                    let delivery = if command == Id::ServeInvitePhone {
+                        command
+                    } else {
+                        Id::ServeIssueInvite
+                    };
+                    self.serving_command(delivery, tx);
                 }
                 "invite-ways".to_owned()
             }
@@ -1032,6 +1036,10 @@ impl Window {
                 | super::SemanticCommandId::ServeIssueInvite
                 | super::SemanticCommandId::ServeClose
         ) {
+            if command != Id::ServeClose && self.model.invite_choices().is_some() {
+                self.model.invite_way_command(command, None);
+                return;
+            }
             self.clear_invite_address();
             self.model.invite_way_command(command, None);
             if matches!(command, Id::ServeIssueInvite | Id::ServeInvitePhone) {
@@ -1182,7 +1190,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                             || window.model.access_reading().running != Some(true),
                     )
                     .on_press(|w: &mut Window, tx: &mut Tx| {
-                        w.serving_command(SemanticCommandId::ServeInvitePhone, tx)
+                        w.open_serving(SemanticCommandId::ServeInvitePhone, tx);
                     })
                     .build(kit)
                     .key("invite-phone")

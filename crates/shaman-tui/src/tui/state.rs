@@ -8209,6 +8209,12 @@ impl Application {
         relay_login_transition(act)
     }
 
+    fn open_serving(&mut self) {
+        self.state.close_composer_mode();
+        self.state.model.reveal_invite(false);
+        self.state.serve_overlay.open();
+    }
+
     /// Settings opens the peer list passively. Both routes check the local
     /// identity before preparing an invite, including a replacement.
     fn start_serve_action(&mut self, action: IdentityUse) -> ApplicationTransition {
@@ -11934,6 +11940,7 @@ impl Application {
             && matches!(
                 command,
                 SemanticCommandId::ServeOpen
+                    | SemanticCommandId::ServeInvitePhone
                     | SemanticCommandId::ServeEndInvite
                     | SemanticCommandId::ServeRemovePeer
                     | SemanticCommandId::ConnectRemoveRemote
@@ -12275,7 +12282,6 @@ impl Application {
             }
             command @ (SemanticCommandId::LinkAdd
             | SemanticCommandId::InviteComputer
-            | SemanticCommandId::InvitePhone
             | SemanticCommandId::SidebarScopeChoose
             | SemanticCommandId::ServerRestart
             | SemanticCommandId::TranscriptFocus
@@ -12624,9 +12630,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeOpen | SemanticCommandId::PeersOpen => {
-                self.state.close_composer_mode();
-                self.state.model.reveal_invite(false);
-                self.state.serve_overlay.open();
+                self.open_serving();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeRetry => {
@@ -12647,9 +12651,15 @@ impl Application {
             SemanticCommandId::ServeInvitePhone
             | SemanticCommandId::ServeIssueInvite
             | SemanticCommandId::ServeRegenerateInvite => {
-                if self.state.model.issuance().pending()
-                    || self.serve_input_mode() != Some(ServeInputMode::Peers)
+                if self.state.model.issuance().pending() {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                if command == SemanticCommandId::ServeInvitePhone
+                    && !self.state.serve_overlay.is_open()
                 {
+                    self.open_serving();
+                }
+                if self.serve_input_mode() != Some(ServeInputMode::Peers) {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if matches!(command, SemanticCommandId::ServeRegenerateInvite)
