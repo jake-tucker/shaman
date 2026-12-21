@@ -360,6 +360,7 @@ impl SessionStore {
                 location: Some(location),
             },
         );
+        state.publish_inbound_work();
         drop(state);
         if let Some(workspace) = inherited {
             self.regroup_workspace(&workspace);
@@ -415,6 +416,30 @@ impl SessionStore {
                     }),
             )
             .collect()
+    }
+
+    pub(crate) fn inbound_work(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Vec<crate::protocol::InboundWork>> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let receiver = state.inbound_work.subscribe();
+        state.publish_inbound_work();
+        receiver
+    }
+
+    /// Keep a concurrent spawn or deletion on one side of the removal.
+    pub(crate) fn with_inbound_work<T>(
+        &self,
+        f: impl FnOnce(Vec<crate::protocol::InboundWork>) -> T,
+    ) -> T {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        f(state.inbound_work_snapshot())
     }
 
     /// Notes that the Session `delegator` names on the Peer `peer` — known
@@ -490,10 +515,48 @@ impl SessionStore {
 }
 
 impl SessionStoreState {
+    fn inbound_work_snapshot(&self) -> Vec<crate::protocol::InboundWork> {
+        use crate::protocol::InboundWork;
+        let mut work = self
+            .sessions
+            .iter()
+            .filter_map(|(id, r)| {
+                let parent = r.snapshot.session.remote_parent.as_ref()?;
+                Some(InboundWork {
+                    session: *id,
+                    owner: parent.peer_fingerprint.clone(),
+                    name: parent.subagent_name.clone().unwrap_or_default(),
+                })
+            })
+            .chain(self.unreadable_sessions.iter().filter_map(|(id, r)| {
+                Some(InboundWork {
+                    session: *id,
+                    owner: r.peer_fingerprint.clone()?,
+                    name: String::new(),
+                })
+            }))
+            .collect::<Vec<_>>();
+        work.sort_by_cached_key(|w| w.session.to_string());
+        work
+    }
+    fn publish_inbound_work(&self) {
+        if self.inbound_work.receiver_count() > 0 {
+            let work = self.inbound_work_snapshot();
+            self.inbound_work.send_if_modified(|old| {
+                if *old == work {
+                    false
+                } else {
+                    *old = work;
+                    true
+                }
+            });
+        }
+    }
     /// Lets go of what was held beside each of `deleted` as a remote brokered
     /// Subagent, now its Session is gone: what its Peer's requests of it were
     /// answered, and its Peer's delegators it alone held.
     pub(super) fn forget_peer_owned(&mut self, deleted: &[SessionId]) {
+        self.publish_inbound_work();
         self.peer_acts.forget(deleted);
         self.peer_delegators.retain(|_, delegator| {
             delegator

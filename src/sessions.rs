@@ -518,6 +518,7 @@ struct SessionStoreState {
     brokered_event_logs: HashMap<SessionId, brokered_events::BrokeredEventLog>,
     /// Every Peer's request of a remote brokered Subagent here being
     /// answered, or answered and kept for its retries. Held in memory alone.
+    inbound_work: tokio::sync::watch::Sender<Vec<crate::protocol::InboundWork>>,
     peer_acts: peer_owned::PeerActs,
     /// The brokered Subagents this Server's Sessions spawned on Remotes, and
     /// what their Remotes last said of each (ADR-0095).
@@ -1231,6 +1232,7 @@ impl SessionStore {
             stopped_messages: Default::default(),
             peer_delegators: Default::default(),
             brokered_event_logs: Default::default(),
+            inbound_work: tokio::sync::watch::channel(Vec::new()).0,
             peer_acts: Default::default(),
             remote_subagents: Default::default(),
             viewed_operations: Default::default(),

@@ -2176,6 +2176,7 @@ pub(crate) const SCENES: &[Scene] = &[
             .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
                 event: Box::new(shaman_client_model::events::ManagedEvent::InviteStanding(
                     shaman_protocol::InviteStanding {
+                        private: vec![],
                         serial: 1,
                         state: shaman_protocol::InviteState::Standing,
                         redeemed_by: None,
@@ -2184,6 +2185,26 @@ pub(crate) const SCENES: &[Scene] = &[
                 moment: std::time::Instant::now(),
             });
         w.settings.peers.pose_end_invite();
+    }),
+    ("settings-pending-removal", |w| {
+        access::pose_peers(w);
+        let _ = w
+            .model
+            .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
+                event: Box::new(shaman_client_model::events::ManagedEvent::InviteStanding(
+                    shaman_protocol::InviteStanding {
+                        private: vec![],
+                        serial: 1,
+                        state: shaman_protocol::InviteState::Standing,
+                        redeemed_by: None,
+                    },
+                )),
+                moment: std::time::Instant::now(),
+            });
+        crate::fixtures::peers(w, vec![]);
+        w.settings
+            .peers
+            .pose_removal(None, w.model.inbound_review());
     }),
     ("settings-peer-removal", |w| {
         access::pose_peer_removal(w, false);

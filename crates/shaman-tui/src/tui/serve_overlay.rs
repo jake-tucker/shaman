@@ -279,7 +279,7 @@ enum Removal {
     /// The Peer by this id.
     One(String, Option<shaman_protocol::SessionTimestamp>),
     /// Every one of these, by their ids, which is every Peer there is.
-    Every(Vec<String>),
+    Every(Box<shaman_protocol::InboundReview>),
 }
 
 impl PeersView {
@@ -2391,6 +2391,10 @@ impl ServeOverlay {
             self.invite = None;
             return;
         }
+        if ended == InviteEnded::Discarded {
+            self.interactive = None;
+            self.interactive_replacement = None;
+        }
         if ended != InviteEnded::Spent {
             return;
         }
@@ -2514,9 +2518,12 @@ impl ServeOverlay {
     }
 
     /// The same for every one of `peers`, answering whether to.
-    pub(super) fn remove_every(&mut self, peers: &[Peer]) -> Option<ServeRequest> {
-        let every = peers.iter().map(|peer| peer.id.clone()).collect::<Vec<_>>();
+    pub(super) fn remove_every(
+        &mut self,
+        every: Box<shaman_protocol::InboundReview>,
+    ) -> Option<ServeRequest> {
         if every.is_empty() {
+            self.disarm_removal();
             return None;
         }
         self.press_removal(Removal::Every(every))
@@ -2563,7 +2570,7 @@ impl ServeOverlay {
         let target = match self.view()?.armed.as_ref()? {
             Removal::Invite(serial) => RemovalTarget::Invite(*serial),
             Removal::One(id, stamp) => RemovalTarget::One(id.clone(), *stamp),
-            Removal::Every(_) => RemovalTarget::Every,
+            Removal::Every(review) => RemovalTarget::Every(review.clone()),
         };
         let words = target.words(peers)?;
         Some((target, words))
@@ -2601,7 +2608,10 @@ impl ServeOverlay {
                 peers.iter().any(|p| p.id == *id && p.paired_at == *stamp)
             }
             Some(Removal::Every(every)) => {
-                every.len() == peers.len() && every.iter().all(|id| lists(id))
+                every.peers.len() == peers.len()
+                    && every.peers.iter().all(|(id, stamp, _)| {
+                        peers.iter().any(|p| p.id == *id && p.paired_at == *stamp)
+                    })
             }
             None => true,
         };

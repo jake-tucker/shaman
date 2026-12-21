@@ -12770,13 +12770,11 @@ impl Application {
                 )
             }
             SemanticCommandId::ServeRemoveEveryPeer => {
-                let remove = self
-                    .state
-                    .serve_overlay
-                    .remove_every(self.state.model.peers());
+                let review = self.state.model.inbound_review();
+                let remove = self.state.serve_overlay.remove_every(review.clone());
                 Ok(
                     remove.map_or(ApplicationTransition::Continue, |request_id| {
-                        ApplicationTransition::Peers(RemovalTarget::Every.ask(request_id))
+                        ApplicationTransition::Peers(RemovalTarget::Every(review).ask(request_id))
                     }),
                 )
             }

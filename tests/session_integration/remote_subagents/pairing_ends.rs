@@ -72,9 +72,32 @@ async fn removing_every_peer_at_once_stops_and_deletes_every_subagent_each_owns(
     )
     .await;
 
+    let peers = paired
+        .serving
+        .ask(Method::GET, "/v1/pairing/peers", None)
+        .await
+        .json::<Vec<shaman::protocol::Peer>>()
+        .await
+        .unwrap();
+    let offers = paired
+        .serving
+        .ask(Method::GET, "/v1/pairing/offers", None)
+        .await
+        .json::<shaman::protocol::PairBackOffers>()
+        .await
+        .unwrap();
+    let review = shaman::protocol::InboundReview::capture(&peers, &offers, &Default::default());
+    assert_eq!(review.offers.work.len(), 2);
+    let mut stale = review.clone();
+    stale.offers.work[0].session = SessionId::new();
+    let rejected = paired
+        .serving
+        .ask(Method::DELETE, "/v1/pairing/peers", Some(&json!(stale)))
+        .await;
+    assert!(!rejected.status().is_success());
     let removed = paired
         .serving
-        .ask(Method::DELETE, "/v1/pairing/peers", None)
+        .ask(Method::DELETE, "/v1/pairing/peers", Some(&json!(review)))
         .await;
     assert_eq!(removed.status(), StatusCode::OK);
     assert_eq!(

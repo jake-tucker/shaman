@@ -65,10 +65,10 @@ pub async fn answer_peer<R, E>(
             request_id,
             result: commands.end_invite(serial).await.map_err(failure),
         },
-        PeerAsk::RemoveEvery { request_id } => PeerAnswer::Removed {
+        PeerAsk::RemoveEvery { request_id, review } => PeerAnswer::Removed {
             request_id,
             result: commands
-                .remove_every_peer()
+                .remove_reviewed_peers(Some(&review))
                 .await
                 .map(drop)
                 .map_err(failure),

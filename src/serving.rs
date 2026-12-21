@@ -1355,7 +1355,9 @@ impl InviteLedger {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
         let serial = since_epoch.max(self.standing.borrow().serial + 1);
+        let private = self.standing.borrow().private.clone();
         self.standing.send_replace(InviteStanding {
+            private,
             serial,
             state: InviteState::Standing,
             redeemed_by: None,
@@ -3108,17 +3110,63 @@ impl ServingController {
     /// them or, where it fails, none, and discards whatever Invite stands,
     /// where none is enrolled too: nothing paired before this reaches this
     /// Server after it. Serving goes on as it was.
+    #[cfg(test)]
     pub(crate) fn remove_every_peer(&self) -> std::result::Result<PeersRemoved, PairingFailure> {
+        self.remove_reviewed_peers(None)
+    }
+
+    pub(crate) fn remove_reviewed_peers(
+        &self,
+        review: Option<&crate::protocol::InboundReview>,
+    ) -> std::result::Result<PeersRemoved, PairingFailure> {
         // Held throughout, as an enrollment holds it, so no Invite is redeemed
         // between the Peers going and it being discarded.
         let mut invites = self
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned");
+        let mut withdrawn = Vec::new();
         let removed = self.change_peers_removing(InvalidationReason::BulkRemoval, |peers| {
+            // Serialize the comparison with both record writers. Persist withdrawals
+            // first so a successful peer removal never leaves an issuing offer.
+            self.redeemer.change_remotes(|remotes| {
+                if let Some(expected) = review {
+                    let listed = peers
+                        .iter()
+                        .map(|p| p.listed(false, false))
+                        .collect::<Vec<_>>();
+                    let offers = self.pair_back.project_offers(peers, remotes);
+                    if remotes.iter().any(|r| r.uncommitted && r.offer.is_some())
+                        || *expected
+                            != crate::protocol::InboundReview::capture(
+                                &listed,
+                                &offers,
+                                &invites.standing.borrow(),
+                            )
+                    {
+                        return Err(PairingFailure::new(
+                            SessionErrorCode::PeerNotFound,
+                            "Access changed. Review it again before removing anything.",
+                        ));
+                    }
+                }
+                for remote in remotes {
+                    if let Some(offer) = &mut remote.offer
+                        && !offer.withdrawn
+                    {
+                        offer.withdrawn = true;
+                        withdrawn.push(offer.id);
+                    }
+                }
+                Ok(())
+            })?;
             Ok(std::mem::take(peers))
         })?;
         let invite_discarded = self.discard_invites_of(&mut invites);
+        drop(invites);
+        for id in withdrawn {
+            self.pair_back.tell_withdrawal(&self.redeemer, id);
+        }
         let ids = removed.into_iter().map(|peer| peer.id).collect::<Vec<_>>();
         self.revoke_peers(&ids);
         Ok(PeersRemoved {
@@ -4411,6 +4459,7 @@ impl ServingController {
     /// could still be redeemed.
     fn discard_invites_of(&self, invites: &mut InviteLedger) -> bool {
         invites.issued.clear();
+        invites.standing.send_modify(|s| s.private.clear());
         invites.ended(InviteState::Discarded)
     }
 
@@ -4659,6 +4708,9 @@ impl ServingController {
         if issued.bound_to.is_none() {
             invites.redeemed(paired);
         } else {
+            invites
+                .standing
+                .send_modify(|s| s.private.retain(|(key, _)| *key != pin.to_hex()));
             invites.notify_changed();
         }
         Ok(EnrollmentOutcome {

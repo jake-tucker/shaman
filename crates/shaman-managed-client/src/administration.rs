@@ -489,8 +489,14 @@ impl Administration {
     /// Removes every Peer of this Server at once and discards whatever Invite
     /// stands, where none is enrolled too. Serving goes on as it was.
     pub async fn remove_every_peer(&self) -> Result<PeersRemoved> {
+        self.remove_reviewed_peers(None).await
+    }
+    pub async fn remove_reviewed_peers(
+        &self,
+        review: Option<&crate::protocol::InboundReview>,
+    ) -> Result<PeersRemoved> {
         let response = self
-            .send(reqwest::Method::DELETE, &["pairing", "peers"], None::<&()>)
+            .send(reqwest::Method::DELETE, &["pairing", "peers"], review)
             .await
             .context("send the removal of every Peer")?;
         decode_api_response(response, "removal of every Peer").await

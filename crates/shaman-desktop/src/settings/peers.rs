@@ -165,9 +165,13 @@ impl PeersView {
 
     /// Stands the confirmation for removing the Peer `id`, or every one, for a scene.
     #[cfg(any(debug_assertions, test))]
-    pub(crate) fn pose_removal(&mut self, peer: Option<&Peer>) {
+    pub(crate) fn pose_removal(
+        &mut self,
+        peer: Option<&Peer>,
+        review: Box<shaman_protocol::InboundReview>,
+    ) {
         self.removal = Some(removal::RemovalDialog::of(
-            peer.map_or(removal::Target::Every, |p| {
+            peer.map_or(removal::Target::Every(review), |p| {
                 removal::Target::One(p.id.clone(), p.paired_at)
             }),
         ));
@@ -646,13 +650,14 @@ fn reached(button: El) -> El {
 /// Paired machines in peer order, followed by outbound-only machines.
 pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     let c = &kit.c;
-    let peers = window.model.peers();
     let machines = window.model.machines();
     let remove_all = reached(
         Button::new(REMOVE_ALL_PEERS)
             .variant(ButtonVariant::Danger)
             .control_size(ControlSize::Small)
-            .disabled(!window.model.access_reading().ready || peers.is_empty())
+            .disabled(
+                !window.model.access_reading().ready || window.model.inbound_review().is_empty(),
+            )
             .on_press(Window::open_removal_of_every_peer)
             .build(kit)
             .key(REMOVE_ALL_KEY),
@@ -726,7 +731,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    if access.invite.state == shaman_protocol::InviteState::Standing {
+    if access.invite.serial != 0 && access.invite.state == shaman_protocol::InviteState::Standing {
         let serial = access.invite.serial;
         list = list.child(
             reached(

@@ -396,6 +396,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
     let peers = state.model.peers();
     if armed {
         let confirm = match overlay.removes_every() {
+            true if peers.is_empty() => "X confirm ending pending access".to_owned(),
             true => format!("X confirm removing all {}", peers.len()),
             false if overlay.ending_invite() => "d confirm ending invite".to_owned(),
             false => "x confirm removal".to_owned(),
@@ -418,7 +419,9 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (live, "Ctrl+C copy invite"),
         (live, "q QR code"),
         (
-            state.model.access_reading().invite.state == shaman_protocol::InviteState::Standing,
+            state.model.access_reading().invite.serial != 0
+                && state.model.access_reading().invite.state
+                    == shaman_protocol::InviteState::Standing,
             "d end invite",
         ),
         (
@@ -442,7 +445,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
             },
         ),
         (!peers.is_empty(), "x remove"),
-        (peers.len() > 1, "X remove all"),
+        (!state.model.inbound_review().is_empty(), "X remove all"),
         (true, "Esc close"),
     ]
     .into_iter()

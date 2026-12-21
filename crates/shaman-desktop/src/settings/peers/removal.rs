@@ -61,7 +61,7 @@ impl RemovalDialog {
             }
             Target::Invite(_) => END_INVITE_KEY.to_owned(),
             Target::One(id, _) => part_key(id, "remove"),
-            Target::Every => REMOVE_ALL_KEY.to_owned(),
+            Target::Every(_) => REMOVE_ALL_KEY.to_owned(),
         }
     }
 }
@@ -80,7 +80,11 @@ impl Window {
 
     /// Asks before removing every Peer.
     pub(crate) fn open_removal_of_every_peer(&mut self, tx: &mut Tx) {
-        self.review_removal(SemanticCommandId::ServeRemoveEveryPeer, Target::Every, tx);
+        self.review_removal(
+            SemanticCommandId::ServeRemoveEveryPeer,
+            Target::Every(self.model.inbound_review()),
+            tx,
+        );
     }
 
     pub(super) fn review_removal(
@@ -94,7 +98,7 @@ impl Window {
             (SemanticCommandId::ConnectRemoveRemote, Target::Remote(_))
                 | (SemanticCommandId::ServeEndInvite, Target::Invite(_))
                 | (SemanticCommandId::ServeRemovePeer, Target::One(..))
-                | (SemanticCommandId::ServeRemoveEveryPeer, Target::Every)
+                | (SemanticCommandId::ServeRemoveEveryPeer, Target::Every(_))
         ) {
             self.open_peer_removal(target, tx);
         }
@@ -126,7 +130,7 @@ impl Window {
             .find(|(_, m)| match &target {
                 Target::One(id, _) => m.peer.is_some_and(|peer| peer.id == *id),
                 Target::Remote(remote) => m.fingerprint == remote.fingerprint,
-                Target::Invite(_) | Target::Every => false,
+                Target::Invite(_) | Target::Every(_) => false,
             })
             .map(|(index, m)| (m.fingerprint.to_owned(), index));
         let mut dialog = RemovalDialog::of(target);

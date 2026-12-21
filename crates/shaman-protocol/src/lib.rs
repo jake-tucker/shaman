@@ -3447,6 +3447,9 @@ pub const INVITE_STANDING_EVENT: &str = "invite_standing";
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InviteStanding {
+    /// Bound key and public issuance identifier, never the redemption secret.
+    #[serde(default)]
+    pub private: Vec<(String, uuid::Uuid)>,
     /// The Invite this says of; `0` before any was issued. A later one than a
     /// Client is showing has replaced the one it shows.
     pub serial: u64,

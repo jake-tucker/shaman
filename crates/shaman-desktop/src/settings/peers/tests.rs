@@ -400,7 +400,7 @@ fn removing_every_peer_says_how_many_and_that_invites_go_too() {
     assert_eq!(focused(&rt).as_deref(), Some(removal::CANCEL_KEY));
     press(&mut rt, removal::CONFIRM_KEY);
     let asked_for = requests(&mut replies);
-    let [PeersRequest::RemoveEvery { request_id }] = &asked_for[..] else {
+    let [PeersRequest::RemoveEvery { request_id, .. }] = &asked_for[..] else {
         panic!("every peer is removed at once: {asked_for:?}");
     };
     hand_own(
@@ -1480,6 +1480,10 @@ fn removal_scenes_name_the_reviewed_direction_and_invite() {
     crate::testing::pose(&mut rt, "settings-end-invite");
     settled(&mut rt);
     assert_eq!(text_of(&rt, removal::PROMPT_KEY), "End invite?");
+    crate::testing::pose(&mut rt, "settings-pending-removal");
+    settled(&mut rt);
+    assert!(text_of(&rt, removal::PROMPT_KEY).contains("no peers paired"));
+    assert!(text_of(&rt, removal::EFFECTS_KEY).contains("standing invite ends"));
 }
 
 #[test]
@@ -1776,6 +1780,7 @@ fn end_invite_cancels_invalidates_a_changed_serial_and_ends_only_the_reviewed_in
             rt,
             server(ManagedEvent::InviteStanding(
                 shaman_protocol::InviteStanding {
+                    private: vec![],
                     serial,
                     state: shaman_protocol::InviteState::Standing,
                     ..Default::default()

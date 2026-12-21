@@ -18,6 +18,9 @@ pub const PAIR_BACK_EVENT: &str = "pair_back";
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PairBackOffers {
+    /// Delegated trees at risk when ending inbound access, local events only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<InboundWork>,
     pub held: Vec<HeldOffer>,
     pub made: Vec<MadeOffer>,
 }
@@ -174,4 +177,49 @@ pub struct OfferNoticeClaim {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OfferNoticeClaimed {
     pub claimed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InboundWork {
+    pub owner: String,
+    pub session: super::SessionId,
+    pub name: String,
+}
+
+/// Local-only confirmation. Connection activity is deliberately excluded.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct InboundReview {
+    pub peers: Vec<(String, Option<SessionTimestamp>, String)>,
+    pub offers: PairBackOffers,
+    pub invite: Option<u64>,
+    pub private: Vec<(String, Uuid)>,
+}
+impl InboundReview {
+    pub fn capture(
+        peers: &[super::Peer],
+        offers: &PairBackOffers,
+        standing: &super::InviteStanding,
+    ) -> Self {
+        let mut peers = peers
+            .iter()
+            .map(|p| (p.id.clone(), p.paired_at, p.name.clone()))
+            .collect::<Vec<_>>();
+        peers.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut offers = offers.clone();
+        offers.made.retain(|o| !o.withdrawn);
+        Self {
+            peers,
+            offers,
+            invite: (standing.serial != 0 && standing.state == super::InviteState::Standing)
+                .then_some(standing.serial),
+            private: standing.private.clone(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+            && self.offers.made.is_empty()
+            && self.invite.is_none()
+            && self.private.is_empty()
+    }
 }
