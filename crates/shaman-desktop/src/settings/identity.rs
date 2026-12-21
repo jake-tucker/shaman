@@ -10,6 +10,7 @@
 
 use rune::{Cursor, El, TextStyle, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::identity_step::*;
 use shaman_client_model::{
     identity_copy::{
@@ -58,7 +59,6 @@ pub(crate) const HEADING: &str = "This machine's identity";
 pub(crate) struct IdentityView {
     /// Whether the local full fingerprint was copied most recently.
     copied: bool,
-    pub(crate) step: IdentityStep,
     notice: Option<String>,
     /// Active voluntary upgrade confirmation dialog, when open.
     confirm: Option<UpgradeDialog>,
@@ -81,7 +81,7 @@ impl IdentityView {
     }
 
     pub(super) fn has_confirm(&self) -> bool {
-        self.confirm.is_some() || self.step.is_open()
+        self.confirm.is_some()
     }
 
     fn take_request_id(&mut self) -> u64 {
@@ -401,7 +401,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
 
 /// Draws the guarded voluntary upgrade confirmation dialog over settings when open.
 pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
-    if let Some(phase) = window.settings.identity.step.phase() {
+    if let Some(phase) = window.model.identity_step.phase() {
         setup_view(phase, kit, layer);
         return;
     }
@@ -459,13 +459,14 @@ impl Window {
         if matches!(
             mutation,
             SettingMutation::ServingEnabled { value: Some(true) }
-        ) && self.model.identity_standing().is_some_and(|standing| {
-            matches!(
-                standing.record,
-                Some(shaman_protocol::LocalIdentityRecordState::Absent)
-            )
-        }) {
-            self.start_identity(IdentityUse::EnableServing);
+        ) {
+            if self.model.access_reading().ready {
+                if self.model.needs_first_use_identity() {
+                    self.start_identity(IdentityUse::EnableServing);
+                } else {
+                    self.model.review_serving(RequestingOverlay::Settings);
+                }
+            }
             return true;
         }
         false
@@ -484,9 +485,8 @@ impl Window {
             // Show the remedy before trying the saved key again. Retry still
             // reviews serving, even when the next probe finds the key ready.
             self.model.defer_relay_login(address, true);
-            self.settings
-                .identity
-                .step
+            self.model
+                .identity_step
                 .preparation_failed(problem.cause.clone(), problem.remediation.clone());
         }
     }
@@ -498,20 +498,13 @@ impl Window {
     }
 
     fn begin_identity(&mut self, resume: IdentityUse) -> Option<IdentityStepAction> {
-        if !self.model.access_reading().ready || self.settings.identity.step.is_open() {
+        if !self.model.access_reading().ready || self.model.identity_step.is_open() {
             return None;
         }
-        let serving = self.model.settings().serving.enabled;
         self.settings.identity.notice = None;
         Some(
-            self.settings.identity.step.start(
-                RequestingOverlay::Settings,
-                resume,
-                serving,
-                self.model
-                    .identity_standing()
-                    .is_some_and(|s| s.release_build),
-            ),
+            self.model
+                .start_identity_step(RequestingOverlay::Settings, resume),
         )
     }
     pub(crate) fn advance_identity(&mut self, action: IdentityStepAction) {
@@ -534,38 +527,50 @@ impl Window {
                     && self.model.access_reading().ready
                     && !self.model.settings().serving.enabled
                 {
-                    let mutation = SettingMutation::ServingEnabled { value: Some(true) };
-                    self.send_setting_mutation(
-                        "serving.enabled",
-                        mutation.clone(),
-                        super::PendingIntent::Pin(mutation),
-                    );
+                    self.model.review_serving(RequestingOverlay::Settings);
                 }
                 return;
             }
-            IdentityStepAction::RetryProbe
+            IdentityStepAction::PrepareInvite(_) => unreachable!("terminal invite picker"),
+            IdentityStepAction::Activate
+            | IdentityStepAction::RetryProbe
             | IdentityStepAction::TurnOffServing
             | IdentityStepAction::Prepare(_) => {}
         }
-        if let Some(ask) = view.step.ask() {
+        if let Some(ask) = self.model.identity_step.ask() {
             self.reply(vec![Ask::Runtime(RuntimeRequest::Identity(ask))]);
         }
     }
     fn cancel_setup(&mut self, tx: &mut Tx) {
-        let action = self.settings.identity.step.cancel();
+        let serving = matches!(
+            self.model.identity_step.phase(),
+            Some(StepPhase::ConfirmServing(..) | StepPhase::Activating(_))
+        );
+        let action = self.model.identity_step.cancel();
         self.advance_identity(action);
-        if !self.settings.identity.step.is_open() {
-            tx.focus_when_shown("settings-identity-create", false);
+        if !self.model.identity_step.is_open() {
+            if serving {
+                tx.focus_when_shown(super::row_key("serving.enabled"), true);
+            } else {
+                tx.focus_when_shown("settings-identity-create", false);
+            }
         }
     }
+    fn setup_command(&mut self, command: SemanticCommandId, tx: &mut Tx) {
+        match command {
+            SemanticCommandId::IdentityStepCancel => self.cancel_setup(tx),
+            SemanticCommandId::IdentityStepConfirm => self.accept_setup(),
+            _ => {}
+        }
+    }
+
     fn accept_setup(&mut self) {
-        let step = &mut self.settings.identity.step;
+        let serving = self.model.settings().serving.enabled;
+        let step = &mut self.model.identity_step;
         let action = match step.phase() {
-            Some(StepPhase::Blocked { .. }) => {
-                step.retry_probe(self.model.settings().serving.enabled)
-            }
+            Some(StepPhase::Blocked { .. }) => step.retry_probe(serving),
             Some(StepPhase::ConfirmSoftware { .. }) => step.accept_software(),
-            _ => step.confirm(),
+            _ => self.model.confirm_identity_step(),
         };
         self.advance_identity(action);
     }
@@ -573,6 +578,8 @@ impl Window {
 
 fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
     let (detail, accept, focus_accept) = match phase {
+        StepPhase::ConfirmServing(detail, _) => (detail.clone(), Some(TURN_ON), false),
+        StepPhase::Activating(_) => ("Turning on serving…".into(), None, false),
         StepPhase::TurningOffServing => ("Turning serving off…".to_owned(), None, false),
         StepPhase::ReviewServing => (RESUME_WARNING.to_owned(), Some("Continue"), false),
         StepPhase::Probing { elapsed, .. } => {
@@ -620,12 +627,22 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
     };
     let busy = matches!(
         phase,
-        StepPhase::PreparingHardware { .. } | StepPhase::PreparingChosen { .. }
+        StepPhase::Activating(_)
+            | StepPhase::PreparingHardware { .. }
+            | StepPhase::PreparingChosen { .. }
     );
+    let heading = if matches!(
+        phase,
+        StepPhase::ConfirmServing(..) | StepPhase::Activating(_)
+    ) {
+        TURN_ON
+    } else {
+        HEADING
+    };
     let mut panel = col()
         .key("identity-setup")
         .role("dialog")
-        .label(HEADING)
+        .label(heading)
         .w_full()
         .max_w(480.0)
         .padding(18.0)
@@ -633,10 +650,10 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
         .radius(kit.radius.lg)
         .fill(kit.c.layer_01)
         .child(
-            text(HEADING)
+            text(heading)
                 .key("identity-setup-heading")
                 .role("heading")
-                .label(HEADING)
+                .label(heading)
                 .font(kit.ty.ui_medium)
                 .color(kit.c.text_base),
         )
@@ -664,7 +681,7 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
             Button::new("Turn serving off first")
                 .variant(ButtonVariant::Outline)
                 .on_press(|w: &mut Window| {
-                    let action = w.settings.identity.step.turn_off_serving();
+                    let action = w.model.identity_step.turn_off_serving();
                     w.advance_identity(action);
                 })
                 .build(kit)
@@ -675,7 +692,9 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
     }
     if let Some(label) = accept {
         let button = Button::new(label)
-            .on_press(Window::accept_setup)
+            .on_press(|w: &mut Window, tx: &mut Tx| {
+                w.setup_command(SemanticCommandId::IdentityStepConfirm, tx)
+            })
             .build(kit)
             .key("identity-setup-accept")
             .label(label)
@@ -695,7 +714,7 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
             Button::new(software.title.clone())
                 .variant(ButtonVariant::Outline)
                 .on_press(|w: &mut Window, tx: &mut Tx| {
-                    let action = w.settings.identity.step.choose_software();
+                    let action = w.model.identity_step.choose_software();
                     w.advance_identity(action);
                     tx.focus_when_shown("identity-setup-cancel", true);
                 })
@@ -708,7 +727,9 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
     let button = Button::new(cancel)
         .disabled(matches!(phase, StepPhase::TurningOffServing))
         .variant(ButtonVariant::Outline)
-        .on_press(Window::cancel_setup)
+        .on_press(|w: &mut Window, tx: &mut Tx| {
+            w.setup_command(SemanticCommandId::IdentityStepCancel, tx)
+        })
         .build(kit)
         .key("identity-setup-cancel")
         .label(cancel)
@@ -724,7 +745,7 @@ fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
         col()
             .key("identity-setup-layer")
             .role("group")
-            .label(HEADING)
+            .label(heading)
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -1051,7 +1072,7 @@ mod tests {
         assert!(sent.iter().any(|ask| matches!(ask,
             Ask::Runtime(RuntimeRequest::RelayEntries(next)) if next.operation == request.operation)));
         crate::testing::hand(rt, shaman_client_runtime::RuntimeEvent::RelayEntries(reply));
-        assert!(!rt.state.settings.identity.step.is_open());
+        assert!(!rt.state.model.identity_step.is_open());
     }
 
     #[test]
@@ -1081,7 +1102,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!rt.state.settings.identity.step.is_open());
+        assert!(!rt.state.model.identity_step.is_open());
         list.revision += 1;
         let entry = shaman_protocol::Relay {
             address: address.into(),
@@ -1136,7 +1157,7 @@ mod tests {
                 SettingMutation::ServingEnabled { value: Some(true) },
             );
         });
-        let id = rt.state.settings.identity.step.id().unwrap();
+        let id = rt.state.model.identity_step.id().unwrap();
         let sent = asked(&mut replies);
         assert!(
             sent.iter()
@@ -1155,8 +1176,19 @@ mod tests {
                     result: IdentityResult::Ready("In hardware".into()),
                 }),
             );
-            let edits=asked(&mut replies).into_iter().filter(|ask|matches!(ask,Ask::Runtime(RuntimeRequest::MutateSetting{mutation,..}) if matches!(**mutation,SettingMutation::ServingEnabled{value:Some(true)}))).count();
-            assert_eq!(edits, expected);
+            assert!(requests(&mut replies).is_empty());
+            if expected == 1 {
+                settled(rt);
+                assert!(text_of(rt, "identity-setup-detail").contains("VPN"));
+                press(rt, "identity-setup-accept");
+                assert!(matches!(
+                    requests(&mut replies).as_slice(),
+                    [IdentityAsk {
+                        operation: IdentityOperation::Activate(_),
+                        ..
+                    }]
+                ));
+            }
         }
     }
 
@@ -1169,7 +1201,7 @@ mod tests {
         assert!(find(rt, "identity-setup").is_none());
         press(rt, "settings-identity-create");
         settled(rt);
-        let id = rt.state.settings.identity.step.id().unwrap();
+        let id = rt.state.model.identity_step.id().unwrap();
         assert!(asked(&mut replies).iter().any(|ask| matches!(ask,Ask::Runtime(RuntimeRequest::Identity(ask)) if ask.id==id && ask.operation==IdentityOperation::Probe)));
         press(rt, "identity-setup-cancel");
         crate::testing::hand(

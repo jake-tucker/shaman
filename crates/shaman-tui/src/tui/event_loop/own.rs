@@ -19,7 +19,7 @@ use crate::{
     managed_client::{Administration, SessionCommands},
     protocol::{
         ModelCatalog, Outlook, SessionId, SessionReference, SessionSnapshot, SettingMutation,
-        SettingsSnapshot, UpdateApprovalPostureRequest,
+        UpdateApprovalPostureRequest,
     },
 };
 
@@ -547,9 +547,9 @@ impl TuiClient {
                     Answers::to(context, TuiAnswer::Providers),
                 );
             }
-            ApplicationTransition::BeginServing { request } => {
+            ApplicationTransition::BeginServing { request, review } => {
                 spawn_serving_standing(context.access_commands(), pairing());
-                spawn_serving_preparation(context.access_commands(), request, pairing());
+                spawn_serving_preparation(context.access_commands(), request, *review, pairing());
             }
             ApplicationTransition::IssueInvite { request, issuance } => {
                 spawn_invite_issuance(context.access_commands(), request, issuance, pairing());
@@ -599,7 +599,8 @@ impl TuiClient {
                     let _ = answers.send(ApplicationEvent::IdentityActed { request, result });
                 });
             }
-            ApplicationTransition::TurnOffServingForIdentity
+            ApplicationTransition::ActivateServing
+            | ApplicationTransition::TurnOffServingForIdentity
             | ApplicationTransition::BeginFirstUseIdentity
             | ApplicationTransition::PrepareFirstUseIdentity(_)
             | ApplicationTransition::RetryFirstUseIdentityProbe => {
@@ -771,7 +772,6 @@ pub(super) enum ModelPickerResult {
 pub(super) enum PairingResult {
     Prepared {
         request: crate::tui::ServeRequest,
-        settings: Option<Box<SettingsSnapshot>>,
         candidates: Vec<crate::protocol::Way>,
         addresses_unavailable: Option<String>,
     },
@@ -1237,10 +1237,12 @@ fn spawn_everywhere_remote_listing(
 fn spawn_serving_preparation(
     commands: Administration,
     request: crate::tui::ServeRequest,
+    review: shaman_protocol::ServingReview,
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let result = match commands.prepare_serving().await {
+        let result = match shaman_client_runtime::access::prepare_serving(&commands, &review).await
+        {
             Ok(preparation) => {
                 let mut candidates = preparation.addresses;
                 if let Some(wsl_way) = preparation.wsl_way {
@@ -1248,7 +1250,6 @@ fn spawn_serving_preparation(
                 }
                 PairingResult::Prepared {
                     request,
-                    settings: preparation.settings.map(Box::new),
                     candidates,
                     addresses_unavailable: preparation.addresses_unavailable,
                 }

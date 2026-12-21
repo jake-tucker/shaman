@@ -120,10 +120,9 @@ fn serve_and_peers_open_on_the_peers_turning_nothing_on_and_issuing_nothing() {
         );
         assert_says(
             &application,
-            "Serving is off, so no peer can connect. Beginning an invite turns it on, and it \
-             stays on",
+            "Serving is off, so no peer can connect. Serving saved off",
         );
-        assert_says(&application, "i turn serving on and issue invite");
+        assert_says(&application, "i review serving and invite");
         let titled = rendered_application_rows_at(&application, 120, 40).join("\n");
         assert!(titled.contains("┌ Serving and peers "), "{titled}");
         assert_says(&application, "Paired peers (2)");
@@ -190,7 +189,6 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![way.clone()],
             addresses_unavailable: None,
         })
@@ -442,7 +440,6 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     invite_app
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![way.clone()],
             addresses_unavailable: None,
         })
@@ -494,7 +491,6 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     unshown_app
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![way.clone()],
             addresses_unavailable: None,
         })
@@ -514,7 +510,6 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     confirmed_app
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![way],
             addresses_unavailable: None,
         })
@@ -617,7 +612,6 @@ fn beginning_an_invite_says_it_turns_serving_on_and_whom_that_lets_in() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: Vec::new(),
             addresses_unavailable: None,
         })
@@ -637,7 +631,6 @@ fn beginning_an_invite_says_it_turns_serving_on_and_whom_that_lets_in() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: Vec::new(),
             addresses_unavailable: None,
         })

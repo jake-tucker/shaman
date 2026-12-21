@@ -3337,7 +3337,7 @@ fn reopening_serve_forgets_what_the_frame_before_it_closed_showed() {
 
     type_terminal_text(&mut application, "/serve");
     press_with_no_frame(&mut application, KeyCode::Enter);
-    let ApplicationTransition::BeginServing { request } =
+    let ApplicationTransition::BeginServing { request, .. } =
         press_with_no_frame(&mut application, KeyCode::Char('i'))
     else {
         panic!("beginning an invite prepares serving");
@@ -3762,7 +3762,6 @@ fn prepared(application: &mut Application, request: ServeRequest, addresses: Vec
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: addresses,
             addresses_unavailable: None,
         })

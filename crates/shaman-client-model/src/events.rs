@@ -131,7 +131,7 @@ pub enum ManagedEvent {
     /// How the Server's Serving listener stands: pushed after its Relays on
     /// every connect, and again whenever it changes, so a client offers the
     /// machine's own addresses in an Invite only while the listener listens.
-    ServingListener(shaman_protocol::ListenerState),
+    ServingListener(shaman_protocol::ListenerState, bool),
     /// Live direct TCP addresses observed by the Serving listener's read-only
     /// monitor: pushed after its listener state on every connect and again
     /// whenever they change, so clients detect stale issued invites passively

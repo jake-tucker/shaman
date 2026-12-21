@@ -104,8 +104,20 @@ impl Administration {
     }
 
     pub async fn prepare_serving(&self) -> Result<crate::protocol::ServingPreparation> {
-        self.post_without_body(&["pairing", "serving"], "Serving preparation command")
+        self.post(&["pairing", "serving"], &(), "Serving preparation command")
             .await
+    }
+
+    pub async fn prepare_reviewed_serving(
+        &self,
+        review: &crate::protocol::ServingReview,
+    ) -> Result<crate::protocol::ServingPreparation> {
+        self.post(
+            &["pairing", "serving"],
+            review,
+            "Serving preparation command",
+        )
+        .await
     }
 
     /// Enables host-only WSL serving in channel-local `data_dir` state and

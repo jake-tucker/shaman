@@ -798,9 +798,16 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         );
         return;
     }
-    if (state.identity_step.is_open_for(RequestingOverlay::Pair)
-        || state.identity_step.is_open_for(RequestingOverlay::Connect))
+    if (state
+        .model
+        .identity_step
+        .is_open_for(RequestingOverlay::Pair)
+        || state
+            .model
+            .identity_step
+            .is_open_for(RequestingOverlay::Connect))
         && let Some(lines) = state
+            .model
             .identity_step
             .render_lines(area.width.saturating_sub(2), theme)
     {
@@ -1196,7 +1203,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         let said = match (details.error, details.note.as_deref()) {
             (Some(error), _) => wrapped_lines(error, content_width, theme.feedback.error),
             (None, Some(note)) => wrapped_lines(note, content_width, theme.text.subdued),
-            (None, None) => Vec::new(),
+            (None, None) => step_notice,
         };
         let option = state.pair_back_option();
         let keys = wrapped_lines(
@@ -2116,8 +2123,11 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         main.height.saturating_sub(2).min(18),
     );
     let content_width = area.width.saturating_sub(2);
-    if state.identity_step.is_open_for(RequestingOverlay::Relay)
-        && let Some(step_lines) = state.identity_step.render_lines(content_width, theme)
+    if state
+        .model
+        .identity_step
+        .is_open_for(RequestingOverlay::Relay)
+        && let Some(step_lines) = state.model.identity_step.render_lines(content_width, theme)
     {
         render_overlay_box(
             frame,
@@ -2628,9 +2638,14 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
     };
     const VIEW: &str = " Serving and peers ";
     const INVITE: &str = " Serve ";
-    if state.identity_step.is_open_for(RequestingOverlay::Serve) {
+    if state
+        .model
+        .identity_step
+        .is_open_for(RequestingOverlay::Serve)
+    {
         let step_area = area(20);
         if let Some(lines) = state
+            .model
             .identity_step
             .render_lines(step_area.width.saturating_sub(2), theme)
         {
@@ -5624,13 +5639,18 @@ const SETTINGS_PANEL_SPLIT_LIST: u16 = 10;
 /// decided here. A pointer is resolved against that record, so the reader can
 /// only ever click something this frame actually drew.
 fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
-    if state.identity_step.is_open_for(RequestingOverlay::Settings) {
+    if state
+        .model
+        .identity_step
+        .is_open_for(RequestingOverlay::Settings)
+    {
         let area = centered_rect(
             main,
             main.width.saturating_sub(4).min(80),
             main.height.min(22),
         );
         if let Some(lines) = state
+            .model
             .identity_step
             .render_lines(area.width.saturating_sub(2), theme)
         {

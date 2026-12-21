@@ -14,7 +14,7 @@ use shaman::{
         AnswerOfferRequest, EffectiveSettings, HeldOffer, InvitePreview, ListenerState, MadeOffer,
         OfferAcceptance, OfferHeldUp, PairBackOffers, PeerCapability, PeerGrantPreset,
         PreparedInvite, RedemptionFailure, Relay, RelayListing, RelayState, Remote, RemoteStatus,
-        SessionTimestamp, SettingMutation, Way,
+        SessionTimestamp, Way,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
 };
@@ -199,15 +199,16 @@ fn with_serving_off_it_says_why_and_turning_it_on_is_a_key_of_its_own_on_what_wa
     );
     assert!(shown.contains("Space turn serving on"), "{shown}");
 
-    let ApplicationTransition::MutateSetting { mutation, .. } =
-        press(&mut application, KeyCode::Char(' '))
-    else {
-        panic!("Serving is asked to turn on");
-    };
     assert_eq!(
-        mutation,
-        SettingMutation::ServingEnabled { value: Some(true) }
+        press(&mut application, KeyCode::Char(' ')),
+        ApplicationTransition::Continue
     );
+    assert!(prose(&application).contains("Turn on serving"));
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::ActivateServing
+    );
+    press(&mut application, KeyCode::Esc);
     // It is not chosen by that: the reader chooses it once it can be.
     assert!(!redeemed_offering(press(&mut application, KeyCode::Enter)));
 }
@@ -642,19 +643,18 @@ fn a_refused_change_of_serving_is_said_on_the_option_that_asked_for_it() {
     serving(&mut application, false, ListenerState::Off);
     on_the_option(&mut application, false);
     prose(&application);
-    let ApplicationTransition::MutateSetting { request, .. } =
-        press(&mut application, KeyCode::Char(' '))
-    else {
-        panic!("Serving is asked to turn on");
-    };
-
+    press(&mut application, KeyCode::Char(' '));
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::ActivateServing
+    );
+    use shaman_client_model::identity_step::{IdentityAnswer, IdentityResult};
     application
-        .handle_event(ApplicationEvent::SettingMutationFailed {
-            request,
-            error: "the listener could not bind".to_owned(),
-        })
+        .handle_event(ApplicationEvent::IdentityAnswer(IdentityAnswer {
+            id: application.identity_attempt().unwrap(),
+            result: IdentityResult::ServingChanged("the listener could not bind".into()),
+        }))
         .unwrap();
-
     assert!(prose(&application).contains("the listener could not bind"));
 }
 
@@ -768,7 +768,11 @@ fn a_terminal_too_small_to_say_what_the_key_opens_says_so_and_does_nothing() {
     prose(&application);
     assert!(matches!(
         press(&mut application, KeyCode::Char(' ')),
-        ApplicationTransition::MutateSetting { .. }
+        ApplicationTransition::Continue
+    ));
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::ActivateServing
     ));
 }
 

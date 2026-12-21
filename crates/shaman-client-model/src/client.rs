@@ -173,6 +173,7 @@ pub struct ClientModel {
     peers: Vec<shaman_protocol::Peer>,
     peers_heard: bool,
     pub(crate) login_recovery: crate::relays::Recovery,
+    pub identity_step: crate::identity_step::IdentityStep,
     pub(crate) access_reading: AccessFlow,
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
@@ -336,6 +337,7 @@ impl ClientModel {
             peers: Vec::new(),
             peers_heard: false,
             login_recovery: Default::default(),
+            identity_step: Default::default(),
             access_reading: AccessFlow::default(),
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),

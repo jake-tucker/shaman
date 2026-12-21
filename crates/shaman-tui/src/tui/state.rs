@@ -49,9 +49,9 @@ use crate::{
         AttachmentId, ComposerReference, CreateSessionRequest, EffectiveSettings, MAX_TITLE_CHARS,
         MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId, QuestionnaireId, RelayState,
         ResolveWorkspaceRequest, SessionErrorCode, SessionId, SessionListItem, SessionReference,
-        SessionSnapshot, SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog,
-        SkillCatalogRequest, TextSelectionCopy, UnreachableReason, UpdateAgentSelectionRequest,
-        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        SessionSnapshot, SettingMutation, SettingsDiagnostic, SkillCatalog, SkillCatalogRequest,
+        TextSelectionCopy, UnreachableReason, UpdateAgentSelectionRequest, UsageMetricsBreakdown,
+        UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
         settings::SettingChoiceSurface,
     },
     terminal::{CellSize, GraphicsProtocol, TerminalFacts},
@@ -84,7 +84,7 @@ use super::{
         IdentityAct, IdentityActed, IdentityChoice, IdentityModal, IdentityPress, IdentityRequest,
         IdentityUse,
     },
-    identity_step::{FirstUseTarget, IdentityStep, IdentityStepAction, RequestingOverlay},
+    identity_step::{FirstUseTarget, IdentityStepAction, RequestingOverlay},
     keymap::{
         MetricsKeys, command_for_approval_posture_picker_event, command_for_aside_event,
         command_for_completion_event, command_for_composer_menu_event,
@@ -644,11 +644,8 @@ pub struct TuiState {
     pub(super) rename_dialog: RenameDialog,
     /// The guarded modal over this machine's own Server's identity key.
     pub(super) identity_modal: IdentityModal,
-    /// Inline first-use identity step drawn inside `/serve`, `/pair`,
-    /// `/connect`, or `/relay` without opening a modal or losing overlay input.
-    pub(super) identity_step: IdentityStep,
     /// Quiet completion notice or in-place cancellation explanation left in
-    /// the requesting overlay after [`Self::identity_step`] settles.
+    /// the requesting overlay after the identity step settles.
     pub(super) identity_step_notice: Option<(RequestingOverlay, String, bool)>,
     /// Whether `/serve` currently reveals this machine's complete 64-hex fingerprint.
     pub(super) serve_fingerprint_revealed: bool,
@@ -884,7 +881,6 @@ impl TuiState {
             icon_picker: IconPicker::default(),
             rename_dialog: RenameDialog::default(),
             identity_modal: IdentityModal::default(),
-            identity_step: IdentityStep::default(),
             identity_step_notice: None,
             serve_fingerprint_revealed: false,
             serve_peer_details_open: false,
@@ -2437,7 +2433,7 @@ impl TuiState {
             problem.disposition,
             crate::protocol::IdentityProblemDisposition::FallbackEligible { .. }
         ) && self.settings().serving.enabled
-            && !self.identity_step.is_open()
+            && !self.model.identity_step.is_open()
             && let Some(standing) = self.model.identity_standing()
             && standing.startup_serving_blocked.is_some()
         {
@@ -2447,8 +2443,10 @@ impl TuiState {
                 _ => RequestingOverlay::Serve,
             };
             self.identity_step_notice = None;
-            self.identity_step
-                .start(overlay, interrupted, true, standing.release_build);
+            let release = standing.release_build;
+            self.model
+                .identity_step
+                .start(overlay, interrupted, true, release);
             return;
         }
         let blast_radius = self
@@ -2461,12 +2459,7 @@ impl TuiState {
     }
 
     pub(super) fn needs_first_use_identity(&self) -> bool {
-        self.model.identity_standing().is_some_and(|standing| {
-            matches!(
-                standing.record,
-                Some(crate::protocol::LocalIdentityRecordState::Absent)
-            ) && standing.runtime_permanent_failure.is_none()
-        })
+        self.model.needs_first_use_identity()
     }
 
     /// How this machine's own Server's identity key stands where `/serve`
@@ -2772,7 +2765,7 @@ impl TuiState {
             // The local Server refuses its own Clients nothing so; a Remote's
             // refusal is taken in `apply_origin_catalog`.
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_) => {
-                self.identity_step = Default::default();
+                self.model.identity_step = Default::default();
                 self.identity_step_notice = None;
                 self.serve_overlay.disconnect();
                 self.model.close_invite();
@@ -2793,7 +2786,7 @@ impl TuiState {
             // on screen; a Remote's is taken in `apply_origin_catalog`.
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
-            ManagedEvent::ServingListener(_) => {}
+            ManagedEvent::ServingListener(..) => {}
             ManagedEvent::ServingDirectAddresses(addresses) => {
                 self.serve_overlay.update_live_direct_addresses(addresses);
             }
@@ -4525,7 +4518,6 @@ pub enum ApplicationEvent {
     /// among.
     ServingPrepared {
         request: ServeRequest,
-        settings: Option<SettingsSnapshot>,
         candidates: Vec<crate::protocol::Way>,
         addresses_unavailable: Option<String>,
     },
@@ -5272,10 +5264,13 @@ pub enum ApplicationTransition {
         provider: crate::protocol::ProviderId,
         ask: ProviderAsk,
     },
+    /// Confirmed activation from settings or the pair-back option.
+    ActivateServing,
     /// Prepare an Invite for `/serve`: the Server turns Serving on where it was
     /// off, or asks for it again where it could not start, and says which of
     /// this machine's addresses an Invite may offer.
     BeginServing {
+        review: Box<shaman_protocol::ServingReview>,
         request: ServeRequest,
     },
     /// Issue a fresh Invite offering exactly the ways the reader chose, and
@@ -5836,7 +5831,7 @@ impl Application {
     }
 
     pub fn identity_attempt(&self) -> Option<uuid::Uuid> {
-        self.state.identity_step.id()
+        self.state.model.identity_step.id()
     }
 
     pub fn handle_event(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
@@ -5852,10 +5847,6 @@ impl Application {
         let carries_settings = matches!(
             &event,
             ApplicationEvent::Managed(ManagedEvent::SettingsSnapshot(_))
-                | ApplicationEvent::ServingPrepared {
-                    settings: Some(_),
-                    ..
-                }
         );
         let mutation_failed = matches!(&event, ApplicationEvent::SettingMutationFailed { .. });
         let theme_name = self.state.model.settings().appearance.theme.clone();
@@ -5896,9 +5887,9 @@ impl Application {
         self.hold_attachment_previews();
         self.state.mark_logins_needed();
         if let Some(notice) = winner
-            && self.state.identity_step.is_open()
+            && self.state.model.identity_step.is_open()
         {
-            let action = self.state.identity_step.ready(notice);
+            let action = self.state.model.identity_step.ready(notice);
             return Ok(self.take_identity_step_action(action));
         }
         Ok(transition)
@@ -6711,19 +6702,14 @@ impl Application {
             // them all the same.
             ApplicationEvent::ServingPrepared {
                 request,
-                settings,
                 candidates,
                 addresses_unavailable,
             } => {
                 if !self.state.serve_overlay.awaits_preparation(request) {
                     return Ok(ApplicationTransition::Continue);
                 }
-                if let Some(settings) = settings {
-                    let _ = self
-                        .state
-                        .apply_event(ClientEvent::SettingsReported(Box::new(settings)));
-                    self.state.adopt_settings();
-                }
+                // Settings come only from the ordered local stream. A late
+                // preparation reply can predate another client's stop.
                 self.state.serve_overlay.load_candidates(
                     request,
                     candidates,
@@ -7141,7 +7127,7 @@ impl Application {
                 })
             }
             ApplicationEvent::IdentityAnswer(answer) => {
-                let action = self.state.identity_step.receive(answer);
+                let action = self.state.model.identity_step.receive(answer);
                 Ok(self.take_identity_step_action(action))
             }
             // How the Relay stands once its login has ended is the Server's
@@ -8091,9 +8077,18 @@ impl Application {
         match action {
             IdentityStepAction::Completed(done) => {
                 self.state.identity_step_notice = Some((done.overlay, done.notice, false));
+                if done.resume == IdentityUse::EnableServing {
+                    self.state.model.review_serving(done.overlay);
+                    return ApplicationTransition::Continue;
+                }
                 self.use_identity_again(done.resume)
             }
             IdentityStepAction::Nothing => ApplicationTransition::Continue,
+            IdentityStepAction::PrepareInvite(review) => ApplicationTransition::BeginServing {
+                request: self.state.begin_invite(),
+                review,
+            },
+            IdentityStepAction::Activate => ApplicationTransition::ActivateServing,
             IdentityStepAction::TurnOffServing => ApplicationTransition::TurnOffServingForIdentity,
             IdentityStepAction::RetryProbe => ApplicationTransition::RetryFirstUseIdentityProbe,
             IdentityStepAction::Prepare(target) => {
@@ -8124,16 +8119,7 @@ impl Application {
                 matches!(&resume, IdentityUse::LoginSelected(_, true)),
             );
         }
-        let serving = self.state.settings().serving.enabled;
-        let action = self.state.identity_step.start(
-            overlay,
-            resume,
-            serving,
-            self.state
-                .model
-                .identity_standing()
-                .is_some_and(|s| s.release_build),
-        );
+        let action = self.state.model.start_identity_step(overlay, resume);
         if action == IdentityStepAction::RetryProbe {
             ApplicationTransition::BeginFirstUseIdentity
         } else {
@@ -8189,9 +8175,8 @@ impl Application {
             // The view stands beneath already, and reads nothing of the key.
             IdentityUse::Create => ApplicationTransition::Continue,
             IdentityUse::EnableServing => {
-                ApplicationTransition::mutate_setting(SettingMutation::ServingEnabled {
-                    value: Some(true),
-                })
+                self.state.model.review_serving(RequestingOverlay::Settings);
+                ApplicationTransition::Continue
             }
             IdentityUse::PrepareInvite => self
                 .state
@@ -8249,9 +8234,16 @@ impl Application {
                     .relay_overlay
                     .log_in_for(RelaySurface::Connect, &address),
             ),
-            IdentityUse::Serve => ApplicationTransition::BeginServing {
-                request: self.state.begin_invite(),
-            },
+            IdentityUse::Serve => {
+                if !self.state.settings().serving.enabled {
+                    self.state.model.review_serving(RequestingOverlay::Serve);
+                    return ApplicationTransition::Continue;
+                }
+                ApplicationTransition::BeginServing {
+                    request: self.state.begin_invite(),
+                    review: Box::new(self.state.model.serving_review()),
+                }
+            }
             // The previous confirmation predates setup or recovery. Keep the
             // selected ways for review and require a fresh press of Enter.
             IdentityUse::IssueInvite => ApplicationTransition::Continue,
@@ -12551,6 +12543,14 @@ impl Application {
                 self.state.serve_overlay.open();
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ServeTurnOff => {
+                if self.serve_input_mode() == Some(ServeInputMode::Peers)
+                    && let Some(mutation) = self.state.model.stop_serving()
+                {
+                    return Ok(ApplicationTransition::mutate_setting(mutation));
+                }
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ServeIssueInvite | SemanticCommandId::ServeRegenerateInvite => {
                 if self.serve_input_mode() != Some(ServeInputMode::Peers) {
                     return Ok(ApplicationTransition::Continue);
@@ -12749,30 +12749,31 @@ impl Application {
                 ))
             }
             SemanticCommandId::IdentityStepPrevious => {
-                self.state.identity_step.step_selection(-1);
+                self.state.model.identity_step.step_selection(-1);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::IdentityStepNext => {
-                self.state.identity_step.step_selection(1);
+                self.state.model.identity_step.step_selection(1);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::IdentityStepConfirm => {
-                let action = self.state.identity_step.confirm();
+                let action = self.state.model.confirm_identity_step();
                 Ok(self.take_identity_step_action(action))
             }
             SemanticCommandId::IdentityStepTurnOffServing => {
-                let action = self.state.identity_step.turn_off_serving();
+                let action = self.state.model.identity_step.turn_off_serving();
                 Ok(self.take_identity_step_action(action))
             }
             SemanticCommandId::IdentityStepRetry => {
                 let action = self
                     .state
+                    .model
                     .identity_step
                     .retry_probe(self.state.settings().serving.enabled);
                 Ok(self.take_identity_step_action(action))
             }
             SemanticCommandId::IdentityStepCancel => {
-                let action = self.state.identity_step.cancel();
+                let action = self.state.model.identity_step.cancel();
                 Ok(self.take_identity_step_action(action))
             }
             SemanticCommandId::IdentityModalChoose => {
@@ -14457,9 +14458,12 @@ impl Application {
         if matches!(
             mutation,
             Some(SettingMutation::ServingEnabled { value: Some(true) })
-        ) && self.state.needs_first_use_identity()
-        {
-            return self.setup_identity(RequestingOverlay::Settings, IdentityUse::EnableServing);
+        ) {
+            if self.state.needs_first_use_identity() {
+                return self
+                    .setup_identity(RequestingOverlay::Settings, IdentityUse::EnableServing);
+            }
+            return self.use_identity_again(IdentityUse::EnableServing);
         }
         mutation.map_or(
             ApplicationTransition::Continue,
@@ -15376,10 +15380,14 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         match fix {
-            OfferFix::TurnServingOn => ApplicationTransition::MutateSetting {
-                mutation: SettingMutation::ServingEnabled { value: Some(true) },
-                request: SettingRequest::new(),
-            },
+            OfferFix::TurnServingOn => {
+                if self.state.needs_first_use_identity() {
+                    return self
+                        .setup_identity(RequestingOverlay::Connect, IdentityUse::EnableServing);
+                }
+                self.state.model.review_serving(RequestingOverlay::Connect);
+                ApplicationTransition::Continue
+            }
             OfferFix::AtRelay { address, action } => match action {
                 WayAction::BeginLogin | WayAction::ShowLogin => {
                     self.log_in_for(RelaySurface::Connect, Some(address))
@@ -15753,6 +15761,7 @@ impl Application {
     fn command_for_input_mode(&self, event: InputEvent) -> Option<CommandId> {
         if self
             .state
+            .model
             .identity_step
             .is_open_for(RequestingOverlay::Settings)
         {
@@ -15772,10 +15781,12 @@ impl Application {
                 SelectionSurface::Connect => {
                     if self
                         .state
+                        .model
                         .identity_step
                         .is_open_for(RequestingOverlay::Pair)
                         || self
                             .state
+                            .model
                             .identity_step
                             .is_open_for(RequestingOverlay::Connect)
                     {
@@ -15790,6 +15801,7 @@ impl Application {
                 SelectionSurface::Serve => {
                     if self
                         .state
+                        .model
                         .identity_step
                         .is_open_for(RequestingOverlay::Serve)
                     {
@@ -15804,6 +15816,7 @@ impl Application {
                 SelectionSurface::Relay => {
                     if self
                         .state
+                        .model
                         .identity_step
                         .is_open_for(RequestingOverlay::Relay)
                     {

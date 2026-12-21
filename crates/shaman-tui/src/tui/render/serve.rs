@@ -229,8 +229,11 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
 fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     if !state.settings().serving.enabled {
         return wrapped_lines(
-            "Serving is off, so no peer can connect. Beginning an invite turns it on, and it \
-             stays on",
+            &format!(
+                "Serving is off, so no peer can connect. {}. {}",
+                state.model.serving_status(),
+                state.model.serving_ways()
+            ),
             width,
             theme.text.subdued,
         );
@@ -274,6 +277,19 @@ fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'stati
         ),
     };
     let mut lines = wrapped_lines(&said, width, style);
+    // The actual listener is already named above. Keep the peer list
+    // visible in narrow terminals by avoiding a second copy of it.
+    let mut status = state.model.serving_status();
+    let enabled = state.model.serving_review().relays;
+    if !enabled.is_empty() {
+        status.push_str(&format!(" · Enabled relays {}", enabled.join(", ")));
+    }
+    lines.extend(wrapped_lines(&status, width, theme.text.subdued));
+    lines.extend(wrapped_lines(
+        shaman_client_model::identity_step::STOP_EFFECTS,
+        width,
+        theme.text.subdued,
+    ));
     let udp_summary = match &state.serving_udp_listener {
         crate::protocol::UdpBindStatus::Open { .. } => Some((
             format!("UDP listener: {}", state.serving_udp_listener.words()),
@@ -414,7 +430,8 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (peers.len() > 1, "↑↓ choose peer"),
         (!peers.is_empty(), "Enter edit access"),
         (serving, "i issue invite"),
-        (!serving, "i turn serving on and issue invite"),
+        (serving, "o turn off serving"),
+        (!serving, "i review serving and invite"),
         (stale, "r regenerate invite"),
         (live, "Ctrl+C copy invite"),
         (live, "q QR code"),

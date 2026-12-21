@@ -2078,15 +2078,32 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-orchestration", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::Orchestration);
     }),
+    ("settings-serving-confirm", |w| pose_serving(w, None, false)),
+    ("settings-serving-starting", |w| pose_serving(w, None, true)),
+    ("settings-serving-running", |w| {
+        pose_serving(
+            w,
+            Some(shaman_protocol::ListenerState::Open {
+                address: "192.168.1.5:8443".parse().unwrap(),
+            }),
+            false,
+        )
+    }),
+    ("settings-serving-partial", |w| {
+        pose_serving(
+            w,
+            Some(shaman_protocol::ListenerState::Failed {
+                reason: "Address already in use".into(),
+            }),
+            false,
+        )
+    }),
     ("settings-identity-setup", |w| {
         use shaman_client_model::identity_step::{IdentityUse, RequestingOverlay};
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
-        w.settings.identity.step.start(
-            RequestingOverlay::Settings,
-            IdentityUse::Create,
-            true,
-            true,
-        );
+        w.model
+            .identity_step
+            .start(RequestingOverlay::Settings, IdentityUse::Create, true, true);
     }),
     ("settings-remote-access", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
@@ -8791,4 +8808,33 @@ pub(crate) fn pose_network_map_crowded(
         },
         presentation,
     );
+}
+
+fn pose_serving(w: &mut Window, listener: Option<shaman_protocol::ListenerState>, starting: bool) {
+    use shaman_client_model::{events::ManagedEvent, identity_step::RequestingOverlay};
+    access::pose_relays(w, false, false);
+    let running = listener.is_some();
+    let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        snapshot.settings.server.description = "Desk".into();
+        snapshot.settings.serving.enabled = running;
+        snapshot.settings.serving.bind_address = "192.168.1.5".parse().unwrap();
+        snapshot.settings.serving.port = 8443;
+    }));
+    for event in [
+        ManagedEvent::ServingListener(listener.unwrap_or_default(), running),
+        ManagedEvent::Peers(vec![]),
+        ManagedEvent::Remotes(vec![]),
+        fixtures::identity_standing(),
+    ] {
+        let _ = w.model.apply(ClientEvent::Lifecycle {
+            event: Box::new(event),
+            moment: std::time::Instant::now(),
+        });
+    }
+    if !running {
+        w.model.review_serving(RequestingOverlay::Settings);
+        if starting {
+            let _ = w.model.confirm_identity_step();
+        }
+    }
 }

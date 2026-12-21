@@ -36,6 +36,7 @@ use crate::theme;
 use crate::window::Window;
 
 /// Element keys for the passive Serving status section.
+pub(super) const STOP_KEY: &str = "settings-serving-stop";
 pub(crate) const SUMMARY_SECTION_KEY: &str = "settings-serving-summary";
 pub(crate) const SUMMARY_HEADING_KEY: &str = "settings-serving-summary-heading";
 pub(crate) const SUMMARY_TCP_KEY: &str = "settings-serving-summary-tcp";
@@ -950,6 +951,25 @@ impl Window {
     }
 }
 
+impl Window {
+    fn serving_command(
+        &mut self,
+        command: shaman_client_model::commands::SemanticCommandId,
+        tx: &mut Tx,
+    ) {
+        if command == shaman_client_model::commands::SemanticCommandId::ServeTurnOff
+            && let Some(mutation) = self.model.stop_serving()
+        {
+            self.send_setting_mutation(
+                "serving.enabled",
+                mutation.clone(),
+                super::PendingIntent::Pin(mutation),
+            );
+            tx.focus_when_shown(super::row_key("serving.enabled"), true);
+        }
+    }
+}
+
 /// Renders the passive **Serving status** section inside `Remote access`
 /// settings showing actual TCP listener state, LAN discovery state, configured
 /// hostnames, and all-peer disclosure (including paused peers). Never makes
@@ -963,7 +983,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
         listener,
         window.settings.serving.udp_listener.clone(),
         window.settings.serving.forwarding_warnings.clone(),
-        serving.relays.clone(),
+        window.model.serving_review().relays,
         Some(window.model.peers().len()),
         true,
     );
@@ -993,6 +1013,42 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .wrap(),
         );
 
+    use shaman_client_model::{
+        commands::SemanticCommandId,
+        identity_step::{STOP_EFFECTS, TURN_OFF},
+    };
+    for (key, detail) in [
+        ("state", window.model.serving_status()),
+        ("ways", window.model.serving_ways()),
+        ("stop-effects", STOP_EFFECTS.into()),
+    ] {
+        card = card.child(
+            text(detail.clone())
+                .key(format!("{SUMMARY_SECTION_KEY}-{key}"))
+                .role("status")
+                .label(detail)
+                .font(kit.ty.small)
+                .color(c.text_base)
+                .wrap(),
+        );
+    }
+    if serving.enabled {
+        card = card.child(
+            Button::new(TURN_OFF)
+                .variant(ButtonVariant::Outline)
+                .disabled(
+                    !window.model.access_reading().ready
+                        || window.settings.pending.contains_key("serving.enabled"),
+                )
+                .on_press(|w: &mut Window, tx: &mut Tx| {
+                    w.serving_command(SemanticCommandId::ServeTurnOff, tx)
+                })
+                .build(kit)
+                .key(STOP_KEY)
+                .label(TURN_OFF)
+                .press_on_return(),
+        );
+    }
     for (key, detail) in window
         .model
         .access_reading()

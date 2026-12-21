@@ -12,6 +12,16 @@ pub(crate) fn spawn(commands: Administration, ask: IdentityAsk, arrivals: Arriva
                 result,
             })));
         };
+        if let IdentityOperation::Activate(review) = &ask.operation {
+            let message = match crate::access::prepare_serving(&commands, review).await {
+                Ok(_) => "Serving enabled.".into(),
+                Err(error) => {
+                    format!("{error}. Check saved and running state before trying again.")
+                }
+            };
+            send(IdentityResult::ServingChanged(message));
+            return;
+        }
         if ask.operation == IdentityOperation::TurnOffServing {
             let result = commands
                 .mutate_setting(shaman_protocol::SettingMutation::ServingEnabled {

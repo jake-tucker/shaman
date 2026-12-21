@@ -83,7 +83,6 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: Vec::new(),
             addresses_unavailable: None,
         })

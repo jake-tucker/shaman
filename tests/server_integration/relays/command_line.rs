@@ -2621,3 +2621,95 @@ async fn picker_and_cli_preserve_wsl_and_relays_on_overflow_and_first_scan_failu
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn reviewed_serving_serializes_competing_clients_and_rejects_preparation_after_stop() {
+    let server = TestServer::start("reviewed-serving").await;
+    let local = server.client.administration();
+    let identity = local
+        .ensure_identity(Default::default())
+        .await
+        .unwrap()
+        .status;
+    let listing = server.client.list_relays().await.unwrap();
+    let snapshot = server.listen(false).await.unwrap();
+    let review = shaman::protocol::ServingReview::new(
+        &snapshot.settings.serving,
+        &listing,
+        identity.record.as_ref(),
+    );
+    let mut stale = review.clone();
+    stale.fingerprint = Some("obsolete".into());
+    assert!(local.prepare_reviewed_serving(&stale).await.is_err());
+    assert!(!server.client.serving_standing().await.unwrap().enabled);
+    let (first, second) = tokio::join!(
+        local.prepare_reviewed_serving(&review),
+        local.prepare_reviewed_serving(&review)
+    );
+    assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+    let mut running = review;
+    running.settings.enabled = true;
+    server.stop_serving().await;
+    assert!(local.prepare_reviewed_serving(&running).await.is_err());
+    assert!(!server.client.serving_standing().await.unwrap().enabled);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn reviewed_serving_lost_reply_leaves_saved_preference_and_reports_failed_listener() {
+    let mut server = TestServer::start("lost-serving-reply").await;
+    let local = server.client.administration();
+    let identity = local
+        .ensure_identity(Default::default())
+        .await
+        .unwrap()
+        .status;
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    local
+        .mutate_setting(SettingMutation::ServingBindAddress {
+            value: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        })
+        .await
+        .unwrap();
+    let snapshot = local
+        .mutate_setting(SettingMutation::ServingPort {
+            value: Some(occupied.local_addr().unwrap().port()),
+        })
+        .await
+        .unwrap();
+    let review = shaman::protocol::ServingReview::new(
+        &snapshot.settings.serving,
+        &server.client.list_relays().await.unwrap(),
+        identity.record.as_ref(),
+    );
+    let descriptor = server.server.as_ref().unwrap().descriptor();
+    // Discard the reply without decoding it. The observing client learns
+    // both the saved change and the partial failure through its own stream.
+    drop(
+        crate::support::loopback_client()
+            .post(format!("{}/v1/pairing/serving", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&review)
+            .send()
+            .await
+            .unwrap(),
+    );
+    let standing = server.client.serving_standing().await.unwrap();
+    assert!(standing.enabled);
+    timeout(PROGRESS_DEADLINE, async {
+        while let Some(event) = server.client.next().await {
+            if let ManagedEvent::ServingListener(
+                shaman::protocol::ListenerState::Failed { .. },
+                true,
+            ) = event
+            {
+                return;
+            }
+        }
+        panic!("local stream ended");
+    })
+    .await
+    .unwrap();
+    server.stop_serving().await;
+    server.shutdown().await;
+}

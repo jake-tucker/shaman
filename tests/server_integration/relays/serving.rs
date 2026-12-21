@@ -96,7 +96,9 @@ impl TestServer {
         let telling = timeout(PROGRESS_DEADLINE, async {
             loop {
                 match self.client.next().await {
-                    Some(ManagedEvent::ServingListener(state)) if reached(&state) => return state,
+                    Some(ManagedEvent::ServingListener(state, _)) if reached(&state) => {
+                        return state;
+                    }
                     Some(_) => {}
                     None => panic!("the Client stopped hearing from its Server"),
                 }

@@ -1513,6 +1513,7 @@ impl Window {
             return;
         }
         let opener = self.settings.access_opener.take();
+        self.model.identity_step = Default::default();
         self.settings.close();
         match opener {
             Some(AccessOpener::Sidebar)
@@ -1608,6 +1609,7 @@ impl Window {
             || (self.settings.group == SettingGroup::Providers
                 && self.settings.providers.removal.is_some())
             || self.settings.peers.removal.is_some()
+            || self.model.identity_step.is_open()
             || self.settings.identity.has_confirm()
     }
 
@@ -2621,6 +2623,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     || key.starts_with("remote-edit-")
                     || key.starts_with(peers::KEY_PREFIX)
                     || key.starts_with(identity::KEY_PREFIX)
+                    || key == serving::STOP_KEY
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)
                     || key.starts_with(ROW_LIST_INPUT_KEY_PREFIX)
                     || key.starts_with(text_setting::ROW_TEXT_INPUT_KEY_PREFIX)

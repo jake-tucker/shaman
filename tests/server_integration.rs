@@ -6607,7 +6607,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
                 ManagedEvent::SettingsSnapshot(_),
                 ManagedEvent::ModelCatalog(_),
                 ManagedEvent::Relays(_),
-                ManagedEvent::ServingListener(ListenerState::Off),
+                ManagedEvent::ServingListener(ListenerState::Off,false),
                 ManagedEvent::ServingDirectAddresses(direct_addresses),
                 ManagedEvent::InviteStanding(invite),
                 ManagedEvent::PairBack(offers),

@@ -41,7 +41,7 @@ async fn hears_onboarded(client: &mut ManagedClient) {
             ManagedEvent::Onboarded(true) => return,
             ManagedEvent::ModelCatalog(_)
             | ManagedEvent::Relays(_)
-            | ManagedEvent::ServingListener(_)
+            | ManagedEvent::ServingListener(..)
             | ManagedEvent::ServingDirectAddresses(_)
             | ManagedEvent::PairBack(_)
             | ManagedEvent::InteractiveBusy(_)

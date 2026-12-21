@@ -1133,6 +1133,41 @@ mod tests {
     }
 
     #[test]
+    fn serving_review_tracks_enabled_entries_and_expires_when_another_client_changes_one() {
+        use crate::identity_step::{IdentityStepAction, RequestingOverlay};
+        let (mut list, _) = example();
+        let mut client = crate::fixtures::model();
+        client.access_reading.ready = true;
+        client.relay_listing(&list);
+        client.review_serving(RequestingOverlay::Settings);
+        assert!(!client.serving_ways().contains("https://example.org"));
+        list.revision += 1;
+        list.relays[0].serve_through = true;
+        client.relay_listing(&list);
+        assert!(client.serving_ways().contains("https://example.org"));
+        assert!(matches!(
+            client.confirm_identity_step(),
+            IdentityStepAction::Cancelled { .. }
+        ));
+        assert!(client.identity_step.ask().is_none());
+        client.review_serving(RequestingOverlay::Settings);
+        assert_eq!(client.confirm_identity_step(), IdentityStepAction::Activate);
+        let ask = client.identity_step.ask().unwrap();
+        client.identity_step.cancel();
+        client.review_serving(RequestingOverlay::Settings);
+        let answer = crate::identity_step::IdentityAnswer {
+            id: ask.id,
+            result: crate::identity_step::IdentityResult::ServingChanged("late".into()),
+        };
+        assert_eq!(
+            client.identity_step.receive(answer),
+            IdentityStepAction::Nothing
+        );
+        assert_eq!(client.confirm_identity_step(), IdentityStepAction::Activate);
+        assert_ne!(client.identity_step.ask().unwrap().id, ask.id);
+    }
+
+    #[test]
     fn lost_preference_reply_uses_fresh_state_and_a_removed_entry_is_not_recreated() {
         let (mut list, _) = example();
         let address = list.relays[0].address.clone();

@@ -6324,9 +6324,12 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
     land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
     land(
         &mut rt,
-        server(ManagedEvent::ServingListener(ListenerState::Open {
-            address: "[::]:7443".parse().unwrap(),
-        })),
+        server(ManagedEvent::ServingListener(
+            ListenerState::Open {
+                address: "[::]:7443".parse().unwrap(),
+            },
+            true,
+        )),
     );
     let remote = Remote {
         edit_revision: Default::default(),
@@ -6571,7 +6574,7 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
     // while `serving.enabled` stays true (disclosure comes strictly from the model).
     land(
         &mut rt,
-        server(ManagedEvent::ServingListener(ListenerState::Off)),
+        server(ManagedEvent::ServingListener(ListenerState::Off, false)),
     );
     assert!(
         find(&rt, SUMMARY_DISCLOSURE_KEY).is_none(),
@@ -6653,9 +6656,12 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
     land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
     land(
         &mut rt,
-        server(ManagedEvent::ServingListener(ListenerState::Open {
-            address: "[::]:7443".parse().unwrap(),
-        })),
+        server(ManagedEvent::ServingListener(
+            ListenerState::Open {
+                address: "[::]:7443".parse().unwrap(),
+            },
+            true,
+        )),
     );
     let remote = Remote {
         edit_revision: Default::default(),
@@ -6914,4 +6920,51 @@ fn remote_edit_keeps_reserved_input_focused() {
     send_text(&mut rt, "X");
     assert!(rt.state.settings.remote_name.text.contains('X'));
     assert!(rt.state.settings.remote_icon_query.text.is_empty());
+}
+
+#[test]
+fn serving_review_and_stop_are_keyboard_actions() {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-serving-confirm");
+    settled(&mut rt);
+    assert!(text_of(&rt, "identity-setup-detail").contains("VPN"));
+    send_key(&mut rt, Key::Escape, BARE);
+    settled(&mut rt);
+    assert!(find(&rt, "identity-setup").is_none());
+    assert!(setting_mutations(&mut replies).is_empty());
+    crate::testing::pose(&mut rt, "settings-serving-confirm");
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("identity-setup-cancel"));
+    send_key(&mut rt, Key::Tab, BARE);
+    send_key(&mut rt, Key::Enter, BARE);
+    let sent = asked(&mut replies);
+    assert!(sent.iter().any(|ask| {
+        matches!(ask, Ask::Runtime(RuntimeRequest::Identity(request))
+            if matches!(request.operation, shaman_client_model::identity_step::IdentityOperation::Activate(_)))
+    }));
+    send_key(&mut rt, Key::Escape, BARE);
+    crate::testing::pose(&mut rt, "settings-serving-running");
+    settled(&mut rt);
+    scroll_list_to(&mut rt, "settings-serving-stop");
+    rt.update(|_, tx| tx.focus("settings-serving-stop", true));
+    send_key(&mut rt, Key::Enter, BARE);
+    assert!(matches!(
+        setting_mutations(&mut replies).as_slice(),
+        [(_, SettingMutation::ServingEnabled { value: Some(false) })]
+    ));
+}
+
+#[test]
+fn serving_scenes_distinguish_an_accepted_start_from_a_partial_start() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-serving-starting");
+    settled(&mut rt);
+    assert!(text_of(&rt, "identity-setup-detail").contains("Turning on serving"));
+    send_key(&mut rt, Key::Escape, BARE);
+    crate::testing::pose(&mut rt, "settings-serving-partial");
+    settled(&mut rt);
+    assert!(text_of(&rt, "settings-serving-summary-state").contains("running without TCP"));
+    assert!(text_of(&rt, "settings-serving-summary-ways").contains("https://relay.example"));
 }
