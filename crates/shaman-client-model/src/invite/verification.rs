@@ -30,11 +30,14 @@ pub enum VerificationAnswer {
     Prepared(Uuid, Box<Result<Verified, String>>),
     Expired(Uuid),
 }
+pub const REVIEW_CHANGED: &str = "This pairing changed. Verify the machine again.";
+
 #[derive(Clone, Debug)]
 pub struct Verification {
     id: Uuid,
     fingerprint: String,
     ways: Vec<shaman_protocol::Way>,
+    previous: Vec<shaman_protocol::Remote>,
     result: Option<Box<Result<Verified, String>>>,
 }
 impl ClientModel {
@@ -60,6 +63,13 @@ impl ClientModel {
         let id = Uuid::new_v4();
         self.verification = Some(Verification {
             id,
+            previous: self
+                .remotes()
+                .listed()
+                .iter()
+                .filter(|r| r.fingerprint == fingerprint)
+                .cloned()
+                .collect(),
             fingerprint,
             ways: prepare.ways.clone(),
             result: None,
@@ -69,15 +79,51 @@ impl ClientModel {
     pub fn verified_invite(&self) -> Option<&Verified> {
         self.verification.as_ref()?.result.as_deref()?.as_ref().ok()
     }
+    pub fn verification_error(&self) -> Option<&str> {
+        self.verification
+            .as_ref()?
+            .result
+            .as_deref()?
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+    pub(crate) fn invalidate_review(&mut self) {
+        if let Some(v) = self.verification.as_mut()
+            && !matches!(v.result.as_deref(), Some(Err(_)))
+        {
+            v.result = Some(Box::new(Err(REVIEW_CHANGED.into())));
+        }
+    }
     pub(crate) fn observe_review(&mut self, records: &[shaman_protocol::Remote]) {
-        if let Some(x) = self.verified_invite() {
-            let matching = records
+        if let Some(v) = &self.verification
+            && !records
                 .iter()
-                .filter(|r| r.fingerprint == x.review.terms.fingerprint);
-            if !matching.eq(x.review.previous.iter()) {
-                self.verification.as_mut().unwrap().result = Some(Box::new(Err(
-                    "This pairing changed. Verify the machine again.".into(),
-                )));
+                .filter(|r| r.fingerprint == v.fingerprint)
+                .eq(v.previous.iter())
+        {
+            self.invalidate_review();
+        }
+    }
+    pub(crate) fn observe_review_offers(&mut self, offers: &shaman_protocol::PairBackOffers) {
+        if let Some(v) = &self.verification {
+            let relevant = |offer: &&shaman_protocol::MadeOffer| {
+                v.previous.iter().any(|r| r.name == offer.remote)
+            };
+            let held = |offer: &&shaman_protocol::HeldOffer| offer.fingerprint == v.fingerprint;
+            let prior = &self.access_reading().offers;
+            if !prior
+                .held
+                .iter()
+                .filter(held)
+                .eq(offers.held.iter().filter(held))
+                || !prior
+                    .made
+                    .iter()
+                    .filter(relevant)
+                    .eq(offers.made.iter().filter(relevant))
+            {
+                self.invalidate_review();
             }
         }
     }
@@ -94,6 +140,18 @@ impl ClientModel {
         &mut self,
         answer: VerificationAnswer,
     ) -> Option<Result<PreparedInvite, String>> {
+        let stale = if let VerificationAnswer::Prepared(_, result) = &answer
+            && let Ok(verified) = result.as_ref()
+        {
+            !self
+                .remotes()
+                .listed()
+                .iter()
+                .filter(|r| r.fingerprint == verified.review.terms.fingerprint)
+                .eq(verified.review.previous.iter())
+        } else {
+            false
+        };
         let v = self.verification.as_mut()?;
         match answer {
             VerificationAnswer::Prepared(id, mut result) if id == v.id && v.result.is_none() => {
@@ -101,6 +159,9 @@ impl ClientModel {
                     && verified.review.terms.fingerprint != v.fingerprint
                 {
                     *result = Err("The machine does not match this invite.".into())
+                }
+                if stale && result.is_ok() {
+                    *result = Err(REVIEW_CHANGED.into())
                 }
                 v.result = Some(result);
             }
@@ -129,7 +190,10 @@ impl ClientModel {
             return vec!["Verifying machine…".into()];
         };
         match result {
-            Err(e) => vec![e.clone()],
+            Err(e) => vec![
+                e.clone(),
+                format!("Expected fingerprint · {}", v.fingerprint),
+            ],
             Ok(x) => access_lines(&x.review, name),
         }
     }
@@ -199,6 +263,8 @@ pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
                     }
                     _ => {}
                 }
+            } else {
+                lines.push("Offered access unknown. Changes cannot be compared.".into())
             }
         } else {
             lines.push("Last-known access unknown. Changes cannot be compared.".into())

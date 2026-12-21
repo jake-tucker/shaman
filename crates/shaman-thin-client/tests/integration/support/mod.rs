@@ -70,6 +70,7 @@ pub fn timings() -> CoreTimings {
             answer_timeout: Duration::from_secs(5),
         },
         redeemer: RedeemerTimings {
+            invite_review_ttl: RedeemerTimings::default().invite_review_ttl,
             handshake_timeout: Duration::from_millis(150),
             direct_head_start: Duration::from_millis(25),
             direct_retry_interval: Duration::from_millis(100),

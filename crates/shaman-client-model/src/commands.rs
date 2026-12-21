@@ -417,6 +417,7 @@ pub enum SemanticCommandId {
     /// Opens the Connect overlay straight on Invite entry, where a Pairing is
     /// formed, rather than on the picker that chooses among formed ones.
     PairOpen,
+    ConnectReviewBack,
     ConnectConfirm,
     ConnectFocusNext,
     ConnectPrevious,
@@ -1174,6 +1175,7 @@ impl SemanticCommandId {
             Self::PeersOpen => "peers.open",
             Self::ConnectOpen => "connect.open",
             Self::PairOpen => "pair.open",
+            Self::ConnectReviewBack => "connect.review.back",
             Self::ConnectConfirm => "connect.confirm",
             Self::ConnectFocusNext => "connect.focus.next",
             Self::ConnectPrevious => "connect.previous",

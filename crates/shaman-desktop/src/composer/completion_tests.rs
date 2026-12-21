@@ -1572,27 +1572,43 @@ fn offline_invite_scenes_copy_only_the_pin_and_dismiss() {
 }
 #[test]
 fn verifying_an_invite_only_reviews_access() {
-    let (mut rt, _, _) = open_session(&session("Studio", 1, false), Platform::Windows);
-    for (scene, words) in [
-        ("invite-verifying", "Verifying"),
-        ("invite-refused", "does not match"),
-        ("invite-replacement", "Verified against this invite"),
-        ("invite-verified", "Verified against this invite"),
-    ] {
-        crate::testing::pose(&mut rt, scene);
-        assert!(text_of(&rt, "invite-access-0").contains(words));
-        if scene == "invite-replacement" {
-            assert!(text_of(&rt, "invite-access-2").contains("Paused"));
-            assert!(text_of(&rt, "invite-access-4").contains("replaces all access"));
-            assert!(text_of(&rt, "invite-access-6").contains("Removed"));
+    for platform in Platform::ALL {
+        let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
+        for (scene, words) in [
+            ("invite-verifying", "Verifying"),
+            ("invite-refused", "does not match"),
+            ("invite-replacement", "Verified against this invite"),
+            ("invite-verified", "Verified against this invite"),
+        ] {
+            crate::testing::pose(&mut rt, scene);
+            assert_eq!(rt.state.platform, platform);
+            assert!(text_of(&rt, "invite-access-0").contains(words));
+            if scene == "invite-replacement" {
+                assert!(text_of(&rt, "invite-access-2").contains("Paused"));
+                assert!(text_of(&rt, "invite-access-4").contains("replaces all access"));
+                assert!(text_of(&rt, "invite-access-6").contains("Removed"));
+            }
+            if scene == "invite-verified" {
+                assert!(text_of(&rt, "invite-access-3").contains("Automation limit"));
+                assert!(text_of(&rt, "invite-way-0").contains("10.1.2.3"));
+            }
+            if scene == "invite-refused" {
+                assert!(text_of(&rt, "invite-access-1").contains(&"42".repeat(32)));
+                press(&mut rt, "invite-connect.confirm-0");
+                assert!(rt.state.model.verification_open());
+                assert!(rt.state.model.verification_error().is_none());
+                crate::testing::pose(&mut rt, scene);
+                press(&mut rt, "invite-pair.open-0");
+                assert!(matches!(
+                    rt.state.model.invite_review(),
+                    Some(shaman_client_model::invite::Review::Entry)
+                ));
+                continue;
+            }
+            press(&mut rt, "invite-connect.review.back-0");
+            assert!(rt.state.model.invite_review().is_some());
+            assert!(!rt.state.model.verification_open());
         }
-        if scene == "invite-verified" {
-            assert!(text_of(&rt, "invite-access-3").contains("Automation limit"));
-            assert!(text_of(&rt, "invite-way-0").contains("10.1.2.3"));
-        }
-        press(&mut rt, "invite-connect.confirm-0");
-        assert!(rt.state.model.invite_review().is_some());
-        assert!(!rt.state.model.verification_open());
     }
 }
 #[test]

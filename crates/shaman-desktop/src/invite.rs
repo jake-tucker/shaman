@@ -32,10 +32,11 @@ impl Window {
                 tx.focus_when_shown("invite-retry", true);
             }
             Command::ConnectClose => self.close_invite(),
-            Command::ConnectConfirm if self.model.verification_open() => {
-                self.model.leave_verification()
-            }
+            Command::ConnectReviewBack => self.model.leave_verification(),
             Command::ConnectConfirm if self.model.invite_name_error().is_none() => {
+                if self.model.verification_error().is_some() {
+                    self.model.leave_verification()
+                }
                 if self.model.needs_first_use_identity() {
                     self.start_identity(
                         shaman_client_model::identity_step::IdentityUse::PrepareInvite,
@@ -72,11 +73,16 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
         return;
     };
     if w.model.identity_step.is_open() {
-        crate::settings::identity::confirmation_view(w, kit, layer);
+        if !w.settings.is_open() {
+            crate::settings::identity::confirmation_view(w, kit, layer);
+        }
         return;
     }
     let verified = w.model.verification_open();
-    let title = if verified {
+    let refused = w.model.verification_error().is_some();
+    let title = if refused {
+        "Could not verify machine"
+    } else if verified {
         "Review offered access"
     } else {
         "Review invite offline"
@@ -278,7 +284,14 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
         )
         .child(body);
     let panel = if verified {
-        panel.child(action(kit, "Back", Command::ConnectConfirm, 0))
+        let panel = if refused {
+            panel
+                .child(action(kit, "Try again", Command::ConnectConfirm, 0))
+                .child(action(kit, "Use another invite", Command::PairOpen, 0))
+        } else {
+            panel
+        };
+        panel.child(action(kit, "Back", Command::ConnectReviewBack, 0))
     } else {
         panel
     };

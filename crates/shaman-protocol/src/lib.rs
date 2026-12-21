@@ -3826,6 +3826,13 @@ pub struct InviteVerification {
     pub replaces_offer: bool,
 }
 
+/// Confirmation of a private review on this machine only.
+#[derive(Serialize, Deserialize)]
+pub struct ConfirmInviteReview {
+    pub reference: Uuid,
+    pub request: RedeemInviteRequest,
+}
+
 pub const INVITE_REVIEW_SECONDS: u64 = 120;
 
 /// The connecting user's choices when redeeming an Invite. `ways` must be the

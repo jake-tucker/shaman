@@ -53,6 +53,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// fraction of a second rather than the ten a phone would wait.
 fn client_timings() -> RedeemerTimings {
     RedeemerTimings {
+        invite_review_ttl: RedeemerTimings::default().invite_review_ttl,
         handshake_timeout: Duration::from_millis(300),
         direct_head_start: Duration::from_millis(25),
         direct_retry_interval: Duration::from_millis(100),

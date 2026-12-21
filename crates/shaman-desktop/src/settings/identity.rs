@@ -1459,6 +1459,22 @@ mod tests {
     }
 
     #[test]
+    fn invite_verification_prepares_an_absent_identity_from_settings() {
+        let (mut opened, mut replies) = fresh_identity();
+        let rt = &mut opened.rt;
+        rt.update(|w, _| {
+            w.model.review_raw(&crate::invite::example());
+            w.present_invite();
+        });
+        settled(rt);
+        press(rt, "invite-connect.confirm-0");
+        settled(rt);
+        assert!(find(rt, "identity-setup").is_some());
+        only_request(&mut replies, IdentityOperation::Probe);
+        press(rt, "identity-setup-cancel");
+        assert!(!rt.state.model.verification_open());
+    }
+    #[test]
     fn standalone_creation_is_explicit_and_cancel_discards_late_hardware_results() {
         let mut standing = standing_with(LocalIdentityRecordState::Absent, None);
         standing.blast_radius = Default::default();

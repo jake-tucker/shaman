@@ -72,6 +72,9 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    pub fn invite_requests(&self) -> u64 {
+        self.server.as_ref().unwrap().invite_requests()
+    }
     pub async fn start(channel: &str) -> Self {
         Self::start_reaching(channel, hermetic_forge()).await
     }
@@ -603,6 +606,10 @@ impl Held {
             RuntimeEvent::SessionsListed { request, sessions } => {
                 self.listing.load(&request, sessions);
                 return Vec::new();
+            }
+            RuntimeEvent::InviteVerification(answer) => {
+                self.model.receive_verification(answer);
+                return vec![];
             }
             RuntimeEvent::Tick => {
                 self.ticks += 1;
