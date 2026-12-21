@@ -880,6 +880,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         match state
             .serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_network: None,
                 ways,
                 configured_hostnames,
                 invite_only_hostnames: request.hostnames,

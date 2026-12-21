@@ -101,7 +101,8 @@ impl ClientModel {
             self.last_identity = None;
             self.replacement_review = None;
             self.replacement_request = None;
-            self.serving_direct_addresses.clear();
+            self.invite_sources = Default::default();
+            self.invite_choices = None;
             self.serving_listener = Default::default();
         }
         // The Remotes are the Client's own Server's to say, whichever

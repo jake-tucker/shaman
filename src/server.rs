@@ -3844,6 +3844,11 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             ServingEvents {
                 stretch: state.serving.serving(),
                 listener: state.serving.listener(),
+                invite_listeners: InviteListeners {
+                    udp: state.serving.subscribe_udp_listening(),
+                    advertise: state.serving.subscribe_advertise_direct_quic(),
+                    host: state.serving.wsl_listener(),
+                },
                 direct_addresses: state.serving.subscribe_direct_addresses(),
                 interactive: state.interactive_activity.subscribe(),
                 invite: state.serving.invite_standing(),
@@ -3883,9 +3888,50 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 /// What the event stream tells a Client of how Serving stands.
+struct InviteListeners {
+    udp: watch::Receiver<crate::serving::UdpListenerState>,
+    advertise: watch::Receiver<bool>,
+    host: watch::Receiver<crate::serving::WslListenerState>,
+}
+impl InviteListeners {
+    fn snapshot(
+        &self,
+        direct: &crate::serving::direct_addresses::DirectAddressSnapshot,
+    ) -> crate::protocol::InviteSources {
+        use crate::serving::direct_addresses::DirectAddressSnapshot as Scan;
+        crate::protocol::InviteSources {
+            addresses: direct.active_direct_addresses(),
+            scan_error: match direct {
+                Scan::OpenUnavailable { reason, .. }
+                | Scan::Open {
+                    last_error: Some(reason),
+                    ..
+                } => Some(reason.to_string()),
+                _ => None,
+            },
+            udp: self
+                .udp
+                .borrow()
+                .open()
+                .filter(|_| *self.advertise.borrow())
+                .map(|u| (u.address, u.dual_stack)),
+            wsl_port: match self.host.borrow().open_way() {
+                Some(crate::protocol::Way::Wsl { port }) => Some(port),
+                _ => None,
+            },
+        }
+    }
+    async fn changed(
+        &mut self,
+        direct: &mut watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
+    ) -> Result<(), watch::error::RecvError> {
+        tokio::select! {r=self.udp.changed()=>r,r=self.advertise.changed()=>r,r=self.host.changed()=>r,r=direct.changed()=>r}
+    }
+}
 struct ServingEvents {
     stretch: watch::Receiver<crate::serving::ServingStretch>,
     listener: watch::Receiver<ListenerState>,
+    invite_listeners: InviteListeners,
     direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
     interactive: watch::Receiver<u32>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
@@ -3923,8 +3969,9 @@ struct EventStreamState {
     relays: watch::Receiver<RelayListing>,
     stretch: watch::Receiver<crate::serving::ServingStretch>,
     listener: watch::Receiver<ListenerState>,
+    invite_listeners: InviteListeners,
     direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
-    pushed_direct_addresses: Vec<std::net::SocketAddr>,
+    pushed_direct_addresses: crate::protocol::InviteSources,
     interactive: watch::Receiver<u32>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     work: watch::Receiver<Vec<crate::protocol::InboundWork>>,
@@ -4041,7 +4088,7 @@ fn serving_listener_event(state: &ListenerState, running: bool) -> Event {
         .expect("listener states always serialize")
 }
 
-fn serving_direct_addresses_event(addresses: &[std::net::SocketAddr]) -> Event {
+fn serving_direct_addresses_event(addresses: &crate::protocol::InviteSources) -> Event {
     Event::default()
         .event(SERVING_DIRECT_ADDRESSES_EVENT)
         .json_data(addresses)
@@ -4056,6 +4103,7 @@ fn event_stream(
     ServingEvents {
         mut stretch,
         mut listener,
+        invite_listeners,
         mut direct_addresses,
         mut interactive,
         mut invite,
@@ -4093,9 +4141,7 @@ fn event_stream(
         &listener.borrow_and_update(),
         stretch.borrow_and_update().serving,
     );
-    let pushed_direct_addresses = direct_addresses
-        .borrow_and_update()
-        .active_direct_addresses();
+    let pushed_direct_addresses = invite_listeners.snapshot(&direct_addresses.borrow_and_update());
     let initial_direct_addresses = serving_direct_addresses_event(&pushed_direct_addresses);
     // Empty readings replace anything a previous attachment held.
     let invite_standing = invite_standing_event(&invite.borrow_and_update());
@@ -4176,6 +4222,7 @@ fn event_stream(
         relays,
         stretch,
         listener,
+        invite_listeners,
         direct_addresses,
         pushed_direct_addresses,
         interactive,
@@ -4293,14 +4340,11 @@ fn event_stream(
                     let event = serving_listener_event(&state.listener.borrow_and_update(), state.stretch.borrow_and_update().serving);
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
-                changed = state.direct_addresses.changed() => {
+                changed = state.invite_listeners.changed(&mut state.direct_addresses) => {
                     if changed.is_err() {
                         return None;
                     }
-                    let addresses = state
-                        .direct_addresses
-                        .borrow_and_update()
-                        .active_direct_addresses();
+                    let addresses=state.invite_listeners.snapshot(&state.direct_addresses.borrow_and_update());
                     if addresses == state.pushed_direct_addresses {
                         continue;
                     }
@@ -8410,6 +8454,9 @@ mod tests {
             crate::pairing::RedeemerTimings::default(),
         )
         .expect("a redeemer with no Remotes");
+        let udp = watch::channel(crate::serving::UdpListenerState::Off).0;
+        let advertise = watch::channel(false).0;
+        let host = watch::channel(crate::serving::WslListenerState::Off).0;
         let (direct_addresses, _) =
             watch::channel(crate::serving::direct_addresses::DirectAddressSnapshot::Closed);
         let stream = event_stream(
@@ -8420,6 +8467,11 @@ mod tests {
             ServingEvents {
                 stretch: watch::channel(Default::default()).1,
                 listener: listener.subscribe(),
+                invite_listeners: InviteListeners {
+                    udp: udp.subscribe(),
+                    advertise: advertise.subscribe(),
+                    host: host.subscribe(),
+                },
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
@@ -8579,6 +8631,9 @@ mod tests {
         )
         .expect("a redeemer with no Remotes");
         let updates = watch::channel(updates::dev_build_snapshot()).0;
+        let udp = watch::channel(crate::serving::UdpListenerState::Off).0;
+        let advertise = watch::channel(false).0;
+        let host = watch::channel(crate::serving::WslListenerState::Off).0;
         let (direct_addresses, _) =
             watch::channel(crate::serving::direct_addresses::DirectAddressSnapshot::Closed);
         let first = event_stream(
@@ -8589,6 +8644,11 @@ mod tests {
             ServingEvents {
                 stretch: watch::channel(Default::default()).1,
                 listener: listener.subscribe(),
+                invite_listeners: InviteListeners {
+                    udp: udp.subscribe(),
+                    advertise: advertise.subscribe(),
+                    host: host.subscribe(),
+                },
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
@@ -8612,6 +8672,11 @@ mod tests {
             ServingEvents {
                 stretch: watch::channel(Default::default()).1,
                 listener: listener.subscribe(),
+                invite_listeners: InviteListeners {
+                    udp: udp.subscribe(),
+                    advertise: advertise.subscribe(),
+                    host: host.subscribe(),
+                },
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
                 invite: invite.subscribe(),

@@ -1256,7 +1256,7 @@ fn spawn_invite_issuance(
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let result = match commands.issue_invite(issuance).await {
+        let result = match shaman_client_runtime::access::issue_invite(&commands, issuance).await {
             Ok(invite) => PairingResult::InviteIssued { request, invite },
             Err(error) => PairingResult::InviteIssuanceFailed {
                 request,

@@ -136,7 +136,7 @@ pub enum ManagedEvent {
     /// monitor: pushed after its listener state on every connect and again
     /// whenever they change, so clients detect stale issued invites passively
     /// without calling side-effecting preparation routes.
-    ServingDirectAddresses(Vec<std::net::SocketAddr>),
+    ServingDirectAddresses(shaman_protocol::InviteSources),
     /// How the Server's identity key stands: pushed last on every connect,
     /// and again whenever that changes — where it is kept, what replacing
     /// it would end, and why it could not be used, where it could not.

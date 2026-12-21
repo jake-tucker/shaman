@@ -2336,6 +2336,13 @@ impl TuiState {
             relays,
             &model.settings().serving.hostnames,
         )
+        .observed(&model.invite_sources)
+        .selecting(
+            model
+                .invite_choices
+                .as_ref()
+                .unwrap_or(shaman_client_model::invite_ways::Choices::empty()),
+        )
     }
 
     /// What the ways `/serve` may offer stand on, as they stand now.
@@ -2361,6 +2368,7 @@ impl TuiState {
     /// asks for, which turns Serving on where it is off.
     fn begin_invite(&mut self) -> ServeRequest {
         let turns_serving_on = !self.settings().serving.enabled;
+        self.model.invite_choices = None;
         self.serve_overlay.begin_invite(turns_serving_on)
     }
 
@@ -2603,15 +2611,11 @@ impl TuiState {
     /// redemption waiting on a login moves on as the picture shows it.
     pub(super) fn picture_relays<T>(&mut self, take: impl FnOnce(&mut RelayOverlay) -> T) -> T {
         let reviewed = self.relay_overlay.serving_review();
-        let eligible = self.serve_overlay.eligible_relays(&self.relay_overlay);
+
         let taken = take(&mut self.relay_overlay);
         if reviewed != self.relay_overlay.serving_review() {
             self.serve_overlay.forget_frame();
             self.connect_overlay.offers().forget_frame();
-        }
-        if let Some(before) = eligible {
-            self.serve_overlay
-                .refresh_relay_choices(before, &self.relay_overlay);
         }
         self.forget_ended_lapses();
         self.reconcile_redemption();
@@ -2835,7 +2839,7 @@ impl TuiState {
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
             ManagedEvent::ServingListener(..) => {}
             ManagedEvent::ServingDirectAddresses(addresses) => {
-                self.serve_overlay.update_live_direct_addresses(addresses);
+                self.serve_overlay.refresh_sources(addresses);
             }
             // How the identity key stands is the model's to hold, and the
             // Notices it raised of it are said here.
@@ -6771,11 +6775,9 @@ impl Application {
                 }
                 // Settings come only from the ordered local stream. A late
                 // preparation reply can predate another client's stop.
-                self.state.serve_overlay.load_candidates(
-                    request,
-                    candidates,
-                    addresses_unavailable,
-                );
+                self.state.model.invite_choices = self.state.with_serve_ways(|overlay, ways| {
+                    overlay.load_candidates(request, candidates, addresses_unavailable, ways)
+                });
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ServingPreparationFailed {
@@ -12898,7 +12900,11 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeToggleAddress => {
-                self.state.with_serve_ways(ServeOverlay::toggle_selected);
+                if let Some(source) = self.state.with_serve_ways(ServeOverlay::toggle_selected)
+                    && let Some(c) = &mut self.state.model.invite_choices
+                {
+                    c.toggle(source);
+                }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeConfirm => {
@@ -13032,6 +13038,7 @@ impl Application {
                     let _ = self.state.serve_overlay.dismiss_interactive();
                     return Ok(ApplicationTransition::Continue);
                 }
+                self.state.model.invite_choices = None;
                 self.state.serve_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }

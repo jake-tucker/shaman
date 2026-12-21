@@ -6994,3 +6994,21 @@ fn serving_scenes_distinguish_an_accepted_start_from_a_partial_start() {
     assert!(text_of(&rt, &row_error_key("serving.enabled")).contains("Port already in use"));
     assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
 }
+
+#[test]
+fn invite_review_keeps_choices_and_cancels_without_editing_settings() {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-invite-ways");
+    settled(&mut rt);
+    assert!(find(&rt, "invite-wsl").is_some());
+    assert!(!rt.state.model.invite_choices.as_ref().unwrap().wsl);
+    scroll_list_to(&mut rt, "invite-network");
+    press(&mut rt, "invite-network");
+    assert!(!rt.state.model.invite_choices.as_ref().unwrap().network);
+    press(&mut rt, "invite-ways");
+    assert!(rt.state.model.invite_choices.is_none());
+    assert!(rt.state.model.settings().serving.enabled);
+    assert!(setting_mutations(&mut replies).is_empty());
+}

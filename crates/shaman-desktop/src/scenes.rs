@@ -2081,6 +2081,17 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("settings-serving-confirm", |w| pose_serving(w, None, false)),
     ("settings-serving-starting", |w| pose_serving(w, None, true)),
+    ("settings-invite-ways", |w| {
+        let address = "192.168.1.5:8443".parse().unwrap();
+        pose_serving(
+            w,
+            Some(shaman_protocol::ListenerState::Open { address }),
+            false,
+        );
+        w.model.invite_sources.addresses = vec![address];
+        w.model.invite_sources.wsl_port = Some(50100);
+        w.model.begin_invite_ways();
+    }),
     ("settings-serving-running", |w| {
         pose_serving(
             w,

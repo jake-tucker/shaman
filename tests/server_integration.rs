@@ -6703,7 +6703,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
                     backing: IdentityBacking::None,
                     ..
                 }),
-            ] if invite.serial == 0 && offers.held.is_empty() && offers.made.is_empty() && direct_addresses.is_empty() && remotes.is_empty() && peers.is_empty()
+            ] if invite.serial == 0 && offers.held.is_empty() && offers.made.is_empty() && direct_addresses.addresses.is_empty() && remotes.is_empty() && peers.is_empty()
         ),
         "the one-time settings snapshot, then the Model Catalog, the Server's Relays, how its \
          Serving listener stands, its current direct addresses, whether it has been onboarded, \
