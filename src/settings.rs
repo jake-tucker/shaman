@@ -2467,8 +2467,7 @@ mod tests {
                 "a list of https:// addresses each naming a relay's host, or http:// ones on this \
                  machine's loopback"
                     .to_owned(),
-                "a list of up to 16 hostnames (HOST or HOST:PORT), without IP addresses or URLs"
-                    .to_owned(),
+                "up to 16 hostnames as HOST, HOST:PORT or HOST:PORT (udp PORT)".to_owned(),
                 "one of true or false".to_owned(),
                 "one of true or false".to_owned(),
                 // An object-valued Setting says what each of its entries holds.
