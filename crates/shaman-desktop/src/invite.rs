@@ -4,6 +4,7 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, Kit, TextInput};
 use shaman_client_model::{commands::SemanticCommandId as Command, invite::Review};
 
+use shaman_client_model::invite::ReverseAccess;
 impl Window {
     pub(crate) fn verify_machine(&mut self) {
         if let Some(ask) = self.model.verify_draft() {
@@ -61,6 +62,35 @@ impl Window {
                         tx,
                     );
                 }
+            }
+            Command::ConnectPairBackAct => self.model.toggle_offer(),
+            Command::ServeOpen | Command::RelayOpen if self.model.verified_invite().is_some() => {
+                if self.model.offer_selected() {
+                    self.model.toggle_offer();
+                }
+                self.offer_setup = true;
+                if command == Command::RelayOpen {
+                    self.open_relays(tx);
+                } else {
+                    if !self.settings.is_open() {
+                        self.open_settings(tx);
+                    }
+                    if self.settings.is_open() {
+                        self.show_settings_group(
+                            shaman_protocol::settings::SettingGroup::RemoteAccess,
+                            false,
+                            tx,
+                        );
+                        let key = crate::settings::row_key(if index == 0 {
+                            "serving.enabled"
+                        } else {
+                            "serving.bindAddress"
+                        });
+                        tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.clone());
+                        tx.focus_when_shown(key, true);
+                    }
+                }
+                self.offer_setup = self.settings.is_open();
             }
             Command::RelayOpen => {
                 self.close_invite();
@@ -218,6 +248,9 @@ fn discovery_body(w: &Window, kit: &Kit, mut body: El, line: impl Fn(String, Str
     body
 }
 pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
+    if w.offer_setup {
+        return;
+    }
     let Some(review) = w.model.invite_review() else {
         return;
     };
@@ -316,6 +349,67 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .invite_way(way, w.platform == crate::platform::Platform::Windows, None)
                         .to_string(),
                 ));
+            }
+            if let Some(status) = w.model.reverse_access() {
+                let selected = w.model.offer_selected();
+                if status != ReverseAccess::Existing {
+                    body = body.child(line(
+                        "invite-offer-terms".into(),
+                        shaman_client_model::invite::OFFER_TERMS.into(),
+                    ));
+                }
+                if status == ReverseAccess::Available || selected {
+                    let label = format!("Offer to let {name} access this machine");
+                    body = body.child(
+                        row()
+                            .key("invite-connect.pair-back.act-0")
+                            .role("checkbox")
+                            .label(label.clone())
+                            .checked(selected)
+                            .w_full()
+                            .gap(8.)
+                            .center_y()
+                            .on_press(|w: &mut Window, tx: &mut Tx| {
+                                w.invite_action(Command::ConnectPairBackAct, 0, tx)
+                            })
+                            .child(rune_kit::Switch::new(selected).build(kit).inert())
+                            .child(text(label).font(kit.ty.body_medium).color(c.text_base)),
+                    );
+                }
+                if selected && status != ReverseAccess::Available {
+                    body = body.child(line(
+                        "invite-offer-changed".into(),
+                        "The offer is unavailable. Fix it or clear the offer to pair one way."
+                            .into(),
+                    ));
+                }
+                match status {
+                    ReverseAccess::ServingOff => {
+                        body = body
+                            .child(line(
+                                "invite-serving-off".into(),
+                                "Serving is off. You can still pair one way.".into(),
+                            ))
+                            .child(action(kit, "Review serving", Command::ServeOpen, 0))
+                    }
+                    ReverseAccess::NoWay | ReverseAccess::Overflow => {
+                        let reason = if status == ReverseAccess::Overflow {
+                            "Too many direct addresses to deliver the offer."
+                        } else {
+                            "No eligible way to deliver the offer. You can still pair one way."
+                        };
+                        body = body
+                            .child(line("invite-no-way".into(), reason.into()))
+                            .child(action(kit, "Review listener", Command::ServeOpen, 1))
+                            .child(action(
+                                kit,
+                                "Review relay login and serving",
+                                Command::RelayOpen,
+                                0,
+                            ));
+                    }
+                    _ => {}
+                }
             }
             if let Some(verified) = w.model.verified_invite() {
                 let review = shaman_client_model::paired_peers::PairingPreparationReview::of(
@@ -482,6 +576,10 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             panel
                 .child(action(kit, "Try again", Command::ConnectConfirm, 0))
                 .child(action(kit, "Use another invite", Command::PairOpen, 0))
+        } else if w.model.offer_selected()
+            && w.model.reverse_access() != Some(ReverseAccess::Available)
+        {
+            panel
         } else if let Some(label) = w.model.pair_label() {
             panel.child(action(kit, label, Command::ConnectConfirm, 0))
         } else {

@@ -34,13 +34,67 @@ pub const REVIEW_CHANGED: &str = "This pairing changed. Verify the machine again
 
 #[derive(Clone, Debug)]
 pub struct Verification {
+    offer: bool,
     id: Uuid,
     fingerprint: String,
     ways: Vec<shaman_protocol::Way>,
     previous: Vec<shaman_protocol::Remote>,
     result: Option<Box<Result<Verified, String>>>,
 }
+/// Shared disclosure for the fixed reverse grant and the ways rebuilt at delivery.
+pub const OFFER_TERMS: &str = "The offer alone grants nothing. After pairing back, Operate / routine lets the other machine operate sessions, run commands here, browse directories, see usage and read and write as this machine is signed in to GitHub. Autonomous work is excluded. Delivery includes all eligible live direct addresses, configured hostnames, serving relays with usable logins and applicable host-only WSL access. Connectivity is not guaranteed.";
+
+/// Older peers receive only the private offer. Both clients attach explicit terms
+/// when the verified machine supports reviewing network sharing.
+pub fn apply_offer(
+    request: &mut shaman_protocol::RedeemInviteRequest,
+    chosen: bool,
+    read: bool,
+    share: bool,
+) {
+    let reviewed = chosen && request.network_sharing_reviewed;
+    request.pair_back = chosen;
+    request.pair_back_reviewed = reviewed;
+    request.pair_back_grant = reviewed.then(|| shaman_protocol::pair_back_terms(read).into());
+    request.pair_back_network_sharing = reviewed.then_some(share);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReverseAccess {
+    Available,
+    ServingOff,
+    NoWay,
+    Overflow,
+    Existing,
+}
+
 impl ClientModel {
+    pub fn offer_selected(&self) -> bool {
+        self.verification.as_ref().is_some_and(|v| v.offer)
+    }
+    pub fn toggle_offer(&mut self) {
+        let choose =
+            !self.offer_selected() && self.reverse_access() == Some(ReverseAccess::Available);
+        if let Some(v) = &mut self.verification {
+            v.offer = choose;
+        }
+    }
+    pub fn reverse_access(&self) -> Option<ReverseAccess> {
+        let verified = self.verified_invite()?;
+        let Review::Ready { preview, .. } = self.invite_review()? else {
+            return None;
+        };
+        if preview.reaches_here
+            || self
+                .peers()
+                .iter()
+                .any(|p| p.fingerprint == verified.review.terms.fingerprint)
+        {
+            return Some(ReverseAccess::Existing);
+        }
+        Some(self.offer_availability(&preview.ways))
+    }
+
     pub fn verify_draft(&mut self) -> Option<Verify> {
         if self.invite_name_error().is_some() || self.verification.is_some() {
             return None;
@@ -63,6 +117,7 @@ impl ClientModel {
         self.pairing.dismiss();
         let id = Uuid::new_v4();
         self.verification = Some(Verification {
+            offer: false,
             id,
             previous: self
                 .remotes()
@@ -271,9 +326,9 @@ pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
             lines.push("Last-known access unknown. Changes cannot be compared.".into())
         }
     }
-    if review.replaces_offer {
+    if review.replaces_offer || !review.previous.is_empty() {
         lines.push(
-            "Pairing again removes the standing offer to pair back unless you replace it.".into(),
+            "Pairing again replaces any standing offer with this choice. Leaving it unchecked removes the offer.".into(),
         )
     }
     lines
@@ -281,6 +336,7 @@ pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct PairingProgress {
+    offered: bool,
     pending: Option<Uuid>,
     retry: Option<(Uuid, Box<shaman_protocol::Remote>)>,
     saved: Option<Box<shaman_protocol::Remote>>,
@@ -305,6 +361,25 @@ impl PairCommand {
             Self::Save(id, _) => *id,
         }
     }
+}
+pub fn pairing_success(remote: &shaman_protocol::Remote, offered: bool) -> String {
+    let next = if offered {
+        format!(
+            "You've offered {} access to this machine. Waiting for an answer.",
+            remote.name
+        )
+    } else {
+        "Use another invite for access in the other direction.".to_owned()
+    };
+    format!(
+        "Paired with {}. Access: {}.\n{next}",
+        remote.name,
+        remote
+            .grant()
+            .as_ref()
+            .map(rights)
+            .unwrap_or_else(|| "unknown".into())
+    )
 }
 pub const UNSAVED: &str = "Paired, but couldn't save this remote. Retry saving before restarting the local server or you may lose this remote.";
 pub const UNCERTAIN: &str = "Access may have changed. A working earlier pairing cannot confirm this attempt. Check access and use a fresh invite.";
@@ -355,6 +430,7 @@ impl ClientModel {
             return None;
         }
         let verified = self.verified_invite()?.clone();
+        self.pairing.offered = request.pair_back;
         self.pairing.dismissed = false;
         self.pairing.saved = None;
         self.pairing.pending = Some(verified.review.reference);
@@ -392,6 +468,12 @@ impl ClientModel {
         request.network_sharing_reviewed = terms.supports_network_sharing_review;
         request.network_sharing = Some(terms.initial_local_share);
         request.acked_serving_share = terms.serving_share;
+        if self.offer_selected() {
+            if self.reverse_access() != Some(ReverseAccess::Available) {
+                return None;
+            }
+            apply_offer(&mut request, true, false, false);
+        }
         self.confirm_pairing(request)
     }
     pub fn finish_pairing(
@@ -409,15 +491,7 @@ impl ClientModel {
                 if !self.pairing.dismissed {
                     self.pairing.saved = Some(Box::new(remote.clone()));
                 }
-                format!(
-                    "Paired with {}. Access: {}. Use another invite for access in the other direction.",
-                    remote.name,
-                    remote
-                        .grant()
-                        .as_ref()
-                        .map(rights)
-                        .unwrap_or_else(|| "unknown".into())
-                )
+                pairing_success(remote, self.pairing.offered)
             }
             Ok(shaman_protocol::InviteCompletion::RetrySaving(remote)) => {
                 if !self.pairing.dismissed {

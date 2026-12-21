@@ -1729,6 +1729,56 @@ fn pairing_success_offers_an_explicit_switch_or_done() {
     }
 }
 #[test]
+fn verified_offer_starts_unchecked_and_clears_on_setup() {
+    use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent};
+    for platform in Platform::ALL {
+        let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
+        crate::testing::pose(&mut rt, "invite-verified");
+        let _ = rt.state.model.apply(crate::fixtures::settings_event(|s| {
+            s.serving.enabled = true;
+            s.serving.hostnames = vec!["desk.example".into()];
+        }));
+        let _ = rt.state.model.apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::ServingListener(
+                shaman_protocol::ListenerState::Open {
+                    address: "192.0.2.1:8443".parse().unwrap(),
+                },
+                true,
+            )),
+            moment: std::time::Instant::now(),
+        });
+        rt.frame(0.0);
+        let key = "invite-connect.pair-back.act-0";
+        let control = find(&rt, key).unwrap();
+        assert_eq!(control.role, "checkbox");
+        assert!(control.label.unwrap().starts_with("Offer to let "));
+        assert!(!rt.state.model.offer_selected());
+        press(&mut rt, key);
+        assert!(rt.state.model.offer_selected());
+        rt.update(|window, _| {
+            let _ = window.model.apply(crate::fixtures::settings_event(|s| {
+                s.serving.enabled = false
+            }));
+        });
+        assert_eq!(
+            rt.state.model.reverse_access(),
+            Some(shaman_client_model::invite::ReverseAccess::ServingOff)
+        );
+        assert!(rt.state.model.offer_selected());
+        rt.frame(0.0);
+        assert!(find(&rt, "invite-connect.confirm-0").is_none());
+        let setup = find(&rt, "invite-serve.open-0").unwrap();
+        assert_eq!(setup.role, "button");
+        assert_eq!(setup.label.as_deref(), Some("Review serving"));
+        press(&mut rt, "invite-serve.open-0");
+        assert!(rt.state.settings.is_open());
+        tap(&mut rt, Key::Escape);
+        assert!(find(&rt, "invite-connect.confirm-0").is_some());
+        assert!(!rt.state.model.offer_selected());
+        assert!(rt.state.model.verified_invite().is_some());
+    }
+}
+#[test]
 fn verifying_an_invite_only_reviews_access() {
     for platform in Platform::ALL {
         let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);

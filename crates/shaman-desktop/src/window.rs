@@ -206,6 +206,7 @@ pub(crate) struct Window {
     /// pill was laid out, and whether Shaman was updated under the window.
     pub(crate) update: crate::update::UpdateView,
     /// Rune editor for the local name or private paste field.
+    pub(crate) offer_setup: bool,
     pub(crate) invite_field: rune::TextEdit,
     /// What the window holds of the Windows WSL2 modal dialog beside the shared model's `WslFlow`.
     pub(crate) wsl: crate::wsl::WslView,
@@ -430,6 +431,7 @@ impl Window {
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
             update: crate::update::UpdateView::default(),
+            offer_setup: false,
             invite_field: rune::TextEdit::new(""),
             wsl: crate::wsl::WslView::default(),
             synced_surface: None,
@@ -475,7 +477,7 @@ impl Window {
             || self.dialogs.is_open()
             || self.settings.is_open()
             || self.onboarding.is_open()
-            || self.model.invite_review().is_some()
+            || (!self.offer_setup && self.model.invite_review().is_some())
             || self.model.wsl().is_open()
             || self.viewer_open()
             || self.forge_media.lightbox_open()

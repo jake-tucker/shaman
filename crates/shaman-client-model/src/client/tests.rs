@@ -2545,6 +2545,74 @@ fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_re
     );
 }
 
+#[test]
+fn reverse_offer_requires_a_current_way_and_a_deliberate_choice() {
+    use crate::invite::{PairCommand, ReverseAccess};
+    let mut client = verified_pairing_draft(false);
+    assert!(!client.offer_selected());
+    client.settings.serving.enabled = true;
+    assert_eq!(client.reverse_access(), Some(ReverseAccess::NoWay));
+    client.toggle_offer();
+    assert!(!client.offer_selected());
+    client.hear_serving_listener(shaman_protocol::ListenerState::Open {
+        address: "0.0.0.0:1234".parse().unwrap(),
+    });
+    client
+        .settings
+        .serving
+        .hostnames
+        .push("desk.example".into());
+    client.toggle_offer();
+    assert!(client.offer_selected());
+    let mut offered = client.clone();
+    client.settings.serving.enabled = false;
+    assert!(client.pair_draft().is_none());
+    client.toggle_offer();
+    let Some(PairCommand::Confirm(one)) = client.pair_draft() else {
+        panic!()
+    };
+    assert!(!one.1.pair_back);
+    let Some(PairCommand::Confirm(both)) = offered.pair_draft() else {
+        panic!()
+    };
+    assert!(both.1.pair_back);
+    let remote = crate::fixtures::paired("studio", "issuer");
+    offered.finish_pairing(
+        both.0.review.reference,
+        Ok(&shaman_protocol::InviteCompletion::Saved(remote)),
+    );
+    assert!(offered.paired_remote().is_some());
+    let result = offered.composer_line().unwrap();
+    assert!(result.starts_with("Paired with studio"));
+    assert!(result.contains("Waiting for an answer"));
+    assert_eq!(offered.outlook(), &shaman_protocol::Outlook::Local);
+}
+#[test]
+fn paused_inbound_access_suppresses_an_offer_even_under_another_name() {
+    let mut client = verified_pairing_draft(false);
+    client.peers.push(shaman_protocol::Peer {
+        id: "peer".into(),
+        fingerprint: "issuer".into(),
+        name: "another".into(),
+        behind: false,
+        connected: false,
+        saved_grant: None,
+        grant_revision: 0,
+        active_paths: vec![],
+        paired_at: None,
+        last_seen_at: None,
+        grant: shaman_protocol::PeerGrant::new([], shaman_protocol::PostureCeiling::Ask).into(),
+        identity: None,
+        network_sharing: Default::default(),
+    });
+    assert_eq!(
+        client.reverse_access(),
+        Some(crate::invite::ReverseAccess::Existing)
+    );
+    client.toggle_offer();
+    assert!(!client.offer_selected());
+}
+
 fn verified_pairing_draft(replace: bool) -> ClientModel {
     use crate::invite::{ReviewLease, VerificationAnswer, Verified};
     use shaman_protocol::{InvitePreview, InviteVerification, PreparedInvite};

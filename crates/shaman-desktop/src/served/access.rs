@@ -811,6 +811,15 @@ fn review_real_invite(pair: bool) {
     assert!(!second.rt.state.model.verification_open());
     assert!(second.rt.state.model.invite_review().is_none());
     assert!(window.rt.state.model.verified_invite().is_some());
+
+    for (key, label) in [
+        ("invite-serve.open-1", "Review listener"),
+        ("invite-relay.open-0", "Review relay login and serving"),
+    ] {
+        let node = find(&window.rt, key).unwrap();
+        assert_eq!(node.role, "button");
+        assert_eq!(node.label.as_deref(), Some(label));
+    }
     if pair {
         assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());
         press(&mut window.rt, "invite-connect.confirm-0");

@@ -1798,7 +1798,7 @@ fn pair_back_keys(
         return format!("↑↓ move · Shift+↑↓ reorder · Tab field · Enter {action} · Esc cancel");
     }
     let acting = match option {
-        PairBackOption::Offerable => "Space toggle · ".to_owned(),
+        PairBackOption::Offerable => String::new(),
         PairBackOption::Withheld { fix, .. } => {
             let fix = fix
                 .as_ref()
@@ -1819,6 +1819,9 @@ fn pair_back_lines(
     width: u16,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    if details.pair_back.reaches_here() || details.prepared.is_none() {
+        return Vec::new();
+    }
     let offerable = *option == PairBackOption::Offerable;
     let mark = match (details.pair_back.chosen(), offerable) {
         (true, _) => "[x]",
@@ -1834,6 +1837,11 @@ fn pair_back_lines(
         "{cursor}{mark} Also let {} reach this machine",
         pair_back::said_name(details.name.trim())
     );
+    let row = if details.pair_back_focused && offerable {
+        format!("{row} · Space toggle")
+    } else {
+        row
+    };
     // Why it cannot be chosen is on the row, so a reader pairing one way is told
     // without coming to it, wrapping if it must unless a refusal needs the room;
     // the rest waits for the keys.
@@ -1857,7 +1865,7 @@ fn pair_back_lines(
     if details.pair_back_focused {
         match option {
             PairBackOption::Offerable => lines.extend(wrapped_lines(
-                pair_back::WHAT_IT_DOES,
+                shaman_client_model::invite::OFFER_TERMS,
                 width,
                 theme.text.subdued,
             )),

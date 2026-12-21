@@ -78,11 +78,6 @@ const ALREADY_REACHES: &str = "already reaches here";
 pub(super) const TOO_SMALL: &str =
     "This terminal is too small to show what that opens; enlarge it to do it";
 
-/// What the option says of itself with the keys on it, where it can be chosen.
-pub(super) const WHAT_IT_DOES: &str = "It lets that machine run commands here, once its user \
-                                       accepts. Every address and relay this machine has is \
-                                       offered then, rather than those /serve would let you pick";
-
 /// How the option to pair back stands on Configure Remote.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PairBackOption {
@@ -100,7 +95,11 @@ impl PairBackOption {
     /// How it stands, as `ways` do, for a machine that `reaches_here` already
     /// or not. Choosing it is refused where it cannot be, so the reader hears
     /// why before they would be refused.
-    pub(super) fn of(reaches_here: bool, serving: bool, ways: ServeWays<'_>) -> Self {
+    pub(super) fn of(
+        reaches_here: bool,
+        status: shaman_client_model::invite::ReverseAccess,
+        ways: ServeWays<'_>,
+    ) -> Self {
         if reaches_here {
             return Self::Withheld {
                 brief: ALREADY_REACHES,
@@ -108,14 +107,22 @@ impl PairBackOption {
                 fix: None,
             };
         }
-        if !serving {
+        use shaman_client_model::invite::ReverseAccess;
+        if status == ReverseAccess::ServingOff {
             return Self::Withheld {
                 brief: NOT_SERVING,
                 why: "This machine is not serving, so it has no way to offer".to_owned(),
                 fix: Some(OfferFix::TurnServingOn),
             };
         }
-        if ways.listener.reachable_by_others() {
+        if status == ReverseAccess::Overflow {
+            return Self::Withheld {
+                brief: NO_WAY_TO_OFFER,
+                why: "Too many direct addresses to deliver the offer.".into(),
+                fix: None,
+            };
+        }
+        if status == ReverseAccess::Available {
             return Self::Offerable;
         }
         let held = ways.relays.held_relays();
