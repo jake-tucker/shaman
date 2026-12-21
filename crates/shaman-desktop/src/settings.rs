@@ -111,6 +111,7 @@ pub(crate) const SETTINGS_HEADER_KEY: &str = "settings-header";
 pub(crate) const SETTINGS_TITLE_KEY: &str = "settings-title";
 pub(crate) const SETTINGS_CLOSE_KEY: &str = "settings-close";
 pub(crate) const SETTINGS_RAIL_KEY: &str = "settings-rail";
+pub(crate) const WSL_KEY: &str = "settings-wsl";
 pub(crate) const SETTINGS_LIST_KEY: &str = "settings-list";
 pub(crate) const SETTINGS_ROWS_KEY: &str = "settings-rows";
 pub(crate) const SETTINGS_FOOT_KEY: &str = "settings-foot";
@@ -3351,6 +3352,49 @@ fn group_content(
     #[cfg(not(any(debug_assertions, test)))]
     let stick_bottom = false;
 
+    let heading = text(if group == SettingGroup::RemoteAccess {
+        format!(
+            "{} · {}",
+            group.label(),
+            shaman_client_model::settings::local_machine_label(window.model.settings())
+        )
+    } else {
+        group.label().to_owned()
+    })
+    .key(group_key(group))
+    .role("heading")
+    .level(2)
+    .font(TextStyle {
+        size: 16.0,
+        line_height: 22.0,
+        ..kit.ty.ui_medium
+    })
+    .color(c.text_base);
+    let heading = if group == SettingGroup::RemoteAccess
+        && window.platform == crate::platform::Platform::Windows
+    {
+        row()
+            .key("settings-wsl-header")
+            .w_full()
+            .center_y()
+            .wrap()
+            .gap(8.0)
+            .child(heading.grow(1.0).min_w(0.0).wrap())
+            .child(
+                Button::new(window.model.wsl().menu_label())
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|window: &mut Window, tx: &mut Tx| {
+                        window.run_command(SemanticCommandId::WslOpen, tx);
+                    })
+                    .build(kit)
+                    .key(WSL_KEY)
+                    .label("Set up or manage WSL distributions"),
+            )
+    } else {
+        heading
+    };
+
     let mut scroll = col()
         .key(SETTINGS_LIST_KEY)
         .w_full()
@@ -3359,29 +3403,7 @@ fn group_content(
         .min_w(0.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom })
-        .child(
-            text(if group == SettingGroup::RemoteAccess {
-                format!(
-                    "{} · {}",
-                    group.label(),
-                    shaman_client_model::settings::local_machine_label(window.model.settings())
-                )
-            } else {
-                group.label().to_owned()
-            })
-            .key(group_key(group))
-            .role("heading")
-            .level(2)
-            .font(TextStyle {
-                size: 16.0,
-                line_height: 22.0,
-                ..kit.ty.ui_medium
-            })
-            .color(c.text_base)
-            .px(20.0)
-            .pt(14.0)
-            .pb(4.0),
-        );
+        .child(heading.px(20.0).pt(14.0).pb(4.0));
 
     if has_update_card {
         scroll = scroll.child(

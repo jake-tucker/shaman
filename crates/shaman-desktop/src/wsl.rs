@@ -1222,9 +1222,7 @@ impl Window {
         if self.model.command_palette().is_open() {
             self.close_palette_quietly();
         }
-        if self.settings.is_open() {
-            self.settings.close();
-        }
+        // Keep settings beneath this modal to preserve selection, scroll and opener.
         let picker_asks = self.close_all_pickers();
         self.wsl.return_to = Some(self.model.key_surface());
         self.composer.focused = false;
@@ -1260,7 +1258,10 @@ impl Window {
         self.wsl.announced_handoff = None;
         self.wsl.reset_inputs();
         self.synced_surface = None;
-        if !self.overlay_open() {
+        if self.settings.is_open() {
+            tx.focus_when_shown(crate::settings::WSL_KEY, true);
+            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, crate::settings::WSL_KEY);
+        } else if !self.overlay_open() {
             let target = return_to.unwrap_or_else(|| self.model.key_surface());
             self.restore_focus_to(target, tx);
         }
@@ -1438,6 +1439,9 @@ impl Window {
     pub(crate) fn wsl_switch_outlook(&mut self, remote_name: String, tx: &mut Tx) {
         self.model.wsl_mut().dismiss_handoff();
         self.close_wsl_quietly();
+        if self.settings.is_open() {
+            self.settings.close();
+        }
         self.turn_outlook(Outlook::Remote(remote_name));
         self.synced_surface = None;
         if !self.overlay_open() {

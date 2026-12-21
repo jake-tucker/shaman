@@ -601,9 +601,15 @@ impl WslFlow {
                 .any(|distro| distro.wsl_version == 2)
     }
 
-    /// Number of paired WSL2 distros (running, stopped, updating, or broken),
-    /// used by the desktop "Look into" menu to pick `"Set up WSL…"` vs
-    /// `"WSL distros…"`.
+    /// Shared entry point in Look into and Remote access.
+    pub fn menu_label(&self) -> &'static str {
+        if self.paired_wsl_remote_count() == 0 {
+            "Set up WSL…"
+        } else {
+            "WSL distros…"
+        }
+    }
+
     pub fn paired_wsl_remote_count(&self) -> usize {
         let Some(snapshot) = &self.snapshot else {
             return 0;
@@ -1716,6 +1722,12 @@ fn identity_consent_view(
     }
 }
 
+pub(crate) fn removal_effects(distro: &str) -> String {
+    format!(
+        "Windows stops supervising {distro} and forgets the association without waking the distribution. The Linux installation, sessions, database, identity key, listener and any reverse pairing are left untouched."
+    )
+}
+
 fn confirmation_view(pending: &PendingConfirmation) -> WslConfirmationView {
     match &pending.kind {
         WslConfirmationKind::Remove {
@@ -1727,7 +1739,8 @@ fn confirmation_view(pending: &PendingConfirmation) -> WslConfirmationView {
                 kind: pending.kind.clone(),
                 heading: format!("Remove WSL2 remote {target}?"),
                 body: format!(
-                    "This disconnects {target} on Windows, ends its pairing here, and stops keeping {distro} running. The Linux shaman binary, sessions, identity key, and any reverse pairing inside {distro} are left untouched."
+                    "This ends the pairing with {target} on Windows. {}",
+                    removal_effects(distro)
                 ),
                 confirm_label: "Remove",
                 cancel_label: "Cancel",

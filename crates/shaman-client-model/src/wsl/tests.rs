@@ -646,7 +646,17 @@ fn remove_update_and_set_up_again_confirmations_default_to_cancel() {
     let remove_view = flow.confirmation().expect("remove confirmation open");
     assert!(!remove_view.focus_confirm, "focus defaults to Cancel");
     assert!(remove_view.body.contains("untouched"));
-    assert!(remove_view.body.contains("Linux shaman binary"));
+    for detail in [
+        "without waking",
+        "installation",
+        "sessions",
+        "database",
+        "identity",
+        "listener",
+        "reverse pairing",
+    ] {
+        assert!(remove_view.body.contains(detail), "{detail}");
+    }
     // Choosing while Cancel is focused does NOT dispatch RemoveDistro.
     assert!(flow.confirmation_choose());
     assert!(flow.confirmation().is_none());

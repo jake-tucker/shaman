@@ -1477,6 +1477,18 @@ fn removal_scenes_name_the_reviewed_direction_and_invite() {
         effects.contains("loses access to studio") && effects.contains("keeps access"),
         "{effects}"
     );
+    assert!(!effects.contains("supervising"));
+    crate::testing::pose(&mut rt, "settings-wsl-removal");
+    settled(&mut rt);
+    let effects = text_of(&rt, removal::EFFECTS_KEY);
+    for detail in [
+        "studio",
+        "supervising Ubuntu",
+        "without waking",
+        "reverse pairing",
+    ] {
+        assert!(effects.contains(detail), "{effects}");
+    }
     crate::testing::pose(&mut rt, "settings-end-invite");
     settled(&mut rt);
     assert_eq!(text_of(&rt, removal::PROMPT_KEY), "End invite?");

@@ -81,12 +81,6 @@ pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
 /// The dimmed closing line of the "Look into" group.
 pub(crate) const PAIR_HINT: &str = "Pair with another machine from shaman in a terminal";
 
-/// Windows-only "Look into" menu item when zero WSL remotes are paired.
-pub(crate) const WSL_SETUP_ITEM: &str = "Set up WSL…";
-
-/// Windows-only "Look into" menu item when one or more WSL remotes are paired.
-pub(crate) const WSL_DISTROS_ITEM: &str = "WSL distros…";
-
 /// Element key of the Windows-only WSL item in the "Look into" group.
 pub(crate) const OUTLOOK_WSL_KEY: &str = "outlook-wsl";
 
@@ -387,11 +381,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             .on_select_tx(Window::manage_from_sidebar),
     );
     if window.platform == crate::platform::Platform::Windows {
-        let wsl_label = if window.model.wsl().paired_wsl_remote_count() == 0 {
-            WSL_SETUP_ITEM
-        } else {
-            WSL_DISTROS_ITEM
-        };
+        let wsl_label = window.model.wsl().menu_label();
         menu = menu.item(MenuItem::new(wsl_label).key(OUTLOOK_WSL_KEY).on_select_tx(
             |window: &mut Window, tx: &mut Tx| {
                 window.leave_look_into();
