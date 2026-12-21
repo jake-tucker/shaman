@@ -1616,6 +1616,14 @@ impl Connection {
         scheduling_info: &PathSchedulingInfo,
         connection_close_pending: bool,
     ) -> Option<Transmit> {
+        // A paced send may follow demotion, cancellation or a real PTO.
+        // Drop only our request, preserving ordinary pings and loss probes.
+        if self.path_data(path_id).stream_probe == StreamProbe::Queued
+            && !self.needs_stream_probe(now, path_id)
+        {
+            self.path_data_mut(path_id).stream_probe = StreamProbe::Ready;
+        }
+
         // Check if there is at least one active CID to use for sending
         let Some(remote_cid) = self.remote_cids.get(&path_id).map(CidQueue::active) else {
             if !self.abandoned_paths.contains(&path_id) {
@@ -3316,6 +3324,18 @@ impl Connection {
     /// Request one ordinary ping after the underlying transport changes on a
     /// stalled sending path. Only a peer ACK can establish new progress.
     pub fn probe_stalled_streams(&mut self, now: Instant, id: PathId) -> bool {
+        if !self
+            .path(id)
+            .is_some_and(|p| p.stream_probe == StreamProbe::Ready)
+            || !self.needs_stream_probe(now, id)
+        {
+            return false;
+        }
+        self.path_data_mut(id).stream_probe = StreamProbe::Queued;
+        true
+    }
+
+    fn needs_stream_probe(&self, now: Instant, id: PathId) -> bool {
         if !self.state.is_established()
             || !self.is_handshake_confirmed()
             || self.abandoned_paths.contains(&id)
@@ -3329,7 +3349,6 @@ impl Connection {
         if !path.validated
             || path.local_status() != PathStatus::Available
             || path.pto_count == 0
-            || path.stream_probe != StreamProbe::Ready
             || path.in_flight.ack_eliciting == 0
             || path.in_flight.bytes + u64::from(path.current_mtu()) > path.congestion.window()
         {
@@ -3345,27 +3364,19 @@ impl Connection {
             return false;
         }
         let generation = path.generation();
-        let immediate = self.peer_supports_ack_frequency();
-        let Some(space) = self.spaces[SpaceId::Data].number_spaces.get_mut(&id) else {
+        let Some(space) = self.spaces[SpaceId::Data].number_spaces.get(&id) else {
             return false;
         };
-        if space.loss_probes != 0
-            || space.pending_ping
-            || space.pending_immediate_ack
-            || !space.sent_packets.iter().any(|(_, packet)| {
+        space.loss_probes == 0
+            && !space.pending_ping
+            && !space.pending_immediate_ack
+            && space.sent_packets.iter().any(|(_, packet)| {
                 packet.path_generation == generation
                     && packet
                         .stream_frames
                         .iter()
                         .any(|frame| self.streams.has_live_sender(frame.id))
             })
-        {
-            return false;
-        }
-        space.pending_ping = true;
-        space.pending_immediate_ack = immediate;
-        self.path_data_mut(id).stream_probe = StreamProbe::Queued { original_pto: due };
-        true
     }
 
     /// Update traffic keys spontaneously
@@ -6930,6 +6941,14 @@ impl Connection {
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
+        if space_id == SpaceId::Data && self.path_data(path_id).stream_probe == StreamProbe::Queued
+        {
+            self.path_data_mut(path_id).stream_probe = StreamProbe::Sent;
+            builder.write_stream_probe(
+                self.peer_supports_ack_frequency(),
+                &mut self.path_stats.get_mut(path_id).frame_tx,
+            );
+        }
         let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
         let space = &mut self.spaces[space_id];
         let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
@@ -7874,7 +7893,8 @@ impl Connection {
                 .get(&path_id)
                 .is_some_and(|pns| pns.pending_path_responses.has_pending_on_path(network_path))
             || has_own_path_status;
-        let space_specific = self.streams.can_send_sticky_stream_data(path_id);
+        let space_specific = path.stream_probe == StreamProbe::Queued
+            || self.streams.can_send_sticky_stream_data(path_id);
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.
         let other = self.streams.can_send_any_stream_data()
@@ -8561,6 +8581,7 @@ const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
 
 #[derive(Default)]
 struct SentFrames {
+    stream_probe: bool,
     retransmits: ThinRetransmits,
     path_retransmits: PathRetransmits,
     /// The packet number of the largest acknowledged packet for each path

@@ -327,9 +327,17 @@ impl Path {
     }
 
     /// Request a single congestion-controlled ping if stream traffic on this
-    /// path is waiting on a backed-off timeout after a transport change.
-    pub fn probe_stalled_streams(&self) -> bool {
+    /// path is still using the expected remote and waiting on a backed-off
+    /// timeout after a transport change.
+    pub fn probe_stalled_streams(&self, expected_remote: SocketAddr) -> bool {
         let mut state = self.conn.lock_and_wake("probe_stalled_streams");
+        if !state
+            .inner
+            .network_path(self.id())
+            .is_ok_and(|tuple| tuple.remote() == expected_remote)
+        {
+            return false;
+        }
         let now = state.runtime.now();
         state.inner.probe_stalled_streams(now, self.id())
     }

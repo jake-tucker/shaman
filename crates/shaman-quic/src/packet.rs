@@ -109,11 +109,10 @@ impl RelayFallback {
         // QUIC can synchronously poll this adapter. Never enter it under
         // the route table lock.
         if live
-            && conn.path_remote_address(id) == Some(self.remote)
             && self.fallback.is_current()
             && let Some(path) = conn.path(id)
         {
-            path.probe_stalled_streams();
+            path.probe_stalled_streams(self.remote);
         }
     }
 }

@@ -153,22 +153,8 @@ pub(super) struct SentChallengeInfo {
 pub(super) enum StreamProbe {
     #[default]
     Ready,
-    Queued {
-        original_pto: Instant,
-    },
+    Queued,
     Sent,
-}
-
-impl StreamProbe {
-    /// Preserve the old timer only for the extra ping itself. New data
-    /// and a real timeout always use the ordinary send-time calculation.
-    pub(super) fn preserve_pto(&mut self, now: Instant, probe_only: bool) -> bool {
-        let Self::Queued { original_pto } = *self else {
-            return false;
-        };
-        *self = Self::Sent;
-        probe_only && now < original_pto
-    }
 }
 
 /// State of particular network path 4-tuple within a [`PacketNumberSpace`].

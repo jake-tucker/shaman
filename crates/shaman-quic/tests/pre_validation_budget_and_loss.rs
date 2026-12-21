@@ -934,11 +934,91 @@ fn stalled_sender() -> (ProtoSim, PathId, noq_proto::StreamId) {
 }
 
 #[test]
+fn the_peer_ack_recovers_the_stream_before_timeout_and_keeps_the_backup() {
+    let (mut sim, backup, stream) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let due = conn.poll_timeout().unwrap();
+    let backup_before = conn.path_stats(backup).unwrap().sent_packets;
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    settle_paths(&mut sim);
+    assert!(sim.now < due);
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert_eq!(
+        conn.path_status(backup).unwrap(),
+        noq_proto::PathStatus::Backup
+    );
+    assert_eq!(conn.path_stats(backup).unwrap().sent_packets, backup_before);
+
+    let mut recv = sim.client_conn.recv_stream(stream);
+    let mut chunks = recv.read(true).unwrap();
+    let chunk = chunks.next(usize::MAX).unwrap().unwrap();
+    assert_eq!(&chunk.bytes[..], b"outstanding");
+    assert!(chunks.next(usize::MAX).unwrap().is_none());
+    let _ = chunks.finalize();
+}
+
+#[test]
+fn a_transport_change_cannot_spend_an_exhausted_congestion_window() {
+    let (mut sim, _, _) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let window = conn.path_stats(PathId::ZERO).unwrap().cwnd;
+    let next = conn.streams().open(noq_proto::Dir::Uni).unwrap();
+    let burst = vec![0; 2 * window as usize];
+    let written = conn.send_stream(next).write(&burst).unwrap();
+    assert!(written as u64 > window);
+    // Drain the pacer without returning any ACKs. The fixture uses a
+    // 1,200-byte MTU and a fixed clock well before the next loss timeout.
+    let mut transmitted = 0;
+    for _ in 0..20 {
+        sim.now += Duration::from_millis(1);
+        sim.step_timers();
+        for (tx, _) in sim.drain_server_transmits() {
+            transmitted += tx.size as u64;
+        }
+    }
+    assert!(transmitted + 2 * 1200 >= window && transmitted <= window);
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    assert!(sim.drain_server_transmits().is_empty());
+}
+
+#[test]
+fn demoting_the_sender_cancels_an_unsent_transport_probe() {
+    use noq_proto::PathStatus::{Available, Backup};
+
+    let (mut sim, backup, _) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let before = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    conn.set_path_status(backup, Available).unwrap();
+    conn.set_path_status(PathId::ZERO, Backup).unwrap();
+    let _ = sim.drain_server_transmits();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let after = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert_eq!(after.ping, before.ping);
+    assert_eq!(after.immediate_ack, before.immediate_ack);
+}
+
+#[test]
 fn a_transport_change_ignores_cancelled_streams() {
     let (mut sim, _, stream) = stalled_sender();
     let conn = sim.server_conn.as_mut().unwrap();
     conn.send_stream(stream).reset(0u32.into()).unwrap();
     assert!(!conn.probe_stalled_streams(sim.now, PathId::ZERO));
+}
+
+#[test]
+fn cancelling_the_stream_before_transmit_still_sends_its_reset() {
+    let (mut sim, _, stream) = stalled_sender();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let before = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert!(conn.probe_stalled_streams(sim.now, PathId::ZERO));
+    conn.send_stream(stream).reset(0u32.into()).unwrap();
+    assert!(!sim.drain_server_transmits().is_empty());
+    let conn = sim.server_conn.as_mut().unwrap();
+    let after = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert_eq!(after.ping, before.ping);
+    assert_eq!(after.reset_stream, before.reset_stream + 1);
 }
 
 #[test]

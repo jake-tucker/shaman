@@ -208,6 +208,14 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         );
     }
 
+    pub(super) fn write_stream_probe(&mut self, immediate_ack: bool, stats: &mut FrameStats) {
+        self.sent_frames.stream_probe = true;
+        self.write_frame(crate::frame::Ping, stats);
+        if immediate_ack {
+            self.write_frame(crate::frame::ImmediateAck, stats);
+        }
+    }
+
     /// Writes a frame into the underlying buffer.
     ///
     /// It will also:
@@ -330,11 +338,9 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         conn.reset_keep_alive(path_id, now);
         if size != 0 {
             if ack_eliciting {
-                if !conn
-                    .path_data_mut(path_id)
-                    .stream_probe
-                    .preserve_pto(now, !sent.has_non_probe_frame)
-                {
+                // A lost supplemental ping leaves the original PTO armed.
+                // Real data, even in the same packet, restarts it as usual.
+                if !sent.stream_probe || sent.has_non_probe_frame {
                     conn.spaces[space_id]
                         .for_path(path_id)
                         .time_of_last_ack_eliciting_packet = Some(now);
