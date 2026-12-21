@@ -213,19 +213,19 @@ impl ClientMultipathHandle {
         // policy cut. A queued request belongs only to this generation.
         let mut network = self.network.subscribe();
         let state = *network.borrow_and_update();
-        if state.paused {
+        if state.paused && !self.observed.borrow().closed {
             return Err(MultipathError::NetworkChanged);
         }
         if self.observed.borrow().resumed != state.change {
             let mut observed = self.observed.clone();
             tokio::select! {
                 biased;
-                _ = network.changed() => return Err(MultipathError::NetworkChanged),
+                // A fenced driver is still alive. Let it return the exact
+                // outcome, including whether a fresh connection is allowed.
                 ready = observed.wait_for(|s| s.closed || s.resumed == state.change) => {
-                    if !matches!(ready, Ok(status) if !status.closed) {
-                        return Err(MultipathError::CoordinatorStopped);
-                    }
+                    ready.map_err(|_| MultipathError::CoordinatorStopped)?;
                 }
+                _ = network.changed() => return Err(MultipathError::NetworkChanged),
             }
         }
         let (tx, rx) = oneshot::channel();
@@ -723,7 +723,9 @@ impl ClientMultipathDriver {
                             reply,
                         }) => {
                             if reply.is_closed() { continue; }
-                            let res = if self.network.borrow().paused || self.awaiting_network() || generation != self.resumed {
+                            let res = if let Some(need) = &self.fresh_recovery {
+                                Err(MultipathError::ConnectionFenced(need.clone()))
+                            } else if self.network.borrow().paused || self.awaiting_network() || generation != self.resumed {
                                 Err(MultipathError::NetworkChanged)
                             } else {
                                 self.handle_open_route(route, promote_on_ready, allow_consuming_spare, punch)
@@ -1031,10 +1033,6 @@ impl ClientMultipathDriver {
         allow_consuming_spare: bool,
         punch: Option<PendingPunch>,
     ) -> Result<(RouteId, PathId), MultipathError> {
-        if let Some(ref need) = self.fresh_recovery {
-            return Err(MultipathError::ConnectionFenced(need.clone()));
-        }
-
         if let Some(StaleRelayGeneration {
             association_id,
             offered,
@@ -2302,11 +2300,7 @@ impl ClientMultipathDriver {
         // A relay can answer its challenge before our switch reaches the
         // peer. Its answer establishes only that the backup is ready.
         let local_switch = reason == PromotionReason::SwitchBackRevalidated
-            || (owner.is_direct()
-                && matches!(
-                    reason,
-                    PromotionReason::ExplicitSwitch | PromotionReason::EmergencyReplacement
-                ));
+            || (owner.is_direct() && reason != PromotionReason::PeerStatusCoordination);
         self.local_switch_pending_since =
             (local_switch && old_primary.is_some_and(|old| old != target_id)).then_some(now);
         self.promotions += 1;

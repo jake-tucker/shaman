@@ -1009,6 +1009,34 @@ async fn a_new_route_waits_for_resume_and_cannot_outlive_its_network() {
 }
 
 #[tokio::test]
+async fn peer_removal_fences_a_route_waiting_for_network_resume() {
+    let relay = RouteOwner::Relay {
+        association_id: 89,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    rig.client_coord.update_network(true, Some(1));
+    let pending = rig
+        .client_coord
+        .open_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)));
+    tokio::pin!(pending);
+    assert!(
+        timeout(Duration::from_millis(30), &mut pending)
+            .await
+            .is_err()
+    );
+    rig.client_coord
+        .apply_policy_cut(PolicyCut::PeerRemoved)
+        .await
+        .unwrap();
+    let result = timeout(Duration::from_millis(250), pending).await.unwrap();
+    assert!(
+        matches!(&result, Err(MultipathError::ConnectionFenced(need)) if !need.retry_fresh_connection_permitted),
+        "expected terminal peer-removal outcome, got {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn suspect_relay_gets_a_fresh_challenge_after_direct_failover() {
     let relay = RouteOwner::Relay {
         association_id: 88,
@@ -1054,6 +1082,9 @@ async fn suspect_relay_gets_a_fresh_challenge_after_direct_failover() {
         .cancel_probe()
         .unwrap();
     let before = challenges();
+    // The demoted relay can answer before the server learns which
+    // direct path took over. Its previous status is now stale.
+    rig.router.set_gates(1, Gate::Hold, Gate::Open);
     wait_async_until(Duration::from_millis(400), || async {
         rig.client_coord.snapshot().await.unwrap().active_primary == Some(standby)
     })
@@ -1066,6 +1097,12 @@ async fn suspect_relay_gets_a_fresh_challenge_after_direct_failover() {
         observed.borrow().validated_backups == [(rig.initial_route_id, relay)]
     })
     .await;
+    rig.router.release_held(1).await;
+    wait_async_until(Duration::from_millis(300), || async {
+        rig.server_coord.snapshot().await.unwrap().active_primary == Some(standby)
+    })
+    .await;
+    assert_eq!(rig.client_coord.snapshot().await.unwrap().promotions, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
