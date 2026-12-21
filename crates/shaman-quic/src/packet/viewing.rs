@@ -146,11 +146,11 @@ pub(crate) async fn follow_viewing(
                 if current.as_ref().is_none_or(|d| d.foreground) {
                     let recovery_demand = demand.clone();
                     let recover = async {
-                        paths.handle.wait_for_relay_credit(path.route.owner).await?;
+                        paths.handle.replenish_relay_credit(path.route.owner).await?;
                         let leg = lost.reprove().await.ok()?;
                         path.replace(leg).ok()?;
                         attach_current_report(&paths, &recovery_demand);
-                        if paths.handle.observed.borrow().relay_primary {
+                        if paths.handle.observed.borrow().relay_replaces_primary() {
                             let (id,_) = paths.open_replacement(&path, true).await.ok()?;
                             paths.handle.wait_validated_both_ends(id).await.ok()?;
                         } else {

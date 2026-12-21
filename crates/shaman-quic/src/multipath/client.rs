@@ -147,6 +147,14 @@ pub(crate) struct PacketStatus {
     pub backups: Vec<ObservedBackupPath>,
 }
 
+impl PacketStatus {
+    /// With no primary during a handoff the relay may be the only way
+    /// forward. Its replacement is speculative only while direct is primary.
+    pub(crate) fn relay_replaces_primary(&self) -> bool {
+        self.relay_primary || self.primary_path_id.is_none()
+    }
+}
+
 /// Cloneable control handle for [`ClientMultipathDriver`].
 #[derive(Clone)]
 pub struct ClientMultipathHandle {
@@ -377,9 +385,9 @@ impl ClientMultipathHandle {
     /// Transport EOF makes this exact generation unusable. A primary may
     /// spend the reserve immediately. A standby must get new credit before
     /// consuming its one-shot recovery credential.
-    pub(crate) async fn wait_for_relay_credit(&self, owner: RouteOwner) -> Option<()> {
+    pub(crate) async fn replenish_relay_credit(&self, owner: RouteOwner) -> Option<()> {
         let mut observed = self.observed.clone();
-        let ready = |s: &PacketStatus| s.closed || s.relay_primary || s.standby_credit;
+        let ready = |s: &PacketStatus| s.closed || s.relay_replaces_primary() || s.standby_credit;
         if !ready(&observed.borrow()) {
             self.cmd_tx
                 .send(ClientCommand::ReleaseLostStandby { owner })
@@ -779,6 +787,9 @@ impl ClientMultipathDriver {
                         Some(ClientCommand::ReleaseLostStandby { owner }) => {
                             // Check the exact lease and role here: a promotion
                             // can race the packet pump observing EOF.
+                            if !self.active_owner().is_some_and(|o| o.is_direct()) {
+                                continue;
+                            }
                             if let Some(id) = self.routes.values().find_map(|e| {
                                 (e.meta.owner == owner
                                     && Some(e.meta.path_id) != self.active_primary
