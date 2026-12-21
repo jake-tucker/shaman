@@ -107,14 +107,17 @@ impl DirectH3Carrier {
         packet: Option<crate::packet::PacketPath>,
     ) -> Arc<Self> {
         let (demand, rx) = tokio::sync::watch::channel(None);
-        let (traversal_demand, upgrades) = tokio::sync::watch::channel(None);
+        let (traversal_demand, network_demand) = tokio::sync::watch::channel(None);
         let observation_hook: ObservationHookSlot = Arc::new(std::sync::Mutex::new(None));
         let mut viewing = tokio::task::JoinSet::new();
         if let Some(paths) = conn.paths() {
             let passive_demand = rx.clone();
             let passive_hook = Arc::clone(&observation_hook);
             let mut observed_paths = paths.handle.observed_paths();
-            viewing.spawn(crate::packet::follow_network(paths.clone(), upgrades));
+            viewing.spawn(crate::packet::follow_network(
+                paths.handle.clone(),
+                network_demand,
+            ));
             viewing.spawn(crate::packet::follow_viewing(paths.clone(), rx, packet));
             // Strictly passive observer task: forwards atomic primary/backup
             // observation changes to the loopback connectivity change counter

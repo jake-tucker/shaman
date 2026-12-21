@@ -71,6 +71,7 @@ enum ClientCommand {
         reply: oneshot::Sender<Result<NetworkResume, MultipathError>>,
     },
     OpenRoute {
+        generation: Option<u64>,
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
@@ -128,6 +129,7 @@ pub(crate) struct ObservedBackupPath {
 
 #[derive(Clone, Default)]
 pub(crate) struct PacketStatus {
+    closed: bool,
     resumed: Option<u64>,
     pub relay_primary: bool,
     pub primary_route_id: Option<u64>,
@@ -207,9 +209,29 @@ impl ClientMultipathHandle {
         allow_consuming_spare: bool,
         punch: Option<PunchGuard>,
     ) -> Result<(RouteId, PathId), MultipathError> {
+        // Wait outside the driver so it can process the resume or a
+        // policy cut. A queued request belongs only to this generation.
+        let mut network = self.network.subscribe();
+        let state = *network.borrow_and_update();
+        if state.paused {
+            return Err(MultipathError::NetworkChanged);
+        }
+        if self.observed.borrow().resumed != state.change {
+            let mut observed = self.observed.clone();
+            tokio::select! {
+                biased;
+                _ = network.changed() => return Err(MultipathError::NetworkChanged),
+                ready = observed.wait_for(|s| s.closed || s.resumed == state.change) => {
+                    if !matches!(ready, Ok(status) if !status.closed) {
+                        return Err(MultipathError::CoordinatorStopped);
+                    }
+                }
+            }
+        }
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ClientCommand::OpenRoute {
+                generation: state.change,
                 route,
                 promote_on_ready,
                 allow_consuming_spare,
@@ -449,10 +471,8 @@ struct ClientPathEntry {
     punch: Option<PunchGuard>,
     opened_at: Instant,
     standby_response: Option<Instant>,
-    /// Set when a path is demoted from `Primary` during promotion so it is NOT
-    /// reported as a ready backup until it receives fresh on-path validation
-    /// evidence after demotion (`#1279`).
-    needs_fresh_validation_for_backup: bool,
+    /// A demotion or network change invalidates old on-path evidence.
+    needs_fresh_validation: bool,
     validation_waiters: Vec<oneshot::Sender<Result<PathId, MultipathError>>>,
     revalidation: Option<PendingRevalidation>,
 }
@@ -476,14 +496,20 @@ impl ClientPathEntry {
         self.meta.liveness.organic_doubt_probed || !self.is_validated_permitted_survivor()
     }
 
+    fn can_probe_standby(&self) -> bool {
+        self.is_validated_permitted_survivor()
+            && self.revalidation.is_none()
+            && !self.meta.liveness.probe_waiting_ack
+    }
+
     fn ready_backup(&self) -> bool {
         self.meta.role == PathRole::Standby
             && self.is_healthy_survivor()
-            && !self.needs_fresh_validation_for_backup
+            && !self.needs_fresh_validation
     }
 
     fn accepts_peer_promotion(&self) -> bool {
-        self.is_validated_permitted_survivor() && !self.needs_fresh_validation_for_backup
+        self.is_validated_permitted_survivor() && !self.needs_fresh_validation
     }
 
     fn resolve_validation_waiters(&mut self, result: Result<PathId, MultipathError>) {
@@ -590,7 +616,7 @@ impl ClientMultipathCoordinator {
                 punch: None,
                 opened_at: now,
                 standby_response: None,
-                needs_fresh_validation_for_backup: false,
+                needs_fresh_validation: false,
                 validation_waiters: Vec::new(),
                 revalidation: None,
             },
@@ -659,7 +685,7 @@ impl ClientMultipathDriver {
         let mut confirmed = false;
 
         loop {
-            self.publish_status();
+            self.publish_status(conn_closed);
             if conn_closed {
                 match self.cmd_rx.recv().await {
                     Some(ClientCommand::Snapshot { reply }) => {
@@ -689,15 +715,22 @@ impl ClientMultipathDriver {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(ClientCommand::OpenRoute {
+                            generation,
                             route,
                             promote_on_ready,
                             allow_consuming_spare,
                             punch,
                             reply,
                         }) => {
-                            let res =
-                                self.handle_open_route(route, promote_on_ready, allow_consuming_spare, punch);
-                            let _ = reply.send(res);
+                            if reply.is_closed() { continue; }
+                            let res = if self.network.borrow().paused || self.awaiting_network() || generation != self.resumed {
+                                Err(MultipathError::NetworkChanged)
+                            } else {
+                                self.handle_open_route(route, promote_on_ready, allow_consuming_spare, punch)
+                            };
+                            if let Err(Ok((id, _))) = reply.send(res) {
+                                let _ = self.handle_cancel_validation(id);
+                            }
                         }
                         Some(ClientCommand::WaitValidatedBothEnds { route_id, reply }) => {
                             self.handle_wait_validated(route_id, reply);
@@ -840,7 +873,8 @@ impl ClientMultipathDriver {
         id
     }
 
-    fn publish_status(&self) {
+    fn publish_status(&self, conn_closed: bool) {
+        let closed = conn_closed || self.fresh_recovery.is_some();
         let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
         let (primary_route_id, primary_path_id, primary_last_progress_at) = self
             .active_primary
@@ -863,7 +897,7 @@ impl ClientMultipathDriver {
                     && !e.meta.dead
             })
             .map(|e| {
-                let state = if e.needs_fresh_validation_for_backup
+                let state = if e.needs_fresh_validation
                     && e.meta.permitted
                     && e.meta.liveness.probe_waiting_ack
                 {
@@ -913,12 +947,15 @@ impl ClientMultipathDriver {
                 || old.backups.iter().zip(backups.iter()).any(|(a, b)| {
                     a.route_id != b.route_id || a.owner != b.owner || a.state != b.state
                 });
-            let changed = old.punch_from != punch_from
+            let changed = old.closed != closed
+                || old.resumed != self.resumed
+                || old.punch_from != punch_from
                 || old.relay_primary != relay_primary
                 || old.primary_route_id != primary_route_id
                 || old.backup != backup
                 || backups_changed;
             *old = PacketStatus {
+                closed,
                 resumed: self.resumed,
                 relay_primary,
                 primary_route_id,
@@ -969,7 +1006,7 @@ impl ClientMultipathDriver {
                     || (Some(entry.meta.path_id) == self.active_primary
                         && !entry.primary_in_doubt())
                     || (entry.is_validated_permitted_survivor()
-                        && entry.needs_fresh_validation_for_backup
+                        && entry.needs_fresh_validation
                         && entry.meta.liveness.probe_waiting_ack)
             })
     }
@@ -1010,10 +1047,9 @@ impl ClientMultipathDriver {
                 minimum,
             });
         }
-        if self.network.borrow().paused
-            || punch.as_ref().is_some_and(|guard| {
-                !(guard.live)() || !self.has_any_validated_permitted_survivor()
-            })
+        if punch
+            .as_ref()
+            .is_some_and(|guard| !(guard.live)() || !self.has_any_validated_permitted_survivor())
             || !self.policy.is_permitted(route.owner)
         {
             return Err(MultipathError::PolicyDenied(route.owner));
@@ -1097,7 +1133,7 @@ impl ClientMultipathDriver {
             punch,
             opened_at: now,
             standby_response: None,
-            needs_fresh_validation_for_backup: false,
+            needs_fresh_validation: false,
             validation_waiters: Vec::new(),
             revalidation: None,
         };
@@ -1209,7 +1245,7 @@ impl ClientMultipathDriver {
             });
         }
 
-        if self.awaiting_network() || entry.needs_fresh_validation_for_backup {
+        if self.awaiting_network() || entry.needs_fresh_validation {
             return Err(MultipathError::ValidationFailed {
                 path_id,
                 reason: "path needs fresh validation".into(),
@@ -1401,12 +1437,11 @@ impl ClientMultipathDriver {
                 }));
             }
             entry.standby_response = None;
-            entry.needs_fresh_validation_for_backup =
-                Some(entry.meta.path_id) != self.active_primary;
+            entry.needs_fresh_validation = Some(entry.meta.path_id) != self.active_primary;
             entry
                 .meta
                 .liveness
-                .invalidate_proof(entry.needs_fresh_validation_for_backup.then_some(now));
+                .invalidate_proof(entry.needs_fresh_validation.then_some(now));
         }
     }
 
@@ -1440,9 +1475,7 @@ impl ClientMultipathDriver {
             .filter(|e| {
                 Some(e.meta.path_id) != exclude
                     && Some(e.meta.path_id) != self.active_primary
-                    && e.is_validated_permitted_survivor()
-                    && e.revalidation.is_none()
-                    && !e.meta.liveness.probe_waiting_ack
+                    && e.can_probe_standby()
             })
             .map(|e| e.meta.path_id)
             .collect();
@@ -1670,6 +1703,16 @@ impl ClientMultipathDriver {
     }
 
     fn complete_both_ends_validation(&mut self, id: PathId) {
+        if self.awaiting_network()
+            && let Some(entry) = self.routes.get_mut(&id)
+        {
+            // The final event raced the change notification. Do not
+            // transfer a pre-change validation into the new network.
+            entry.meta.remote_validated = false;
+            let route = entry.meta.route_id;
+            let _ = self.handle_cancel_validation(route);
+            return;
+        }
         if let Some(entry) = self.routes.get_mut(&id)
             && let Some(guard) = entry.punch.take()
         {
@@ -1770,7 +1813,7 @@ impl ClientMultipathDriver {
 
         // A woken traversal task must see the new primary before it
         // decides whether another relay upgrade is warranted.
-        self.publish_status();
+        self.publish_status(false);
         if let Some(entry) = self.routes.get_mut(&id) {
             entry.resolve_validation_waiters(Ok(id));
         }
@@ -1955,7 +1998,7 @@ impl ClientMultipathDriver {
             if succeeded {
                 if let Some(entry) = self.routes.get_mut(&pid) {
                     entry.meta.dead = false;
-                    entry.needs_fresh_validation_for_backup = false;
+                    entry.needs_fresh_validation = false;
                     entry.meta.liveness.reset_healthy(now, progress);
                     entry.resolve_revalidation_waiters(Ok(pid));
                 }
@@ -1992,7 +2035,7 @@ impl ClientMultipathDriver {
                 && let Some(entry) = self.routes.get_mut(&pid)
             {
                 if p.on_path_responses > entry.meta.liveness.last_on_path_responses {
-                    fresh_peer_choice |= entry.needs_fresh_validation_for_backup
+                    fresh_peer_choice |= entry.needs_fresh_validation
                         && entry.meta.remote_status == Some(PathStatus::Available);
                     entry.meta.liveness.last_largest_acked = p.largest_acked_packet;
                     entry.meta.liveness.last_on_path_responses = p.on_path_responses;
@@ -2005,7 +2048,7 @@ impl ClientMultipathDriver {
                     }
                     entry.meta.liveness.probe_waiting_ack = false;
                     entry.meta.liveness.probe_confirmed = true;
-                    entry.needs_fresh_validation_for_backup = false;
+                    entry.needs_fresh_validation = false;
                     if entry.meta.role == PathRole::Suspect {
                         entry.meta.role = PathRole::Standby;
                     }
@@ -2203,14 +2246,19 @@ impl ClientMultipathDriver {
                     };
                 }
                 other_entry.meta.local_status = PathStatus::Backup;
-                if other_entry.meta.role == PathRole::Primary {
+                if Some(other_id) == old_primary {
                     // Primary PINGs expect an ACK. A standby waits for a
                     // PATH_RESPONSE instead, so let it issue its own challenge.
                     other_entry.meta.liveness.probe_waiting_ack = false;
-                    other_entry.meta.role = PathRole::Standby;
+                    if other_entry.meta.role == PathRole::Primary {
+                        other_entry.meta.role = PathRole::Standby;
+                    }
+                    if let Some(path) = self.conn.path(other_id) {
+                        let _ = path.cancel_probe();
+                    }
                     // Require fresh on-path validation before showing the
                     // demoted old primary as a ready backup (`#1279`).
-                    other_entry.needs_fresh_validation_for_backup = true;
+                    other_entry.needs_fresh_validation = true;
                     other_entry.standby_response = None;
                     if let Some(progress) = self.conn.path_progress(other_id) {
                         other_entry.meta.liveness.last_on_path_responses =
@@ -2225,7 +2273,7 @@ impl ClientMultipathDriver {
             entry.meta.role = PathRole::Primary;
             entry.promote_on_ready = false;
             entry.meta.dead = false;
-            entry.needs_fresh_validation_for_backup = false;
+            entry.needs_fresh_validation = false;
             entry
                 .meta
                 .liveness
@@ -2243,12 +2291,10 @@ impl ClientMultipathDriver {
             && !self.network.borrow().paused
             && !self.awaiting_network()
             && let Some(old) = old_primary
-            && self.routes.get(&old).is_some_and(|r| {
-                r.meta.owner.is_relay()
-                    && r.is_validated_permitted_survivor()
-                    && r.revalidation.is_none()
-                    && !r.meta.liveness.probe_waiting_ack
-            })
+            && self
+                .routes
+                .get(&old)
+                .is_some_and(|r| r.meta.owner.is_relay() && r.can_probe_standby())
         {
             self.probe_standby(old, now);
         }

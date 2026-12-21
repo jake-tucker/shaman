@@ -35,38 +35,30 @@ async fn prepare(paths: &ClientPaths, demand: &PacketDemand, relay: String) -> O
 /// Network recovery cannot wait for a relay's single-use proof to finish.
 /// A newer report cancels the lookup without cancelling that proof.
 pub(crate) async fn follow_network(
-    paths: ClientPaths,
+    handle: crate::ClientMultipathHandle,
     mut demand: watch::Receiver<Option<PacketDemand>>,
 ) {
     loop {
         let current = demand.borrow_and_update().clone();
-        if let Some(report) =
-            current.filter(|r| r.foreground && paths.handle.needs_resume(r.network))
-        {
+        if let Some(report) = current.filter(|r| r.foreground && handle.needs_resume(r.network)) {
             let resume = async {
-                let promoted = paths.handle.observed.borrow().relay_primary;
+                let promoted = handle.observed.borrow().relay_primary;
                 let addresses = if promoted {
                     None
                 } else {
                     super::shared::sources::local_addresses().await
                 };
-                let outcome = paths
-                    .handle
-                    .resume_network(report.network, addresses)
-                    .await?;
+                let outcome = handle.resume_network(report.network, addresses).await?;
                 if outcome == crate::NetworkResume::Applied
                     && promoted
                     && report.upgrades
-                    && let Ok(snapshot) = paths.handle.snapshot().await
+                    && let Ok(snapshot) = handle.snapshot().await
                     && let Some(direct) = snapshot
                         .routes
                         .iter()
                         .find(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
                 {
-                    let _ = paths
-                        .handle
-                        .revalidate_and_switch_back(direct.route_id)
-                        .await;
+                    let _ = handle.revalidate_and_switch_back(direct.route_id).await;
                 }
                 Ok::<_, crate::MultipathError>(())
             };

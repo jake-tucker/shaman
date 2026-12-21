@@ -563,11 +563,12 @@ impl ServerMultipathDriver {
                     self.on_tick();
                 }
             }
+            self.reconcile_demoted_paths();
             self.publish_observed_paths();
         }
     }
 
-    fn publish_observed_paths(&mut self) {
+    fn reconcile_demoted_paths(&mut self) {
         // ACKs may have been outstanding at demotion. A fresh on-path
         // response clears that doubt, even after we stop sampling the
         // previous primary. It cannot override a policy cut or retirement.
@@ -584,6 +585,9 @@ impl ServerMultipathDriver {
                 self.demoted_awaiting_revalidation.remove(&pid);
             }
         }
+    }
+
+    fn publish_observed_paths(&self) {
         let primary = self
             .active_primary
             .and_then(|id| self.routes.get(&id))

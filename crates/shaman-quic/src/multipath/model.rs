@@ -444,6 +444,8 @@ pub enum MultipathError {
     MultipathNotNegotiated,
     /// Invalid configuration.
     InvalidConfig(String),
+    /// A different network or a pause superseded an opening request.
+    NetworkChanged,
     /// Route owner is denied by current policy.
     PolicyDenied(RouteOwner),
     /// Offered relay generation is older than an already known generation for the same association.
@@ -485,6 +487,7 @@ impl fmt::Display for MultipathError {
             }
             Self::MultipathNotNegotiated => f.write_str("QUIC multipath was not negotiated"),
             Self::InvalidConfig(msg) => write!(f, "invalid multipath configuration: {msg}"),
+            Self::NetworkChanged => f.write_str("network changed before opening the path"),
             Self::PolicyDenied(owner) => write!(f, "route {owner:?} is denied by policy"),
             Self::StaleRelayGeneration {
                 association_id,

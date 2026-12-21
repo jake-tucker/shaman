@@ -617,6 +617,18 @@ async fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) {
     }
 }
 
+async fn leave_ack_outstanding(connection: &Connection) {
+    connection.path(PathId::ZERO).unwrap().ping().unwrap();
+    wait_until(Duration::from_millis(100), || {
+        connection
+            .path_progress(PathId::ZERO)
+            .unwrap()
+            .has_unacked_ack_eliciting()
+    })
+    .await;
+    sleep(fast_timings().poll_tick * 2).await;
+}
+
 async fn wait_async_until<F, Fut>(limit: Duration, mut pred: F)
 where
     F: FnMut() -> Fut,
@@ -940,6 +952,111 @@ async fn pre_roam_validation_cannot_open_a_replacement_during_a_gap() {
             .validated_backups
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_new_route_waits_for_resume_and_cannot_outlive_its_network() {
+    let relay = RouteOwner::Relay {
+        association_id: 87,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    let original = rig.client_conn.path_ids();
+    let route = RouteDescriptor::from_remote(relay, rig.router.addr(1));
+    for generation in [1, 2] {
+        rig.client_coord.update_network(true, Some(generation));
+        let pending = rig.client_coord.open_replacement(route, true);
+        tokio::pin!(pending);
+        assert!(
+            timeout(Duration::from_millis(30), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(rig.client_conn.path_ids(), original);
+        if generation == 1 {
+            rig.client_coord.update_network(true, Some(2));
+            assert!(
+                timeout(Duration::from_millis(200), pending)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            continue;
+        }
+        rig.client_coord.resume_network(2, None).await.unwrap();
+        let (new_route, new_path) = timeout(Duration::from_millis(250), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        rig.client_coord
+            .wait_validated_both_ends(new_route)
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(new_path)
+        );
+    }
+}
+
+#[tokio::test]
+async fn suspect_relay_gets_a_fresh_challenge_after_direct_failover() {
+    let relay = RouteOwner::Relay {
+        association_id: 88,
+        generation: 1,
+    };
+    let config =
+        fast_config(4).with_timings(fast_timings().with_probe_interval(Duration::from_millis(750)));
+    let rig = LiveH3MultipathRig::start_with_configs(
+        2,
+        config,
+        fast_config(4)
+            .with_timings(fast_timings().with_suspect_silence_timeout(Duration::from_millis(600))),
+        relay,
+        &[(1, RouteOwner::Direct)],
+    )
+    .await;
+    let (_, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(
+            RouteOwner::Direct,
+            rig.router.addr(1),
+        ))
+        .await
+        .unwrap();
+    rig.router.set_gates(0, Gate::Open, Gate::Hold);
+    let challenges = || {
+        rig.client_conn
+            .path_stats(PathId::ZERO)
+            .unwrap()
+            .frame_tx
+            .path_challenge
+    };
+    rig.client_coord
+        .mark_path_doubtful(PathId::ZERO)
+        .await
+        .unwrap();
+    wait_until(Duration::from_millis(100), || rig.router.holds_reply(0)).await;
+    // End the old primary check without an answer. A retransmission
+    // cannot stand in for a challenge issued after demotion.
+    rig.client_conn
+        .path(PathId::ZERO)
+        .unwrap()
+        .cancel_probe()
+        .unwrap();
+    let before = challenges();
+    wait_async_until(Duration::from_millis(400), || async {
+        rig.client_coord.snapshot().await.unwrap().active_primary == Some(standby)
+    })
+    .await;
+    let observed = rig.client_coord.observed_paths();
+    assert!(observed.borrow().validated_backups.is_empty());
+    wait_until(Duration::from_millis(70), || challenges() > before).await;
+    rig.router.release_held(0).await;
+    wait_until(Duration::from_millis(250), || {
+        observed.borrow().validated_backups == [(rig.initial_route_id, relay)]
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2716,21 +2833,7 @@ async fn relay_generation_supersession_on_active_primary_and_no_credit_preservat
         // A single outstanding ACK across a tick is normal even on
         // a working primary. It cannot turn credit pressure into total loss.
         no_credit.router.set_gates(0, Gate::Open, Gate::Hold);
-        no_credit
-            .client_conn
-            .path(PathId::ZERO)
-            .unwrap()
-            .ping()
-            .unwrap();
-        wait_until(Duration::from_millis(100), || {
-            no_credit
-                .client_conn
-                .path_progress(PathId::ZERO)
-                .unwrap()
-                .has_unacked_ack_eliciting()
-        })
-        .await;
-        sleep(fast_timings().poll_tick * 2).await;
+        leave_ack_outstanding(&no_credit.client_conn).await;
         let err = no_credit
             .client_coord
             .open_replacement(
@@ -3375,11 +3478,7 @@ async fn observed_paths_promotes_relay_backup_atomically_across_stream_markers_w
         // Leave ACKs outstanding across a liveness tick. The server can
         // already doubt the old primary when it learns about the handoff.
         rig_a.router.set_gates(0, Gate::Hold, Gate::Open);
-        rig_a.server_conn.path(PathId::ZERO).unwrap().ping().unwrap();
-        wait_until(Duration::from_millis(100), || {
-            rig_a.server_conn.path_progress(PathId::ZERO).unwrap().has_unacked_ack_eliciting()
-        }).await;
-        sleep(fast_timings().poll_tick * 2).await;
+        leave_ack_outstanding(&rig_a.server_conn).await;
         rig_a.read_next_revisions(2, Duration::from_secs(2)).await;
         rig_b.read_next_revisions(2, Duration::from_secs(2)).await;
 
