@@ -624,6 +624,8 @@ impl Driver {
                                 udp.grant(grant, 3 * self.udp.interval);
                             }
                             R::Pong { id } => {
+                                #[cfg(feature = "test-support")]
+                                udp.observe_pong(id);
                                 if return_path.pong(id) {
                                     negotiating = false;
                                     udp.acknowledge();

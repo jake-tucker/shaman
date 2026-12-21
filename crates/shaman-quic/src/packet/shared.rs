@@ -3,6 +3,7 @@
 pub mod probes;
 pub(super) mod sources;
 use super::*;
+use shaman_pairing::network_report::UdpSource;
 use shaman_relay_protocol::v3::{Control, udp_envelope};
 use sources::PinnedSource;
 use std::{net::IpAddr, sync::atomic::AtomicU64};
@@ -450,26 +451,15 @@ pub struct RelayPort {
     sources: Vec<PinnedSource>,
     // The driver authenticates a received echo before asking for its
     // source. Never infer the source from the public reflected address.
-    received_on: Option<(IpAddr, Option<u32>)>,
+    received_on: Option<UdpSource>,
     pub(super) observation: Option<Weak<automatic::Observation>>,
 }
 
 impl RelayPort {
-    pub(in crate::packet) fn udp_source(
-        &self,
-        relay: SocketAddr,
-    ) -> shaman_pairing::network_report::UdpSource {
-        let pinned = self.source().filter(|s| s.is_ipv4() == relay.is_ipv4());
-        let (destination, index) = self.received_on.unwrap_or((self.binding.local, None));
-        let local = pinned.map_or(destination, |source| source.ip);
-        shaman_pairing::network_report::UdpSource {
-            socket: self.binding.epoch,
-            local,
-            interface: pinned
-                .and_then(|s| s.interface)
-                .or(self.binding.interface)
-                .or(index),
-        }
+    /// Local socket that received the last datagram. Use only after
+    /// authenticating its echo, before polling the port again.
+    pub fn udp_source(&self) -> Option<UdpSource> {
+        self.received_on
     }
 }
 
@@ -549,19 +539,26 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
                 return Poll::Ready(None);
             };
             let access = self.binding.access.lock().unwrap();
+            let pinned = self
+                .source()
+                .filter(|s| s.is_ipv4() == packet.source.is_ipv4());
             if packet.kind == Kind::Relay
-                && self
-                    .source()
-                    .filter(|s| s.ip.is_ipv4() == packet.source.is_ipv4())
-                    .is_none_or(|s| s.matches_destination(packet.destination))
+                && pinned.is_none_or(|s| s.matches_destination(packet.destination))
                 && access
                     .as_ref()
                     .is_some_and(|a| self.binding.permitted(a, packet.kind, packet.source))
             {
-                self.received_on = Some((
-                    packet.destination.unwrap_or(self.binding.local),
-                    packet.interface,
-                ));
+                self.received_on = Some(UdpSource {
+                    socket: self.binding.epoch,
+                    local: pinned
+                        .map(|s| s.ip)
+                        .or(packet.destination)
+                        .unwrap_or(self.binding.local),
+                    interface: pinned
+                        .and_then(|s| s.interface)
+                        .or(self.binding.interface)
+                        .or(packet.interface),
+                });
                 return Poll::Ready(Some((packet.source, packet.bytes)));
             }
         }
@@ -700,7 +697,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            let source = port.udp_source(addr);
+            assert_eq!(addr, relay);
+            let source = port.udp_source().unwrap();
             assert_eq!(Some(source.local), meta.dst_ip);
             assert_eq!(source.interface, interface);
             assert_eq!(source.socket, owner.binding.epoch);

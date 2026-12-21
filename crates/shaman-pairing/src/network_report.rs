@@ -43,8 +43,33 @@ const PROBE_WINDOW: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Network {
     generation: u64,
+    changed_at: Option<Instant>,
     ipv4: Family,
     ipv6: Family,
+}
+
+#[derive(Clone, Copy)]
+enum IpFamily {
+    V4,
+    V6,
+}
+
+impl From<IpAddr> for IpFamily {
+    fn from(address: IpAddr) -> Self {
+        match address {
+            IpAddr::V4(_) => Self::V4,
+            IpAddr::V6(_) => Self::V6,
+        }
+    }
+}
+
+impl Network {
+    fn family_mut(&mut self, family: IpFamily) -> &mut Family {
+        match family {
+            IpFamily::V4 => &mut self.ipv4,
+            IpFamily::V6 => &mut self.ipv6,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -107,6 +132,7 @@ impl NetworkObservations {
         if generation > network.generation {
             *network = Network {
                 generation,
+                changed_at: Some(Instant::now()),
                 ..Network::default()
             };
         }
@@ -149,15 +175,14 @@ impl NetworkRecorder {
         let mut network = self.observations.0.lock().unwrap();
         let now = Instant::now();
         if self.generation != network.generation
+            // Early checks can be buffered before a carrier receives its
+            // first demand and learns which generation it belongs to.
+            || network.changed_at.is_some_and(|change| check.at < change)
             || now.saturating_duration_since(check.at) >= PROBE_WINDOW
         {
             return;
         }
-        let family = if check.ipv4 {
-            &mut network.ipv4
-        } else {
-            &mut network.ipv6
-        };
+        let family = network.family_mut(check.family);
         let RelayOutcome::Echo { full_size, mapping } = check.outcome else {
             family.last_miss = family.last_miss.max(Some(check.at));
             return;
@@ -194,11 +219,7 @@ impl NetworkRecorder {
         }
         let now = Instant::now();
         let peer = Peer(KEYS.hash_one(peer));
-        let family = if target.is_ipv4() {
-            &mut network.ipv4
-        } else {
-            &mut network.ipv6
-        };
+        let family = network.family_mut(target.into());
         let mut changed = true;
         family.peers.retain(|p| {
             if now.saturating_duration_since(p.at) >= PROBE_WINDOW {
@@ -231,7 +252,7 @@ pub struct RelayChecks {
 }
 
 struct RelayCheck {
-    ipv4: bool,
+    family: IpFamily,
     at: Instant,
     outcome: RelayOutcome,
 }
@@ -275,7 +296,7 @@ impl RelayChecks {
 
     pub fn unanswered(&mut self, relay: SocketAddr) {
         self.record(RelayCheck {
-            ipv4: relay.is_ipv4(),
+            family: relay.ip().into(),
             at: Instant::now(),
             outcome: RelayOutcome::Unanswered,
         });
@@ -303,7 +324,7 @@ impl RelayChecks {
                 at,
             });
         self.record(RelayCheck {
-            ipv4: relay.is_ipv4(),
+            family: relay.ip().into(),
             at,
             outcome: RelayOutcome::Echo { full_size, mapping },
         });
@@ -345,6 +366,22 @@ mod tests {
         assert_eq!(current.direct, Some(DirectProbe::NoReply));
         tokio::time::advance(PROBE_WINDOW - COMPARISON_WINDOW).await;
         assert_eq!(reports.snapshot(peer), NetworkReport::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checks_buffered_before_a_roam_cannot_describe_the_new_network() {
+        let observations = NetworkObservations::default();
+        let peer = Fingerprint::compute(b"client");
+        let mut checks = RelayChecks::default();
+        let relay = "192.0.2.2:443".parse().unwrap();
+        let mapping = "192.0.2.3:456".parse().unwrap();
+        checks.reflected(None, relay, mapping, true);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        observations.network_changed(1);
+        checks.attach(observations.recorder(1));
+        assert_eq!(observations.snapshot(peer), NetworkReport::default());
+        checks.reflected(None, relay, mapping, true);
+        assert!(observations.snapshot(peer).ipv4.full_size);
     }
 
     #[tokio::test(start_paused = true)]

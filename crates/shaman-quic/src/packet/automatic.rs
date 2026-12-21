@@ -154,6 +154,10 @@ pub(super) struct Observation {
 }
 
 impl Observation {
+    fn attach_report(&self, demand: &shaman_pairing::PacketDemand) {
+        self.checks.lock().unwrap().attach(demand.recorder());
+    }
+
     fn restart(&self) -> Arc<Self> {
         self.invalidate();
         Arc::new(Self {
@@ -301,7 +305,7 @@ impl PacketPort for Negotiated {
         }
         if self.routes.upgrade().is_some_and(|routes| !routes.serving) {
             let source = match &self.transport {
-                Some(Transport::Shared(port)) => Some(port.udp_source(relay)),
+                Some(Transport::Shared(port)) => port.udp_source(),
                 _ => None,
             };
             self.observation
@@ -595,12 +599,7 @@ impl ClientPaths {
                 .get()
                 .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.id))
             {
-                entry
-                    .observation
-                    .checks
-                    .lock()
-                    .unwrap()
-                    .attach(demand.recorder());
+                entry.observation.attach_report(demand);
             }
         }
     }
@@ -639,12 +638,7 @@ impl ClientPaths {
             entry.observation.invalidate();
             entry.observation = Arc::default();
             if demand.foreground {
-                entry
-                    .observation
-                    .checks
-                    .lock()
-                    .unwrap()
-                    .attach(demand.recorder());
+                entry.observation.attach_report(demand);
                 self.routes.activate(leg, entry.observation.clone());
             } else {
                 let _ = leg.carrier().request(None);

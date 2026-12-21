@@ -112,33 +112,61 @@ def bridge(a, b, left, right, mtu):
                     sys.stdout.buffer.flush()
 
 
-def report_observations(name, a, relay, alternate, marker):
-    # Use one socket for both approved lab destinations. Output only
-    # verified pairs or an explicit timeout for the local report.
+def read_packet():
+    return frame(int.from_bytes(frame(2), "big"))
+
+
+def write_packet(packet):
+    sys.stdout.buffer.write(len(packet).to_bytes(2, "big") + packet)
+    sys.stdout.buffer.flush()
+
+
+def report_observations(name, a, relay, alternate, mode):
+    # One local socket, two lab destinations. In bridge mode the caller
+    # and the real relay authenticate the opaque datagrams at either end.
+    live = mode == "--reflect"
+    if live:
+        print("ready", flush=True)
     if name == "blocked":
         run("nft insert rule ip lab ingress ip saddr 10.0.1.2 udp sport 4000 drop")
     for reflector in (relay, alternate):
         destination = reflector.getsockname()
-        a.sendto(marker, destination)
-        data, observed = receive(reflector)
-        if name == "blocked":
-            check(data is None, "outbound UDP block")
-            print(f"{destination[0]}:{destination[1]} -")
-            continue
-        check(data == marker, "full-size request")
-        reflector.sendto(data, observed)
-        check(receive(a) == (marker, destination), "full-size echo")
-        print(f"{destination[0]}:{destination[1]} {observed[0]}:{observed[1]}")
+        # The authenticated size check has two round trips. The caller
+        # and relay handle the challenge and proof on the same tuple.
+        for _ in range(2 if live else 1):
+            packet = read_packet() if live else bytes(1232)
+            check(len(packet) == 1232, "full-size request")
+            a.sendto(packet, destination)
+            data, observed = receive(reflector)
+            if name == "blocked":
+                check(data is None, "outbound UDP block")
+                if live:
+                    write_packet(b"")
+                else:
+                    print(f"{destination[0]}:{destination[1]} -")
+                break
+            check(data == packet, "request survived NAT")
+            if live:
+                write_packet(socket.inet_aton(observed[0]) + observed[1].to_bytes(2, "big") + data)
+                data = read_packet()
+            reflector.sendto(data, observed)
+            echo, source = receive(a)
+            check((echo, source) == (data, destination), "full-size echo")
+            if live:
+                write_packet(echo)
+            else:
+                print(f"{destination[0]}:{destination[1]} {observed[0]}:{observed[1]}")
 
 
 def scenario(name, mode=None):
     router = namespace()
     a, control = host(router, 1)
-    if mode != "--report":
+    reporting = mode in ("--report", "--reflect")
+    if not reporting:
         b, _ = host(router, 2)
     relay, listener = host(router, 3)
     alternate = udp("10.0.3.2", 4001)
-    if mode != "--report":
+    if not reporting:
         stranger = udp("10.0.3.2", 4002)
         listener.bind(("10.0.3.2", 5000))
         listener.listen()
@@ -184,9 +212,9 @@ table ip lab {{
         Path("/proc/sys/net/netfilter/nf_conntrack_udp_timeout").write_text("1")
         rules = rules.replace(f"ip daddr {public} udp dport 6001 dnat to 10.0.1.2:4000", "")
     run("nft -f -", rules)
+    if reporting:
+        return report_observations(name, a, relay, alternate, mode)
     marker = bytes(1232)
-    if mode == "--report":
-        return report_observations(name, a, relay, alternate, marker)
     control.settimeout(1)
     listener.settimeout(1)
     control.connect(listener.getsockname())
@@ -264,7 +292,7 @@ table ip lab {{
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("--bridge", "--report"):
+    if len(sys.argv) == 3 and sys.argv[1] in ("--bridge", "--report", "--reflect"):
         scenario(sys.argv[2], sys.argv[1])
         sys.exit()
     for case in ("independent", "filter", "mapping", "mapping-filter", "hairpin-on",

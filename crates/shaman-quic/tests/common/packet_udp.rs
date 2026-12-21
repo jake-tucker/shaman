@@ -14,10 +14,12 @@ struct Traffic {
     miss_echo: AtomicBool,
     missed: tokio::sync::Notify,
     rechecking: tokio::sync::Notify,
+    framed: tokio::sync::Notify,
     reflected: tokio::sync::Notify,
     blackhole: AtomicBool,
     lost_check: tokio::sync::Notify,
     lost_checks: AtomicUsize,
+    unanswered: AtomicUsize,
     rotate: AtomicBool,
     bad_source: AtomicBool,
     fail_first_family: AtomicBool,
@@ -32,11 +34,10 @@ struct Traffic {
 
 impl Traffic {
     async fn wait_for_return_loss(&self) {
-        // Count actual dropped challenges on this binding. The first miss
-        // signals fallback, then allow the ordered hint to reach the relay.
-        for _ in 0..3 {
-            self.blocked.notified().await;
-        }
+        self.blocked.notified().await;
+        timeout(Duration::from_millis(900), self.framed.notified())
+            .await
+            .expect("relay confirms the framed return path");
     }
 
     async fn wait_for_losses(&self, count: usize) {
@@ -96,8 +97,14 @@ impl PacketPort for Observed {
     fn suspend_reflection(&self) {
         self.1.rechecking.notify_one();
     }
+    fn framed_return_confirmed(&self) {
+        self.1.framed.notify_one();
+    }
     fn checked_echo(&self, _: SocketAddr, _: SocketAddr, _: bool) {
         self.1.reflected.notify_one();
+    }
+    fn unanswered(&self, _: SocketAddr) {
+        self.1.unanswered.fetch_add(1, Ordering::Relaxed);
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
         if wire[0] != UDP_DATA && self.1.miss_echo.swap(false, Ordering::Relaxed) {
@@ -317,6 +324,7 @@ async fn idle_loss_stops_checks_and_new_work_wakes_the_same_leg() {
                 .await
                 .is_err()
         );
+        assert_eq!(counts.unanswered.load(Ordering::Relaxed), 1);
         counts.blackhole.store(false, Ordering::Relaxed);
         assert!(right.try_send(b"wake"));
         assert_eq!(left.recv().await.unwrap().as_ref(), b"wake");

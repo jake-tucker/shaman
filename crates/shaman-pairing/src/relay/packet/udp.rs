@@ -18,6 +18,9 @@ pub trait PacketPort: Send + Sync {
     fn poll_before_expiry(&self, _serial: u64) -> bool {
         false
     }
+    /// The relay processed our request to return data over the stream.
+    #[cfg(feature = "test-support")]
+    fn framed_return_confirmed(&self) {}
     fn bind_route(&mut self, route: [u8; 11]) -> bool;
     /// A proven grant supplies the destination. Never infer one from HTTPS.
     fn bind_relay(&mut self, _relay: SocketAddr, route: [u8; 11]) -> bool {
@@ -141,6 +144,7 @@ enum Phase {
     Rechecking {
         deadline: Instant,
         delay: Duration,
+        wrote: bool,
     },
     Cooling,
     Idle,
@@ -181,6 +185,15 @@ impl Path {
     pub(super) fn acknowledge(&mut self) {
         if let Some(ready) = self.ready.take() {
             let _ = ready.send(true);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn observe_pong(&self, id: u64) {
+        if id == PING_PREFER_FRAMED
+            && let Some(port) = &self.port
+        {
+            port.framed_return_confirmed();
         }
     }
 
@@ -343,7 +356,14 @@ impl Path {
         self.phase = Phase::Rechecking {
             deadline: Instant::now() + 8 * interval,
             delay: interval,
+            wrote: false,
         };
+    }
+
+    fn record_miss(&self, wrote: bool) {
+        if wrote && let (Some(port), Some(relay)) = (&self.port, self.relay) {
+            port.unanswered(relay);
+        }
     }
 
     // Give the last working binding the whole round before rebinding. DNS
@@ -378,9 +398,9 @@ impl Path {
 
     pub(super) fn delay(&self, interval: Duration) -> Duration {
         match self.phase {
-            Phase::Rechecking { deadline, delay } => {
-                delay.min(deadline.saturating_duration_since(Instant::now()))
-            }
+            Phase::Rechecking {
+                deadline, delay, ..
+            } => delay.min(deadline.saturating_duration_since(Instant::now())),
             Phase::Cooling => 8 * interval,
             _ => interval,
         }
@@ -423,7 +443,10 @@ impl Path {
                 );
                 self.begin_round(timings.interval);
             }
-            Phase::Rechecking { deadline, .. } if Instant::now() >= deadline => {
+            Phase::Rechecking {
+                deadline, wrote, ..
+            } if Instant::now() >= deadline => {
+                self.record_miss(wrote);
                 if let Some(other) = self
                     .destinations
                     .iter()
@@ -443,9 +466,7 @@ impl Path {
                 sent: INITIAL_CHECKS,
                 wrote,
             } => {
-                if wrote && let (Some(port), Some(relay)) = (&self.port, self.relay) {
-                    port.unanswered(relay);
-                }
+                self.record_miss(wrote);
                 if self.verified_destination.is_none() {
                     if !self.next_destination() {
                         return self.retire(control, queue);
@@ -484,7 +505,8 @@ impl Path {
         }
         let sent =
             control.begin_size_check(addr, self.echo_network, now, |wire| port.send(addr, wire));
-        if let Phase::Discovering { wrote, .. } = &mut self.phase {
+        if let Phase::Discovering { wrote, .. } | Phase::Rechecking { wrote, .. } = &mut self.phase
+        {
             *wrote |= sent == Some(true);
         }
         if self.verified() {
