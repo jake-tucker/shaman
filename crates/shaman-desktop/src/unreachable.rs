@@ -119,7 +119,7 @@ fn banner_reading_for_origin(
             let (summary, detail) = match &action {
                 RecoveryAction::PairAgain => (
                     format!("{name} · Pairing ended"),
-                    Some("Use a fresh invite from this machine.".into()),
+                    Some(format!("Use a fresh invite from {name}.")),
                 ),
                 RecoveryAction::Details {
                     summary,

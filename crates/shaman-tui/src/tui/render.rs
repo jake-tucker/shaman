@@ -10716,6 +10716,9 @@ fn render_unreachable_banner(
         *state.unreachable_banner_area.borrow_mut() = Some(PointableSpan::new(row, start..end));
     }
     let why = match action {
+        shaman_client_model::relays::RecoveryAction::PairAgain => {
+            format!("Pairing ended. Use a fresh invite from {remote} with /pair.")
+        }
         shaman_client_model::relays::RecoveryAction::Details {
             summary,
             explanation,

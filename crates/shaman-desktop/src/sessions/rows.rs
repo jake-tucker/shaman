@@ -819,6 +819,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
     if action != shaman_client_model::relays::RecoveryAction::Retry {
         let label = action.label();
         let why = match &action {
+            shaman_client_model::relays::RecoveryAction::PairAgain => "Pairing ended",
             shaman_client_model::relays::RecoveryAction::Details { summary, .. } => *summary,
             shaman_client_model::relays::RecoveryAction::Relay {
                 remedy: shaman_client_model::relays::RelayRemedy::Review,

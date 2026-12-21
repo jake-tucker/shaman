@@ -56,7 +56,7 @@ pub(crate) enum StripNoticeId {
 /// The at-most-one action a Notice in the strip may offer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NoticeAction {
-    PairAgain(String),
+    PairAgain(Option<String>),
     Offer(uuid::Uuid),
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
@@ -212,9 +212,11 @@ impl NoticeStrip {
                     | NoticeKind::IdentitySoftwareKeyHardwareAvailable,
                 ) => Some(NoticeAction::Identity),
                 (None, NoticeKind::RemoteEnded) => match &notice.identity {
-                    NoticeIdentity::RemoteEnded(_, Some(pin)) => {
-                        Some(NoticeAction::PairAgain(pin.clone()))
-                    }
+                    NoticeIdentity::RemoteEnded(
+                        _,
+                        shaman_client_model::remotes::RemoteLeftReason::RemovedByRemote,
+                        pin,
+                    ) => Some(NoticeAction::PairAgain(pin.clone())),
                     _ => None,
                 },
                 (None, NoticeKind::SettingsDiagnostics) if has_log => Some(NoticeAction::ShowLog),
@@ -345,7 +347,7 @@ impl Window {
         };
         match action {
             NoticeAction::PairAgain(pin) => self.begin_pairing(
-                Some(pin),
+                pin,
                 crate::invite::Opener::Control("notice-strip-action".into()),
                 tx,
             ),

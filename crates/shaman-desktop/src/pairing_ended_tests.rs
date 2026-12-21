@@ -240,6 +240,36 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pai
 }
 
 #[test]
+fn revocation_before_the_listing_still_offers_to_pair_again() {
+    let Opened { mut rt, .. } = Opening::new().open();
+    let _replies = running(&mut rt);
+    let origin = Outlook::Remote("studio".into());
+    rt.update(|w, _| fixtures::turned(w, origin.clone()));
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin,
+            event: ManagedEvent::RemoteFailed {
+                status: RemoteStatus::Revoked,
+                message: "Pairing ended".into(),
+            },
+        },
+    );
+    settle(&mut rt);
+    let action = find(&rt, "notice-strip-action").unwrap();
+    assert_eq!(action.role, "button");
+    assert_eq!(action.label.as_deref(), Some("Pair again"));
+    rt.use_clipboard(&rune::clipboard::memory());
+    press(&mut rt, "notice-strip-action");
+    settle(&mut rt);
+    assert!(find(&rt, "invite-retry").is_some());
+    rt.paste(crate::invite::example());
+    settle(&mut rt);
+    assert!(find(&rt, "invite-pin").is_some());
+    assert!(!rt.state.model.has_retarget_warning());
+}
+
+#[test]
 fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_and_keeps_pairing() {
     for (status, expected) in [
         (
