@@ -1970,6 +1970,9 @@ impl TuiState {
         });
 
         let entries = &self.model.access_reading().entries;
+        if matches!(event, ManagedEvent::Connecting | ManagedEvent::Connected(_)) {
+            self.relay_overlay.interrupt_serving_change();
+        }
         if matches!(event, ManagedEvent::Relays(_) | ManagedEvent::Remotes(_))
             && ((reviewing && entries.review.is_none() && entries.serving_review.is_none())
                 || (waiting && !entries.busy()))
@@ -16531,22 +16534,16 @@ fn lapse_lasts(relays: &[crate::protocol::Relay], address: &str, lapse: uuid::Uu
 /// What choosing whether a Relay is Served through asks of the Client's own
 /// Server, where it asks anything.
 fn serve_through_transition(
-    choice: Option<(
-        RelayRequest,
-        String,
-        bool,
-        shaman_protocol::RelayLoginReview,
-    )>,
+    choice: Option<(RelayRequest, shaman_client_model::relays::ServingReview)>,
 ) -> ApplicationTransition {
-    choice.map_or(
-        ApplicationTransition::Continue,
-        |(request, address, serve_through, review)| ApplicationTransition::SetRelayServeThrough {
-            review,
+    choice.map_or(ApplicationTransition::Continue, |(request, review)| {
+        ApplicationTransition::SetRelayServeThrough {
             request,
-            address,
-            serve_through,
-        },
-    )
+            address: review.address,
+            serve_through: review.on,
+            review: review.listing,
+        }
+    })
 }
 
 fn follow_relay_logins(follows: Vec<RelayLoginFollow>) -> ApplicationTransition {

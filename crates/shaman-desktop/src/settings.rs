@@ -2562,10 +2562,15 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .map(str::to_owned)
             {
                 window.revert_text_draft(&setting_key, tx);
-            } else if let Some((address, on, _)) =
+            } else if let Some(review) =
                 window.model.access_reading().entries.serving_review.clone()
             {
-                window.relay_serving_command(SemanticCommandId::RelayClose, &address, on, tx);
+                window.relay_serving_command(
+                    SemanticCommandId::RelayClose,
+                    &review.address,
+                    review.on,
+                    tx,
+                );
             } else if window.model.hide_relay_login() {
                 tx.focus_when_shown("relay-entry-address", true);
             } else if !window.back_in_access(tx) && !window.step_back_in_settings(tx) {

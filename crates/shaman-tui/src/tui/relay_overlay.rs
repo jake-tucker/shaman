@@ -55,7 +55,7 @@ use crate::protocol::{
     relay_pinned_message,
 };
 
-use shaman_client_model::relays::removal_message;
+use shaman_client_model::relays::{ServingReview, removal_message};
 
 use super::list_window::ListWindow;
 
@@ -384,18 +384,17 @@ impl RelayOverlay {
         &mut self,
         surface: RelaySurface,
         address: &str,
-    ) -> Option<(
-        RelayRequest,
-        String,
-        bool,
-        shaman_protocol::RelayLoginReview,
-    )> {
+    ) -> Option<(RelayRequest, ServingReview)> {
         if self.is_open() {
             return None;
         }
         let review = self.serving_review()?;
         self.asked_by = Some(surface);
-        Some(self.ask_serve_through(address.to_owned(), true, review))
+        Some(self.ask_serve_through(ServingReview {
+            address: address.to_owned(),
+            on: true,
+            listing: review,
+        }))
     }
 
     /// Returns from what stood at the Relay at `address` to wherever it was
@@ -597,6 +596,7 @@ impl RelayOverlay {
             .as_ref()
             .is_some_and(|held| held.instance != listing.instance);
         if replaced {
+            self.interrupt_serving_change();
             self.followers.clear();
             self.log_in_at = None;
             if matches!(
@@ -1124,7 +1124,22 @@ impl RelayOverlay {
         self.state = RelayOverlayState::Removing { request };
         Some((request, address, review))
     }
+    /// A new attachment retires the model ticket, so no answer can end
+    /// this wait. Return to the invoking surface without replaying the edit.
+    pub(super) fn interrupt_serving_change(&mut self) {
+        if let RelayOverlayState::SettingServeThrough { address, .. } = &self.state {
+            let address = address.clone();
+            self.returned(
+                &address,
+                Some(ListNote::failed(
+                    shaman_client_model::relays::CHANGED.into(),
+                )),
+            );
+        }
+    }
+
     pub(super) fn changed_during_review(&mut self) {
+        self.interrupt_serving_change();
         if matches!(
             self.state,
             RelayOverlayState::Listing { .. }
@@ -1174,12 +1189,7 @@ impl RelayOverlay {
     pub(super) fn toggle_serve_through(
         &mut self,
         model: &mut shaman_client_model::client::ClientModel,
-    ) -> Option<(
-        RelayRequest,
-        String,
-        bool,
-        shaman_protocol::RelayLoginReview,
-    )> {
+    ) -> Option<(RelayRequest, ServingReview)> {
         if !matches!(self.state, RelayOverlayState::Listing { .. }) {
             return None;
         }
@@ -1188,12 +1198,12 @@ impl RelayOverlay {
             return None;
         }
         let (address, serve_through) = (relay.address.clone(), !relay.serve_through);
-        let shaman_client_model::relays::Operation::Serve(address, on, review) =
+        let shaman_client_model::relays::Operation::Serve(review) =
             model.review_relay_serving(&address, serve_through)?
         else {
             return None;
         };
-        Some(self.ask_serve_through(address, on, review))
+        Some(self.ask_serve_through(review))
     }
 
     pub(super) fn serving_review(&self) -> Option<shaman_protocol::RelayLoginReview> {
@@ -1204,24 +1214,14 @@ impl RelayOverlay {
         })
     }
 
-    fn ask_serve_through(
-        &mut self,
-        address: String,
-        serve_through: bool,
-        review: shaman_protocol::RelayLoginReview,
-    ) -> (
-        RelayRequest,
-        String,
-        bool,
-        shaman_protocol::RelayLoginReview,
-    ) {
+    fn ask_serve_through(&mut self, review: ServingReview) -> (RelayRequest, ServingReview) {
         let request = self.issue();
         self.state = RelayOverlayState::SettingServeThrough {
             request,
-            address: address.clone(),
-            serve_through,
+            address: review.address.clone(),
+            serve_through: review.on,
         };
-        (request, address, serve_through, review)
+        (request, review)
     }
 
     /// Takes the Relay as the Server stood it once it stored the choice
