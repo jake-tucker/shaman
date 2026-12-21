@@ -216,6 +216,7 @@ pub struct ClientModel {
     pub(crate) update: crate::update::UpdateStanding,
     /// Shared pure Windows WSL2 management and bootstrap flow state, whichever
     /// way the Outlook is turned.
+    pub invite_review: Option<crate::invite::Review>,
     pub(crate) wsl: crate::wsl::WslFlow,
     /// Settings → Integrations, and the standing of Remotes' Forge Hosts.
     pub(crate) integrations: crate::integrations::IntegrationsSettings,
@@ -347,6 +348,7 @@ impl ClientModel {
             intervention_armed_until: None,
             notices: ModelNotices::default(),
             update: crate::update::UpdateStanding::default(),
+            invite_review: None,
             wsl: crate::wsl::WslFlow::default(),
             integrations: crate::integrations::IntegrationsSettings::default(),
             issues: Box::default(),

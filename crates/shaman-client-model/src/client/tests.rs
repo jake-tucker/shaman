@@ -2399,3 +2399,31 @@ fn relay_answers_match_the_request_and_attachment_even_when_an_address_is_reused
     );
     assert_eq!(client.access_reading().entries.notice, "offline");
 }
+
+#[test]
+fn private_pair_argument_in_a_restricted_composer_leaves_the_other_client_and_draft_alone() {
+    use crate::{draft::DraftKey, invite::Review};
+    let mut first = model();
+    let second = model();
+    let ordinary = DraftKey::Landing;
+    let restricted = ordinary.clone().commands();
+    first
+        .drafts_mut()
+        .draft_mut(ordinary.clone())
+        .replace(0..0, "unfinished");
+    let pasted = format!("/pair shaman-v2-private{}", " ".repeat(32768));
+    first
+        .drafts_mut()
+        .draft_mut(restricted.clone())
+        .insert_paste(0..0, &pasted)
+        .unwrap();
+    assert!(first.intercept_invite(restricted.clone()));
+    assert!(matches!(
+        first.invite_review,
+        Some(Review::Error(crate::invite::TOO_LONG))
+    ));
+    assert!(first.drafts().text(&restricted).is_empty());
+    assert_eq!(first.drafts().text(&ordinary), "unfinished");
+    assert!(second.invite_review.is_none());
+    assert!(second.drafts().text(&restricted).is_empty());
+}

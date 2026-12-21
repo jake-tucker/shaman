@@ -117,10 +117,7 @@ enum ConnectOverlayState {
     Inspecting {
         request: ConnectRequest,
     },
-    Confirming {
-        invite: InviteText,
-        preview: InvitePreview,
-    },
+    Confirming,
     Preparing {
         request: ConnectRequest,
         invite: InviteText,
@@ -496,22 +493,9 @@ impl ConnectOverlay {
             .map(LaptopInteractiveSession::owner_id)
     }
 
-    /// Transitions from interactive pairing straight to the ordinary Invite
-    /// preview & confirmation screen once `L` receives a validated Invite.
-    /// Delivery alone grants nothing; the user must still confirm and redeem.
-    pub(super) fn interactive_delivered(
-        &mut self,
-        owner_id: Uuid,
-        invite: InviteText,
-        preview: InvitePreview,
-    ) {
-        if self
-            .interactive()
-            .is_some_and(|session| session.owner_id() == owner_id)
-        {
-            self.state = ConnectOverlayState::Confirming { invite, preview };
-            self.preview_window.scroll_to(0);
-        }
+    pub(super) fn reviewing(&mut self) {
+        self.state = ConnectOverlayState::Confirming;
+        self.preview_window.scroll_to(0);
     }
 
     /// Leaves the interactive pairing screen back to Invite entry, wiping any
@@ -724,7 +708,7 @@ impl ConnectOverlay {
                     ConnectInputMode::InteractiveWaiting
                 }
             }
-            ConnectOverlayState::Confirming { .. } => ConnectInputMode::Confirm,
+            ConnectOverlayState::Confirming => ConnectInputMode::Confirm,
             ConnectOverlayState::Details(draft) => match draft.focus {
                 ConnectFocus::Name => ConnectInputMode::Name,
                 ConnectFocus::Ways => ConnectInputMode::Ways,
@@ -848,7 +832,9 @@ impl ConnectOverlay {
         };
         self.machines.focus_invite();
         if *oversize || invite.0.len() > MAX_INVITE_ENCODED_BYTES {
-            *error = Some("Invite exceeds the 32 KiB size limit".to_owned());
+            invite.0.clear();
+            *oversize = false;
+            *error = Some(shaman_client_model::invite::TOO_LONG.to_owned());
             return None;
         }
         let invite = invite.trim().to_owned();
@@ -861,22 +847,8 @@ impl ConnectOverlay {
         Some((request, InviteText(invite)))
     }
 
-    fn awaits_preview(&self, request: ConnectRequest) -> bool {
+    pub(super) fn awaits_preview(&self, request: ConnectRequest) -> bool {
         matches!(self.state, ConnectOverlayState::Inspecting { request: awaited } if awaited == request)
-    }
-
-    /// Shows what the preview `request` asked for found, where it is the one
-    /// awaited, opening on its head.
-    pub(super) fn show_preview(
-        &mut self,
-        request: ConnectRequest,
-        invite: InviteText,
-        preview: InvitePreview,
-    ) {
-        if self.awaits_preview(request) {
-            self.state = ConnectOverlayState::Confirming { invite, preview };
-            self.preview_window.scroll_to(0);
-        }
     }
 
     pub(super) fn fail_preview(
@@ -917,7 +889,7 @@ impl ConnectOverlay {
 
     fn scrolled(&self) -> Option<&ListWindow> {
         match &self.state {
-            ConnectOverlayState::Confirming { .. } => Some(&self.preview_window),
+            ConnectOverlayState::Confirming => Some(&self.preview_window),
             ConnectOverlayState::Details(_) => Some(&self.refusal_window),
             _ => None,
         }
@@ -935,12 +907,19 @@ impl ConnectOverlay {
     /// without spending the invite or modifying permissions (#1274, #1292).
     pub(super) fn begin_prepare(
         &mut self,
+        review: Option<shaman_client_model::invite::Review>,
     ) -> Option<(ConnectRequest, crate::protocol::PrepareInviteRequest)> {
-        let ConnectOverlayState::Confirming { invite, preview } = &self.state else {
+        let Some(shaman_client_model::invite::Review::Ready {
+            invite,
+            mut preview,
+            name,
+            ..
+        }) = review
+        else {
             return None;
         };
-        let invite = invite.clone();
-        let preview = preview.clone();
+        let invite = invite.into_invite();
+        preview.hostname = name;
         let request = self.issue();
         let prepare = crate::protocol::PrepareInviteRequest {
             invite: invite.clone(),
@@ -973,11 +952,7 @@ impl ConnectOverlay {
             return;
         }
         let initial_share = prepared.initial_local_share;
-        let name = if prepared.hostname.trim().is_empty() {
-            preview.hostname.clone()
-        } else {
-            prepared.hostname.clone()
-        };
+        let name = preview.hostname.clone();
         self.state = ConnectOverlayState::Details(ConnectDraft {
             invite: invite.clone(),
             name,
@@ -1725,13 +1700,6 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn confirmation(&self) -> Option<&InvitePreview> {
-        match &self.state {
-            ConnectOverlayState::Confirming { preview, .. } => Some(preview),
-            _ => None,
-        }
-    }
-
     pub(super) fn details(&self) -> Option<ConnectDetails<'_>> {
         match &self.state {
             ConnectOverlayState::Details(draft) => Some(ConnectDetails {
@@ -1965,6 +1933,10 @@ impl ConnectOverlay {
         &self.ways_window
     }
 
+    pub(super) fn listed_for_review(&self) -> &[Remote] {
+        &self.known_remotes
+    }
+
     pub(super) fn remotes(&self) -> &[Remote] {
         match &self.state {
             ConnectOverlayState::RemotePicker { .. } => &self.known_remotes,
@@ -2089,12 +2061,11 @@ fn push_bounded_invite(dest: &mut String, oversize: &mut bool, text: &str) {
     if *oversize {
         return;
     }
-    for character in text.chars() {
-        if dest.len() + character.len_utf8() > MAX_INVITE_ENCODED_BYTES {
-            *oversize = true;
-            break;
-        }
-        dest.push(character);
+    if dest.len().saturating_add(text.len()) > MAX_INVITE_ENCODED_BYTES {
+        dest.clear();
+        *oversize = true;
+    } else {
+        dest.push_str(text);
     }
 }
 
@@ -2116,7 +2087,7 @@ mod tests {
         overlay.insert("é");
         assert!(overlay.begin_preview().is_none());
         let (_, error) = overlay.invite_entry().unwrap();
-        assert_eq!(error, Some("Invite exceeds the 32 KiB size limit"));
+        assert_eq!(error, Some(shaman_client_model::invite::TOO_LONG));
 
         // 32,766 ASCII bytes + 3-byte UTF-8 char ('€') = 32,769 > 32,768.
         let mut overlay = ConnectOverlay::default();
@@ -2130,7 +2101,7 @@ mod tests {
         overlay.insert("€");
         assert!(overlay.begin_preview().is_none());
         let (_, error) = overlay.invite_entry().unwrap();
-        assert_eq!(error, Some("Invite exceeds the 32 KiB size limit"));
+        assert_eq!(error, Some(shaman_client_model::invite::TOO_LONG));
 
         // 32,766 ASCII bytes + 2-byte UTF-8 char ('é') = exact 32,768 fits.
         let mut overlay = ConnectOverlay::default();

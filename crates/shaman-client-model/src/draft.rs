@@ -633,6 +633,11 @@ impl Draft {
         self.highest_paste_number = 0;
     }
 
+    pub(crate) fn clear_private(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.text);
+        self.clear();
+    }
+
     /// Spends the draft as the Prompt it becomes: under the identity of the
     /// Prompt it is a retry of while it still reads as that one, and a new
     /// one otherwise.

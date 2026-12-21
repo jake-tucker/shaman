@@ -1001,6 +1001,9 @@ pub(super) fn command_for_connect_overlay_event(
         | (ConnectInputMode::Confirm, KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectScrollDown),
         ),
+        (ConnectInputMode::Confirm, KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectRestoreOrder),
+        ),
         (ConnectInputMode::Confirm, KeyCode::Char('y'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectCopyFingerprint),
         ),
@@ -1147,7 +1150,10 @@ pub(super) fn command_for_connect_overlay_event(
             KeyModifiers::CONTROL,
         ) => Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectNext)),
         (
-            ConnectInputMode::Name | ConnectInputMode::Ways | ConnectInputMode::PairBack,
+            ConnectInputMode::Confirm
+            | ConnectInputMode::Name
+            | ConnectInputMode::Ways
+            | ConnectInputMode::PairBack,
             KeyCode::Tab,
             KeyModifiers::NONE,
         ) => Some(CommandId::InvokeSemantic(
@@ -1156,16 +1162,20 @@ pub(super) fn command_for_connect_overlay_event(
         // Reordering reaches the marked way from the name field too: the
         // reader who opened the screen to fix the priority order should not
         // have to arrive at the list before the keys that reorder it answer.
-        (ConnectInputMode::Name | ConnectInputMode::Ways, KeyCode::Up, KeyModifiers::SHIFT) => {
-            Some(CommandId::InvokeSemantic(
-                SemanticCommandId::ConnectMoveAddressUp,
-            ))
-        }
-        (ConnectInputMode::Name | ConnectInputMode::Ways, KeyCode::Down, KeyModifiers::SHIFT) => {
-            Some(CommandId::InvokeSemantic(
-                SemanticCommandId::ConnectMoveAddressDown,
-            ))
-        }
+        (
+            ConnectInputMode::Confirm | ConnectInputMode::Name | ConnectInputMode::Ways,
+            KeyCode::Up,
+            KeyModifiers::SHIFT,
+        ) => Some(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectMoveAddressUp,
+        )),
+        (
+            ConnectInputMode::Confirm | ConnectInputMode::Name | ConnectInputMode::Ways,
+            KeyCode::Down,
+            KeyModifiers::SHIFT,
+        ) => Some(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectMoveAddressDown,
+        )),
         (
             ConnectInputMode::Ways | ConnectInputMode::PairBack,
             KeyCode::Char('s'),
@@ -1190,12 +1200,18 @@ pub(super) fn command_for_connect_overlay_event(
             KeyModifiers::NONE,
         ) => Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectConfirm)),
         (
-            ConnectInputMode::Invite | ConnectInputMode::InteractiveCode | ConnectInputMode::Name,
+            ConnectInputMode::Confirm
+            | ConnectInputMode::Invite
+            | ConnectInputMode::InteractiveCode
+            | ConnectInputMode::Name,
             KeyCode::Backspace,
             KeyModifiers::NONE,
         ) => Some(CommandId::DeleteConnectTextBackward),
         (
-            ConnectInputMode::Invite | ConnectInputMode::InteractiveCode | ConnectInputMode::Name,
+            ConnectInputMode::Confirm
+            | ConnectInputMode::Invite
+            | ConnectInputMode::InteractiveCode
+            | ConnectInputMode::Name,
             KeyCode::Char(character),
             KeyModifiers::NONE | KeyModifiers::SHIFT,
         ) => Some(CommandId::InsertConnectText(character.to_string())),

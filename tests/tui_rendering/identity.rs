@@ -984,7 +984,8 @@ fn inline_first_use_step_in_pair_preserves_typed_invite_across_cancellation_and_
     let _ = run_slash_command(&mut application, "/pair");
     type_terminal_text(&mut application, "shaman-v2-TYPEDINVITE");
     assert!(
-        prose(&application).contains("shaman-v2-TYPEDINVITE"),
+        prose(&application).contains("Invite entered")
+            && !prose(&application).contains("shaman-v2-TYPEDINVITE"),
         "invite text is typed in /pair"
     );
 

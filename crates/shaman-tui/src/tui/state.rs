@@ -1719,14 +1719,28 @@ impl TuiState {
         self.sync_composer_completion();
     }
 
-    /// Pastes `text` into the composer with the keys, as a Collapsed Paste
-    /// where it is large and the reader has those on.
+    fn show_invite(&mut self) {
+        self.close_composer_mode();
+        match self.model.invite_review.as_ref() {
+            Some(Review::Ready { .. }) => self.connect_overlay.reviewing(),
+            Some(Review::Error(error)) => {
+                self.connect_overlay.open_invite_entry();
+                self.connect_overlay.fail_invite_entry((*error).into());
+                self.model.invite_review = None;
+            }
+            None => {}
+        }
+    }
     fn paste_into_composer(&mut self, text: &str) {
         self.paste_into_draft(self.composer_key(), text);
     }
 
     /// Pastes `text` into `draft` as a bracketed paste into it would.
     fn paste_into_draft(&mut self, draft: DraftKey, text: &str) {
+        if self.model.review_paste(draft.clone(), text) {
+            self.show_invite();
+            return;
+        }
         let collapse = self.model.settings().composer.collapse_pastes;
         let scope = self.model.reference_scope();
         self.edit_draft_without_completion(draft, |composers, key| {
@@ -2758,6 +2772,7 @@ impl TuiState {
                 self.identity_step = Default::default();
                 self.identity_step_notice = None;
                 self.serve_overlay.disconnect();
+                self.model.invite_review = None;
                 self.connect_overlay.close();
                 self.relay_overlay = Default::default();
                 self.remote_connectivity.clear();
@@ -6876,9 +6891,19 @@ impl Application {
                         preview,
                         ..
                     } => {
-                        self.state
+                        if self
+                            .state
                             .connect_overlay
-                            .interactive_delivered(owner_id, invite, preview);
+                            .interactive()
+                            .is_some_and(|session| session.owner_id() == owner_id)
+                        {
+                            self.state.model.review_with_listing(
+                                invite,
+                                preview,
+                                self.state.connect_overlay.listed_for_review(),
+                            );
+                            self.state.connect_overlay.reviewing();
+                        }
                     }
                     other => {
                         let now = self.state.interactive_now();
@@ -6912,9 +6937,14 @@ impl Application {
                 invite,
                 preview,
             } => {
-                self.state
-                    .connect_overlay
-                    .show_preview(request, invite, preview);
+                if self.state.connect_overlay.awaits_preview(request) {
+                    self.state.model.review_with_listing(
+                        invite,
+                        preview,
+                        self.state.connect_overlay.listed_for_review(),
+                    );
+                    self.state.connect_overlay.reviewing();
+                }
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InvitePreviewFailed {
@@ -7673,11 +7703,19 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             CommandId::InsertConnectText(text) => {
-                self.state.connect_overlay.insert(&text);
+                if let Some(Review::Ready { name, .. }) = &mut self.state.model.invite_review {
+                    name.extend(text.chars().filter(|c| !c.is_control()));
+                } else {
+                    self.state.connect_overlay.insert(&text);
+                }
                 Ok(ApplicationTransition::Continue)
             }
             CommandId::DeleteConnectTextBackward => {
-                self.state.connect_overlay.delete_backward();
+                if let Some(Review::Ready { name, .. }) = &mut self.state.model.invite_review {
+                    name.pop();
+                } else {
+                    self.state.connect_overlay.delete_backward();
+                }
                 Ok(ApplicationTransition::Continue)
             }
             CommandId::InsertServeInteractiveText(text) => {
@@ -8155,7 +8193,7 @@ impl Application {
             IdentityUse::PrepareInvite => self
                 .state
                 .connect_overlay
-                .begin_prepare()
+                .begin_prepare(self.state.model.invite_review.take())
                 .map_or(ApplicationTransition::Continue, |(request, prepare)| {
                     ApplicationTransition::PrepareInvite { request, prepare }
                 }),
@@ -10435,6 +10473,10 @@ impl Application {
     }
 
     fn submit_prompt(&mut self, delivery: PromptDelivery) -> ApplicationTransition {
+        if self.state.model.intercept_invite(self.state.composer_key()) {
+            self.state.show_invite();
+            return ApplicationTransition::Continue;
+        }
         // With nothing written, a Session is asked the words of what it
         // begins from, which its reader must have been shown.
         if self.state.landing_asks_unseen_words() {
@@ -12289,7 +12331,10 @@ impl Application {
                     }
                     return Ok(ApplicationTransition::Continue);
                 }
-                if self.state.connect_overlay.confirmation().is_some() {
+                if self.state.model.invite_review.is_some() {
+                    if self.state.model.invite_name_error().is_some() {
+                        return Ok(ApplicationTransition::Continue);
+                    }
                     return Ok(if self.state.needs_first_use_identity() {
                         self.setup_identity(RequestingOverlay::Pair, IdentityUse::PrepareInvite)
                     } else {
@@ -12335,7 +12380,14 @@ impl Application {
                     }))
             }
             SemanticCommandId::ConnectFocusNext => {
-                self.state.connect_overlay.focus_next();
+                if let Some(Review::Ready {
+                    preview, selected, ..
+                }) = &mut self.state.model.invite_review
+                {
+                    *selected = (*selected + 1) % preview.ways.len().max(1);
+                } else {
+                    self.state.connect_overlay.focus_next();
+                }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectPrevious => {
@@ -12361,12 +12413,26 @@ impl Application {
                     catalog_origins,
                 })
             }
+            SemanticCommandId::ConnectRestoreOrder => {
+                if let Some(review) = &mut self.state.model.invite_review {
+                    review.restore_order();
+                }
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ConnectMoveAddressUp => {
-                self.state.connect_overlay.move_way_up();
+                if let Some(review) = &mut self.state.model.invite_review {
+                    review.move_selected(-1);
+                } else {
+                    self.state.connect_overlay.move_way_up();
+                }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectMoveAddressDown => {
-                self.state.connect_overlay.move_way_down();
+                if let Some(review) = &mut self.state.model.invite_review {
+                    review.move_selected(1);
+                } else {
+                    self.state.connect_overlay.move_way_down();
+                }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectPairAnother => {
@@ -12478,6 +12544,7 @@ impl Application {
                         }),
                     );
                 }
+                self.state.model.invite_review = None;
                 self.state.connect_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }
@@ -12643,18 +12710,19 @@ impl Application {
                 })
                 .unwrap_or(ApplicationTransition::Continue)),
             SemanticCommandId::ConnectCopyFingerprint => {
-                let text = if let Some(preview) = self.state.connect_overlay.confirmation() {
-                    Some(preview.fingerprint.clone())
-                } else if self.state.connect_remote_details_open {
-                    match self.state.connect_overlay.selected_row() {
-                        Some(super::pair_back::PickerRow::Remote(remote)) => {
-                            Some(remote.fingerprint.clone())
+                let text =
+                    if let Some(Review::Ready { preview, .. }) = &self.state.model.invite_review {
+                        Some(preview.fingerprint.clone())
+                    } else if self.state.connect_remote_details_open {
+                        match self.state.connect_overlay.selected_row() {
+                            Some(super::pair_back::PickerRow::Remote(remote)) => {
+                                Some(remote.fingerprint.clone())
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        None
+                    };
                 Ok(text.map(Into::into).map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::CopyToClipboard,
@@ -16782,3 +16850,5 @@ impl TuiState {
             })
     }
 }
+
+use shaman_client_model::invite::Review;

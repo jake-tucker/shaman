@@ -341,7 +341,10 @@ fn an_invite_pasted_before_the_machines_land_stays_and_the_keys_stay_with_it() {
     );
 
     let rows = shown(&application);
-    assert!(row(&rows, INVITE).contains(INVITE), "{rows:#?}");
+    assert!(
+        rows.join(" ").contains("Invite entered") && !rows.join(" ").contains(INVITE),
+        "{rows:#?}"
+    );
     assert!(
         line_of(&rows, "Paste invite") < line_of(&rows, "workstation"),
         "the field stays where the reader began: {rows:#?}"
@@ -377,7 +380,10 @@ fn an_invite_pasted_with_a_machine_selected_goes_to_the_field_and_enter_inspects
 
     paste(&mut application, INVITE);
     let rows = shown(&application);
-    assert!(row(&rows, INVITE).contains(INVITE), "{rows:#?}");
+    assert!(
+        rows.join(" ").contains("Invite entered") && !rows.join(" ").contains(INVITE),
+        "{rows:#?}"
+    );
     assert!(!shown_text(&application).contains("› "), "{rows:#?}");
     assert!(matches!(
         press(&mut application, KeyCode::Enter),
@@ -392,7 +398,7 @@ fn a_character_typed_with_a_machine_selected_goes_to_the_field() {
     let rows = shown(&application);
     assert!(
         rows.iter()
-            .any(|row| row.trim_matches([' ', '│']) == "shaman"),
+            .any(|row| row.trim_matches([' ', '│']) == "Invite entered"),
         "{rows:#?}"
     );
 }
@@ -753,7 +759,10 @@ fn a_remote_listing_that_fails_late_keeps_an_invite_already_pasted() {
         ))
         .expect("take the failure");
     let text = shown_text(&application);
-    assert!(text.contains(INVITE), "{text}");
+    assert!(
+        text.contains("Invite entered") && !text.contains(INVITE),
+        "{text}"
+    );
     assert!(text.contains("could not list remotes"), "{text}");
 }
 
@@ -775,7 +784,10 @@ fn a_refused_preview_returns_to_the_invite_with_the_machines_beside_it() {
         })
         .expect("take the refusal");
     let rows = shown(&application);
-    assert!(row(&rows, INVITE).contains(INVITE), "{rows:#?}");
+    assert!(
+        rows.join(" ").contains("Invite entered") && !rows.join(" ").contains(INVITE),
+        "{rows:#?}"
+    );
     assert!(
         row(&rows, "the invite has lapsed").contains("lapsed"),
         "{rows:#?}"

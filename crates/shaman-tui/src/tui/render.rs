@@ -761,7 +761,13 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     let area = centered_rect(
         main,
         main.width.saturating_sub(4).min(88),
-        main.height.saturating_sub(2).min(22),
+        main.height
+            .saturating_sub(2)
+            .min(if state.model.invite_review.is_some() {
+                38
+            } else {
+                22
+            }),
     );
     let editor = &state.model.access_reading().editor;
     if let Some(edit) = editor.draft() {
@@ -904,7 +910,10 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         );
         return;
     }
-    if let Some(preview) = overlay.confirmation() {
+    if let Some(shaman_client_model::invite::Review::Ready {
+        preview, selected, ..
+    }) = &state.model.invite_review
+    {
         let content_width = area.width.saturating_sub(2);
         let room = usize::from(area.height.saturating_sub(2)).saturating_sub(1);
         let held = |address: &str| state.relay_overlay.held_state(address);
@@ -926,18 +935,26 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             content_width,
             theme.text.primary,
         ));
+        for line in state.model.review_lines() {
+            body.extend(wrapped_lines(&line, content_width, theme.text.primary));
+        }
+        body.extend(wrapped_lines(
+            "Type to edit name · Tab select way · Shift+↑↓ reorder · Ctrl+R restore",
+            content_width,
+            theme.text.subdued,
+        ));
         // Where the Server will connect, Relays among them, each whole and
         // saying how this Server stands there — and a login it would be
         // asked for first.
         body.push(Line::styled("Reached by", theme.text.subdued));
-        for way in &preview.ways {
+        for (index, way) in preview.ways.iter().enumerate() {
             let standing = match way {
                 Way::Relay(address) => Some(standing(address)),
                 Way::Direct(_) | Way::Hostname { .. } | Way::Wsl { .. } => None,
                 Way::Unknown => None,
             };
             body.extend(way_lines(
-                "",
+                if *selected == index { "› " } else { "" },
                 &way.to_string(),
                 standing,
                 content_width,
@@ -962,7 +979,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         // Nothing an Invite offers is left out before it is trusted: what
         // the box cannot hold scrolls, and says where more of it is.
         let keys = wrapped_lines(
-            "Enter trust · y copy fingerprint · Esc cancel",
+            "Enter verify · y copy fingerprint · Esc cancel",
             content_width,
             theme.text.subdued,
         );
@@ -971,7 +988,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             lines.extend(keys);
         } else {
             let keys = wrapped_lines(
-                "↑↓ scroll · Enter trust · y copy fingerprint · Esc cancel",
+                "↑↓ scroll · Enter verify · y copy fingerprint · Esc cancel",
                 content_width,
                 theme.text.subdued,
             );
@@ -1837,7 +1854,7 @@ fn invite_entry_lines(
     field.push(if invite.is_empty() {
         Line::styled(if on_the_field { "▏" } else { "" }, theme.text.primary)
     } else {
-        Line::styled(invite.to_owned(), theme.text.primary)
+        Line::styled("Invite entered", theme.text.primary)
     });
     if let Some(error) = error {
         field.extend(wrapped_lines(error, width, theme.feedback.error));
