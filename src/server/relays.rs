@@ -147,7 +147,7 @@ async fn set_relay_serve_through(
     };
     match state
         .relays
-        .set_serve_through(&address, request.serve_through)
+        .set_reviewed_serve_through(&address, request.serve_through, request.reviewed)
     {
         Ok(relay) => Json(relay).into_response(),
         Err(failure) => failure_response(failure),

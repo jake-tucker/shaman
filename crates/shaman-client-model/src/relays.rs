@@ -83,6 +83,38 @@ pub fn login_label(row: &Relay) -> Option<&'static str> {
     }
 }
 
+pub fn availability(row: &Relay, serving: bool) -> &'static str {
+    if !row.serve_through {
+        return "Off";
+    }
+    match (serving, row.state) {
+        (false, RelayState::LoginNeeded) => "On after login and when serving starts",
+        (true, RelayState::LoginNeeded) => "On after login",
+        (false, RelayState::Unreachable) => "On when serving starts · Waiting for relay",
+        (true, RelayState::Unreachable) => "On · Waiting for relay",
+        (false, RelayState::LoggedIn) => "On when serving starts",
+        (true, RelayState::LoggedIn) => "On",
+    }
+}
+
+pub fn serving_notice(address: &str, status: &str) -> String {
+    format!("{address} · Serve through · {status}")
+}
+
+pub fn serving_confirmation(address: &str, on: bool) -> String {
+    if on {
+        format!(
+            "Serve through {address}? Paired devices can reach this machine through this relay once serving is on and you’re logged in. Your global serving setting and login stay unchanged."
+        )
+    } else {
+        format!(
+            "Stop serving through {address}? Devices may lose connectivity. Other ways and pairings remain."
+        )
+    }
+}
+
+pub const RESUME_WARNING: &str = "Serving through this relay can resume.";
+
 pub fn login_warning(row: &Relay, serving: bool) -> String {
     let mut message = String::new();
     if let Some(account) = &row.account {
@@ -92,7 +124,8 @@ pub fn login_warning(row: &Relay, serving: bool) -> String {
         );
     }
     if serving && row.serve_through {
-        message.push_str("Serving through this relay can resume. ");
+        message.push_str(RESUME_WARNING);
+        message.push(' ');
     }
     message.push_str(LOGIN_CAUTION);
     message
@@ -127,6 +160,7 @@ pub enum Operation {
         revision: u64,
     },
     Follow(String, Uuid),
+    Serve(String, bool, shaman_protocol::RelayLoginReview),
     Remove(String, RelayReview),
 }
 
@@ -151,6 +185,7 @@ pub enum Outcome {
         refreshed: Option<RelayListing>,
     },
     Added(Result<Box<Relay>, String>, Option<RelayListing>),
+    Served(Result<Box<Relay>, String>, Option<RelayListing>),
     Removed(Result<RelayRemoval, String>),
 }
 
@@ -202,7 +237,7 @@ pub fn confirmation(entry: &Relay, review: &RelayReview) -> String {
     format!(
         "Remove {}? {}. {pending}{affected} Pairings and grants remain. Other ways may work.",
         entry.address,
-        summary(entry)
+        summary(entry, None)
     )
 }
 
@@ -213,7 +248,7 @@ pub fn duplicate(entries: &[Relay], address: &str) -> Option<usize> {
 pub fn usable(entry: &Relay) -> bool {
     shaman_protocol::holdable_relay_address(&entry.address).as_ref() == Some(&entry.address)
 }
-pub fn summary(entry: &Relay) -> String {
+pub fn summary(entry: &Relay, global: Option<bool>) -> String {
     let source = entry.pinned_in.as_deref().unwrap_or("Added locally");
     let account = entry.account.as_ref().map_or_else(
         || "Unknown".into(),
@@ -240,7 +275,9 @@ pub fn summary(entry: &Relay) -> String {
     } else {
         ""
     };
-    let serving = if entry.serve_through { "On" } else { "Off" };
+    let serving = global.map_or(if entry.serve_through { "On" } else { "Off" }, |enabled| {
+        availability(entry, enabled)
+    });
     format!(
         "Source · {source}   Account · {account}   Login · {status}{pending}   Serve through · {serving}"
     )
@@ -257,6 +294,7 @@ struct Pending {
 
 #[derive(Clone, Debug, Default)]
 pub struct Entries {
+    pub serving_review: Option<(String, bool, shaman_protocol::RelayLoginReview)>,
     pub review: Option<(String, RelayReview)>,
     pub notice: String,
     pending: Option<Pending>,
@@ -286,7 +324,7 @@ impl Entries {
         };
     }
     fn changed(&mut self) {
-        if self.review.take().is_some() {
+        if self.review.take().is_some() | self.serving_review.take().is_some() {
             self.notice = CHANGED.into();
         }
     }
@@ -316,7 +354,10 @@ impl AccessFlow {
         if let Some(pending) = &mut entries.pending {
             let present = |address: &str| listing.relays.iter().any(|r| r.address == address);
             let observed = match &pending.operation {
-                Operation::List | Operation::Login { .. } | Operation::Follow(..) => None,
+                Operation::List
+                | Operation::Serve(..)
+                | Operation::Login { .. }
+                | Operation::Follow(..) => None,
                 Operation::Add(address) => Some(present(address)),
                 Operation::Remove(address, _) => Some(!present(address)),
             };
@@ -433,6 +474,29 @@ impl ClientModel {
     pub fn take_added_login(&mut self, address: &str) -> bool {
         self.access_reading.entries.add_login.take().as_deref() == Some(address)
     }
+    pub fn review_relay_serving(&mut self, address: &str, on: bool) -> Option<Operation> {
+        let list = self.access_reading.relays.as_ref()?;
+        let row = list
+            .relays
+            .iter()
+            .find(|r| r.address == address && usable(r))?;
+        if row.serve_through == on {
+            return None;
+        }
+        let target = (address.to_owned(), on, list.login_review());
+        let entries = &mut self.access_reading.entries;
+        entries.review = None;
+        entries.notice.clear();
+        if entries.serving_review.take().as_ref() == Some(&target) {
+            Some(Operation::Serve(target.0, on, target.2))
+        } else {
+            entries.serving_review = Some(target);
+            None
+        }
+    }
+    pub fn cancel_relay_serving(&mut self) -> bool {
+        self.access_reading.entries.serving_review.take().is_some()
+    }
     pub fn cancel_relay_review(&mut self) -> bool {
         self.access_reading.entries.review.take().is_some()
     }
@@ -443,6 +507,7 @@ impl ClientModel {
             .review()
             .with_machines(address, self.remotes().listed());
         let entries = &mut self.access_reading.entries;
+        entries.serving_review = None;
         if row.pinned_in.is_some() {
             entries.review = None;
             return None;
@@ -503,9 +568,12 @@ impl ClientModel {
             entries.queued = Some(Request { ticket, operation });
             return;
         }
-        entries.display = None;
-        entries.browser_failure = None;
+        if !matches!(operation, Operation::Serve(..)) {
+            entries.display = None;
+            entries.browser_failure = None;
+        }
         entries.review = None;
+        entries.serving_review = None;
         entries.notice.clear();
         entries.pending = Some(Pending {
             ticket,
@@ -575,6 +643,45 @@ impl ClientModel {
             return None;
         }
         let caller = pending.caller;
+        if let Outcome::Served(result, refreshed) = answer.outcome {
+            let Operation::Serve(address, on, review) = &pending.operation else {
+                return None;
+            };
+            let (address, on, review) = (address.clone(), *on, *review);
+            entries.pending = None;
+            if let Some(list) = &refreshed {
+                self.relay_listing(list);
+            }
+            let list = self
+                .access_reading
+                .relays
+                .as_ref()
+                .filter(|l| l.instance == review.instance)?;
+            let current = list.relays.iter().find(|r| r.address == address);
+            let known = refreshed
+                .as_ref()
+                .is_some_and(|l| l.instance == review.instance && l.revision >= review.revision)
+                || list.revision > review.revision;
+            let result = match (result, current) {
+                (Ok(row), _) if row.address != address || row.serve_through != on => {
+                    Err(CHANGED.into())
+                }
+                (Ok(row), _) if !known => Ok(row),
+                (Ok(_), Some(row)) if row.serve_through == on => Ok(Box::new(row.clone())),
+                (Err(error), _) => Err(error),
+                _ => Err(CHANGED.into()),
+            };
+            let status = match (&result, current) {
+                (Ok(row), _) => availability(row, self.settings().serving.enabled),
+                (Err(_), _) if !known => "Change unconfirmed. Refresh relays.",
+                (_, Some(row)) => availability(row, self.settings().serving.enabled),
+                (_, None) => "Relay removed. Pairings remain.",
+            };
+            let notice = serving_notice(&address, status);
+            let result = result.map_err(|e| format!("{e} {notice}"));
+            self.access_reading.entries.notice = result.as_ref().err().cloned().unwrap_or(notice);
+            return Some((caller, Outcome::Served(result, refreshed)));
+        }
         let reviewed_revision = match pending.operation {
             Operation::Login { revision, .. } => Some(revision),
             _ => None,
@@ -591,7 +698,7 @@ impl ClientModel {
             return Some((caller, Outcome::Added(Err(CHANGED.into()), None)));
         }
         match &answer.outcome {
-            Outcome::Followed { .. } => unreachable!(),
+            Outcome::Served(..) | Outcome::Followed { .. } => unreachable!(),
             Outcome::Login(reply) => {
                 if let Some(list) = &reply.refreshed {
                     self.relay_listing(list);
@@ -697,6 +804,71 @@ mod tests {
             }],
         };
         (listing, login)
+    }
+
+    #[test]
+    fn lost_preference_reply_uses_fresh_state_and_a_removed_entry_is_not_recreated() {
+        let (mut list, _) = example();
+        let address = list.relays[0].address.clone();
+        let mut client = crate::fixtures::model();
+        client.relay_listing(&list);
+        for on in [true, false] {
+            assert!(client.review_relay_serving(&address, on).is_none());
+            let op = client.review_relay_serving(&address, on).unwrap();
+            client.ask_relay(op, 9);
+            let ticket = client.take_relay_request().unwrap().ticket;
+            list.revision += 1;
+            if on {
+                list.relays[0].serve_through = true;
+            } else {
+                list.relays.clear();
+            }
+            let (caller, _) = client
+                .take_relay_answer(Answer {
+                    ticket,
+                    outcome: Outcome::Served(Err("Lost reply".into()), Some(list.clone())),
+                })
+                .unwrap();
+            assert_eq!(caller, 9);
+            let entries = &client.access_reading().entries;
+            assert!(entries.notice.contains(if on {
+                "On after login"
+            } else {
+                "Relay removed"
+            }));
+            assert!(client.take_relay_request().is_none());
+        }
+    }
+
+    #[test]
+    fn saved_choice_tracks_login_lapse_recovery_and_availability() {
+        let (mut list, _) = example();
+        let row = &mut list.relays[0];
+        for serving in [false, true] {
+            row.serve_through = true;
+            row.state = RelayState::LoggedIn;
+            assert_eq!(
+                availability(row, serving),
+                if serving {
+                    "On"
+                } else {
+                    "On when serving starts"
+                }
+            );
+            row.state = RelayState::LoginNeeded;
+            assert!(availability(row, serving).contains("login"));
+            assert_eq!(
+                availability(row, serving).contains("serving starts"),
+                !serving
+            );
+            assert_eq!(login_warning(row, serving).contains("can resume"), serving);
+            row.state = RelayState::Unreachable;
+            assert!(availability(row, serving).contains("Waiting for relay"));
+            row.state = RelayState::LoggedIn;
+            assert_eq!(availability(row, serving) == "On", serving);
+            row.serve_through = false;
+            assert_eq!(availability(row, serving), "Off");
+        }
     }
 
     #[test]

@@ -612,18 +612,8 @@ impl TuiClient {
             | ApplicationTransition::RetryFirstUseIdentityProbe => {
                 unreachable!("shared identity request")
             }
-            ApplicationTransition::SetRelayServeThrough {
-                request,
-                address,
-                serve_through,
-            } => {
-                spawn_relay_serve_through(
-                    context.access_commands(),
-                    request,
-                    address,
-                    serve_through,
-                    relays(),
-                );
+            ApplicationTransition::SetRelayServeThrough { .. } => {
+                unreachable!("shared relay request")
             }
             ApplicationTransition::BeginConnecting => {
                 spawn_remote_listing(context.access_commands(), pairing());
@@ -1297,30 +1287,6 @@ fn spawn_invite_issuance(
             },
         };
         let _ = results.send(result);
-    });
-}
-
-/// Chooses whether the Client's own Server Serves through a Relay, answering
-/// the Relay as it then stands.
-fn spawn_relay_serve_through(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    serve_through: bool,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands
-            .set_relay_serve_through(&address, serve_through)
-            .await
-        {
-            Ok(relay) => ApplicationEvent::RelayServeThroughSet { request, relay },
-            Err(error) => ApplicationEvent::RelayServeThroughFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
     });
 }
 

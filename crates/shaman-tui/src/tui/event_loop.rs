@@ -635,6 +635,16 @@ impl RunLoop {
                     }
                 }
             }
+            Transition::SetRelayServeThrough {
+                request,
+                address,
+                serve_through,
+                review,
+            } => self.relay_request(
+                request,
+                shaman_client_model::relays::Operation::Serve(address, serve_through, review),
+                asks,
+            ),
             Transition::ListRelays(request) => {
                 self.relay_request(request, shaman_client_model::relays::Operation::List, asks)
             }
@@ -1755,6 +1765,20 @@ impl RunLoop {
                         },
                         Outcome::Added(Err(error), _) => {
                             ApplicationEvent::RelayAdditionFailed { request, error }
+                        }
+                        Outcome::Served(result, refreshed) => {
+                            if let Some(list) = refreshed {
+                                self.application.state.receive_relays(list);
+                            }
+                            match result {
+                                Ok(relay) => ApplicationEvent::RelayServeThroughSet {
+                                    request,
+                                    relay: *relay,
+                                },
+                                Err(error) => {
+                                    ApplicationEvent::RelayServeThroughFailed { request, error }
+                                }
+                            }
                         }
                         Outcome::Removed(result) => {
                             ApplicationEvent::RelayRemoved { request, result }

@@ -137,6 +137,7 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-relay-expired",
         "settings-relay-login",
         "settings-relay-browser-failed",
+        "settings-relay-serving",
         "settings-relay-removal",
         "settings-identity-setup",
         "subagent-remote-management",

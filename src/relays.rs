@@ -422,13 +422,29 @@ impl RelayController {
     /// it is Serving and its Login there stands, it waits at the Relay to be
     /// reached by the Servers paired with it. Nothing changes where the
     /// choice cannot be stored.
+    #[cfg(test)]
     pub(crate) fn set_serve_through(
         &self,
         address: &str,
         serve_through: bool,
     ) -> std::result::Result<Relay, RelayFailure> {
+        self.set_reviewed_serve_through(address, serve_through, None)
+    }
+
+    pub(crate) fn set_reviewed_serve_through(
+        &self,
+        address: &str,
+        serve_through: bool,
+        reviewed: Option<crate::protocol::RelayLoginReview>,
+    ) -> std::result::Result<Relay, RelayFailure> {
         let address = relay_address(address)?;
         let mut relays = self.client.lock();
+        if reviewed.is_some_and(|r| r != self.layer().published.borrow().login_review()) {
+            return Err(RelayFailure::new(
+                SessionErrorCode::InvalidCommand,
+                "Relays changed. Review the entry again.",
+            ));
+        }
         let index = relays
             .iter()
             .position(|held| held.address() == address)
@@ -442,8 +458,7 @@ impl RelayController {
             return Err(RelayFailure::new(
                 SessionErrorCode::RelayServeThroughLimitReached,
                 format!(
-                    "this Server already Serves through {MAX_TOLD_RELAYS} Relays, as many as it \
-                     tells the Servers paired with it of; stop Serving through one of them first"
+                    "This server already serves through {MAX_TOLD_RELAYS} relays. Stop serving through one of them first."
                 ),
             ));
         }
@@ -1483,6 +1498,31 @@ mod tests {
             session.take_ups.len(),
             1,
             "joins are taken up again once those under way have ended"
+        );
+    }
+
+    #[test]
+    fn concurrent_preference_edits_require_fresh_review_and_survive_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let address = unanswered_address();
+        let relays = controller(directory.path());
+        relays.add(&address).unwrap();
+        let review = Some(relays.list().login_review());
+        relays
+            .set_reviewed_serve_through(&address, true, review)
+            .unwrap();
+        assert!(
+            relays
+                .set_reviewed_serve_through(&address, false, review)
+                .is_err()
+        );
+        drop(relays);
+        let restarted = controller(directory.path());
+        assert!(restarted.list().relays[0].serve_through);
+        assert!(
+            restarted
+                .set_reviewed_serve_through(&address, false, review)
+                .is_err()
         );
     }
 

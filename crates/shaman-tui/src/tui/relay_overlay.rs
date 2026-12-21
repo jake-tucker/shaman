@@ -54,7 +54,7 @@ use crate::protocol::{
     Relay, RelayListing, RelayLogin, RelayLoginOutcome, RelayRemoval, RelayState,
     relay_pinned_message,
 };
-pub(super) use crate::relay_said::serve_through_status;
+
 use shaman_client_model::relays::removal_message;
 
 use super::list_window::ListWindow;
@@ -384,12 +384,18 @@ impl RelayOverlay {
         &mut self,
         surface: RelaySurface,
         address: &str,
-    ) -> Option<(RelayRequest, String, bool)> {
+    ) -> Option<(
+        RelayRequest,
+        String,
+        bool,
+        shaman_protocol::RelayLoginReview,
+    )> {
         if self.is_open() {
             return None;
         }
+        let review = self.serving_review()?;
         self.asked_by = Some(surface);
-        Some(self.ask_serve_through(address.to_owned(), true))
+        Some(self.ask_serve_through(address.to_owned(), true, review))
     }
 
     /// Returns from what stood at the Relay at `address` to wherever it was
@@ -1165,7 +1171,15 @@ impl RelayOverlay {
     /// not where it is — as the Server last pictured it — answering the
     /// request that asks. The choice waits on the Server's answer, and the
     /// row says it only once a picture shows it.
-    pub(super) fn toggle_serve_through(&mut self) -> Option<(RelayRequest, String, bool)> {
+    pub(super) fn toggle_serve_through(
+        &mut self,
+        model: &mut shaman_client_model::client::ClientModel,
+    ) -> Option<(
+        RelayRequest,
+        String,
+        bool,
+        shaman_protocol::RelayLoginReview,
+    )> {
         if !matches!(self.state, RelayOverlayState::Listing { .. }) {
             return None;
         }
@@ -1174,21 +1188,40 @@ impl RelayOverlay {
             return None;
         }
         let (address, serve_through) = (relay.address.clone(), !relay.serve_through);
-        Some(self.ask_serve_through(address, serve_through))
+        let shaman_client_model::relays::Operation::Serve(address, on, review) =
+            model.review_relay_serving(&address, serve_through)?
+        else {
+            return None;
+        };
+        Some(self.ask_serve_through(address, on, review))
+    }
+
+    pub(super) fn serving_review(&self) -> Option<shaman_protocol::RelayLoginReview> {
+        let held = self.held.as_ref()?;
+        Some(shaman_protocol::RelayLoginReview {
+            instance: held.instance,
+            revision: held.revision,
+        })
     }
 
     fn ask_serve_through(
         &mut self,
         address: String,
         serve_through: bool,
-    ) -> (RelayRequest, String, bool) {
+        review: shaman_protocol::RelayLoginReview,
+    ) -> (
+        RelayRequest,
+        String,
+        bool,
+        shaman_protocol::RelayLoginReview,
+    ) {
         let request = self.issue();
         self.state = RelayOverlayState::SettingServeThrough {
             request,
             address: address.clone(),
             serve_through,
         };
-        (request, address, serve_through)
+        (request, address, serve_through, review)
     }
 
     /// Takes the Relay as the Server stood it once it stored the choice
@@ -1202,10 +1235,9 @@ impl RelayOverlay {
         serving: bool,
     ) -> RelayRequest {
         if self.awaits_serve_through(request) {
-            let note = ListNote::said(crate::relay_said::serve_through_said(
-                relay,
-                serving,
-                "an invite from /serve",
+            let note = ListNote::said(shaman_client_model::relays::serving_notice(
+                &relay.address,
+                shaman_client_model::relays::availability(relay, serving),
             ));
             return self.returned_on_listing(&relay.address, Some(note));
         }
@@ -1221,9 +1253,7 @@ impl RelayOverlay {
             && *awaited == request
         {
             let address = address.clone();
-            let note = ListNote::failed(format!(
-                "Could not change whether this server serves through {address}: {error}"
-            ));
+            let note = ListNote::failed(error.to_owned());
             self.returned(&address, Some(note));
         }
     }

@@ -3,6 +3,7 @@ use super::{SETTINGS_LIST_KEY, row_key};
 use crate::{run::Ask, window::Window};
 use rune::{El, TextEdit, Tx, col, text};
 use rune_kit::{Button, Kit, TextInput};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::relays::{Answer, Operation, Outcome, confirmation, summary};
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{holdable_relay_address, settings::SettingGroup};
@@ -34,6 +35,32 @@ impl Window {
         self.model
             .take_relay_request()
             .map(|request| Ask::Runtime(RuntimeRequest::RelayEntries(request)))
+    }
+    pub(super) fn relay_serving_command(
+        &mut self,
+        command: SemanticCommandId,
+        address: &str,
+        on: bool,
+        tx: &mut Tx,
+    ) {
+        match command {
+            SemanticCommandId::RelayServeThroughToggle
+                if self.model.access_reading().ready
+                    && !self.model.access_reading().entries.busy() =>
+            {
+                if let Some(operation) = self.model.review_relay_serving(address, on) {
+                    self.ask_relays(operation);
+                    tx.focus_when_shown(format!("relay-serve-{address}"), true);
+                } else {
+                    tx.focus_when_shown(format!("relay-serve-cancel-{address}"), true);
+                }
+            }
+            SemanticCommandId::RelayClose => {
+                self.model.cancel_relay_serving();
+                tx.focus_when_shown(format!("relay-serve-{address}"), true);
+            }
+            _ => {}
+        }
     }
     fn start_relay_login(&mut self, address: &str, renew: bool) {
         if !self.model.access_reading().ready {
@@ -216,14 +243,68 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
                     .color(kit.c.text_base),
             )
             .child(
-                text(summary(entry))
-                    .wrap()
-                    .key(format!("relay-summary-{address}"))
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted),
+                text(summary(
+                    entry,
+                    Some(window.model.settings().serving.enabled),
+                ))
+                .wrap()
+                .key(format!("relay-summary-{address}"))
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
             );
         use shaman_client_model::relays;
         if relays::usable(entry) {
+            let on = !entry.serve_through;
+            let reviewing = entries
+                .serving_review
+                .as_ref()
+                .is_some_and(|(a, _, _)| a == &address);
+            if reviewing {
+                let target = address.clone();
+                row = row
+                    .child(
+                        text(relays::serving_confirmation(&address, on))
+                            .wrap()
+                            .key(format!("relay-serve-warning-{address}"))
+                            .role("alert")
+                            .color(kit.c.text_base),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                w.relay_serving_command(
+                                    SemanticCommandId::RelayClose,
+                                    &target,
+                                    on,
+                                    tx,
+                                )
+                            })
+                            .build(kit)
+                            .key(format!("relay-serve-cancel-{address}")),
+                    );
+            }
+            let target = address.clone();
+            let label = match (reviewing, on) {
+                (false, true) => "Serve through this relay",
+                (false, false) => "Stop serving through this relay",
+                (true, true) => "Confirm serving through this relay",
+                (true, false) => "Confirm stop serving through this relay",
+            };
+            row = row.child(
+                Button::new(label)
+                    .disabled(entries.busy() || !access.ready)
+                    .on_press(move |w: &mut Window, tx: &mut Tx| {
+                        w.relay_serving_command(
+                            SemanticCommandId::RelayServeThroughToggle,
+                            &target,
+                            on,
+                            tx,
+                        )
+                    })
+                    .build(kit)
+                    .key(format!("relay-serve-{address}"))
+                    .label(format!("{label} · {address}")),
+            );
             if let Some(login) = &entry.login
                 && let Some(end) = relays::login_ended(&address, &login.outcome)
                 && end.failed
@@ -248,6 +329,15 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
                     kit,
                 ));
             } else if let Some(label) = relays::login_label(entry) {
+                if window.model.settings().serving.enabled && entry.serve_through {
+                    row = row.child(
+                        text(relays::RESUME_WARNING)
+                            .wrap()
+                            .role("status")
+                            .key(format!("relay-resume-{address}"))
+                            .color(kit.c.text_base),
+                    );
+                }
                 let target = address.clone();
                 row = row.child(
                     Button::new(label)

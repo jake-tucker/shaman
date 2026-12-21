@@ -1946,7 +1946,7 @@ impl TuiState {
     /// again, and a route's attach, cut off with the Server before.
     pub fn apply(&mut self, event: ManagedEvent) -> Applied {
         let entries = &self.model.access_reading().entries;
-        let reviewing = entries.review.is_some();
+        let reviewing = entries.review.is_some() || entries.serving_review.is_some();
         let waiting = entries.busy();
         let moment = self.moment();
         let applied = self.apply_letting_go(ClientEvent::Lifecycle {
@@ -1956,7 +1956,8 @@ impl TuiState {
 
         let entries = &self.model.access_reading().entries;
         if matches!(event, ManagedEvent::Relays(_) | ManagedEvent::Remotes(_))
-            && ((reviewing && entries.review.is_none()) || (waiting && !entries.busy()))
+            && ((reviewing && entries.review.is_none() && entries.serving_review.is_none())
+                || (waiting && !entries.busy()))
         {
             self.relay_overlay.changed_during_review();
         }
@@ -2607,7 +2608,17 @@ impl TuiState {
                 (relay, state)
             })
             .collect::<Vec<_>>();
+        let reviewed = self.relay_overlay.serving_review();
+        let eligible = self.serve_overlay.eligible_relays(&self.relay_overlay);
         let taken = take(&mut self.relay_overlay);
+        if reviewed != self.relay_overlay.serving_review() {
+            self.serve_overlay.forget_frame();
+            self.connect_overlay.offers().forget_frame();
+        }
+        if let Some(before) = eligible {
+            self.serve_overlay
+                .refresh_relay_choices(before, &self.relay_overlay);
+        }
         for (relay, state) in before {
             if state != Some(RelayState::LoggedIn)
                 && self.relay_overlay.held_state(&relay) == Some(RelayState::LoggedIn)
@@ -5433,6 +5444,7 @@ pub enum ApplicationTransition {
     /// `address`, and answer with [`ApplicationEvent::RelayServeThroughSet`]
     /// or [`ApplicationEvent::RelayServeThroughFailed`].
     SetRelayServeThrough {
+        review: shaman_protocol::RelayLoginReview,
         request: RelayRequest,
         address: String,
         serve_through: bool,
@@ -13082,7 +13094,9 @@ impl Application {
                     },
                 )),
             SemanticCommandId::RelayServeThroughToggle => Ok(serve_through_transition(
-                self.state.relay_overlay.toggle_serve_through(),
+                self.state
+                    .relay_overlay
+                    .toggle_serve_through(&mut self.state.model),
             )),
             SemanticCommandId::RelayClose => {
                 self.state.model.hide_relay_login();
@@ -15266,6 +15280,9 @@ impl Application {
         {
             changed |= self.state.serve_overlay.disarm_removal();
         }
+        if !aims(SemanticCommandId::RelayServeThroughToggle) {
+            changed |= self.state.model.cancel_relay_serving();
+        }
         if !aims(SemanticCommandId::RelayRemove) {
             changed |= self.state.model.cancel_relay_review();
             changed |= self.state.relay_overlay.clear_note();
@@ -16474,10 +16491,18 @@ fn lapse_lasts(relays: &[crate::protocol::Relay], address: &str, lapse: uuid::Uu
 
 /// What choosing whether a Relay is Served through asks of the Client's own
 /// Server, where it asks anything.
-fn serve_through_transition(choice: Option<(RelayRequest, String, bool)>) -> ApplicationTransition {
+fn serve_through_transition(
+    choice: Option<(
+        RelayRequest,
+        String,
+        bool,
+        shaman_protocol::RelayLoginReview,
+    )>,
+) -> ApplicationTransition {
     choice.map_or(
         ApplicationTransition::Continue,
-        |(request, address, serve_through)| ApplicationTransition::SetRelayServeThrough {
+        |(request, address, serve_through, review)| ApplicationTransition::SetRelayServeThrough {
+            review,
             request,
             address,
             serve_through,

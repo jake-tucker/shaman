@@ -1507,6 +1507,7 @@ impl Window {
         self.settings.remote_name = TextEdit::new("");
         self.model.hide_relay_login();
         self.model.cancel_relay_review();
+        self.model.cancel_relay_serving();
         if !self.settings.open {
             return;
         }
@@ -1623,6 +1624,7 @@ impl Window {
             self.model.remote_editor().close();
             self.model.hide_relay_login();
             self.model.cancel_relay_review();
+            self.model.cancel_relay_serving();
         }
         self.settings.group = group;
         self.settings.providers.leave_subview();
@@ -2560,6 +2562,10 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .map(str::to_owned)
             {
                 window.revert_text_draft(&setting_key, tx);
+            } else if let Some((address, on, _)) =
+                window.model.access_reading().entries.serving_review.clone()
+            {
+                window.relay_serving_command(SemanticCommandId::RelayClose, &address, on, tx);
             } else if window.model.hide_relay_login() {
                 tx.focus_when_shown("relay-entry-address", true);
             } else if !window.back_in_access(tx) && !window.step_back_in_settings(tx) {

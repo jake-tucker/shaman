@@ -132,6 +132,7 @@ impl Window {
         }
         self.model.remote_editor().close();
         self.model.cancel_relay_review();
+        self.model.cancel_relay_serving();
         self.settings.discard_access_input();
         match destination {
             Destination::Group(group) => self.show_settings_group(group, true, tx),

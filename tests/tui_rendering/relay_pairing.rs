@@ -86,7 +86,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
 
     let shown = rendered_application_rows(&application).join("\n");
     assert!(
-        entry(&shown, COMPANY).contains("Serve through off"),
+        entry(&shown, COMPANY).contains("Serve through · Off"),
         "a relay is served through only once its user chooses to: {shown}"
     );
     assert!(
@@ -97,6 +97,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
         prose(&application)
     );
 
+    review_preference(&mut application);
     let request = serve_through(press(&mut application, KeyCode::Char('s')), COMPANY, true);
     let pending = rendered_application_rows(&application).join("\n");
     assert!(
@@ -114,7 +115,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
         panic!("what the server answered is pictured afresh");
     };
     assert!(
-        prose(&application).contains(&format!("This server serves through {COMPANY}")),
+        prose(&application).contains(&format!("{COMPANY} · Serve through · On")),
         "{}",
         prose(&application)
     );
@@ -126,7 +127,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
     );
     let shown = rendered_application_rows(&application).join("\n");
     assert!(
-        entry(&shown, COMPANY).contains("Logged in as octocat (github) · Serving through"),
+        entry(&shown, COMPANY).contains("Logged in as octocat (github) · Serve through · On"),
         "{shown}"
     );
     assert!(
@@ -140,6 +141,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
     // The choice is the entry's, and stored whether or not the Server is
     // logged in there — though it opens nothing until it is.
     press(&mut application, KeyCode::Down);
+    review_preference(&mut application);
     let request = serve_through(press(&mut application, KeyCode::Char('s')), HOME, true);
     let ApplicationTransition::ListRelays(refresh) =
         chosen(&mut application, request, serving_through(relay(HOME)))
@@ -147,9 +149,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
         panic!("what the server answered is pictured afresh");
     };
     assert!(
-        prose(&application).contains(&format!(
-            "This server serves through {HOME} once it is logged in there"
-        )),
+        prose(&application).contains(&format!("{HOME} · Serve through · On after login")),
         "{}",
         prose(&application)
     );
@@ -164,7 +164,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
     );
     let shown = rendered_application_rows(&application).join("\n");
     assert!(
-        entry(&shown, HOME).contains("Login needed · Serves through once logged in"),
+        entry(&shown, HOME).contains("Login needed · Serve through · On after login"),
         "{shown}"
     );
     assert!(
@@ -176,10 +176,11 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
     );
 
     // Turned off again, from the row as the Server pictures it.
+    review_preference(&mut application);
     let request = serve_through(press(&mut application, KeyCode::Char('s')), HOME, false);
     chosen(&mut application, request, relay(HOME));
     assert!(
-        prose(&application).contains(&format!("This server no longer serves through {HOME}")),
+        prose(&application).contains(&format!("{HOME} · Serve through · Off")),
         "{}",
         prose(&application)
     );
@@ -202,17 +203,16 @@ fn a_serve_through_choice_while_serving_is_off_says_serving_must_be_on_too() {
     );
     let shown = rendered_application_rows(&application).join("\n");
     assert!(
-        entry(&shown, COMPANY).contains("Serves through once serving is on"),
+        entry(&shown, COMPANY).contains("Serve through · On when serving starts"),
         "{shown}"
     );
 
     press(&mut application, KeyCode::Down);
+    review_preference(&mut application);
     let request = serve_through(press(&mut application, KeyCode::Char('s')), HOME, true);
     chosen(&mut application, request, serving_through(logged_in(HOME)));
     assert!(
-        prose(&application).contains(&format!(
-            "This server serves through {HOME} once serving is on; an invite from /serve turns serving on"
-        )),
+        prose(&application).contains(&format!("{HOME} · Serve through · On when serving starts")),
         "{}",
         prose(&application)
     );
@@ -225,6 +225,7 @@ fn the_serve_through_choice_is_only_ever_shown_as_the_server_pictures_it() {
     let listing = open_relays(&mut application);
     list(&mut application, listing, 1, vec![logged_in(COMPANY)]);
 
+    review_preference(&mut application);
     let request = serve_through(press(&mut application, KeyCode::Char('s')), COMPANY, true);
     let ApplicationTransition::ListRelays(_) = chosen(
         &mut application,
@@ -241,7 +242,7 @@ fn the_serve_through_choice_is_only_ever_shown_as_the_server_pictures_it() {
     push(&mut application, 3, vec![logged_in(COMPANY)]);
     let shown = rendered_application_rows(&application).join("\n");
     assert!(
-        !entry(&shown, COMPANY).contains("Serving through"),
+        entry(&shown, COMPANY).contains("Serve through · Off"),
         "nothing the list was answered is written over the server's picture: {shown}"
     );
     assert!(
@@ -259,6 +260,7 @@ fn a_late_serve_through_answer_resolves_nothing_newer() {
     push(&mut application, 1, vec![logged_in(COMPANY)]);
     let listing = open_relays(&mut application);
     list(&mut application, listing, 1, vec![logged_in(COMPANY)]);
+    review_preference(&mut application);
     let earlier = serve_through(press(&mut application, KeyCode::Char('s')), COMPANY, true);
 
     // The reader closes the list and opens it again before the Server
@@ -266,6 +268,7 @@ fn a_late_serve_through_answer_resolves_nothing_newer() {
     press(&mut application, KeyCode::Esc);
     let listing = open_relays(&mut application);
     list(&mut application, listing, 1, vec![logged_in(COMPANY)]);
+    review_preference(&mut application);
     let later = serve_through(press(&mut application, KeyCode::Char('s')), COMPANY, true);
     assert_ne!(earlier, later);
 
@@ -294,12 +297,21 @@ fn a_late_serve_through_answer_resolves_nothing_newer() {
         .expect("take the refusal");
     let shown = prose(&application);
     assert!(
-        shown.contains(&format!(
-            "Could not change whether this server serves through {COMPANY}: the server could not \
-             store its relays"
-        )),
+        shown.contains("the server could not store its relays"),
         "{shown}"
     );
+}
+
+#[test]
+fn another_clients_change_retires_the_confirmation_even_if_the_address_returns() {
+    let mut application = serving_application(true);
+    let listing = open_relays(&mut application);
+    list(&mut application, listing, 1, vec![logged_in(COMPANY)]);
+    review_preference(&mut application);
+    push(&mut application, 2, vec![]);
+    push(&mut application, 3, vec![logged_in(COMPANY)]);
+    assert!(prose(&application).contains("Relays changed"));
+    review_preference(&mut application);
 }
 
 #[test]
@@ -315,6 +327,7 @@ fn the_serve_through_choice_is_a_semantic_command() {
         panic!("opening asks for the relays");
     };
     list(&mut application, listing, 1, vec![logged_in(COMPANY)]);
+    invoke(&mut application, SemanticCommandId::RelayServeThroughToggle);
     serve_through(
         invoke(&mut application, SemanticCommandId::RelayServeThroughToggle),
         COMPANY,
@@ -394,7 +407,7 @@ fn serve_follows_the_relays_as_the_server_pushes_them_while_the_ways_are_chosen(
         vec![serving_through(logged_in(COMPANY))],
     );
     assert!(
-        prose(&application).contains(&format!("[x] Relay {COMPANY}")),
+        prose(&application).contains(&format!("[ ] Relay {COMPANY}")),
         "{}",
         prose(&application)
     );
@@ -498,6 +511,11 @@ fn serve_says_an_invite_has_no_way_to_offer_with_the_listener_off_and_no_relay_s
 
         push(&mut application, 3, vec![serving_through(logged_in(OTHER))]);
         assert!(!prose_at(&application, width).contains(NO_WAY));
+        assert_eq!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::Continue
+        );
+        press(&mut application, KeyCode::Char(' '));
         let (_, issuance) = issuance(press(&mut application, KeyCode::Enter));
         assert_eq!(issuance.ways, vec![Way::Relay(OTHER.to_owned())]);
     }
@@ -2303,13 +2321,13 @@ fn space_on_a_row_not_served_through_turns_it_on_having_said_what_that_does() {
     );
 
     let shown = prose(&application);
-    assert!(shown.contains(&format!("[x] Relay {COMPANY}")), "{shown}");
+    assert!(shown.contains(&format!("[ ] Relay {COMPANY}")), "{shown}");
     assert!(
         !shown.contains(REACHABLE),
         "a relay served through is no longer offered that: {shown}"
     );
     let (_, asked) = issuance(press(&mut application, KeyCode::Enter));
-    assert_eq!(asked.ways, vec![direct(), Way::Relay(COMPANY.to_owned())]);
+    assert_eq!(asked.ways, vec![direct()]);
 }
 
 #[test]
@@ -2378,7 +2396,7 @@ fn a_relay_needing_both_serves_through_only_on_the_second_press() {
         vec![serving_through(logged_in(COMPANY))],
     );
     assert!(
-        prose(&application).contains(&format!("[x] Relay {COMPANY}")),
+        prose(&application).contains(&format!("[ ] Relay {COMPANY}")),
         "{}",
         prose(&application)
     );
@@ -2513,10 +2531,10 @@ fn putting_a_relay_right_leaves_every_other_choice_as_the_reader_made_it() {
         "{shown}"
     );
     assert!(shown.contains(&format!("[ ] Relay {COMPANY}")), "{shown}");
-    assert!(shown.contains(&format!("[x] Relay {HOME}")), "{shown}");
+    assert!(shown.contains(&format!("[ ] Relay {HOME}")), "{shown}");
     press(&mut application, KeyCode::Char(' '));
     assert!(
-        prose(&application).contains(&format!("[ ] Relay {HOME}")),
+        prose(&application).contains(&format!("[x] Relay {HOME}")),
         "Space now toggles the row the keys stayed on: {}",
         prose(&application)
     );
@@ -2524,7 +2542,7 @@ fn putting_a_relay_right_leaves_every_other_choice_as_the_reader_made_it() {
 
 /// The same for the Serve-through key.
 #[test]
-fn a_relay_served_through_from_its_row_is_ticked_even_where_the_reader_had_left_it_out() {
+fn a_relay_served_through_from_its_row_stays_unchecked_when_the_reader_left_it_out() {
     let mut application = serve_on(vec![serving_through(logged_in(COMPANY))]);
     press(&mut application, KeyCode::Char(' '));
     push(&mut application, 2, vec![logged_in(COMPANY)]);
@@ -2542,7 +2560,7 @@ fn a_relay_served_through_from_its_row_is_ticked_even_where_the_reader_had_left_
         vec![serving_through(logged_in(COMPANY))],
     );
     assert!(
-        prose(&application).contains(&format!("[x] Relay {COMPANY}")),
+        prose(&application).contains(&format!("[ ] Relay {COMPANY}")),
         "{}",
         prose(&application)
     );
@@ -2614,7 +2632,7 @@ fn nothing_can_be_issued_on_a_picture_from_before_the_relay_was_put_right() {
         vec![serving_through(logged_in(COMPANY))],
     );
     let (_, asked) = issuance(press(&mut application, KeyCode::Enter));
-    assert_eq!(asked.ways, vec![direct(), Way::Relay(COMPANY.to_owned())]);
+    assert_eq!(asked.ways, vec![direct()]);
 }
 
 /// A listing superseded while the picker waits lands nowhere, as any does, so
@@ -2656,7 +2674,7 @@ fn a_listing_superseded_while_the_picker_waits_does_not_end_the_wait() {
         vec![logged_in(HOME), serving_through(logged_in(COMPANY))],
     );
     assert!(
-        prose(&application).contains(&format!("[x] Relay {COMPANY}")),
+        prose(&application).contains(&format!("[ ] Relay {COMPANY}")),
         "{}",
         prose(&application)
     );
@@ -2689,7 +2707,7 @@ fn a_picture_that_cannot_be_asked_for_returns_to_the_picker_saying_why() {
         2,
         vec![serving_through(logged_in(COMPANY))],
     );
-    assert!(prose(&application).contains(&format!("[x] Relay {COMPANY}")));
+    assert!(prose(&application).contains(&format!("[ ] Relay {COMPANY}")));
 }
 
 #[test]
@@ -2709,7 +2727,7 @@ fn esc_while_waiting_on_a_picture_steps_back_to_the_picker_as_it_stands() {
         2,
         vec![serving_through(logged_in(COMPANY))],
     );
-    assert!(prose(&application).contains(&format!("[x] Relay {COMPANY}")));
+    assert!(prose(&application).contains(&format!("[ ] Relay {COMPANY}")));
 }
 
 #[test]
@@ -3200,6 +3218,17 @@ fn a_row_with_nothing_it_must_say_first_is_never_too_small_for_its_key() {
 /// The key answers the frame the reader last saw, not one yet to be drawn:
 /// keys that join one frame cannot Serve through a row none has shown.
 #[test]
+fn replacement_at_the_same_address_requires_another_frame_before_enabling() {
+    let mut application = serve_on(vec![logged_in(COMPANY)]);
+    assert!(prose(&application).contains(REACHABLE));
+    push(&mut application, 3, vec![logged_in(COMPANY)]);
+    assert_eq!(
+        press_with_no_frame(&mut application, KeyCode::Char(' ')),
+        ApplicationTransition::Continue
+    );
+}
+
+#[test]
 fn space_joining_the_key_that_moved_to_a_row_serves_through_nothing_until_a_frame_shows_it() {
     let mut application = serve_on(vec![logged_in(HOME), logged_in(COMPANY)]);
     rendered_application_rows(&application);
@@ -3272,12 +3301,18 @@ fn a_refusal_of_a_relay_since_gone_gives_way_to_the_next_key() {
         })
         .expect("take the refusal");
     let shown = prose(&application);
-    assert!(shown.contains("Could not change"), "{shown}");
+    assert!(
+        shown.contains("the relay is not one this server holds"),
+        "{shown}"
+    );
     assert!(shown.contains(NO_RELAY), "{shown}");
 
     press(&mut application, KeyCode::Down);
     let shown = prose(&application);
-    assert!(!shown.contains("Could not change"), "{shown}");
+    assert!(
+        !shown.contains("the relay is not one this server holds"),
+        "{shown}"
+    );
     assert!(shown.contains(NO_RELAY), "{shown}");
 }
 
@@ -3612,6 +3647,14 @@ fn list(application: &mut Application, request: RelayRequest, revision: u64, rel
         .expect("list the relays");
 }
 
+fn review_preference(application: &mut Application) {
+    assert_eq!(
+        press(application, KeyCode::Char('s')),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(application).contains("s confirm"));
+}
+
 /// The Serve-through choice `transition` asks for, at the Relay at
 /// `address`.
 fn serve_through(transition: ApplicationTransition, address: &str, on: bool) -> RelayRequest {
@@ -3620,6 +3663,7 @@ fn serve_through(transition: ApplicationTransition, address: &str, on: bool) -> 
             request,
             address: asked,
             serve_through,
+            ..
         } if asked == address && serve_through == on => request,
         other => panic!("expected serve through {address} set to {on}, got {other:?}"),
     }
