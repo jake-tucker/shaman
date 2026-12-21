@@ -658,6 +658,15 @@ impl RunLoop {
                 ),
                 asks,
             ),
+            Transition::BeginPairing(request) => {
+                asks.push(Ask::Own(TuiRequest::Transition(
+                    Transition::BeginConnecting,
+                )));
+                asks.push(Ask::Runtime(RuntimeRequest::Discover(request)));
+            }
+            Transition::FindMachines(request) => {
+                asks.push(Ask::Runtime(RuntimeRequest::Discover(request)))
+            }
             Transition::ListRelays(request) => {
                 self.relay_request(request, shaman_client_model::relays::Operation::List, asks)
             }
@@ -1745,6 +1754,14 @@ impl RunLoop {
                 self.application.finish_remote_edit(answer);
                 self.needs_redraw = true;
             }
+            RuntimeEvent::Discovery(request, answer) => {
+                self.application
+                    .state
+                    .model
+                    .discovery
+                    .receive(request, answer);
+                self.needs_redraw = true;
+            }
             RuntimeEvent::RelayEntries(answer) => {
                 use shaman_client_model::relays::Outcome;
                 if let Some((caller, outcome)) =
@@ -2267,12 +2284,6 @@ impl RunLoop {
             PairingResult::RemotesListed(remotes) => ApplicationEvent::RemotesListed(remotes),
             PairingResult::RemoteListingFailed(error) => {
                 ApplicationEvent::RemoteListingFailed(error)
-            }
-            PairingResult::MachineRelaysKnown { request, relays } => {
-                ApplicationEvent::MachineRelaysKnown { request, relays }
-            }
-            PairingResult::RelayMachinesAnswered { request, machines } => {
-                ApplicationEvent::RelayMachinesAnswered { request, machines }
             }
             PairingResult::EverywhereRemotesListed { request, remotes } => {
                 ApplicationEvent::EverywhereRemotesListed { request, remotes }

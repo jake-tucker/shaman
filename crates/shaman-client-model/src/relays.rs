@@ -729,6 +729,7 @@ impl ClientModel {
             .as_ref()
             .is_none_or(|current| current.instance == listing.instance)
         {
+            self.discovery.observe(listing);
             self.access_reading.receive_relays(listing);
         }
     }

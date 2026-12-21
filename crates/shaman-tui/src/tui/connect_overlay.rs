@@ -53,18 +53,7 @@ use super::{
 /// Maximum complete encoded Invite length in bytes (32 KiB, ADR-0118).
 const MAX_INVITE_ENCODED_BYTES: usize = 32 * 1024;
 
-/// One request the Connect overlay sent the Client's own Server — an
-/// Invite's preview, or its redemption — told apart from every other so its
-/// answer reaches only what asked for it.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ConnectRequest(u64);
-
-impl ConnectRequest {
-    #[cfg(test)]
-    pub(super) fn numbered(number: u64) -> Self {
-        Self(number)
-    }
-}
+pub use shaman_client_model::discovery::ConnectRequest;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ConnectOverlay {
@@ -91,7 +80,7 @@ pub(super) struct ConnectOverlay {
     /// entry and the Remote's details to say the Invite now pairs.
     logged_in_at: Option<String>,
     /// The machines found at the Server's Relays, beside Invite entry.
-    machines: FoundMachines,
+    pub(super) machines_window: ListWindow,
     last_request: u64,
     /// The offers to pair back the Server holds and has made.
     offers: OfferBook,
@@ -357,15 +346,15 @@ pub(super) enum InteractiveMachineChoice {
 }
 
 impl ConnectOverlay {
-    pub(super) fn open_for(&mut self, origin: Outlook) {
-        self.open();
+    pub(super) fn open_for(&mut self, machines: &mut FoundMachines, origin: Outlook) {
+        self.open(machines);
         self.recovery_target = Some(origin);
     }
 
-    pub(super) fn open(&mut self) {
+    pub(super) fn open(&mut self, machines: &mut FoundMachines) {
         self.recovery_target = None;
         self.leave_login();
-        self.machines.end();
+        machines.end();
         self.state = ConnectOverlayState::Loading;
     }
 
@@ -373,7 +362,7 @@ impl ConnectOverlay {
     /// the machines at the Server's Relays are looked for under. The Remote
     /// listing is still asked for behind it, so a duplicate name is refused
     /// and a successful redemption has a picker to land on.
-    pub(super) fn open_invite_entry(&mut self) -> ConnectRequest {
+    pub(super) fn open_invite_entry(&mut self, machines: &mut FoundMachines) -> ConnectRequest {
         self.leave_login();
         self.state = ConnectOverlayState::InviteEntry {
             invite: InviteText::default(),
@@ -381,47 +370,36 @@ impl ConnectOverlay {
             error: None,
         };
         let asked = self.issue();
-        self.machines.begin(asked);
+        self.machines_window.open();
+        machines.begin(asked);
         asked
     }
 
-    pub(super) fn close(&mut self) {
+    pub(super) fn close(&mut self, machines: &mut FoundMachines) {
         self.leave_login();
-        self.machines.end();
+        machines.end();
         self.state = ConnectOverlayState::Closed;
-    }
-
-    /// The machines found at the Server's Relays.
-    pub(super) fn machines(&self) -> &FoundMachines {
-        &self.machines
-    }
-
-    /// The same, to take what the Relays answer.
-    pub(super) fn machines_mut(&mut self) -> &mut FoundMachines {
-        &mut self.machines
     }
 
     /// Asks the Server's Relays again where the machines are shown and all they
     /// were last asked is answered, answering the request it is asked under.
-    pub(super) fn look_again(&mut self) -> Option<ConnectRequest> {
-        if !matches!(self.state, ConnectOverlayState::InviteEntry { .. })
-            || self.machines.is_looking()
-        {
+    pub(super) fn look_again(&mut self, machines: &mut FoundMachines) -> Option<ConnectRequest> {
+        if !matches!(self.state, ConnectOverlayState::InviteEntry { .. }) || machines.is_looking() {
             return None;
         }
         let asked = self.issue();
-        self.machines.look_again(asked);
+        machines.look_again(asked);
         Some(asked)
     }
 
     /// Chooses the machine Row Focus stands on at Invite entry when
     /// `interactive_pairing` is off: explains how to pair by pasting a full
     /// invite or enabling experimental interactive pairing.
-    pub(super) fn choose_machine(&mut self) -> bool {
+    pub(super) fn choose_machine(&mut self, machines: &mut FoundMachines) -> bool {
         let ConnectOverlayState::InviteEntry { error, .. } = &mut self.state else {
             return false;
         };
-        match self.machines.choose() {
+        match machines.choose() {
             MachineChoice::Nothing => false,
             MachineChoice::Told => true,
             MachineChoice::AsksForItsCode(_) => {
@@ -443,7 +421,10 @@ impl ConnectOverlay {
     /// chosen, [`InteractiveMachineChoice::Told`] when a non-serving or
     /// already-paired peer reported its status note, and
     /// [`InteractiveMachineChoice::Nothing`] when no machine was chosen.
-    pub(super) fn choose_machine_interactive(&mut self) -> InteractiveMachineChoice {
+    pub(super) fn choose_machine_interactive(
+        &mut self,
+        machines: &mut FoundMachines,
+    ) -> InteractiveMachineChoice {
         let ConnectOverlayState::InviteEntry {
             invite, oversize, ..
         } = &self.state
@@ -452,7 +433,7 @@ impl ConnectOverlay {
         };
         let invite = invite.clone();
         let invite_oversize = *oversize;
-        match self.machines.choose() {
+        match machines.choose() {
             MachineChoice::Nothing => InteractiveMachineChoice::Nothing,
             MachineChoice::Told => InteractiveMachineChoice::Told,
             MachineChoice::AsksForItsCode(machine) => {
@@ -744,11 +725,11 @@ impl ConnectOverlay {
 
     /// Opens Invite entry from the picker, as `/pair` opens it, answering the
     /// request the machines are looked for under.
-    pub(super) fn pair_another(&mut self) -> Option<ConnectRequest> {
+    pub(super) fn pair_another(&mut self, machines: &mut FoundMachines) -> Option<ConnectRequest> {
         if !matches!(self.state, ConnectOverlayState::RemotePicker { .. }) {
             return None;
         }
-        Some(self.open_invite_entry())
+        Some(self.open_invite_entry(machines))
     }
 
     /// Says why the Remotes could not be listed on Invite entry, keeping
@@ -768,7 +749,7 @@ impl ConnectOverlay {
         };
     }
 
-    pub(super) fn insert(&mut self, text: &str) {
+    pub(super) fn insert(&mut self, machines: &mut FoundMachines, text: &str) {
         match &mut self.state {
             ConnectOverlayState::InviteEntry {
                 invite,
@@ -777,7 +758,7 @@ impl ConnectOverlay {
             } => {
                 push_bounded_invite(&mut invite.0, oversize, text);
                 *error = None;
-                self.machines.focus_invite();
+                machines.focus_invite();
             }
             ConnectOverlayState::Interactive(entry) => {
                 entry.session.insert_text(text);
@@ -795,7 +776,7 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn delete_backward(&mut self) {
+    pub(super) fn delete_backward(&mut self, machines: &mut FoundMachines) {
         match &mut self.state {
             ConnectOverlayState::InviteEntry {
                 invite,
@@ -807,7 +788,7 @@ impl ConnectOverlay {
                     *oversize = false;
                 }
                 *error = None;
-                self.machines.focus_invite();
+                machines.focus_invite();
             }
             ConnectOverlayState::Interactive(entry) => {
                 entry.session.delete_backward();
@@ -824,7 +805,10 @@ impl ConnectOverlay {
     }
 
     /// Inspects the Invite pasted, answering the request that asks.
-    pub(super) fn begin_preview(&mut self) -> Option<(ConnectRequest, InviteText)> {
+    pub(super) fn begin_preview(
+        &mut self,
+        machines: &mut FoundMachines,
+    ) -> Option<(ConnectRequest, InviteText)> {
         let ConnectOverlayState::InviteEntry {
             invite,
             oversize,
@@ -833,7 +817,7 @@ impl ConnectOverlay {
         else {
             return None;
         };
-        self.machines.focus_invite();
+        machines.focus_invite();
         if *oversize || invite.0.len() > MAX_INVITE_ENCODED_BYTES {
             invite.0.clear();
             *oversize = false;
@@ -1069,7 +1053,7 @@ impl ConnectOverlay {
         false
     }
 
-    pub(super) fn focus_next(&mut self) {
+    pub(super) fn focus_next(&mut self, machines: &mut FoundMachines) {
         match &mut self.state {
             ConnectOverlayState::Details(draft) => {
                 draft.focus = match draft.focus {
@@ -1081,14 +1065,14 @@ impl ConnectOverlay {
             ConnectOverlayState::Accepting(accepting) => {
                 accepting.toggle_network_sharing();
             }
-            ConnectOverlayState::InviteEntry { .. } => self.machines.focus_next(),
+            ConnectOverlayState::InviteEntry { .. } => machines.focus_next(),
             _ => {}
         }
     }
 
-    pub(super) fn select_previous(&mut self) {
+    pub(super) fn select_previous(&mut self, machines: &mut FoundMachines) {
         match &mut self.state {
-            ConnectOverlayState::InviteEntry { .. } => self.machines.walk(false),
+            ConnectOverlayState::InviteEntry { .. } => machines.walk(false),
             ConnectOverlayState::Interactive(entry) => entry.session.select_previous_relay(),
             ConnectOverlayState::Details(draft) => {
                 draft.select_previous();
@@ -1103,9 +1087,9 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn select_next(&mut self) {
+    pub(super) fn select_next(&mut self, machines: &mut FoundMachines) {
         match &mut self.state {
-            ConnectOverlayState::InviteEntry { .. } => self.machines.walk(true),
+            ConnectOverlayState::InviteEntry { .. } => machines.walk(true),
             ConnectOverlayState::Interactive(entry) => entry.session.select_next_relay(),
             ConnectOverlayState::Details(draft) => {
                 draft.select_next();
@@ -2112,46 +2096,48 @@ mod tests {
     fn invite_entry_flags_oversize_at_multibyte_utf8_boundaries() {
         // 32,767 ASCII bytes + 2-byte UTF-8 char ('é') = 32,769 > 32,768.
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry();
+        overlay.open_invite_entry(&mut Default::default());
         let almost_full = format!(
             "shaman-v2-{}",
             "A".repeat(MAX_INVITE_ENCODED_BYTES - "shaman-v2-".len() - 1)
         );
         assert_eq!(almost_full.len(), MAX_INVITE_ENCODED_BYTES - 1);
-        overlay.insert(&almost_full);
-        overlay.insert("é");
-        assert!(overlay.begin_preview().is_none());
+        overlay.insert(&mut Default::default(), &almost_full);
+        overlay.insert(&mut Default::default(), "é");
+        assert!(overlay.begin_preview(&mut Default::default(),).is_none());
         let (_, error) = overlay.invite_entry().unwrap();
         assert_eq!(error, Some(shaman_client_model::invite::TOO_LONG));
 
         // 32,766 ASCII bytes + 3-byte UTF-8 char ('€') = 32,769 > 32,768.
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry();
+        overlay.open_invite_entry(&mut Default::default());
         let two_short = format!(
             "shaman-v2-{}",
             "A".repeat(MAX_INVITE_ENCODED_BYTES - "shaman-v2-".len() - 2)
         );
         assert_eq!(two_short.len(), MAX_INVITE_ENCODED_BYTES - 2);
-        overlay.insert(&two_short);
-        overlay.insert("€");
-        assert!(overlay.begin_preview().is_none());
+        overlay.insert(&mut Default::default(), &two_short);
+        overlay.insert(&mut Default::default(), "€");
+        assert!(overlay.begin_preview(&mut Default::default(),).is_none());
         let (_, error) = overlay.invite_entry().unwrap();
         assert_eq!(error, Some(shaman_client_model::invite::TOO_LONG));
 
         // 32,766 ASCII bytes + 2-byte UTF-8 char ('é') = exact 32,768 fits.
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry();
-        overlay.insert(&two_short);
-        overlay.insert("é");
-        assert!(overlay.begin_preview().is_some());
+        overlay.open_invite_entry(&mut Default::default());
+        overlay.insert(&mut Default::default(), &two_short);
+        overlay.insert(&mut Default::default(), "é");
+        assert!(overlay.begin_preview(&mut Default::default(),).is_some());
     }
 
     #[test]
     fn v2_paste_preserves_interior_whitespace_and_trims_only_surrounding() {
         let mut overlay = ConnectOverlay::default();
-        overlay.open_invite_entry();
-        overlay.insert("  shaman-v2-AAA BBB\r\n ");
-        let (_, invite) = overlay.begin_preview().expect("submitted for preview");
+        overlay.open_invite_entry(&mut Default::default());
+        overlay.insert(&mut Default::default(), "  shaman-v2-AAA BBB\r\n ");
+        let (_, invite) = overlay
+            .begin_preview(&mut Default::default())
+            .expect("submitted for preview");
         assert_eq!(invite.0, "shaman-v2-AAA BBB");
     }
 }

@@ -659,11 +659,6 @@ fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit
 fn terminal_only_commands_are_omitted_from_completions_and_answered_with_draft_kept() {
     let cases = [
         (
-            "/pair",
-            SemanticCommandId::PairOpen,
-            "/pair isn't in the desktop app yet. Run `shaman` in a terminal and use /pair there.",
-        ),
-        (
             "/serve",
             SemanticCommandId::ServeOpen,
             "/serve isn't in the desktop app yet. Run `shaman serve invite`, or run `shaman` in a terminal and use /serve there.",
@@ -1773,5 +1768,48 @@ fn a_long_invite_keeps_the_last_way_in_the_scrollable_review() {
     rt.update(|_, tx| tx.scroll_into_view_in("invite-body", "invite-way-63"));
     settle(&mut rt);
     assert_eq!(text_of(&rt, "invite-way-63"), "64. 10.1.2.64:7777");
+    assert!(asked(&mut replies).is_empty());
+}
+
+#[test]
+fn pairing_searches_once_and_late_reports_leave_paste_alone() {
+    use shaman_client_model::discovery::Answer;
+    for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+        rt.use_clipboard(&rune::clipboard::memory());
+        typed(&mut rt, "/pair");
+        tap(&mut rt, Key::Enter);
+        let asks = asked(&mut replies);
+        let [Ask::Runtime(RuntimeRequest::Discover(request))] = asks.as_slice() else {
+            panic!("{asks:?}")
+        };
+        assert!(find(&rt, "invite-retry").is_some());
+        crate::testing::hand(&mut rt, RuntimeEvent::Discovery(*request, Answer::Offline));
+        rt.paste(crate::invite::example());
+        settle(&mut rt);
+        assert_eq!(text_of(&rt, "invite-pin"), "42".repeat(32));
+        tap(&mut rt, Key::Escape);
+        crate::testing::hand(&mut rt, RuntimeEvent::Discovery(*request, Answer::Offline));
+        assert!(rt.state.model.discovery.request().is_none());
+        assert!(asked(&mut replies).is_empty());
+    }
+}
+
+#[test]
+fn discovery_scenes_keep_missing_selection_separate_from_a_namesake() {
+    let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), Platform::Windows);
+    crate::testing::pose(&mut rt, "invite-discovery");
+    let pin = "42".repeat(32);
+    assert!(text_of(&rt, &format!("candidate-details-{pin}")).contains(&pin));
+    assert!(find(&rt, "invite-retry").is_some());
+    crate::testing::pose(&mut rt, "invite-missing");
+    assert!(text_of(&rt, "discovery-missing").contains(&pin));
+    assert!(find(&rt, &format!("candidate-details-{pin}")).is_none());
+    // Posing a working session also asks for its ordinary session data.
+    let _ = asked(&mut replies);
+    let other = "43".repeat(32);
+    press(&mut rt, &format!("connect.focus.next-{other}"));
+    assert!(text_of(&rt, &format!("candidate-details-{other}")).contains(&other));
+    assert!(find(&rt, "discovery-missing").is_none());
     assert!(asked(&mut replies).is_empty());
 }

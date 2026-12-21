@@ -601,6 +601,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::ConnectOpen, CommandGroup::App),
         (SemanticCommandId::RemoteAccessOpen, CommandGroup::App),
         (SemanticCommandId::PeersOpen, CommandGroup::App),
+        (SemanticCommandId::PairOpen, CommandGroup::App),
     ];
 
     let actual: Vec<_> = listed_commands()
@@ -738,13 +739,10 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
 #[test]
 fn client_only_commands_declare_their_client() {
     let tui_slash: HashSet<_> = tui_slash_commands().map(|command| command.id).collect();
-    let expected_tui_slash: HashSet<_> = [
-        SemanticCommandId::PairOpen,
-        SemanticCommandId::ServeOpen,
-        SemanticCommandId::ThemeList,
-    ]
-    .into_iter()
-    .collect();
+    let expected_tui_slash: HashSet<_> =
+        [SemanticCommandId::ServeOpen, SemanticCommandId::ThemeList]
+            .into_iter()
+            .collect();
     assert_eq!(tui_slash, expected_tui_slash);
 
     let metrics = descriptor(SemanticCommandId::MetricsShow);

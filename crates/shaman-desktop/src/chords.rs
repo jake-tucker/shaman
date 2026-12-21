@@ -693,6 +693,10 @@ impl Window {
                 self.retry_unreachable_outlook(tx);
                 true
             }
+            SemanticCommandId::PairOpen => {
+                self.pair_with_machine(tx);
+                true
+            }
             SemanticCommandId::ConnectOpen => {
                 self.look_into(tx);
                 true

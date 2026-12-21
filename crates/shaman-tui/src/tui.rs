@@ -22,7 +22,7 @@ mod directory_browser;
 mod drawn_pane;
 mod event_loop;
 mod field_caret;
-mod found_machines;
+use shaman_client_model::discovery as found_machines;
 mod fuzzy;
 mod grant_editor;
 mod hyperlink;

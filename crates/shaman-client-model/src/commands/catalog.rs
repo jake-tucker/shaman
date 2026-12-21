@@ -2742,8 +2742,12 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Pair with a remote",
         reach: SemanticReach::Client,
         description: "Find your machines at your relays, or redeem an invite from another",
-        only: Some(ClientKind::Tui),
-        listed: Some(ListedCommand::terminal(CommandGroup::App)),
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::App)
+                .window_title("Pair with a machine")
+                .opens_picker(),
+        ),
         slash: Some(SlashCommand {
             name: "pair",
             aliases: &[],

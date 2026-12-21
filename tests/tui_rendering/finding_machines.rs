@@ -70,7 +70,7 @@ fn pair_with_no_relay_points_to_one_beneath_the_invite_field() {
     let pointer = line_of(&rows, "add a relay");
     assert!(field < pointer, "{rows:#?}");
     assert!(rows[pointer].contains("/relay"), "{rows:#?}");
-    assert!(rows[pointer].contains("short code"), "{rows:#?}");
+    assert!(rows[pointer].contains("Paste an invite"), "{rows:#?}");
 
     // Holding one, the list says what there is to say.
     let mut application = super::support::access_application();
@@ -159,6 +159,7 @@ fn showing_the_three() -> (Application, ConnectRequest) {
     let asked = open_pair(&mut application);
     relays_known(&mut application, asked, &[RELAY]);
     answered(&mut application, asked, RELAY, listed(the_three()));
+    press(&mut application, KeyCode::Down);
     (application, asked)
 }
 
@@ -175,10 +176,13 @@ fn pair_opens_on_the_machines_found_each_saying_how_it_stands() {
         "{rows:#?}"
     );
     assert!(rows[workstation].contains("› workstation"), "{rows:#?}");
-    assert!(rows[workstation].contains("Serving"), "{rows:#?}");
-    assert!(rows[build_box].contains("Remote already"), "{rows:#?}");
     assert!(
-        rows[old_laptop].contains("not serving (run /serve there)"),
+        rows[workstation].contains("Waiting for connections"),
+        "{rows:#?}"
+    );
+    assert!(rows[build_box].contains("Already a remote"), "{rows:#?}");
+    assert!(
+        rows[old_laptop].contains("Not waiting for connections"),
         "{rows:#?}"
     );
     let field = line_of(&rows, "Paste invite");
@@ -219,7 +223,10 @@ fn a_relays_machines_land_while_another_is_still_asked() {
         row(&rows, "On relay.example.com").contains("looking…"),
         "{rows:#?}"
     );
-    assert!(row(&rows, "workstation").contains("Serving"), "{rows:#?}");
+    assert!(
+        row(&rows, "workstation").contains("Waiting for connections"),
+        "{rows:#?}"
+    );
 }
 
 #[test]
@@ -423,6 +430,7 @@ fn an_answer_landing_keeps_focus_on_the_machine_the_reader_chose() {
     relays_known(&mut application, asked, &[RELAY, OTHER]);
     answered(&mut application, asked, OTHER, listed(the_three()));
     press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Down);
     assert!(shown_text(&application).contains("› build-box"));
 
     answered(
@@ -560,10 +568,7 @@ fn choosing_a_machine_forms_no_pairing_and_says_what_to_do_there() {
         ApplicationTransition::Continue
     );
     let text = shown_text(&application);
-    assert!(
-        text.contains("Already paired as the remote build-box"),
-        "{text}"
-    );
+    assert!(text.contains("Already a remote (build-box)"), "{text}");
 
     press(&mut application, KeyCode::Down);
     assert_eq!(
@@ -571,7 +576,7 @@ fn choosing_a_machine_forms_no_pairing_and_says_what_to_do_there() {
         ApplicationTransition::Continue
     );
     let text = shown_text(&application);
-    assert!(text.contains("run /serve"), "{text}");
+    assert!(text.contains("isn’t waiting"), "{text}");
     assert!(!text.contains("Inspecting invite"), "{text}");
 }
 
@@ -593,6 +598,7 @@ fn a_row_whose_listed_key_is_not_the_machines_is_only_a_mislabelled_row() {
             true,
         )]),
     );
+    press(&mut application, KeyCode::Down);
     let text = shown_text(&application);
     assert!(
         text.contains(&format!("Fingerprint {WORKSTATION}")),
@@ -622,16 +628,17 @@ fn a_key_two_relays_list_is_one_row_naming_both() {
         OTHER,
         listed(vec![machine(WORKSTATION, "renamed-since", true)]),
     );
+    press(&mut application, KeyCode::Down);
     let rows = shown(&application);
     assert_eq!(
         rows.iter()
-            .filter(|row| row.contains("Serving") && !row.contains("Waiting"))
+            .filter(|row| row.contains("Waiting for connections"))
             .count(),
         1,
         "{rows:#?}"
     );
     assert!(
-        row(&rows, "renamed-since").contains("Serving · also on relay.example.com"),
+        row(&rows, "renamed-since").contains("Waiting for connections · also on relay.example.com"),
         "it sits where it can be reached, and names the other: {rows:#?}"
     );
     assert!(
@@ -673,11 +680,11 @@ fn rows_sharing_a_hostname_show_the_first_characters_of_each_fingerprint() {
     );
     let rows = shown(&application);
     assert!(
-        row(&rows, "laptop (aaaa1111)").contains("Serving"),
+        row(&rows, "laptop (aaaa1111)").contains("Waiting for connections"),
         "{rows:#?}"
     );
     assert!(
-        row(&rows, "Laptop (bbbb1111)").contains("Serving"),
+        row(&rows, "Laptop (bbbb1111)").contains("Waiting for connections"),
         "{rows:#?}"
     );
     assert!(!row(&rows, "desk").contains("(cccc"), "{rows:#?}");
@@ -699,9 +706,12 @@ fn names_too_long_or_too_wide_for_the_box_are_cut_within_it_and_stay_told_apart(
         ]),
     );
     let rows = rendered_application_rows_at(&application, 60, 30);
-    assert!(row(&rows, "(aaaa1111)").contains("Serving"), "{rows:#?}");
     assert!(
-        row(&rows, "(bbbb1111)").contains("not serving"),
+        row(&rows, "(aaaa1111)").contains("Waiting for connections"),
+        "{rows:#?}"
+    );
+    assert!(
+        row(&rows, "(bbbb1111)").contains("Not waiting"),
         "{rows:#?}"
     );
     for row in &rows {
@@ -731,6 +741,7 @@ fn more_machines_than_the_box_holds_are_walked_with_focus_in_view() {
                 .collect(),
         ),
     );
+    press(&mut application, KeyCode::Down);
     assert!(shown_text(&application).contains("› box-00"));
     for number in 1..40 {
         press(&mut application, KeyCode::Down);
@@ -792,7 +803,10 @@ fn a_refused_preview_returns_to_the_invite_with_the_machines_beside_it() {
         row(&rows, "the invite has lapsed").contains("lapsed"),
         "{rows:#?}"
     );
-    assert!(row(&rows, "workstation").contains("Serving"), "{rows:#?}");
+    assert!(
+        row(&rows, "workstation").contains("Waiting for connections"),
+        "{rows:#?}"
+    );
     assert!(matches!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::PreviewInvite { .. }
@@ -843,5 +857,6 @@ fn pairing_another_from_the_picker_looks_for_machines_as_pair_does() {
     };
     relays_known(&mut application, asked, &[RELAY]);
     answered(&mut application, asked, RELAY, listed(the_three()));
-    assert!(shown_text(&application).contains("› workstation"));
+    assert!(shown_text(&application).contains("workstation"));
+    assert!(!shown_text(&application).contains("› workstation"));
 }

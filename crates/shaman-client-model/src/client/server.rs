@@ -92,6 +92,9 @@ impl ClientModel {
             }
             _ => {}
         }
+        if let ManagedEvent::Relays(list) = event {
+            self.discovery.observe(list);
+        }
         if self.access_reading.hear(event) {
             self.reset_pairing();
             self.identity_step = Default::default();
@@ -594,6 +597,7 @@ impl ClientModel {
     /// fresh reading saying where it stands. An interrupt armed in a Session
     /// of this machine's has nothing left to stop.
     fn server_replaced(&mut self) {
+        self.discovery.invalidate();
         // The loss its stream told of already, where it did.
         self.note_own_server_lost();
         if let Some(reference) = self.open.reference().cloned() {

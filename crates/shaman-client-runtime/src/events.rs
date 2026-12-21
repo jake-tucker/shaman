@@ -288,6 +288,10 @@ pub enum RuntimeEvent {
     /// routes came to.
     Wsl(shaman_client_model::wsl::WslAnswer),
     RemoteEdit(shaman_client_model::remote_edit::Answer),
+    Discovery(
+        shaman_client_model::discovery::ConnectRequest,
+        shaman_client_model::discovery::Answer,
+    ),
     RelayEntries(shaman_client_model::relays::Answer),
     PairingFinished(
         Option<uuid::Uuid>,

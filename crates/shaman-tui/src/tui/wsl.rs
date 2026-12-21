@@ -235,7 +235,7 @@ impl TuiState {
             return;
         }
         self.close_composer_mode();
-        self.connect_overlay.close();
+        self.connect_overlay.close(&mut self.model.discovery);
         self.wsl.reset_focus();
         self.model.wsl_mut().open();
     }

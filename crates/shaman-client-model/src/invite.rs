@@ -128,6 +128,7 @@ impl ClientModel {
     pub fn close_invite(&mut self) {
         self.pairing.dismiss();
         self.verification = None;
+        self.discovery.end();
         self.invite_review = None;
     }
     pub fn take_invite_for_verification(&mut self) -> Option<(InviteText, InvitePreview, String)> {

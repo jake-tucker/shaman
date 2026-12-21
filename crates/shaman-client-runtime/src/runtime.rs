@@ -1591,6 +1591,14 @@ impl<C: Client> Runtime<C> {
                     let _ = arrivals.send(Arrival::Answer(event));
                 });
             }
+            RuntimeRequest::Discover(request) => {
+                let local = self.managed.attached_administration(self.server_run);
+                let arrivals = self.arrivals.clone();
+                tokio::spawn(crate::relays::discover(local, move |answer| {
+                    let _ =
+                        arrivals.send(Arrival::Answer(RuntimeEvent::Discovery(request, answer)));
+                }));
+            }
             RuntimeRequest::RelayEntries(request) => {
                 let local = self.managed.attached_administration(self.server_run);
                 let arrivals = self.arrivals.clone();

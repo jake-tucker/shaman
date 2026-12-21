@@ -68,6 +68,7 @@ pub mod connectivity;
 pub mod context;
 pub mod destination;
 pub mod directory_browser;
+pub mod discovery;
 pub mod draft;
 pub mod entrance;
 pub mod events;
