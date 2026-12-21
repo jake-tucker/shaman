@@ -2085,7 +2085,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-invite-handoff", |w| {
         pose_invite_ways(w, "ways");
         let review = w.model.invite_ways().unwrap().request.unwrap();
-        let (id, request) = w.model.start_issuance(&review).unwrap();
+        let (id, request) = w.model.start_issuance(&review, w.invite_now()).unwrap();
         let expires_at = std::time::UNIX_EPOCH
             + std::time::Duration::from_millis(w.session_clock.now().0 + 600_000);
         w.model.finish_issuance(

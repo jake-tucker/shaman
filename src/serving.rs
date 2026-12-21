@@ -4269,6 +4269,7 @@ impl ServingController {
         let mut active = self.active.lock().await;
         *self.unstarted() = None;
         self.stop_carrying();
+        self.discard_invites();
         stop_active(
             &mut active,
             &self.listening,

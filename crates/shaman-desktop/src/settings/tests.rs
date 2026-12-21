@@ -7158,10 +7158,37 @@ fn observer_reviews_live_terms_and_confirms_only_the_seen_replacement() {
         assert_eq!(focused(&rt).as_deref(), Some(peers::removal::CANCEL_KEY));
         send_key(&mut rt, Key::Escape, BARE);
         settled(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some("invite-cancel"));
+        scroll_list_to(&mut rt, "invite-share");
+        press(&mut rt, "invite-share");
+        settled(&mut rt);
+        let choices = rt.state.model.invite_choices().unwrap().relays.clone();
+        land(
+            &mut rt,
+            server(ManagedEvent::InviteStanding(
+                shaman_protocol::InviteStanding {
+                    serial: 8,
+                    ..Default::default()
+                },
+            )),
+        );
+        settled(&mut rt);
+        assert!(find(&rt, "invite-create").is_none());
+        let refresh = element(&rt, "invite-refresh");
+        assert_eq!(refresh.role, "button");
+        assert_eq!(refresh.label.as_deref(), Some("Review changes"));
+        scroll_list_to(&mut rt, "invite-refresh");
+        press(&mut rt, "invite-refresh");
+        settled(&mut rt);
+        assert_eq!(rt.state.model.issuance().sharing, Some(false));
+        assert_eq!(rt.state.model.invite_choices().unwrap().relays, choices);
         scroll_list_to(&mut rt, "invite-create");
         press(&mut rt, "invite-create");
         let requests = asked(&mut replies);
-        assert!(requests.iter().any(|ask|matches!(ask,Ask::Own(OwnRequest::IssueInvite(_,request)) if request.reviewed_invite==Some(7))));
+        assert!(requests.iter().any(|ask| {
+            matches!(ask, Ask::Own(OwnRequest::IssueInvite(_, request))
+                if request.reviewed_invite == Some(8) && request.network_sharing == Some(false))
+        }));
     }
 }
 
@@ -7254,11 +7281,23 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
         assert_eq!(text_of(&rt, "invite-secret"), secret);
         button(&rt, "invite-reveal", "Hide invite");
         assert!(text_of(&rt, "invite-time").contains("10:00"));
+        rt.update(|w, tx| w.show_settings_group(SettingGroup::General, true, tx));
+        settled(&mut rt);
+        assert!(find(&rt, "invite-secret").is_none());
+        rt.update(|w, tx| w.show_settings_group(SettingGroup::RemoteAccess, true, tx));
+        settled(&mut rt);
+        assert!(find(&rt, "invite-secret").is_none());
+        scroll_list_to(&mut rt, "invite-reveal");
+        press(&mut rt, "invite-reveal");
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "invite-secret"), secret);
         now.set(crate::testing::NOW + 600_000);
         rt.frame(1.1);
         settled(&mut rt);
         assert!(find(&rt, "invite-secret").is_none());
         assert!(find(&rt, "invite-copy").is_none());
+        assert!(find(&rt, "invite-cancel").is_none());
+        button(&rt, "invite-ways", "Review invite ways");
         land(
             &mut rt,
             server(ManagedEvent::InviteStanding(InviteStanding {
@@ -7288,7 +7327,7 @@ fn an_invite_refusal_preserves_the_review_and_a_late_success_survives_closing_se
         let review = rt.state.model.invite_ways().unwrap().request.unwrap();
         let start = |rt: &mut Runtime<Window>| {
             let mut id = None;
-            rt.update(|w, _| id = Some(w.model.start_issuance(&review).unwrap().0));
+            rt.update(|w, _| id = Some(w.model.start_issuance(&review, w.invite_now()).unwrap().0));
             id.unwrap()
         };
         let id = start(&mut rt);
@@ -7359,5 +7398,62 @@ fn an_invite_refusal_preserves_the_review_and_a_late_success_survives_closing_se
         settled(&mut rt);
         assert!(find(&rt, "invite-copy").is_some());
         assert!(find(&rt, "invite-secret").is_none());
+    }
+}
+
+#[test]
+fn redeemed_invite_can_be_managed_dismissed_and_withdrawn_with_the_peer() {
+    for platform in Platform::ALL {
+        let mut rt = Opening::new().open().rt;
+        let _replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-replacement");
+        rt.update(|w, _| {
+            w.platform = platform;
+            w.model.cancel_invite_ways();
+        });
+        let peer = fixtures::peer(
+            "desk",
+            "abcd1234",
+            shaman_protocol::PeerGrantPreset::Observe.grant(),
+        );
+        land(&mut rt, server(ManagedEvent::Peers(vec![peer.clone()])));
+        let spent = |serial| {
+            server(ManagedEvent::InviteStanding(
+                shaman_protocol::InviteStanding {
+                    serial,
+                    state: shaman_protocol::InviteState::Spent,
+                    redeemed_by: Some(peer.clone()),
+                    ..Default::default()
+                },
+            ))
+        };
+        land(&mut rt, spent(7));
+        settled(&mut rt);
+        assert!(text_of(&rt, "invite-paired").contains(&peer.name));
+        for (key, label) in [
+            ("invite-manage", "Manage access"),
+            ("invite-dismiss", "Dismiss"),
+        ] {
+            let e = element(&rt, key);
+            assert_eq!(e.role, "button");
+            assert_eq!(e.label.as_deref(), Some(label));
+            scroll_list_to(&mut rt, key);
+            press(&mut rt, key);
+            settled(&mut rt);
+            if key == "invite-manage" {
+                assert_eq!(
+                    focused(&rt),
+                    Some(peers::part_key(&peer.fingerprint, "manage"))
+                );
+            }
+        }
+        assert!(find(&rt, "invite-paired").is_none());
+        land(&mut rt, spent(8));
+        settled(&mut rt);
+        assert!(find(&rt, "invite-paired").is_some());
+        land(&mut rt, server(ManagedEvent::Peers(vec![])));
+        settled(&mut rt);
+        assert!(find(&rt, "invite-paired").is_none());
     }
 }

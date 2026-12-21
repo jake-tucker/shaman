@@ -487,9 +487,9 @@ impl ClientModel {
             }
             ManagedEvent::ServingListener(state, running) => {
                 if !running {
+                    self.cancel_invite_ways();
                     self.issuance.stop();
                     self.access_reading.invite = Default::default();
-                    self.cancel_invite_ways();
                 }
                 self.access_reading.running = Some(*running);
                 self.hear_serving_listener(state.clone());

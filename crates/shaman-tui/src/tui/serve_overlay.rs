@@ -52,7 +52,7 @@
 //!
 //! The Invite shown can be ended from elsewhere: `shaman serve invite`, another
 //! Client or an Agent's shell replaces it, someone redeems it, or it runs out.
-//! The Server says so ([`InviteStanding`]), and from then on the picker says it
+//! The Server says so (`InviteStanding`), and from then on the picker says it
 //! no longer works and shows neither it nor its code, so nothing dead can be
 //! read off the screen or copied.
 //!
@@ -71,9 +71,8 @@ use std::{
 use crate::{
     invite_qr::InviteQrCode,
     protocol::{
-        DirectAddressPolicy, InviteStanding, IssueInviteRequest, IssuedInvite, ListenerState, Peer,
-        PeerGrant, PeerGrantPreset, UpdatePeerRequest, Way,
-        interactive_pairing::OpenInteractiveDesktopRequest,
+        IssueInviteRequest, IssuedInvite, ListenerState, Peer, PeerGrant, PeerGrantPreset,
+        UpdatePeerRequest, Way, interactive_pairing::OpenInteractiveDesktopRequest,
     },
     relay_said::{REACHABLE, RelayWithheld},
 };
@@ -81,10 +80,7 @@ use crate::{
 use shaman_client_model::{
     access::RemovalTarget as Removal,
     client::ClientModel,
-    connectivity::{
-        ALL_PEER_DISCLOSURE, DirectOfferFingerprint, IssuedWays, OMIT_AUTOMATIC_DIRECT_NOTE,
-        StagedInviteDraft,
-    },
+    connectivity::{ALL_PEER_DISCLOSURE, OMIT_AUTOMATIC_DIRECT_NOTE, StagedInviteDraft},
     paired_peers::{GrantDraft, NetworkReadReview, PeerEdit, PeerEditAnswered, RemovalWords},
 };
 use uuid::Uuid;
@@ -313,7 +309,6 @@ struct ShownInvite {
     expires_at: std::time::SystemTime,
     ways: Vec<Way>,
     grant: PeerGrant,
-    fixed: IssuedWays,
     /// What ended it, where something has.
     ended: Option<InviteEnded>,
     /// The Peer that redeemed it, where one has.
@@ -426,8 +421,6 @@ pub(super) enum InviteEnded {
     Spent,
     /// Serving stopped, its listener moved, or every Peer was removed.
     Discarded,
-    /// The Server that issued it has gone, and held it in memory alone.
-    ServerGone,
 }
 
 impl InviteEnded {
@@ -441,7 +434,6 @@ impl InviteEnded {
                 "Serving stopped, its listener moved, or every peer was removed, which ends every \
                  invite"
             }
-            Self::ServerGone => "The server has restarted, so this invite is gone",
         }
     }
 
@@ -457,10 +449,6 @@ impl InviteEnded {
             Self::Discarded => {
                 "Serving stopped, its listener moved, or every peer was removed, which ends every \
                  invite. Press i to issue another"
-            }
-            Self::ServerGone => {
-                "The server has restarted, so this invite and its code are gone. Press i to issue \
-                 another"
             }
         }
     }
@@ -1292,8 +1280,10 @@ impl ServeOverlay {
         &self,
         interactive_enabled: bool,
         now: std::time::SystemTime,
+        model: &ClientModel,
     ) -> bool {
-        if !interactive_enabled || self.interactive.is_some() {
+        if model.private_invite(now).is_none() || !interactive_enabled || self.interactive.is_some()
+        {
             return false;
         }
         let Some(shown) = self.shown() else {
@@ -1534,62 +1524,6 @@ impl ServeOverlay {
             return None;
         };
         Some(choice.staged_draft(ways))
-    }
-
-    /// Current live direct-offer fingerprint for stale-invite checks.
-    fn current_fingerprint(&self, ways: ServeWays<'_>) -> DirectOfferFingerprint {
-        let ips = invite_ways::addresses(ways.listener, ways.sources.addresses.iter().copied());
-        let hostnames = if self.staged_direct_ways {
-            ways.configured_hostnames.to_vec()
-        } else {
-            Vec::new()
-        };
-        DirectOfferFingerprint::new(ways.listener, ips, hostnames)
-    }
-
-    /// Fingerprint of the direct ways actually encoded in `invite.ways`.
-    fn fingerprint_for_invite(
-        &self,
-        invite: &IssuedInvite,
-        ways: ServeWays<'_>,
-    ) -> DirectOfferFingerprint {
-        let ips = invite
-            .ways
-            .iter()
-            .filter_map(|way| match way {
-                Way::Direct(addr) => DirectAddressPolicy::STANDARD
-                    .normalize_socket_addr(*addr)
-                    .ok(),
-                _ => None,
-            })
-            .collect();
-        let hostnames = if self.staged_direct_ways {
-            ways.configured_hostnames.to_vec()
-        } else {
-            Vec::new()
-        };
-        DirectOfferFingerprint::new(ways.listener, ips, hostnames)
-    }
-
-    /// Whether the currently displayed live invite has gone stale because the
-    /// serving listener or direct ways changed since it was issued.
-    pub(super) fn is_invite_stale(&self, ways: ServeWays<'_>) -> bool {
-        let Some(shown) = self.shown() else {
-            return false;
-        };
-        if shown.ended.is_some() {
-            return false;
-        }
-        shown.fixed.is_stale(&self.current_fingerprint(ways))
-    }
-
-    /// Stale-invite warning text when [`Self::is_invite_stale`] is true.
-    pub(super) fn stale_warning(&self, ways: ServeWays<'_>) -> Option<&'static str> {
-        let shown = self.shown()?;
-        if shown.ended.is_some() {
-            return None;
-        }
-        shown.fixed.stale_warning(&self.current_fingerprint(ways))
     }
 
     /// Immediately issues a replacement invite with the same ways and grant
@@ -2257,28 +2191,13 @@ impl ServeOverlay {
 
     /// Shows the Invite the Server issued for the request awaited, beside the
     /// Peers.
-    pub(super) fn show_invite(
-        &mut self,
-        invite: &IssuedInvite,
-        ways: ServeWays<'_>,
-        grant: PeerGrant,
-    ) {
-        let fingerprint = self.fingerprint_for_invite(invite, ways);
+    pub(super) fn show_invite(&mut self, invite: &IssuedInvite, grant: PeerGrant) {
         let replacing = self.interactive_replacement;
-        let included = if replacing {
-            invite
-                .ways
-                .iter()
-                .any(|w| matches!(w, Way::Direct(_) | Way::Hostname { .. }))
-        } else {
-            ways.selected.network
-        };
         self.invite = Some(ShownInvite {
             serial: invite.serial,
             ways: invite.ways.clone(),
             expires_at: invite.expires_at,
             grant,
-            fixed: IssuedWays::new(fingerprint, included),
             ended: None,
             paired: None,
             qr_code: None,
@@ -2343,10 +2262,10 @@ impl ServeOverlay {
     /// nothing of this, having only yet to hear of it.
     /// Redeemed, it closes a QR code shown on the overlay, with the keys on the
     /// Peer that paired.
-    pub(super) fn reconcile_handoff(&mut self, model: &ClientModel) {
+    pub(super) fn reconcile_handoff(&mut self, model: &ClientModel, now: std::time::SystemTime) {
         use invite_ways::InviteEnd;
         if let Some(view) = self.view_mut()
-            && matches!(view.armed, Some(Removal::Invite(serial)) if Some(serial) != model.live_serial())
+            && matches!(view.armed, Some(Removal::Invite(serial)) if Some(serial) != model.live_serial(now))
         {
             view.armed = None;
         }
@@ -2398,13 +2317,10 @@ impl ServeOverlay {
 
     /// Whether an Invite stands that the view does not show: one this Client
     /// did not issue, or let go of.
-    pub(super) fn another_stands(&self, standing: &InviteStanding) -> bool {
+    pub(super) fn another_stands(&self, model: &ClientModel, now: std::time::SystemTime) -> bool {
         self.view().is_some()
-            && standing.is_standing()
-            && self
-                .invite
-                .as_ref()
-                .is_none_or(|shown| shown.serial < standing.serial)
+            && model.live_serial(now).is_some()
+            && model.private_invite(now).is_none()
     }
 
     /// What ended the Invite shown, where something has.
@@ -2417,12 +2333,11 @@ impl ServeOverlay {
 
     /// What the picker says of the last Invite, while it stands. Enter would
     /// replace it.
-    pub(super) fn last_invite_said(&self, invite: &InviteStanding) -> Option<String> {
+    pub(super) fn last_invite_said(&self, live: Option<u64>) -> Option<String> {
         if !self.is_choosing() {
             return None;
         }
-        invite
-            .is_standing()
+        live.is_some()
             .then(|| "The invite issued last still stands. Enter reviews replacement".to_owned())
     }
 
@@ -2430,14 +2345,10 @@ impl ServeOverlay {
     /// is held in memory alone and went with it, so what is shown here can no
     /// longer be redeemed.
     pub(super) fn server_replaced(&mut self) {
-        if !self.is_open() {
-            self.invite = None;
-        }
+        self.invite = None;
         self.interactive = None;
         self.interactive_replacement = false;
-        if let Some(shown) = &mut self.invite {
-            shown.ended = Some(InviteEnded::ServerGone);
-        }
+        self.replacement_review = None;
     }
 
     /// Returns the picker to the ways as the reader chose them, with why the
@@ -2756,7 +2667,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_direct_toggle_replaces_per_ip_selection_and_detects_stale_invites() {
+    fn automatic_direct_toggle_replaces_per_ip_selection() {
         let addr_a: SocketAddr = "192.168.1.20:7777".parse().unwrap();
         let addr_b: SocketAddr = "10.0.0.8:7777".parse().unwrap();
         let open_listener = ListenerState::Open {
@@ -2852,34 +2763,6 @@ mod tests {
         assert_eq!(
             issuance.manual_addresses,
             vec!["198.51.100.10:8443".to_owned()]
-        );
-
-        let fixed_string = "shaman-v2-FIXEDINVITE".to_owned();
-        overlay.show_invite(
-            &IssuedInvite {
-                expires_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(600),
-                invite: fixed_string.clone().into(),
-                serial: 1,
-                ways: issuance.ways.clone(),
-            },
-            ways,
-            issuance.grant.grant().unwrap(),
-        );
-        assert!(!overlay.is_invite_stale(ways));
-
-        // Moving live addresses marks the issued invite stale without changing its fixed string.
-        let moved = crate::protocol::InviteSources {
-            addresses: vec!["10.0.0.99:7777".parse().unwrap()],
-            ..Default::default()
-        };
-        let ways = ServeWays {
-            sources: &moved,
-            ..ways
-        };
-        assert!(overlay.is_invite_stale(ways));
-        assert_eq!(
-            overlay.stale_warning(ways),
-            Some(shaman_client_model::connectivity::STALE_INVITE_WARNING)
         );
     }
 

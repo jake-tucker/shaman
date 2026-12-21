@@ -377,7 +377,7 @@ pub(super) fn turned_on_lines(state: &TuiState, width: u16, theme: &Theme) -> Ve
 fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     let overlay = &state.serve_overlay;
     let another = || {
-        if overlay.another_stands(&state.model.access_reading().invite) {
+        if overlay.another_stands(&state.model, state.invite_now()) {
             let mut lines = wrapped_lines(
                 "An invite not shown here still stands; issuing another replaces it",
                 width,
@@ -395,7 +395,7 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
                     width,
                     theme.text.primary,
                 ));
-                if let Some(warning) = state.model.invite_warning() {
+                if let Some(warning) = state.model.invite_warning(state.invite_now()) {
                     lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
                 }
             }
@@ -442,17 +442,22 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
             )
         }
     };
+    // The issuer's heading already names the grant and ceiling. Keep room
+    // for the selected peer even in a short terminal.
     if ended.is_none()
-        && let Some(terms) = state.model.live_terms(state.invite_now())
+        && let Some(invite) = invite
     {
-        lines.extend(wrapped_lines(&terms, width, theme.text.primary));
+        let ways = invite
+            .ways
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.extend(wrapped_lines(&ways, width, theme.text.primary));
     }
     // An Invite that has ended is not on the screen to be read or selected.
     if ended.is_none()
-        && let Some(warning) = state
-            .model
-            .invite_warning()
-            .or_else(|| overlay.stale_warning(state.serve_ways()))
+        && let Some(warning) = state.model.invite_warning(state.invite_now())
     {
         lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
     }
@@ -498,7 +503,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
     let live = overlay.showing_invite()
         && state.model.private_invite(state.invite_now()).is_some()
         && overlay.invite_ended(state.invite_now()).is_none();
-    let stale = live && overlay.is_invite_stale(state.serve_ways());
+    let stale = live && state.model.invite_warning(state.invite_now()).is_some();
     let keys = [
         (peers.len() > 1, "↑↓ choose peer"),
         (!peers.is_empty(), "Enter edit access"),
@@ -507,18 +512,22 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (!serving, "i review serving and invite"),
         (stale, "r regenerate invite"),
         (
-            !stale && state.model.live_serial().is_some(),
+            !stale && state.model.live_serial(state.invite_now()).is_some(),
             "r review replacement",
         ),
         (live, "Ctrl+C copy invite"),
         (live && state.model.issuance().revealed, "t hide invite"),
         (live, "q QR code"),
         (
-            state.model.access_reading().invite.is_standing(),
+            state.model.live_serial(state.invite_now()).is_some(),
             "d end invite",
         ),
         (
-            overlay.can_open_interactive(state.settings().interactive_pairing, state.invite_now()),
+            overlay.can_open_interactive(
+                state.settings().interactive_pairing,
+                state.invite_now(),
+                &state.model,
+            ),
             "p interactive pairing",
         ),
         (

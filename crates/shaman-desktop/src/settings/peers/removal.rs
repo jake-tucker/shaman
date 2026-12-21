@@ -28,6 +28,7 @@ pub(crate) const CONFIRM_KEY: &str = "peer-removal-confirm";
 #[derive(Clone, Debug)]
 pub(crate) struct RemovalDialog {
     target: Target,
+    invite_opener: &'static str,
     machine: Option<(String, usize)>,
     /// The request under way, while one is.
     removing: Option<u64>,
@@ -38,6 +39,7 @@ impl RemovalDialog {
     pub(super) fn of(target: Target) -> Self {
         Self {
             target,
+            invite_opener: END_INVITE_KEY,
             machine: None,
             removing: None,
             failure: None,
@@ -59,7 +61,7 @@ impl RemovalDialog {
             Target::Remote(target) => {
                 super::super::serving::remote_part_key(&target.name, "remove")
             }
-            Target::Invite(_) => END_INVITE_KEY.to_owned(),
+            Target::Invite(_) => self.invite_opener.to_owned(),
             Target::One(id, _) => part_key(id, "remove"),
             Target::Every(_) => REMOVE_ALL_KEY.to_owned(),
         }
@@ -104,6 +106,17 @@ impl Window {
         }
     }
 
+    pub(crate) fn review_invite_removal(&mut self, serial: u64, opener: &'static str, tx: &mut Tx) {
+        self.review_removal(
+            SemanticCommandId::ServeEndInvite,
+            Target::Invite(serial),
+            tx,
+        );
+        if let Some(dialog) = &mut self.settings.peers.removal {
+            dialog.invite_opener = opener;
+        }
+    }
+
     pub(crate) fn reconcile_removal(&mut self, tx: &mut Tx) {
         let Some(dialog) = &self.settings.peers.removal else {
             return;
@@ -111,7 +124,9 @@ impl Window {
         if dialog.removing.is_some() {
             return;
         }
-        if !self.model.removal_current(&dialog.target) {
+        if !self.model.removal_current(&dialog.target)
+            || matches!(dialog.target,Target::Invite(serial) if self.model.live_serial(self.invite_now())!=Some(serial))
+        {
             self.finish_removal(tx);
             self.model
                 .report_removal("Access changed. Review it again before removing anything.".into());

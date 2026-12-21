@@ -1484,7 +1484,7 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        !fresh_view.contains("changed since this invite was issued"),
+        !fresh_view.contains("Some ways changed"),
         "invite matching live addresses must start fresh: {fresh_view}"
     );
 
@@ -1509,10 +1509,7 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(
-        stale_view.contains("changed since this invite was issued"),
-        "{stale_view}"
-    );
+    assert!(stale_view.contains("All offered ways"), "{stale_view}");
     assert!(stale_view.contains("r regenerate invite"), "{stale_view}");
     assert_eq!(
         press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -1588,7 +1585,7 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        stale_view.contains("changed since this invite was issued"),
+        stale_view.contains("All offered ways"),
         "invite encoding older ways than live addresses must immediately show stale: {stale_view}"
     );
     assert!(stale_view.contains("r regenerate invite"), "{stale_view}");
@@ -1886,6 +1883,13 @@ fn invite_copy_feedback_and_expiry_follow_the_session_clock() {
     app = app.with_session_clock(move || shaman::protocol::SessionTimestamp(millis + 1));
     let shown = rendered_application_rows(&app).join(" ");
     assert!(shown.contains("no longer works") && !shown.contains("shaman-v2-direct-string"));
+    assert!(!shown.contains("review replacement") && !shown.contains("d end invite"));
+    for key in ['d', 'd', 'r'] {
+        assert_eq!(
+            press(&mut app, KeyCode::Char(key)),
+            ApplicationTransition::Continue
+        );
+    }
     assert!(!matches!(
         press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
         ApplicationTransition::CopyToClipboard(_)
@@ -1906,4 +1910,22 @@ fn revealing_a_short_invite_keeps_the_arrows_on_visible_peers() {
     press(&mut app, KeyCode::Down);
     let shown = rendered_application_rows_at(&app, 120, 40).join(" ");
     assert!(shown.contains("› beta"), "{shown}");
+}
+
+#[test]
+fn restarting_with_the_same_invite_serial_shows_only_the_new_public_standing() {
+    let mut app = showing_a_direct_invite(7);
+    super::support::own_server_replaced(&mut app);
+    crate::support::drawn::access_snapshot(&mut app);
+    told_invite(&mut app, 7, InviteState::Standing);
+    app.handle_event(ApplicationEvent::Command(
+        shaman::tui::CommandId::InvokeSemantic(SemanticCommandId::ServeOpen),
+    ))
+    .unwrap();
+    let screen = rendered_application_rows_at(&app, 120, 40).join(" ");
+    assert!(
+        screen.contains("An invite not shown here still stands"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Ctrl+C copy invite") && !screen.contains("p interactive pairing"));
 }

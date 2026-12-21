@@ -344,6 +344,9 @@ impl AccessFlow {
             }
             ManagedEvent::InteractiveBusy(busy) => self.interactive_busy = *busy,
             ManagedEvent::PairBack(offers) => self.offers.clone_from(offers),
+            ManagedEvent::InviteStanding(invite) if invite.serial < self.invite.serial => {
+                self.invite.bound.clone_from(&invite.bound);
+            }
             ManagedEvent::InviteStanding(invite) => self.invite.clone_from(invite),
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
             // Identity ends the ordered attach burst.

@@ -2373,6 +2373,96 @@ mod tests {
         a.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn invite_cancellation_and_shutdown_abort_attached_delivery() {
+        use shaman_pairing::pq::interactive::{DesktopCloseReason, DesktopUiState};
+        let dir = tempfile::tempdir().unwrap();
+        let a = server(&dir);
+        serving(&a).await;
+        a.reach_relays_through(std::sync::Arc::new(OneRelay));
+        a.set_interactive_pairing(true);
+        let bridge = crate::serving::pq_interactive::InteractivePairingBridge::live(
+            a.clone(),
+            a.subscribe_interactive_pairing(),
+        );
+        let relay = "https://relay.example.com";
+        for stop in [false, true] {
+            let invite = a
+                .issue_invite(IssueInviteRequest::offering(vec![Way::Relay(relay.into())]))
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            let handle = bridge
+                .open_desktop(
+                    shaman_protocol::interactive_pairing::OpenInteractiveDesktopRequest {
+                        owner_id: uuid::Uuid::new_v4(),
+                        invite: invite.invite,
+                        offered_relays: vec![relay.into()],
+                    },
+                )
+                .await
+                .expect("open delivery");
+            let mut state = handle.subscribe_state();
+            if stop {
+                a.shutdown().await;
+            } else {
+                assert!(a.end_invite(invite.serial));
+            }
+            tokio::time::timeout(
+                tokio::time::Duration::from_millis(500),
+                state.wait_for(|s| {
+                    matches!(
+                        s,
+                        DesktopUiState::Closed {
+                            reason: DesktopCloseReason::InviteInvalidated
+                        }
+                    )
+                }),
+            )
+            .await
+            .expect("delivery ends")
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_invite_expiry_cannot_cancel_or_replace_a_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = server(&dir);
+        let way = serving(&a).await;
+        tokio::time::pause();
+        a.invite_ttl = tokio::time::Duration::from_millis(10);
+        let mut request = IssueInviteRequest::offering(vec![way]);
+        let first = a
+            .issue_invite(request.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        a.invite_ttl = tokio::time::Duration::from_millis(100);
+        request.reviewed_invite = Some(first.serial);
+        let next = a
+            .issue_invite(request.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        tokio::time::advance(tokio::time::Duration::from_millis(11)).await;
+        tokio::task::yield_now().await;
+        assert!(a.invite_standing().borrow().is_standing());
+        // The deadline passed before the scheduled task got a turn.
+        a.invites
+            .lock()
+            .unwrap()
+            .issued
+            .last_mut()
+            .unwrap()
+            .expires_at = tokio::time::Instant::now();
+        assert!(!a.end_invite(next.serial));
+        request.reviewed_invite = Some(next.serial);
+        assert!(a.issue_invite(request).await.is_err());
+        assert_eq!(
+            a.invite_standing().borrow().state,
+            crate::protocol::InviteState::Expired
+        );
+        a.shutdown().await;
+    }
+
     /// A bound token stands outside superseding, whichever comes first.
     #[tokio::test]
     async fn a_bound_token_neither_supersedes_an_invite_nor_is_superseded_by_one() {

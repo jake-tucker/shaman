@@ -1447,9 +1447,19 @@ fn terminal_claims_once_and_both_clients_follow_offline_offer_answers() {
 
 #[test]
 fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() {
+    race_live_invite(false);
+}
+#[test]
+fn window_observes_a_terminal_invite_and_races_spend_with_checked_replacement() {
+    race_live_invite(true);
+}
+
+fn race_live_invite(terminal_issues: bool) {
     use crate::run::own::OwnAnswer;
     use futures_util::FutureExt;
     use shaman::tui::{Application, ApplicationEvent};
+    use shaman::tui::{ApplicationTransition, CommandId, SemanticCommandId as Id};
+    use shaman_client_model::access::PeerAnswer;
     use shaman_client_model::invite_ways::IssueFailure;
     use shaman_protocol::{IssueInviteRequest, Way};
     let tokio = runtime();
@@ -1472,26 +1482,99 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
         (rt.state.model.access_reading().ready && terminal.client_model().access_reading().ready)
             .then_some(())
     });
+    let local_admin = local.user.administration();
     let mut review = IssueInviteRequest::offering(vec![Way::Direct(address)])
         .granting(PeerGrantPreset::Observe.grant());
     review.reviewed_invite = Some(0);
-    let id = uuid::Uuid::new_v4();
-    window
-        .rt
-        .update(|w, _| assert!(w.model.track_issuance(id, &review)));
-    let local_admin = local.user.administration();
-    let issue = || shaman_client_runtime::access::issue_invite(&local_admin, review.clone());
-    // Hold the window's stream until the real HTTP reply has been handled.
-    let invite = tokio.block_on(issue()).unwrap();
+    let prior = tokio
+        .block_on(shaman_client_runtime::access::issue_invite(
+            &local_admin,
+            review.clone(),
+        ))
+        .unwrap();
+    let now = window.rt.state.invite_now();
+    window.until("both saw the predecessor", |rt| {
+        drain(&mut terminal);
+        (terminal.client_model().live_serial(now) == Some(prior.serial)
+            && rt.state.model.live_serial(now) == Some(prior.serial))
+        .then_some(())
+    });
+    let invoke = |app: &mut Application, id| {
+        app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(id)))
+            .unwrap()
+    };
+    invoke(&mut terminal, Id::ServeOpen);
+    invoke(&mut terminal, Id::ServeEndInvite);
+    let ApplicationTransition::Peers(stale_cancel) = invoke(&mut terminal, Id::ServeEndInvite)
+    else {
+        panic!("confirmed cancellation")
+    };
+    // Hold that request in transit while both clients review a successor.
+    invoke(&mut terminal, Id::ServeOpen);
+    let terminal_review = |app: &mut Application| {
+        let ApplicationTransition::BeginServing { request, .. } = invoke(app, Id::ServeIssueInvite)
+        else {
+            panic!("begin review")
+        };
+        // The chooser excludes loopback. Use a host-only candidate for the review,
+        // then substitute the test server's loopback transport at dispatch.
+        app.handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            candidates: vec![Way::Wsl { port: 123 }],
+            addresses_unavailable: None,
+        })
+        .unwrap();
+        invoke(app, Id::ServeConfirm);
+        let ApplicationTransition::IssueInvite {
+            request,
+            mut issuance,
+        } = invoke(app, Id::ServeConfirm)
+        else {
+            panic!("confirm replacement")
+        };
+        issuance.ways = vec![Way::Direct(address)];
+        (request, issuance)
+    };
+    let window_review = |window: &mut Served| {
+        let id = uuid::Uuid::new_v4();
+        let mut request = review.clone();
+        window.rt.update(|w, _| {
+            request.reviewed_invite = w.model.live_serial(now);
+            assert!(w.model.track_issuance(id, &request));
+        });
+        (id, request)
+    };
+    let (id, terminal_request, checked) = if terminal_issues {
+        let (request, checked) = terminal_review(&mut terminal);
+        (None, Some(request), checked)
+    } else {
+        let (id, checked) = window_review(&mut window);
+        (Some(id), None, checked)
+    };
+    assert_eq!(checked.reviewed_invite, Some(prior.serial));
+    let invite = tokio
+        .block_on(shaman_client_runtime::access::issue_invite(
+            &local_admin,
+            checked.clone(),
+        ))
+        .unwrap();
     let serial = invite.serial;
     let secret = invite.invite.0.clone();
-    assert!(!window.rt.state.model.access_reading().invite.is_standing());
-    crate::testing::hand_own(&mut window.rt, OwnAnswer::InviteIssued(id, Ok(invite)));
-    let now = std::time::UNIX_EPOCH
-        + std::time::Duration::from_millis(window.rt.state.session_clock.now().0);
-    assert!(window.rt.state.model.private_invite(now).is_some());
+    if let Some(request) = terminal_request {
+        terminal
+            .handle_event(ApplicationEvent::InviteIssued { request, invite })
+            .unwrap();
+    } else {
+        crate::testing::hand_own(
+            &mut window.rt,
+            OwnAnswer::InviteIssued(id.unwrap(), Ok(invite)),
+        );
+    }
     assert!(matches!(
-        tokio.block_on(issue()),
+        tokio.block_on(shaman_client_runtime::access::issue_invite(
+            &local_admin,
+            checked
+        )),
         Err(IssueFailure::Refused(_))
     ));
     window.until("both know the same standing", |rt| {
@@ -1500,8 +1583,14 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
             && terminal.client_model().access_reading().invite.serial == serial)
             .then_some(())
     });
-    assert!(terminal.client_model().private_invite(now).is_none());
-    assert!(window.rt.state.model.private_invite(now).is_some());
+    assert_eq!(
+        terminal.client_model().private_invite(now).is_some(),
+        terminal_issues
+    );
+    assert_eq!(
+        window.rt.state.model.private_invite(now).is_none(),
+        terminal_issues
+    );
     for model in [&window.rt.state.model, terminal.client_model()] {
         assert!(!format!("{model:?}").contains(&secret));
         assert!(!format!("{:?}", model.access_reading()).contains(&secret));
@@ -1509,8 +1598,12 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
     // Both clients saw the same invite. Race spending it against a checked
     // replacement and lose the issuance reply before either stream is drained.
     let recipient = tokio.block_on(TestServer::start("invite-recipient"));
-    let mut replacement = review.clone();
-    replacement.reviewed_invite = terminal.client_model().live_serial();
+    let replacement = if terminal_issues {
+        window_review(&mut window).1
+    } else {
+        terminal_review(&mut terminal).1
+    };
+    assert_eq!(replacement.reviewed_invite, Some(serial));
     let spend = shaman_protocol::RedeemInviteRequest {
         invite: secret.into(),
         name: Some("office".into()),
@@ -1523,9 +1616,17 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
         pair_back_network_sharing: None,
         pair_back_reviewed: false,
     };
-    let (spent, replaced) = tokio.block_on(futures_util::future::join(
+    let (spent, replaced, cancelled) = tokio.block_on(futures_util::future::join3(
         recipient.user.redeem_invite(spend),
         shaman_client_runtime::access::issue_invite(&local_admin, replacement.clone()),
+        shaman_client_runtime::access::answer_peer(&local_admin, stale_cancel, |_| ()),
+    ));
+    assert!(matches!(
+        cancelled,
+        PeerAnswer::Removed {
+            result: Err(()),
+            ..
+        }
     ));
     assert_ne!(spent.is_ok(), replaced.is_ok());
     let successor = replaced.ok().map(|i| i.serial);
@@ -1542,7 +1643,7 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
         drain(&mut terminal);
         let model = &rt.state.model;
         (model.access_reading().invite == terminal.client_model().access_reading().invite
-            && model.live_serial() == successor
+            && model.live_serial(now) == successor
             && model.private_invite(now).is_none())
         .then_some(())
     });
@@ -1551,8 +1652,8 @@ fn terminal_observes_standing_but_only_the_issuing_window_receives_the_invite() 
         tokio.block_on(local_admin.end_invite(serial)).unwrap();
         window.until("both saw cancellation", |rt| {
             drain(&mut terminal);
-            (rt.state.model.live_serial().is_none()
-                && terminal.client_model().live_serial().is_none())
+            (rt.state.model.live_serial(now).is_none()
+                && terminal.client_model().live_serial(now).is_none())
             .then_some(())
         });
     }
