@@ -3222,6 +3222,7 @@ fn unreachable_relay_has_no_renewal_button() {
     listing.relays[0].state = shaman_protocol::RelayState::Unreachable;
     land(&mut rt, server(ManagedEvent::Relays(listing)));
     settled(&mut rt);
+    assert!(text_of(&rt, "relay-summary-https://relay.example").contains("Waiting for relay"));
     assert!(find(&rt, "relay-login-https://relay.example").is_none());
     assert!(find(&rt, "relay-login-https://west.example").is_some());
     assert!(
@@ -3331,6 +3332,27 @@ fn relay_reviews_are_retired_by_another_clients_pin_and_the_action_opens_configu
     scroll_list_to(&mut rt, key);
     press(&mut rt, key);
     assert_eq!(focused(&rt), Some(row_key("serving.relays")));
+}
+
+#[test]
+fn pinned_relay_serving_is_a_separate_reviewed_choice() {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-relay-serving");
+    settled(&mut rt);
+    let key = "relay-serve-https://relay.example";
+    assert!(text_of(&rt, "relay-serve-warning-https://relay.example").contains("pairings remain"));
+    scroll_list_to(&mut rt, key);
+    press(&mut rt, key);
+    let operation = asked(&mut replies).into_iter().find_map(|ask| match ask {
+        Ask::Runtime(RuntimeRequest::RelayEntries(request)) => Some(request.operation),
+        _ => None,
+    });
+    assert!(matches!(
+        operation,
+        Some(shaman_client_model::relays::Operation::Serve(_, false, _))
+    ));
 }
 
 #[test]

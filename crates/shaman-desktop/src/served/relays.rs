@@ -25,14 +25,18 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
     let (mut window, _holder) = on_its_landing(&server);
     const ADDRESS: &str = "https://relay.example";
     const ACTION: &str = "relay-entry-action-https://relay.example";
-    let mut follow = |app: &mut Application, present: bool| {
+    let mut follow = |app: &mut Application, choice: Option<bool>| {
         tokio.block_on(async {
             tokio::time::timeout(PROGRESS_DEADLINE, async {
                 loop {
                     let access = app.client_model().access_reading();
                     if access.ready
                         && access.relays.as_ref().is_some_and(|l| {
-                            l.relays.iter().any(|r| r.address == ADDRESS) == present
+                            l.relays
+                                .iter()
+                                .find(|r| r.address == ADDRESS)
+                                .map(|r| r.serve_through)
+                                == choice
                         })
                     {
                         break;
@@ -49,7 +53,7 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
         app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(id)))
             .unwrap()
     };
-    follow(&mut terminal, false);
+    follow(&mut terminal, None);
     window.rt.update(|w, tx| {
         w.open_relays(tx);
     });
@@ -67,7 +71,7 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
         });
     };
     add(&mut window);
-    follow(&mut terminal, true);
+    follow(&mut terminal, Some(false));
     let ApplicationTransition::ListRelays(request) =
         invoke(&mut terminal, SemanticCommandId::RelayOpen)
     else {
@@ -78,6 +82,45 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
     terminal
         .handle_event(ApplicationEvent::RelaysListed { request, listing })
         .unwrap();
+    // Both clients review the same choice. Only the desktop confirms.
+    assert_eq!(
+        invoke(&mut terminal, SemanticCommandId::RelayServeThroughToggle),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        terminal
+            .client_model()
+            .access_reading()
+            .entries
+            .serving_review
+            .is_some()
+    );
+    const SERVE: &str = "relay-serve-https://relay.example";
+    window
+        .rt
+        .update(|w, _| w.settings.relay_input = rune::TextEdit::new("https://draft.example"));
+    for _ in 0..2 {
+        show(&mut window, SERVE);
+        press(&mut window.rt, SERVE);
+    }
+    window.until("desktop confirms preference without login", |rt| {
+        let access = rt.state.model.access_reading();
+        let row = access.relays.as_ref()?.relays.first()?;
+        (row.serve_through && row.login.is_none() && !access.entries.busy()).then_some(())
+    });
+    assert_eq!(
+        window.rt.state.settings.relay_input.text,
+        "https://draft.example"
+    );
+    follow(&mut terminal, Some(true));
+    assert!(
+        terminal
+            .client_model()
+            .access_reading()
+            .entries
+            .serving_review
+            .is_none()
+    );
     assert_eq!(
         invoke(&mut terminal, SemanticCommandId::RelayRemove),
         ApplicationTransition::Continue
@@ -108,7 +151,7 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
         (find(rt, ACTION).is_none() && !rt.state.model.access_reading().entries.busy())
             .then_some(())
     });
-    follow(&mut terminal, false);
+    follow(&mut terminal, None);
     assert!(
         terminal
             .client_model()
@@ -118,7 +161,7 @@ fn desktop_removal_and_readdition_retire_a_terminal_review_at_the_same_address()
             .is_none()
     );
     add(&mut window);
-    follow(&mut terminal, true);
+    follow(&mut terminal, Some(false));
     assert_eq!(
         invoke(&mut terminal, SemanticCommandId::RelayRemove),
         ApplicationTransition::Continue

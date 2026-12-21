@@ -134,6 +134,8 @@ async fn removing_a_login_at_a_relay_cuts_its_live_stream_and_logging_in_again_f
     let mut catalog = paired.laptops_catalog().await;
     let logged = paired.relay.joined_connections_logged();
 
+    // The laptop has chosen this relay but has global serving off.
+    paired.laptop.serve_through(&paired.relay, true).await;
     let laptops = paired.laptop.fingerprint();
     let printed = paired
         .operate(OperatorCommand::Logins(LoginsCommand::Remove {
@@ -157,6 +159,7 @@ async fn removing_a_login_at_a_relay_cuts_its_live_stream_and_logging_in_again_f
         .wait_for_state(&address, RelayState::LoginNeeded)
         .await;
     assert_eq!(removed.unreachable, None);
+    assert!(removed.serve_through);
     for server in [&paired.workstation, &paired.tablet] {
         assert_eq!(
             server.relay(&address).await.unwrap().state,
@@ -198,6 +201,15 @@ async fn removing_a_login_at_a_relay_cuts_its_live_stream_and_logging_in_again_f
             .any(|login| login.fingerprint == laptops),
         "logging in again forms a new Login"
     );
+    assert!(paired.laptop.relay(&address).await.unwrap().serve_through);
+    paired
+        .relay
+        .voice()
+        .no_longer_waiting(
+            &paired.workstation.identity(),
+            paired.laptop.identity().fingerprint(),
+        )
+        .await;
     until_recovered(&mut catalog).await;
     paired.laptop.wait_for_remote(RemoteStatus::Available).await;
 
@@ -284,6 +296,14 @@ async fn removing_an_account_at_a_relay_cuts_every_login_under_it_and_ends_no_pa
     assert_eq!(
         paired.workstation.relay(&address).await.unwrap().state,
         RelayState::LoginNeeded
+    );
+    assert!(
+        paired
+            .workstation
+            .relay(&address)
+            .await
+            .unwrap()
+            .serve_through
     );
     let login = paired
         .workstation

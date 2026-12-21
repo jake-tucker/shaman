@@ -838,11 +838,24 @@ impl Administration {
         address: &str,
         serve_through: bool,
     ) -> Result<Relay> {
+        self.reviewed_relay_serve_through(address, serve_through, None)
+            .await
+    }
+
+    pub async fn reviewed_relay_serve_through(
+        &self,
+        address: &str,
+        serve_through: bool,
+        reviewed: Option<shaman_protocol::RelayLoginReview>,
+    ) -> Result<Relay> {
         let response = self
             .send(
                 reqwest::Method::PUT,
                 &["relays", address, "serve-through"],
-                Some(&RelayServeThroughRequest { serve_through }),
+                Some(&RelayServeThroughRequest {
+                    serve_through,
+                    reviewed,
+                }),
             )
             .await
             .context("send Relay Serve-through choice")?;

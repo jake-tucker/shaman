@@ -2093,6 +2093,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-relay-browser-failed", |w| {
         access::pose_login(w, true)
     }),
+    ("settings-relay-serving", |w| {
+        access::pose_relays(w, true, false);
+        w.model.review_relay_serving("https://relay.example", false);
+    }),
     ("settings-relay-removal", |w| {
         access::pose_relays(w, false, true)
     }),

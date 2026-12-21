@@ -29,9 +29,8 @@
 //! by the row's [`WayAction`]: logging in there or Serving through it, and `a`
 //! adds one. The Relay list does the work, over the picker and back again (see
 //! [`super::relay_overlay`]), handing back what came of it for the row to say.
-//! Asking for a Relay to be put right says the reader wants it offered, whatever
-//! they left out of it before; one put right by anything else, or a login only
-//! looked at, leaves what they chose as it stands.
+//! A newly eligible relay stays unchecked until explicitly selected in
+//! this review, regardless of which client changed it.
 //!
 //! Serving through a Relay opens the machine, so its row says so first and the
 //! key acts only on what the reader was shown: the row's name and the whole
@@ -1728,14 +1727,23 @@ impl ServeOverlay {
         candidates.into_iter().nth(index)
     }
 
-    /// The reader wants the `way` they asked to have put right offered, whatever
-    /// they left out before.
-    fn want_offered(&mut self, way: &Way) {
-        if let ServeOverlayState::Choosing(choice) = &mut self.state {
-            choice.left_out.remove(way);
-            choice.error = None;
+    pub(super) fn eligible_relays(&self, relays: &RelayOverlay) -> Option<HashSet<Way>> {
+        matches!(self.state, ServeOverlayState::Choosing(_)).then(|| {
+            relays
+                .held_relays()
+                .iter()
+                .filter(|r| RelayWithheld::of(r).is_none())
+                .map(|r| Way::Relay(r.address.clone()))
+                .collect()
+        })
+    }
+
+    pub(super) fn refresh_relay_choices(&mut self, before: HashSet<Way>, relays: &RelayOverlay) {
+        if let Some(after) = self.eligible_relays(relays)
+            && let ServeOverlayState::Choosing(choice) = &mut self.state
+        {
+            choice.left_out.extend(after.difference(&before).cloned());
         }
-        self.window.reveal();
     }
 
     /// The address of the Relay the keys are on, where a login there is what
@@ -1772,7 +1780,7 @@ impl ServeOverlay {
         {
             return None;
         }
-        self.want_offered(&way);
+        self.window.reveal();
         Some(address.clone())
     }
 
@@ -1784,7 +1792,7 @@ impl ServeOverlay {
         };
         if outcome.added {
             let way = Way::Relay(outcome.address.clone());
-            choice.left_out.remove(&way);
+            choice.left_out.insert(way.clone());
             choice.focus = Some(CandidateFocus::Way(way));
             self.window.reveal();
         }

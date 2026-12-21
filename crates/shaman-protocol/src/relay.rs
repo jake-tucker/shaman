@@ -370,6 +370,7 @@ pub struct AddRelayRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RelayServeThroughRequest {
+    pub reviewed: Option<RelayLoginReview>,
     pub serve_through: bool,
 }
 

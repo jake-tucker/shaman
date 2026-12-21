@@ -861,6 +861,7 @@ impl TestRelay {
             .put(self.route_of(server, &["serve-through"]))
             .bearer_auth(&server.token)
             .json(&shaman::protocol::RelayServeThroughRequest {
+                reviewed: None,
                 serve_through: true,
             })
             .send()
