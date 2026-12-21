@@ -546,6 +546,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeNext
         | Id::ServeToggleAddress
         | Id::ServeConfirm
+        | Id::ServeRevealInvite
         | Id::ServeCopyInvite
         | Id::ServeEndInvite
         | Id::ServeRemovePeer

@@ -77,6 +77,7 @@ struct ExpandedRemote {
 /// sections inside `Remote access` settings.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServingView {
+    invite_second: Option<u64>,
     /// Remote whose passive details drawer is expanded.
     expanded_remote: Option<ExpandedRemote>,
     /// Latest Check connectivity result per remote, expired automatically
@@ -1084,6 +1085,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .label(label)
                 .press_on_return(),
         );
+        card = handoff(card, window, kit);
         if let Some(review) = review {
             for Row {
                 source,
@@ -1130,7 +1132,9 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 card = card.child(
                     Button::new(label.clone())
                         .variant(ButtonVariant::Outline)
-                        .disabled(!window.model.access_reading().ready)
+                        .disabled(
+                            !window.model.access_reading().ready || window.model.issuance.pending(),
+                        )
                         .on_press(move |w: &mut Window, _: &mut Tx| {
                             w.model.invite_way_command(
                                 SemanticCommandId::ServeToggleAddress,
@@ -1181,6 +1185,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                         .wrap(),
                 );
             }
+            card = review_access(card, window, kit, review.request);
         }
     }
     if window.model.serving_needs_retry() {
@@ -1844,6 +1849,263 @@ fn remote_details_drawer(
                     .key(remote_part_key(&remote.name, "copy-fingerprint")),
             ),
     )
+}
+
+use shaman_client_model::{
+    commands::SemanticCommandId as Id,
+    invite_ways::{PRESETS, TERMS, lifetime},
+    paired_peers::{InviteCreationSharingReview, capability_words, ceiling_words},
+};
+use shaman_protocol::IssueInviteRequest;
+use std::time::SystemTime;
+
+#[derive(Clone)]
+enum InviteAction {
+    Expand,
+    Share,
+    Create(Box<IssueInviteRequest>),
+    Copy,
+    Reveal,
+}
+impl InviteAction {
+    fn command(&self) -> Id {
+        match self {
+            Self::Create(_) => Id::ServeConfirm,
+            Self::Copy => Id::ServeCopyInvite,
+            Self::Reveal => Id::ServeRevealInvite,
+            _ => Id::ServeInviteGrant,
+        }
+    }
+}
+impl Window {
+    fn invite_now(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(self.session_clock.now().0)
+    }
+    pub(crate) fn poll_invite(&mut self, tx: &mut Tx) -> bool {
+        let now = self.invite_now();
+        let second = if self.settings.open
+            && self.settings.group == shaman_protocol::settings::SettingGroup::RemoteAccess
+        {
+            self.model.private_invite(now).map(|invite| {
+                let remaining = invite.expires_at.duration_since(now).unwrap_or_default();
+                tx.wake_after(remaining.min(std::time::Duration::from_secs(1)));
+                remaining.as_secs()
+            })
+        } else {
+            None
+        };
+        let previous = std::mem::replace(&mut self.settings.serving.invite_second, second);
+        previous != second
+    }
+    pub(super) fn edit_invite_grant(
+        &mut self,
+        id: Id,
+        edit: impl FnOnce(&mut shaman_client_model::invite_ways::Issuance),
+    ) {
+        if id == Id::ServeInviteGrant
+            && self.model.invite_choices().is_some()
+            && !self.model.issuance.pending()
+        {
+            edit(&mut self.model.issuance)
+        }
+    }
+    fn issue_invite_action(&mut self, action: InviteAction, tx: &mut Tx) {
+        let now = self.invite_now();
+        let model = &mut self.model;
+        match (action.command(), action) {
+            (Id::ServeConfirm, InviteAction::Create(review)) => {
+                if let Some((id, request)) = model.start_issuance(&review) {
+                    self.reply(vec![Ask::Own(OwnRequest::IssueInvite(
+                        id,
+                        Box::new(request),
+                    ))]);
+                }
+            }
+            (Id::ServeCopyInvite, _) => {
+                if let Some(i) = model.private_invite(now) {
+                    self.services
+                        .clipboard
+                        .copy_invite(tx, i.invite.0.clone(), i.serial);
+                }
+            }
+            (Id::ServeRevealInvite, _) => {
+                if model.private_invite(now).is_some() {
+                    model.issuance.revealed ^= true;
+                }
+            }
+            (id, InviteAction::Expand) => {
+                self.edit_invite_grant(id, |draft| draft.expanded ^= true)
+            }
+            (id, InviteAction::Share) => self.edit_invite_grant(id, |draft| {
+                draft.sharing = Some(!draft.sharing.unwrap_or(true))
+            }),
+            _ => {}
+        }
+    }
+}
+fn invite_button(
+    kit: &Kit,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    action: InviteAction,
+    disabled: bool,
+) -> El {
+    let label = label.into();
+    Button::new(label.clone())
+        .variant(ButtonVariant::Outline)
+        .disabled(disabled)
+        .on_press(move |w: &mut Window, tx: &mut Tx| w.issue_invite_action(action.clone(), tx))
+        .build(kit)
+        .key(key.into())
+        .tab_index(super::MAIN_TAB_INDEX)
+        .label(label)
+        .press_on_return()
+}
+fn invite_note(key: &'static str, note: impl Into<String>, kit: &Kit) -> El {
+    let note = note.into();
+    text(note.clone())
+        .key(key)
+        .role("status")
+        .label(note)
+        .font(kit.ty.small)
+        .color(kit.c.text_base)
+        .wrap()
+}
+fn review_access(
+    mut card: El,
+    window: &Window,
+    kit: &Kit,
+    request: Option<IssueInviteRequest>,
+) -> El {
+    let model = &window.model;
+    let draft = &model.issuance;
+    let grant = draft.grant.grant();
+    let sharing = InviteCreationSharingReview::of(
+        grant.reads_network(),
+        model.peers(),
+        model.remotes().listed(),
+    );
+    let busy = draft.pending();
+    let permissions = grant
+        .capabilities()
+        .iter()
+        .map(|cap| capability_words(*cap).label)
+        .collect::<Vec<_>>()
+        .join(", ");
+    card = card
+        .child(invite_note("invite-terms", TERMS, kit))
+        .child(invite_note("invite-presets", PRESETS, kit))
+        .child(invite_note(
+            "invite-grant",
+            format!(
+                "{} · {} · {permissions}",
+                grant.summary(),
+                ceiling_words(grant.posture_ceiling()).label
+            ),
+            kit,
+        ))
+        .child(invite_button(
+            kit,
+            "invite-access",
+            if draft.expanded {
+                "Hide permissions"
+            } else {
+                "Edit permissions"
+            },
+            InviteAction::Expand,
+            busy,
+        ));
+    if draft.expanded {
+        card = card.child(super::peers::invite_controls(window, kit));
+    }
+    card = card
+        .child(invite_note(
+            "invite-disclosure",
+            format!(
+                "{} {}",
+                sharing.disclosure,
+                sharing.eligible_relationships_summary.unwrap_or_default()
+            ),
+            kit,
+        ))
+        .child(invite_button(
+            kit,
+            "invite-share",
+            format!(
+                "{} · {}",
+                sharing.share_toggle_label,
+                if draft.sharing.unwrap_or(true) {
+                    "On"
+                } else {
+                    "Off"
+                }
+            ),
+            InviteAction::Share,
+            busy,
+        ));
+    if model.access_reading().invite.is_standing() {
+        card = card.child(invite_note(
+            "invite-blocked",
+            "An invite is live. End it or wait for it to expire before creating another.",
+            kit,
+        ));
+    } else if let Some(request) = request {
+        card = card.child(invite_button(
+            kit,
+            "invite-create",
+            if busy {
+                "Creating invite…"
+            } else {
+                "Create invite"
+            },
+            InviteAction::Create(Box::new(request)),
+            busy,
+        ));
+    }
+    card
+}
+fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
+    let model = &window.model;
+    let now = window.invite_now();
+    if let Some(invite) = model.private_invite(now) {
+        let shown = model.issuance.revealed;
+        card = card
+            .child(invite_note("invite-time", lifetime(invite, now), kit))
+            .child(invite_button(
+                kit,
+                "invite-copy",
+                "Copy invite",
+                InviteAction::Copy,
+                false,
+            ))
+            .child(invite_button(
+                kit,
+                "invite-reveal",
+                if shown { "Hide invite" } else { "Show invite" },
+                InviteAction::Reveal,
+                false,
+            ));
+        if shown {
+            card = card.child(
+                text(invite.invite.0.clone())
+                    .key("invite-secret")
+                    .role("text")
+                    .label("Complete invite")
+                    .selectable(true)
+                    .wrap(),
+            );
+        }
+    } else if model.access_reading().invite.is_standing() {
+        card = card.child(invite_note(
+            "invite-other",
+            "Only the client that created the invite can show or copy it.",
+            kit,
+        ));
+    }
+    if let Some(note) = model.issuance.message {
+        card = card.child(invite_note("invite-result", note, kit));
+    }
+    card
 }
 
 fn invite_recovery(

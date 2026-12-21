@@ -63,6 +63,22 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
     let selected = overlay.selected(peers);
     let now = state.session_now();
 
+    if overlay.revealed
+        && overlay.invite_ended().is_none()
+        && let Some(invite) = overlay.invite()
+    {
+        let mut lines = wrapped_lines(&invite.invite.0, width, theme.text.primary);
+        let hints = wrapped_lines(
+            "↑↓ scroll · t hide invite · Ctrl+C copy invite",
+            width,
+            theme.text.subdued,
+        );
+        let room = height.saturating_sub(hints.len());
+        if lines.len() + 6 > height {
+            let offset = overlay.secret_row.min(lines.len().saturating_sub(room));
+            return lines.drain(offset..).take(room).chain(hints).collect();
+        }
+    }
     let groups = peers
         .iter()
         .enumerate()
@@ -385,7 +401,13 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
                 .map(|grant| format!(" · {}", grant.summary()))
                 .unwrap_or_default();
             wrapped_lines(
-                &format!("Fresh invite{access}"),
+                &format!(
+                    "Fresh invite{access} · {}",
+                    shaman_client_model::invite_ways::lifetime(
+                        invite,
+                        std::time::SystemTime::now()
+                    )
+                ),
                 width,
                 bold(theme.text.primary),
             )
@@ -398,7 +420,14 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
         lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
     }
     lines.extend(wrapped_lines(
-        ended.map_or(invite.invite.0.as_str(), |ended| ended.said()),
+        ended.map_or(
+            if overlay.revealed {
+                invite.invite.0.as_str()
+            } else {
+                "t show invite to copy manually"
+            },
+            |ended| ended.said(),
+        ),
         width,
         theme.text.primary,
     ));
@@ -434,6 +463,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (!serving, "i review serving and invite"),
         (stale, "r regenerate invite"),
         (live, "Ctrl+C copy invite"),
+        (live && overlay.revealed, "t hide invite"),
         (live, "q QR code"),
         (
             state.model.access_reading().invite.is_standing(),

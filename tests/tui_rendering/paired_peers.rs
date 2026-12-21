@@ -239,6 +239,7 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v1-example".into(),
                 serial: 1,
                 ways: vec![way],
@@ -246,12 +247,16 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
         })
         .expect("show the invite");
     assert_says(&application, "Fresh invite · Custom · contained");
+    assert!(!said(&application, (120, 40)).contains("shaman-v1-example"));
+    press_each(&mut application, [KeyCode::Char('t')]);
     assert_says(&application, "shaman-v1-example");
 
     // It is there as long as it stands, whatever is closed meanwhile.
     press_each(&mut application, [KeyCode::Esc]);
     type_terminal_text(&mut application, "/peers");
     press_each(&mut application, [KeyCode::Enter]);
+    assert!(!said(&application, (120, 40)).contains("shaman-v1-example"));
+    press_each(&mut application, [KeyCode::Char('t')]);
     assert_says(&application, "shaman-v1-example");
     press_each(&mut application, [KeyCode::Esc]);
     stands(&mut application, 1, InviteState::Expired);

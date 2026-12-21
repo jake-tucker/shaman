@@ -95,6 +95,7 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: InviteText("shaman-v2-SYNTHETICTESTINVITE".to_owned()),
                 ways: vec![Way::Relay(RELAY_A.to_owned())],
                 serial: 1,
@@ -109,7 +110,10 @@ fn opt_in_alone_opens_no_attempt_and_full_invites_stay_independent_when_disabled
     let mut app = super::support::access_application();
     open_serve_with_relay_invite(&mut app, false);
     let screen = shown(&app);
-    assert!(screen.contains("shaman-v2-SYNTHETICTESTINVITE"), "{screen}");
+    assert!(
+        !screen.contains("shaman-v2-SYNTHETICTESTINVITE"),
+        "{screen}"
+    );
     assert!(screen.contains("q QR code"), "{screen}");
     assert!(
         !screen.contains("p interactive pairing"),
@@ -292,12 +296,15 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
     app.handle_event(ApplicationEvent::InviteIssued {
         request,
         invite: IssuedInvite {
+            expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
             invite: InviteText("shaman-v2-REPLACEMENTINVITE".to_owned()),
             ways: vec![Way::Relay(RELAY_A.to_owned())],
             serial: 2,
         },
     })
     .unwrap();
+    assert!(!shown(&app).contains("shaman-v2-REPLACEMENTINVITE"));
+    press(&mut app, KeyCode::Char('t'));
     let replaced = shown(&app);
     assert!(
         replaced.contains("shaman-v2-REPLACEMENTINVITE"),

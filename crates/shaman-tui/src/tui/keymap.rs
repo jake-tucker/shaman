@@ -860,6 +860,7 @@ pub(super) fn command_for_serve_overlay_event(
                 Some(SemanticCommandId::ServeRegenerateInvite)
             }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => Some(SemanticCommandId::ServeCopyInvite),
+            (KeyCode::Char('t'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRevealInvite),
             (KeyCode::Char('q'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeShowQrCode),
             (KeyCode::Char('p'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeInteractivePair)

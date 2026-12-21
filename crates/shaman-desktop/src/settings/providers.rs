@@ -756,6 +756,13 @@ impl Window {
                 }
                 return Vec::new();
             }
+            OwnAnswer::InviteIssued(id, result) => {
+                if self.model.finish_issuance(id, result) {
+                    tx.focus_when_shown("invite-copy", true);
+                    tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, "invite-copy");
+                }
+                return Vec::new();
+            }
             OwnAnswer::Providers(answer) => answer,
             OwnAnswer::Peers(answer) => {
                 self.take_peers_answer(answer, tx);

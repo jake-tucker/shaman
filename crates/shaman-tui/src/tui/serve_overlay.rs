@@ -195,6 +195,9 @@ pub(super) struct ServeOverlay {
     /// The Invite this Client last issued, kept while it stands whether or not
     /// the overlay is open.
     invite: Option<ShownInvite>,
+    pub(super) revealed: bool,
+    pub(super) secret_row: usize,
+    replacement_review: Option<u64>,
     /// Active or concluded experimental interactive pairing session on `D`,
     /// opened only by explicit user action while a live invite offers a relay.
     interactive: Option<DesktopInteractiveSession>,
@@ -223,6 +226,9 @@ impl Default for ServeOverlay {
         Self {
             state: ServeOverlayState::default(),
             invite: None,
+            revealed: false,
+            secret_row: 0,
+            replacement_review: None,
             interactive: None,
             interactive_replacement: None,
             window: ListWindow::default(),
@@ -1168,6 +1174,8 @@ impl ServeOverlay {
     }
     /// Opens the view of the Peers, which asks nothing of the Server.
     pub(super) fn open(&mut self) {
+        self.revealed = false;
+        self.replacement_review = None;
         self.forget_frame();
         self.window.open();
         self.state = ServeOverlayState::Viewing(PeersView::default());
@@ -1178,6 +1186,7 @@ impl ServeOverlay {
     pub(super) fn begin_invite(&mut self, turns_serving_on: bool) -> ServeRequest {
         self.forget_frame();
         let request = self.issue();
+        self.replacement_review = None;
         self.state = ServeOverlayState::Preparing {
             request,
             turns_serving_on,
@@ -1230,6 +1239,8 @@ impl ServeOverlay {
     }
 
     fn close(&mut self) {
+        self.revealed = false;
+        self.replacement_review = None;
         self.state = ServeOverlayState::Closed;
         self.hide_qr_code();
         self.interactive = None;
@@ -1588,6 +1599,7 @@ impl ServeOverlay {
             return None;
         }
         let shown = self.invite.as_ref()?;
+        let serial = shown.invite.serial;
         let ways = shown.invite.ways.clone();
         let grant = shown.grant.clone();
         let request = self.issue();
@@ -1595,7 +1607,9 @@ impl ServeOverlay {
         if let Some(session) = self.interactive.as_mut() {
             session.mark_replacing();
         }
-        Some((request, IssueInviteRequest::offering(ways).granting(grant)))
+        let mut issuance = IssueInviteRequest::offering(ways).granting(grant);
+        issuance.reviewed_invite = Some(serial);
+        Some((request, issuance))
     }
 
     /// Whether the line saying how this Server's identity key is kept is drawn
@@ -1865,6 +1879,9 @@ impl ServeOverlay {
                     choice.focus_on(&candidates, index);
                 }
             }
+            ServeOverlayState::Viewing(_) if self.revealed => {
+                self.secret_row = self.secret_row.saturating_add_signed(step)
+            }
             ServeOverlayState::Viewing(view) => view.step(peers, step),
             ServeOverlayState::Closed
             | ServeOverlayState::Preparing { .. }
@@ -2132,6 +2149,28 @@ impl ServeOverlay {
     /// Asks for an Invite offering exactly the ways chosen among those
     /// `ways` leave an Invite able to offer, answering the request that
     /// asks.
+    pub(super) fn reviewed_request(
+        &mut self,
+        ways: ServeWays<'_>,
+        live: Option<u64>,
+    ) -> Option<(ServeRequest, IssueInviteRequest)> {
+        if self.replacement_review != live {
+            self.replacement_review = live;
+            if let ServeOverlayState::Choosing(choice) = &mut self.state {
+                let warning = if live.is_some() {
+                    "Creating this invite stops every previous copy from working. Press Enter again to replace it."
+                } else {
+                    "The previous invite ended. Review again."
+                };
+                choice.error = Some(warning.into());
+            }
+            return None;
+        }
+        let (id, mut request) = self.issue_request(ways)?;
+        request.reviewed_invite = Some(live.unwrap_or_default());
+        self.replacement_review = None;
+        Some((id, request))
+    }
     pub(super) fn issue_request(
         &mut self,
         ways: ServeWays<'_>,
@@ -2182,28 +2221,13 @@ impl ServeOverlay {
         let choice = std::mem::take(choice);
         let reviewed = self.disclosure_drawn.get();
         let request = self.issue();
-        let issuance = IssueInviteRequest {
-            grant: if reviewed {
-                choice.grant.grant().into()
-            } else {
-                // If the disclosure and local eligible-relationships preview
-                // could not be shown, stay private without network:read (#1292).
-                let caps: Vec<crate::protocol::PeerCapability> = choice
-                    .grant
-                    .grant()
-                    .capabilities()
-                    .iter()
-                    .copied()
-                    .filter(|cap| *cap != crate::protocol::PeerCapability::NetworkRead)
-                    .collect();
-                PeerGrant::new(caps, choice.grant.grant().posture_ceiling()).into()
-            },
-            network_sharing_reviewed: reviewed,
-            network_sharing: reviewed.then_some(choice.network_sharing),
-            network_sharing_explicit: reviewed && choice.network_sharing_explicit,
-            network_read_explicit: reviewed && choice.network_read_explicit,
-            ..offer
-        };
+        let issuance = invite_ways::review_grant(
+            offer,
+            &choice.grant,
+            reviewed.then_some(choice.network_sharing),
+            choice.network_sharing_explicit,
+            choice.network_read_explicit,
+        );
         self.state = ServeOverlayState::Issuing { request, choice };
         Some((request, issuance))
     }
@@ -2284,7 +2308,7 @@ impl ServeOverlay {
     /// shown as a QR code.
     pub(super) fn qr_code(&self) -> Option<QrCodeView<'_>> {
         let shown = self.shown()?;
-        Some(match (shown.ended, shown.qr_code.as_ref()?) {
+        Some(match (self.invite_ended(), shown.qr_code.as_ref()?) {
             (Some(ended), _) => QrCodeView::Ended(ended),
             (None, Ok(code)) => QrCodeView::Code(code),
             (None, Err(why)) => QrCodeView::Undrawable(why),
@@ -2348,6 +2372,7 @@ impl ServeOverlay {
             self.invite = None;
             return;
         }
+        self.revealed = false;
         if ended != InviteEnded::Spent {
             return;
         }
@@ -2381,7 +2406,11 @@ impl ServeOverlay {
 
     /// What ended the Invite shown, where something has.
     pub(super) fn invite_ended(&self) -> Option<InviteEnded> {
-        self.invite.as_ref()?.ended
+        let shown = self.invite.as_ref()?;
+        shown.ended.or_else(|| {
+            (shown.invite.expires_at <= std::time::SystemTime::now())
+                .then_some(InviteEnded::Expired)
+        })
     }
 
     /// What the picker says of the last Invite, while it stands. Enter would
@@ -2392,7 +2421,7 @@ impl ServeOverlay {
         }
         invite
             .is_standing()
-            .then(|| "The invite issued last still stands, until Enter replaces it".to_owned())
+            .then(|| "The invite issued last still stands. Enter reviews replacement".to_owned())
     }
 
     /// Takes that the Server that issued what is shown has gone. The Invite
@@ -2846,6 +2875,7 @@ mod tests {
         overlay.show_invite(
             issue_req,
             IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: InviteText(fixed_string.clone()),
                 serial: 1,
                 ways: issuance.ways.clone(),

@@ -2081,6 +2081,10 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("settings-serving-confirm", |w| pose_serving(w, None, false)),
     ("settings-serving-starting", |w| pose_serving(w, None, true)),
+    ("settings-invite-permissions", |w| {
+        pose_invite_ways(w, "ways");
+        w.model.issuance.expanded = true;
+    }),
     ("settings-invite-ways", |w| pose_invite_ways(w, "ways")),
     ("settings-invite-empty", |w| pose_invite_ways(w, "empty")),
     ("settings-invite-wsl", |w| pose_invite_ways(w, "wsl")),

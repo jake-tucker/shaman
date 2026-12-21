@@ -950,6 +950,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v1-example".to_owned().into(),
                 serial: 1,
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -1623,6 +1624,7 @@ fn only_a_replacement_discards_a_live_invite_and_offer() {
     app.handle_event(ApplicationEvent::InviteIssued {
         request,
         invite: IssuedInvite {
+            expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
             invite: "shaman-v1-example".to_owned().into(),
             serial: 1,
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -1633,6 +1635,7 @@ fn only_a_replacement_discards_a_live_invite_and_offer() {
     offer.notice = true;
     super::pairing_back::offers(&mut app, vec![offer], vec![]);
     hear(&mut app, unreadable());
+    press(&mut app, KeyCode::Char('t'));
     assert!(shown(&app).contains("shaman-v1-example"), "{}", shown(&app));
     hear(&mut app, saved_identity("b"));
     assert!(!shown(&app).contains("shaman-v1-example"));

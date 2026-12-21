@@ -171,6 +171,7 @@ impl Choices {
                 .filter(|r| self.relays.contains(&r.address))
                 .map(|r| Way::Relay(r.address.clone())),
         );
+        request.reviewed_invite = Some(0);
         request.reviewed_network = self.review(listener, sources, extra);
         request.invite_only_hostnames = extras.names.iter().map(ToString::to_string).collect();
         request.manual_addresses = extras.manual.iter().map(ToString::to_string).collect();
@@ -278,6 +279,11 @@ impl ClientModel {
     }
     pub fn cancel_invite_ways(&mut self) {
         self.invite_choices = None;
+        let private = self.issuance.private.take();
+        self.issuance = Issuance {
+            private,
+            ..Default::default()
+        };
     }
     pub fn prepare_invite_ways(
         &mut self,
@@ -356,7 +362,7 @@ impl ClientModel {
     ) {
         use crate::commands::SemanticCommandId as Id;
         match command {
-            Id::ServeClose => self.invite_choices = None,
+            Id::ServeClose => self.cancel_invite_ways(),
             Id::ServeIssueInvite
                 if self.access_reading().ready && self.access_reading().running == Some(true) =>
             {
@@ -487,7 +493,13 @@ impl ClientModel {
             &Extras::default(),
         ) {
             Ok(r) if self.access_reading().ready && self.access_reading().running == Some(true) => {
-                Some(r)
+                Some(review_grant(
+                    r,
+                    &self.issuance.grant,
+                    Some(self.issuance.sharing.unwrap_or(true)),
+                    self.issuance.sharing.is_some(),
+                    self.issuance.read_explicit,
+                ))
             }
             Ok(_) => None,
             Err(reason) => {
@@ -509,6 +521,141 @@ impl ClientModel {
     }
 }
 
+use crate::paired_peers::GrantDraft;
+use shaman_protocol::{IssueInviteRequest, IssuedInvite, PeerGrantPreset};
+use std::time::SystemTime;
+
+/// A terminal too small for the network disclosure must stay private.
+pub fn review_grant(
+    offer: IssueInviteRequest,
+    draft: &GrantDraft,
+    sharing: Option<bool>,
+    share_explicit: bool,
+    read_explicit: bool,
+) -> IssueInviteRequest {
+    let grant = draft.grant();
+    if let Some(share) = sharing {
+        return offer
+            .granting(grant)
+            .with_reviewed_sharing(share, share_explicit, read_explicit);
+    }
+    offer.granting(shaman_protocol::PeerGrant::new(
+        grant
+            .capabilities()
+            .iter()
+            .copied()
+            .filter(|c| *c != shaman_protocol::PeerCapability::NetworkRead),
+        grant.posture_ceiling(),
+    ))
+}
+
+pub const TERMS: &str = "The first device to use this invite gets access here. Pairing again replaces its entire grant. Access in the other direction stays the same.";
+pub const PRESETS: &str = "Observe / Ask reads sessions. Operate / Routine (default) also runs sessions, browses directories, reads usage and reads and changes GitHub with this machine’s account. Full / Unrestricted includes autonomous work. Choose individual permissions for custom access or Paused for none.";
+
+#[derive(Clone, Debug)]
+pub struct Issuance {
+    pub grant: GrantDraft,
+    pub expanded: bool,
+    pub sharing: Option<bool>,
+    pub read_explicit: bool,
+    pending: Option<uuid::Uuid>,
+    private: Option<IssuedInvite>,
+    pub revealed: bool,
+    pub message: Option<&'static str>,
+}
+
+impl Default for Issuance {
+    fn default() -> Self {
+        Self {
+            grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
+            expanded: false,
+            sharing: None,
+            read_explicit: false,
+            pending: None,
+            private: None,
+            revealed: false,
+            message: None,
+        }
+    }
+}
+impl Issuance {
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub(crate) fn observe(&mut self, standing: &shaman_protocol::InviteStanding) {
+        if self.private.as_ref().is_some_and(|i| {
+            standing.serial > i.serial || (standing.serial == i.serial && !standing.is_standing())
+        }) {
+            *self = Self::default();
+        }
+    }
+    pub fn copy_result(&mut self, serial: u64, ok: bool) {
+        if self.private.as_ref().is_some_and(|i| i.serial == serial) {
+            self.message = Some(if ok {
+                "Invite copied"
+            } else {
+                "Copy failed. Show the invite, select all its text and copy manually."
+            });
+        }
+    }
+}
+impl ClientModel {
+    pub fn private_invite(&self, now: SystemTime) -> Option<&IssuedInvite> {
+        let i = self.issuance.private.as_ref()?;
+        let a = self.access_reading();
+        (a.ready
+            && a.running == Some(true)
+            && now < i.expires_at
+            && a.invite.serial == i.serial
+            && a.invite.is_standing())
+        .then_some(i)
+    }
+    pub fn start_issuance(
+        &mut self,
+        reviewed: &IssueInviteRequest,
+    ) -> Option<(uuid::Uuid, IssueInviteRequest)> {
+        if self.issuance.pending() || self.access_reading().invite.is_standing() {
+            return None;
+        }
+        let request = self.invite_ways()?.request?;
+        if &request != reviewed {
+            self.issuance.message = Some("The ways changed. Review them again.");
+            return None;
+        }
+        let id = uuid::Uuid::new_v4();
+        self.issuance.pending = Some(id);
+        self.issuance.message = None;
+        Some((id, request))
+    }
+    pub fn finish_issuance(&mut self, id: uuid::Uuid, result: Option<IssuedInvite>) -> bool {
+        if self.issuance.pending != Some(id) {
+            return false;
+        }
+        self.issuance.pending = None;
+        let Some(i) = result else {
+            self.issuance.message = Some(
+                "Could not confirm creation. Check serving, current invites and selected ways before trying again.",
+            );
+            return false;
+        };
+        self.cancel_invite_ways();
+        self.issuance.private = Some(i);
+        self.issuance.observe(&self.access_reading.invite);
+        self.issuance.private.is_some()
+    }
+}
+pub fn lifetime(invite: &shaman_protocol::IssuedInvite, now: std::time::SystemTime) -> String {
+    let seconds = invite
+        .expires_at
+        .duration_since(now)
+        .unwrap_or_default()
+        .as_secs();
+    format!(
+        "Anyone can use this once · {}:{:02} left of ten minutes",
+        seconds / 60,
+        seconds % 60
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +668,39 @@ mod tests {
     }
     fn event(m: &mut ClientModel, event: crate::events::ManagedEvent) {
         let _ = m.take_lifecycle_event(&event, std::time::Instant::now());
+    }
+    #[test]
+    fn private_copy_requires_a_matching_live_standing_and_unexpired_server_deadline() {
+        let mut issuer = model();
+        let mut observer = model();
+        let now = SystemTime::UNIX_EPOCH;
+        let expires_at = now + std::time::Duration::from_secs(600);
+        issuer.prepare_invite_ways(vec![Way::Wsl { port: 1234 }], None, &[]);
+        let review = issuer.invite_ways().unwrap().request.unwrap();
+        let (id, _) = issuer.start_issuance(&review).unwrap();
+        let issued = IssuedInvite {
+            invite: "private-value".into(),
+            serial: 1,
+            expires_at,
+            ways: review.ways,
+        };
+        assert!(!issuer.finish_issuance(uuid::Uuid::new_v4(), Some(issued.clone())));
+        assert!(issuer.finish_issuance(id, Some(issued)));
+        assert!(issuer.private_invite(now).is_none());
+        for client in [&mut issuer, &mut observer] {
+            event(
+                client,
+                crate::events::ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                    serial: 1,
+                    state: shaman_protocol::InviteState::Standing,
+                    ..Default::default()
+                }),
+            );
+            assert!(!format!("{client:?}").contains("private-value"));
+        }
+        assert!(observer.private_invite(now).is_none());
+        assert!(lifetime(issuer.private_invite(now).unwrap(), now).contains("10:00"));
+        assert!(issuer.private_invite(expires_at).is_none());
     }
     #[test]
     fn preparation_before_listener_never_adds_host_only_to_a_network_invite() {

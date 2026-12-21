@@ -671,6 +671,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let lapsed = crate::composer::poll(window, clock, tx);
     let approval = crate::approval::poll(window, clock, tx);
     let ticked = sessions::poll(window, clock, tx);
+    let invite = window.poll_invite(tx);
     band::poll(window);
     let aside_tick = aside::poll(window, clock, tx);
     let subagent = crate::subagent::poll(window, tx);
@@ -696,6 +697,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || lapsed
         || approval
         || ticked
+        || invite
         || aside_tick
         || subagent
         || counted

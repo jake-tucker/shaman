@@ -3372,6 +3372,8 @@ pub struct ReviewedNetwork {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueInviteRequest {
+    /// Interactive review. Zero requires no live invite, otherwise replace only this serial.
+    pub reviewed_invite: Option<u64>,
     #[serde(default)]
     pub reviewed_network: Option<ReviewedNetwork>,
     pub ways: Vec<Way>,
@@ -3418,6 +3420,7 @@ impl IssueInviteRequest {
     pub fn offering(ways: Vec<Way>) -> Self {
         Self {
             ways,
+            reviewed_invite: None,
             reviewed_network: None,
             configured_hostnames: Vec::new(),
             invite_only_hostnames: Vec::new(),
@@ -3459,6 +3462,7 @@ impl IssueInviteRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssuedInvite {
+    pub expires_at: std::time::SystemTime,
     pub invite: InviteText,
     /// Which Invite of this Server it is, for [`InviteStanding`] to be told of.
     pub serial: u64,

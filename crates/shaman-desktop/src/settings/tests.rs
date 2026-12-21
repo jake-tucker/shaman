@@ -7129,3 +7129,97 @@ fn invite_sole_unreachable_relay_warns_but_stays_selected() {
             .contains("https://relay.example")
     );
 }
+
+#[test]
+fn reviewed_invite_is_hidden_and_only_copied_on_request() {
+    use crate::run::own::{OwnAnswer, OwnRequest};
+    use shaman_protocol::{InviteStanding, InviteState, IssuedInvite, PeerGrantPreset};
+    for platform in Platform::ALL {
+        let opened = Opening::new().open();
+        let mut rt = opened.rt;
+        let copied = opened.recorded.copied;
+        let mut replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-ways");
+        let now = std::rc::Rc::new(std::cell::Cell::new(crate::testing::NOW));
+        rt.update(|w, _| {
+            w.platform = platform;
+            w.session_clock = crate::window::SessionClock::at(now.clone());
+        });
+        settled(&mut rt);
+        let button = |rt: &Runtime<Window>, key: &str, label: &str| {
+            let e = element(rt, key);
+            assert_eq!(e.role, "button");
+            assert_eq!(e.label.as_deref(), Some(label));
+        };
+        button(&rt, "invite-access", "Edit permissions");
+        button(&rt, "invite-create", "Create invite");
+        scroll_list_to(&mut rt, "invite-create");
+        press(&mut rt, "invite-create");
+        let (id, request) = asked(&mut replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Own(OwnRequest::IssueInvite(id, r)) => Some((id, r)),
+                _ => None,
+            })
+            .expect("one reviewed request");
+        assert_eq!(request.reviewed_invite, Some(0));
+        assert_eq!(request.grant, PeerGrantPreset::Operate.grant().into());
+        let secret = "shaman-v2-".to_owned() + &"a".repeat(1100);
+        land(
+            &mut rt,
+            server(ManagedEvent::InviteStanding(InviteStanding {
+                serial: 7,
+                state: InviteState::Standing,
+                ..Default::default()
+            })),
+        );
+        assert!(find(&rt, "invite-copy").is_none());
+        crate::testing::hand_own(
+            &mut rt,
+            OwnAnswer::InviteIssued(
+                id,
+                Some(IssuedInvite {
+                    serial: 7,
+                    invite: secret.clone().into(),
+                    ways: request.ways,
+                    expires_at: std::time::SystemTime::UNIX_EPOCH
+                        + std::time::Duration::from_millis(crate::testing::NOW + 600_000),
+                }),
+            ),
+        );
+        settled(&mut rt);
+        button(&rt, "invite-copy", "Copy invite");
+        button(&rt, "invite-reveal", "Show invite");
+        assert_eq!(focused(&rt).as_deref(), Some("invite-copy"));
+        assert!(find(&rt, "invite-secret").is_none());
+        assert!(copied.borrow().is_empty());
+        send_key(&mut rt, Key::Enter, BARE);
+        assert_eq!(copied.borrow().as_slice(), std::slice::from_ref(&secret));
+        rt.update(|w, _| w.model.issuance.copy_result(7, false));
+        settled(&mut rt);
+        assert!(text_of(&rt, "invite-result").contains("manually"));
+        scroll_list_to(&mut rt, "invite-reveal");
+        press(&mut rt, "invite-reveal");
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "invite-secret"), secret);
+        button(&rt, "invite-reveal", "Hide invite");
+        assert!(text_of(&rt, "invite-time").contains("10:00"));
+        now.set(crate::testing::NOW + 600_000);
+        rt.frame(1.1);
+        settled(&mut rt);
+        assert!(find(&rt, "invite-secret").is_none());
+        assert!(find(&rt, "invite-copy").is_none());
+        land(
+            &mut rt,
+            server(ManagedEvent::InviteStanding(InviteStanding {
+                serial: 7,
+                state: InviteState::Expired,
+                ..Default::default()
+            })),
+        );
+        settled(&mut rt);
+        assert!(find(&rt, "invite-secret").is_none() && find(&rt, "invite-copy").is_none());
+        assert_eq!(*copied.borrow(), [secret]);
+    }
+}
