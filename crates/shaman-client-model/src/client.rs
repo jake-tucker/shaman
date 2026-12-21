@@ -1160,7 +1160,13 @@ impl ClientModel {
                 }
             }
         }
-        self.notices.receive_remote_ended(name, reason);
+        self.notices.receive_remote_ended(
+            name,
+            reason,
+            self.remotes()
+                .named(name)
+                .map(|remote| remote.fingerprint.clone()),
+        );
     }
 
     /// Leaves `origin` for this machine's Landing (`Outlook::Local`): closes
@@ -1187,7 +1193,13 @@ impl ClientModel {
         applied.left_behind = turned.left_behind;
         self.note_left_behind_attachments(&applied.left_behind.in_draft);
         self.settle_remote_failure(composer_message);
-        self.notices.receive_remote_ended(name, reason);
+        self.notices.receive_remote_ended(
+            name,
+            reason,
+            self.remotes()
+                .named(name)
+                .map(|remote| remote.fingerprint.clone()),
+        );
         applied.outlook_left_remote = Some(OutlookLeftRemote {
             origin: origin.clone(),
             reason,

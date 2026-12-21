@@ -5,6 +5,12 @@ use rune_kit::{Button, Kit, TextInput};
 use shaman_client_model::{commands::SemanticCommandId as Command, invite::Review};
 
 use shaman_client_model::invite::ReverseAccess;
+#[derive(Clone)]
+pub(crate) enum Opener {
+    Control(String),
+    Surface(shaman_client_model::keys::KeySurface),
+}
+
 impl Window {
     pub(crate) fn verify_machine(&mut self) {
         if let Some(ask) = self.model.verify_draft() {
@@ -22,6 +28,7 @@ impl Window {
         });
     }
     pub(crate) fn close_invite(&mut self) {
+        self.invite_opener = None;
         self.offer_setup = false;
         self.model.close_invite();
         self.invite_field = TextEdit::new("");
@@ -29,8 +36,29 @@ impl Window {
     /// The explicit pairing command also searches. A private paste from
     /// the access bar opens only the offline field.
     pub(crate) fn pair_with_machine(&mut self, tx: &mut Tx) {
+        let opener = if self.settings.is_open() {
+            Opener::Control(format!("access-{}", Command::PairOpen.as_str()))
+        } else {
+            Opener::Surface(
+                self.leave_look_into()
+                    .unwrap_or_else(|| self.model.key_surface()),
+            )
+        };
+        self.begin_pairing(None, opener, tx);
+    }
+    pub(crate) fn begin_pairing(&mut self, pin: Option<String>, opener: Opener, tx: &mut Tx) {
+        if self.guard_access_switch(
+            crate::settings::switch::Destination::Pair(pin.clone(), opener.clone()),
+            tx,
+        ) {
+            return;
+        }
+        self.invite_opener = Some(opener);
         self.invite_action(Command::PairOpen, 0, tx);
         self.discover(false);
+        if let Some(pin) = pin {
+            self.model.expect_machine(pin);
+        }
     }
     fn discover(&mut self, refresh: bool) {
         let request = self.model.start_discovery(refresh);
@@ -109,7 +137,15 @@ impl Window {
                 self.close_invite();
                 self.run_command(Command::RelayOpen, tx);
             }
-            Command::ConnectClose => self.close_invite(),
+            Command::ConnectClose => {
+                let opener = self.invite_opener.take();
+                self.close_invite();
+                match opener {
+                    Some(Opener::Control(key)) => tx.focus_when_shown(key, true),
+                    Some(Opener::Surface(surface)) => self.restore_focus_to(surface, tx),
+                    None => {}
+                }
+            }
             Command::ConnectReviewBack if self.model.has_retarget_warning() => {
                 self.model.back_to_discovery();
                 self.present_invite();
@@ -187,6 +223,7 @@ fn action(kit: &Kit, label: impl Into<String>, command: Command, index: usize) -
         .on_press(move |w: &mut Window, tx: &mut Tx| w.invite_action(command, index, tx))
         .build(kit)
         .key(format!("invite-{}-{index}", command.as_str()))
+        .press_on_return()
         .label(label)
 }
 
@@ -431,15 +468,6 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     "invite-result".into(),
                     lines.next().unwrap_or_default().into(),
                 ));
-                if w.model.paired_remote().is_some() {
-                    body = body.child(line(
-                        "invite-reverse-help".into(),
-                        "Each direction has its own permissions and can be removed separately. \
-                         To pair in the other direction with a second invite, choose Invite a computer \
-                         on this machine and use the new invite on the other computer."
-                            .into(),
-                    ));
-                }
                 for (i, detail) in lines.enumerate() {
                     body = body.child(line(format!("invite-result-detail-{i}"), detail.into()));
                 }
@@ -717,12 +745,13 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             Command::ConnectClose,
             0,
         ))
-        .modal_tx(true, |w: &mut Window, tx: &mut Tx| {
-            let command = if w.model.has_retarget_warning() || w.model.invite_login_open() {
-                Command::ConnectReviewBack
-            } else {
-                Command::ConnectClose
-            };
+        .modal_tx(true, move |w: &mut Window, tx: &mut Tx| {
+            let command =
+                if verified || w.model.has_retarget_warning() || w.model.invite_login_open() {
+                    Command::ConnectReviewBack
+                } else {
+                    Command::ConnectClose
+                };
             w.invite_action(command, 0, tx)
         })
         .modal_click_outside(true);

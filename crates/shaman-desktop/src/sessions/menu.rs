@@ -5,7 +5,7 @@
 //! window.
 //!
 //! A secondary press on an `[unreachable]` Remote row opens its own menu offering `"Log in to reconnect"` when a Relay
-//! needs a login, or `"Try again"` otherwise.
+//! needs a login, "Pair again" for revoked access, or the relevant connection remedy.
 
 use rune::{El, PointerPress, Tx};
 use rune_kit::{Kit, MenuItem, context_menu};
@@ -116,13 +116,11 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
         let action = window.interruption_action(&origin);
         let busy = action == shaman_client_model::relays::RecoveryAction::Retry
             && window.model.is_origin_retrying(&origin);
-        let key = if matches!(
-            action,
-            shaman_client_model::relays::RecoveryAction::Relay { .. }
-        ) {
-            "unreachable-menu-login"
-        } else {
-            "unreachable-menu-retry"
+        use shaman_client_model::relays::RecoveryAction;
+        let key = match &action {
+            RecoveryAction::Relay { .. } => "unreachable-menu-login",
+            RecoveryAction::PairAgain => "unreachable-menu-pair-again",
+            _ => "unreachable-menu-retry",
         };
         unreachable_built = unreachable_built.item(
             MenuItem::new(if busy { TRYING } else { action.label() })

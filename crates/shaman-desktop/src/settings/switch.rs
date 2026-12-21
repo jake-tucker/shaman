@@ -9,6 +9,8 @@ use shaman_client_model::access::{DISCARD_EFFECTS, DISCARD_QUESTION};
 #[derive(Clone)]
 pub(crate) enum Destination {
     Group(SettingGroup),
+    Pair(Option<String>, crate::invite::Opener),
+    Invite(shaman_client_model::commands::SemanticCommandId),
     Offer(uuid::Uuid),
     Peer {
         id: String,
@@ -138,6 +140,10 @@ impl Window {
         self.model.cancel_relay_serving();
         self.settings.discard_access_input();
         match destination {
+            Destination::Pair(pin, opener) => self.begin_pairing(pin, opener, tx),
+            Destination::Invite(command) => {
+                self.open_serving(command, tx);
+            }
             Destination::Offer(id) => self.offer_action(
                 id,
                 shaman_client_model::commands::SemanticCommandId::ConnectAcceptOffer,

@@ -56,7 +56,7 @@ pub(crate) enum StripNoticeId {
 /// The at-most-one action a Notice in the strip may offer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NoticeAction {
-    PairAgain,
+    PairAgain(String),
     Offer(uuid::Uuid),
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
@@ -83,7 +83,7 @@ pub(crate) enum NoticeAction {
 impl NoticeAction {
     fn label(&self) -> &'static str {
         match self {
-            NoticeAction::PairAgain => "Pair again",
+            NoticeAction::PairAgain(_) => "Pair again",
             NoticeAction::Offer(_) => "Review offer",
             NoticeAction::Identity => "Remote access",
             NoticeAction::Login(_) => "Log in",
@@ -211,17 +211,12 @@ impl NoticeStrip {
                     | NoticeKind::IdentityRuntimeFailed
                     | NoticeKind::IdentitySoftwareKeyHardwareAvailable,
                 ) => Some(NoticeAction::Identity),
-                (None, NoticeKind::RemoteEnded)
-                    if matches!(
-                        notice.identity,
-                        NoticeIdentity::RemoteEnded(
-                            _,
-                            shaman_client_model::remotes::RemoteLeftReason::RemovedByRemote
-                        )
-                    ) =>
-                {
-                    Some(NoticeAction::PairAgain)
-                }
+                (None, NoticeKind::RemoteEnded) => match &notice.identity {
+                    NoticeIdentity::RemoteEnded(_, Some(pin)) => {
+                        Some(NoticeAction::PairAgain(pin.clone()))
+                    }
+                    _ => None,
+                },
                 (None, NoticeKind::SettingsDiagnostics) if has_log => Some(NoticeAction::ShowLog),
                 (None, _) => None,
             };
@@ -349,12 +344,11 @@ impl Window {
             return;
         };
         match action {
-            NoticeAction::PairAgain => {
-                self.run_command(
-                    shaman_client_model::commands::SemanticCommandId::PairOpen,
-                    tx,
-                );
-            }
+            NoticeAction::PairAgain(pin) => self.begin_pairing(
+                Some(pin),
+                crate::invite::Opener::Control("notice-strip-action".into()),
+                tx,
+            ),
             NoticeAction::Offer(id) => {
                 use shaman_client_model::commands::SemanticCommandId as Id;
                 if self.run_command(Id::RemoteAccessOpen, tx) {

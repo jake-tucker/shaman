@@ -8061,6 +8061,16 @@ impl Application {
         }
     }
 
+    fn begin_pairing(&mut self, pin: Option<String>) -> ApplicationTransition {
+        self.state.connect_overlay.open_invite_entry();
+        let machines = self.state.model.start_discovery(false);
+        if let Some(pin) = pin {
+            self.state.model.expect_machine(pin);
+        }
+        self.state.close_composer_mode();
+        ApplicationTransition::BeginPairing(machines)
+    }
+
     /// Tries an Origin that has stopped answering again, now, rather than
     /// waiting its backoff out. It is this Client's own reading of what is
     /// recovering that says whether there is anything to try — not the
@@ -8078,6 +8088,13 @@ impl Application {
         }
         use shaman_client_model::relays::{RecoveryAction, RelayRemedy};
         match self.state.recovery_action(&outlook) {
+            RecoveryAction::PairAgain => {
+                let pin = outlook
+                    .remote_name()
+                    .and_then(|name| self.state.model.remotes().named(name))
+                    .map(|remote| remote.fingerprint.clone());
+                self.begin_pairing(pin)
+            }
             RecoveryAction::Relay {
                 address,
                 remedy: RelayRemedy::Review,
@@ -12274,12 +12291,7 @@ impl Application {
                 self.state.close_composer_mode();
                 Ok(ApplicationTransition::BeginConnecting)
             }
-            SemanticCommandId::PairOpen => {
-                self.state.connect_overlay.open_invite_entry();
-                let machines = self.state.model.start_discovery(false);
-                self.state.close_composer_mode();
-                Ok(ApplicationTransition::BeginPairing(machines))
-            }
+            SemanticCommandId::PairOpen => Ok(self.begin_pairing(None)),
             SemanticCommandId::ConnectConfirm => {
                 if self.state.model.has_retarget_warning() {
                     self.state.model.accept_invite_target();

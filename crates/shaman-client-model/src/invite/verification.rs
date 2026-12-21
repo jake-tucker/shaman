@@ -464,24 +464,28 @@ impl PairCommand {
         }
     }
 }
-fn pairing_success(remote: &shaman_protocol::Remote, offered: bool) -> String {
-    let next = if offered {
+impl ClientModel {
+    fn pairing_success(&self, remote: &shaman_protocol::Remote, offered: bool) -> String {
+        let next = if offered {
+            format!(
+                "\nYou've offered {} access to this machine. Waiting for an answer.",
+                remote.name
+            )
+        } else if self.has_reverse_access(&remote.fingerprint) {
+            String::new()
+        } else {
+            "\nFor access in the other direction, create another invite here with /serve and use it on the other computer with /pair. Each direction has its own permissions and can be removed separately.".to_owned()
+        };
         format!(
-            "You've offered {} access to this machine. Waiting for an answer.",
-            remote.name
+            "Paired with {}. Access: {}.{next}",
+            remote.name,
+            remote
+                .grant()
+                .as_ref()
+                .map(rights)
+                .unwrap_or_else(|| "unknown".into())
         )
-    } else {
-        "Use another invite for access in the other direction.".to_owned()
-    };
-    format!(
-        "Paired with {}. Access: {}.\n{next}",
-        remote.name,
-        remote
-            .grant()
-            .as_ref()
-            .map(rights)
-            .unwrap_or_else(|| "unknown".into())
-    )
+    }
 }
 pub const UNSAVED: &str = "Paired, but couldn't save this remote. Retry saving before restarting the local server or you may lose this remote.";
 pub const UNCERTAIN: &str = "Access may have changed. A working earlier pairing cannot confirm this attempt. Check access and use a fresh invite.";
@@ -512,7 +516,7 @@ impl ClientModel {
         self.paired_remote()
             .filter(|r| r.fingerprint == remote.fingerprint)
             .and_then(|_| self.pairing.result.clone())
-            .unwrap_or_else(|| pairing_success(remote, offered))
+            .unwrap_or_else(|| self.pairing_success(remote, offered))
     }
     pub fn pairing(&self) -> &PairingProgress {
         &self.pairing
@@ -597,7 +601,7 @@ impl ClientModel {
                 if !self.pairing.dismissed {
                     self.pairing.saved = Some(Box::new(remote.clone()));
                 }
-                let message = pairing_success(remote, self.pairing.offered);
+                let message = self.pairing_success(remote, self.pairing.offered);
                 if !self.pairing.dismissed {
                     self.pairing.result = Some(message.clone());
                 }

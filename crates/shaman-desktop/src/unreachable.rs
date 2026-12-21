@@ -117,6 +117,10 @@ fn banner_reading_for_origin(
             let retrying = window.model.is_origin_retrying(origin);
             let action = window.interruption_action(origin);
             let (summary, detail) = match &action {
+                RecoveryAction::PairAgain => (
+                    format!("{name} · Pairing ended"),
+                    Some("Use a fresh invite from this machine.".into()),
+                ),
                 RecoveryAction::Details {
                     summary,
                     explanation,
@@ -293,13 +297,16 @@ fn action_button(
     kit: &Kit,
 ) -> El {
     let busy = retrying && action == RecoveryAction::Retry;
-    Button::new(if busy { TRYING } else { action.label() })
+    let label = if busy { TRYING } else { action.label() };
+    Button::new(label)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .disabled(busy)
         .on_press(move |w: &mut Window, tx: &mut Tx| w.recover_origin(tx, &origin))
         .build(kit)
         .key(key.into())
+        .label(label)
+        .press_on_return()
         .preserve_focus_on_press(true)
 }
 
@@ -313,6 +320,18 @@ impl Window {
             RecoveryAction::Details { .. } => {
                 if let Some(name) = origin.remote_name() {
                     self.show_recovery_details(name, tx);
+                }
+            }
+            RecoveryAction::PairAgain => {
+                if let Some(remote) = origin
+                    .remote_name()
+                    .and_then(|name| self.model.remotes().named(name))
+                {
+                    self.begin_pairing(
+                        Some(remote.fingerprint.clone()),
+                        crate::invite::Opener::Surface(self.model.key_surface()),
+                        tx,
+                    );
                 }
             }
             RecoveryAction::Retry => {

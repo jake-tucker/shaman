@@ -78,7 +78,7 @@ pub(crate) const THIS_MACHINE: &str = "This machine";
 /// The badge marking an Unreachable Remote in the "Look into" group.
 pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
 
-/// The dimmed closing line of the "Look into" group.
+/// The pairing action at the end of the "Look into" group.
 pub(crate) const PAIR_HINT: &str = "Pair with a machine…";
 
 /// Element key of the Windows-only WSL item in the "Look into" group.
@@ -408,7 +408,6 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         MenuItem::new(PAIR_HINT)
             .key("outlook-pair-hint")
             .on_select_tx(|window: &mut Window, tx: &mut Tx| {
-                window.leave_look_into();
                 window.run_command(SemanticCommandId::PairOpen, tx);
             }),
     );

@@ -1106,6 +1106,44 @@ fn narrow_machine_row_manages_each_direction_without_contacting_the_remote() {
         assert_eq!(text_of(&rt, &key("inbound")), "Not paired");
         assert!(find(&rt, &key("edit")).is_none());
         assert!(find(&rt, &key("from-here")).is_some());
+        assert_eq!(
+            text_of(&rt, "access-serve.invite.phone-help"),
+            "Show a QR code for your phone"
+        );
+        let again = key("pair-again");
+        let button = element(&rt, &again);
+        assert_eq!(button.role, "button");
+        assert_eq!(
+            button.label.as_deref(),
+            Some("Pair again with studio · ab12cd34")
+        );
+        rt.use_clipboard(&rune::clipboard::memory());
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, again.clone())
+        });
+        settled(&mut rt);
+        rt.update(|w, _| {
+            w.settings.relay_input = rune::TextEdit::new("https://unfinished.example")
+        });
+        press(&mut rt, &again);
+        settled(&mut rt);
+        assert!(find(&rt, "invite-retry").is_none());
+        press(&mut rt, "access-discard-confirm");
+        settled(&mut rt);
+        assert!(find(&rt, "invite-retry").is_some());
+        rt.paste(crate::invite::example());
+        settled(&mut rt);
+        assert!(
+            rt.state
+                .model
+                .retarget_warning()
+                .unwrap()
+                .contains(&peer.fingerprint)
+        );
+        esc(&mut rt);
+        esc(&mut rt);
+        settled(&mut rt);
+        assert_eq!(focused(&rt), Some(again));
     }
 }
 
@@ -1579,7 +1617,7 @@ fn peers_starts_on_inbound_details_and_manage_starts_on_the_machine() {
 
 #[test]
 fn switching_remote_workflows_asks_before_discarding_and_cancel_keeps_input() {
-    for destination in ["group", "map", "wsl"] {
+    for destination in ["group", "map", "wsl", "pair", "computer", "phone"] {
         let (Opened { mut rt, .. }, _replies) = on_paired_peers(&[laptop()]);
         rt.update(|w, _| {
             w.platform = crate::platform::Platform::Windows;
@@ -1589,6 +1627,17 @@ fn switching_remote_workflows_asks_before_discarding_and_cancel_keeps_input() {
             rt.update(|w, tx| match destination {
                 "group" => w.show_settings_group(SettingGroup::General, true, tx),
                 "map" => w.open_network_map_for_peer(&laptop().id, tx),
+                "pair" => w.pair_with_machine(tx),
+                "computer" | "phone" => {
+                    assert!(w.run_command(
+                        if destination == "computer" {
+                            SemanticCommandId::InviteComputer
+                        } else {
+                            SemanticCommandId::InvitePhone
+                        },
+                        tx
+                    ));
+                }
                 _ => {
                     assert!(w.open_wsl_dialog(tx));
                 }
@@ -1611,6 +1660,8 @@ fn switching_remote_workflows_asks_before_discarding_and_cancel_keeps_input() {
         match destination {
             "group" => assert_eq!(rt.state.settings.group, SettingGroup::General),
             "map" => assert!(rt.state.network_map_open()),
+            "pair" => assert!(find(&rt, "invite-retry").is_some()),
+            "computer" | "phone" => assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess),
             _ => assert!(rt.state.model.wsl().is_open()),
         }
     }

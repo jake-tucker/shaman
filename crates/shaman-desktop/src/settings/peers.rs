@@ -6,7 +6,7 @@
 //! ([`PeersView`]). An edit is kept apart until "Save", which asks for the whole of it at once, since narrowing a Peer
 //! part by part would cut what it follows and stop what its Agents have running more than once. Each request is the
 //! window's own ([`crate::run::own`]); what it changed arrives with the Peers the Server tells next, so an answer here
-//! only says whether it was done. No Invite is issued here: that is a terminal's.
+//! only says whether it was done. Invite actions open the shared serving review.
 
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
@@ -773,10 +773,22 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
             .label("Cancel invite…"),
         );
     }
-    for (command, label) in [
-        (SemanticCommandId::PairOpen, "Pair with a machine"),
-        (SemanticCommandId::InviteComputer, "Invite a computer"),
-        (SemanticCommandId::InvitePhone, "Invite a phone"),
+    for (command, label, help) in [
+        (
+            SemanticCommandId::PairOpen,
+            "Pair with a machine",
+            "Use another computer from here",
+        ),
+        (
+            SemanticCommandId::InviteComputer,
+            "Invite a computer",
+            "Let another computer access this machine",
+        ),
+        (
+            SemanticCommandId::InvitePhone,
+            "Invite a phone",
+            "Show a QR code for your phone",
+        ),
     ] {
         list = list.child(
             reached(
@@ -790,6 +802,15 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
             )
             .label(label),
         );
+        if window.model.peers().is_empty() {
+            list = list.child(
+                text(help)
+                    .key(format!("access-{}-help", command.as_str()))
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
     }
     if machines.is_empty() {
         return list.child(
@@ -1148,12 +1169,20 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
         };
         let outbound = machine.pending_outbound();
         if !machine.remotes.is_empty() {
+            let fingerprint = pin.to_owned();
             body = body.child(
                 reached(
                     Button::new("Pair again")
                         .variant(ButtonVariant::Outline)
-                        .on_press(|w: &mut Window, tx: &mut Tx| {
-                            w.run_command(SemanticCommandId::PairOpen, tx);
+                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                            w.begin_pairing(
+                                Some(fingerprint.clone()),
+                                crate::invite::Opener::Control(part_key(
+                                    &fingerprint,
+                                    "pair-again",
+                                )),
+                                tx,
+                            );
                         })
                         .build(kit)
                         .key(key("pair-again")),

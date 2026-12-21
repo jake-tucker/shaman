@@ -3058,11 +3058,11 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.review_raw("shaman-v2-ABCD");
         w.present_invite();
     }),
-    // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above dimmed PAIR_HINT.
+    // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above the pairing action.
     ("wsl-look-into-setup", |w| {
         pose_wsl_look_into(w, false);
     }),
-    // Windows Sidebar "Look into" menu with a paired WSL remote: active "WSL distros…" directly above dimmed PAIR_HINT.
+    // Windows Sidebar "Look into" menu with a paired WSL remote: active "WSL distros…" directly above the pairing action.
     ("wsl-look-into-distros", |w| {
         pose_wsl_look_into(w, true);
     }),

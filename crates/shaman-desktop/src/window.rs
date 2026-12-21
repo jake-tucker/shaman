@@ -206,6 +206,7 @@ pub(crate) struct Window {
     /// pill was laid out, and whether Shaman was updated under the window.
     pub(crate) update: crate::update::UpdateView,
     /// Settings temporarily covers a verified invite while fixing reverse access.
+    pub(crate) invite_opener: Option<crate::invite::Opener>,
     pub(crate) offer_setup: bool,
     /// Rune editor for the local name or private paste field.
     pub(crate) invite_field: rune::TextEdit,
@@ -432,6 +433,7 @@ impl Window {
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
             update: crate::update::UpdateView::default(),
+            invite_opener: None,
             offer_setup: false,
             invite_field: rune::TextEdit::new(""),
             wsl: crate::wsl::WslView::default(),
