@@ -36,8 +36,8 @@ async fn surviving_standby_preserves_in_flight_action_and_publisher_over_fresh_d
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_speculative_standby_waits_for_capacity_before_joining_the_relay() {
-    timeout(TEST_TIMEOUT, phone(Scenario::ReservedOnly))
+async fn a_speculative_standby_waits_for_capacity_before_joining_or_reproving() {
+    timeout(TEST_TIMEOUT, phone(Scenario::StandbyCredit))
         .await
         .unwrap();
 }
@@ -45,7 +45,7 @@ async fn a_speculative_standby_waits_for_capacity_before_joining_the_relay() {
 #[derive(PartialEq)]
 enum Scenario {
     Viewing,
-    ReservedOnly,
+    StandbyCredit,
     LoseDirect,
     LoseBoth,
 }
@@ -93,8 +93,9 @@ async fn phone(scenario: Scenario) {
             .with_probe_interval(INTERVAL)
             .with_poll_tick(Duration::from_millis(5)),
     );
-    if scenario == Scenario::ReservedOnly {
-        config.reserved_spare_paths = config.max_concurrent_paths.get() - 1;
+    let under_pressure = scenario == Scenario::StandbyCredit;
+    if under_pressure {
+        config.reserved_spare_paths = config.max_concurrent_paths.get() - 2;
     }
     let bind = |tls| {
         PacketRoutes::bind(
@@ -155,14 +156,30 @@ async fn phone(scenario: Scenario) {
         reqwest::Proxy::http(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
     );
     let destination = fixture.saved.local_addr().unwrap();
+    let (disconnect, cut) = tokio::sync::oneshot::channel();
+    let (reconnecting, mut reproof) = tokio::sync::oneshot::channel();
     let tunnel = tokio::spawn(async move {
         let (mut phone, _) = proxy.accept().await.unwrap();
         let mut upstream = TcpStream::connect(destination).await.unwrap();
         tokio::select! {
             _ = online.changed(), if lose_both => std::future::pending::<()>().await,
-            _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => {},
+            _ = cut, if under_pressure => {},
+            _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => return,
         }
+        drop((upstream, phone));
+        let (mut phone, _) = proxy.accept().await.unwrap();
+        reconnecting.send(()).unwrap();
+        let mut upstream = TcpStream::connect(destination).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
     });
+    let stop = async move |fixture: PacketFixture, harness: RealPairingHarness| {
+        tunnel.abort();
+        direct.abort();
+        handle.shutdown_abrupt().await;
+        fixture.listener.abort();
+        fixture.relay.shutdown().await.unwrap();
+        harness.shutdown().await;
+    };
     let (conn, health) = H3PairingClient::connect_authenticated(&target)
         .await
         .unwrap();
@@ -172,7 +189,27 @@ async fn phone(scenario: Scenario) {
         peer: peer.clone(),
         attempts: AtomicUsize::new(0),
     });
-    if scenario == Scenario::ReservedOnly {
+    if under_pressure {
+        use shaman_quic::{RouteDescriptor, RouteOwner};
+        let paths = conn.paths().unwrap();
+        let capacity = || {
+            conn.quic_connection()
+                .multipath_capacity()
+                .unwrap()
+                .usable_replacement_paths
+        };
+        wait_until(|| capacity() == 3, "all peer path IDs available").await;
+        // Occupy the only speculative slot before the viewer arrives.
+        let sink = tokio::net::UdpSocket::bind(loopback_v4()).await.unwrap();
+        let (occupied, _) = paths
+            .handle
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                sink.local_addr().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(capacity(), 2);
         let carrier = DirectH3Carrier::new(conn.clone());
         carrier.set_packet_demand(shaman_pairing::PacketDemand {
             relay: Some(fixture.address.clone()),
@@ -185,19 +222,40 @@ async fn phone(scenario: Scenario) {
             observations: Default::default(),
             changes: Arc::new(watch::Sender::new(0)),
         });
-        assert!(timeout(INTERVAL, wait.reach()).await.is_err());
+        sleep(Duration::from_millis(50)).await;
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
+        paths.handle.cancel_validation(occupied).await.unwrap();
+        let relay = serving
+            .accept_demand(&packets, &signer, wait.reach().await.unwrap())
+            .await
+            .unwrap();
+        wait_until(
+            || carrier.has_validated_backup(),
+            "standby after replenishment",
+        )
+        .await;
+        assert_eq!(capacity(), 2);
+        // Delay the PATH_NEW_CONNECTION_ID that replaces the dead standby.
+        // Proof must not consume the single-use credential at the reserve.
+        replies.send_replace(false);
+        disconnect.send(()).unwrap();
+        wait_until(|| !carrier.has_validated_backup(), "lost standby").await;
+        assert!(
+            timeout(Duration::from_millis(50), &mut reproof)
+                .await
+                .is_err(),
+            "reproof started without replacement credit"
+        );
+        replies.send_replace(true);
+        reproof.await.unwrap();
+        wait_until(|| carrier.has_validated_backup(), "reproved standby").await;
+        assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);
         assert!(matches!(
             conn.check_health().await.unwrap(),
             H3HealthCheckOutcome::Compatible(_)
         ));
-        drop((carrier, conn, wait));
-        tunnel.abort();
-        direct.abort();
-        handle.shutdown_abrupt().await;
-        fixture.listener.abort();
-        fixture.relay.shutdown().await.unwrap();
-        harness.shutdown().await;
+        drop((relay, carrier, conn, wait));
+        stop(fixture, harness).await;
         return;
     }
     let dir = TempDir::new().unwrap();
@@ -505,13 +563,8 @@ async fn phone(scenario: Scenario) {
         assert_eq!(backup(), None);
     }
     follower.abort();
-    tunnel.abort();
-    direct.abort();
-    handle.shutdown_abrupt().await;
     drop(wait);
-    fixture.listener.abort();
-    fixture.relay.shutdown().await.unwrap();
-    harness.shutdown().await;
+    stop(fixture, harness).await;
 }
 
 /// Observe the public demand delivered to a carrier behind the real loopback proxy.

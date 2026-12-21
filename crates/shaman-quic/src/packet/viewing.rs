@@ -146,6 +146,7 @@ pub(crate) async fn follow_viewing(
                 if current.as_ref().is_none_or(|d| d.foreground) {
                     let recovery_demand = demand.clone();
                     let recover = async {
+                        paths.handle.wait_for_relay_credit(path.route.owner).await?;
                         let leg = lost.reprove().await.ok()?;
                         path.replace(leg).ok()?;
                         attach_current_report(&paths, &recovery_demand);

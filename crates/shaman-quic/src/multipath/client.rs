@@ -103,6 +103,9 @@ enum ClientCommand {
         reason: RetireReason,
         reply: oneshot::Sender<Result<(), MultipathError>>,
     },
+    ReleaseLostStandby {
+        owner: RouteOwner,
+    },
     ReclaimDeadRoutes {
         reply: oneshot::Sender<Vec<PathId>>,
     },
@@ -369,6 +372,22 @@ impl ClientMultipathHandle {
             .await
             .map_err(|_| MultipathError::CoordinatorStopped)?;
         rx.await.map_err(|_| MultipathError::CoordinatorStopped)?
+    }
+
+    /// Transport EOF makes this exact generation unusable. A primary may
+    /// spend the reserve immediately. A standby must get new credit before
+    /// consuming its one-shot recovery credential.
+    pub(crate) async fn wait_for_relay_credit(&self, owner: RouteOwner) -> Option<()> {
+        let mut observed = self.observed.clone();
+        let ready = |s: &PacketStatus| s.closed || s.relay_primary || s.standby_credit;
+        if !ready(&observed.borrow()) {
+            self.cmd_tx
+                .send(ClientCommand::ReleaseLostStandby { owner })
+                .await
+                .ok()?;
+        }
+        let state = observed.wait_for(ready).await.ok()?;
+        (!state.closed).then_some(())
     }
 
     /// Retires a dead, failed, superseded, or revoked route to replenish path-ID and
@@ -767,6 +786,18 @@ impl ClientMultipathDriver {
                             let res = self.handle_retire_dead_route(route_id, reason);
                             let _ = reply.send(res);
                         }
+                        Some(ClientCommand::ReleaseLostStandby { owner }) => {
+                            // Check the exact lease and role here: a promotion
+                            // can race the packet pump observing EOF.
+                            if let Some(id) = self.routes.values().find_map(|e| {
+                                (e.meta.owner == owner
+                                    && Some(e.meta.path_id) != self.active_primary
+                                    && !e.meta.is_retiring_or_retired())
+                                    .then_some(e.meta.path_id)
+                            }) {
+                                let _ = self.try_close_path(id, RetireReason::DeadRoute);
+                            }
+                        }
                         Some(ClientCommand::ReclaimDeadRoutes { reply }) => {
                             let retired = self.reclaim_dead_routes();
                             let _ = reply.send(retired);
@@ -855,6 +886,7 @@ impl ClientMultipathDriver {
             ClientCommand::RetireDeadRoute { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
+            ClientCommand::ReleaseLostStandby { .. } => {}
             ClientCommand::ReclaimDeadRoutes { reply } => {
                 let _ = reply.send(Vec::new());
             }
