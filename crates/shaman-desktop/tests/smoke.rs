@@ -168,6 +168,8 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-invite-replacement",
         "settings-invite-addresses",
         "settings-invite-address-error",
+        "settings-invite-qr",
+        "settings-invite-qr-overflow",
         "settings-invite-ways",
         "settings-invite-empty",
         "settings-invite-wsl",

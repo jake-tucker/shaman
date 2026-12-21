@@ -13008,14 +13008,18 @@ impl Application {
                 self.state.serve_overlay.cancel_direct_extra();
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ServeShowQrCode => {
-                self.state
-                    .serve_overlay
-                    .show_qr_code(self.state.invite_now(), &self.state.model);
-                Ok(ApplicationTransition::Continue)
-            }
-            SemanticCommandId::ServeHideQrCode => {
-                self.state.serve_overlay.hide_qr_code();
+            SemanticCommandId::ServeShowQrCode | SemanticCommandId::ServeHideQrCode => {
+                let now = self.state.invite_now();
+                let show = command == SemanticCommandId::ServeShowQrCode
+                    && self.serve_input_mode() == Some(ServeInputMode::Peers);
+                self.state.model.show_invite_qr(show, now);
+                if self.state.model.issuance().showing_qr {
+                    self.state
+                        .serve_overlay
+                        .show_qr_code(now, &self.state.model);
+                } else {
+                    self.state.serve_overlay.hide_qr_code();
+                }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeInteractivePair => Ok(

@@ -7486,6 +7486,7 @@ fn reviewed_invite_is_hidden_and_only_copied_on_request() {
         now.set(crate::testing::NOW + 600_000);
         rt.frame(1.1);
         settled(&mut rt);
+        assert!(!rt.state.model.issuance().showing_qr);
         assert!(find(&rt, "invite-qr").is_none());
         assert!(find(&rt, "invite-secret").is_none());
         assert!(find(&rt, "invite-copy").is_none());
@@ -7661,4 +7662,234 @@ fn redeemed_invite_can_be_managed_dismissed_and_withdrawn_with_the_peer() {
         settled(&mut rt);
         assert!(find(&rt, "invite-paired").is_none());
     }
+}
+
+fn invite_accessible(rt: &Runtime<Window>, key: &str, role: &str, label: &str) {
+    let e = element(rt, key);
+    assert_eq!(e.role, role, "{key}");
+    assert_eq!(e.label.as_deref(), Some(label), "{key}");
+}
+
+fn activate_invite(rt: &mut Runtime<Window>, key: &str) {
+    scroll_list_to(rt, key);
+    press(rt, key);
+    settled(rt);
+}
+
+fn finish_reviewed_invite(rt: &mut Runtime<Window>, replies: &mut Replies<Desktop>, expected: u64) {
+    use crate::run::own::{OwnAnswer, OwnRequest};
+    let mut issues = asked(replies).into_iter().filter_map(|ask| match ask {
+        Ask::Own(OwnRequest::IssueInvite(id, r)) => Some((id, r)),
+        _ => None,
+    });
+    let (id, request) = issues.next().expect("reviewed issuance");
+    assert!(issues.next().is_none());
+    assert_eq!(request.reviewed_invite, Some(expected));
+    if expected != 0 {
+        assert!(!request.ways.is_empty());
+        assert!(
+            request
+                .ways
+                .iter()
+                .all(|w| matches!(w, shaman_protocol::Way::Direct(_)))
+        );
+    }
+    let expires_at = rt.state.invite_now() + std::time::Duration::from_secs(600);
+    crate::testing::hand_own(
+        rt,
+        OwnAnswer::InviteIssued(
+            id,
+            Ok(shaman_protocol::IssuedInvite {
+                direct: vec![],
+                serial: expected + 1,
+                invite: crate::invite::example_with_ways(request.ways.clone()).into(),
+                ways: request.ways,
+                expires_at,
+            }),
+        ),
+    );
+    settled(rt);
+}
+
+#[test]
+fn computer_delivery_can_show_qr_and_escape_keeps_settings_open() {
+    for platform in Platform::ALL {
+        let mut rt = Opening::new().open().rt;
+        let mut replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-ways");
+        rt.update(|w, _| w.platform = platform);
+        settled(&mut rt);
+        activate_invite(&mut rt, "invite-ways");
+        activate_invite(&mut rt, "invite-ways");
+        activate_invite(&mut rt, "invite-create");
+        finish_reviewed_invite(&mut rt, &mut replies, 0);
+        assert!(find(&rt, "invite-qr").is_none());
+        invite_accessible(&rt, "invite-toggle-qr", "button", "Show QR code");
+        activate_invite(&mut rt, "invite-toggle-qr");
+        invite_accessible(&rt, "invite-qr", "image", "One-use invite QR code");
+        invite_accessible(
+            &rt,
+            "invite-scan",
+            "status",
+            "Scan with Shaman on your phone. Scanning alone does not pair it. Confirm access on the phone.",
+        );
+        assert!(rt.state.model.issuance().showing_qr);
+        send_key(&mut rt, Key::Escape, BARE);
+        settled(&mut rt);
+        assert!(rt.state.settings.is_open());
+        assert!(!rt.state.model.issuance().showing_qr);
+        assert!(find(&rt, "invite-qr").is_none() && find(&rt, "invite-scan").is_none());
+        assert_eq!(focused(&rt).as_deref(), Some("invite-toggle-qr"));
+    }
+}
+
+#[test]
+fn overflow_keeps_full_copy_until_a_smaller_replacement_is_confirmed() {
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-invite-qr-overflow");
+    settled(&mut rt);
+    invite_accessible(
+        &rt,
+        "invite-overflow",
+        "status",
+        "This invite exceeds the QR code limit. Copy the complete invite or choose Invite a phone and review fewer ways before creating a replacement.",
+    );
+    assert!(find(&rt, "invite-qr").is_none() && find(&rt, "invite-scan").is_none());
+    let original = rt
+        .state
+        .model
+        .private_invite(rt.state.invite_now())
+        .unwrap()
+        .invite
+        .0
+        .clone();
+    activate_invite(&mut rt, "invite-copy");
+    assert_eq!(
+        opened.recorded.copied.borrow().as_slice(),
+        std::slice::from_ref(&original)
+    );
+    for cancel in [true, false] {
+        invite_accessible(&rt, "invite-ways", "button", "Create replacement");
+        activate_invite(&mut rt, "invite-phone");
+        let relays = rt.state.model.invite_choices().unwrap().relays.clone();
+        for relay in relays {
+            activate_invite(&mut rt, &format!("invite-relay-{relay}"));
+        }
+        activate_invite(&mut rt, "invite-network");
+        assert!(find(&rt, "invite-create").is_none());
+        invite_accessible(
+            &rt,
+            "invite-replace-warning",
+            "status",
+            "Replacing this invite stops every earlier copy from working. The current invite stays valid until replacement succeeds.",
+        );
+        activate_invite(&mut rt, "invite-network");
+        invite_accessible(&rt, "invite-create", "button", "Replace invite");
+        if cancel {
+            activate_invite(&mut rt, "invite-ways");
+            assert_eq!(
+                rt.state
+                    .model
+                    .private_invite(rt.state.invite_now())
+                    .unwrap()
+                    .invite
+                    .0,
+                original
+            );
+            assert!(!rt.state.model.issuance().pending());
+        }
+    }
+    activate_invite(&mut rt, "invite-create");
+    finish_reviewed_invite(&mut rt, &mut replies, 1);
+    invite_accessible(&rt, "invite-qr", "image", "One-use invite QR code");
+    assert!(find(&rt, "invite-overflow").is_none());
+    assert_eq!(rt.state.model.live_serial(rt.state.invite_now()), Some(2));
+}
+
+#[test]
+fn leaving_remote_access_hides_the_qr_until_requested_again() {
+    let mut rt = Opening::new().open().rt;
+    let _replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-invite-qr");
+    for close in [false, true] {
+        settled(&mut rt);
+        assert!(find(&rt, "invite-qr").is_some());
+        rt.update(|w, tx| {
+            if close {
+                w.close_settings(tx)
+            } else {
+                w.show_settings_group(SettingGroup::General, true, tx)
+            }
+        });
+        settled(&mut rt);
+        assert!(!rt.state.model.issuance().showing_qr);
+        assert!(find(&rt, "invite-qr").is_none());
+        rt.update(|w, tx| {
+            if close {
+                w.open_settings(tx);
+            }
+            w.show_settings_group(SettingGroup::RemoteAccess, true, tx);
+        });
+        settled(&mut rt);
+        assert!(find(&rt, "invite-qr").is_none());
+        invite_accessible(&rt, "invite-toggle-qr", "button", "Show QR code");
+        activate_invite(&mut rt, "invite-toggle-qr");
+    }
+}
+
+#[test]
+fn contact_loss_and_ended_invites_remove_private_qr_controls() {
+    use shaman_protocol::{InviteStanding, InviteState, ServerShutdown, ShutdownReason};
+    let standing = |serial, state| {
+        ManagedEvent::InviteStanding(InviteStanding {
+            serial,
+            state,
+            ..Default::default()
+        })
+    };
+    for event in [
+        ManagedEvent::Connecting,
+        ManagedEvent::Recovering(shaman_client_model::events::RecoveryStatus {
+            attempt: 1,
+            retry_in: std::time::Duration::ZERO,
+            unreachable: None,
+        }),
+        ManagedEvent::ServerShutdown(ServerShutdown {
+            instance_id: uuid::Uuid::nil(),
+            reason: ShutdownReason::Replacement,
+        }),
+        standing(1, InviteState::Spent),
+        standing(1, InviteState::Discarded),
+        standing(1, InviteState::Expired),
+        standing(2, InviteState::Standing),
+    ] {
+        let mut rt = Opening::new().open().rt;
+        let _replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-qr");
+        settled(&mut rt);
+        assert!(find(&rt, "invite-qr").is_some());
+        land(&mut rt, server(event));
+        settled(&mut rt);
+        assert!(!rt.state.model.issuance().showing_qr);
+        assert!(find(&rt, "invite-qr").is_none() && find(&rt, "invite-toggle-qr").is_none());
+    }
+
+    let mut observer = Opening::new().open().rt;
+    let _replies = running(&mut observer);
+    crate::testing::access_snapshot(&mut observer);
+    crate::testing::pose(&mut observer, "settings-invite-ways");
+    land(&mut observer, server(standing(1, InviteState::Standing)));
+    observer.update(|w, _| w.model.show_invite_qr(true, w.invite_now()));
+    settled(&mut observer);
+    assert!(find(&observer, "invite-other").is_some());
+    assert!(!observer.state.model.issuance().showing_qr);
+    assert!(
+        find(&observer, "invite-qr").is_none() && find(&observer, "invite-toggle-qr").is_none()
+    );
 }

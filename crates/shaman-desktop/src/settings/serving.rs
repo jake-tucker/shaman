@@ -73,6 +73,13 @@ struct ExpandedRemote {
     pin: String,
 }
 
+/// Only the issuing window holds this raster. An overflow is cached too.
+#[derive(Clone, Debug)]
+struct InviteRaster {
+    serial: u64,
+    pixels: Option<(f32, rune::Pixels)>,
+}
+
 /// Transient view state for the passive Serving status and Paired remotes
 /// sections inside `Remote access` settings.
 #[derive(Clone, Debug, Default)]
@@ -81,6 +88,7 @@ pub(crate) struct ServingView {
     dismissed_pairing: Option<(u64, String)>,
     pub(crate) editing_address: Option<String>,
     pub(crate) address_error: Option<String>,
+    invite_qr: std::cell::RefCell<Option<InviteRaster>>,
     /// Remote whose passive details drawer is expanded.
     expanded_remote: Option<ExpandedRemote>,
     /// Latest Check connectivity result per remote, expired automatically
@@ -159,6 +167,17 @@ pub(crate) struct ServingView {
 }
 
 impl ServingView {
+    #[cfg(test)]
+    pub(crate) fn drawn_invite(&self) -> Option<String> {
+        let cache = self.invite_qr.borrow();
+        let (_, pixels) = cache.as_ref()?.pixels.as_ref()?;
+        Some(crate::theme::tests::decode_invite(pixels))
+    }
+
+    pub(super) fn forget_invite_qr(&mut self) {
+        self.invite_qr.get_mut().take();
+    }
+
     pub(super) fn has_input(&self) -> bool {
         self.editing_address.is_some() || matches!(self.sharing_review, Some((_, true)))
     }
@@ -1966,6 +1985,12 @@ impl Window {
         } else {
             None
         };
+        if second.is_none() && self.model.issuance().showing_qr {
+            self.model.show_invite_qr(false, now);
+        }
+        if !self.model.issuance().showing_qr {
+            self.settings.serving.forget_invite_qr();
+        }
         let previous = std::mem::replace(&mut self.settings.serving.invite_second, second);
         previous != second
     }
@@ -2017,7 +2042,10 @@ impl Window {
                 }
             }
             (Id::ServeShowQrCode | Id::ServeHideQrCode, InviteAction::Qr(serial, show)) => {
-                if model.private_invite(now).is_some_and(|i|i.serial==serial) {
+                if model
+                    .private_invite(now)
+                    .is_some_and(|i| i.serial == serial)
+                {
                     model.show_invite_qr(show, now);
                 }
             }
@@ -2126,8 +2154,16 @@ fn review_access(
             InviteAction::Share,
             busy,
         ));
+    let live = model.live_serial(window.invite_now());
+    if live.is_some() {
+        card = card.child(invite_note(
+            "invite-replace-warning",
+            "Replacing this invite stops every earlier copy from working. \
+                 The current invite stays valid until replacement succeeds.",
+            kit,
+        ));
+    }
     if let Some(request) = request {
-        let live = model.live_serial(window.invite_now());
         if request.reviewed_invite != Some(live.unwrap_or_default()) {
             return card
                 .child(invite_note(
@@ -2143,14 +2179,6 @@ fn review_access(
                     InviteAction::Review(live),
                     busy,
                 ));
-        }
-        if live.is_some() {
-            card = card.child(invite_note(
-                "invite-replace-warning",
-                "Replacing this invite stops every earlier copy from working. \
-                 The current invite stays valid until replacement succeeds.",
-                kit,
-            ));
         }
         card = card.child(invite_button(
             kit,
@@ -2202,28 +2230,37 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
             kit,
             "invite-toggle-qr",
             if qr { "Hide QR code" } else { "Show QR code" },
-            InviteAction::Qr(invite.serial,!qr),
+            InviteAction::Qr(invite.serial, !qr),
             false,
         ));
         if qr {
-            let code = match crate::theme::invite_pixels(&invite.invite.0) {
-                Some((side, pixels)) => rune::el()
-                    .key("invite-qr")
-                    .role("image")
-                    .label("One-use invite QR code")
-                    .size(side, side)
-                    .pixels(&pixels),
-                None => invite_note(
+            let mut cache = window.settings.serving.invite_qr.borrow_mut();
+            if cache.as_ref().is_some_and(|qr| qr.serial != invite.serial) {
+                cache.take();
+            }
+            let qr = cache.get_or_insert_with(|| InviteRaster {
+                serial: invite.serial,
+                pixels: crate::theme::invite_pixels(&invite.invite.0),
+            });
+            card = match &qr.pixels {
+                Some((side, pixels)) => card
+                    .child(invite_note(
+                        "invite-scan",
+                        "Scan with Shaman on your phone. Scanning alone does not pair it. Confirm access on the phone.",
+                        kit,
+                    ))
+                    .child(rune::el()
+                        .key("invite-qr")
+                        .role("image")
+                        .label("One-use invite QR code")
+                        .size(*side, *side)
+                        .pixels(pixels)),
+                None => card.child(invite_note(
                     "invite-overflow",
                     "This invite exceeds the QR code limit. Copy the complete invite or choose Invite a phone and review fewer ways before creating a replacement.",
                     kit,
-                ),
+                )),
             };
-            card = card.child(invite_note(
-                "invite-scan",
-                "Scan with Shaman on your phone. Scanning alone does not pair it. Confirm access on the phone.",
-                kit,
-            )).child(code);
         }
         if shown {
             if !invite.direct.is_empty() {

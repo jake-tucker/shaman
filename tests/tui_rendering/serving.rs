@@ -713,8 +713,14 @@ fn phone_delivery_uses_the_same_review_then_shows_the_complete_code() {
             .join(" ")
             .contains("Confirm on your phone")
     );
+    assert!(app.client_model().issuance().showing_qr);
     press(&mut app, KeyCode::Esc);
+    assert!(!app.client_model().issuance().showing_qr);
     assert!(drawn_code(&rendered_application_buffer(&app, 80, 24)).is_empty());
+    for showing in [true, false] {
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.client_model().issuance().showing_qr, showing);
+    }
 }
 
 fn delivered(invite_text: &str, theme: Option<(&str, AppearanceMode)>, key: char) -> Application {
@@ -734,6 +740,15 @@ fn delivered(invite_text: &str, theme: Option<(&str, AppearanceMode)>, key: char
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
     let request = super::support::begin_delivery(&mut application, key);
+    if key == 'm' {
+        application
+            .handle_event(ApplicationEvent::Managed(ManagedEvent::ServingListener(
+                ListenerState::default(),
+                false,
+            )))
+            .unwrap();
+        deliver_listener(&mut application, open_at(7777));
+    }
     let way = Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 7777)));
     application
         .handle_event(ApplicationEvent::ServingPrepared {
@@ -1331,6 +1346,43 @@ fn invite_above_qr_capacity_offers_copy_fallback_and_ended_invite_refuses_copy()
         ApplicationTransition::Continue,
         "expired invite must not be copied"
     );
+}
+
+#[test]
+fn overflow_returns_to_phone_review_and_requires_confirmation_before_replacing() {
+    let secret = format!("shaman-v2-{}", "A".repeat(5548));
+    let mut app = delivered(&secret, None, 'm');
+    assert!(
+        rendered_application_rows_at(&app, 80, 24)
+            .join(" ")
+            .contains("No QR code")
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.client_model().issuance().showing_qr);
+    let ApplicationTransition::BeginServing { request, .. } = press(&mut app, KeyCode::Char('m'))
+    else {
+        panic!("review replacement")
+    };
+    app.handle_event(ApplicationEvent::ServingPrepared {
+        request,
+        candidates: vec![Way::Direct("192.168.1.20:7777".parse().unwrap())],
+        addresses_unavailable: None,
+    })
+    .unwrap();
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        app.client_model()
+            .private_invite(std::time::UNIX_EPOCH)
+            .is_some_and(|i| i.invite.0 == secret)
+    );
+    let ApplicationTransition::IssueInvite { issuance, .. } = press(&mut app, KeyCode::Enter)
+    else {
+        panic!("explicit confirmation issues replacement")
+    };
+    assert_eq!(issuance.reviewed_invite, Some(7));
 }
 
 #[test]
