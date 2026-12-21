@@ -10970,6 +10970,7 @@ mod tests {
             last_check_age_ms: None,
             udp_suppressed: false,
             diagnostic_reason: None,
+            network_report: None,
             history: Vec::new(),
             redacted_history_copy: String::new(),
         };

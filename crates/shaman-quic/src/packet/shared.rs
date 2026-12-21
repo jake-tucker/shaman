@@ -447,6 +447,23 @@ pub struct RelayPort {
     pub(super) observation: Option<Weak<automatic::Observation>>,
 }
 
+impl RelayPort {
+    pub(in crate::packet) fn udp_source(
+        &self,
+        relay: SocketAddr,
+    ) -> shaman_pairing::network_report::UdpSource {
+        let local = self
+            .source()
+            .filter(|s| s.is_ipv4() == relay.is_ipv4())
+            .map_or(self.binding.local, |s| s.ip);
+        shaman_pairing::network_report::UdpSource {
+            socket: self.binding.epoch,
+            local,
+            interface: self.binding.interface,
+        }
+    }
+}
+
 impl Port {
     pub(super) fn retire(&self) {
         let access = self.binding.access.lock().unwrap().take();

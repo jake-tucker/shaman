@@ -39,6 +39,11 @@ pub trait PacketPort: Send + Sync {
     }
     /// Only called after the authenticated round trip on this specific port.
     fn reflected(&self, _observed: SocketAddr) {}
+    /// A verified echo from a granted destination. A short echo proves
+    /// reachability but cannot establish that a QUIC datagram fits.
+    fn checked_echo(&self, _relay: SocketAddr, observed: SocketAddr, _full_size: bool) {
+        self.reflected(observed);
+    }
     /// True when this port can also send and receive UDP on another IP family
     /// (for example a dual-stack `[::]` socket) for secondary-family reflection.
     fn supports_family(&self, _addr: SocketAddr) -> bool {
@@ -533,7 +538,7 @@ impl Path {
                         port.send(source, proof);
                     })
             {
-                port.reflected(observed);
+                port.checked_echo(source, observed, wire.len() == FULL_UDP_LEN);
             }
             return None;
         }
@@ -571,7 +576,7 @@ impl Path {
                 pending: false,
             };
             self.last_observed = Some(observed);
-            port.reflected(observed);
+            port.checked_echo(source, observed, wire.len() == FULL_UDP_LEN);
             if !was_verified {
                 self.begin_secondary_reflect(control, now);
             }

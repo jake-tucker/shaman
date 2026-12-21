@@ -364,6 +364,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
             upgrades: true,
             foreground: true,
             network: 1,
+            observations: Default::default(),
             changes: Arc::new(tokio::sync::watch::Sender::new(0)),
         };
         carrier.set_packet_demand(demand.clone());
@@ -851,6 +852,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         standby: RelayStandby::Proactive,
         foreground: true,
         network: 1,
+        observations: Default::default(),
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
     };
     check_traversal_demand(&probe, &demand, &_client_port).await;

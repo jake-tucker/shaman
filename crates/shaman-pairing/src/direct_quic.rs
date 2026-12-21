@@ -119,6 +119,7 @@ pub struct PacketDemand {
     pub standby: RelayStandby,
     pub foreground: bool,
     pub network: u64,
+    pub observations: crate::network_report::NetworkObservations,
     pub changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 

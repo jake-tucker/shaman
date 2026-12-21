@@ -1405,7 +1405,7 @@ async fn network_topology_connection_details(
         let mut seen_notes: HashSet<String> = HashSet::new();
         for snap in state.serving.redeemer().all_connectivity_snapshots() {
             if matching_remote_names.contains(&snap.remote)
-                && let Some(note) = snap.diagnostic_note()
+                && let Some(note) = snap.shared_diagnostic_note()
                 && seen_notes.insert(note.clone())
             {
                 observations.push(DisclosedOptionalObservation {

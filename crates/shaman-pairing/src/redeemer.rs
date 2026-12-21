@@ -532,6 +532,7 @@ pub struct Redeemer {
     /// wake, path transition) so stale callbacks and superseded update streams
     /// from an earlier network generation are fenced (Spec #1168, #507).
     network_generation: Arc<AtomicU64>,
+    network_observations: crate::network_report::NetworkObservations,
     // The viewing task can probe a standby as soon as this generation is
     // published, before recovery starts polling its health request.
     network_change: Arc<StdMutex<Option<(u64, std::time::Instant)>>>,
@@ -696,6 +697,7 @@ impl Redeemer {
             pairings_made: Arc::default(),
             identity_epoch: Arc::default(),
             network_generation: Arc::default(),
+            network_observations: Default::default(),
             network_change: Arc::default(),
             update_stream_generations: Arc::default(),
             connection_changes: Arc::default(),
@@ -1004,6 +1006,7 @@ impl Redeemer {
                 upgrades: flags.upgrades,
                 foreground: flags.foreground,
                 network: self.network_generation(),
+                observations: self.network_observations.clone(),
                 changes: self.connectivity_changes.clone(),
             },
             || self.direct_quic_upgrade_context(remote),
@@ -1021,6 +1024,7 @@ impl Redeemer {
         let mut change = self.network_change.lock().unwrap();
         let now = std::time::Instant::now();
         let next = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.network_observations.network_changed(next);
         *change = Some((next, now));
         next
     }
@@ -1330,6 +1334,10 @@ impl Redeemer {
             last_check_age_ms,
             udp_suppressed,
             diagnostic_reason,
+            network_report: stored
+                .as_ref()
+                .map(|remote| self.network_observations.snapshot(remote.server_pin))
+                .filter(|report| *report != Default::default()),
             history,
             redacted_history_copy,
         }
@@ -4966,6 +4974,7 @@ impl Redeemer {
             self.note_pairing_change();
         }
         for stored in &removed {
+            self.network_observations.forget(stored.server_pin);
             self.hooked(|hooks| hooks.forgotten(self, stored));
         }
         Ok(removed.iter().filter(|stored| !stored.uncommitted).count())
@@ -5321,6 +5330,7 @@ impl Redeemer {
             .lock()
             .expect("connectivity history lock is not poisoned")
             .clear_remote(&remote.remote.name);
+        self.network_observations.forget(remote.server_pin);
         self.last_check_completed_at
             .lock()
             .expect("last check timestamp lock is not poisoned")

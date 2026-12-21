@@ -520,6 +520,7 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         standby: RelayStandby::Disabled,
         foreground: true,
         network: 1,
+        observations: Default::default(),
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
     };
     viewer.set_packet_demand(demand.clone());
@@ -744,7 +745,8 @@ async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(Automa
         let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
             // The relay allows eight echo inputs per second, two per round
             // trip. Include the initial validation even on a busy runner.
-            .with_udp_check_interval(Duration::from_millis(350));
+            .with_udp_check_interval(Duration::from_millis(350))
+            .with_udp_size_recheck(Duration::from_millis(300));
         let mut wait = packets.wait(&signer).await.unwrap();
         let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
             packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -854,6 +856,8 @@ async fn check_ipv6(pair: AutomaticPair<'_>) {
     .await
     .expect("revalidate on the same grant and socket");
     let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), outgoing);
+    let observations = shaman_pairing::network_report::NetworkObservations::default();
+    observations.network_changed(1);
     carrier.set_packet_demand(shaman_pairing::PacketDemand {
         relay: Some(fixture.address.clone()),
         ways: super::packet_application::test_joins(peer),
@@ -862,11 +866,27 @@ async fn check_ipv6(pair: AutomaticPair<'_>) {
         standby: RelayStandby::Proactive,
         foreground: true,
         network: 1,
+        observations: observations.clone(),
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
     });
     while !carrier.has_validated_backup() || !server.primary().borrow().is_punched_direct() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let report = || observations.snapshot(harness.server_pin);
+    timeout(Duration::from_millis(1200), async {
+        while !report().ipv6.full_size {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a full-size authenticated echo reaches local details");
+    assert!(report().ipv6.reflected);
+    assert_eq!(report().ipv6.mapping_varies, None);
+    assert_eq!(report().ipv4, Default::default());
+    assert_eq!(
+        report().ipv6.direct,
+        Some(shaman_protocol::connectivity::DirectProbe::Validated)
+    );
     let other = Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
     let direct = H3PairingDialTarget::new(&other, harness.server_pin, peer, server_addr);
     let (independent, _) = H3PairingClient::connect_authenticated(&direct)
@@ -920,6 +940,7 @@ async fn check_resume(pair: AutomaticPair<'_>) {
         standby: RelayStandby::Disabled,
         foreground: true,
         network: 1,
+        observations: Default::default(),
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
     };
     carrier.set_packet_demand(demand.clone());

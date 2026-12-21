@@ -2012,6 +2012,7 @@ mod tests {
             last_check_age_ms: Some(12_000),
             udp_suppressed: true,
             diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+            network_report: None,
             history: entries,
             redacted_history_copy: redacted_copy,
         };
@@ -2068,6 +2069,7 @@ mod tests {
             last_check_age_ms: None,
             udp_suppressed: false,
             diagnostic_reason: Some(RemoteDiagnosticReason::ListenerClosed),
+            network_report: None,
             history: Vec::new(),
             redacted_history_copy: String::new(),
         };

@@ -1005,6 +1005,74 @@ impl TrafficRateSampler {
     }
 }
 
+/// Last observed direct attempt for this peer and address family. A
+/// challenge must have actually left the socket to record a missing reply.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DirectProbe {
+    NoReply,
+    Answered,
+    Validated,
+}
+
+/// Address-free local observations. Absence of evidence does not imply a
+/// blocked route. Only distinct reflectors on one source can show variation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UdpFamilyReport {
+    pub reflected: bool,
+    pub full_size: bool,
+    pub mapping_varies: Option<bool>,
+    pub direct: Option<DirectProbe>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NetworkReport {
+    pub ipv4: UdpFamilyReport,
+    pub ipv6: UdpFamilyReport,
+}
+
+impl NetworkReport {
+    fn relay_note(&self) -> Option<String> {
+        let families = [("IPv6", self.ipv6), ("IPv4", self.ipv4)];
+        if families
+            .iter()
+            .any(|(_, f)| f.direct == Some(DirectProbe::Validated))
+        {
+            return None;
+        }
+        let (name, family) = families
+            .into_iter()
+            .filter(|(_, f)| f.direct.is_some())
+            .max_by_key(|(_, f)| {
+                (
+                    f.direct == Some(DirectProbe::Answered),
+                    f.full_size,
+                    f.reflected,
+                )
+            })?;
+        let mut note = String::from("Using relay. ");
+        if family.reflected {
+            note.push_str(&format!("{name} reached a relay. "));
+        }
+        match family.direct? {
+            DirectProbe::NoReply => note.push_str(&format!(
+                "The other machine didn’t answer direct {name} probes."
+            )),
+            DirectProbe::Answered => note.push_str(&format!(
+                "The other machine answered {name} probes. QUIC hasn’t validated a direct path."
+            )),
+            DirectProbe::Validated => return None,
+        }
+        if family.mapping_varies == Some(true) {
+            note.push_str(" UDP mappings differed across relay destinations.");
+        }
+        Some(note)
+    }
+}
+
 /// Passive local connectivity observation snapshot for one paired remote,
 /// strictly separating the path carrying selected work, overlapping
 /// connections, validated backups, attempts in progress, check age, repeated
@@ -1041,6 +1109,9 @@ pub struct RemoteConnectivitySnapshot {
     /// strings or guessing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_reason: Option<RemoteDiagnosticReason>,
+    /// Local-only evidence. Excluded from shared topology and history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_report: Option<NetworkReport>,
     /// Bounded redacted history entries for this remote (<= 32, <= 15 min).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<RedactedHistoryEntry>,
@@ -1069,6 +1140,17 @@ impl RemoteConnectivitySnapshot {
     /// Single source of truth for the user-facing diagnostic note shown in
     /// connection details (never guesses firewall/NAT when UDP times out).
     pub fn diagnostic_note(&self) -> Option<String> {
+        self.shared_diagnostic_note().or_else(|| {
+            if self.selected_work_path == Some(ServingPathKind::RelayQuic) {
+                self.network_report?.relay_note()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Only the existing pairing diagnostic may be shared with a peer.
+    pub fn shared_diagnostic_note(&self) -> Option<String> {
         if self.udp_suppressed {
             Some(format!(
                 "{UDP_DID_NOT_ANSWER}; preferring TCP for this destination on this network."

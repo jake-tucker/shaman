@@ -150,6 +150,7 @@ pub(super) struct Observation {
     udp: tokio::sync::watch::Sender<bool>,
     reflections: Mutex<Reflections>,
     ready: watch::Sender<bool>,
+    report: OnceLock<(u64, shaman_pairing::network_report::NetworkObservations)>,
 }
 
 impl Observation {
@@ -277,6 +278,20 @@ impl PacketPort for Negotiated {
                 Scheduler::Server(handle) => *handle.primary().borrow() == owner,
             }
     }
+    fn checked_echo(&self, relay: SocketAddr, observed: SocketAddr, full_size: bool) {
+        if !self.observation.invalidated.load(Ordering::Acquire)
+            && !self.source_lost()
+            && let Some((generation, report)) = self.observation.report.get()
+        {
+            let source = match &self.transport {
+                Some(Transport::Shared(port)) => Some(port.udp_source(relay)),
+                _ => None,
+            };
+            report.reflected(*generation, source, relay, observed, full_size);
+        }
+        self.reflected(observed);
+    }
+
     fn reflected(&self, observed: SocketAddr) {
         if self.observation.invalidated.load(Ordering::Acquire) {
             return;
@@ -546,6 +561,24 @@ impl PacketRoutes {
 }
 
 impl ClientPaths {
+    /// A generation belongs to the leg, including when multiple pairings
+    /// share an endpoint. A delayed echo cannot adopt a newer generation.
+    pub(super) fn observe_network(&self, demand: &shaman_pairing::PacketDemand) {
+        let table = self.routes.0.table.lock().unwrap();
+        for entry in table.entries.values() {
+            if entry
+                .claimed
+                .get()
+                .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.id))
+            {
+                entry
+                    .observation
+                    .report
+                    .get_or_init(|| (demand.network, demand.observations.clone()));
+            }
+        }
+    }
+
     /// Fence every old echo before publishing new device facts to the
     /// traversal driver. A foreground return needs fresh validation too.
     pub(crate) fn refresh_ports(&self, foreground: bool, network_changed: bool) {

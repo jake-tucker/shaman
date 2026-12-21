@@ -46,6 +46,9 @@ pub(crate) async fn follow_viewing(
             // lock. Observe the matching upgrade generation before awaiting.
             let report = demand.borrow_and_update();
             upgrades.mark_unchanged();
+            if let Some(active) = report.as_ref().filter(|r| r.foreground) {
+                paths.observe_network(active);
+            }
             report.clone()
         };
         let promoted = observed.borrow_and_update().relay_primary;

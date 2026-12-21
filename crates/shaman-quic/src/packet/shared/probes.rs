@@ -649,6 +649,23 @@ impl Probes {
         Ok(())
     }
 
+    /// Report a missing reply only when the full window elapsed and the
+    /// socket actually sent a challenge on a still-permitted path.
+    pub(in crate::packet) fn unanswered(&self, now: Instant) -> impl Iterator<Item = IpAddr> {
+        self.running
+            .iter()
+            .filter(move |a| now >= a.deadline && self.live() && (a.permitted)())
+            .flat_map(|a| &a.paths)
+            .filter(move |path| {
+                path.sent_count > 0
+                    && !path.verified
+                    && self.sockets[path.index]
+                        .permitted(path.remote, None)
+                        .is_ok()
+            })
+            .map(|path| path.remote.ip())
+    }
+
     /// Drive once on readiness and at each returned instant. No catch-up
     /// bursts. Expiry also drops unanswered offers and staged reflections.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {

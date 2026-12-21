@@ -3,6 +3,7 @@
 use super::*;
 use crate::H3PairingConnection;
 use shaman_pairing::{PacketDemand, traversal_event};
+use shaman_protocol::connectivity::DirectProbe;
 use shared::{
     Received,
     probes::{ProbeTimings, Probes},
@@ -158,18 +159,37 @@ async fn attempt(
         return Err(Failure::Superseded);
     }
     conn.exchange_probes(&mut probes).await?;
+    let PacketDemand {
+        observations,
+        network,
+        server,
+        changes,
+        ..
+    } = demand.borrow().clone().ok_or(Failure::Superseded)?;
+    let record = move |ip, outcome| {
+        if observations.probe_result(network, server, ip, outcome) {
+            changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    };
     loop {
-        if !paths.has_live_leg(relay) || !demand.borrow().as_ref().is_some_and(eligible) {
+        if !matches!(demand.has_changed(), Ok(false))
+            || !paths.has_live_leg(relay)
+            || !demand.borrow().as_ref().is_some_and(eligible)
+        {
             return Err(Failure::Superseded);
         }
-        let next = probes
-            .tick(Instant::now().into_std())
-            .ok_or(Failure::Punch)?;
+        let now = Instant::now().into_std();
+        for target in probes.unanswered(now) {
+            record(target, DirectProbe::NoReply);
+        }
+        let next = probes.tick(now).ok_or(Failure::Punch)?;
         tokio::select! {
             _ = tokio::time::sleep_until(next.into()) => {},
             packet = input.recv() => {
                 let packet = packet.ok_or(Failure::Punch)?;
                 if let Some((tuple, permitted)) = probes.candidate(&paths.routes, &packet, Instant::now().into_std()) {
+                    let target = tuple.remote().ip();
+                    record(target, DirectProbe::Answered);
                     let owner = paths.clone();
                     let live = move || {
                         let status = observed.borrow();
@@ -183,7 +203,7 @@ async fn attempt(
                             && permitted()
                     };
                     traversal_event!("client authenticated probe reply from {tuple}, starting QUIC validation");
-                    let result = paths.handle.punch(tuple, Box::new(live)).await;
+                    let result = paths.handle.punch(tuple, live, move || record(target, DirectProbe::Validated)).await;
                     traversal_event!("client bilateral QUIC validation tuple={tuple} result={result:?}");
                     return result.map(|_| ()).map_err(|error| match error {
                         MultipathError::Superseded { .. } => Failure::Superseded,

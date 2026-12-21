@@ -34,7 +34,10 @@ use crate::multipath::{
     shared::{PathLiveness, RouteMeta, build_multipath_snapshot, observe_credit_replenished},
 };
 
-type PunchGuard = Box<dyn Fn() -> bool + Send + Sync>;
+struct PunchGuard {
+    live: Box<dyn Fn() -> bool + Send + Sync>,
+    validated: Box<dyn FnOnce() + Send + Sync>,
+}
 
 // A false answer lets noq replace the path outside the coordinator. Only
 // Shaman may allocate replacement credit and associate paths with a grant.
@@ -171,16 +174,21 @@ impl ClientMultipathHandle {
     pub(crate) async fn punch(
         &self,
         tuple: noq::FourTuple,
-        guard: PunchGuard,
+        live: impl Fn() -> bool + Send + Sync + 'static,
+        validated: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<PathId, MultipathError> {
         let route = RouteDescriptor::new(RouteOwner::PunchedDirect, tuple);
+        let guard = PunchGuard {
+            live: Box::new(live),
+            validated: Box::new(validated),
+        };
         let (id, _) = self.open_route(route, true, false, Some(guard)).await?;
         self.wait_validated_both_ends(id).await
     }
 
     #[cfg(feature = "test-support")]
     pub async fn test_punch(&self, remote: std::net::SocketAddr) -> Result<PathId, MultipathError> {
-        self.punch(remote.into(), Box::new(|| true)).await
+        self.punch(remote.into(), || true, || {}).await
     }
 
     async fn open_route(
@@ -974,7 +982,7 @@ impl ClientMultipathDriver {
         }
         if punch
             .as_ref()
-            .is_some_and(|live| !live() || !self.has_any_validated_permitted_survivor())
+            .is_some_and(|guard| !(guard.live)() || !self.has_any_validated_permitted_survivor())
             || !self.policy.is_permitted(route.owner)
         {
             return Err(MultipathError::PolicyDenied(route.owner));
@@ -1615,14 +1623,19 @@ impl ClientMultipathDriver {
 
     fn complete_both_ends_validation(&mut self, id: PathId) {
         if let Some(entry) = self.routes.get_mut(&id)
-            && entry.punch.take().is_some_and(|live| !live())
+            && let Some(guard) = entry.punch.take()
         {
-            // The last validation event raced a cancellation. Never make
-            // this candidate a survivor, even for automatic failover.
-            entry.meta.remote_validated = false;
-            let route = entry.meta.route_id;
-            let _ = self.handle_cancel_validation(route);
-            return;
+            if !(guard.live)() {
+                // The last validation event raced a cancellation. Never make
+                // this candidate a survivor, even for automatic failover.
+                entry.meta.remote_validated = false;
+                let route = entry.meta.route_id;
+                let _ = self.handle_cancel_validation(route);
+                return;
+            }
+            // Publish proof here. Promoting the path wakes the traversal
+            // task and can cancel its wait for the command reply.
+            (guard.validated)();
         }
         let (route_id, owner, promote_on_ready) = {
             let Some(entry) = self.routes.get_mut(&id) else {
@@ -1811,7 +1824,7 @@ impl ClientMultipathDriver {
             .values()
             .filter(|entry| {
                 entry.meta.role == PathRole::Validating
-                    && entry.punch.as_ref().is_some_and(|live| !live())
+                    && entry.punch.as_ref().is_some_and(|guard| !(guard.live)())
             })
             .map(|entry| entry.meta.route_id)
             .collect();

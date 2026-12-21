@@ -60,6 +60,7 @@ pub mod discovery;
 pub mod discovery_store;
 pub mod invite_v2;
 pub mod lan_discovery;
+pub mod network_report;
 mod peer_name;
 pub mod pq;
 pub mod probes;
