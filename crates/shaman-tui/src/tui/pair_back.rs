@@ -495,12 +495,18 @@ pub(super) fn held_detail(offer: &HeldOffer) -> Vec<String> {
              it does not already have"
         )];
     };
+    if let Some(reason) = answer.pause_reason() {
+        return vec![format!(
+            "Paused. {reason} Cancel acceptance to end this offer. Original access stays."
+        )];
+    }
     let waiting = format!(
         "Accepted as {}. Waiting on {peer}: it pairs once someone on that machine opens /connect \
          or looks at this one",
         said_name(&answer.name)
     );
     let held_up = answer.held_up.as_ref().map(|why| match why {
+        OfferHeldUp::TermsChanged => "Review a fresh ordinary invite.".to_owned(),
         OfferHeldUp::ServingOff => format!("{peer} is not serving, so it has no way to offer yet"),
         OfferHeldUp::NoWay => format!("{peer} serves, and has no way to offer yet"),
         OfferHeldUp::RedemptionFailed { why } => {
@@ -530,6 +536,7 @@ pub(super) fn made_detail(offer: &MadeOffer, now: SessionTimestamp) -> Vec<Strin
     let standing =
         format!("Offered {made} to let {remote} reach this machine; it stands until answered");
     let held_up = offer.held_up.as_ref().map(|why| match why {
+        OfferHeldUp::TermsChanged => "Review a fresh ordinary invite.".to_owned(),
         OfferHeldUp::ServingOff => format!(
             "{remote} accepted. This machine is not serving, so nothing is issued; issuing an \
              invite from /serve turns it on, and it then pairs by itself"

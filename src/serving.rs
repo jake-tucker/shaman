@@ -1819,7 +1819,7 @@ impl ServingController {
         let redeemer = redeemer(Arc::new(identity.clone()))?;
         let data_dir = redeemer.data_dir().to_path_buf();
         let mut peers = read_peers(&data_dir.join(PEERS_FILE))?;
-        pair_back::take_back_redemptions_caught_midway(&data_dir, &mut peers, &redeemer)?;
+        pair_back::recover_offers(&data_dir, &mut peers, &redeemer)?;
         // Drop any provisional uncommitted remote (and any provisional
         // pair-back offer attached to it) left on disk if the Server stopped
         // mid-Commit, preserving every committed Pairing.

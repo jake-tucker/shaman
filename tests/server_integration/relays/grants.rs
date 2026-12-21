@@ -2549,7 +2549,7 @@ async fn start_serving_server_with_pair_back(channel: &str) -> TestServer {
 async fn pairing_review_reverse_pair_back_independent_across_restart_and_legacy_private() {
     use shaman::protocol::{AnswerOfferRequest, PeerGrantPreset, RedeemInviteRequest, Way};
 
-    // 1. Reviewed reverse pair-back with independent grant (Observe, no
+    // 1. Reviewed reverse pair-back with independent grant (Operate, no
     //    network:read) and sharing (off) while forward pairing is Operate + Shared.
     let mut studio = start_serving_server_with_pair_back("review-pb-studio").await;
     let mut mac = start_serving_server_with_pair_back("review-pb-mac").await;
@@ -2580,7 +2580,7 @@ async fn pairing_review_reverse_pair_back_independent_across_restart_and_legacy_
             network_sharing: Some(true),
             network_sharing_reviewed: true,
             acked_serving_share: prepared.serving_share,
-            pair_back_grant: Some(PeerGrantPreset::Observe.grant().into()),
+            pair_back_grant: Some(PeerGrantPreset::Operate.unreviewed_grant().into()),
             pair_back_network_sharing: Some(false),
             pair_back_reviewed: true,
         })
@@ -2633,10 +2633,10 @@ async fn pairing_review_reverse_pair_back_independent_across_restart_and_legacy_
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     };
 
-    // Reverse pairing has Observe (no network:read!), Mac vetoed sharing (false),
+    // Reverse pairing has Operate (no network:read!), Mac vetoed sharing (false),
     // Studio chose true -> effectively private, independent of forward Shared!
     assert!(!reverse_remote.allows(shaman::protocol::PeerCapability::NetworkRead));
-    assert!(!reverse_remote.allows(shaman::protocol::PeerCapability::SessionsOperate));
+    assert!(reverse_remote.allows(shaman::protocol::PeerCapability::SessionsOperate));
     assert!(reverse_remote.network_sharing.local_share);
     assert!(!reverse_remote.network_sharing.is_confirmed_shared(false));
 
