@@ -8294,3 +8294,546 @@ fn interactive_sender_requires_an_offered_relay_and_observer_sees_only_busy() {
         );
     }
 }
+
+#[test]
+fn interactive_code_controls_require_explicit_submission_and_clear_on_timeout() {
+    for platform in Platform::ALL {
+        for scene in ["interactive-sender-first", "interactive-recipient-first"] {
+            let (mut rt, mut replies) = attached_window(platform);
+            let clock = std::rc::Rc::new(std::cell::Cell::new(crate::testing::NOW));
+            rt.update(|w, _| w.session_clock = crate::window::SessionClock::at(clock.clone()));
+            crate::testing::pose(&mut rt, scene);
+            rt.update(|w, tx| {
+                w.platform = platform;
+                tx.focus_when_shown("interactive-input", true);
+            });
+            settled(&mut rt);
+            let input = element(&rt, "interactive-input");
+            assert_eq!(input.role, "textbox");
+            assert_eq!(
+                input.label.as_deref(),
+                Some(if scene.contains("sender") {
+                    "Step 2 of 2. Enter the second code from the receiving machine."
+                } else {
+                    "First verification code"
+                })
+            );
+            let verify = element(&rt, "interactive-verify");
+            assert_eq!(verify.role, "button");
+            assert_eq!(verify.label.as_deref(), Some("Verify code"));
+            assert_eq!(
+                find(&rt, "interactive-code").is_some(),
+                scene.contains("sender")
+            );
+            assert_eq!(focused(&rt).as_deref(), Some("interactive-input"));
+            send_key(&mut rt, Key::Enter, BARE);
+            settled(&mut rt);
+            assert_eq!(element(&rt, "interactive-error").role, "alert");
+            for c in "k7qf2mxp".chars() {
+                send_key(&mut rt, Key::Text(c.to_string()), BARE);
+            }
+            settled(&mut rt);
+            assert_eq!(text_of(&rt, "interactive-input"), "K7QF2MXP");
+            assert!(!asked(&mut replies).iter().any(|a| matches!(
+                a,
+                Ask::Runtime(shaman_client_runtime::RuntimeRequest::VerifyInteractive(_))
+            )));
+            send_key(&mut rt, Key::Enter, BARE);
+            settled(&mut rt);
+            assert!(asked(&mut replies).iter().any(|a| matches!(
+                a,
+                Ask::Runtime(shaman_client_runtime::RuntimeRequest::VerifyInteractive(_))
+            )));
+            assert!(
+                find(&rt, "interactive-input").is_none() && find(&rt, "interactive-code").is_none()
+            );
+            for (ms, warning) in [(60000, "30"), (80000, "10")] {
+                clock.set(crate::testing::NOW + ms);
+                rt.frame(1.1);
+                settled(&mut rt);
+                assert!(
+                    element(&rt, "interactive-warning")
+                        .label
+                        .unwrap()
+                        .starts_with(warning)
+                );
+            }
+            clock.set(crate::testing::NOW + 90000);
+            rt.frame(1.1);
+            settled(&mut rt);
+            assert!(rt.state.interactive.as_ref().unwrap().ended);
+            if scene.contains("sender") {
+                for (key, label) in [
+                    ("interactive-replace", "Create replacement"),
+                    ("invite-cancel", "Cancel invite…"),
+                    ("interactive-send-end", "Keep invite"),
+                ] {
+                    let button = element(&rt, key);
+                    assert_eq!(button.role, "button");
+                    assert_eq!(button.label.as_deref(), Some(label));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interactive_recovery_is_a_choice_and_never_resends_or_revokes_on_its_own() {
+    for key in [
+        "interactive-replace",
+        "invite-cancel",
+        "interactive-send-end",
+    ] {
+        let (mut rt, mut replies) = attached_window(Platform::Windows);
+        crate::testing::pose(&mut rt, "interactive-uncertain");
+        settled(&mut rt);
+        assert!(text_of(&rt, "interactive-send-status").contains("may have received"));
+        assert!(
+            find(&rt, "interactive-input").is_none() && find(&rt, "interactive-code").is_none()
+        );
+        scroll_list_to(&mut rt, key);
+        press(&mut rt, key);
+        settled(&mut rt);
+        assert!(rt.state.interactive.is_none());
+        assert_eq!(rt.state.model.live_serial(rt.state.invite_now()), Some(1));
+        assert!(!rt.state.model.issuance().pending());
+        assert!(!asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::Interactive(_) | RuntimeRequest::VerifyInteractive(_))
+        )));
+        match key {
+            "interactive-replace" => assert_eq!(
+                element(&rt, "invite-create").label.as_deref(),
+                Some("Replace invite")
+            ),
+            "invite-cancel" => {
+                assert_eq!(focused(&rt).as_deref(), Some(peers::removal::CANCEL_KEY))
+            }
+            _ => assert!(find(&rt, "invite-copy").is_some()),
+        }
+    }
+}
+#[test]
+fn interactive_wrong_code_and_cancel_after_submission_discard_secrets() {
+    use shaman_client_model::interactive::Update;
+    use shaman_protocol::interactive_pairing::*;
+    for release in [true, false] {
+        let (mut rt, _replies) = attached_window(Platform::Windows);
+        crate::testing::pose(
+            &mut rt,
+            if release {
+                "interactive-submitted"
+            } else {
+                "interactive-sender-second"
+            },
+        );
+        settled(&mut rt);
+        let id = rt.state.interactive.as_ref().unwrap().id;
+        if release {
+            send_key(&mut rt, Key::Escape, BARE);
+        } else {
+            crate::testing::hand(
+                &mut rt,
+                RuntimeEvent::Interactive(
+                    id,
+                    Update::Sending(InteractiveDesktopState::Closed {
+                        reason: InteractiveDesktopCloseReason::WrongCode,
+                    }),
+                ),
+            );
+        }
+        settled(&mut rt);
+        assert!(
+            find(&rt, "interactive-code").is_none() && find(&rt, "interactive-input").is_none()
+        );
+        assert_eq!(find(&rt, "interactive-replace").is_some(), release);
+        assert!(
+            rt.state
+                .model
+                .private_invite(rt.state.invite_now())
+                .is_some()
+        );
+        crate::testing::hand(
+            &mut rt,
+            RuntimeEvent::Interactive(
+                id,
+                Update::Sending(InteractiveDesktopState::ShowingFirstCode {
+                    role: InteractivePairingRole::DesktopServer,
+                    selected_relay: "https://office.example".into(),
+                    d_to_l_code: RedactedInteractiveCode::new("K7QF-2MXP"),
+                    remaining_ms: 30_000,
+                }),
+            ),
+        );
+        settled(&mut rt);
+        assert!(find(&rt, "interactive-code").is_none());
+    }
+}
+
+#[test]
+fn interactive_contact_loss_while_sending_keeps_only_the_warning() {
+    let (mut rt, _replies) = attached_window(Platform::Windows);
+    crate::testing::pose(&mut rt, "interactive-submitted");
+    settled(&mut rt);
+    land(
+        &mut rt,
+        server(ManagedEvent::Recovering(
+            shaman_client_model::events::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::ZERO,
+                unreachable: None,
+            },
+        )),
+    );
+    settled(&mut rt);
+    assert!(rt.state.interactive.as_ref().is_some_and(|a| a.uncertain()));
+    for key in [
+        "interactive-input",
+        "interactive-code",
+        "interactive-replace",
+        "invite-copy",
+    ] {
+        assert!(find(&rt, key).is_none());
+    }
+}
+
+mod exchange_matrix {
+    use super::*;
+    use shaman::tui::{
+        Application, ApplicationEvent as Event, ApplicationTransition as Transition, CommandId,
+        SemanticCommandId as Id,
+    };
+    use shaman_client_model::{
+        discovery::{Answer, LoginSnapshot},
+        interactive::Update,
+        invite::{Review, decode},
+    };
+    use shaman_protocol::{
+        InviteText, Relay, RelayListing, RelayMachine, RelayMachines, RelayMachinesAnswer,
+        RelayState, Way, interactive_pairing::*,
+    };
+    use uuid::Uuid;
+    const RELAY: &str = "https://office.example";
+
+    fn command(app: &mut Application, id: Id) -> Transition {
+        app.handle_event(Event::Command(CommandId::InvokeSemantic(id)))
+            .unwrap()
+    }
+    fn terminal(sending: bool, now: std::time::Instant) -> (Application, Uuid) {
+        let mut app = Application::default()
+            .with_session_clock(|| shaman_protocol::SessionTimestamp(crate::testing::NOW));
+        app.set_interactive_now_for_tests(now);
+        for event in [
+            ManagedEvent::Peers(vec![]),
+            ManagedEvent::Remotes(vec![]),
+            fixtures::identity_standing(),
+            fixtures::settings_pushed(|s| {
+                s.interactive_pairing = true;
+                s.serving.enabled = true;
+                s.serving.port = 7777;
+            }),
+        ] {
+            app.handle_event(Event::Managed(event)).unwrap();
+        }
+        let owner = if sending {
+            app.handle_event(Event::Managed(ManagedEvent::ServingListener(
+                shaman_protocol::ListenerState::Open {
+                    address: "[::]:7777".parse().unwrap(),
+                },
+                true,
+            )))
+            .unwrap();
+            app.handle_event(Event::Managed(ManagedEvent::Relays(RelayListing {
+                instance: Uuid::new_v4(),
+                revision: 1,
+                relays: vec![Relay {
+                    address: RELAY.into(),
+                    state: RelayState::LoggedIn,
+                    unreachable: None,
+                    account: None,
+                    login: None,
+                    serve_through: true,
+                    login_needed_notice: None,
+                    pinned_in: None,
+                }],
+            })))
+            .unwrap();
+            command(&mut app, Id::ServeOpen);
+            let mut start = command(&mut app, Id::ServeIssueInvite);
+            if start == Transition::Continue {
+                start = command(&mut app, Id::ServeConfirm);
+            }
+            let Transition::BeginServing { request, .. } = start else {
+                panic!("prepare")
+            };
+            app.handle_event(Event::ServingPrepared {
+                request,
+                candidates: vec![],
+                addresses_unavailable: None,
+            })
+            .unwrap();
+            let Transition::IssueInvite { request, .. } = command(&mut app, Id::ServeConfirm)
+            else {
+                panic!("issue")
+            };
+            app.handle_event(Event::InviteIssued {
+                request,
+                invite: shaman_protocol::IssuedInvite {
+                    direct: vec![],
+                    expires_at: std::time::SystemTime::UNIX_EPOCH
+                        + std::time::Duration::from_millis(crate::testing::NOW + 600_000),
+                    invite: InviteText(crate::invite::example_with_ways(vec![Way::Relay(
+                        RELAY.into(),
+                    )])),
+                    ways: vec![Way::Relay(RELAY.into())],
+                    serial: 1,
+                },
+            })
+            .unwrap();
+            let Transition::OpenInteractiveDesktop(r) = command(&mut app, Id::ServeInteractivePair)
+            else {
+                panic!("sender")
+            };
+            r.owner_id
+        } else {
+            let Transition::BeginPairing(id) = command(&mut app, Id::PairOpen) else {
+                panic!("discovery")
+            };
+            app.handle_event(Event::Discovery(
+                id,
+                Answer::Listing(LoginSnapshot::logged_in(vec![RELAY.into()])),
+            ))
+            .unwrap();
+            app.handle_event(Event::Discovery(
+                id,
+                Answer::Report(RelayMachines {
+                    address: RELAY.into(),
+                    answer: RelayMachinesAnswer::Listed {
+                        machines: vec![RelayMachine {
+                            fingerprint: "42".repeat(32),
+                            hostname: "Studio".into(),
+                            waiting: true,
+                            remote: None,
+                        }],
+                        cut_short: false,
+                    },
+                }),
+            ))
+            .unwrap();
+            command(&mut app, Id::ConnectNext);
+            let Transition::StartInteractiveLaptop(r) = command(&mut app, Id::ConnectConfirm)
+            else {
+                panic!("recipient")
+            };
+            r.owner_id
+        };
+        (app, owner)
+    }
+    fn screen(app: &Application) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+    fn window(scene: &str) -> (Runtime<Window>, Replies<Desktop>) {
+        let (mut rt, replies) = attached_window(Platform::ALL[0]);
+        rt.update(|w, _| {
+            w.session_clock = crate::window::SessionClock::at(std::rc::Rc::new(
+                std::cell::Cell::new(crate::testing::NOW),
+            ))
+        });
+        crate::testing::pose(&mut rt, scene);
+        rt.update(|_, tx| tx.focus_when_shown("interactive-input", true));
+        settled(&mut rt);
+        (rt, replies)
+    }
+    fn enter(
+        rt: &mut Runtime<Window>,
+        replies: &mut Replies<Desktop>,
+        code: &str,
+    ) -> SubmitInteractiveCodeRequest {
+        assert_eq!(focused(rt).as_deref(), Some("interactive-input"));
+        for c in code.chars() {
+            send_char(rt, c, BARE);
+        }
+        assert_eq!(
+            text_of(rt, "interactive-input").len(),
+            code.len(),
+            "{:?}",
+            focused(rt)
+        );
+        send_key(rt, Key::Enter, BARE);
+        settled(rt);
+        asked(replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::VerifyInteractive(r)) => Some(r),
+                _ => None,
+            })
+            .expect("submitted code")
+    }
+
+    #[test]
+    fn interactive_all_client_combinations_stop_at_offline_review() {
+        let now = std::time::Instant::now();
+        for sender_window in [false, true] {
+            for receiver_window in [false, true] {
+                let mut sender = sender_window.then(|| window("interactive-sender-first"));
+                let mut receiver = receiver_window.then(|| window("interactive-recipient-first"));
+                let mut sending = (!sender_window).then(|| terminal(true, now));
+                let mut receiving = (!receiver_window).then(|| terminal(false, now));
+                let first = if let Some((rt, _)) = &sender {
+                    let code = element(rt, "interactive-code");
+                    assert_eq!(code.role, "text");
+                    assert_eq!(code.label.as_deref(), Some("K 7 Q F 2 M X P"));
+                    text_of(rt, "interactive-code")
+                } else {
+                    let (app, id) = sending.as_mut().unwrap();
+                    app.handle_event(Event::InteractiveDesktopUpdated {
+                        owner_id: *id,
+                        state: InteractiveDesktopState::ShowingFirstCode {
+                            role: InteractivePairingRole::DesktopServer,
+                            selected_relay: RELAY.into(),
+                            remaining_ms: 90_000,
+                            d_to_l_code: RedactedInteractiveCode::new("K7QF-2MXP"),
+                        },
+                    })
+                    .unwrap();
+                    assert!(screen(app).contains("K7QF-2MXP"));
+                    "K7QF-2MXP".into()
+                };
+                let check = if let Some((rt, replies)) = &mut receiver {
+                    assert!(find(rt, "interactive-code").is_none());
+                    enter(rt, replies, &first)
+                } else {
+                    let (app, id) = receiving.as_mut().unwrap();
+                    app.handle_event(Event::InteractiveLaptopUpdated {
+                        owner_id: *id,
+                        state: InteractiveLaptopState::AwaitingFirstCode {
+                            role: InteractivePairingRole::LaptopClient,
+                            selected_relay: RELAY.into(),
+                            remaining_ms: 120_000,
+                        },
+                    })
+                    .unwrap();
+                    assert!(!screen(app).contains("WXYZ-2345"));
+                    app.handle_event(Event::Command(CommandId::InsertConnectText(first)))
+                        .unwrap();
+                    let Transition::SubmitInteractiveLaptopCode(r) =
+                        command(app, Id::VerifyInteractiveCode)
+                    else {
+                        panic!("first code")
+                    };
+                    r
+                };
+                assert_eq!(check.code.canonical(), "K7QF2MXP");
+                let show = InteractiveLaptopState::ShowingSecondCode {
+                    role: InteractivePairingRole::LaptopClient,
+                    selected_relay: RELAY.into(),
+                    remaining_ms: 100_000,
+                    l_to_d_code: RedactedInteractiveCode::new("WXYZ-2345"),
+                };
+                let second = if let Some((rt, _)) = &mut receiver {
+                    crate::testing::hand(
+                        rt,
+                        RuntimeEvent::Interactive(check.owner_id, Update::Receiving(show)),
+                    );
+                    settled(rt);
+                    assert_eq!(
+                        element(rt, "interactive-code").label.as_deref(),
+                        Some("W X Y Z 2 3 4 5")
+                    );
+                    text_of(rt, "interactive-code")
+                } else {
+                    let (app, id) = receiving.as_mut().unwrap();
+                    app.handle_event(Event::InteractiveLaptopUpdated {
+                        owner_id: *id,
+                        state: show,
+                    })
+                    .unwrap();
+                    assert!(screen(app).contains("WXYZ-2345"));
+                    "WXYZ-2345".into()
+                };
+                let release = if let Some((rt, replies)) = &mut sender {
+                    enter(rt, replies, &second)
+                } else {
+                    let (app, _) = sending.as_mut().unwrap();
+                    app.handle_event(Event::Command(CommandId::InsertServeInteractiveText(
+                        second,
+                    )))
+                    .unwrap();
+                    let Transition::SubmitInteractiveDesktopCode(r) =
+                        command(app, Id::VerifyInteractiveCode)
+                    else {
+                        panic!("second code")
+                    };
+                    assert!(!screen(app).contains("K7QF-2MXP"));
+                    r
+                };
+                assert_eq!(release.code.canonical(), "WXYZ2345");
+                let done = InteractiveDesktopState::Closed {
+                    reason: InteractiveDesktopCloseReason::Delivered,
+                };
+                if let Some((rt, _)) = &mut sender {
+                    crate::testing::hand(
+                        rt,
+                        RuntimeEvent::Interactive(release.owner_id, Update::Sending(done)),
+                    );
+                    settled(rt);
+                    assert!(find(rt, "interactive-code").is_none());
+                } else {
+                    let (app, id) = sending.as_mut().unwrap();
+                    app.handle_event(Event::InteractiveDesktopUpdated {
+                        owner_id: *id,
+                        state: done,
+                    })
+                    .unwrap();
+                }
+                let raw = crate::invite::example_with_ways(vec![Way::Relay(RELAY.into())]);
+                let state = InteractiveLaptopState::Delivered {
+                    preview: decode(&raw).unwrap(),
+                    invite: InviteText(raw),
+                    selected_relay: RELAY.into(),
+                };
+                if let Some((rt, replies)) = &mut receiver {
+                    crate::testing::hand(
+                        rt,
+                        RuntimeEvent::Interactive(check.owner_id, Update::Receiving(state)),
+                    );
+                    settled(rt);
+                    assert!(
+                        rt.state.interactive.is_none() && find(rt, "interactive-code").is_none()
+                    );
+                    assert!(matches!(
+                        rt.state.model.invite_review(),
+                        Some(Review::Ready { .. })
+                    ));
+                    assert!(!rt.state.model.verification_open());
+                    assert!(
+                        !asked(replies)
+                            .iter()
+                            .any(|a| matches!(a, Ask::Runtime(RuntimeRequest::VerifyInvite(_))))
+                    );
+                } else {
+                    let (app, id) = receiving.as_mut().unwrap();
+                    assert_eq!(
+                        app.handle_event(Event::InteractiveLaptopUpdated {
+                            owner_id: *id,
+                            state
+                        })
+                        .unwrap(),
+                        Transition::Continue
+                    );
+                    let shown = screen(app);
+                    assert!(shown.contains(&"42".repeat(32)) && !shown.contains("WXYZ-2345"));
+                }
+            }
+        }
+    }
+}

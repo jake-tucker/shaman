@@ -6,7 +6,13 @@ use shaman_client_model::{
     commands::SemanticCommandId as Id,
     interactive::{Attempt, NO_WAITING, Start},
 };
+use shaman_client_model::{
+    exchange::*,
+    interactive::{Side, Update},
+};
 use shaman_client_runtime::RuntimeRequest;
+use shaman_protocol::interactive_pairing::*;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -14,12 +20,14 @@ enum Action {
     Send(u64),
     Receive { pin: String, relay: String },
     End(Uuid),
+    Verify(Uuid),
 }
 impl Action {
     fn command(&self) -> Id {
         match self {
             Self::Send(_) => Id::ServeInteractivePair,
             Self::Receive { .. } => Id::ConnectInteractivePair,
+            Self::Verify(_) => Id::VerifyInteractiveCode,
             Self::End(_) => Id::EndInteractivePair,
         }
     }
@@ -40,6 +48,40 @@ impl Window {
 
     fn interactive_action(&mut self, action: Action, tx: &mut Tx) {
         let (start, serial) = match (action.command(), action) {
+            (Id::VerifyInteractiveCode, Action::Verify(id)) => {
+                let now = self.exchange_now();
+                if let Some(request) = self
+                    .interactive
+                    .as_mut()
+                    .filter(|a| a.id == id)
+                    .and_then(|a| a.submit(now))
+                {
+                    if let Some(a) = &mut self.interactive {
+                        a.status = if a.serial.is_some() {
+                            "Checking the second code before sending the invite…"
+                        } else {
+                            "Checking the first code…"
+                        }
+                        .into();
+                    }
+                    self.reply(vec![Ask::Runtime(RuntimeRequest::VerifyInteractive(
+                        request,
+                    ))]);
+                    tx.focus_when_shown(
+                        if self
+                            .interactive
+                            .as_ref()
+                            .is_some_and(|a| a.serial.is_some())
+                        {
+                            "interactive-send-end"
+                        } else {
+                            "interactive-receive-end"
+                        },
+                        true,
+                    );
+                }
+                return;
+            }
             (Id::EndInteractivePair, Action::End(id)) => {
                 if self.interactive.as_ref().is_some_and(|a| a.id == id) {
                     let focus = if let Some(pin) =
@@ -56,7 +98,11 @@ impl Window {
                         "invite-copy".to_owned()
                     };
                     self.end_interactive();
-                    tx.focus_when_shown(focus, true);
+                    if self.interactive.as_ref().is_some_and(|a| a.uncertain()) {
+                        tx.focus_when_shown("interactive-replace", true);
+                    } else {
+                        tx.focus_when_shown(focus, true);
+                    }
                 }
                 return;
             }
@@ -126,15 +172,85 @@ impl Window {
         self.interactive = Some(Attempt::opening(&start, serial));
         self.reply(vec![Ask::Runtime(RuntimeRequest::Interactive(start))]);
     }
+    pub(crate) fn exchange_now(&self) -> Instant {
+        self.exchange_epoch + Duration::from_millis(self.session_clock.now().0)
+    }
+    pub(crate) fn receive_exchange(&mut self, id: Uuid, update: Update, tx: &mut Tx) {
+        let now = self.exchange_now();
+        let Some(a) = self.interactive.as_mut().filter(|a| a.id == id && !a.ended) else {
+            return;
+        };
+        let input = matches!(
+            update,
+            Update::Sending(InteractiveDesktopState::ShowingFirstCode { .. })
+                | Update::Receiving(InteractiveLaptopState::AwaitingFirstCode { .. })
+        );
+        if let Some((invite, preview)) = a.apply(id, update, now) {
+            self.interactive = None;
+            self.model.review_preview(invite, preview);
+            self.present_invite();
+        } else if a.uncertain() {
+            tx.focus_when_shown("interactive-replace", true);
+        } else if input {
+            tx.focus_when_shown("interactive-input", true);
+        }
+    }
+    pub(crate) fn poll_exchange(&mut self, tx: &mut Tx) -> bool {
+        let now = self.exchange_now();
+        let Some(a) = &mut self.interactive else {
+            return false;
+        };
+        let Some(end) = a.deadline() else {
+            return false;
+        };
+        let left = end.saturating_duration_since(now);
+        if left.is_zero() {
+            let id = a.id;
+            let update = if a.serial.is_some() {
+                Update::Sending(InteractiveDesktopState::Closed {
+                    reason: if a.releasing() {
+                        InteractiveDesktopCloseReason::UncertainDelivery
+                    } else {
+                        InteractiveDesktopCloseReason::TimedOut
+                    },
+                })
+            } else {
+                Update::Receiving(InteractiveLaptopState::Closed {
+                    reason: InteractiveLaptopCloseReason::TimedOut,
+                })
+            };
+            a.apply(id, update, now);
+            self.reply(vec![Ask::Runtime(RuntimeRequest::EndInteractive(id))]);
+            return true;
+        }
+        tx.wake_after(left.min(Duration::from_secs(1)));
+        a.seconds.replace(left.as_secs()) != Some(left.as_secs())
+    }
     pub(crate) fn end_interactive(&mut self) {
+        let now = self.exchange_now();
+        if let Some(a) = self.interactive.as_mut().filter(|a| a.releasing()) {
+            let id = a.id;
+            a.apply(
+                id,
+                Update::Sending(InteractiveDesktopState::Closed {
+                    reason: InteractiveDesktopCloseReason::UncertainDelivery,
+                }),
+                now,
+            );
+            self.reply(vec![Ask::Runtime(RuntimeRequest::EndInteractive(id))]);
+            return;
+        }
         if let Some(a) = self.interactive.take() {
             self.reply(vec![Ask::Runtime(RuntimeRequest::EndInteractive(a.id))]);
         }
     }
     pub(crate) fn reconcile_interactive(&mut self) {
         if let Some(a) = &self.interactive
+            // A reconnect hides the private invite until standing is fresh.
+            // Preserve the code-free warning through that gap.
+            && (!a.uncertain() || self.model.access_reading().ready)
             && (!self.model.access_reading().ready
-                || !self.model.settings().interactive_pairing
+                || (!a.uncertain() && !self.model.settings().interactive_pairing)
                 || match a.serial {
                     Some(serial) => {
                         !self.settings.is_open()
@@ -182,6 +298,7 @@ fn note(kit: &Kit, sending: bool, s: &str) -> El {
             "interactive-receive-status"
         })
         .role("status")
+        .live_region(rune::LiveRegion::Polite)
         .label(s.to_owned())
         .font(kit.ty.ui)
         .color(kit.c.text_base)
@@ -196,7 +313,174 @@ pub(crate) fn controls(w: &Window, kit: &Kit, mut body: El, serial: Option<u64>)
             && a.target
                 .as_deref()
                 .is_some_and(|pin| w.model.discovery.waiting_relays(pin).len() > 1);
-        return body.child(note(kit, &a.status)).child(button(
+        body = body.child(note(kit, &a.status));
+        if a.deadline().is_some() {
+            body = body.child(
+                text("The invite may expire sooner.")
+                    .key("interactive-expiry")
+                    .role("text")
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_base),
+            );
+        }
+        if let Some(end) = a.deadline() {
+            let left = end.saturating_duration_since(w.exchange_now());
+            body = body.child(
+                text(format_countdown(left))
+                    .key("interactive-time")
+                    .role("text")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base),
+            );
+            if let Some(warning) = time_warning(left) {
+                body = body.child(
+                    text(warning)
+                        .key("interactive-warning")
+                        .role("alert")
+                        .live_region(rune::LiveRegion::Assertive)
+                        .label(warning)
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_base),
+                );
+            }
+        }
+        let (shown, input) = match &a.side {
+            Side::Sender(x) => match &x.phase {
+                DesktopInteractivePhase::ShowingFirstCode {
+                    d_to_l_code,
+                    typed,
+                    error,
+                    submitting: false,
+                    ..
+                } => (Some(d_to_l_code), Some((typed, error))),
+                _ => (None, None),
+            },
+            Side::Receiver(x) => match &x.phase {
+                LaptopInteractivePhase::AwaitingFirstCode {
+                    typed,
+                    error,
+                    submitting: false,
+                    ..
+                } => (None, Some((typed, error))),
+                LaptopInteractivePhase::ShowingSecondCode { l_to_d_code, .. } => {
+                    (Some(l_to_d_code), None)
+                }
+                _ => (None, None),
+            },
+        };
+        if shown.is_some() || input.is_some() {
+            body = body.child(
+                text(DIRECT_TRANSFER_INSTRUCTION)
+                    .key("interactive-direct")
+                    .role("text")
+                    .wrap()
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_base),
+            );
+        }
+        if let Some(code) = shown {
+            let spoken = code
+                .as_str()
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            body = body.child(
+                text(code.as_str().to_owned())
+                    .key("interactive-code")
+                    .role("text")
+                    .label(spoken)
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base),
+            );
+        }
+        if let Some((typed, error)) = input {
+            let id = a.id;
+            let label = if sending {
+                "Step 2 of 2. Enter the second code from the receiving machine."
+            } else {
+                "First verification code"
+            };
+            let value = typed.display_upper();
+            body = body
+                .child(
+                    text(label)
+                        .key("interactive-prompt")
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
+                        .label(label)
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(if value.is_empty() {
+                        "XXXX XXXX".to_owned()
+                    } else {
+                        value
+                    })
+                    .key("interactive-input")
+                    .role("textbox")
+                    .focusable(true)
+                    .label(label)
+                    .tab_index(if sending {
+                        crate::settings::MAIN_TAB_INDEX
+                    } else {
+                        0
+                    })
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base)
+                    .fill(kit.c.layer_02)
+                    .padding(10.)
+                    .wrap()
+                    .on_key(
+                        move |w: &mut Window, e: &rune::KeyEvent, tx: &mut Tx| {
+                            use rune::Key;
+
+                            if e.mods.ctrl || e.mods.cmd || e.mods.alt || e.mods.logo {
+                                return false;
+                            }
+                            let Some(a) = w.interactive.as_mut().filter(|a| a.id == id) else {
+                                return false;
+                            };
+                            match &e.key {
+                                Key::Enter => w.interactive_action(Action::Verify(id), tx),
+                                Key::Backspace => match &mut a.side {
+                                    Side::Sender(x) => x.delete_backward(),
+                                    Side::Receiver(x) => x.delete_backward(),
+                                },
+                                Key::Text(c) if c.chars().count() == 1 => match &mut a.side {
+                                    Side::Sender(x) => x.insert_text(c),
+                                    Side::Receiver(x) => x.insert_text(c),
+                                },
+                                _ => return false,
+                            }
+                            true
+                        },
+                    ),
+                );
+            if let Some(error) = error {
+                body = body.child(
+                    text(error.clone())
+                        .key("interactive-error")
+                        .role("alert")
+                        .live_region(rune::LiveRegion::Assertive)
+                        .label(error.clone())
+                        .wrap()
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_base),
+                );
+            }
+            body = body.child(button(
+                kit,
+                sending,
+                "interactive-verify".into(),
+                "Verify code".into(),
+                Action::Verify(id),
+            ));
+        }
+        return body.child(button(
             kit,
             sending,
             if sending {
@@ -205,7 +489,9 @@ pub(crate) fn controls(w: &Window, kit: &Kit, mut body: El, serial: Option<u64>)
                 "interactive-receive-end"
             }
             .into(),
-            if choose {
+            if a.uncertain() {
+                "Keep invite"
+            } else if choose {
                 "Choose another relay"
             } else if a.ended {
                 "Back"

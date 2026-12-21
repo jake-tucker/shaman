@@ -165,6 +165,7 @@ pub(crate) struct Window {
     pub(crate) resolution: Resolution,
     /// The wall clock the open Session's own moments are read against: how long the work its Working Indicator
     /// stands for has been under way.
+    pub(crate) exchange_epoch: std::time::Instant,
     pub(crate) session_clock: SessionClock,
     /// How long the Working Indicator last said its work had been under way, so the window is drawn again as that
     /// moves and not otherwise.
@@ -417,6 +418,7 @@ impl Window {
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
             resolution: Resolution::default(),
+            exchange_epoch: std::time::Instant::now(),
             session_clock: SessionClock::system(),
             counted: None,
             transcript_foot: transcript::foot::Foot::default(),

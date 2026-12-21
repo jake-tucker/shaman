@@ -597,9 +597,7 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::Interactive(id, update) => {
-                if let Some(attempt) = &mut self.interactive {
-                    attempt.apply(id, update);
-                }
+                self.receive_exchange(id, update, tx);
                 return Vec::new();
             }
             RuntimeEvent::Discovery(request, answer) => {

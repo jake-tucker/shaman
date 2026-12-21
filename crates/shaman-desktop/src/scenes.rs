@@ -2115,6 +2115,37 @@ pub(crate) const SCENES: &[Scene] = &[
     ("interactive-receiving", |w| {
         pose_interactive_receiver(w, true)
     }),
+    ("interactive-sender-first", |w| {
+        pose_exchange(w, "interactive-sender-first")
+    }),
+    ("interactive-sender-second", |w| {
+        pose_exchange(w, "interactive-sender-second")
+    }),
+    ("interactive-recipient-first", |w| {
+        pose_exchange(w, "interactive-recipient-first")
+    }),
+    ("interactive-recipient-second", |w| {
+        pose_exchange(w, "interactive-recipient-second")
+    }),
+    ("interactive-uncertain", |w| {
+        pose_exchange(w, "interactive-uncertain")
+    }),
+    ("interactive-invalid", |w| {
+        pose_exchange(w, "interactive-invalid")
+    }),
+    ("interactive-submitted", |w| {
+        pose_exchange(w, "interactive-submitted")
+    }),
+    ("interactive-wrong-code", |w| {
+        pose_exchange(w, "interactive-wrong-code")
+    }),
+    ("interactive-sent", |w| pose_exchange(w, "interactive-sent")),
+    ("interactive-timed-out", |w| {
+        pose_exchange(w, "interactive-timed-out")
+    }),
+    ("interactive-recipient-submitted", |w| {
+        pose_exchange(w, "interactive-recipient-submitted")
+    }),
     ("interactive-busy", |w| {
         pose_interactive_receiver(w, false);
         let _ = w.model.apply(ClientEvent::Lifecycle {
@@ -9315,5 +9346,82 @@ fn pose_invite_ways(w: &mut Window, scene: &str) {
     if scene == "expanded" {
         w.model
             .invite_way_command(SemanticCommandId::SettingsRowOpen, Some(Source::Network));
+    }
+}
+
+fn pose_exchange(w: &mut Window, name: &str) {
+    use shaman_client_model::interactive::{Side, Update};
+    use shaman_protocol::interactive_pairing::*;
+    let receiving = name.starts_with("interactive-recipient");
+    if receiving {
+        pose_interactive_receiver(w, true)
+    } else {
+        pose_interactive_sender(w, true)
+    }
+    let now = w.exchange_now();
+    let a = w.interactive.as_mut().unwrap();
+    let selected_relay = "https://office.example".to_owned();
+    let remaining_ms = 90_000;
+    let update = if receiving {
+        let role = InteractivePairingRole::LaptopClient;
+        Update::Receiving(if name.ends_with("second") {
+            InteractiveLaptopState::ShowingSecondCode {
+                role,
+                selected_relay,
+                remaining_ms,
+                l_to_d_code: RedactedInteractiveCode::new("WXYZ-2345"),
+            }
+        } else {
+            InteractiveLaptopState::AwaitingFirstCode {
+                role,
+                selected_relay,
+                remaining_ms,
+            }
+        })
+    } else if matches!(
+        name,
+        "interactive-uncertain"
+            | "interactive-wrong-code"
+            | "interactive-sent"
+            | "interactive-timed-out"
+    ) {
+        Update::Sending(InteractiveDesktopState::Closed {
+            reason: match name {
+                "interactive-wrong-code" => InteractiveDesktopCloseReason::WrongCode,
+                "interactive-sent" => InteractiveDesktopCloseReason::Delivered,
+                "interactive-timed-out" => InteractiveDesktopCloseReason::TimedOut,
+                _ => InteractiveDesktopCloseReason::UncertainDelivery,
+            },
+        })
+    } else {
+        Update::Sending(InteractiveDesktopState::ShowingFirstCode {
+            role: InteractivePairingRole::DesktopServer,
+            selected_relay,
+            remaining_ms,
+            d_to_l_code: RedactedInteractiveCode::new("K7QF-2MXP"),
+        })
+    };
+    a.apply(a.id, update, now);
+    if let Side::Receiver(x) = &mut a.side
+        && name.ends_with("submitted")
+    {
+        x.insert_text("K7QF2MXP");
+        x.submit_code();
+        a.status = "Checking the first code…".into();
+    }
+    if let Side::Sender(x) = &mut a.side {
+        match name {
+            "interactive-sender-second" => x.insert_text("WXYZ"),
+            "interactive-invalid" => {
+                x.insert_text("01");
+                x.submit_code();
+            }
+            "interactive-submitted" => {
+                a.status = "Checking the second code before sending the invite…".into();
+                x.insert_text("WXYZ2345");
+                x.submit_code();
+            }
+            _ => {}
+        }
     }
 }
