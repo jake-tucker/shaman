@@ -181,6 +181,47 @@ const SESSION_UPDATE_CAPACITY: usize = 256;
 /// `agent_selection`) are kept store-wide, oldest evicted first (ADR-0022).
 const KEPT_ANSWERED_OPERATIONS: usize = 4_096;
 
+/// Minimum bucket/slot capacity a non-empty collection keeps before sparse
+/// reclamation shrinks it, avoiding allocation churn on small active maps.
+pub(super) const SPARSE_RECLAIM_MIN_CAPACITY: usize = 64;
+
+/// Reclaims excess heap capacity from an empty or sparsely populated `HashMap`
+/// (`capacity > 64` and `len * 4 < capacity`), dropping empty tables back to
+/// zero allocation.
+pub(super) fn shrink_sparse_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() && map.capacity() > 0 {
+        *map = HashMap::new();
+    } else if map.capacity() > SPARSE_RECLAIM_MIN_CAPACITY
+        && map.len().saturating_mul(4) < map.capacity()
+    {
+        map.shrink_to_fit();
+    }
+}
+
+/// Reclaims excess heap capacity from an empty or sparsely populated `HashSet`
+/// (`capacity > 64` and `len * 4 < capacity`).
+pub(super) fn shrink_sparse_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
+    if set.is_empty() && set.capacity() > 0 {
+        *set = HashSet::new();
+    } else if set.capacity() > SPARSE_RECLAIM_MIN_CAPACITY
+        && set.len().saturating_mul(4) < set.capacity()
+    {
+        set.shrink_to_fit();
+    }
+}
+
+/// Reclaims excess heap capacity from an empty or sparsely populated
+/// `VecDeque` (`capacity > 64` and `len * 4 < capacity`).
+pub(super) fn shrink_sparse_deque<T>(deque: &mut VecDeque<T>) {
+    if deque.is_empty() && deque.capacity() > 0 {
+        *deque = VecDeque::new();
+    } else if deque.capacity() > SPARSE_RECLAIM_MIN_CAPACITY
+        && deque.len().saturating_mul(4) < deque.capacity()
+    {
+        deque.shrink_to_fit();
+    }
+}
+
 /// Bounded FIFO map of recent answered operations, preventing unbounded
 /// growth over server uptime and keeping idle session records free of
 /// per-record operation maps.
@@ -241,9 +282,25 @@ impl<K: Eq + std::hash::Hash + Copy, V> AnsweredOperations<K, V> {
         }
     }
 
+    fn shrink_sparse(&mut self) {
+        shrink_sparse_map(&mut self.entries);
+        shrink_sparse_deque(&mut self.order);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn reserve_for_test(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+        self.order.reserve(additional);
+    }
+
+    #[cfg(test)]
+    fn capacity_for_test(&self) -> (usize, usize) {
+        (self.entries.capacity(), self.order.capacity())
     }
 }
 
@@ -486,6 +543,39 @@ struct SessionStoreState {
     forge_pins: HashMap<SessionId, Vec<PinnedRemote>>,
     /// What the user is told of where each Session's remotes lead.
     remote_notices: HashMap<SessionId, forge_stand::RemoteNotices>,
+}
+
+impl SessionStoreState {
+    /// Reclaims high-water-mark bucket/slot capacity across store-level
+    /// collections that have drained or become sparse after bursts of
+    /// hydration, checkout observation, deletions, or evictions.
+    pub(super) fn shrink_sparse_maps(&mut self) {
+        shrink_sparse_map(&mut self.sessions);
+        shrink_sparse_map(&mut self.unreadable_sessions);
+        shrink_sparse_map(&mut self.prompts);
+        self.subagent_trees.shrink_sparse();
+        shrink_sparse_map(&mut self.stored_subagent_rows);
+        shrink_sparse_map(&mut self.observed_checkouts);
+        shrink_sparse_map(&mut self.guarded_checkout_recordings);
+        if let Some(deferred) = &mut self.deferred {
+            shrink_sparse_set(&mut deferred.sessions);
+            shrink_sparse_map(&mut deferred.parents);
+            shrink_sparse_set(&mut deferred.child_ids);
+        }
+        shrink_sparse_map(&mut self.in_use);
+        shrink_sparse_set(&mut self.resumable_preparations);
+        shrink_sparse_map(&mut self.posture_generations);
+        shrink_sparse_map(&mut self.running_postures);
+        shrink_sparse_map(&mut self.title_renames);
+        shrink_sparse_set(&mut self.continuations_awaited);
+        shrink_sparse_map(&mut self.agent_moves);
+        shrink_sparse_set(&mut self.actors_owing_work);
+        shrink_sparse_map(&mut self.brokered_event_logs);
+        self.viewed_operations.shrink_sparse();
+        self.selection_operations.shrink_sparse();
+        shrink_sparse_map(&mut self.forge_pins);
+        shrink_sparse_map(&mut self.remote_notices);
+    }
 }
 
 /// A Session's recorded Context Breakdown as held in memory: unloaded until

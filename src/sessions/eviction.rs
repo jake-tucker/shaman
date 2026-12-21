@@ -147,6 +147,7 @@ impl SessionStore {
             }
             state.subagent_trees.drop_unsubscribed();
             state.prune_stale_checkout_recordings(idle, swept_at);
+            state.shrink_sparse_maps();
             if state.deferred.is_none() {
                 // Nothing could read an evicted history back.
                 return Vec::new();
@@ -226,6 +227,7 @@ impl SessionStore {
             state.evict_tree(tree);
         }
         if !idle_trees.is_empty() {
+            state.shrink_sparse_maps();
             tracing::debug!(
                 trees = idle_trees.len(),
                 "evicted Session trees gone unused"

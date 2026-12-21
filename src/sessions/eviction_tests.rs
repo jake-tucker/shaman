@@ -3016,3 +3016,190 @@ async fn eviction_sweep_prunes_idle_brokered_event_buffer_while_preserving_seque
 
     writer.shutdown().await.unwrap();
 }
+
+/// Eviction sweeps reclaim high-water-mark bucket capacity from empty and
+/// sparse store maps (including `prompts` after evicting restored prompt
+/// owners, `observed_checkouts`, `guarded_checkout_recordings`, `in_use`,
+/// `subagent_trees`, `viewed_operations`, and `selection_operations`), both
+/// during normal tree eviction and when `deferred` storage is absent.
+#[tokio::test]
+async fn eviction_sweep_reclaims_sparse_map_capacity() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store(data_dir.path()).await;
+    let (session_id, first_turn) = working(&store, workspace.path());
+    settle(&store, session_id, first_turn);
+
+    // Admit >150 prompts so `state.prompts` grows well past 64 buckets, then
+    // restart so they become historical (`admitted_here: false`) prompts in
+    // storage.
+    for index in 0..160 {
+        let prompt_id = PromptId::new();
+        store
+            .admit(
+                session_id,
+                AdmitPromptRequest {
+                    delivery: PromptDelivery::Queue,
+                    prompt: InitialPrompt {
+                        id: prompt_id,
+                        text: format!("Prompt {index}"),
+                        references: Vec::new(),
+                        skill_invocations: Vec::new(),
+                        attachments: Vec::new(),
+                    },
+                },
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let delivered = store
+            .deliver_prompt(session_id, prompt_id, None, DeliveredTurnStatus::Active)
+            .unwrap()
+            .unwrap();
+        settle(&store, session_id, delivered.turn_id);
+    }
+    writer.shutdown().await.unwrap();
+
+    // Restart and hydrate `session_id`: `state.prompts` fills with all 161
+    // historical prompt owners, then admit 1 process-local prompt so `prompts`
+    // stays non-empty (sparse) after eviction.
+    let (_repository, writer, restarted) = store_over(repository).await;
+    let guard = restarted.hydrate(session_id).await.unwrap();
+    let kept_prompt = PromptId::new();
+    restarted
+        .admit(
+            session_id,
+            AdmitPromptRequest {
+                delivery: PromptDelivery::Queue,
+                prompt: InitialPrompt {
+                    id: kept_prompt,
+                    text: "Admitted in this process".to_owned(),
+                    references: Vec::new(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+            },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    let delivered = restarted
+        .deliver_prompt(session_id, kept_prompt, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .unwrap();
+    settle(&restarted, session_id, delivered.turn_id);
+    drop(guard);
+
+    let prompts_cap_before = {
+        let mut state = restarted.state.lock().unwrap();
+        // Inflate auxiliary maps/sets/rings to simulate high-water-mark spikes
+        // after bursts of activity, checkouts, and deletions.
+        state.observed_checkouts.reserve(256);
+        state.guarded_checkout_recordings.reserve(256);
+        state.in_use.reserve(256);
+        state.title_renames.reserve(256);
+        state.forge_pins.reserve(256);
+        state.remote_notices.reserve(256);
+        state.brokered_event_logs.reserve(256);
+        state.subagent_trees.reserve_for_test(256);
+        state.viewed_operations.reserve_for_test(256);
+        state.selection_operations.reserve_for_test(256);
+        assert!(state.prompts.capacity() >= 160);
+        state.prompts.capacity()
+    };
+
+    // Evicting the idle tree prunes the 161 historical prompt owners (leaving
+    // only `kept_prompt`) and reclaims sparse capacity across the store.
+    assert_eq!(
+        restarted.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![session_id]
+    );
+    {
+        let state = restarted.state.lock().unwrap();
+        assert_eq!(state.prompts.len(), 1);
+        assert!(state.prompts.contains_key(&kept_prompt));
+        assert!(
+            state.prompts.capacity() < prompts_cap_before && state.prompts.capacity() <= 64,
+            "sparse prompts map capacity should shrink after eviction (before={prompts_cap_before}, after={})",
+            state.prompts.capacity()
+        );
+        assert_eq!(state.observed_checkouts.capacity(), 0);
+        assert_eq!(state.guarded_checkout_recordings.capacity(), 0);
+        assert_eq!(state.in_use.capacity(), 0);
+        assert_eq!(state.title_renames.capacity(), 0);
+        assert_eq!(state.forge_pins.capacity(), 0);
+        assert_eq!(state.remote_notices.capacity(), 0);
+        assert_eq!(state.brokered_event_logs.capacity(), 0);
+        assert_eq!(state.subagent_trees.capacity_for_test(), 0);
+        assert_eq!(state.viewed_operations.capacity_for_test(), (0, 0));
+        assert_eq!(state.selection_operations.capacity_for_test(), (0, 0));
+    }
+
+    // Sparse capacity reclamation also runs when deferred storage is absent
+    // (before the `deferred.is_none()` early return).
+    {
+        let mut state = restarted.state.lock().unwrap();
+        state.deferred = None;
+        state.observed_checkouts.reserve(256);
+        state.in_use.reserve(256);
+    }
+    assert!(
+        restarted
+            .evict_idle_trees(Duration::ZERO, &NoActors)
+            .await
+            .is_empty()
+    );
+    {
+        let state = restarted.state.lock().unwrap();
+        assert_eq!(state.observed_checkouts.capacity(), 0);
+        assert_eq!(state.in_use.capacity(), 0);
+    }
+
+    writer.shutdown().await.unwrap();
+}
+
+/// Sparse capacity reclamation drops empty tables to zero, shrinks large sparse
+/// tables, and leaves small (`<= 64`) or sufficiently dense tables untouched.
+#[test]
+fn shrink_sparse_helpers_respect_empty_hysteresis_and_density() {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    // Empty collections drop all heap capacity.
+    let mut empty_map: HashMap<u32, u32> = HashMap::with_capacity(256);
+    super::shrink_sparse_map(&mut empty_map);
+    assert_eq!(empty_map.capacity(), 0);
+
+    let mut empty_set: HashSet<u32> = HashSet::with_capacity(256);
+    super::shrink_sparse_set(&mut empty_set);
+    assert_eq!(empty_set.capacity(), 0);
+
+    let mut empty_deque: VecDeque<u32> = VecDeque::with_capacity(256);
+    super::shrink_sparse_deque(&mut empty_deque);
+    assert_eq!(empty_deque.capacity(), 0);
+
+    // Small non-empty collections (`capacity <= 64`) keep their capacity.
+    let mut small_map: HashMap<u32, u32> = HashMap::with_capacity(32);
+    small_map.insert(1, 1);
+    let small_cap = small_map.capacity();
+    assert!(small_cap <= super::SPARSE_RECLAIM_MIN_CAPACITY);
+    super::shrink_sparse_map(&mut small_map);
+    assert_eq!(small_map.capacity(), small_cap);
+
+    // Dense large collections (`len * 4 >= capacity`) keep their capacity.
+    let mut dense_map: HashMap<u32, u32> = HashMap::with_capacity(128);
+    let dense_cap = dense_map.capacity();
+    for i in 0..((dense_cap / 4) + 1) as u32 {
+        dense_map.insert(i, i);
+    }
+    super::shrink_sparse_map(&mut dense_map);
+    assert_eq!(dense_map.capacity(), dense_cap);
+
+    // Large sparse collections (`capacity > 64 && len * 4 < capacity`) shrink
+    // while retaining their entries.
+    let mut sparse_map: HashMap<u32, u32> = HashMap::with_capacity(512);
+    let sparse_cap = sparse_map.capacity();
+    sparse_map.insert(42, 99);
+    super::shrink_sparse_map(&mut sparse_map);
+    assert!(sparse_map.capacity() < sparse_cap);
+    assert_eq!(sparse_map.get(&42), Some(&99));
+}

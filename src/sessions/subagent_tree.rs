@@ -102,6 +102,12 @@ impl SubagentTreePublisher {
             .retain(|_, channel| channel.updates.receiver_count() > 0);
     }
 
+    /// Reclaims excess bucket capacity when the watched-tree map is empty or
+    /// sparse.
+    pub(super) fn shrink_sparse(&mut self) {
+        super::shrink_sparse_map(&mut self.trees);
+    }
+
     /// Returns the live channel for `head`, removing it if all subscribers
     /// have disconnected.
     fn watched_mut(&mut self, head: SessionId) -> Option<&mut TreeChannel> {
@@ -115,6 +121,16 @@ impl SubagentTreePublisher {
     #[cfg(test)]
     pub(super) fn channel_count(&self) -> usize {
         self.trees.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_for_test(&mut self, additional: usize) {
+        self.trees.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity_for_test(&self) -> usize {
+        self.trees.capacity()
     }
 }
 
