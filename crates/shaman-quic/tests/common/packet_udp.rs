@@ -5,8 +5,12 @@ use shaman_pairing::relay::{PacketDialer, PacketLeg, PacketPort};
 use shaman_quic::packet::shared::{Port, RelayPort, SharedSockets};
 use shaman_relay_protocol::v3::{FULL_UDP_LEN, UDP_DATA};
 
+#[path = "packet_loss.rs"]
+mod loss;
+
 #[derive(Default)]
 struct Traffic {
+    checks: Mutex<loss::Checks>,
     sent: AtomicUsize,
     received: AtomicUsize,
     full: AtomicUsize,
@@ -77,11 +81,17 @@ impl PacketPort for Observed {
     }
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
         let packet = self.0.poll_recv(cx);
+        if let Poll::Ready(Some((_, wire))) = &packet
+            && wire[0] != UDP_DATA
+        {
+            self.1.checks.lock().unwrap().received_bytes += wire.len();
+        }
         if self.1.short_return.load(Ordering::Relaxed)
             && let Poll::Ready(Some((_, wire))) = &packet
             && wire.len() >= FULL_UDP_LEN
         {
             if wire[0] != UDP_DATA {
+                self.1.checks.lock().unwrap().lost();
                 self.1.blocked.notify_one();
             }
             cx.waker().wake_by_ref();
@@ -95,18 +105,33 @@ impl PacketPort for Observed {
         packet
     }
     fn suspend_reflection(&self) {
+        self.1.checks.lock().unwrap().detected();
         self.1.rechecking.notify_one();
     }
+    fn framed_return_requested(&self) {
+        self.1.checks.lock().unwrap().requested();
+    }
     fn framed_return_confirmed(&self) {
+        self.1.checks.lock().unwrap().confirmed();
         self.1.framed.notify_one();
     }
     fn checked_echo(&self, _: SocketAddr, _: SocketAddr, _: bool) {
+        self.1.checks.lock().unwrap().echoes += 1;
         self.1.reflected.notify_one();
     }
     fn unanswered(&self, _: SocketAddr) {
         self.1.unanswered.fetch_add(1, Ordering::Relaxed);
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+        if wire[0] != UDP_DATA {
+            let mut checks = self.1.checks.lock().unwrap();
+            checks.sent += 1;
+            checks.sent_bytes += wire.len();
+            checks.full += usize::from(wire.len() == FULL_UDP_LEN);
+            if self.1.blackhole.load(Ordering::Relaxed) {
+                checks.lost();
+            }
+        }
         if wire[0] != UDP_DATA && self.1.miss_echo.swap(false, Ordering::Relaxed) {
             self.1.missed.notify_one();
             return true;
@@ -218,6 +243,15 @@ async fn verified_leg(
     interval_ms: u64,
     check: impl AsyncFnOnce(&mut PacketLeg, &mut PacketLeg, &Traffic),
 ) {
+    verified_leg_with_size_check(dual, interval_ms, Duration::ZERO, check).await;
+}
+
+async fn verified_leg_with_size_check(
+    dual: bool,
+    interval_ms: u64,
+    size_recheck: Duration,
+    check: impl AsyncFnOnce(&mut PacketLeg, &mut PacketLeg, &Traffic),
+) {
     let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [52; 32]);
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [53; 32]);
     let (fixture, dialer) = super::packet_fixture::PacketFixture::secure_udp(
@@ -229,7 +263,7 @@ async fn verified_leg(
     let addr = fixture.udp.unwrap();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
         .with_udp_check_interval(Duration::from_millis(interval_ms))
-        .with_udp_size_recheck(Duration::ZERO);
+        .with_udp_size_recheck(size_recheck);
     let mut wait = packets.wait(&server).await.unwrap();
     let (mut left, mut right) =
         tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
@@ -439,6 +473,10 @@ async fn hostname_udp_resolves_both_families_with_a_proxied_websocket() {
 }
 
 pub(super) async fn exercise(_linux_mtu: bool) {
+    exercise_with_phase(_linux_mtu, None).await;
+}
+
+async fn exercise_with_phase(_linux_mtu: bool, offset_ms: Option<u64>) {
     let harness = RealPairingHarness::start("packet-udp").await;
     let signer = harness.seam.identity_signer().await.unwrap();
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [42; 32]);
@@ -453,9 +491,14 @@ pub(super) async fn exercise(_linux_mtu: bool) {
     let (fixture, dialer) =
         super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
     let addr = fixture.udp.unwrap();
-    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
-        .with_udp_check_interval(Duration::from_millis(260))
-        .with_udp_size_recheck(Duration::from_millis(220));
+    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
+    let packets = if offset_ms.is_some() {
+        packets.with_udp_check_interval(loss::CHECK)
+    } else {
+        packets
+            .with_udp_check_interval(Duration::from_millis(260))
+            .with_udp_size_recheck(Duration::from_millis(220))
+    };
     let mut wait = packets.wait(&signer).await.unwrap();
     let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
         packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -546,6 +589,12 @@ pub(super) async fn exercise(_linux_mtu: bool) {
     .into_iter()
     .enumerate()
     {
+        if offset_ms.is_some() && i > 0 {
+            // The measurement starts on the same mixed pair as the
+            // active-loss regression. Skip its earlier port replacements.
+            assert!(serve.replace(None).await);
+            break;
+        }
         let start = std::time::Instant::now();
         match i {
             0 => (),
@@ -646,8 +695,13 @@ pub(super) async fn exercise(_linux_mtu: bool) {
     }
     // Now interrupt the remaining UDP leg while issuing real work. Do
     // not wait for the driver to detect loss before asking for output.
-    let interrupted = std::time::Instant::now();
-    c.blackhole.store(true, Ordering::Relaxed);
+    let interrupted = if let Some(offset) = offset_ms {
+        c.wait_echoes(1).await;
+        c.cut_after_echo(offset, &c.blackhole).await
+    } else {
+        c.blackhole.store(true, Ordering::Relaxed);
+        std::time::Instant::now()
+    };
     let output = async {
         harness
             .update_peer(
@@ -669,6 +723,10 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         interrupted.elapsed().as_micros()
     };
     let (output, control) = tokio::join!(output, control);
+    if let Some(offset_ms) = offset_ms {
+        c.framed.notified().await;
+        c.checks.lock().unwrap().report("active", offset_ms);
+    }
     eprintln!("active-loss control_us={control} output_us={output}");
     assert_eq!(id, conn.stable_id());
     assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);

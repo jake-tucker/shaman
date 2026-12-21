@@ -18,6 +18,9 @@ pub trait PacketPort: Send + Sync {
     fn poll_before_expiry(&self, _serial: u64) -> bool {
         false
     }
+    /// The local leg has switched and queued the relay preference.
+    #[cfg(feature = "test-support")]
+    fn framed_return_requested(&self) {}
     /// The relay processed our request to return data over the stream.
     #[cfg(feature = "test-support")]
     fn framed_return_confirmed(&self) {}
@@ -666,6 +669,12 @@ impl ReturnPath {
         };
         queue_control(control, queue, S::Ping { id })?;
         self.pending = true;
+        #[cfg(feature = "test-support")]
+        if id == PING_PREFER_FRAMED
+            && let Some(port) = &path.port
+        {
+            port.framed_return_requested();
+        }
         Ok(())
     }
 
