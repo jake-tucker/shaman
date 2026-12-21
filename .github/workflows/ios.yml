@@ -12,6 +12,7 @@ on:
       - "ios/**"
       - "assets/icon/AppIcon.icon/**"
       - "crates/shaman-identity/**"
+      - "crates/shaman-invite/**"
       - "crates/shaman-pairing/**"
       - "crates/shaman-protocol/**"
       - "crates/shaman-quic/**"

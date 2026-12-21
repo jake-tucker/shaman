@@ -1501,7 +1501,7 @@ fn inline_invites_are_discarded_before_dispatch_and_recall() {
     assert!(draft(&rt).is_empty());
     assert!(text_of(&rt, "invite-error").contains("Paste again"));
     tap(&mut rt, Key::Escape);
-    assert!(rt.state.model.invite_review.is_none());
+    assert!(rt.state.model.invite_review().is_none());
     tap(&mut rt, Key::Up);
     assert!(!draft(&rt).contains("malformed-private-value"));
     assert!(asked(&mut replies).is_empty());
@@ -1548,6 +1548,10 @@ fn offline_invite_scenes_copy_only_the_pin_and_dismiss() {
     let (mut rt, _, recorded) = open_session(&session("Studio", 1, false), Platform::Windows);
     let memory = rune::clipboard::memory();
     rt.use_clipboard(&memory);
+    crate::testing::pose(&mut rt, "invite-entry");
+    assert!(find(&rt, "invite-retry").is_some());
+    assert!(find(&rt, "invite-error").is_none());
+    tap(&mut rt, Key::Escape);
     crate::testing::pose(&mut rt, "invite-error");
     assert!(text_of(&rt, "invite-error").contains("Paste again"));
     crate::testing::press(&mut rt, "invite-retry");
@@ -1561,8 +1565,10 @@ fn offline_invite_scenes_copy_only_the_pin_and_dismiss() {
     assert_eq!(recorded.copied.borrow().last(), Some(&"42".repeat(32)));
     crate::testing::press(&mut rt, "invite-connect.address.move-down-0");
     assert!(text_of(&rt, "invite-way-0").contains("relay.example.org"));
+    press(&mut rt, "invite-connect.address.restore-0");
+    assert!(text_of(&rt, "invite-way-0").contains("10.1.2.3:7777"));
     tap(&mut rt, Key::Escape);
-    assert!(rt.state.model.invite_review.is_none());
+    assert!(rt.state.model.invite_review().is_none());
 }
 #[test]
 fn invite_pastes_preserve_work_and_make_no_requests() {
@@ -1590,4 +1596,73 @@ fn invite_pastes_preserve_work_and_make_no_requests() {
             assert!(asked(&mut replies).is_empty());
         }
     }
+}
+
+#[test]
+fn invite_review_uses_the_matching_name_and_validates_edits_locally() {
+    use crate::testing::{land, server};
+    use shaman_client_model::events::ManagedEvent;
+    use shaman_protocol::{PeerGrantPreset, RemoteStatus};
+    let (mut rt, mut replies, _) = open_session(&session("Draft", 1, false), Platform::Windows);
+    let pin = "42".repeat(32);
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![
+            fixtures::remote("study", &pin, RemoteStatus::Available),
+            fixtures::remote("desk", "another", RemoteStatus::Available),
+        ])),
+    );
+    land(
+        &mut rt,
+        server(ManagedEvent::Peers(vec![fixtures::peer(
+            "office",
+            &pin,
+            PeerGrantPreset::Observe.grant(),
+        )])),
+    );
+    settle(&mut rt);
+    asked(&mut replies);
+    let memory = rune::clipboard::memory();
+    rt.use_clipboard(&memory);
+    rt.paste(crate::invite::example());
+    settle(&mut rt);
+    assert_eq!(rt.state.invite_field.text, "study");
+    assert_eq!(text_of(&rt, "invite-detail-1"), "Possible match: study");
+    assert!(text_of(&rt, "invite-detail-2").contains("paired peer"));
+    assert!(rt.state.model.invite_name_error().is_none());
+    press(&mut rt, "invite-name");
+    for value in ["everywhere", "", " studio", "studio ", "desk", "my study"] {
+        rt.update(|w, _| w.invite_field.set_selection(0, w.invite_field.text.len()));
+        if value.is_empty() {
+            tap(&mut rt, Key::Backspace);
+        } else {
+            typed(&mut rt, value);
+        }
+        assert_eq!(rt.state.invite_field.text, value);
+        assert_eq!(
+            rt.state.model.invite_name_error().is_none(),
+            value == "my study",
+            "{value:?}"
+        );
+    }
+    assert!(asked(&mut replies).is_empty());
+}
+
+#[test]
+fn a_long_invite_keeps_the_last_way_in_the_scrollable_review() {
+    use shaman_protocol::Way;
+    let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), Platform::Linux);
+    let memory = rune::clipboard::memory();
+    rt.use_clipboard(&memory);
+    let invite = crate::invite::example_with_ways(
+        (1..=64)
+            .map(|n| Way::Direct(format!("10.1.2.{n}:7777").parse().unwrap()))
+            .collect(),
+    );
+    rt.paste(invite);
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_into_view_in("invite-body", "invite-way-63"));
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, "invite-way-63"), "64. 10.1.2.64:7777");
+    assert!(asked(&mut replies).is_empty());
 }

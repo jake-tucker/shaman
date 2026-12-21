@@ -1289,7 +1289,7 @@ async fn real_enrollment_commit_lost_reply_never_replays_across_ways() {
     let server_pin = server_id.fingerprint();
     let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
     let relay_addr = "https://relay.example.com".to_owned();
-    let token = InviteToken::generate().unwrap();
+    let token = shaman_pairing::generate_invite_token().unwrap();
 
     let direct_commit_hits = Arc::new(AtomicUsize::new(0));
     let relay_commit_hits = Arc::new(AtomicUsize::new(0));

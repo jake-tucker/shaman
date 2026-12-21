@@ -967,8 +967,12 @@ pub(super) fn command_for_relay_overlay_event(
 pub(super) fn command_for_connect_overlay_event(
     event: InputEvent,
     mode: ConnectInputMode,
+    editing_invite_name: bool,
 ) -> Option<CommandId> {
     let key = match event {
+        InputEvent::Paste(text) if editing_invite_name => {
+            return Some(CommandId::InsertConnectText(text));
+        }
         InputEvent::Paste(text)
             if matches!(
                 mode,
@@ -1004,9 +1008,13 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Confirm, KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectRestoreOrder),
         ),
-        (ConnectInputMode::Confirm, KeyCode::Char('y'), KeyModifiers::NONE) => Some(
-            CommandId::InvokeSemantic(SemanticCommandId::ConnectCopyFingerprint),
-        ),
+        (ConnectInputMode::Confirm, KeyCode::Char('y'), KeyModifiers::NONE)
+            if !editing_invite_name =>
+        {
+            Some(CommandId::InvokeSemantic(
+                SemanticCommandId::ConnectCopyFingerprint,
+            ))
+        }
         (
             ConnectInputMode::Confirm
             | ConnectInputMode::Name

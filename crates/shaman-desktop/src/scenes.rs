@@ -2846,6 +2846,11 @@ pub(crate) const SCENES: &[Scene] = &[
             },
         );
     }),
+    ("invite-entry", |w| {
+        working(w, Platform::Windows);
+        w.model.open_invite_entry();
+        w.present_invite();
+    }),
     ("invite-review", |w| {
         working(w, Platform::Windows);
         w.model.review_raw(&crate::invite::example());
@@ -2853,7 +2858,7 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("invite-error", |w| {
         working(w, Platform::Windows);
-        w.model.review_raw("");
+        w.model.review_raw("shaman-v2-ABCD");
         w.present_invite();
     }),
     // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above dimmed PAIR_HINT.

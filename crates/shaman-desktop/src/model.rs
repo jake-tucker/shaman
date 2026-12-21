@@ -193,8 +193,7 @@ impl Window {
     /// again of the next run's Server. An instance the start asked for and no Server
     /// answered is asked for no longer.
     pub(crate) fn end_run(&mut self) {
-        self.model.invite_review = None;
-        self.invite_field = rune::TextEdit::new("");
+        self.close_invite();
         self.replier = None;
         self.restart.clear();
         self.update.surface = crate::update::Surface::Closed;

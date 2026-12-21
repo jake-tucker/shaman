@@ -25,6 +25,13 @@ pub struct BoundPaste {
     scope: std::sync::Arc<ReferenceScope>,
 }
 
+// Removing a binding, including by abandoning an invite draft, must wipe
+// its expanded contents as well as the visible label.
+impl Drop for BoundPaste {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.text);
+    }
+}
 impl BoundPaste {
     pub fn scope(&self) -> &ReferenceScope {
         &self.scope

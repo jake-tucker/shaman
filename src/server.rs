@@ -1523,6 +1523,8 @@ pub struct RunningServer {
     workspace_reads: WorkspaceReads,
     /// How many outlines of its Session trees this Server has served.
     outlines_served: Arc<std::sync::atomic::AtomicU64>,
+    /// Number of local preview, preparation and redemption calls. Never records invite contents.
+    invite_requests: Arc<std::sync::atomic::AtomicU64>,
     visual_previews: crate::visual_preview::VisualPreviewService,
     task: JoinHandle<Result<()>>,
     /// The Server's operations, which a test in the crate performs directly
@@ -1605,6 +1607,12 @@ impl SessionEventSink {
 }
 
 impl RunningServer {
+    /// Count of private-invite requests handled here, including refused requests.
+    pub fn invite_requests(&self) -> u64 {
+        self.invite_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Startup Workspace discovery runs behind readiness. Resolves once every
     /// persisted Session has been regrouped, the startup scan of the
     /// Workspace Roots has finished or been waited on for
@@ -2256,6 +2264,8 @@ struct ServerParts {
     recent_workspace_reads: Arc<reads_apart::ReadsApart>,
     /// How many outlines of its Session trees this Server has served.
     outlines_served: Arc<std::sync::atomic::AtomicU64>,
+    /// Number of local preview, preparation and redemption calls. Never records invite contents.
+    invite_requests: Arc<std::sync::atomic::AtomicU64>,
     /// The rates its Providers price their Models at today, from which
     /// Insights estimates what caching saved.
     cache_rates: crate::provider::HostedCacheRates,
@@ -3372,6 +3382,7 @@ async fn started(
             usize::MAX,
         )),
         outlines_served: Arc::default(),
+        invite_requests: Arc::default(),
         cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
         updates,
         forge,
@@ -3380,6 +3391,7 @@ async fn started(
         pull_requests,
         git_actions: git_actions.clone(),
     }));
+    let invite_requests = state.invite_requests.clone();
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
         state.clone(),
@@ -3736,6 +3748,7 @@ async fn started(
             standing: registry_standing,
         },
         outlines_served,
+        invite_requests,
         visual_previews,
         task,
         #[cfg(test)]
@@ -4431,6 +4444,9 @@ async fn issue_invite(State(state): State<AppState>, request: Request) -> Respon
 }
 
 async fn preview_invite(State(state): State<AppState>, request: Request) -> Response {
+    state
+        .invite_requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let request = match decode_session_command::<crate::protocol::PreviewInviteRequest>(
         &state,
         request,
@@ -4448,6 +4464,9 @@ async fn preview_invite(State(state): State<AppState>, request: Request) -> Resp
 }
 
 async fn prepare_invite(State(state): State<AppState>, request: Request) -> Response {
+    state
+        .invite_requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let request = match decode_session_command::<crate::protocol::PrepareInviteRequest>(
         &state,
         request,
@@ -4465,6 +4484,9 @@ async fn prepare_invite(State(state): State<AppState>, request: Request) -> Resp
 }
 
 async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
+    state
+        .invite_requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let request =
         match decode_session_command::<RedeemInviteRequest>(&state, request, "Invite redemption")
             .await

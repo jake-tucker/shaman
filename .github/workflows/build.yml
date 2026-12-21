@@ -345,7 +345,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          cargo check --locked -p shaman-protocol -p shaman-client -p shaman-pairing -p shaman-quic -p shaman-text \
+          cargo check --locked -p shaman-protocol -p shaman-client -p shaman-invite -p shaman-pairing -p shaman-quic -p shaman-text \
             -p shaman-identity -p shaman-tls -p shaman-private-files -p shaman-icons -p shaman-client-model -p shaman-thin-client \
             --target aarch64-apple-ios --target aarch64-apple-ios-sim
 

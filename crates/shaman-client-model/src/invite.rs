@@ -1,6 +1,6 @@
 //! Private offline review. Only the initiating client holds the invitation.
 use crate::{client::ClientModel, draft::DraftKey};
-use shaman_pairing::invite_v2::{InviteErrorKind, MAX_INVITE_ENCODED_BYTES, preview_invite_v2};
+use shaman_invite::invite_v2::{InviteErrorKind, MAX_INVITE_ENCODED_BYTES, preview_invite_v2};
 use shaman_protocol::{InvitePreview, InviteText, validate_remote_name};
 use zeroize::Zeroizing;
 
@@ -9,12 +9,18 @@ pub fn decode(input: &str) -> Result<InvitePreview, &'static str> {
     if input.len() > MAX_INVITE_ENCODED_BYTES {
         return Err(TOO_LONG);
     }
+    if input.trim().is_empty() {
+        return Err("Paste an invite first.");
+    }
     preview_invite_v2(input, false).map_err(|e| match e.kind() {
         InviteErrorKind::OlderVersion => {
             "Update Shaman on the other machine and create a new invite. Paste again."
         }
         InviteErrorKind::NewerVersion => "Update Shaman on this machine. Paste again.",
-        InviteErrorKind::Malformed if "shaman-v2-".starts_with(input.trim()) => {
+        InviteErrorKind::Malformed
+            if e.is_incomplete()
+                || shaman_invite::invite_v2::INVITE_V2_PREFIX.starts_with(input.trim()) =>
+        {
             "Incomplete invite. Paste again."
         }
         InviteErrorKind::Malformed => "Invalid invite. Paste again.",
@@ -37,19 +43,27 @@ impl Drop for Secret {
 }
 
 #[derive(Clone, Debug)]
+pub struct ListedRemote {
+    name: String,
+    fingerprint: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum Review {
+    Entry,
     Error(&'static str),
     Ready {
         invite: Secret,
         original: Vec<shaman_protocol::Way>,
-        listed: Vec<(String, String)>,
+        editing_name: bool,
+        listed: Vec<ListedRemote>,
         preview: InvitePreview,
         name: String,
         selected: usize,
     },
 }
 impl Review {
-    pub fn restore_order(&mut self) {
+    fn restore_order(&mut self) {
         if let Self::Ready {
             original,
             preview,
@@ -61,13 +75,13 @@ impl Review {
             *selected = 0;
         }
     }
-    pub fn move_selected(&mut self, offset: isize) {
+    fn move_selected(&mut self, offset: isize) {
         if let Self::Ready { selected, .. } = self {
             let i = *selected;
             self.move_way(i, offset);
         }
     }
-    pub fn move_way(&mut self, index: usize, offset: isize) {
+    fn move_way(&mut self, index: usize, offset: isize) {
         if let Self::Ready {
             preview, selected, ..
         } = self
@@ -87,7 +101,111 @@ fn argument(input: &str) -> Option<&str> {
     (command.eq_ignore_ascii_case("/pair") && rest.starts_with(char::is_whitespace)).then_some(rest)
 }
 
+pub struct InviteWay {
+    pub address: String,
+    pub status: Option<&'static str>,
+    pub needs_login: bool,
+}
+impl std::fmt::Display for InviteWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.address)?;
+        if let Some(status) = self.status {
+            write!(f, " · {status}")?;
+        }
+        Ok(())
+    }
+}
+
 impl ClientModel {
+    pub fn invite_review(&self) -> Option<&Review> {
+        self.invite_review.as_ref()
+    }
+    pub fn open_invite_entry(&mut self) {
+        self.invite_review = Some(Review::Entry);
+    }
+    pub fn close_invite(&mut self) {
+        self.invite_review = None;
+    }
+    pub fn take_invite_for_verification(&mut self) -> Option<(InviteText, InvitePreview, String)> {
+        if self.invite_name_error().is_some() {
+            return None;
+        }
+        let Review::Ready {
+            invite,
+            preview,
+            name,
+            ..
+        } = self.invite_review.take()?
+        else {
+            return None;
+        };
+        Some((invite.into_invite(), preview, name))
+    }
+    pub fn editing_invite_name(&self) -> bool {
+        matches!(
+            self.invite_review(),
+            Some(Review::Ready {
+                editing_name: true,
+                ..
+            })
+        )
+    }
+    pub fn focus_next_invite_field(&mut self) {
+        if let Some(Review::Ready {
+            preview,
+            selected,
+            editing_name,
+            ..
+        }) = &mut self.invite_review
+        {
+            if *editing_name {
+                *editing_name = false;
+                *selected = 0;
+            } else if *selected + 1 < preview.ways.len() {
+                *selected += 1;
+            } else {
+                *editing_name = true;
+            }
+        }
+    }
+    pub fn set_invite_name(&mut self, value: &str) {
+        if let Some(Review::Ready { name, .. }) = &mut self.invite_review {
+            value.clone_into(name);
+        }
+    }
+    pub fn insert_invite_name(&mut self, value: &str) {
+        if let Some(Review::Ready {
+            name, editing_name, ..
+        }) = &mut self.invite_review
+        {
+            *editing_name = true;
+            name.extend(value.chars().filter(|c| !c.is_control()));
+        }
+    }
+    pub fn backspace_invite_name(&mut self) {
+        if let Some(Review::Ready {
+            name, editing_name, ..
+        }) = &mut self.invite_review
+        {
+            *editing_name = true;
+            name.pop();
+        }
+    }
+    pub fn restore_invite_order(&mut self) {
+        if let Some(review) = &mut self.invite_review {
+            review.restore_order();
+        }
+    }
+    pub fn move_invite_way(&mut self, index: Option<usize>, offset: isize) {
+        if let Some(review) = &mut self.invite_review {
+            if let Some(i) = index {
+                review.move_way(i, offset);
+            } else {
+                review.move_selected(offset);
+            }
+        }
+    }
+
     pub fn review_preview(&mut self, invite: InviteText, preview: InvitePreview) {
         self.review_with_listing(invite, preview, &[]);
     }
@@ -100,7 +218,10 @@ impl ClientModel {
     ) {
         let listed: Vec<_> = listing
             .iter()
-            .map(|r| (r.name.clone(), r.fingerprint.clone()))
+            .map(|r| ListedRemote {
+                name: r.name.clone(),
+                fingerprint: r.fingerprint.clone(),
+            })
             .collect();
         preview.reaches_here |= self
             .peers()
@@ -117,12 +238,13 @@ impl ClientModel {
             preview,
             name,
             selected: 0,
+            editing_name: false,
         });
     }
     fn possible_remote<'a>(
         &'a self,
         p: &InvitePreview,
-        listed: &'a [(String, String)],
+        listed: &'a [ListedRemote],
     ) -> Option<&'a str> {
         self.remotes()
             .listed()
@@ -132,36 +254,59 @@ impl ClientModel {
             .or_else(|| {
                 listed
                     .iter()
-                    .find(|(_, pin)| pin == &p.fingerprint)
-                    .map(|(n, _)| n.as_str())
+                    .find(|r| r.fingerprint == p.fingerprint)
+                    .map(|r| r.name.as_str())
             })
     }
-    pub fn invite_way(&self, way: &shaman_protocol::Way) -> String {
+    /// Use only cached relay state. Reviewing an offer never refreshes logins.
+    pub fn invite_way(
+        &self,
+        way: &shaman_protocol::Way,
+        windows: bool,
+        held: Option<shaman_protocol::RelayState>,
+    ) -> InviteWay {
         use shaman_protocol::{RelayState, Way};
-        match way {
+        let mut needs_login = false;
+        let status = match way {
             Way::Relay(address) => {
-                let status = match self.access_reading().relays.as_ref().map(|l| {
-                    l.relays
+                let configured = self.access_reading().relays.as_ref();
+                let state = held.or_else(|| {
+                    configured?
+                        .relays
                         .iter()
                         .find(|r| r.address == *address)
-                        .map(|r| &r.state)
-                }) {
-                    None => "login status unknown",
-                    Some(Some(RelayState::LoggedIn)) => "logged in",
-                    Some(Some(RelayState::Unreachable)) => "unreachable",
-                    Some(Some(RelayState::LoginNeeded) | None) => "login needed",
-                };
-                format!("{way} · {status}")
+                        .map(|r| r.state)
+                });
+                Some(match state {
+                    Some(RelayState::LoggedIn) => "logged in",
+                    Some(RelayState::Unreachable) => "unreachable",
+                    Some(RelayState::LoginNeeded) => {
+                        needs_login = true;
+                        "login needed"
+                    }
+                    None if configured.is_some() => {
+                        needs_login = true;
+                        "login needed · add this relay first"
+                    }
+                    None => {
+                        needs_login = true;
+                        "login needed unless already configured"
+                    }
+                })
             }
-            _ => way.to_string(),
+            Way::Wsl { .. } if !windows => Some("unavailable on this machine · requires Windows"),
+            Way::Unknown => Some("unsupported way · update Shaman to use it"),
+            _ => None,
+        };
+        InviteWay {
+            address: way.to_string(),
+            status,
+            needs_login,
         }
     }
     pub fn review_lines(&self) -> Vec<String> {
         let Some(Review::Ready {
-            preview,
-            name,
-            listed,
-            ..
+            preview, listed, ..
         }) = &self.invite_review
         else {
             return vec![];
@@ -173,7 +318,7 @@ impl ClientModel {
         if preview.reaches_here {
             lines.push("Possible match with a paired peer".into())
         }
-        lines.push(format!("Local name: {name}"));
+
         if let Some(error) = self.invite_name_error() {
             lines.push(error.into())
         }
@@ -201,7 +346,7 @@ impl ClientModel {
             .any(|r| r.name == *name && r.fingerprint != preview.fingerprint)
             || listed
                 .iter()
-                .any(|(n, pin)| n == name && pin != &preview.fingerprint);
+                .any(|r| r.name == *name && r.fingerprint != preview.fingerprint);
         conflict.then_some("A different machine uses this name. Choose another name.")
     }
     pub fn review_raw(&mut self, raw: &str) {
@@ -265,6 +410,10 @@ mod tests {
         for (input, message) in [
             ("shaman-v1-secret", "other machine"),
             ("shaman-v3-secret", "this machine"),
+            ("", "Paste an invite"),
+            ("sham", "Incomplete"),
+            ("shaman-v2-ABCD", "Incomplete"),
+            ("shaman-v2-@@@@", "Invalid"),
             ("shaman-v2-", "Incomplete"),
             ("secret", "Invalid"),
         ] {

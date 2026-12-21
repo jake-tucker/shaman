@@ -205,8 +205,9 @@ pub(crate) struct Window {
     /// What the window holds of the software update beside the model: which of its surfaces stands, where the band's
     /// pill was laid out, and whether Shaman was updated under the window.
     pub(crate) update: crate::update::UpdateView,
-    /// What the window holds of the Windows WSL2 modal dialog beside the shared model's `WslFlow`.
+    /// Rune editor for the local name or private paste field.
     pub(crate) invite_field: rune::TextEdit,
+    /// What the window holds of the Windows WSL2 modal dialog beside the shared model's `WslFlow`.
     pub(crate) wsl: crate::wsl::WslView,
     /// The surface Rune's focus was last synchronized to from the model's [`KeySurface`].
     pub(crate) synced_surface: Option<KeySurface>,
@@ -474,7 +475,7 @@ impl Window {
             || self.dialogs.is_open()
             || self.settings.is_open()
             || self.onboarding.is_open()
-            || self.model.invite_review.is_some()
+            || self.model.invite_review().is_some()
             || self.model.wsl().is_open()
             || self.viewer_open()
             || self.forge_media.lightbox_open()
@@ -723,7 +724,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.dialogs.is_open()
         || window.settings.is_open()
         || window.onboarding.is_open()
-        || window.model.invite_review.is_some()
+        || window.model.invite_review().is_some()
         || window.model.wsl().is_open()
         || window.viewer_open()
         || window.forge_media.lightbox_open()

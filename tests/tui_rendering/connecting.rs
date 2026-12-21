@@ -3139,10 +3139,40 @@ fn inline_invite_reviews_all_ways_locally_and_restores_the_draft() {
             .contains("10.1.2.64:7777")
     );
     press(&mut app, KeyCode::Esc);
-    assert!(app.client_model().invite_review.is_none());
+    assert!(app.client_model().invite_review().is_none());
     assert!(
         rendered_application_rows(&app)
             .join(" ")
             .contains("unfinished")
     );
+}
+
+#[test]
+fn invite_review_name_accepts_y_and_tab_returns_to_copy() {
+    let mut app = super::support::access_application();
+    let invite =
+        shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
+            serving_pin: shaman_pairing::invite_v2::IdentityPin::from_bytes([42; 32]),
+            token: shaman_pairing::invite_v2::InviteToken::from_bytes([15; 32]),
+            hostname: "stud".into(),
+            ways: vec![Way::Direct("10.0.0.1:7777".parse().unwrap())],
+        })
+        .unwrap();
+    app.handle_terminal_event(InputEvent::Paste(invite.0))
+        .unwrap();
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('y')),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        rendered_application_rows(&app)
+            .join(" ")
+            .contains("Local name: study")
+    );
+    press(&mut app, KeyCode::Tab);
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('y')),
+        ApplicationTransition::CopyToClipboard(_)
+    ));
 }

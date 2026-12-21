@@ -16,6 +16,7 @@ test-support = ["shaman-identity/test-support"]
 schema = ["dep:schemars", "shaman-protocol/schema"]
 
 [dependencies]
+shaman-invite = { path = "../shaman-invite" }
 shaman-identity = { path = "../shaman-identity" }
 shaman-private-files = { path = "../shaman-private-files" }
 shaman-protocol = { path = "../shaman-protocol" }

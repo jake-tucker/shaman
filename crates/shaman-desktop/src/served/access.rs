@@ -667,18 +667,33 @@ fn attached_clients_review_pastes_independently_without_contacting_the_issuer() 
     let memory = rune::clipboard::memory();
     window.rt.use_clipboard(&memory);
     press(&mut window.rt, "composer");
-    window.rt.paste(crate::invite::example());
+    // Direct loopback ways are filtered by the production policy. A loopback
+    // HTTP relay is valid and remains in the dial plan on every platform.
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let relay = shaman_protocol::Way::Relay(format!("http://{}", listener.local_addr().unwrap()));
+    let input = crate::invite::example_with_ways(vec![relay.clone()]);
+    window.rt.paste(input.clone());
     window.until("private preview", |rt| find(rt, "invite-pin"));
-    assert!(terminal.client_model().invite_review.is_none());
+    assert!(terminal.client_model().invite_review().is_none());
     let transition = terminal
-        .handle_event(ApplicationEvent::Command(CommandId::PasteText(
-            "/pair private-invalid".into(),
-        )))
+        .handle_event(ApplicationEvent::Command(CommandId::PasteText(format!(
+            "/pair {input}"
+        ))))
         .unwrap();
     assert_eq!(transition, ApplicationTransition::Continue);
     window.pump();
     assert!(
-        matches!(&window.rt.state.model.invite_review,Some(Review::Ready{preview,..}) if preview.fingerprint=="42".repeat(32))
+        matches!(window.rt.state.model.invite_review(),Some(Review::Ready{preview,..}) if preview.fingerprint=="42".repeat(32))
+    );
+    assert!(
+        matches!(terminal.client_model().invite_review(),Some(Review::Ready{preview,..}) if preview.ways==[relay])
+    );
+    assert_eq!(local.server.invite_requests(), 0);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "no connections to the offered relay"
     );
     assert!(terminal.client_model().remotes().listed().is_empty());
     assert!(window.rt.state.model.remotes().listed().is_empty());
