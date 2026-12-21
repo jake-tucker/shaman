@@ -238,6 +238,10 @@ impl SyntheticRouter {
     }
 
     /// Opens both directions on `slot` and flushes any held datagrams.
+    fn holds_reply(&self, slot: usize) -> bool {
+        !self.controls[slot].lock().unwrap().held_s2c.is_empty()
+    }
+
     async fn release_held(&self, slot: usize) {
         let (c2s_pkts, s2c_pkts) = {
             let mut ctrl = self.controls[slot]
@@ -721,7 +725,7 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
                 .validated_backups
                 .iter()
                 .any(|(_, owner)| *owner == relay)
-            && !rig.router.controls[1].lock().unwrap().held_s2c.is_empty()
+            && rig.router.holds_reply(1)
     })
     .await;
     rig.client_coord

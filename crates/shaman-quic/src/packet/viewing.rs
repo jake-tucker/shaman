@@ -66,17 +66,7 @@ pub(crate) async fn follow_viewing(
                 let addresses = if promoted {
                     None
                 } else {
-                    tokio::task::spawn_blocking(|| {
-                        if_addrs::get_if_addrs().ok().map(|interfaces| {
-                            interfaces
-                                .into_iter()
-                                .map(|interface| interface.ip())
-                                .collect()
-                        })
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                    super::shared::sources::local_addresses().await
                 };
                 paths.handle.network_changed(addresses).await
             };

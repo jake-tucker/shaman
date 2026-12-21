@@ -432,10 +432,12 @@ async fn phone(scenario: Scenario) {
         };
         let old = responses();
         redeemer.note_network_change();
-        while responses() == old {
+        // The two paths answer independently. Neither keeps its pre-roam
+        // evidence while waiting for the other.
+        while responses() == old || backup().is_none() {
             sleep(Duration::from_millis(5)).await;
         }
-        assert!(backup().is_some());
+        assert_eq!(backup(), Some(ServingPathKind::RelayQuic));
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);
         network.send_replace(false);
         server.await.unwrap();

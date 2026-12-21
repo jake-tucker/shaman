@@ -52,6 +52,14 @@ impl PathLiveness {
         }
     }
 
+    /// Restart the silence window only once the route returns. Require a
+    /// new answer before a standby can compete for promotion.
+    pub(crate) fn network_changed(&mut self, now: Instant, standby: bool) {
+        self.probe_confirmed = false;
+        self.probe_waiting_ack = false;
+        self.suspect_since = standby.then_some(now);
+    }
+
     pub(crate) fn reset_healthy(&mut self, now: Instant, progress: Option<PathProgress>) {
         if let Some(p) = progress {
             self.last_largest_acked = p.largest_acked_packet;

@@ -3,6 +3,21 @@
 use super::*;
 use std::net::Ipv6Addr;
 
+pub(in crate::packet) async fn local_addresses() -> Option<Vec<IpAddr>> {
+    tokio::task::spawn_blocking(|| {
+        let interfaces = if_addrs::get_if_addrs().ok()?;
+        Some(
+            interfaces
+                .into_iter()
+                .map(|interface| interface.ip())
+                .collect(),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 type Interface = Option<(String, Option<u32>)>;
 
 #[derive(Clone, PartialEq, Eq)]

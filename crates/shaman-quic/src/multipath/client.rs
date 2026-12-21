@@ -453,7 +453,7 @@ pub struct ClientMultipathDriver {
     event_tx: broadcast::Sender<MultipathEvent>,
     next_route_id: u64,
     active_primary: Option<PathId>,
-    missing_source: Option<PathId>,
+    source_lost_primary: Option<PathId>,
     routes: HashMap<PathId, ClientPathEntry>,
     route_to_path: HashMap<RouteId, PathId>,
     last_capacity: Option<MultipathCapacity>,
@@ -565,7 +565,7 @@ impl ClientMultipathCoordinator {
             event_tx,
             next_route_id: 2,
             active_primary: Some(PathId::ZERO),
-            missing_source: None,
+            source_lost_primary: None,
             routes,
             route_to_path,
             last_capacity,
@@ -1226,7 +1226,7 @@ impl ClientMultipathDriver {
     fn handle_network_change(&mut self, local: Option<&[IpAddr]>) {
         // Capture the previous source before noq clears it. A virtual relay
         // address says nothing about whether its underlying socket survived.
-        self.missing_source = self.active_primary.filter(|&id| {
+        self.source_lost_primary = self.active_primary.filter(|&id| {
             let Some(entry) = self.routes.get(&id) else {
                 return false;
             };
@@ -1261,14 +1261,12 @@ impl ClientMultipathDriver {
                 }));
             }
             entry.standby_response = None;
-            entry.meta.liveness.probe_confirmed = false;
-            entry.meta.liveness.probe_waiting_ack = false;
             entry.needs_fresh_validation_for_backup =
                 Some(entry.meta.path_id) != self.active_primary;
-            // A standby cannot win on evidence from the old network. Restart
-            // the primary's silence window when the route actually returns.
-            entry.meta.liveness.suspect_since =
-                entry.needs_fresh_validation_for_backup.then_some(now);
+            entry
+                .meta
+                .liveness
+                .network_changed(now, entry.needs_fresh_validation_for_backup);
         }
         self.conn.handle_network_change(&RecoverInPlace);
         if let Some(id) = self.active_primary {
@@ -1925,26 +1923,19 @@ impl ClientMultipathDriver {
                 );
                 if s.silence_elapsed.is_none() && entry.meta.liveness.suspect_since.is_none() {
                     entry.meta.dead = false;
+                    self.source_lost_primary = None;
                 }
                 s
             }
             None => return,
         };
 
-        if self.missing_source == Some(primary_id) {
-            if self.routes[&primary_id]
-                .meta
-                .liveness
-                .suspect_since
-                .is_none()
-            {
-                self.missing_source = None;
-            } else if let Some(id) = self.best_healthy_survivor(Some(primary_id))
-                && self.routes[&id].meta.liveness.probe_confirmed
-            {
-                self.promote_path(id, PromotionReason::SourceAddressLost);
-                return;
-            }
+        if self.source_lost_primary == Some(primary_id)
+            && let Some(id) = self.best_healthy_survivor(Some(primary_id))
+            && self.routes[&id].meta.liveness.probe_confirmed
+        {
+            self.promote_path(id, PromotionReason::SourceAddressLost);
+            return;
         }
 
         // Organic suspect-path probing: as soon as the active primary enters doubt,
@@ -2065,7 +2056,7 @@ impl ClientMultipathDriver {
         };
 
         self.active_primary = Some(target_id);
-        self.missing_source = None;
+        self.source_lost_primary = None;
         self.promotions += 1;
         shaman_pairing::traversal_event!(
             "client QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"
