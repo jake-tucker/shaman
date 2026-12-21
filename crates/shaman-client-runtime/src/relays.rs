@@ -10,7 +10,14 @@ pub(crate) async fn run(local: Administration, request: Request) -> Answer {
             revision,
         } => {
             let result = local
-                .reviewed_relay_login(&address, afresh, Some((request.ticket.instance, revision)))
+                .reviewed_relay_login(
+                    &address,
+                    afresh,
+                    Some(shaman_protocol::RelayLoginReview {
+                        instance: request.ticket.instance,
+                        revision,
+                    }),
+                )
                 .await;
             let problem = result
                 .as_ref()

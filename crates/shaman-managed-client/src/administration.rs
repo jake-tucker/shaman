@@ -725,7 +725,7 @@ impl Administration {
         &self,
         address: &str,
         afresh: bool,
-        reviewed: Option<(uuid::Uuid, u64)>,
+        reviewed: Option<crate::protocol::RelayLoginReview>,
     ) -> Result<crate::protocol::RelayLoginLead> {
         let response = self
             .send(

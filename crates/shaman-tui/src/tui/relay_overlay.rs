@@ -840,13 +840,9 @@ impl RelayOverlay {
             return None;
         }
         let relay = self.relays.get(self.selected)?;
-        if !shaman_client_model::relays::usable(relay) {
-            return None;
-        }
-        let (address, afresh) = (
-            relay.address.clone(),
-            relay.state != RelayState::LoginNeeded,
-        );
+        self.selected_offer()?;
+        let address = relay.address.clone();
+        let afresh = relay.state == RelayState::LoggedIn && !is_pending(relay.login.as_ref());
         self.log_in_to(address, afresh)
     }
 
@@ -1306,6 +1302,8 @@ impl RelayOverlay {
         }
         if is_pending(relay.login.as_ref()) || self.under_way(&relay.address).is_some() {
             Some("Enter show login")
+        } else if relay.state == RelayState::Unreachable {
+            None
         } else if matches!(
             relay.login.as_ref().map(|l| &l.outcome),
             Some(RelayLoginOutcome::Refused {

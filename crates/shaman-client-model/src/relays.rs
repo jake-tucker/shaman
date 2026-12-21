@@ -66,19 +66,20 @@ pub fn servers(count: u32) -> String {
     }
 }
 
-pub const APPROVAL: &str = "Approve only a code you requested for this machine.";
+pub const LOGIN_CAUTION: &str = "Approve only a code you requested for this machine.";
 pub const BROWSER_FAILED: &str =
     "Could not open the browser. Visit the website on any device and enter the code.";
 
-pub fn login_label(row: &Relay) -> &'static str {
+pub fn login_label(row: &Relay) -> Option<&'static str> {
     match row.login.as_ref().map(|l| &l.outcome) {
-        Some(RelayLoginOutcome::Pending) => "Show login",
+        Some(RelayLoginOutcome::Pending) => Some("Show login"),
+        _ if row.state == RelayState::Unreachable => None,
         Some(RelayLoginOutcome::Refused {
             reason: RelayLoginRefusal::Expired,
             ..
-        }) => "Start new login",
-        _ if row.state == RelayState::LoginNeeded => "Log in",
-        _ => "Log in again",
+        }) => Some("Start new login"),
+        _ if row.state == RelayState::LoginNeeded => Some("Log in"),
+        _ => Some("Log in again"),
     }
 }
 
@@ -93,7 +94,7 @@ pub fn login_warning(row: &Relay, serving: bool) -> String {
     if serving && row.serve_through {
         message.push_str("Serving through this relay can resume. ");
     }
-    message.push_str(APPROVAL);
+    message.push_str(LOGIN_CAUTION);
     message
 }
 
@@ -106,10 +107,9 @@ pub struct LoginAnswer {
 }
 
 #[derive(Clone, Debug)]
-pub struct Display {
+pub struct LoginDisplay {
     pub address: String,
     pub login: RelayLogin,
-    pub browser_failed: bool,
 }
 
 pub const CHANGED: &str = "Relays changed. Review the entry again.";
@@ -252,6 +252,7 @@ struct Pending {
     caller: u64,
     operation: Operation,
     observed: bool,
+    invalidated: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -260,15 +261,19 @@ pub struct Entries {
     pub notice: String,
     pending: Option<Pending>,
     followers: Vec<Pending>,
-    display: Option<Display>,
+    display: Option<LoginDisplay>,
+    browser_failure: Option<Uuid>,
     add_login: Option<String>,
-    identity_login: Option<(String, Uuid, u64)>,
+    identity_login: Option<(String, shaman_protocol::RelayLoginReview, bool)>,
     queued: Option<Request>,
     next: u64,
 }
 
 impl Entries {
-    pub fn display(&self) -> Option<&Display> {
+    pub fn browser_failed(&self, attempt: Uuid) -> bool {
+        self.browser_failure == Some(attempt)
+    }
+    pub fn display(&self) -> Option<&LoginDisplay> {
         self.display.as_ref()
     }
     pub fn busy(&self) -> bool {
@@ -322,7 +327,13 @@ impl AccessFlow {
                         .as_ref()
                         .is_some_and(|old| listing.revision > old.revision.saturating_add(1))
                 {
-                    entries.pending = None;
+                    // An add has a waiting form. Retain its caller so that its
+                    // answer can close that wait without resuming a stale action.
+                    if matches!(pending.operation, Operation::Add(_)) {
+                        pending.invalidated = true;
+                    } else {
+                        entries.pending = None;
+                    }
                     entries.add_login = None;
                     entries.queued = None;
                     entries.notice = CHANGED.into();
@@ -365,6 +376,7 @@ impl ClientModel {
     }
     pub fn hide_relay_login(&mut self) -> bool {
         let entries = &mut self.access_reading.entries;
+        entries.browser_failure = None;
         let mut hidden = entries.display.take().is_some()
             | entries.add_login.take().is_some()
             | entries.identity_login.take().is_some();
@@ -378,10 +390,8 @@ impl ClientModel {
         }
         hidden
     }
-    pub fn relay_browser_failed(&mut self) {
-        if let Some(display) = &mut self.access_reading.entries.display {
-            display.browser_failed = true;
-        }
+    pub fn relay_browser_failed(&mut self, attempt: Uuid) {
+        self.access_reading.entries.browser_failure = Some(attempt);
     }
     pub fn relay_login_operation(&self, address: &str, renew: bool) -> Option<Operation> {
         let list = self.access_reading.relays.as_ref()?;
@@ -389,28 +399,29 @@ impl ClientModel {
             .relays
             .iter()
             .find(|r| r.address == address && usable(r))?;
+        login_label(row)?;
         Some(Operation::Login {
             address: address.into(),
             revision: list.revision,
             afresh: renew
-                && row.state != RelayState::LoginNeeded
+                && row.state == RelayState::LoggedIn
                 && !row.login.as_ref().is_some_and(|l| !l.outcome.is_settled()),
         })
     }
-    pub fn defer_relay_login(&mut self, address: &str) {
+    pub fn defer_relay_login(&mut self, address: &str, renew: bool) {
         if let Some(list) = &self.access_reading.relays {
             self.access_reading.entries.identity_login =
-                Some((address.into(), list.instance, list.revision));
+                Some((address.into(), list.login_review(), renew));
         }
     }
     pub fn resume_relay_login(&mut self, address: &str) -> Option<Operation> {
-        let expected = self.access_reading.entries.identity_login.take()?;
+        let (target, review, renew) = self.access_reading.entries.identity_login.take()?;
         let list = self.access_reading.relays.as_ref()?;
-        if expected != (address.to_owned(), list.instance, list.revision) {
+        if target != address || review != list.login_review() {
             self.access_reading.entries.notice = CHANGED.into();
             return None;
         }
-        self.relay_login_operation(address, false)
+        self.relay_login_operation(address, renew)
     }
     pub fn add_then_login(&mut self, input: &str) -> Option<Operation> {
         let Operation::Add(address) = self.relay_addition(input)? else {
@@ -481,17 +492,19 @@ impl ClientModel {
         if let Operation::Follow(address, _) = &operation {
             entries
                 .followers
-                .retain(|p| !matches!(&p.operation,Operation::Follow(a,_) if a==address));
+                .retain(|p| !matches!(&p.operation,Operation::Follow(a, _) if a == address));
             entries.followers.push(Pending {
                 ticket,
                 caller,
                 operation: operation.clone(),
                 observed: false,
+                invalidated: false,
             });
             entries.queued = Some(Request { ticket, operation });
             return;
         }
         entries.display = None;
+        entries.browser_failure = None;
         entries.review = None;
         entries.notice.clear();
         entries.pending = Some(Pending {
@@ -499,6 +512,7 @@ impl ClientModel {
             caller,
             operation: operation.clone(),
             observed: false,
+            invalidated: false,
         });
         entries.queued = Some(Request { ticket, operation });
     }
@@ -556,11 +570,15 @@ impl ClientModel {
             return None;
         }
         if let Outcome::Login(reply) = &answer.outcome
-            && !matches!(&pending.operation,Operation::Login{address,..} if address==&reply.address)
+            && !matches!(&pending.operation, Operation::Login { address, .. } if address == &reply.address)
         {
             return None;
         }
         let caller = pending.caller;
+        let reviewed_revision = match pending.operation {
+            Operation::Login { revision, .. } => Some(revision),
+            _ => None,
+        };
         if let Outcome::Added(_, Some(list)) = &answer.outcome {
             self.relay_listing(list);
             if self.access_reading.entries.pending.as_ref()?.ticket != answer.ticket {
@@ -568,7 +586,10 @@ impl ClientModel {
             }
         }
         let entries = &mut self.access_reading.entries;
-        entries.pending = None;
+        if entries.pending.take()?.invalidated {
+            entries.notice = CHANGED.into();
+            return Some((caller, Outcome::Added(Err(CHANGED.into()), None)));
+        }
         match &answer.outcome {
             Outcome::Followed { .. } => unreachable!(),
             Outcome::Login(reply) => {
@@ -590,7 +611,13 @@ impl ClientModel {
                         let progress = current
                             .and_then(|r| r.login.as_ref())
                             .filter(|l| l.attempt == login.attempt);
-                        if progress.is_none_or(|l| l.outcome.is_settled()) {
+                        // The PUT can reach us before the public push even if
+                        // the GET failed. A newer snapshot still takes priority.
+                        let awaiting_push = reply.refreshed.is_none()
+                            && current.is_some()
+                            && access.relays.as_ref().map(|l| l.revision) == reviewed_revision
+                            && matches!(reply.result, Ok(RelayLoginStanding::Begun { .. }));
+                        if !awaiting_push && progress.is_none_or(|l| l.outcome.is_settled()) {
                             entries.notice = progress
                                 .and_then(|l| login_ended(&reply.address, &l.outcome))
                                 .map_or_else(|| CHANGED.into(), |l| l.text);
@@ -598,14 +625,25 @@ impl ClientModel {
                             ended.result = Err(entries.notice.clone());
                             return Some((caller, Outcome::Login(ended)));
                         }
-                        entries.display = Some(Display {
+                        entries.display = Some(LoginDisplay {
                             address: reply.address.clone(),
                             login: login.clone(),
-                            browser_failed: false,
                         });
                     }
                     Ok(RelayLoginStanding::Standing { .. }) => {
                         entries.notice = "Already logged in.".into()
+                    }
+                    Err(_)
+                        if reply.problem.is_some()
+                            && (current.is_none()
+                                || access.relays.as_ref().map(|l| l.revision)
+                                    != reviewed_revision) =>
+                    {
+                        entries.notice = CHANGED.into();
+                        let mut stale = reply.clone();
+                        stale.problem = None;
+                        stale.result = Err(CHANGED.into());
+                        return Some((caller, Outcome::Login(stale)));
                     }
                     Err(error) => entries.notice = error.clone(),
                 }
@@ -662,6 +700,84 @@ mod tests {
     }
 
     #[test]
+    fn begun_survives_a_failed_refresh_until_newer_progress_arrives() {
+        let (mut listing, login) = example();
+        let address = listing.relays[0].address.clone();
+        let mut client = crate::fixtures::model();
+        client.relay_listing(&listing);
+        let op = client.relay_login_operation(&address, false).unwrap();
+        client.ask_relay(op, 7);
+        let ticket = client.take_relay_request().unwrap().ticket;
+        let answer = Answer {
+            ticket,
+            outcome: Outcome::Login(Box::new(LoginAnswer {
+                address,
+                problem: None,
+                refreshed: None,
+                result: Ok(RelayLoginStanding::Begun {
+                    login: login.clone(),
+                }),
+            })),
+        };
+        assert!(
+            matches!(client.take_relay_answer(answer), Some((7, Outcome::Login(reply))) if reply.result.is_ok())
+        );
+        assert_eq!(
+            client.access_reading().entries.display().unwrap().login,
+            login
+        );
+        listing.revision += 1;
+        listing.relays.clear();
+        client.relay_listing(&listing);
+        assert!(client.access_reading().entries.display().is_none());
+    }
+
+    #[test]
+    fn a_revision_gap_ends_the_wait_for_add_without_starting_login() {
+        for push_first in [false, true] {
+            let (mut listing, _) = example();
+            let row = listing.relays.pop().unwrap();
+            let mut client = crate::fixtures::model();
+            client.relay_listing(&listing);
+            let op = client.add_then_login(&row.address).unwrap();
+            client.ask_relay(op, 9);
+            let ticket = client.take_relay_request().unwrap().ticket;
+            listing.revision += 2;
+            listing.relays.push(row.clone());
+            if push_first {
+                client.relay_listing(&listing);
+            }
+            let answer = Answer {
+                ticket,
+                outcome: Outcome::Added(Ok(Box::new(row.clone())), Some(listing)),
+            };
+            assert!(matches!(
+                client.take_relay_answer(answer),
+                Some((9, Outcome::Added(Err(_), _)))
+            ));
+            assert!(!client.access_reading().entries.busy());
+            assert!(!client.take_added_login(&row.address));
+        }
+    }
+
+    #[test]
+    fn unreachable_never_asks_for_fresh_credentials() {
+        let (mut listing, login) = example();
+        listing.relays[0].state = RelayState::Unreachable;
+        let address = listing.relays[0].address.clone();
+        let mut client = crate::fixtures::model();
+        client.relay_listing(&listing);
+        assert!(client.relay_login_operation(&address, true).is_none());
+        listing.revision += 1;
+        listing.relays[0].login = Some(login);
+        client.relay_listing(&listing);
+        assert!(matches!(
+            client.relay_login_operation(&address, true),
+            Some(Operation::Login { afresh: false, .. })
+        ));
+    }
+
+    #[test]
     fn lost_reply_refreshes_progress_and_cancelled_reveal_cannot_reopen() {
         let (mut listing, login) = example();
         let address = listing.relays[0].address.clone();
@@ -685,7 +801,7 @@ mod tests {
         assert!(client.take_relay_request().is_none());
         assert!(client.access_reading().entries.display().is_none());
         let row = &client.access_reading().relays.as_ref().unwrap().relays[0];
-        assert_eq!(login_label(row), "Show login");
+        assert_eq!(login_label(row), Some("Show login"));
         assert!(row.login.as_ref().unwrap().instructions.is_none());
         reply.result = Ok(RelayLoginStanding::UnderWay { login });
         for cancel in [true, false] {

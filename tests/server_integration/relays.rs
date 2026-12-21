@@ -619,7 +619,7 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
     .unwrap();
     receive_initial_state(&mut peer).await;
     let other = peer.administration();
-    let review = (current.instance, current.revision);
+    let review = current.login_review();
     let reopened = other
         .reviewed_relay_login(&address, false, Some(review))
         .await

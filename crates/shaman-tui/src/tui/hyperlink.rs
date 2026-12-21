@@ -1,15 +1,16 @@
 use std::{
     ffi::OsString,
-    io,
     ops::Range,
     process::{Command, Stdio},
 };
 
 use super::{clipboard::safe_hyperlink_target, text_layout::StyledSpan};
 
-pub(super) fn open(target: &str) -> io::Result<()> {
-    let target = safe_hyperlink_target(target)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe hyperlink target"))?;
+pub(super) fn open(target: &str, failed: impl Fn() + Clone + Send + 'static) {
+    let Some(target) = safe_hyperlink_target(target) else {
+        failed();
+        return;
+    };
     let (program, arguments) = opener(target);
     let mut command = Command::new(program);
     command
@@ -17,14 +18,19 @@ pub(super) fn open(target: &str) -> io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    std::thread::Builder::new()
+    let report = failed.clone();
+    if let Err(error) = std::thread::Builder::new()
         .name("shaman-hyperlink-opener".to_owned())
         .spawn(move || {
-            if let Err(error) = command.status() {
-                tracing::warn!("hyperlink opener failed: {error}");
+            if !command.status().is_ok_and(|status| status.success()) {
+                tracing::warn!("hyperlink opener failed");
+                report();
             }
         })
-        .map(|_| ())
+    {
+        tracing::warn!("could not start hyperlink opener: {error}");
+        failed();
+    }
 }
 
 /// Gives every bare `http://` or `https://` URL among a line's spans the
@@ -184,6 +190,13 @@ fn opener(target: &str) -> (&'static str, Vec<OsString>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rejected_browser_target_reports_failure_to_the_caller() {
+        let (send, receive) = std::sync::mpsc::channel();
+        super::open("file:///not-a-website", move || send.send(()).unwrap());
+        assert!(receive.try_recv().is_ok());
+    }
+
     use ratatui::style::{Color, Style};
 
     use crate::tui::text_layout::StyledSpan;

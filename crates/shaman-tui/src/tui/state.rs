@@ -2429,6 +2429,13 @@ impl TuiState {
         }
     }
 
+    fn visible_relay_login(&self) -> Option<&crate::protocol::RelayLogin> {
+        self.relay_overlay
+            .login_display()
+            .or_else(|| self.connect_overlay.awaited_login())
+            .map(|(_, login)| login)
+    }
+
     /// Opens the identity modal over `problem`, where the refusal of
     /// `interrupted` carried one: why the Server's identity key could not be
     /// got, and what can be done about it.
@@ -4715,6 +4722,7 @@ pub enum ApplicationEvent {
         request: RelayRequest,
         login: crate::protocol::RelayLogin,
     },
+    RelayBrowserFailed(uuid::Uuid),
     /// The Server found the Login `request` asked for standing, and began none.
     RelayLoginStands {
         request: RelayRequest,
@@ -5373,6 +5381,10 @@ pub enum ApplicationTransition {
         attachments: Vec<AttachmentId>,
     },
     OpenHyperlink(String),
+    OpenRelayBrowser {
+        target: String,
+        attempt: uuid::Uuid,
+    },
     Peers(PeerAsk<ServeRequest>),
     /// End the Pairing with the named Remote, which the reader confirmed by
     /// pressing the removal key a second time.
@@ -7073,6 +7085,16 @@ impl Application {
                 self.state.relay_overlay.addition_failed(request, error);
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::RelayBrowserFailed(attempt) => {
+                if self
+                    .state
+                    .visible_relay_login()
+                    .is_some_and(|login| login.attempt == attempt)
+                {
+                    self.state.model.relay_browser_failed(attempt);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
             ApplicationEvent::RelayLoginBegun { request, login } => {
                 if let Some(address) = self
                     .state
@@ -8111,7 +8133,10 @@ impl Application {
         | IdentityUse::LoginFromServe(address)
         | IdentityUse::LoginFromConnect(address) = &resume
         {
-            self.state.model.defer_relay_login(address);
+            self.state.model.defer_relay_login(
+                address,
+                matches!(&resume, IdentityUse::LoginSelected(_, true)),
+            );
         }
         let serving = self.state.settings().serving.enabled;
         let action = self.state.identity_step.start(
@@ -13039,13 +13064,17 @@ impl Application {
             // waits on it.
             SemanticCommandId::RelayOpenBrowser => Ok(self
                 .state
-                .relay_overlay
-                .copy_address()
-                .or_else(|| self.state.connect_overlay.copy_login_address())
-                .map_or(
-                    ApplicationTransition::Continue,
-                    ApplicationTransition::OpenHyperlink,
-                )),
+                .visible_relay_login()
+                .and_then(|login| {
+                    login
+                        .instructions
+                        .as_ref()
+                        .map(|i| ApplicationTransition::OpenRelayBrowser {
+                            target: i.verification_uri.clone(),
+                            attempt: login.attempt,
+                        })
+                })
+                .unwrap_or(ApplicationTransition::Continue)),
             SemanticCommandId::RelayCopyAddress => Ok(self
                 .state
                 .relay_overlay

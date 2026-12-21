@@ -471,21 +471,48 @@ impl Window {
         false
     }
 
+    pub(super) fn recover_login_identity(
+        &mut self,
+        address: &str,
+        problem: &shaman_protocol::IdentityKeyProblem,
+    ) {
+        if self.settings.open
+            && self
+                .begin_identity(IdentityUse::RelayLogin(address.into()))
+                .is_some()
+        {
+            // Show the remedy before trying the saved key again. Retry still
+            // reviews serving, even when the next probe finds the key ready.
+            self.model.defer_relay_login(address, true);
+            self.settings
+                .identity
+                .step
+                .preparation_failed(problem.cause.clone(), problem.remediation.clone());
+        }
+    }
+
     pub(super) fn start_identity(&mut self, resume: IdentityUse) {
+        if let Some(action) = self.begin_identity(resume) {
+            self.advance_identity(action);
+        }
+    }
+
+    fn begin_identity(&mut self, resume: IdentityUse) -> Option<IdentityStepAction> {
         if !self.model.access_reading().ready || self.settings.identity.step.is_open() {
-            return;
+            return None;
         }
         let serving = self.model.settings().serving.enabled;
         self.settings.identity.notice = None;
-        let action = self.settings.identity.step.start(
-            RequestingOverlay::Settings,
-            resume,
-            serving,
-            self.model
-                .identity_standing()
-                .is_some_and(|s| s.release_build),
-        );
-        self.advance_identity(action);
+        Some(
+            self.settings.identity.step.start(
+                RequestingOverlay::Settings,
+                resume,
+                serving,
+                self.model
+                    .identity_standing()
+                    .is_some_and(|s| s.release_build),
+            ),
+        )
     }
     pub(crate) fn advance_identity(&mut self, action: IdentityStepAction) {
         let view = &mut self.settings.identity;
@@ -966,6 +993,65 @@ mod tests {
             ask,
             Ask::Runtime(RuntimeRequest::MutateSetting { .. } | RuntimeRequest::Identity(_))
         )));
+    }
+
+    #[test]
+    fn a_saved_key_that_refuses_renewal_offers_recovery_before_retrying() {
+        use shaman_client_model::relays::{Answer, LoginAnswer, Operation, Outcome};
+        let (mut opened, mut replies) = open_remote_access_with(standing_with(
+            LocalIdentityRecordState::Unreadable {
+                detail: "Locked".into(),
+            },
+            None,
+        ));
+        let rt = &mut opened.rt;
+        crate::testing::pose(rt, "settings-relays");
+        settled(rt);
+        let key = "relay-login-https://relay.example";
+        super::super::tests::scroll_list_to(rt, key);
+        press(rt, key);
+        let request = asked(&mut replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::RelayEntries(request)) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            request.operation,
+            Operation::Login { afresh: true, .. }
+        ));
+        let reply = Answer {
+            ticket: request.ticket,
+            outcome: Outcome::Login(Box::new(LoginAnswer {
+                address: "https://relay.example".into(),
+                problem: Some(Box::new(shaman_protocol::IdentityKeyProblem {
+                    disposition: shaman_protocol::IdentityProblemDisposition::FixableUnlock,
+                    hardware_backend: None,
+                    cause: "Key store is locked.".into(),
+                    remediation: "Unlock it and retry.".into(),
+                    blast_radius: None,
+                })),
+                refreshed: None,
+                result: Err("Login refused".into()),
+            })),
+        };
+        crate::testing::hand(
+            rt,
+            shaman_client_runtime::RuntimeEvent::RelayEntries(reply.clone()),
+        );
+        settled(rt);
+        let detail = text_of(rt, "identity-setup-detail");
+        assert!(detail.contains("Key store is locked") && detail.contains("Unlock it"));
+        assert!(requests(&mut replies).is_empty());
+        press(rt, "identity-setup-accept");
+        let probe = only_request(&mut replies, IdentityOperation::Probe);
+        answer(rt, &probe, IdentityResult::Ready("Unlocked".into()));
+        let sent = asked(&mut replies);
+        assert!(sent.iter().any(|ask| matches!(ask,
+            Ask::Runtime(RuntimeRequest::RelayEntries(next)) if next.operation == request.operation)));
+        crate::testing::hand(rt, shaman_client_runtime::RuntimeEvent::RelayEntries(reply));
+        assert!(!rt.state.settings.identity.step.is_open());
     }
 
     #[test]

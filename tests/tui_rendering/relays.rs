@@ -522,6 +522,23 @@ fn a_late_answer_to_an_earlier_addition_leaves_a_newer_one_alone() {
 }
 
 #[test]
+fn an_unreachable_relay_never_offers_or_begins_a_new_login() {
+    let mut application = open_on(vec![Relay {
+        state: RelayState::Unreachable,
+        unreachable: Some(RelayUnreachable {
+            behind: None,
+            message: "No reply".into(),
+        }),
+        ..logged_in(COMPANY)
+    }]);
+    assert!(!prose(&application).contains("Enter log in"));
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+}
+
+#[test]
 fn the_login_display_shows_where_to_go_and_the_code_each_copyable_and_resolves_on_its_own() {
     let mut application = open_on(vec![relay(COMPANY)]);
 
@@ -541,8 +558,21 @@ fn the_login_display_shows_where_to_go_and_the_code_each_copyable_and_resolves_o
     assert!(display.contains(VISIT), "{display}");
     assert_eq!(
         press(&mut application, KeyCode::Char('o')),
-        ApplicationTransition::OpenHyperlink(VISIT.into())
+        ApplicationTransition::OpenRelayBrowser {
+            target: VISIT.into(),
+            attempt: pending().attempt
+        }
     );
+    for attempt in [later_login().attempt, pending().attempt] {
+        application
+            .handle_event(ApplicationEvent::RelayBrowserFailed(attempt))
+            .unwrap();
+        assert_eq!(
+            prose(&application).contains("Could not open the browser"),
+            attempt == pending().attempt
+        );
+        assert!(prose(&application).contains(VISIT));
+    }
     assert!(prose(&application).contains(CODE));
     assert!(display.contains(CODE), "{display}");
     assert!(display.contains("Waiting for the login…"), "{display}");

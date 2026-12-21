@@ -48,7 +48,7 @@ impl Window {
                 Some(shaman_protocol::LocalIdentityRecordState::Absent)
             )
         }) {
-            self.model.defer_relay_login(address);
+            self.model.defer_relay_login(address, renew);
             self.start_identity(shaman_client_model::identity_step::IdentityUse::RelayLogin(
                 address.into(),
             ));
@@ -74,6 +74,13 @@ impl Window {
         let Some((_, outcome)) = self.model.take_relay_answer(answer) else {
             return;
         };
+        if let Outcome::Login(reply) = &outcome
+            && reply.result.is_err()
+            && let Some(problem) = &reply.problem
+        {
+            self.recover_login_identity(&reply.address, problem);
+            return;
+        }
         if matches!(outcome, Outcome::Login(_))
             && let Some(display) = self.model.access_reading().entries.display()
         {
@@ -235,14 +242,15 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
                 row = row.child(login_panel(
                     entry,
                     display,
+                    entries.browser_failed(display.login.attempt),
                     instructions,
                     window.model.settings().serving.enabled,
                     kit,
                 ));
-            } else {
+            } else if let Some(label) = relays::login_label(entry) {
                 let target = address.clone();
                 row = row.child(
-                    Button::new(relays::login_label(entry))
+                    Button::new(label)
                         .disabled(entries.busy() || !access.ready)
                         .on_press(move |w: &mut Window| w.start_relay_login(&target, true))
                         .build(kit)
@@ -306,7 +314,8 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
 
 fn login_panel(
     entry: &shaman_protocol::Relay,
-    display: &shaman_client_model::relays::Display,
+    display: &shaman_client_model::relays::LoginDisplay,
+    browser_failed: bool,
     instructions: &shaman_protocol::RelayLoginInstructions,
     serving: bool,
     kit: &Kit,
@@ -369,7 +378,7 @@ fn login_panel(
                             .display()
                             .is_some_and(|d| d.login.attempt == attempt)
                         {
-                            window.model.relay_browser_failed();
+                            window.model.relay_browser_failed(attempt);
                         }
                     };
                     if !w
@@ -377,13 +386,13 @@ fn login_panel(
                         .links
                         .try_open(tx, &i.verification_uri, Some(Box::new(failed)))
                     {
-                        w.model.relay_browser_failed();
+                        w.model.relay_browser_failed(attempt);
                     }
                 })
                 .build(kit)
                 .key("relay-login-browser"),
         );
-    if display.browser_failed {
+    if browser_failed {
         row = row.child(
             text(relays::BROWSER_FAILED)
                 .wrap()

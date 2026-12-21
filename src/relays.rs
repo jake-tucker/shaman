@@ -477,7 +477,7 @@ impl RelayController {
         &self,
         address: &str,
         afresh: bool,
-        reviewed: Option<(Uuid, u64)>,
+        reviewed: Option<crate::protocol::RelayLoginReview>,
     ) -> std::result::Result<RelayLoginLead, RelayFailure> {
         let lead = self
             .client
@@ -486,9 +486,7 @@ impl RelayController {
                 afresh,
                 || {
                     let listing = self.layer().published.borrow();
-                    if reviewed
-                        .is_some_and(|expected| expected != (listing.instance, listing.revision))
-                    {
+                    if reviewed.is_some_and(|expected| expected != listing.login_review()) {
                         return Err(RelayFailure::new(
                             SessionErrorCode::InvalidCommand,
                             "Relays changed. Review the entry again.",

@@ -608,6 +608,7 @@ pub(super) fn pose_login(window: &mut Window, failed: bool) {
             user_code: "SAMP-LE42".into(),
         }),
     };
+    let attempt = login.attempt;
     list.revision += 1;
     list.relays[0].login = Some(login.clone());
     window.model.take_relay_answer(Answer {
@@ -620,7 +621,7 @@ pub(super) fn pose_login(window: &mut Window, failed: bool) {
         })),
     });
     if failed {
-        window.model.relay_browser_failed();
+        window.model.relay_browser_failed(attempt);
     }
 }
 
