@@ -1239,6 +1239,8 @@ pub(super) struct PathStatusState {
     ///
     /// This is the number of the *next* path status frame to be sent.
     local_seq: VarInt,
+    /// Send a validated backup's confirmation on the path it confirms.
+    pub(super) confirm_on_path: bool,
     /// The status set by the remote
     remote_status: Option<(VarInt, PathStatus)>,
 }
@@ -1249,6 +1251,7 @@ impl PathStatusState {
         Self {
             local_status,
             local_seq: VarInt(0),
+            confirm_on_path: false,
             remote_status: None,
         }
     }
@@ -1278,6 +1281,7 @@ impl PathStatusState {
             return None;
         }
 
+        self.confirm_on_path = false;
         self.local_seq = self.local_seq.saturating_add(1u8);
         Some(core::mem::replace(&mut self.local_status, status))
     }

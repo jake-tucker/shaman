@@ -645,6 +645,41 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_backup_carries_its_own_validation_confirmation() {
+    let relay = RouteOwner::Relay {
+        association_id: 135,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+
+    // The primary is still eligible to send. It must not take the
+    // confirmation from the new path, even when polled first.
+    let (_, backup) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    let sent = |path| {
+        rig.server_conn
+            .path_stats(path)
+            .unwrap()
+            .frame_tx
+            .path_status_backup
+    };
+    assert!(
+        sent(backup) > 0,
+        "backup confirmation went via another path"
+    );
+    assert_eq!(sent(PathId::ZERO), 0);
+    assert_eq!(rig.server_stream_frames(backup), 0);
+    assert_eq!(rig.client_stream_frames(backup), 0);
+    assert_eq!(
+        rig.client_coord.snapshot().await.unwrap().active_primary,
+        Some(PathId::ZERO)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_loss_switches_only_after_a_fresh_relay_reply_without_replacing_paths() {
     let relay = RouteOwner::Relay {
         association_id: 81,

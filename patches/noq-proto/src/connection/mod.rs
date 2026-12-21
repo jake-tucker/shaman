@@ -1010,10 +1010,17 @@ impl Connection {
             .path_mut(path_id)
             .ok_or(SetPathStatusError::ClosedPath)?;
         let prev = path.status.announce(status);
-        self.spaces[SpaceId::Data]
-            .pending
-            .path_status
-            .insert(path_id);
+        // A previously selected path can be polled first even after its
+        // return direction fails. Keep the validation reply out of that
+        // shared queue. Demotions must still be able to use another path.
+        path.status.confirm_on_path =
+            path.validated && prev == PathStatus::Backup && status == PathStatus::Backup;
+        if !path.status.confirm_on_path {
+            self.spaces[SpaceId::Data]
+                .pending
+                .path_status
+                .insert(path_id);
+        }
         Ok(prev)
     }
 
@@ -7155,11 +7162,13 @@ impl Connection {
         if space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
-            && !scheduling_info.status_allows_data
             && frame::PathStatusAvailable::SIZE_BOUND <= builder.frame_space_remaining()
-            && space.pending.path_status.remove(&path_id)
+            && (path.status.confirm_on_path
+                || (!scheduling_info.status_allows_data
+                    && space.pending.path_status.contains(&path_id)))
         {
-            let path = &self.paths.get(&path_id).expect("known path").data;
+            path.status.confirm_on_path = false;
+            space.pending.path_status.remove(&path_id);
             let seq = path.status.seq();
             match path.local_status() {
                 PathStatus::Available => {
@@ -7785,17 +7794,16 @@ impl Connection {
     /// See also [`PacketSpace::can_send`] which keeps track of all other frame types that
     /// may need to be sent.
     fn can_send_1rtt(&self, path_id: PathId, max_size: usize) -> SendableFrames {
-        let network_path = self.path_data(path_id).network_path;
+        let path = self.path_data(path_id);
+        let network_path = path.network_path;
         let has_own_path_status = self.is_multipath_negotiated()
             && !self.abandoned_paths.contains(&path_id)
-            && self
-                .paths
-                .get(&path_id)
-                .is_some_and(|path| path.data.validated)
-            && self.spaces[SpaceId::Data]
-                .pending
-                .path_status
-                .contains(&path_id);
+            && path.validated
+            && (path.status.confirm_on_path
+                || self.spaces[SpaceId::Data]
+                    .pending
+                    .path_status
+                    .contains(&path_id));
         let probing_frames = self
             .paths
             .get(&path_id)
