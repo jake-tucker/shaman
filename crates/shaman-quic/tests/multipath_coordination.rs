@@ -237,11 +237,11 @@ impl SyntheticRouter {
         self.set_gates(slot, Gate::Open, Gate::Open);
     }
 
-    /// Opens both directions on `slot` and flushes any held datagrams.
     fn holds_reply(&self, slot: usize) -> bool {
         !self.controls[slot].lock().unwrap().held_s2c.is_empty()
     }
 
+    /// Opens both directions on `slot` and flushes any held datagrams.
     async fn release_held(&self, slot: usize) {
         let (c2s_pkts, s2c_pkts) = {
             let mut ctrl = self.controls[slot]
@@ -294,6 +294,7 @@ impl Body for SequencedRevisionBody {
 
 #[derive(Clone)]
 struct SequencedSessionService {
+    subscriptions: Arc<AtomicUsize>,
     revision: Arc<AtomicUsize>,
     emit_enabled: Arc<AtomicBool>,
     producer_exited: Arc<AtomicBool>,
@@ -304,6 +305,7 @@ struct SequencedSessionService {
 impl SequencedSessionService {
     fn new(emit_interval: Duration) -> Self {
         Self {
+            subscriptions: Arc::new(AtomicUsize::new(0)),
             revision: Arc::new(AtomicUsize::new(0)),
             emit_enabled: Arc::new(AtomicBool::new(true)),
             producer_exited: Arc::new(AtomicBool::new(false)),
@@ -342,6 +344,7 @@ impl Service<Request<shaman_quic::H3RequestBody>> for SequencedSessionService {
     }
 
     fn call(&mut self, _req: Request<shaman_quic::H3RequestBody>) -> Self::Future {
+        self.subscriptions.fetch_add(1, Ordering::SeqCst);
         let rev = Arc::clone(&self.revision);
         let emit_enabled = Arc::clone(&self.emit_enabled);
         let exited = Arc::clone(&self.producer_exited);
@@ -585,6 +588,7 @@ impl LiveH3MultipathRig {
             }
         }
         assert_eq!(self.response_body.stream_id(), self.stream_id);
+        assert_eq!(self.service.subscriptions.load(Ordering::SeqCst), 1);
         assert_eq!(tls_exporter_marker(&self.client_conn), self.exporter);
         assert_eq!(tls_exporter_marker(&self.server_conn), self.exporter);
     }
@@ -653,11 +657,16 @@ async fn source_loss_switches_only_after_a_fresh_relay_reply_without_replacing_p
     rig.router.cut_both(0);
     rig.router.set_gates(1, Gate::Open, Gate::Hold);
     let sent = rig.router.forwarded_counts(1).0;
+    rig.client_coord.update_network(false, Some(1));
+    assert!(!rig.client_coord.resume_network(1, None).await.unwrap());
+    rig.client_coord.update_network(true, None);
     let start = Instant::now();
-    rig.client_coord
-        .network_changed(Some(vec!["192.0.2.40".parse().unwrap()]))
-        .await
-        .unwrap();
+    assert!(
+        rig.client_coord
+            .resume_network(1, Some(vec!["192.0.2.40".parse().unwrap()]))
+            .await
+            .unwrap()
+    );
     wait_until(Duration::from_millis(300), || {
         rig.router.forwarded_counts(1).0 > sent
     })
@@ -693,7 +702,8 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
         generation: 1,
     };
     let mut rig =
-        LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+        LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::PunchedDirect, &[(1, relay)])
+            .await;
     let (_, standby) = rig
         .client_coord
         .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
@@ -710,10 +720,14 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
         .path_progress(PathId::ZERO)
         .unwrap()
         .on_path_responses;
-    rig.client_coord
-        .network_changed(Some(vec![rig.router.client_addr.ip()]))
-        .await
-        .unwrap();
+    let before = rig.client_conn.path_ids();
+    rig.client_coord.update_network(true, Some(1));
+    assert!(
+        rig.client_coord
+            .resume_network(1, Some(vec![rig.router.client_addr.ip()]))
+            .await
+            .unwrap()
+    );
     wait_until(Duration::from_secs(1), || {
         rig.client_conn
             .path_progress(PathId::ZERO)
@@ -728,22 +742,180 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
             && rig.router.holds_reply(1)
     })
     .await;
+    // Neither path works during this gap. Revoke the relay while an old
+    // challenge is in flight, then deliver the delayed reply after resume.
+    rig.router.cut_both(0);
+    rig.client_coord.update_network(false, Some(2));
+    assert!(!rig.client_coord.resume_network(2, None).await.unwrap());
     rig.client_coord
         .apply_policy_cut(PolicyCut::DisableRelay)
         .await
         .unwrap();
+    rig.router.restore_both(0);
+    rig.client_coord.update_network(true, None);
     rig.router.release_held(1).await;
-    rig.client_coord.network_changed(None).await.unwrap();
+    assert!(rig.client_coord.resume_network(2, None).await.unwrap());
     rig.read_next_revisions(4, Duration::from_secs(1)).await;
     let after = rig.client_coord.snapshot().await.unwrap();
     assert_eq!(after.active_primary, Some(PathId::ZERO));
     assert_eq!(after.promotions, 0);
+    for id in rig.client_conn.path_ids() {
+        assert!(before.contains(&id));
+        assert!(after.routes.iter().any(|r| r.path_id == id));
+    }
     assert!(observed.borrow().validated_backups.is_empty());
     assert!(
         after
             .routes
             .iter()
             .all(|r| r.path_id != standby || !r.permitted)
+    );
+    // Terminal revocation fences even an already queued resume.
+    rig.client_coord.update_network(false, Some(3));
+    rig.client_coord
+        .apply_policy_cut(PolicyCut::PeerRemoved)
+        .await
+        .unwrap();
+    rig.client_coord.update_network(true, None);
+    assert!(matches!(
+        rig.client_coord.resume_network(3, None).await,
+        Err(MultipathError::ConnectionFenced(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lan_only_handoff_forgets_old_proof_before_another_direct_route_returns() {
+    let mut rig = LiveH3MultipathRig::start(
+        2,
+        fast_config(4),
+        RouteOwner::Direct,
+        &[(1, RouteOwner::Direct)],
+    )
+    .await;
+    let (_, ethernet) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(
+            RouteOwner::Direct,
+            rig.router.addr(1),
+        ))
+        .await
+        .unwrap();
+    let before = rig.client_conn.path_ids();
+    let observed = rig.client_coord.observed_paths();
+    wait_until(Duration::from_secs(1), || {
+        !observed.borrow().validated_backups.is_empty()
+    })
+    .await;
+    rig.router.cut_both(0);
+    rig.client_coord.update_network(false, Some(1));
+    wait_until(Duration::from_secs(1), || {
+        observed.borrow().validated_backups.is_empty()
+    })
+    .await;
+    // Coalesce Wi-Fi removal and a VPN route change while offline. A local
+    // address is sufficient for the second direct path. There is no gateway.
+    rig.client_coord.update_network(false, Some(2));
+    rig.client_coord.update_network(true, None);
+    assert!(!rig.client_coord.resume_network(1, None).await.unwrap());
+    let addresses = Some(vec!["192.168.1.40".parse().unwrap()]);
+    assert!(rig.client_coord.resume_network(2, addresses).await.unwrap());
+    wait_async_until(Duration::from_secs(1), || async {
+        rig.client_coord.snapshot().await.unwrap().active_primary == Some(ethernet)
+            && rig.server_coord.snapshot().await.unwrap().active_primary == Some(ethernet)
+    })
+    .await;
+    rig.read_next_revisions(2, Duration::from_secs(1)).await;
+    assert_eq!(rig.client_conn.path_ids(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_during_a_gap_requires_fresh_proof_before_promoting_the_survivor() {
+    let relay = RouteOwner::Relay {
+        association_id: 84,
+        generation: 1,
+    };
+    let mut rig =
+        LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::PunchedDirect, &[(1, relay)])
+            .await;
+    let (_, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    rig.router.cut_both(0);
+    rig.router.set_gates(1, Gate::Open, Gate::Hold);
+    rig.client_coord.update_network(false, Some(1));
+    let outcome = rig
+        .client_coord
+        .apply_policy_cut(PolicyCut::DisableDirect)
+        .await
+        .unwrap();
+    assert_eq!(outcome.active_primary, None);
+    assert!(outcome.fresh_recovery.is_none());
+    rig.client_coord.update_network(true, None);
+    assert!(rig.client_coord.resume_network(1, None).await.unwrap());
+    assert_eq!(
+        rig.client_coord.snapshot().await.unwrap().active_primary,
+        None
+    );
+    rig.router.release_held(1).await;
+    wait_async_until(Duration::from_secs(1), || async {
+        rig.client_coord.snapshot().await.unwrap().active_primary == Some(standby)
+    })
+    .await;
+    rig.read_next_revisions(1, Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_network_cancels_a_switch_back_before_a_delayed_proof_arrives() {
+    let relay = RouteOwner::Relay {
+        association_id: 83,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    let (route, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    rig.client_coord.promote_route(route).await.unwrap();
+    rig.router.set_gates(0, Gate::Open, Gate::Hold);
+    let handle = rig.client_coord.clone();
+    let original = rig.initial_route_id;
+    let pending = tokio::spawn(async move { handle.revalidate_and_switch_back(original).await });
+    wait_until(Duration::from_secs(1), || {
+        rig.router.holds_reply(0)
+            && rig
+                .client_conn
+                .path_progress(PathId::ZERO)
+                .unwrap()
+                .is_probing
+    })
+    .await;
+    rig.client_coord.update_network(false, Some(1));
+    assert!(
+        matches!(pending.await.unwrap(), Err(MultipathError::ValidationFailed { reason, .. }) if reason.contains("network changed"))
+    );
+    assert!(
+        !rig.client_conn
+            .path_progress(PathId::ZERO)
+            .unwrap()
+            .is_probing
+    );
+    rig.router.release_held(0).await;
+    rig.client_coord.update_network(true, None);
+    assert!(rig.client_coord.resume_network(1, None).await.unwrap());
+    wait_until(Duration::from_secs(1), || {
+        !rig.client_coord
+            .observed_paths()
+            .borrow()
+            .validated_backups
+            .is_empty()
+    })
+    .await;
+    assert_eq!(
+        rig.client_coord.snapshot().await.unwrap().active_primary,
+        Some(standby)
     );
 }
 

@@ -6,12 +6,12 @@ use std::net::Ipv6Addr;
 pub(in crate::packet) async fn local_addresses() -> Option<Vec<IpAddr>> {
     tokio::task::spawn_blocking(|| {
         let interfaces = if_addrs::get_if_addrs().ok()?;
-        Some(
-            interfaces
-                .into_iter()
-                .map(|interface| interface.ip())
-                .collect(),
-        )
+        let addresses: Vec<_> = interfaces
+            .into_iter()
+            .filter(|interface| interface.is_oper_up())
+            .map(|interface| interface.ip())
+            .collect();
+        (!addresses.is_empty()).then_some(addresses)
     })
     .await
     .ok()

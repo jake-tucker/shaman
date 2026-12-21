@@ -318,10 +318,10 @@ async fn phone(scenario: Scenario) {
             sleep(Duration::from_millis(5)).await;
         }
         assert!(!action.is_finished());
+        assert_eq!(backup(), Some(ServingPathKind::RelayQuic));
         wifi.send_replace(false);
         let changed = std::time::Instant::now();
         let generation = redeemer.note_network_change();
-        assert!(backup().is_some());
         if !lose_both {
             // Force the viewing task to prove the survivor before the
             // recovery task starts. This response belongs to the new network.
@@ -331,8 +331,7 @@ async fn phone(scenario: Scenario) {
         }
         let started = Instant::now();
         let promote_after = if lose_both {
-            // Force the fresh-dial decision before the scheduler can
-            // expire its previous validation.
+            // Force the fresh-dial decision before the silence deadline.
             Duration::from_millis(60)
         } else {
             SILENCE

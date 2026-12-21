@@ -272,7 +272,7 @@ impl PacketPort for Negotiated {
         changed
             && match scheduler {
                 Scheduler::Client(handle) => {
-                    handle.observed.borrow().relay_primary && !handle.paused.load(Ordering::Acquire)
+                    handle.observed.borrow().relay_primary && !handle.paused()
                 }
                 Scheduler::Server(handle) => *handle.primary().borrow() == owner,
             }

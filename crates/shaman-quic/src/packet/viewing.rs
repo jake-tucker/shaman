@@ -56,10 +56,11 @@ pub(crate) async fn follow_viewing(
             lease = None;
             notify(&current);
         }
-        // Invalidate stale reflections immediately in the adapter, but only
-        // consume a change here when the device can actually probe again.
+        // The adapter has already invalidated old evidence. A later demand
+        // can supersede either the lookup or the command to resume.
         if let Some(report) = &current
-            && *network.get_or_insert(report.network) != report.network
+            && network != Some(report.network)
+            && paths.handle.latest_network_change() == Some(report.network)
             && report.foreground
         {
             let resume = async {
@@ -68,12 +69,16 @@ pub(crate) async fn follow_viewing(
                 } else {
                     super::shared::sources::local_addresses().await
                 };
-                paths.handle.network_changed(addresses).await
+                paths.handle.resume_network(report.network, addresses).await
             };
             tokio::select! {
                 biased;
                 changed = upgrades.changed() => if changed.is_err() { return; } else { continue; },
-                result = resume => if result.is_err() { return; },
+                result = resume => match result {
+                    Err(_) => return,
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                },
             }
             network = Some(report.network);
             if promoted

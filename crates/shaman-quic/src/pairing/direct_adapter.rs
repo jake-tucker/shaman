@@ -309,10 +309,6 @@ impl CustomCarrier for DirectH3Carrier {
         let Some(paths) = self.conn.paths() else {
             return;
         };
-        paths
-            .handle
-            .paused
-            .store(!demand.foreground, Ordering::Release);
         self.demand.send_if_modified(|current| {
             if let Some(old) = current
                 && old.network == demand.network
@@ -329,6 +325,7 @@ impl CustomCarrier for DirectH3Carrier {
             let changed = current
                 .as_ref()
                 .is_some_and(|old| old.network != demand.network);
+            paths.handle.update_network(demand.foreground, changed.then_some(demand.network));
             if changed {
                 self.conn.quic_connection().reset_all_path_measurements();
             }

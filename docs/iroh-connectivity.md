@@ -86,6 +86,10 @@ On macOS arm64, the [live HTTP/3 fixture](../crates/shaman-quic/tests/multipath_
 | Previous notification | 427 ms | 443 ms |
 | Missing local source and fresh relay proof | 27 ms | 52 ms |
 
-Run `cargo nextest run --locked --test multipath_coordination --stress-count 20 --success-output immediate -E 'test(source_loss_switches) | test(network_change_preserves)'`. The second case revokes the relay before releasing held replies. Both tests passed in all 20 local repetitions. The experiment supplies the network change directly. It does not measure OS notification delay, cellular radio behaviour, a physical VPN change or new connection setup.
+The coordinator now clears evidence when the network changes, even while paused. It consumes the latest change once a route returns. Another 50 runs with a gap before recovery gave 27 ms to switch and 52 ms to output at p95. There were no replacement connections or duplicate subscriptions. The tests check a second direct path without a gateway, coalesced changes, an unchanged source, a delayed switch back and relay or peer revocation during the gap. The phone fixture also exercises a same-address wake and a foreground VPN notification. These are simulated events. They do not measure OS notification delay, cellular radio behaviour, a physical VPN change or new connection setup.
 
-Separately, 20 runs of `udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replacement` on the unchanged `18b60dfd5` build measured p95 of 26 ms to output and 920 ms to control during active one-way loss. The 500 ms investigation threshold still warrants attention for control. The loss did not trigger a network notification.
+Run `cargo nextest run --locked --test multipath_coordination --test h3_pairing_application --stress-count 20 --success-output immediate -E 'test(source_loss_switches) | test(network_change_preserves) | test(lan_only_handoff) | test(changing_network_cancels) | test(phone_viewing_batches)'`.
+
+## Local results for silent loss
+
+Twenty runs of `udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replacement` on the unchanged `18b60dfd5` build measured p95 of 26 ms to output and 920 ms to control during active one-way loss. The 500 ms investigation threshold still warrants attention for control. The loss did not trigger a network notification.
