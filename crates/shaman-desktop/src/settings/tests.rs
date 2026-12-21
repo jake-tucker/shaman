@@ -7407,7 +7407,7 @@ fn redeemed_invite_can_be_managed_dismissed_and_withdrawn_with_the_peer() {
         let mut rt = Opening::new().open().rt;
         let _replies = running(&mut rt);
         crate::testing::access_snapshot(&mut rt);
-        crate::testing::pose(&mut rt, "settings-invite-replacement");
+        crate::testing::pose(&mut rt, "settings-invite-handoff");
         rt.update(|w, _| {
             w.platform = platform;
             w.model.cancel_invite_ways();
@@ -7428,9 +7428,19 @@ fn redeemed_invite_can_be_managed_dismissed_and_withdrawn_with_the_peer() {
                 },
             ))
         };
-        land(&mut rt, spent(7));
+        land(&mut rt, spent(1));
         settled(&mut rt);
         assert!(text_of(&rt, "invite-paired").contains(&peer.name));
+        assert!(find(&rt, "invite-result").is_none());
+        let failure = shaman_client_model::invite_ways::IssueFailure::Unconfirmed;
+        rt.update(|w, _| {
+            w.model.begin_invite_ways();
+            let review = w.model.invite_ways().unwrap().request.unwrap();
+            let (id, _) = w.model.start_issuance(&review, w.invite_now()).unwrap();
+            w.model.finish_issuance(id, Err(failure.clone()));
+        });
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "invite-result"), failure.message());
         for (key, label) in [
             ("invite-manage", "Manage access"),
             ("invite-dismiss", "Dismiss"),
@@ -7449,6 +7459,7 @@ fn redeemed_invite_can_be_managed_dismissed_and_withdrawn_with_the_peer() {
             }
         }
         assert!(find(&rt, "invite-paired").is_none());
+        assert_eq!(text_of(&rt, "invite-result"), failure.message());
         land(&mut rt, spent(8));
         settled(&mut rt);
         assert!(find(&rt, "invite-paired").is_some());

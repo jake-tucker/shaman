@@ -628,6 +628,8 @@ impl IssueFailure {
 }
 pub type IssueResult = Result<IssuedInvite, IssueFailure>;
 
+pub const INVITE_USED: &str = "Your invite was used.";
+
 /// Non-secret outcome kept for the issuing view after its copy is withdrawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InviteEnd {
@@ -777,7 +779,7 @@ impl Issuance {
                 InviteEnd::Replaced => "Your invite was replaced.",
                 InviteEnd::Expired => "Your invite expired.",
                 InviteEnd::Discarded => "Your invite was cancelled.",
-                InviteEnd::Spent => "Your invite was used.",
+                InviteEnd::Spent => INVITE_USED,
             }
             .into(),
         );

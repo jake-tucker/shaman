@@ -2092,17 +2092,20 @@ fn review_access(
     if let Some(request) = request {
         let live = model.live_serial(window.invite_now());
         if request.reviewed_invite != Some(live.unwrap_or_default()) {
-            return card.child(invite_note(
-                "invite-changed",
-                "The invite changed. Review the current state before continuing with your draft.",
-                kit,
-            )).child(invite_button(
- kit,
- "invite-refresh",
- "Review changes",
- InviteAction::Review(live),
- busy,
- ));
+            return card
+                .child(invite_note(
+                    "invite-changed",
+                    "The invite changed. Review the current state before continuing \
+                     with your draft.",
+                    kit,
+                ))
+                .child(invite_button(
+                    kit,
+                    "invite-refresh",
+                    "Review changes",
+                    InviteAction::Review(live),
+                    busy,
+                ));
         }
         if live.is_some() {
             card = card.child(invite_note(
@@ -2192,18 +2195,19 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
             !model.access_reading().ready,
         ));
     }
-    if let Some(peer) = &standing.redeemed_by
-        && model
+    let show_paired = standing.redeemed_by.as_ref().filter(|peer| {
+        model
             .peers()
             .iter()
             .any(|p| p.id == peer.id && p.paired_at == peer.paired_at)
-        && !window
-            .settings
-            .serving
-            .dismissed_pairing
-            .as_ref()
-            .is_some_and(|(serial, id)| *serial == standing.serial && id == &peer.id)
-    {
+            && !window
+                .settings
+                .serving
+                .dismissed_pairing
+                .as_ref()
+                .is_some_and(|(serial, id)| *serial == standing.serial && id == &peer.id)
+    });
+    if let Some(peer) = show_paired {
         let grant = peer.grant.grant().map(|g| g.summary()).unwrap_or_default();
         card = card.child(invite_note(
             "invite-paired",
@@ -2227,7 +2231,7 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
             ));
     }
     if let Some(note) = model.issuance().message.as_deref()
-        && standing.redeemed_by.is_none()
+        && !(show_paired.is_some() && note == shaman_client_model::invite_ways::INVITE_USED)
     {
         card = card.child(invite_note("invite-result", note, kit));
     }
