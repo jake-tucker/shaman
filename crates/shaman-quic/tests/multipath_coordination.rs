@@ -724,7 +724,7 @@ async fn a_punched_upgrade_rechecks_the_demoted_relay_before_the_next_idle_batch
             .with_suspect_silence_timeout(Duration::from_millis(450)),
     );
     let rig = LiveH3MultipathRig::start(2, config, relay, &[(1, direct)]).await;
-    let (route, _) = rig
+    let (route, punched) = rig
         .client_coord
         .open_and_validate_standby(RouteDescriptor::from_remote(direct, rig.router.addr(1)))
         .await
@@ -738,6 +738,9 @@ async fn a_punched_upgrade_rechecks_the_demoted_relay_before_the_next_idle_batch
             .path_challenge
     };
     let before = sent();
+    // Hold the direct announcement until the old relay answers its
+    // challenge. Its last Available status predates this promotion.
+    rig.router.set_gates(1, Gate::Hold, Gate::Open);
     rig.router.set_gates(0, Gate::Open, Gate::Hold);
     rig.client_coord.promote_route(route).await.unwrap();
     wait_until(Duration::from_millis(200), || {
@@ -750,6 +753,12 @@ async fn a_punched_upgrade_rechecks_the_demoted_relay_before_the_next_idle_batch
         observed.borrow().validated_backups == [(rig.initial_route_id, relay)]
     })
     .await;
+    rig.router.release_held(1).await;
+    wait_async_until(Duration::from_millis(300), || async {
+        rig.server_coord.snapshot().await.unwrap().active_primary == Some(punched)
+    })
+    .await;
+    assert_eq!(rig.client_coord.snapshot().await.unwrap().promotions, 1);
     let after = sent();
     sleep(fast_timings().probe_interval * 3).await;
     assert_eq!(sent(), after, "no extra checks before the next idle batch");

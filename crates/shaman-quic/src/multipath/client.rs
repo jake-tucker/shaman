@@ -546,7 +546,7 @@ pub struct ClientMultipathDriver {
     next_route_id: u64,
     active_primary: Option<PathId>,
     source_lost_primary: Option<PathId>,
-    switch_back_pending_since: Option<Instant>,
+    local_switch_pending_since: Option<Instant>,
     routes: HashMap<PathId, ClientPathEntry>,
     route_to_path: HashMap<RouteId, PathId>,
     last_capacity: Option<MultipathCapacity>,
@@ -660,7 +660,7 @@ impl ClientMultipathCoordinator {
             next_route_id: 2,
             active_primary: Some(PathId::ZERO),
             source_lost_primary: None,
-            switch_back_pending_since: None,
+            local_switch_pending_since: None,
             routes,
             route_to_path,
             last_capacity,
@@ -1418,7 +1418,7 @@ impl ClientMultipathDriver {
 
     fn invalidate_network(&mut self) {
         self.source_lost_primary = None;
-        self.switch_back_pending_since = None;
+        self.local_switch_pending_since = None;
         let now = Instant::now();
         for entry in self
             .routes
@@ -1662,15 +1662,10 @@ impl ClientMultipathDriver {
         // on-path proof arrives. Let it mirror the switch before accepting
         // another demotion. Silence, abandonment and policy cuts still
         // act independently, even if the peer never confirms our choice.
-        if let Some(since) = self.switch_back_pending_since {
-            if self.active_primary == Some(id) && status == PathStatus::Available
-                || now.saturating_duration_since(since)
-                    >= self.config.timings.suspect_silence_timeout
-            {
-                self.switch_back_pending_since = None;
-            } else {
-                return;
-            }
+        if self.active_primary == Some(id) && status == PathStatus::Available {
+            self.local_switch_pending_since = None;
+        } else if self.awaiting_peer_confirmation(now) {
+            return;
         }
 
         match status {
@@ -1700,6 +1695,12 @@ impl ClientMultipathDriver {
                 }
             }
         }
+    }
+
+    fn awaiting_peer_confirmation(&self, now: Instant) -> bool {
+        self.local_switch_pending_since.is_some_and(|since| {
+            now.saturating_duration_since(since) < self.config.timings.suspect_silence_timeout
+        })
     }
 
     fn complete_both_ends_validation(&mut self, id: PathId) {
@@ -1855,7 +1856,7 @@ impl ClientMultipathDriver {
 
         if self.active_primary == Some(id) {
             self.active_primary = None;
-            self.switch_back_pending_since = None;
+            self.local_switch_pending_since = None;
             if !self.awaiting_network()
                 && let Some(survivor) = self.best_healthy_survivor(Some(id))
             {
@@ -2077,7 +2078,7 @@ impl ClientMultipathDriver {
         // A peer can send status on a different path. Honour a deferred
         // choice only after the selected route itself has answered.
         if fresh_peer_choice
-            && self.switch_back_pending_since.is_none()
+            && !self.awaiting_peer_confirmation(now)
             && let Some(primary) = self.active_primary
             && self
                 .routes
@@ -2298,9 +2299,16 @@ impl ClientMultipathDriver {
         {
             self.probe_standby(old, now);
         }
-        self.switch_back_pending_since = (reason == PromotionReason::SwitchBackRevalidated
-            && old_primary != Some(target_id))
-        .then_some(now);
+        // A relay can answer its challenge before our switch reaches the
+        // peer. Its answer establishes only that the backup is ready.
+        let local_switch = reason == PromotionReason::SwitchBackRevalidated
+            || (owner.is_direct()
+                && matches!(
+                    reason,
+                    PromotionReason::ExplicitSwitch | PromotionReason::EmergencyReplacement
+                ));
+        self.local_switch_pending_since =
+            (local_switch && old_primary.is_some_and(|old| old != target_id)).then_some(now);
         self.promotions += 1;
         shaman_pairing::traversal_event!(
             "client QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"
