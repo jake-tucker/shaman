@@ -123,4 +123,6 @@ The [namespace lab](validation/phase-4-udp-traversal.md#4-reproducible-commands-
 | Inbound forwarding and a stable source port matching reflection | Direct |
 | Stable port with traffic blocked in one direction | Relay |
 
+All four trials start with the same destination-dependent translation and restricted inbound traffic. Before sending authenticated traffic, the lab verifies the origin of a datagram at each end. For inbound-only forwarding the listener received the peer's packet from port 6002. Its reply came from port 7001 instead of the reflected port 6001. The last trial verifies both directions with a stable mapping before blocking one.
+
 The gateway rules model the effect of a lease on new flows. They do not exercise a gateway discovery protocol or estimate how many routers provide that behaviour. Opening the inbound port allowed a test datagram from a third party through even when it did nothing for Shaman. This is a reason to keep mapping off by default and protect explicit external UDP configuration. No host router was queried or changed.

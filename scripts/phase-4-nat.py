@@ -168,22 +168,49 @@ def reflect_checks(client, reflectors, blocked):
                 break
 
 
-def simulate_lease(lease, client, stranger, public, restricted):
-    # This is a private namespace's forwarding policy. Neither a gateway
-    # discovery protocol nor the host router is involved.
-    check(lease in ("inbound", "stable"), "unknown mapping behaviour")
-    if restricted:
-        run("nft insert rule ip lab filter_in ip daddr 10.0.1.2 udp dport 4000 accept")
-        stranger.sendto(b"inbound", (public, 6001))
-        check(receive(client)[0] == b"inbound", "inbound forwarding")
-    if lease == "stable":
-        # Apply to new destinations only. Established flows keep their
-        # current conntrack entry, as does the approved reflector.
-        run(f"nft insert rule ip lab outbound ip saddr 10.0.1.2 udp sport 4000 snat to {public}:6001")
+class GatewayTrial(Enum):
+    # Every trial starts with the same restricted, destination-dependent
+    # NAT on the serving side. These are the names accepted by --bridge.
+    OFF = "mapping-filter+off"
+    INBOUND = "mapping-filter+inbound"
+    STABLE = "mapping-filter+stable"
+    ONE_WAY = "one-way+stable"
+
+    @property
+    def port(self):
+        return 6001 if self in (self.STABLE, self.ONE_WAY) else 7001
+
+    def prepare(self, server, peer, stranger, public, other):
+        # Only change this disposable namespace. No router discovery.
+        if self != self.OFF:
+            run("nft insert rule ip lab filter_in ip daddr 10.0.1.2 udp dport 4000 accept")
+            stranger.sendto(b"inbound", (public, 6001))
+            check(receive(server)[0] == b"inbound", "inbound forwarding")
+        if self == self.INBOUND:
+            # Conntrack cannot express two different source mappings for
+            # the same internal flow. Forward the peer's inbound traffic
+            # statelessly, leaving outbound source translation untouched.
+            # The rewritten source must also pass reverse path filtering.
+            run(f"ip route add {other}/32 dev lan2")
+            run(f"nft insert rule ip lab ingress iifname lan2 ip saddr 10.0.2.2 "
+                f"udp sport 4000 ip daddr {public} udp dport 6001 notrack "
+                f"ip saddr set {other} udp sport set 6002 "
+                "ip daddr set 10.0.1.2 udp dport set 4000 accept")
+        if self.port == 6001:
+            run(f"nft insert rule ip lab outbound ip saddr 10.0.1.2 udp sport 4000 snat to {public}:6001")
+        # Observe both peer tuples before passing the sockets to Shaman.
+        server.sendto(b"map", (other, 6002))
+        check(receive(peer) == (b"map", (public, self.port)), "peer mapping")
+        peer.sendto(b"peer", (public, 6001))
+        expected = (None, None) if self == self.OFF else (b"peer", (other, 6002))
+        check(receive(server) == expected, "peer inbound tuple")
+        if self == self.ONE_WAY:
+            run(f"nft insert rule ip lab ingress iifname lan1 ip daddr {other} udp dport 6002 drop")
 
 
 def scenario(case, mode=Mode.STANDALONE):
-    name, _, lease = case.partition("+")
+    trial = GatewayTrial(case) if "+" in case else None
+    name = "mapping-filter" if trial else case
     router = namespace()
     a, control = host(router, 1)
     reporting = mode in (Mode.REPORT, Mode.REFLECT)
@@ -260,8 +287,8 @@ table ip lab {{
     check((receive(a)[0] is None) == (restricted or name == "expiry"), "filter")
     a.sendto(marker, alternate.getsockname())
     check(receive(alternate)[1] == (public, 7001 if dependent else 6001), "mapping")
-    if lease and lease != "off":
-        simulate_lease(lease, a, stranger, public, restricted)
+    if trial:
+        trial.prepare(a, b, stranger, public, other)
     if name == "rebind":
         # Use a new external port and retire the old port before the next probe.
         run(f"nft insert rule ip lab outbound ip saddr 10.0.1.2 udp sport 4000 snat to {public}:7002")
@@ -279,14 +306,13 @@ table ip lab {{
     if name == "netem":
         run("tc qdisc add dev lan2 root netem delay 10ms loss 10% reorder 50%")
     if mode == Mode.BRIDGE:
-        if dependent:
+        if dependent and not trial:
             # Allocate the destination-specific mapping first. Otherwise a
             # reverse packet can create a conntrack entry using the old port
             # before the first outbound probe, bypassing the SNAT rule.
             a.sendto(b"map", (other, 6002))
-            port = 6001 if lease == "stable" else 7001
-            check(receive(b) == (b"map", (public, port)), "peer mapping")
-        if lease:
+            check(receive(b) == (b"map", (public, 7001)), "peer mapping")
+        if trial:
             # The gateway trial always puts the serving listener behind
             # the changing NAT, including the no-lease control.
             bridge(b, a, (other, 6002), (public, 6001), mtu)
@@ -310,16 +336,23 @@ table ip lab {{
     if name == "rebind":
         check(arrivals and arrivals[0][1] == (public, 7002), "new tuple")
     b.sendto(marker, (public, 6001))
-    back = receive(a)[0] == marker
+    received, origin = receive(a)
+    back = received == marker
+    if trial:
+        check(restricted and dependent, "gateway trials must use the same NAT")
+        if trial != GatewayTrial.OFF:
+            check(back and origin == (other, 6002), f"lease must forward the peer tuple, got {origin}")
+        if trial != GatewayTrial.ONE_WAY:
+            check(arrivals and arrivals[0][1] == (public, trial.port), "lease outbound tuple")
     if name == "hairpin-off":
         check(not arrivals and not back, "hairpin disabled")
     if mtu:
         check(fragmentation_failures() > before, "no router MTU drop")
-    if mtu or name == "one-way":
+    if mtu or name == "one-way" or trial == GatewayTrial.ONE_WAY:
         check(not arrivals and back, "asymmetric delivery")
     usable = any(source == (public, 6001) for _, source, _ in arrivals) and back
     expected = name in ("independent", "filter", "hairpin-on", "expiry", "netem")
-    check(usable == (expected or case == "mapping-filter+stable"), "same tuples")
+    check(usable == (expected or trial == GatewayTrial.STABLE), "same tuples")
     # Verify progress on the TCP stream opened before the impairment.
     control.sendall(b"control")
     check(channel.recv(7, socket.MSG_WAITALL) == b"control", "request")
@@ -330,9 +363,8 @@ table ip lab {{
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--port-mapping"]:
-        for case in ("mapping-filter+off", "mapping-filter+inbound", "mapping-filter+stable",
-                     "one-way+stable"):
-            scenario(case)
+        for trial in GatewayTrial:
+            scenario(trial.value)
         sys.exit()
     if len(sys.argv) == 3:
         scenario(sys.argv[2], Mode(sys.argv[1]))
