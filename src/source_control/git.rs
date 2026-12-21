@@ -162,15 +162,14 @@ impl ValidatedRoots {
                 self.entries.retain(|_, known| known.common.is_dir());
                 self.last_gone_prune = Some(now);
             }
-            if self.entries.len() >= MAX_VALIDATED_ROOTS {
-                if let Some(oldest) = self
+            if self.entries.len() >= MAX_VALIDATED_ROOTS
+                && let Some(oldest) = self
                     .entries
                     .iter()
                     .min_by_key(|(_, known)| known.last_used)
                     .map(|(checkout_id, _)| checkout_id.clone())
-                {
-                    self.entries.remove(&oldest);
-                }
+            {
+                self.entries.remove(&oldest);
             }
         }
         self.next_use += 1;

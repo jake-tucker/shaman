@@ -85,15 +85,15 @@ impl PackedCache {
         id_length: usize,
         branches: Arc<HashMap<String, String>>,
     ) {
-        if !self.entries.contains_key(&common) && self.entries.len() >= MAX_PACKED_REFS_CACHES {
-            if let Some(oldest) = self
+        if !self.entries.contains_key(&common)
+            && self.entries.len() >= MAX_PACKED_REFS_CACHES
+            && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(path, _)| path.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        {
+            self.entries.remove(&oldest);
         }
         self.next_use += 1;
         self.entries.insert(

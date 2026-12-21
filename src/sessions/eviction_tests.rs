@@ -2163,7 +2163,8 @@ fn prompt_hashes_cover_every_identity_field_and_match_same_references() {
     assert_eq!(PromptPayloadHash::from(&metadata_only), base_hash);
 
     // Mutating each individual identity field changes the hash.
-    let mutations: [(&str, fn(&mut InitialPrompt)); 10] = [
+    type PromptMutation = (&'static str, fn(&mut InitialPrompt));
+    let mutations: [PromptMutation; 10] = [
         ("text", |p| p.text.push('!')),
         ("ref span", |p| p.references[0].span.end += 1),
         ("ref url", |p| p.references[0].target.url.push('2')),
@@ -2715,34 +2716,35 @@ async fn delete_clears_auxiliary_per_session_maps() {
 
     store.delete(session_id).unwrap();
 
-    let state = store.state.lock().unwrap();
-    for id in [session_id, child_id] {
-        assert!(
-            !state.title_renames.contains_key(&id),
-            "delete must clear title_renames for {id}"
-        );
-        assert!(
-            !state.forge_pins.contains_key(&id),
-            "delete must clear forge_pins for {id}"
-        );
-        assert!(
-            !state.remote_notices.contains_key(&id),
-            "delete must clear remote_notices for {id}"
-        );
-        assert!(
-            !state.resumable_preparations.contains(&id),
-            "delete must clear resumable_preparations for {id}"
-        );
-        assert!(
-            !state.continuations_awaited.contains(&id),
-            "delete must clear continuations_awaited for {id}"
-        );
-        assert!(
-            !state.actors_owing_work.contains(&id),
-            "delete must clear actors_owing_work for {id}"
-        );
+    {
+        let state = store.state.lock().unwrap();
+        for id in [session_id, child_id] {
+            assert!(
+                !state.title_renames.contains_key(&id),
+                "delete must clear title_renames for {id}"
+            );
+            assert!(
+                !state.forge_pins.contains_key(&id),
+                "delete must clear forge_pins for {id}"
+            );
+            assert!(
+                !state.remote_notices.contains_key(&id),
+                "delete must clear remote_notices for {id}"
+            );
+            assert!(
+                !state.resumable_preparations.contains(&id),
+                "delete must clear resumable_preparations for {id}"
+            );
+            assert!(
+                !state.continuations_awaited.contains(&id),
+                "delete must clear continuations_awaited for {id}"
+            );
+            assert!(
+                !state.actors_owing_work.contains(&id),
+                "delete must clear actors_owing_work for {id}"
+            );
+        }
     }
-    drop(state);
     writer.shutdown().await.unwrap();
 }
 
