@@ -1129,6 +1129,9 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             },
         ));
         if let Some(prepared) = details.prepared {
+            for line in state.model.verification_lines(details.name) {
+                lines.extend(wrapped_lines(&line, content_width, theme.text.primary));
+            }
             let review = shaman_client_model::paired_peers::PairingPreparationReview::of(
                 prepared,
                 details.name,
@@ -1762,6 +1765,9 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
 
 /// What Configure Remote's keys say, the option to pair back having them or not.
 fn pair_back_keys(details: &ConnectDetails<'_>, option: &PairBackOption) -> String {
+    if details.prepared.is_none() {
+        return "Enter verify again · Esc cancel".into();
+    }
     if !details.pair_back_focused {
         return "↑↓ move · Shift+↑↓ reorder · Tab field · Enter pair · Esc cancel".to_owned();
     }

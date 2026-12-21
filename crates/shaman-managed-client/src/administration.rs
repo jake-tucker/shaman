@@ -359,6 +359,25 @@ impl Administration {
         .await
     }
 
+    pub async fn verify_invite(
+        &self,
+        request: PrepareInviteRequest,
+    ) -> Result<shaman_protocol::InviteVerification> {
+        self.post(
+            &["pairing", "invites", "verify"],
+            &request,
+            "Verify machine",
+        )
+        .await
+    }
+    pub async fn release_invite(&self, reference: uuid::Uuid) -> Result<bool> {
+        self.post(
+            &["pairing", "invites", "release"],
+            &reference,
+            "Cancel review",
+        )
+        .await
+    }
     pub async fn prepare_invite(&self, request: PrepareInviteRequest) -> Result<PreparedInvite> {
         self.post(
             &["pairing", "invites", "prepare"],
@@ -368,6 +387,18 @@ impl Administration {
         .await
     }
 
+    pub async fn redeem_review(
+        &self,
+        reference: uuid::Uuid,
+        request: RedeemInviteRequest,
+    ) -> Result<Remote> {
+        self.post(
+            &["pairing", "invites", "confirm"],
+            &(reference, request),
+            "Confirm invite review",
+        )
+        .await
+    }
     pub async fn redeem_invite(&self, request: RedeemInviteRequest) -> Result<Remote> {
         self.post(
             &["pairing", "remotes"],

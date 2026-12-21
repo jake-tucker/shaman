@@ -1594,6 +1594,40 @@ impl<C: Client> Runtime<C> {
                     let _ = arrivals.send(Arrival::Answer(RuntimeEvent::RelayEntries(answer)));
                 });
             }
+            RuntimeRequest::VerifyInvite(ask) => {
+                let commands = self.managed.attached_administration(self.server_run);
+                let arrivals = self.arrivals.clone();
+                tokio::spawn(async move {
+                    use shaman_client_model::invite::{
+                        ReviewLease, VerificationAnswer as Answer, Verified,
+                    };
+                    struct Lease {
+                        _release: tokio::sync::oneshot::Sender<()>,
+                    }
+                    impl ReviewLease for Lease {}
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let id = ask.id;
+                    let result = commands
+                        .verify_invite(ask.prepare)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let reference = result.as_ref().ok().map(|v| v.reference);
+                    let result = result.map(|review| Verified {
+                        review,
+                        lease: std::sync::Arc::new(Lease { _release: tx }),
+                    });
+                    let send = |answer| {
+                        arrivals.send(Arrival::Answer(RuntimeEvent::InviteVerification(answer)))
+                    };
+                    let _ = send(Answer::Prepared(id, Box::new(result)));
+                    if let Some(reference) = reference {
+                        tokio::select! {
+                        _=rx=>{let _=commands.release_invite(reference).await;}
+                        _=tokio::time::sleep(std::time::Duration::from_secs(shaman_protocol::INVITE_REVIEW_SECONDS))=>{let _=send(Answer::Expired(id));}
+                        }
+                    }
+                });
+            }
             RuntimeRequest::Identity(ask) => crate::spawn::identity::spawn(
                 self.managed.attached_administration(self.server_run),
                 ask,

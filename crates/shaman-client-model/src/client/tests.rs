@@ -2427,3 +2427,62 @@ fn private_pair_argument_in_a_restricted_composer_leaves_the_other_client_and_dr
     assert!(second.invite_review().is_none());
     assert!(second.drafts().text(&restricted).is_empty());
 }
+
+#[test]
+fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_reviews() {
+    use crate::invite::{ReviewLease, VerificationAnswer as Answer, Verified};
+    use shaman_protocol::{
+        InviteVerification, PeerGrantPreset, PrepareInviteRequest, PreparedInvite,
+    };
+    struct Lease;
+    impl ReviewLease for Lease {}
+    let mut client = model();
+    let mut other = model();
+    let request = || PrepareInviteRequest {
+        invite: "private".into(),
+        ways: vec![],
+    };
+    let reply = |id| {
+        Answer::Prepared(
+            id,
+            Box::new(Ok(Verified {
+                lease: std::sync::Arc::new(Lease),
+                review: InviteVerification {
+                    reference: uuid::Uuid::new_v4(),
+                    replaces_offer: false,
+                    previous: vec![],
+                    terms: PreparedInvite {
+                        hostname: "studio".into(),
+                        fingerprint: "issuer".into(),
+                        grant: PeerGrantPreset::Operate.grant().into(),
+                        serving_share: None,
+                        supports_network_sharing_review: false,
+                        retained_identity: false,
+                        existing_local_share: None,
+                        initial_local_share: false,
+                    },
+                },
+            })),
+        )
+    };
+    let abandoned = client.verify_request(request(), "issuer".into()).id;
+    client.close_invite();
+    let id = client.verify_request(request(), "issuer".into()).id;
+    assert!(other.receive_verification(reply(id)).is_none());
+    assert!(client.receive_verification(reply(abandoned)).is_none());
+    assert!(client.receive_verification(reply(id)).unwrap().is_ok());
+    assert!(
+        client
+            .receive_verification(Answer::Expired(abandoned))
+            .is_none()
+    );
+    client.observe_review(&[crate::fixtures::paired("studio", "namesake")]);
+    assert!(client.verified_invite().is_some());
+    client.observe_review(&[crate::fixtures::paired("different", "issuer")]);
+    assert!(client.verified_invite().is_none());
+    let id = client.verify_request(request(), "issuer".into()).id;
+    client.receive_verification(reply(id));
+    client.receive_verification(Answer::Expired(id));
+    assert!(client.verified_invite().is_none());
+    assert!(client.receive_verification(reply(id)).is_none());
+}

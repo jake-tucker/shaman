@@ -2899,6 +2899,18 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.review_raw(&crate::invite::example());
         w.present_invite();
     }),
+    ("invite-verifying", |w| {
+        invite_verification(w, InvitePose::Checking)
+    }),
+    ("invite-verified", |w| {
+        invite_verification(w, InvitePose::Verified)
+    }),
+    ("invite-replacement", |w| {
+        invite_verification(w, InvitePose::Replacement)
+    }),
+    ("invite-refused", |w| {
+        invite_verification(w, InvitePose::Refused)
+    }),
     ("invite-error", |w| {
         working(w, Platform::Windows);
         w.model.review_raw("shaman-v2-ABCD");
@@ -8839,5 +8851,56 @@ fn pose_serving(w: &mut Window, listener: Option<shaman_protocol::ListenerState>
         if starting {
             let _ = w.model.confirm_identity_step();
         }
+    }
+}
+
+enum InvitePose {
+    Checking,
+    Verified,
+    Replacement,
+    Refused,
+}
+fn invite_verification(w: &mut Window, result: InvitePose) {
+    use shaman_client_model::invite::{ReviewLease, VerificationAnswer, Verified};
+    struct Scene;
+    impl ReviewLease for Scene {}
+    working(w, Platform::Windows);
+    w.model.review_raw(&crate::invite::example());
+    w.present_invite();
+    let ask = w.model.verify_draft().unwrap();
+    if !matches!(result, InvitePose::Checking) {
+        let replacement = matches!(result, InvitePose::Replacement);
+        let mut previous = vec![];
+        let mut grant = shaman_protocol::PeerGrantPreset::Operate.grant();
+        if replacement {
+            let mut old = fixtures::granting("studio", grant);
+            old.fingerprint = "42".repeat(32);
+            previous.push(old);
+            grant = shaman_protocol::PeerGrant::new([], shaman_protocol::PostureCeiling::Ask);
+        }
+        let answer = if !matches!(result, InvitePose::Refused) {
+            Ok(Verified {
+                review: shaman_protocol::InviteVerification {
+                    reference: uuid::Uuid::nil(),
+                    previous,
+                    replaces_offer: replacement,
+                    terms: shaman_protocol::PreparedInvite {
+                        hostname: "studio".into(),
+                        fingerprint: "42".repeat(32),
+                        grant: grant.into(),
+                        serving_share: Some(false),
+                        supports_network_sharing_review: true,
+                        retained_identity: replacement,
+                        existing_local_share: replacement.then_some(false),
+                        initial_local_share: !replacement,
+                    },
+                },
+                lease: std::sync::Arc::new(Scene),
+            })
+        } else {
+            Err("The machine does not match this invite.".into())
+        };
+        w.model
+            .receive_verification(VerificationAnswer::Prepared(ask.id, Box::new(answer)));
     }
 }

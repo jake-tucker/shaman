@@ -78,6 +78,14 @@ use crate::protocol::{
 /// The file under its directory a redeemer keeps its Remotes' records in.
 pub const REMOTES_FILE: &str = "remotes.json";
 
+struct PrivateReview {
+    epoch: u64,
+    request: PrepareInviteRequest,
+    verified: shaman_protocol::InviteVerification,
+    offers: Vec<StoredMadeOffer>,
+    expires: tokio::time::Instant,
+}
+
 /// Converts a verified post-quantum [`CanonicalIdentity`] into saved offline
 /// display details (ADR-0115).
 fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails {
@@ -545,6 +553,7 @@ pub struct Redeemer {
     /// Moves on each time every Remote is forgotten, as a Server giving up
     /// its identity key forgets them: a redemption begun before then, under
     /// the key given up, keeps nothing of what it made.
+    reviews: Arc<StdMutex<HashMap<Uuid, PrivateReview>>>,
     identity_epoch: Arc<AtomicU64>,
     /// Moves on with each meaningful network change (interface switch, VPN,
     /// wake, path transition) so stale callbacks and superseded update streams
@@ -713,6 +722,7 @@ impl Redeemer {
             status_seq: Arc::default(),
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
+            reviews: Arc::default(),
             identity_epoch: Arc::default(),
             network_generation: Arc::default(),
             network_change: Arc::default(),
@@ -4088,6 +4098,71 @@ impl Redeemer {
             "Remote was removed from this machine",
         )
     }
+    /// Retain only a private, short-lived snapshot. No reservation is made
+    /// here or on the issuer. Different callers get independent references.
+    pub async fn verify_invite(
+        &self,
+        request: PrepareInviteRequest,
+    ) -> Result<shaman_protocol::InviteVerification, PairingFailure> {
+        let pin = parse_invite(&request.invite)?.server_pin;
+        let snapshot = || {
+            let records = self
+                .committed_remotes()
+                .into_iter()
+                .filter(|r| r.fingerprint == pin.to_hex())
+                .collect::<Vec<_>>();
+            (self.identity_epoch(), records, self.offers_made_to(pin))
+        };
+        let (epoch, previous, offers) = snapshot();
+        let terms = self.prepare_invite(request.clone()).await?;
+        let (current, records, now_offers) = snapshot();
+        if epoch != current || previous != records || offers != now_offers {
+            return Err(Self::changed_remote());
+        }
+        let reference = Uuid::new_v4();
+        let verified = shaman_protocol::InviteVerification {
+            reference,
+            terms,
+            previous,
+            replaces_offer: offers.iter().any(|o| !o.withdrawn),
+        };
+        {
+            let mut reviews = self.reviews.lock().unwrap();
+            if reviews.len() >= 128 {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    "Close another invite review and try again.",
+                ));
+            }
+            reviews.insert(
+                reference,
+                PrivateReview {
+                    epoch,
+                    request,
+                    verified: verified.clone(),
+                    offers,
+                    expires: tokio::time::Instant::now()
+                        + std::time::Duration::from_secs(shaman_protocol::INVITE_REVIEW_SECONDS),
+                },
+            );
+        }
+        let weak = Arc::downgrade(&self.reviews);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                shaman_protocol::INVITE_REVIEW_SECONDS,
+            ))
+            .await;
+            if let Some(reviews) = weak.upgrade() {
+                reviews.lock().unwrap().remove(&reference);
+            }
+        });
+        Ok(verified)
+    }
+
+    pub fn release_invite(&self, reference: Uuid) -> bool {
+        self.reviews.lock().unwrap().remove(&reference).is_some()
+    }
+
     /// Runs authenticated `EnrollmentPhase::Prepare` against the Serving Server
     /// without spending the invite or modifying local pairing records, so the
     /// user can review actual proposed access and both sharing choices before
@@ -4186,6 +4261,33 @@ impl Redeemer {
         })
     }
 
+    /// Consume a review exactly once, including on a stale or refused request.
+    pub async fn redeem_review(
+        &self,
+        reference: Uuid,
+        request: RedeemInviteRequest,
+    ) -> Result<Remote, PairingFailure> {
+        let review = self
+            .reviews
+            .lock()
+            .unwrap()
+            .remove(&reference)
+            .ok_or_else(Self::changed_remote)?;
+        if review.request.invite != request.invite
+            || review.request.ways != request.ways
+            || review.expires <= tokio::time::Instant::now()
+            || !review.verified.previous.is_empty()
+        {
+            return Err(Self::changed_remote());
+        }
+        let invite = parse_invite(&request.invite)?;
+        let remote = self
+            .redeem_checked(invite, request, Redemption::default(), Some(review))
+            .await?;
+        self.hooked(|hooks| hooks.redeemed(self, &remote));
+        Ok(remote)
+    }
+
     pub async fn redeem_invite(
         &self,
         request: RedeemInviteRequest,
@@ -4217,6 +4319,15 @@ impl Redeemer {
         request: RedeemInviteRequest,
         redemption: Redemption,
     ) -> std::result::Result<Remote, PairingFailure> {
+        self.redeem_checked(invite, request, redemption, None).await
+    }
+    async fn redeem_checked(
+        &self,
+        invite: ParsedInvite,
+        request: RedeemInviteRequest,
+        redemption: Redemption,
+        review: Option<PrivateReview>,
+    ) -> Result<Remote, PairingFailure> {
         let policy = self.timings.direct_address_policy;
         let offered = policy.sanitize_ways(&invite.ways);
         if offered.is_empty() {
@@ -4329,6 +4440,23 @@ impl Redeemer {
             made_offer.reviewed = false;
         }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
+        if let Some(review) = review {
+            let terms = review.verified.terms;
+            if review.expires <= tokio::time::Instant::now()
+                || review.epoch != epoch
+                || epoch != self.identity_epoch()
+                || self.holds_remote_of(invite.server_pin)
+                || self.offers_made_to(invite.server_pin) != review.offers
+                || terms.grant.grant() != grant
+                || terms.supports_network_sharing_review != supports_review
+                || terms.serving_share
+                    != supports_review.then_some(enrolled.serving_share).flatten()
+                || terms.retained_identity
+                    != (existing_sharing.is_some() || enrolled.server_retained_identity)
+            {
+                return Err(Self::changed_remote());
+            }
+        }
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
@@ -8432,6 +8560,32 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn invite_verification_falls_back_after_wrong_proof_and_never_commits() {
+        let data = tempfile::tempdir().unwrap();
+        let server = IdentityMaterial::fresh();
+        let other = IdentityMaterial::fresh();
+        let redeemer = redeemer(&data);
+        let wrong = standing_in(&other, Commit::Refused).await;
+        assert!(
+            redeemer
+                .prepare_parsed_invite(invited(&server, wrong), vec![])
+                .await
+                .is_err()
+        );
+        let wrong = standing_in(&other, Commit::Refused).await;
+        let right = standing_in(&server, Commit::Refused).await;
+        let mut invite = invited(&server, wrong);
+        invite.ways.push(right);
+        invite.staged_ways.clear();
+        let answer = redeemer
+            .prepare_parsed_invite(invite, vec![])
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(answer.fingerprint, server.fingerprint().to_hex());
+        assert!(redeemer.list_remotes().is_empty());
     }
 
     #[tokio::test]

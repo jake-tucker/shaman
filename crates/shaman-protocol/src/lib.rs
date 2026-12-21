@@ -3817,6 +3817,17 @@ pub struct PreparedInvite {
     pub initial_local_share: bool,
 }
 
+/// Loopback only. The reference is private to the caller of verify.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct InviteVerification {
+    pub reference: Uuid,
+    pub terms: PreparedInvite,
+    pub previous: Vec<Remote>,
+    pub replaces_offer: bool,
+}
+
+pub const INVITE_REVIEW_SECONDS: u64 = 120;
+
 /// The connecting user's choices when redeeming an Invite. `ways` must be the
 /// Invite's offered ways in the priority order to dial; an empty list keeps
 /// the offered order. `name` defaults to the Serving machine's hostname when

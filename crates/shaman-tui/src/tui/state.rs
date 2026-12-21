@@ -2661,7 +2661,29 @@ impl TuiState {
 
     /// Applies an event of the catalog the Outlook is turned toward, or of
     /// the Client's own Server's lifecycle, heard from `origin`.
+    fn invalidate_changed_ways(&mut self) {
+        if let Some(ways) = self.model.reviewed_ways()
+            && self
+                .connect_overlay
+                .details()
+                .is_some_and(|draft| draft.ways != ways)
+        {
+            self.model.leave_verification();
+            self.connect_overlay
+                .expire_review("The order changed. Verify the machine again.".into());
+        }
+    }
     fn apply_managed_event(&mut self, event: ManagedEvent, applied: &Applied) {
+        if self.model.verification_open()
+            && self.model.verified_invite().is_none()
+            && self
+                .connect_overlay
+                .details()
+                .is_some_and(|draft| draft.prepared.is_some())
+        {
+            self.connect_overlay
+                .expire_review("This pairing changed. Verify the machine again.".into());
+        }
         // Every change the session-catalog stream reports leaves the Sidebar
         // asking the server for its listing again. What the change says is
         // taken in place below, so the frame is right before the answer lands;
@@ -12287,6 +12309,11 @@ impl Application {
                 Ok(ApplicationTransition::BeginPairing(machines))
             }
             SemanticCommandId::ConnectConfirm => {
+                if self.state.connect_overlay.details().is_some()
+                    && let Some((request, prepare)) = self.state.connect_overlay.retry_prepare()
+                {
+                    return Ok(ApplicationTransition::PrepareInvite { request, prepare });
+                }
                 if let Some((id, name, network_sharing)) = self.state.connect_overlay.accept_offer()
                 {
                     return Ok(ApplicationTransition::AnswerOffer {
@@ -12415,6 +12442,7 @@ impl Application {
                     self.state.model.move_invite_way(None, -1);
                 } else {
                     self.state.connect_overlay.move_way_up();
+                    self.state.invalidate_changed_ways();
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -12423,6 +12451,7 @@ impl Application {
                     self.state.model.move_invite_way(None, 1);
                 } else {
                     self.state.connect_overlay.move_way_down();
+                    self.state.invalidate_changed_ways();
                 }
                 Ok(ApplicationTransition::Continue)
             }

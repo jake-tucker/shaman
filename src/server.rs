@@ -4498,6 +4498,56 @@ async fn prepare_invite(State(state): State<AppState>, request: Request) -> Resp
     }
 }
 
+async fn verify_invite(State(state): State<AppState>, request: Request) -> Response {
+    state
+        .invite_requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let request = match decode_session_command::<crate::protocol::PrepareInviteRequest>(
+        &state,
+        request,
+        "Verify machine",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match state.serving.redeemer().verify_invite(request).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => own_pairing_error_response(&state, e),
+    }
+}
+async fn release_invite(State(state): State<AppState>, request: Request) -> Response {
+    let reference =
+        match decode_session_command::<Uuid>(&state, request, "Cancel invite review").await {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    Json(state.serving.redeemer().release_invite(reference)).into_response()
+}
+
+async fn redeem_review(State(state): State<AppState>, request: Request) -> Response {
+    let (reference, request) = match decode_session_command::<(Uuid, RedeemInviteRequest)>(
+        &state,
+        request,
+        "Confirm invite review",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match state
+        .serving
+        .redeemer()
+        .redeem_review(reference, request)
+        .await
+    {
+        Ok(remote) => Json(remote).into_response(),
+        Err(e) => own_pairing_error_response(&state, e),
+    }
+}
+
 async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
     state
         .invite_requests
@@ -5318,6 +5368,9 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .delete("/v1/pairing/invites/{serial}", end_invite)
         .post("/v1/pairing/invites/preview", preview_invite)
         .post("/v1/pairing/invites/prepare", prepare_invite)
+        .post("/v1/pairing/invites/verify", verify_invite)
+        .post("/v1/pairing/invites/confirm", redeem_review)
+        .post("/v1/pairing/invites/release", release_invite)
         .get("/v1/pairing/remotes", list_remotes)
         .post("/v1/pairing/remotes", redeem_invite)
         .post("/v1/pairing/remotes/{name}/health", probe_remote)

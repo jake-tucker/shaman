@@ -85,6 +85,7 @@ impl ClientModel {
         }
         if self.access_reading.hear(event) {
             self.identity_step = Default::default();
+            self.close_invite();
             self.remotes.forget_own_fingerprint();
             self.peers_heard = false;
             self.identity_standing = None;
@@ -98,6 +99,7 @@ impl ClientModel {
         // Outlook is turned to, and what they changed is the Client's to
         // carry out.
         if let ManagedEvent::Remotes(remotes) = event {
+            self.observe_review(remotes);
             return self.hear_remotes(remotes.clone(), now);
         }
         // Its Peers are the Client's own Server's too, and change nothing here

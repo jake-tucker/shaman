@@ -1,10 +1,17 @@
-//! The private, offline review. Rune owns only the focused field and selection.
+//! Private invitation preview and verified access. Rune owns only the focused field and selection.
 use crate::window::Window;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, Kit, TextInput};
 use shaman_client_model::{commands::SemanticCommandId as Command, invite::Review};
 
 impl Window {
+    pub(crate) fn verify_machine(&mut self) {
+        if let Some(ask) = self.model.verify_draft() {
+            self.reply(vec![crate::run::Ask::Runtime(
+                shaman_client_runtime::RuntimeRequest::VerifyInvite(ask),
+            )]);
+        }
+    }
     pub(crate) fn present_invite(&mut self) {
         self.composer_completion.dismiss_active();
         self.show_draft();
@@ -25,6 +32,18 @@ impl Window {
                 tx.focus_when_shown("invite-retry", true);
             }
             Command::ConnectClose => self.close_invite(),
+            Command::ConnectConfirm if self.model.verification_open() => {
+                self.model.leave_verification()
+            }
+            Command::ConnectConfirm if self.model.invite_name_error().is_none() => {
+                if self.model.needs_first_use_identity() {
+                    self.start_identity(
+                        shaman_client_model::identity_step::IdentityUse::PrepareInvite,
+                    )
+                } else {
+                    self.verify_machine()
+                }
+            }
             Command::ConnectCopyFingerprint => {
                 if let Some(Review::Ready { preview, .. }) = self.model.invite_review() {
                     self.services
@@ -51,6 +70,16 @@ fn action(kit: &Kit, label: &'static str, command: Command, index: usize) -> El 
 pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let Some(review) = w.model.invite_review() else {
         return;
+    };
+    if w.model.identity_step.is_open() {
+        crate::settings::identity::confirmation_view(w, kit, layer);
+        return;
+    }
+    let verified = w.model.verification_open();
+    let title = if verified {
+        "Review offered access"
+    } else {
+        "Review invite offline"
     };
     let c = &kit.c;
     let line = |key: String, value: String| {
@@ -102,6 +131,37 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     }),
             );
         }
+        Review::Ready { preview, name, .. } if verified => {
+            for (i, value) in w.model.verification_lines(name).into_iter().enumerate() {
+                body = body.child(line(format!("invite-access-{i}"), value));
+            }
+            body = body.child(action(
+                kit,
+                "Copy fingerprint",
+                Command::ConnectCopyFingerprint,
+                0,
+            ));
+            for (i, way) in preview.ways.iter().enumerate() {
+                body = body.child(line(
+                    format!("invite-way-{i}"),
+                    w.model
+                        .invite_way(way, w.platform == crate::platform::Platform::Windows, None)
+                        .to_string(),
+                ));
+            }
+            if let Some(verified) = w.model.verified_invite() {
+                let review = shaman_client_model::paired_peers::PairingPreparationReview::of(
+                    &verified.review.terms,
+                    name,
+                );
+                body = body
+                    .child(line("invite-sharing".into(), review.other_sharing_line))
+                    .child(line(
+                        "invite-cancel-note".into(),
+                        review.cancellation_note.into(),
+                    ));
+            }
+        }
         Review::Ready { preview, .. } => {
             body = body
                 .child(
@@ -119,6 +179,9 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     Command::ConnectCopyFingerprint,
                     0,
                 ));
+            if w.model.invite_name_error().is_none() {
+                body = body.child(action(kit, "Verify machine", Command::ConnectConfirm, 0));
+            }
             for (i, value) in w.model.review_lines().into_iter().enumerate() {
                 body = body.child(line(format!("invite-detail-{i}"), value));
             }
@@ -206,15 +269,26 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .fill(c.layer_01)
         .border(1., c.border_base)
         .child(
-            text("Review invite offline")
+            text(title)
                 .key("invite-title")
                 .role("heading")
-                .label("Review invite offline")
+                .label(title)
                 .font(kit.ty.body_medium)
                 .color(c.text_base),
         )
-        .child(body)
-        .child(action(kit, "Close", Command::ConnectClose, 0))
+        .child(body);
+    let panel = if verified {
+        panel.child(action(kit, "Back", Command::ConnectConfirm, 0))
+    } else {
+        panel
+    };
+    let panel = panel
+        .child(action(
+            kit,
+            if verified { "Cancel" } else { "Close" },
+            Command::ConnectClose,
+            0,
+        ))
         .modal_tx(true, |w: &mut Window, tx: &mut Tx| {
             w.invite_action(Command::ConnectClose, 0, tx)
         })

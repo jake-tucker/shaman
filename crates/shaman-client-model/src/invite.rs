@@ -121,9 +121,11 @@ impl ClientModel {
         self.invite_review.as_ref()
     }
     pub fn open_invite_entry(&mut self) {
+        self.close_invite();
         self.invite_review = Some(Review::Entry);
     }
     pub fn close_invite(&mut self) {
+        self.verification = None;
         self.invite_review = None;
     }
     pub fn take_invite_for_verification(&mut self) -> Option<(InviteText, InvitePreview, String)> {
@@ -216,6 +218,7 @@ impl ClientModel {
         mut preview: InvitePreview,
         listing: &[shaman_protocol::Remote],
     ) {
+        self.close_invite();
         let listed: Vec<_> = listing
             .iter()
             .map(|r| ListedRemote {
@@ -350,6 +353,7 @@ impl ClientModel {
         conflict.then_some("A different machine uses this name. Choose another name.")
     }
     pub fn review_raw(&mut self, raw: &str) {
+        self.close_invite();
         match decode(raw) {
             Ok(p) => self.review_preview(InviteText(raw.trim().to_owned()), p),
             Err(error) => self.invite_review = Some(Review::Error(error)),
@@ -362,6 +366,7 @@ impl ClientModel {
             return false;
         };
         if input.len() > MAX_INVITE_ENCODED_BYTES {
+            self.close_invite();
             self.invite_review = Some(Review::Error(TOO_LONG))
         } else {
             self.review_raw(raw)
@@ -376,6 +381,7 @@ impl ClientModel {
         {
             if written.len().saturating_add(text.len()) > MAX_INVITE_ENCODED_BYTES {
                 self.drafts_mut().draft_mut(key).clear_private();
+                self.close_invite();
                 self.invite_review = Some(Review::Error(TOO_LONG));
                 return true;
             }
@@ -397,6 +403,9 @@ impl ClientModel {
         true
     }
 }
+
+mod verification;
+pub use verification::*;
 
 #[cfg(test)]
 mod tests {

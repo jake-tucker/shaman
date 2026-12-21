@@ -924,8 +924,37 @@ impl ConnectOverlay {
         Some((request, prepare))
     }
 
-    /// Lands the authenticated `Prepare` answer into the post-preparation
-    /// review and confirmation screen (#1274, #1292).
+    /// Retry after refusal, expiry or an edit to the reviewed ways.
+    pub(super) fn retry_prepare(
+        &mut self,
+    ) -> Option<(ConnectRequest, crate::protocol::PrepareInviteRequest)> {
+        let draft = match &self.state {
+            ConnectOverlayState::Details(draft) if draft.prepared.is_none() => draft,
+            ConnectOverlayState::Redeeming { draft, .. } => draft,
+            _ => return None,
+        };
+        let mut preview = shaman_client_model::invite::decode(&draft.invite.0).ok()?;
+        preview.ways = draft.ways.clone();
+        preview.reaches_here = draft.pair_back.reaches_here();
+        self.begin_prepare(Some((draft.invite.clone(), preview, draft.name.clone())))
+    }
+
+    pub(super) fn preparing(&self) -> Option<(ConnectRequest, String)> {
+        if let ConnectOverlayState::Preparing {
+            request, preview, ..
+        } = &self.state
+        {
+            Some((*request, preview.fingerprint.clone()))
+        } else {
+            None
+        }
+    }
+    pub(super) fn expire_review(&mut self, error: String) {
+        if let ConnectOverlayState::Details(draft) = &mut self.state {
+            draft.prepared = None;
+            draft.error = Some(error);
+        }
+    }
     pub(super) fn show_prepared(
         &mut self,
         request: ConnectRequest,
@@ -1116,6 +1145,7 @@ impl ConnectOverlay {
         let ConnectOverlayState::Details(draft) = &mut self.state else {
             return None;
         };
+        draft.prepared.as_ref()?;
         let name = draft.name.trim().to_owned();
         if name.is_empty() {
             draft.error = Some("Remote name cannot be empty".to_owned());

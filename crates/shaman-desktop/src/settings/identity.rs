@@ -422,7 +422,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
 }
 
 /// Draws the guarded voluntary upgrade confirmation dialog over settings when open.
-pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+pub(crate) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if let Some(phase) = window.model.identity_step.phase() {
         setup_view(phase, kit, layer);
         return;
@@ -532,7 +532,7 @@ impl Window {
         }
     }
 
-    pub(super) fn start_identity(&mut self, resume: IdentityUse) {
+    pub(crate) fn start_identity(&mut self, resume: IdentityUse) {
         if let Some(action) = self.begin_identity(resume) {
             self.advance_identity(action);
         }
@@ -565,7 +565,9 @@ impl Window {
             }
             IdentityStepAction::Completed(done) => {
                 view.notice = Some(done.notice);
-                if let IdentityUse::RelayLogin(address) = &done.resume
+                if done.resume == IdentityUse::PrepareInvite {
+                    self.verify_machine();
+                } else if let IdentityUse::RelayLogin(address) = &done.resume
                     && self.model.access_reading().ready
                     && let Some(operation) = self.model.resume_relay_login(address)
                 {
