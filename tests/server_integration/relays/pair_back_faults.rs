@@ -834,6 +834,190 @@ async fn a_different_grant_pauses_before_commit() {
     }
 }
 
+async fn verified_original(
+    desk: &TestServer,
+    invite: String,
+) -> shaman_client_model::client::ClientModel {
+    use shaman::protocol::{InviteSources, InviteText, ListenerState, Workspace};
+    use shaman_client_model::{
+        client::ClientModel,
+        entrance::ClientEvent,
+        events::ManagedEvent,
+        invite::{ReviewLease, VerificationAnswer, Verified},
+    };
+    struct Lease;
+    impl ReviewLease for Lease {}
+    let admin = desk.client.administration();
+    let mut model = ClientModel::new(Workspace::directory(desk.state.path().to_owned()));
+    // The test servers permit loopback. Give the client a synthetic eligible LAN
+    // address so its normal loopback exclusion stays intact.
+    let address = "192.0.2.1:8443".parse().unwrap();
+    for event in [
+        ManagedEvent::ServingListener(ListenerState::Open { address }, true),
+        ManagedEvent::ServingDirectAddresses(InviteSources {
+            addresses: vec![address],
+            ..Default::default()
+        }),
+        ManagedEvent::Remotes(desk.client.list_remotes().await.unwrap()),
+    ] {
+        let _ = model.apply(ClientEvent::Lifecycle {
+            event: Box::new(event),
+            moment: std::time::Instant::now(),
+        });
+    }
+    let invite = InviteText(invite);
+    let preview = admin.preview_invite(invite.clone()).await.unwrap();
+    model.review_preview(invite, preview);
+    model.set_invite_name("studio");
+    let ask = model.verify_draft().unwrap();
+    let review = admin.verify_invite(ask.prepare).await.unwrap();
+    model.receive_verification(VerificationAnswer::Prepared(
+        ask.id,
+        Box::new(Ok(Verified {
+            review,
+            lease: Arc::new(Lease),
+        })),
+    ));
+    assert!(!model.offer_selected());
+    model
+}
+
+async fn commit_original(
+    desk: &TestServer,
+    model: &mut shaman_client_model::client::ClientModel,
+) -> uuid::Uuid {
+    let Some(shaman_client_model::invite::PairCommand::Confirm(input)) = model.pair_draft() else {
+        panic!("verified choice")
+    };
+    let (verified, request) = *input;
+    let id = verified.review.reference;
+    model.show_pairing_progress();
+    desk.client
+        .administration()
+        .accept_review(id, request)
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn verified_original_creates_only_on_commit_and_replaces_the_offer() {
+    use super::pair_back::records_of;
+    let (studio, desk) = serving_directly("verified-creation").await;
+    let invite = studio.invite(vec![studio.way()]).await;
+    let mut cancelled = verified_original(&desk, invite.clone()).await;
+    cancelled.toggle_offer();
+    assert!(cancelled.offer_selected());
+    let id = cancelled.verified_invite().unwrap().review.reference;
+    cancelled.close_invite();
+    desk.client
+        .administration()
+        .release_invite(id)
+        .await
+        .unwrap();
+    assert_eq!(studio.peer_count().await, 0);
+    let mut previous = None;
+    let mut next = invite;
+    for chosen in [true, true, false] {
+        let mut model = verified_original(&desk, next).await;
+        assert_eq!(
+            model.pair_label(),
+            Some(if previous.is_some() {
+                "Pair again"
+            } else {
+                "Pair"
+            })
+        );
+        if chosen {
+            model.toggle_offer();
+        }
+        assert_eq!(desk.offers().await.made.first().map(|o| o.id), previous);
+        assert_eq!(studio.offers().await.held.first().map(|o| o.id), previous);
+        let id = commit_original(&desk, &mut model).await;
+        let saved = desk
+            .client
+            .administration()
+            .confirmation_status(id)
+            .await
+            .unwrap();
+        assert!(model.finish_pairing(id, Ok(&saved)));
+        assert_eq!(model.outlook(), &shaman::protocol::Outlook::Local);
+        assert_eq!(
+            model
+                .composer_line()
+                .unwrap()
+                .contains("Waiting for an answer"),
+            chosen
+        );
+        assert_eq!(studio.peer_count().await, 1);
+        assert_eq!(desk.peer_count().await, 0);
+        if !chosen {
+            break;
+        }
+        let made = desk.made_offer().await;
+        assert_ne!(Some(made.id), previous);
+        assert_eq!(studio.held_offer().await.id, made.id);
+        for server in [&studio, &desk] {
+            let records = records_of(server);
+            assert!(records.contains(&made.id.to_string()));
+            assert!(!records.contains("shaman-v2-"));
+        }
+        previous = Some(made.id);
+        next = studio.invite(vec![studio.way()]).await;
+    }
+    assert!(desk.offers().await.made.is_empty());
+    assert!(studio.offers().await.held.is_empty());
+    studio.shutdown().await;
+    desk.shutdown().await;
+}
+
+#[tokio::test]
+async fn verified_original_lost_commit_keeps_previous_local_offer_and_reports_uncertainty() {
+    let (studio, desk) = offered_directly("verified-loss").await;
+    let prior = desk.made_offer().await.id;
+    // Verification, confirmation prepare, then the original commit.
+    let route = HoldingRoute::to(studio.serving_address(), 3).await;
+    let invite = studio.invite(vec![Way::Direct(route.address)]).await;
+    let mut model = verified_original(&desk, invite).await;
+    model.toggle_offer();
+    assert!(model.offer_selected());
+    let id = commit_original(&desk, &mut model).await;
+    route.holds_someone().await;
+    timeout(PROGRESS_DEADLINE, async {
+        while studio
+            .offers()
+            .await
+            .held
+            .first()
+            .is_none_or(|o| o.id == prior)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement landed");
+    assert_eq!(desk.made_offer().await.id, prior);
+    route.cut();
+    let error = desk
+        .client
+        .administration()
+        .confirmation_status(id)
+        .await
+        .unwrap_err()
+        .downcast::<shaman::protocol::SessionError>()
+        .unwrap();
+    assert_eq!(error.code, SessionErrorCode::PairingOutcomeUnknown);
+    assert!(model.finish_pairing(id, Err(&error)));
+    assert_eq!(
+        model.composer_line(),
+        Some(shaman_client_model::invite::UNCERTAIN)
+    );
+    assert_eq!(desk.made_offer().await.id, prior);
+    assert_eq!(desk.client.list_remotes().await.unwrap().len(), 1);
+    studio.shutdown().await;
+    desk.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_commit_that_landed_with_its_answer_lost_is_not_replayed() {
     let (workstation, laptop) = offered_directly("commit-lost").await;

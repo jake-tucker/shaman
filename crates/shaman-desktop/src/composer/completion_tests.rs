@@ -1594,8 +1594,22 @@ fn pairing_recovery_distinguishes_unknown_delivery_from_a_failed_save() {
 fn pairing_success_offers_an_explicit_switch_or_done() {
     for platform in Platform::ALL {
         let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
-        crate::testing::pose(&mut rt, "invite-verified");
+        crate::testing::pose(&mut rt, "invite-offer-available");
         let origin = rt.state.model.outlook().clone();
+        let session_key = rt.state.model.draft_in_view();
+        rt.update(|w, _| {
+            let key = w.model.draft_in_view();
+            w.model
+                .drafts_mut()
+                .draft_mut(key)
+                .replace(0..0, "Unsent work");
+            w.show_draft();
+        });
+        rt.frame(0.);
+        let before = draft(&rt);
+        assert!(before.contains("Unsent work"));
+        press(&mut rt, "invite-connect.pair-back.act-0");
+        assert!(rt.state.model.offer_selected());
         rt.update(|w, _| {
             let command = w.model.pair_draft().unwrap();
             w.model.show_pairing_progress();
@@ -1615,7 +1629,10 @@ fn pairing_success_offers_an_explicit_switch_or_done() {
             assert_eq!(control.role, "button");
             assert_eq!(control.label.as_deref(), Some(label));
         }
+        assert!(text_of(&rt, "invite-result-detail-0").contains("Waiting for an answer"));
         press(&mut rt, "invite-connect.close-0");
+        assert_eq!(draft(&rt), before);
+        assert_eq!(rt.state.model.draft_in_view(), session_key);
         assert_eq!(rt.state.model.outlook(), &origin);
         assert!(rt.state.model.invite_review().is_none());
     }
@@ -1625,21 +1642,7 @@ fn verified_offer_starts_unchecked_and_clears_on_setup() {
     use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent};
     for platform in Platform::ALL {
         let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
-        crate::testing::pose(&mut rt, "invite-verified");
-        let _ = rt.state.model.apply(crate::fixtures::settings_event(|s| {
-            s.serving.enabled = true;
-            s.serving.hostnames = vec!["desk.example".into()];
-        }));
-        let _ = rt.state.model.apply(ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::ServingListener(
-                shaman_protocol::ListenerState::Open {
-                    address: "192.0.2.1:8443".parse().unwrap(),
-                },
-                true,
-            )),
-            moment: std::time::Instant::now(),
-        });
-        rt.frame(0.0);
+        crate::testing::pose(&mut rt, "invite-offer-available");
         let key = "invite-connect.pair-back.act-0";
         let control = find(&rt, key).unwrap();
         assert_eq!(control.role, "checkbox");
@@ -1648,16 +1651,16 @@ fn verified_offer_starts_unchecked_and_clears_on_setup() {
         press(&mut rt, key);
         assert!(rt.state.model.offer_selected());
         rt.update(|window, _| {
-            let _ = window.model.apply(crate::fixtures::settings_event(|s| {
-                s.serving.enabled = false
-            }));
+            let _ = window.model.apply(ClientEvent::Lifecycle {
+                event: Box::new(ManagedEvent::ServingListener(
+                    shaman_protocol::ListenerState::Off,
+                    false,
+                )),
+                moment: std::time::Instant::now(),
+            });
         });
-        assert_eq!(
-            rt.state.model.reverse_access(),
-            Some(shaman_client_model::invite::ReverseAccess::ServingOff)
-        );
-        assert!(rt.state.model.offer_selected());
-        rt.frame(0.0);
+        rt.frame(0.);
+        assert!(find(&rt, "invite-offer-changed").is_some());
         assert!(find(&rt, "invite-connect.confirm-0").is_none());
         let setup = find(&rt, "invite-serve.open-0").unwrap();
         assert_eq!(setup.role, "button");
@@ -1668,6 +1671,82 @@ fn verified_offer_starts_unchecked_and_clears_on_setup() {
         assert!(find(&rt, "invite-connect.confirm-0").is_some());
         assert!(!rt.state.model.offer_selected());
         assert!(rt.state.model.verified_invite().is_some());
+    }
+}
+#[test]
+fn wsl_offer_remedy_is_only_available_on_windows() {
+    for platform in Platform::ALL {
+        let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
+        crate::testing::pose(&mut rt, "invite-offer-no-way");
+        let key = "invite-wsl.open-0";
+        if platform == Platform::Windows {
+            let control = element(&rt, key);
+            assert_eq!(control.role, "button");
+            assert_eq!(control.label.as_deref(), Some("Review WSL setup"));
+            press(&mut rt, key);
+            assert!(rt.state.model.wsl().is_open());
+            tap(&mut rt, Key::Escape);
+            assert!(find(&rt, "invite-dialog").is_some());
+        } else {
+            assert!(find(&rt, key).is_none());
+        }
+    }
+}
+#[test]
+fn offer_remedies_return_to_review_and_disconnect_clears_setup() {
+    for platform in Platform::ALL {
+        for (key, label) in [
+            ("invite-settings.row.open-0", "Review listener"),
+            ("invite-relay.open-0", "Review relay login and serving"),
+        ] {
+            let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
+            crate::testing::pose(&mut rt, "invite-offer-no-way");
+            let control = element(&rt, key);
+            assert_eq!(control.role, "button");
+            assert_eq!(control.label.as_deref(), Some(label));
+            press(&mut rt, key);
+            assert!(rt.state.settings.is_open());
+            tap(&mut rt, Key::Escape);
+            assert!(find(&rt, "invite-dialog").is_some());
+            assert!(rt.state.model.verified_invite().is_some());
+            assert!(!rt.state.model.offer_selected());
+            press(&mut rt, key);
+            assert!(rt.state.offer_setup);
+            rt.update(|w, _| w.end_run());
+            assert!(!rt.state.offer_setup);
+            crate::testing::pose(&mut rt, "invite-verified");
+            assert!(find(&rt, "invite-dialog").is_some());
+        }
+    }
+}
+#[test]
+fn offer_scenes_explain_limits_and_separate_the_two_outcomes() {
+    for platform in Platform::ALL {
+        let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
+        crate::testing::pose(&mut rt, "invite-offer-overflow");
+        assert!(text_of(&rt, "invite-no-way").contains("You can still pair one way."));
+        assert!(find(&rt, "invite-relay.open-0").is_none());
+        crate::testing::pose(&mut rt, "invite-offer-changed");
+        assert!(find(&rt, "invite-offer-changed").is_some());
+        crate::testing::pose(&mut rt, "invite-offer-existing");
+        assert!(find(&rt, "invite-connect.pair-back.act-0").is_none());
+        assert!(find(&rt, "invite-offer-terms").is_none());
+        assert!(
+            !rt.state
+                .model
+                .verification_lines("studio")
+                .join(" ")
+                .contains("unchecked")
+        );
+        crate::testing::pose(&mut rt, "invite-offer-waiting");
+        for (key, words) in [
+            ("invite-result", "Paired with studio"),
+            ("invite-result-detail-0", "Waiting for an answer"),
+        ] {
+            let node = element(&rt, key);
+            assert_eq!(node.role, "text");
+            assert!(node.label.unwrap().contains(words));
+        }
     }
 }
 #[test]

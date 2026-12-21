@@ -71,7 +71,6 @@ const LOOPBACK_ONLY: &str = "This machine has no way to offer: its serving liste
 /// What the option's row says of it withheld, where that fits the row.
 const NOT_SERVING: &str = "not serving";
 const NO_WAY_TO_OFFER: &str = "no way to offer";
-const ALREADY_REACHES: &str = "already reaches here";
 
 /// What the option says with the keys on it where the frame has no room for what
 /// its key opens, which the key then does not act on.
@@ -81,10 +80,12 @@ pub(super) const TOO_SMALL: &str =
 /// How the option to pair back stands on Configure Remote.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PairBackOption {
+    Hidden,
     Offerable,
     /// It cannot be chosen: in a word on its row, in full with the keys on it,
     /// and what would put that right, if anything.
     Withheld {
+        can_add: bool,
         brief: &'static str,
         why: String,
         fix: Option<OfferFix>,
@@ -92,24 +93,17 @@ pub(super) enum PairBackOption {
 }
 
 impl PairBackOption {
-    /// How it stands, as `ways` do, for a machine that `reaches_here` already
-    /// or not. Choosing it is refused where it cannot be, so the reader hears
-    /// why before they would be refused.
     pub(super) fn of(
-        reaches_here: bool,
         status: shaman_client_model::invite::ReverseAccess,
         ways: ServeWays<'_>,
     ) -> Self {
-        if reaches_here {
-            return Self::Withheld {
-                brief: ALREADY_REACHES,
-                why: "That machine can reach this one already".to_owned(),
-                fix: None,
-            };
-        }
         use shaman_client_model::invite::ReverseAccess;
+        if status == ReverseAccess::Existing {
+            return Self::Hidden;
+        }
         if status == ReverseAccess::ServingOff {
             return Self::Withheld {
+                can_add: true,
                 brief: NOT_SERVING,
                 why: "This machine is not serving, so it has no way to offer".to_owned(),
                 fix: Some(OfferFix::TurnServingOn),
@@ -117,8 +111,10 @@ impl PairBackOption {
         }
         if status == ReverseAccess::Overflow {
             return Self::Withheld {
+                can_add: false,
                 brief: NO_WAY_TO_OFFER,
-                why: "Too many direct addresses to deliver the offer.".into(),
+                why: "Too many direct addresses to deliver the offer. You can still pair one way."
+                    .into(),
                 fix: None,
             };
         }
@@ -126,9 +122,6 @@ impl PairBackOption {
             return Self::Offerable;
         }
         let held = ways.relays.held_relays();
-        if held.iter().any(|relay| RelayWithheld::of(relay).is_none()) {
-            return Self::Offerable;
-        }
         // The first Relay something can be done at to have it offered.
         let at_a_relay = held.iter().find_map(|relay| {
             let withheld = RelayWithheld::of(relay)?;
@@ -138,6 +131,7 @@ impl PairBackOption {
         });
         match at_a_relay {
             Some((address, withheld, action)) => Self::Withheld {
+                can_add: true,
                 brief: NO_WAY_TO_OFFER,
                 why: format!(
                     "This machine has no way to offer: {address} is {}",
@@ -146,6 +140,7 @@ impl PairBackOption {
                 fix: Some(OfferFix::AtRelay { address, action }),
             },
             None => Self::Withheld {
+                can_add: true,
                 brief: NO_WAY_TO_OFFER,
                 why: match (ways.listener, held.is_empty()) {
                     (ListenerState::Open { .. }, _) => LOOPBACK_ONLY.to_owned(),
@@ -257,7 +252,7 @@ impl<'a> PickerRows<'a> {
 /// The option as chosen on a draft of a Remote.
 #[derive(Clone, Debug, Default)]
 pub(super) struct PairBackChoice {
-    chosen: bool,
+    pub(super) offer: shaman_client_model::invite::OfferChoice,
     /// Whether that machine reaches this one already, by its key.
     reaches_here: bool,
     /// What was last handed back of what was done for it.
@@ -274,7 +269,7 @@ impl PairBackChoice {
     }
 
     pub(super) fn chosen(&self) -> bool {
-        self.chosen
+        self.offer.selected()
     }
 
     pub(super) fn reaches_here(&self) -> bool {
@@ -288,7 +283,7 @@ impl PairBackChoice {
     /// Chooses or leaves it: it can be left however it stands, and `offerable`
     /// bounds choosing it.
     pub(super) fn toggle(&mut self, offerable: bool) {
-        self.chosen = !self.chosen && offerable;
+        self.offer.toggle(offerable);
     }
 
     /// Takes what the Relay list did for it, to say so.

@@ -769,18 +769,65 @@ fn serving_requires_confirmation_and_can_be_stopped_from_the_keyboard() {
 
 #[test]
 fn window_verifies_a_real_invite_without_spending_it() {
-    review_real_invite(false)
+    review_real_invite(ReviewAction::Cancel)
 }
 #[test]
 fn only_pair_commits_and_refreshes_the_other_window() {
-    review_real_invite(true)
+    review_real_invite(ReviewAction::Pair)
 }
-fn review_real_invite(pair: bool) {
+#[test]
+fn offer_setup_separates_serving_consent_from_cancelling_pairing() {
+    review_real_invite(ReviewAction::Serving)
+}
+#[test]
+fn verified_offer_checkbox_commits_only_on_pair() {
+    review_real_invite(ReviewAction::Offer)
+}
+enum ReviewAction {
+    Cancel,
+    Pair,
+    Serving,
+    Offer,
+}
+fn review_real_invite(action: ReviewAction) {
     use shaman_protocol::{IssueInviteRequest, Way};
     let tokio = runtime();
-    let local = tokio.block_on(TestServer::start("review-desk"));
+    let local = if matches!(action, ReviewAction::Offer) {
+        tokio.block_on(TestServer::start_with_provider(
+            (
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+            ),
+            "review-desk",
+            Arc::new(Scripted::default()),
+            true,
+            |_, timings| *timings = timings.clone().with_pair_back_offering_loopback(),
+            None,
+        ))
+    } else {
+        tokio.block_on(TestServer::start("review-desk"))
+    };
     let studio = tokio.block_on(TestServer::start("review-studio"));
-    tokio.block_on(local.enable_serving());
+    if matches!(action, ReviewAction::Serving) {
+        tokio.block_on(async {
+            local
+                .user
+                .mutate_setting(shaman_protocol::SettingMutation::ServingListener {
+                    value: Some(false),
+                })
+                .await
+                .unwrap();
+            local
+                .user
+                .administration()
+                .ensure_identity(Default::default())
+                .await
+                .unwrap();
+        });
+    } else {
+        tokio.block_on(local.enable_serving());
+    }
     let address = tokio.block_on(studio.enable_serving());
     let issued = tokio
         .block_on(
@@ -812,18 +859,99 @@ fn review_real_invite(pair: bool) {
     assert!(second.rt.state.model.invite_review().is_none());
     assert!(window.rt.state.model.verified_invite().is_some());
 
+    if matches!(action, ReviewAction::Serving) {
+        press(&mut window.rt, "invite-serve.open-0");
+        let switch = crate::settings::row_switch_key("serving.enabled");
+        for decision in ["identity-setup-cancel", "identity-setup-accept"] {
+            window.until("serving switch", |rt| find(rt, &switch));
+            press(&mut window.rt, &switch);
+            window.until("separate serving confirmation", |rt| find(rt, decision));
+            assert!(
+                !tokio
+                    .block_on(local.user.serving_standing())
+                    .unwrap()
+                    .enabled
+            );
+            press(&mut window.rt, decision);
+            window.until("confirmation closed", |rt| {
+                find(rt, "identity-setup").is_none().then_some(())
+            });
+        }
+        window.until("serving is running", |rt| {
+            (rt.state.model.access_reading().running == Some(true)).then_some(())
+        });
+        window.rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        window.until("return to verified review", |rt| find(rt, "invite-dialog"));
+        assert!(!window.rt.state.model.offer_selected());
+    }
     for (key, label) in [
-        ("invite-serve.open-1", "Review listener"),
+        ("invite-settings.row.open-0", "Review listener"),
         ("invite-relay.open-0", "Review relay login and serving"),
     ] {
         let node = find(&window.rt, key).unwrap();
         assert_eq!(node.role, "button");
         assert_eq!(node.label.as_deref(), Some(label));
     }
-    if pair {
+    if matches!(action, ReviewAction::Offer | ReviewAction::Cancel) {
+        // Only loopback is bound in this harness. Model the LAN reading on this
+        // window while the server independently checks its test-only loopback way.
+        window.rt.update(|w, _| {
+            use shaman_client_model::{entrance::ClientEvent, events::ManagedEvent};
+            let address = "192.0.2.1:8443".parse().unwrap();
+            for event in [
+                ManagedEvent::ServingListener(
+                    shaman_protocol::ListenerState::Open { address },
+                    true,
+                ),
+                ManagedEvent::ServingDirectAddresses(shaman_protocol::InviteSources {
+                    addresses: vec![address],
+                    ..Default::default()
+                }),
+            ] {
+                let _ = w.model.apply(ClientEvent::Lifecycle {
+                    event: Box::new(event),
+                    moment: std::time::Instant::now(),
+                });
+            }
+        });
+        window.until("eligible offer", |rt| {
+            find(rt, "invite-connect.pair-back.act-0")
+        });
+        press(&mut window.rt, "invite-connect.pair-back.act-0");
+        assert!(window.rt.state.model.offer_selected());
+        assert!(
+            tokio
+                .block_on(local.user.list_offers())
+                .unwrap()
+                .made
+                .is_empty()
+        );
+        assert!(
+            tokio
+                .block_on(studio.user.list_offers())
+                .unwrap()
+                .held
+                .is_empty()
+        );
+    }
+    if matches!(action, ReviewAction::Pair | ReviewAction::Offer) {
         assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());
         press(&mut window.rt, "invite-connect.confirm-0");
         window.until("confirmed locally", |rt| find(rt, "invite-result"));
+        if matches!(action, ReviewAction::Offer) {
+            let made = tokio.block_on(local.user.list_offers()).unwrap();
+            let held = tokio.block_on(studio.user.list_offers()).unwrap();
+            assert_eq!(made.made[0].id, held.held[0].id);
+            let waiting = find(&window.rt, "invite-result-detail-0").unwrap();
+            assert!(waiting.label.unwrap().contains("Waiting for an answer"));
+            assert_eq!(
+                window.rt.state.model.outlook(),
+                &shaman_protocol::Outlook::Local
+            );
+        }
         second.until("committed remote", |rt| {
             (rt.state.model.remotes().listed().len() == 1).then_some(())
         });
@@ -847,6 +975,26 @@ fn review_real_invite(pair: bool) {
     assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());
     press(&mut window.rt, "invite-connect.close-0");
     assert!(window.rt.state.model.invite_review().is_none());
+    assert!(
+        tokio
+            .block_on(local.user.serving_standing())
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        tokio
+            .block_on(local.user.list_offers())
+            .unwrap()
+            .made
+            .is_empty()
+    );
+    assert!(
+        tokio
+            .block_on(studio.user.list_offers())
+            .unwrap()
+            .held
+            .is_empty()
+    );
     assert!(
         tokio
             .block_on(local.user.list_remotes())

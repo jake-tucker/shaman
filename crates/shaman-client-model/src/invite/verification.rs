@@ -34,7 +34,7 @@ pub const REVIEW_CHANGED: &str = "This pairing changed. Verify the machine again
 
 #[derive(Clone, Debug)]
 pub struct Verification {
-    offer: bool,
+    offer: OfferChoice,
     id: Uuid,
     fingerprint: String,
     ways: Vec<shaman_protocol::Way>,
@@ -42,11 +42,11 @@ pub struct Verification {
     result: Option<Box<Result<Verified, String>>>,
 }
 /// Shared disclosure for the fixed reverse grant and the ways rebuilt at delivery.
-pub const OFFER_TERMS: &str = "The offer alone grants nothing. After pairing back, Operate / routine lets the other machine operate sessions, run commands here, browse directories, see usage and read and write as this machine is signed in to GitHub. Autonomous work is excluded. Delivery includes all eligible live direct addresses, configured hostnames, serving relays with usable logins and applicable host-only WSL access. Connectivity is not guaranteed.";
+pub const OFFER_TERMS: &str = "The offer alone grants nothing. After pairing back, Operate · routine lets the other machine operate sessions, run commands here, browse directories, see usage and read and write as this machine is signed in to GitHub. Autonomous work is excluded. Delivery includes all eligible live direct addresses, configured hostnames, serving relays with usable logins and applicable host-only WSL access. Connectivity is not guaranteed. Use an ordinary invite for different initial access. You can edit access after pairing.";
 
 /// Older peers receive only the private offer. Both clients attach explicit terms
 /// when the verified machine supports reviewing network sharing.
-pub fn apply_offer(
+fn apply_offer(
     request: &mut shaman_protocol::RedeemInviteRequest,
     chosen: bool,
     read: bool,
@@ -68,15 +68,72 @@ pub enum ReverseAccess {
     Existing,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OfferChoice {
+    selected: bool,
+    pub network_read: bool,
+    pub network_sharing: bool,
+}
+impl OfferChoice {
+    pub fn selected(self) -> bool {
+        self.selected
+    }
+    pub fn toggle(&mut self, available: bool) {
+        if self.selected || !available {
+            *self = Self::default()
+        } else {
+            self.selected = true;
+        }
+    }
+    pub fn redemption(
+        self,
+        invite: shaman_protocol::InviteText,
+        name: String,
+        ways: Vec<shaman_protocol::Way>,
+        terms: Option<&shaman_protocol::PreparedInvite>,
+        share: bool,
+    ) -> shaman_protocol::RedeemInviteRequest {
+        let mut request =
+            shaman_protocol::RedeemInviteRequest::unreviewed(invite, Some(name), ways, false);
+        if let Some(terms) = terms.filter(|t| t.supports_network_sharing_review) {
+            request.network_sharing_reviewed = true;
+            request.network_sharing = Some(share);
+            request.acked_serving_share = terms.serving_share;
+        }
+        apply_offer(
+            &mut request,
+            self.selected,
+            self.network_read,
+            self.network_sharing,
+        );
+        request
+    }
+}
 impl ClientModel {
+    pub fn has_reverse_access(&self, fingerprint: &str) -> bool {
+        self.peers().iter().any(|p| p.fingerprint == fingerprint)
+    }
+    pub fn reverse_access_for(
+        &self,
+        existing: bool,
+        ways: &[shaman_protocol::Way],
+    ) -> ReverseAccess {
+        if existing {
+            ReverseAccess::Existing
+        } else {
+            self.offer_availability(ways)
+        }
+    }
+
     pub fn offer_selected(&self) -> bool {
-        self.verification.as_ref().is_some_and(|v| v.offer)
+        self.verification
+            .as_ref()
+            .is_some_and(|v| v.offer.selected())
     }
     pub fn toggle_offer(&mut self) {
-        let choose =
-            !self.offer_selected() && self.reverse_access() == Some(ReverseAccess::Available);
+        let available = self.reverse_access() == Some(ReverseAccess::Available);
         if let Some(v) = &mut self.verification {
-            v.offer = choose;
+            v.offer.toggle(available);
         }
     }
     pub fn reverse_access(&self) -> Option<ReverseAccess> {
@@ -84,17 +141,11 @@ impl ClientModel {
         let Review::Ready { preview, .. } = self.invite_review()? else {
             return None;
         };
-        if preview.reaches_here
-            || self
-                .peers()
-                .iter()
-                .any(|p| p.fingerprint == verified.review.terms.fingerprint)
-        {
-            return Some(ReverseAccess::Existing);
-        }
-        Some(self.offer_availability(&preview.ways))
+        Some(self.reverse_access_for(
+            preview.reaches_here || self.has_reverse_access(&verified.review.terms.fingerprint),
+            &preview.ways,
+        ))
     }
-
     pub fn verify_draft(&mut self) -> Option<Verify> {
         if self.invite_name_error().is_some() || self.verification.is_some() {
             return None;
@@ -117,7 +168,7 @@ impl ClientModel {
         self.pairing.dismiss();
         let id = Uuid::new_v4();
         self.verification = Some(Verification {
-            offer: false,
+            offer: OfferChoice::default(),
             id,
             previous: self
                 .remotes()
@@ -250,7 +301,12 @@ impl ClientModel {
                 e.clone(),
                 format!("Expected fingerprint · {}", v.fingerprint),
             ],
-            Ok(x) => access_lines(&x.review, name),
+            Ok(x) => access_lines(
+                &x.review,
+                name,
+                self.has_reverse_access(&x.review.terms.fingerprint)
+                    || self.reverse_access() == Some(ReverseAccess::Existing),
+            ),
         }
     }
 }
@@ -266,7 +322,7 @@ fn rights(grant: &PeerGrant) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
-pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
+fn access_lines(review: &InviteVerification, name: &str, existing: bool) -> Vec<String> {
     let terms = &review.terms;
     let mut lines = vec![
         format!("Verified against this invite · {}", terms.fingerprint),
@@ -326,7 +382,7 @@ pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
             lines.push("Last-known access unknown. Changes cannot be compared.".into())
         }
     }
-    if review.replaces_offer || !review.previous.is_empty() {
+    if !existing && (review.replaces_offer || !review.previous.is_empty()) {
         lines.push(
             "Pairing again replaces any standing offer with this choice. Leaving it unchecked removes the offer.".into(),
         )
@@ -337,6 +393,7 @@ pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
 #[derive(Clone, Debug, Default)]
 pub struct PairingProgress {
     offered: bool,
+    result: Option<String>,
     pending: Option<Uuid>,
     retry: Option<(Uuid, Box<shaman_protocol::Remote>)>,
     saved: Option<Box<shaman_protocol::Remote>>,
@@ -362,7 +419,7 @@ impl PairCommand {
         }
     }
 }
-pub fn pairing_success(remote: &shaman_protocol::Remote, offered: bool) -> String {
+fn pairing_success(remote: &shaman_protocol::Remote, offered: bool) -> String {
     let next = if offered {
         format!(
             "You've offered {} access to this machine. Waiting for an answer.",
@@ -394,6 +451,7 @@ impl PairingProgress {
         self.dismissed = true;
         self.draft = None;
         self.saved = None;
+        self.result = None;
         self.retry = None;
     }
     fn retry(&mut self) -> Option<PairCommand> {
@@ -403,6 +461,14 @@ impl PairingProgress {
     }
 }
 impl ClientModel {
+    /// The runtime has already published the result on a completed review.
+    /// Direct clients can also land a redemption without a runtime lease.
+    pub fn pairing_result(&self, remote: &shaman_protocol::Remote, offered: bool) -> String {
+        self.paired_remote()
+            .filter(|r| r.fingerprint == remote.fingerprint)
+            .and_then(|_| self.pairing.result.clone())
+            .unwrap_or_else(|| pairing_success(remote, offered))
+    }
     pub fn pairing(&self) -> &PairingProgress {
         &self.pairing
     }
@@ -459,21 +525,16 @@ impl ClientModel {
             return None;
         };
         let terms = &self.verified_invite()?.review.terms;
-        let mut request = shaman_protocol::RedeemInviteRequest::unreviewed(
-            invite.0.clone(),
-            Some(name.clone()),
-            preview.ways.clone(),
-            false,
-        );
-        request.network_sharing_reviewed = terms.supports_network_sharing_review;
-        request.network_sharing = Some(terms.initial_local_share);
-        request.acked_serving_share = terms.serving_share;
-        if self.offer_selected() {
-            if self.reverse_access() != Some(ReverseAccess::Available) {
-                return None;
-            }
-            apply_offer(&mut request, true, false, false);
+        if self.offer_selected() && self.reverse_access() != Some(ReverseAccess::Available) {
+            return None;
         }
+        let request = self.verification.as_ref()?.offer.redemption(
+            invite.0.clone(),
+            name.clone(),
+            preview.ways.clone(),
+            Some(terms),
+            terms.initial_local_share,
+        );
         self.confirm_pairing(request)
     }
     pub fn finish_pairing(
@@ -491,7 +552,11 @@ impl ClientModel {
                 if !self.pairing.dismissed {
                     self.pairing.saved = Some(Box::new(remote.clone()));
                 }
-                pairing_success(remote, self.pairing.offered)
+                let message = pairing_success(remote, self.pairing.offered);
+                if !self.pairing.dismissed {
+                    self.pairing.result = Some(message.clone());
+                }
+                message
             }
             Ok(shaman_protocol::InviteCompletion::RetrySaving(remote)) => {
                 if !self.pairing.dismissed {

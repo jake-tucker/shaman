@@ -58,7 +58,11 @@ fn serving(application: &mut Application, enabled: bool, listener: ListenerState
             }),
         );
     }
-    deliver_listener(application, listener);
+    if enabled {
+        deliver_listener(application, listener);
+    } else {
+        pushed(application, ManagedEvent::ServingListener(listener, false));
+    }
 }
 
 fn listening() -> ListenerState {
@@ -152,6 +156,89 @@ fn redeemed_offering(transition: ApplicationTransition) -> bool {
     }
 }
 
+#[test]
+fn unavailable_offer_stops_in_review_and_space_clears_without_setup() {
+    let mut app = super::support::access_application();
+    serving(&mut app, true, listening());
+    on_the_option(&mut app, false);
+    press(&mut app, KeyCode::Char(' '));
+    serving(&mut app, false, ListenerState::Off);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let shown = prose(&app);
+    assert!(shown.contains("The offer is unavailable"), "{shown}");
+    press(&mut app, KeyCode::Char(' '));
+    assert!(!redeemed_offering(press(&mut app, KeyCode::Enter)));
+}
+#[test]
+fn relay_setup_returns_unchecked_and_overflow_has_no_relay_remedy() {
+    let mut app = super::support::access_application();
+    serving(&mut app, true, listening());
+    on_the_option(&mut app, false);
+    press(&mut app, KeyCode::Char(' '));
+    serving(&mut app, true, ListenerState::Off);
+    press(&mut app, KeyCode::Char('a'));
+    assert!(prose(&app).contains("Relay address"));
+    press(&mut app, KeyCode::Esc);
+    serving(&mut app, true, listening());
+    assert!(prose(&app).contains("[ ] Also let"));
+    pushed(
+        &mut app,
+        ManagedEvent::ServingDirectAddresses(shaman::protocol::InviteSources {
+            scan_overflow: true,
+            ..Default::default()
+        }),
+    );
+    let shown = prose(&app);
+    assert!(
+        shown.contains("You can still pair one way.") && !shown.contains("add a relay"),
+        "{shown}"
+    );
+    press(&mut app, KeyCode::Char('a'));
+    assert!(!prose(&app).contains("Relay address"));
+}
+#[test]
+fn paused_peer_arriving_in_review_hides_offer() {
+    let mut app = super::support::access_application();
+    serving(&mut app, true, listening());
+    on_the_option(&mut app, false);
+    let mut peer = super::paired_peers::two_peers().remove(0);
+    peer.fingerprint = "fingerprint".into();
+    peer.grant = shaman::protocol::PeerGrant::new([], shaman::protocol::PostureCeiling::Ask).into();
+    pushed(&mut app, ManagedEvent::Peers(vec![peer]));
+    assert!(!prose(&app).contains("Also let"));
+    assert!(!redeemed_offering(press(&mut app, KeyCode::Enter)));
+}
+#[test]
+fn original_pairing_and_pending_offer_are_visible_in_the_picker() {
+    let mut app = super::support::access_application();
+    serving(&mut app, true, listening());
+    on_the_option(&mut app, false);
+    press(&mut app, KeyCode::Char(' '));
+    let ApplicationTransition::RedeemInvite {
+        request,
+        redemption,
+    } = press(&mut app, KeyCode::Enter)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        redemption.pair_back_grant,
+        Some(shaman::protocol::pair_back_terms(false).into())
+    );
+    app.handle_event(ApplicationEvent::RemoteRedeemed {
+        request,
+        remote: studio(),
+    })
+    .unwrap();
+    let shown = prose(&app);
+    assert!(
+        shown.contains("Paired with studio") && shown.contains("Waiting for an answer"),
+        "{shown}"
+    );
+}
 #[test]
 fn the_option_is_off_by_default_and_leaving_it_off_offers_nothing() {
     let mut application = super::support::access_application();
@@ -857,16 +944,16 @@ fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
     press(&mut application, KeyCode::Char(' '));
     let before = prose(&application);
     assert!(
-        before.contains("[x] Read network observations (r)")
-            && before.contains("[x] Share connection details (p)"),
+        before.contains("[ ] Read network observations (r)")
+            && before.contains("[ ] Share connection details (p)"),
         "{before}"
     );
     press(&mut application, KeyCode::Char('r'));
     press(&mut application, KeyCode::Char('p'));
     let after = prose(&application);
     assert!(
-        after.contains("[ ] Read network observations (r)")
-            && after.contains("[ ] Share connection details (p)"),
+        after.contains("[x] Read network observations (r)")
+            && after.contains("[x] Share connection details (p)"),
         "{after}"
     );
     let ApplicationTransition::RedeemInvite {
@@ -877,9 +964,9 @@ fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
     };
     assert!(redeem.pair_back);
     assert!(redeem.pair_back_reviewed);
-    assert_eq!(redeem.pair_back_network_sharing, Some(false));
+    assert_eq!(redeem.pair_back_network_sharing, Some(true));
     assert!(
-        !redeem
+        redeem
             .pair_back_grant
             .as_ref()
             .expect("explicit reverse grant")

@@ -1964,6 +1964,7 @@ impl TuiState {
         }
         if matches!(event, ManagedEvent::Peers(_)) {
             self.serve_overlay.hear_peers(self.model.peers());
+            self.connect_overlay.observe_reverse(&self.model);
         }
         self.serve_overlay.reconcile_removal(&self.model);
         self.adopt_workspace_paths(&Outlook::Local, &event);
@@ -2312,12 +2313,16 @@ impl TuiState {
 
     /// How Configure Remote's option to pair back stands, as things do now.
     pub(super) fn pair_back_option(&self) -> PairBackOption {
-        PairBackOption::of(
-            self.connect_overlay.reaches_here(),
-            self.model
-                .offer_availability(self.connect_overlay.details().map_or(&[], |d| d.ways)),
-            self.serve_ways(),
-        )
+        let status = self.connect_overlay.details().map_or(
+            shaman_client_model::invite::ReverseAccess::Existing,
+            |d| {
+                let existing = d.pair_back.reaches_here()
+                    || d.prepared
+                        .is_none_or(|p| self.model.has_reverse_access(&p.fingerprint));
+                self.model.reverse_access_for(existing, d.ways)
+            },
+        );
+        PairBackOption::of(status, self.serve_ways())
     }
 
     fn serve_ways_from<'a>(relays: &'a RelayOverlay, model: &'a ClientModel) -> ServeWays<'a> {
@@ -6975,6 +6980,9 @@ impl Application {
             }
             ApplicationEvent::InvitePrepared { request, prepared } => {
                 self.state.connect_overlay.show_prepared(request, prepared);
+                self.state
+                    .connect_overlay
+                    .observe_reverse(&self.state.model);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InvitePrepareFailed { request, error } => {
@@ -6982,7 +6990,9 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RemoteRedeemed { request, remote } => {
-                self.state.connect_overlay.remote_redeemed(request, remote);
+                self.state
+                    .connect_overlay
+                    .remote_redeemed(request, remote, &self.state.model);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InviteRedemptionFailed {
@@ -12430,9 +12440,7 @@ impl Application {
                     .is_some_and(|d| d.pair_back.chosen())
                     && self.state.pair_back_option() != PairBackOption::Offerable
                 {
-                    self.state
-                        .model
-                        .say("The offer is unavailable. Fix it or clear it to pair one way.");
+                    self.state.connect_overlay.refuse_offer();
                     return Ok(ApplicationTransition::Continue);
                 }
                 if let Some((request, redemption)) = self
@@ -12598,9 +12606,12 @@ impl Application {
             }
             SemanticCommandId::ConnectPairBackAct => Ok(self.act_on_pair_back()),
             SemanticCommandId::ConnectPairBackAddRelay => {
-                if self.state.connect_overlay.pair_back_with_keys().is_some()
-                    && self.state.pair_back_option() != PairBackOption::Offerable
+                if matches!(
+                    self.state.pair_back_option(),
+                    PairBackOption::Withheld { can_add: true, .. }
+                ) && let Some(choice) = self.state.connect_overlay.pair_back_with_keys()
                 {
+                    choice.toggle(false);
                     self.state.relay_overlay.add_for(RelaySurface::Connect);
                 }
                 Ok(ApplicationTransition::Continue)
@@ -15493,14 +15504,17 @@ impl Application {
             return ApplicationTransition::Continue;
         };
         let fix = match option {
+            PairBackOption::Hidden => return ApplicationTransition::Continue,
             PairBackOption::Offerable => {
                 choice.toggle(true);
                 return ApplicationTransition::Continue;
             }
             PairBackOption::Withheld { fix, .. } => fix,
         };
-        // Whatever stands in the way, leaving it unchosen is always there.
-        choice.toggle(false);
+        if choice.chosen() {
+            choice.toggle(false);
+            return ApplicationTransition::Continue;
+        }
         let Some(fix) = fix else {
             return ApplicationTransition::Continue;
         };

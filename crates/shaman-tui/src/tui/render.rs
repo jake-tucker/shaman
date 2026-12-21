@@ -1402,15 +1402,19 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         .map(|text| (text, true))
         .or_else(|| overlay.picker_note())
         .map_or_else(Vec::new, |(note, failed)| {
-            wrapped_lines(
-                note,
-                content_width,
-                if failed {
-                    theme.feedback.error
-                } else {
-                    theme.text.subdued
-                },
-            )
+            note.lines()
+                .flat_map(|part| {
+                    wrapped_lines(
+                        part,
+                        content_width,
+                        if failed {
+                            theme.feedback.error
+                        } else {
+                            theme.text.subdued
+                        },
+                    )
+                })
+                .collect()
         });
     let note_rows = note.len();
     // Why the selected Remote cannot be reached, where it says more than its
@@ -1798,7 +1802,11 @@ fn pair_back_keys(
         return format!("↑↓ move · Shift+↑↓ reorder · Tab field · Enter {action} · Esc cancel");
     }
     let acting = match option {
-        PairBackOption::Offerable => String::new(),
+        PairBackOption::Hidden | PairBackOption::Offerable => String::new(),
+        PairBackOption::Withheld { .. } if details.pair_back.chosen() => {
+            "Space clear offer · ".to_owned()
+        }
+        PairBackOption::Withheld { can_add: false, .. } => String::new(),
         PairBackOption::Withheld { fix, .. } => {
             let fix = fix
                 .as_ref()
@@ -1819,7 +1827,7 @@ fn pair_back_lines(
     width: u16,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    if details.pair_back.reaches_here() || details.prepared.is_none() {
+    if *option == PairBackOption::Hidden {
         return Vec::new();
     }
     let offerable = *option == PairBackOption::Offerable;
@@ -1864,6 +1872,7 @@ fn pair_back_lines(
     );
     if details.pair_back_focused {
         match option {
+            PairBackOption::Hidden => {}
             PairBackOption::Offerable => lines.extend(wrapped_lines(
                 shaman_client_model::invite::OFFER_TERMS,
                 width,

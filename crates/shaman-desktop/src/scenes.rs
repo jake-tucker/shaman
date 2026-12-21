@@ -2923,6 +2923,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("invite-verified", |w| {
         invite_verification(w, InvitePose::Verified)
     }),
+    ("invite-offer-available", |w| pose_offer(w, "available")),
+    ("invite-offer-no-way", |w| pose_offer(w, "no-way")),
+    ("invite-offer-overflow", |w| pose_offer(w, "overflow")),
+    ("invite-offer-changed", |w| pose_offer(w, "changed")),
+    ("invite-offer-existing", |w| pose_offer(w, "existing")),
+    ("invite-offer-waiting", |w| pose_offer(w, "waiting")),
     ("invite-replacement", |w| {
         invite_verification(w, InvitePose::Replacement)
     }),
@@ -8874,6 +8880,67 @@ fn pose_serving(w: &mut Window, listener: Option<shaman_protocol::ListenerState>
     }
 }
 
+fn pose_offer(w: &mut Window, scene: &str) {
+    use shaman_client_model::events::ManagedEvent;
+    use shaman_protocol::{InviteSources, ListenerState};
+    fixtures::peers(w, vec![]);
+    invite_verification(
+        w,
+        if scene == "no-way" {
+            InvitePose::Wsl
+        } else if scene == "existing" {
+            InvitePose::Replacement
+        } else {
+            InvitePose::Verified
+        },
+    );
+    let address = "192.0.2.1:8443".parse().unwrap();
+    let mut deliver = |event| {
+        let _ = w.model.apply(ClientEvent::Lifecycle {
+            event: Box::new(event),
+            moment: std::time::Instant::now(),
+        });
+    };
+    deliver(ManagedEvent::ServingListener(
+        ListenerState::Open { address },
+        true,
+    ));
+    deliver(ManagedEvent::ServingDirectAddresses(InviteSources {
+        addresses: if matches!(scene, "no-way" | "overflow") {
+            vec![]
+        } else {
+            vec![address]
+        },
+        scan_overflow: scene == "overflow",
+        ..Default::default()
+    }));
+    if scene == "existing" {
+        let mut peer = access::paired_peers(shaman_protocol::SessionTimestamp::now()).remove(0);
+        peer.fingerprint = "42".repeat(32);
+        peer.grant =
+            shaman_protocol::PeerGrant::new([], shaman_protocol::PostureCeiling::Ask).into();
+        deliver(ManagedEvent::Peers(vec![peer]));
+    }
+    if matches!(scene, "changed" | "waiting") {
+        w.model.toggle_offer();
+    }
+    if scene == "changed" {
+        let _ = w.model.apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::ServingListener(ListenerState::Off, false)),
+            moment: std::time::Instant::now(),
+        });
+    }
+    if scene == "waiting" {
+        let id = w.model.pair_draft().unwrap().reference();
+        w.model.show_pairing_progress();
+        let saved = shaman_protocol::InviteCompletion::Saved(fixtures::granting(
+            "studio",
+            shaman_protocol::PeerGrantPreset::Operate.grant(),
+        ));
+        w.model.finish_pairing(id, Ok(&saved));
+    }
+}
+
 fn invite_completion(w: &mut Window, confirmed: bool) {
     invite_verification(w, InvitePose::Verified);
     let id = w.model.pair_draft().unwrap().reference();
@@ -8897,6 +8964,7 @@ fn invite_completion(w: &mut Window, confirmed: bool) {
 }
 
 enum InvitePose {
+    Wsl,
     Checking,
     Verified,
     Replacement,
@@ -8908,7 +8976,13 @@ fn invite_verification(w: &mut Window, result: InvitePose) {
     impl ReviewLease for Scene {}
     working(w, w.platform);
     fixtures::remotes(w, vec![]);
-    w.model.review_raw(&crate::invite::example());
+    if matches!(result, InvitePose::Wsl) {
+        w.model.review_raw(&crate::invite::example_with_ways(vec![
+            shaman_protocol::Way::Wsl { port: 0x5348_0042 },
+        ]));
+    } else {
+        w.model.review_raw(&crate::invite::example());
+    }
     w.present_invite();
     if matches!(result, InvitePose::Checking) {
         w.model.verify_draft().unwrap();
