@@ -731,17 +731,20 @@ impl crate::client::ClientModel {
 }
 
 /// The id pins immutable terms. A name edit never authorises new terms.
-pub fn approve_offer(
+pub fn accept_or_rename_offer(
     offer: &shaman_protocol::HeldOffer,
     input: &str,
     sharing: bool,
     known: &[String],
 ) -> Result<shaman_protocol::AnswerOfferRequest, String> {
     use shaman_protocol::AnswerOfferRequest as Answer;
-    let name = input.trim().to_owned();
-    if name.is_empty() {
-        return Err("Remote name cannot be empty".into());
-    }
+    use shaman_protocol::RemoteNameError;
+    shaman_protocol::validate_remote_name(input).map_err(|error| match error {
+        RemoteNameError::Blank => "Remote name cannot be empty",
+        RemoteNameError::OuterWhitespace => "Remove spaces at the start or end.",
+        RemoteNameError::Reserved => "Everywhere is reserved. Choose another name.",
+    })?;
+    let name = input.to_owned();
     if known.contains(&name) {
         return Err(format!("A remote named `{name}` already exists"));
     }
@@ -750,12 +753,17 @@ pub fn approve_offer(
             name,
             network_sharing: offer.supports_network_sharing_review.then_some(sharing),
         }),
-        Some(answer) if !answer.redeeming && !offer.is_paused() => Ok(Answer::Rename {
+        Some(answer) if !offer.is_name_locked() => Ok(Answer::Rename {
             expected: answer.name.clone(),
             name,
         }),
         _ => Err("This name is locked.".into()),
     }
+}
+pub fn ending_offer(peer: &str) -> String {
+    format!(
+        "{peer} keeps its access to this machine. To connect to {peer} later, you’ll need a new invite."
+    )
 }
 pub fn decline_offer(offer: &shaman_protocol::HeldOffer) -> shaman_protocol::AnswerOfferRequest {
     use shaman_protocol::AnswerOfferRequest as Answer;
@@ -783,7 +791,8 @@ impl OfferNotices {
         let standing = |id: &uuid::Uuid| held.iter().any(|o| pending_notice(o, *id));
         self.claiming.retain(standing);
         self.heard.retain(standing);
-        self.pending.retain(standing);
+        self.pending
+            .retain(|id| held.iter().any(|o| o.notice && pending_notice(o, *id)));
         for o in held {
             if o.notice && o.answer.is_none() && self.heard.insert(o.id) {
                 self.pending.push(o.id);

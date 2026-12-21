@@ -9,6 +9,7 @@ use shaman_client_model::access::{DISCARD_EFFECTS, DISCARD_QUESTION};
 #[derive(Clone)]
 pub(crate) enum Destination {
     Group(SettingGroup),
+    Offer(uuid::Uuid),
     Peer {
         id: String,
         fingerprint: String,
@@ -135,6 +136,11 @@ impl Window {
         self.model.cancel_relay_serving();
         self.settings.discard_access_input();
         match destination {
+            Destination::Offer(id) => self.offer_action(
+                id,
+                shaman_client_model::commands::SemanticCommandId::ConnectAcceptOffer,
+                tx,
+            ),
             Destination::Group(group) => self.show_settings_group(group, true, tx),
             Destination::Peer { id, .. } => self.edit_peer(&id, tx),
             Destination::Remote { name, .. } => self.open_remote_edit(&name, tx),

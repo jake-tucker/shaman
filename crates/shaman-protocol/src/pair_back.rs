@@ -245,6 +245,19 @@ impl InboundReview {
 }
 
 impl HeldOffer {
+    pub fn is_name_locked(&self) -> bool {
+        self.is_paused() || self.answer.as_ref().is_some_and(|a| a.redeeming)
+    }
+
+    /// Delivery diagnostics may change while a client edits a name.
+    pub fn same_review(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.fingerprint == other.fingerprint
+            && self.answer.as_ref().map(|a| (&a.name, a.redeeming))
+                == other.answer.as_ref().map(|a| (&a.name, a.redeeming))
+            && self.is_paused() == other.is_paused()
+    }
+
     pub fn is_paused(&self) -> bool {
         self.answer
             .as_ref()

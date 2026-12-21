@@ -885,6 +885,7 @@ impl Window {
         {
             self.settings.clear_identity_confirmations();
         }
+        let offers_told = matches!(event, ManagedEvent::PairBack(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
         let pairings_told = peers_told || matches!(event, ManagedEvent::Remotes(_));
         let machine = pairings_told.then(|| self.focused_machine(tx)).flatten();
@@ -1001,6 +1002,9 @@ impl Window {
             self.advance_identity(action);
         }
         self.reconcile_removal(tx);
+        if offers_told {
+            self.follow_offer(tx);
+        }
         if peers_told {
             self.peers_told(tx);
         }

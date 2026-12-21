@@ -755,7 +755,7 @@ impl Window {
                 return Vec::new();
             }
             OwnAnswer::OfferAnswered(id, error) => {
-                self.offer_answered(id, error);
+                self.offer_answered(id, error, tx);
                 return Vec::new();
             }
             OwnAnswer::LoginClaim(address, lapse, claimed) => {

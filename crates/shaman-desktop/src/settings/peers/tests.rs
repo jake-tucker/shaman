@@ -1162,6 +1162,18 @@ fn narrow_namesakes_keep_separate_buttons_and_paused_grants_in_each_direction() 
     assert!(find(&rt, &part_key(&peer.id, "edit")).is_some());
 }
 
+fn click(rt: &mut Runtime<Window>, key: &str, label: &str) {
+    let node = element(rt, key);
+    assert_eq!(node.role, "button");
+    assert_eq!(node.label.as_deref(), Some(label));
+    press_offer(rt, key);
+}
+fn press_offer(rt: &mut Runtime<Window>, key: &str) {
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.to_owned()));
+    settled(rt);
+    press(rt, key);
+    settled(rt);
+}
 #[test]
 fn review_later_and_confirm_decline_on_each_platform() {
     for platform in crate::platform::Platform::ALL {
@@ -1174,30 +1186,25 @@ fn review_later_and_confirm_decline_on_each_platform() {
         );
         settled(&mut rt);
         let open = part_key(&peer.fingerprint, "review-offer");
-        let click = |rt: &mut Runtime<Window>, key: &str, label: &str| {
-            rt.update(|_, tx| {
-                tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.to_owned())
-            });
-            settled(rt);
-            let node = element(rt, key);
-            assert_eq!(node.role, "button");
-            assert_eq!(node.label.as_deref(), Some(label));
-            press(rt, key);
-            settled(rt);
-        };
         click(&mut rt, &open, "Review offer");
-        let name = element(&rt, "offer-name");
+        let name = element(&rt, "settings-peer-offer-name");
         assert_eq!(name.label.as_deref(), Some("Local name"));
         assert_eq!(name.role, "textbox");
-        click(&mut rt, "offer-later", "Later");
+        click(&mut rt, "settings-peer-offer-later", "Later");
         click(&mut rt, &open, "Review offer");
-        click(&mut rt, "offer-decline", "Decline");
+        click(&mut rt, "settings-peer-offer-decline", "Decline");
         assert!(
             !asked(&mut replies)
                 .iter()
                 .any(|a| matches!(a, Ask::Own(OwnRequest::AnswerOffer(..))))
         );
-        click(&mut rt, "offer-decline", "Confirm decline");
+        assert_eq!(focused(&rt).as_deref(), Some("settings-peer-offer-disarm"));
+        let message = text_of(&rt, "settings-peer-offer-effects");
+        assert!(message.contains("laptop keeps its access") && message.contains("new invite"));
+        esc(&mut rt);
+        assert!(find(&rt, "settings-peer-offer-name").is_some());
+        click(&mut rt, "settings-peer-offer-decline", "Decline");
+        click(&mut rt, "settings-peer-offer-decline", "Confirm decline");
         assert!(asked(&mut replies).iter().any(|a| matches!(
             a,
             Ask::Own(OwnRequest::AnswerOffer(
@@ -1244,13 +1251,21 @@ fn winning_notice_opens_review_and_acceptance_is_local() {
     assert_eq!(action.label.as_deref(), Some("Review offer"));
     press(&mut rt, "notice-strip-action");
     settled(&mut rt);
-    let accept = element(&rt, "offer-accept");
+    let accept = element(&rt, "settings-peer-offer-accept");
     assert_eq!(accept.role, "button");
     assert_eq!(accept.label.as_deref(), Some("Accept"));
-    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, "offer-accept"));
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in(
+            crate::settings::SETTINGS_LIST_KEY,
+            "settings-peer-offer-accept",
+        )
+    });
     settled(&mut rt);
-    press(&mut rt, "offer-accept");
-    assert!(asked(&mut replies).iter().any(|a|matches!(a,Ask::Own(OwnRequest::AnswerOffer(actual,shaman_protocol::AnswerOfferRequest::Accept{name,network_sharing:None})) if actual==&id && name=="studio")));
+    press(&mut rt, "settings-peer-offer-accept");
+    assert!(asked(&mut replies).iter().any(|a| matches!(
+        a, Ask::Own(OwnRequest::AnswerOffer(actual, shaman_protocol::AnswerOfferRequest::Accept { name, network_sharing: None }))
+        if actual == &id && name == "studio"
+    )));
 }
 #[test]
 fn late_claim_does_not_interrupt_after_an_answer() {
@@ -2037,6 +2052,200 @@ fn bulk_removal_with_no_peers_rechecks_a_replaced_outgoing_offer() {
     };
     assert!(review.peers.is_empty());
     assert_eq!(review.offers, offers);
+}
+
+#[test]
+fn offer_review_validates_names_and_binds_sharing_to_a_local_answer() {
+    let peer = laptop();
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+    let remote = fixtures::remote(
+        "taken",
+        "feedfeed",
+        shaman_protocol::RemoteStatus::Unavailable,
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+    rt.update(|w, _| fixtures::turned(w, shaman_protocol::Outlook::Remote("taken".into())));
+    let mut offers = standing_offer(&peer);
+    offers.held[0].supports_network_sharing_review = true;
+    let review = shaman_client_model::paired_peers::PairBackOfferReview::of(&offers.held[0]);
+    land(&mut rt, server(ManagedEvent::PairBack(offers)));
+    settled(&mut rt);
+    click(
+        &mut rt,
+        &part_key(&peer.fingerprint, "review-offer"),
+        "Review offer",
+    );
+    let group = part_key(&peer.fingerprint, "offer");
+    assert_eq!(element(&rt, &group).role, "group");
+    assert_eq!(
+        element(&rt, &group).label.as_deref(),
+        Some("Offer from laptop")
+    );
+    let words = text_of(&rt, &group);
+    for part in [
+        "This machine → laptop",
+        &peer.fingerprint,
+        "Operate",
+        "routine ceiling",
+    ] {
+        assert!(words.contains(part), "{words}");
+    }
+    let toggle = element(&rt, "settings-peer-offer-sharing");
+    assert_eq!(toggle.role, "checkbox");
+    assert_eq!(toggle.label.as_deref(), Some(review.local_sharing_label));
+    press_offer(&mut rt, "settings-peer-offer-sharing");
+    for (input, reason) in [
+        (" taken", "Remove spaces"),
+        ("studio ", "Remove spaces"),
+        ("EVERYwhere", "reserved"),
+        ("taken", "already exists"),
+    ] {
+        rt.update(|w, _| {
+            w.settings.peers.offer.as_mut().unwrap().name = rune::TextEdit::new(input)
+        });
+        click(&mut rt, "settings-peer-offer-accept", "Accept");
+        let error = element(&rt, "settings-peer-offer-error");
+        assert_eq!(error.role, "alert");
+        assert!(error.label.unwrap().contains(reason));
+        assert!(rt.state.settings.peers.has_input());
+    }
+    rt.update(|w, tx| {
+        w.settings.peers.offer.as_mut().unwrap().name = rune::TextEdit::new("studio");
+        tx.focus_when_shown("settings-peer-offer-accept", true);
+    });
+    settled(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settled(&mut rt);
+    assert!(asked(&mut replies).iter().any(|a| matches!(a, Ask::Own(OwnRequest::AnswerOffer(_,shaman_protocol::AnswerOfferRequest::Accept { name, network_sharing: Some(false) })) if name == "studio")));
+    assert_eq!(
+        rt.state.model.outlook(),
+        &shaman_protocol::Outlook::Remote("taken".into())
+    );
+    let tree = rt.accessibility_json();
+    assert!(
+        a11y_states(a11y_node(&tree, "settings-peer-offer-name").unwrap()).contains(&"disabled")
+    );
+}
+
+#[test]
+fn waiting_offer_follows_standing_without_losing_the_draft_or_an_inflight_error() {
+    use shaman_protocol::{AnswerOfferRequest, OfferAcceptance, OfferHeldUp};
+    let peer = laptop();
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+    let mut offers = standing_offer(&peer);
+    let id = offers.held[0].id;
+    offers.held[0].notice = false;
+    offers.held[0].answer = Some(OfferAcceptance {
+        name: "studio".into(),
+        network_sharing: None,
+        redeeming: false,
+        held_up: None,
+    });
+    let update = |rt: &mut Runtime<Window>, offers: &shaman_protocol::PairBackOffers| {
+        land(rt, server(ManagedEvent::PairBack(offers.clone())));
+        settled(rt);
+    };
+    update(&mut rt, &offers);
+    let open = part_key(&peer.fingerprint, "review-offer");
+    click(&mut rt, &open, "Change name or cancel acceptance");
+    assert!(find(&rt, "settings-peer-offer-sharing").is_none());
+    rt.update(|w, _| w.settings.peers.offer.as_mut().unwrap().name = rune::TextEdit::new("new"));
+    offers.held[0].answer.as_mut().unwrap().held_up = Some(OfferHeldUp::NoWay);
+    update(&mut rt, &offers);
+    click(&mut rt, "settings-peer-offer-decline", "Cancel acceptance");
+    assert_eq!(focused(&rt).as_deref(), Some("settings-peer-offer-disarm"));
+    click(&mut rt, "settings-peer-offer-disarm", "Cancel");
+    click(&mut rt, "settings-peer-offer-accept", "Save name");
+    assert!(asked(&mut replies).iter().any(|a|matches!(a, Ask::Own(OwnRequest::AnswerOffer(_, AnswerOfferRequest::Rename { expected, name })) if expected == "studio" && name == "new")));
+    offers.held[0].answer.as_mut().unwrap().redeeming = true;
+    update(&mut rt, &offers);
+    hand_own(
+        &mut rt,
+        OwnAnswer::OfferAnswered(id, Some("The name is locked.".into())),
+    );
+    settled(&mut rt);
+    let message = part_key(&peer.fingerprint, "offer-message");
+    assert_eq!(text_of(&rt, &message), "The name is locked.");
+    click(&mut rt, &open, "Review offer");
+    assert_eq!(focused(&rt).as_deref(), Some("settings-peer-offer-later"));
+    assert!(find(&rt, "settings-peer-offer-name").is_none());
+    let answer = offers.held[0].answer.as_mut().unwrap();
+    answer.redeeming = false;
+    answer.held_up = Some(OfferHeldUp::TermsChanged);
+    update(&mut rt, &offers);
+    assert!(text_of(&rt, &message).contains("offer has changed"));
+    click(&mut rt, &open, "Review offer");
+    assert_eq!(focused(&rt).as_deref(), Some("settings-peer-offer-later"));
+    click(&mut rt, "settings-peer-offer-decline", "Cancel acceptance");
+    click(
+        &mut rt,
+        "settings-peer-offer-decline",
+        "Confirm cancellation",
+    );
+    assert!(asked(&mut replies).iter().any(|a|matches!(a, Ask::Own(OwnRequest::AnswerOffer(_, AnswerOfferRequest::Cancel { expected })) if expected == "studio")));
+    update(&mut rt, &Default::default());
+    hand_own(&mut rt, OwnAnswer::OfferAnswered(id, None));
+    settled(&mut rt);
+    assert!(element(&rt, &part_key(&peer.fingerprint, "manage")).focused);
+}
+
+#[test]
+fn dismissing_the_notice_keeps_an_offer_in_look_into_and_manage() {
+    let Opened { mut rt, .. } = opened();
+    let _replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    let peer = laptop();
+    tell(&mut rt, std::slice::from_ref(&peer));
+    let offers = standing_offer(&peer);
+    let id = offers.held[0].id;
+    land(&mut rt, server(ManagedEvent::PairBack(offers)));
+    settled(&mut rt);
+    hand_own(&mut rt, OwnAnswer::OfferClaim(id, true));
+    settled(&mut rt);
+    press(&mut rt, "notice-strip-close");
+    settled(&mut rt);
+    press(&mut rt, "sidebar-scope");
+    settled(&mut rt);
+    let key = format!("outlook-offer-{id}");
+    let item = element(&rt, &key);
+    assert_eq!(item.role, "menuitem");
+    assert_eq!(
+        item.label.as_deref(),
+        Some("Review offer from laptop · ab12cd34")
+    );
+    press(&mut rt, &key);
+    settled(&mut rt);
+    assert!(element(&rt, "settings-peer-offer-name").focused);
+    let manage = part_key(&peer.fingerprint, "manage");
+    rt.update(|_, tx| tx.focus_when_shown(manage.clone(), true));
+    settled(&mut rt);
+    land(&mut rt, server(ManagedEvent::PairBack(Default::default())));
+    settled(&mut rt);
+    assert!(element(&rt, &manage).focused);
+    assert!(
+        text_of(&rt, &part_key(&peer.fingerprint, "offer-message")).contains("no longer stands")
+    );
+}
+
+#[test]
+fn offer_scenes_show_the_expected_controls() {
+    for (scene, key) in [
+        ("notice-strip-offer", "notice-strip-action"),
+        ("settings-peer-offer-review", "settings-peer-offer-sharing"),
+        ("settings-peer-offer-waiting", "settings-peer-offer-name"),
+        ("settings-peer-offer-redeeming", "settings-peer-offer-later"),
+        ("settings-peer-offer-paused", "settings-peer-offer-later"),
+        ("settings-peer-offer-decline", "settings-peer-offer-disarm"),
+        ("settings-peer-offer-cancel", "settings-peer-offer-disarm"),
+        ("settings-peer-offer-error", "settings-peer-offer-error"),
+    ] {
+        let mut rt = Opening::new().open().rt;
+        crate::testing::pose(&mut rt, scene);
+        assert!(find(&rt, key).is_some(), "{scene}");
+    }
 }
 
 #[test]

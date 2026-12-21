@@ -2997,6 +2997,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ConnectToggleOfferSharing,
+        over_issues: OverIssues::Leaves,
+        title: "Toggle connection sharing",
+        reach: SemanticReach::Client,
+        description: "Change sharing for the offer being reviewed",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectDeclineOffer,
         over_issues: OverIssues::Leaves,
         title: "Decline offer to pair back",

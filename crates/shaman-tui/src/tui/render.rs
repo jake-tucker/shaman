@@ -1650,9 +1650,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "x confirm removal, which ends the offer too · any other key cancels"
         }
         (true, _, _) => "x confirm removal · any other key cancels",
-        (false, Some(PickerRow::Offer(offer)), _)
-            if offer.is_paused() || offer.answer.as_ref().is_some_and(|a| a.redeeming) =>
-        {
+        (false, Some(PickerRow::Offer(offer)), _) if offer.is_name_locked() => {
             "↑↓ choose · x cancel acceptance · Esc close"
         }
         (false, Some(PickerRow::Offer(o)), _) if o.answer.is_some() => {
@@ -1669,18 +1667,23 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         }
         (false, _, false) => "↑↓ choose · a pair another · e edit · x remove · Esc close",
     };
-    let review =
-        if let (true, Some(PickerRow::Remote(remote))) = (overlay.removal_armed(), selected_row) {
-            let target = shaman_client_model::access::RemoteTarget::from(remote);
-            let words = target.words();
-            Some(state.model.removal_effects(
-                &shaman_client_model::access::RemovalTarget::Remote(target),
-                "This machine",
-                &words,
-            ))
-        } else {
-            None
-        };
+    let review = if let (true, Some(PickerRow::Offer(o))) = (overlay.removal_armed(), selected_row)
+    {
+        Some(shaman_client_model::access::ending_offer(
+            &pair_back::said_name(&o.peer),
+        ))
+    } else if let (true, Some(PickerRow::Remote(remote))) = (overlay.removal_armed(), selected_row)
+    {
+        let target = shaman_client_model::access::RemoteTarget::from(remote);
+        let words = target.words();
+        Some(state.model.removal_effects(
+            &shaman_client_model::access::RemovalTarget::Remote(target),
+            "This machine",
+            &words,
+        ))
+    } else {
+        None
+    };
     let mut footer_lines = review.map_or_else(Vec::new, |s| {
         wrapped_lines(&s, content_width, theme.feedback.warning)
     });

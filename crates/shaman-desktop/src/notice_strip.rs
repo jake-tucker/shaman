@@ -282,8 +282,7 @@ impl Window {
         self.notices.claims.observe(held);
         self.notices
             .stack
-            .retain(|n| !matches!(n.id,StripNoticeId::Offer(id) if !pending(id)));
-        self.settings.peers.follow_offer(held);
+            .retain(|n| !matches!(n.id, StripNoticeId::Offer(id) if !pending(id)));
     }
 
     /// Updates the notice strip for the outcome of a shell environment read.

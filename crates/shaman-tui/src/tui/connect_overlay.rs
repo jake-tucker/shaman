@@ -1704,20 +1704,20 @@ impl ConnectOverlay {
     /// answer is awaited, that answer says.
     pub(super) fn take_offers(&mut self, offers: PairBackOffers) {
         let before = self.selected_row().and_then(|row| match row {
-            PickerRow::Offer(o) => Some((o.id, o.answer.clone())),
+            PickerRow::Offer(o) => Some(o.clone()),
             _ => None,
         });
         self.offers.take(offers);
-        if let Some((id, answer)) = before
-            && !matches!(self.selected_row(),Some(PickerRow::Offer(o)) if o.id==id && o.answer==answer)
+        if let Some(previous) = before
+            && !matches!(self.selected_row(), Some(PickerRow::Offer(o)) if previous.same_review(o))
             && let ConnectOverlayState::RemotePicker { armed, .. } = &mut self.state
         {
             *armed = false;
         }
         let exit = match &self.state {
             ConnectOverlayState::Accepting(form) => match self.offers.held(form.offer().id) {
-                Some(offer) if offer.is_paused() => Some("This offer is paused"),
-                Some(o) if !form.asked() && o.answer != form.offer().answer => {
+                Some(offer) if !form.asked() && offer.is_paused() => Some("This offer is paused"),
+                Some(o) if !form.asked() && !o.same_review(form.offer()) => {
                     Some("That offer has changed")
                 }
                 None if !form.asked() => Some("That offer no longer stands"),
@@ -1780,7 +1780,7 @@ impl ConnectOverlay {
         let Some(PickerRow::Offer(offer)) = self.selected_row() else {
             return;
         };
-        if offer.is_paused() || offer.answer.as_ref().is_some_and(|a| a.redeeming) {
+        if offer.is_name_locked() {
             return;
         }
         let offer = offer.clone();

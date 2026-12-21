@@ -304,20 +304,28 @@ async fn an_acceptance_with_the_offerer_connected_forms_the_second_pairing_at_on
 
 #[tokio::test]
 async fn an_acceptance_with_the_offerer_away_waits_and_forms_on_its_next_connection() {
-    let (workstation, laptop) = offered_directly("away").await;
-
+    let (mut workstation, laptop) = offered_directly("away").await;
     let id = workstation.held_offer().await.id;
-    let accept = || {
-        workstation.client.answer_offer(
-            id,
-            AnswerOfferRequest::Accept {
-                name: LAPTOP.into(),
-                network_sharing: None,
-            },
-        )
+    let accept = |name: &str| AnswerOfferRequest::Accept {
+        name: name.to_owned(),
+        network_sharing: None,
     };
-    let (a, b) = tokio::join!(accept(), accept());
+    for bad in ["", " name", "name ", "EvErYwHeRe"] {
+        assert!(
+            workstation
+                .client
+                .answer_offer(id, accept(bad))
+                .await
+                .is_err()
+        );
+    }
+    let (a, b) = tokio::join!(
+        workstation.client.answer_offer(id, accept("first")),
+        workstation.client.answer_offer(id, accept("second"))
+    );
     assert_ne!(a.is_ok(), b.is_ok());
+    let winner = if a.is_ok() { "first" } else { "second" };
+    assert_eq!(workstation.held_offer().await.answer.unwrap().name, winner);
     assert!(
         workstation
             .client
@@ -325,31 +333,39 @@ async fn an_acceptance_with_the_offerer_away_waits_and_forms_on_its_next_connect
             .await
             .is_err()
     );
+    let rename = |expected: &str| AnswerOfferRequest::Rename {
+        expected: expected.into(),
+        name: "renamed".into(),
+    };
     assert!(
         workstation
             .client
-            .answer_offer(
-                id,
-                AnswerOfferRequest::Rename {
-                    expected: "stale".into(),
-                    name: "other".into()
-                }
-            )
+            .answer_offer(id, rename("stale"))
             .await
             .is_err()
     );
-    let waiting = workstation.held_offer().await;
+    workstation
+        .client
+        .answer_offer(id, rename(winner))
+        .await
+        .unwrap();
+    // This fixture normally chooses a different ephemeral port at every start.
+    // Restore the address the laptop paired with before it looks again.
+    let port = workstation.serving_address().port();
+    workstation.restart().await;
+    workstation
+        .client
+        .mutate_setting(shaman::protocol::SettingMutation::ServingPort { value: Some(port) })
+        .await
+        .unwrap();
+    assert_eq!(workstation.serving_address().port(), port);
     assert_eq!(
-        waiting.answer.as_ref().map(|answer| answer.name.as_str()),
-        Some(LAPTOP),
-        "it stands accepted under its name, waiting: {waiting:?}"
+        workstation.held_offer().await.answer.unwrap().name,
+        "renamed"
     );
-    assert!(workstation.remote_named(LAPTOP).await.is_none());
-
-    // No further step from anyone: the laptop looks at the Remote.
+    assert!(workstation.remote_named("renamed").await.is_none());
     laptop.looks_at_remote().await;
-
-    workstation.remote_comes_to_be(LAPTOP).await;
+    workstation.remote_comes_to_be("renamed").await;
     workstation.offers_clear().await;
     laptop.offers_clear().await;
 
@@ -1389,4 +1405,51 @@ async fn bulk_removal_and_enrollment_commit_in_either_order() {
     other.shutdown().await;
     workstation.shutdown().await;
     laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_one_competing_answer_changes_the_reviewed_standing() {
+    use AnswerOfferRequest::*;
+    for waiting in [false, true] {
+        let (local, other) = offered_directly(if waiting {
+            "rename-cancel"
+        } else {
+            "accept-decline"
+        })
+        .await;
+        let id = local.held_offer().await.id;
+        let (left, right) = if waiting {
+            local.accept_offer().await;
+            (
+                Rename {
+                    expected: LAPTOP.into(),
+                    name: "new".into(),
+                },
+                Cancel {
+                    expected: LAPTOP.into(),
+                },
+            )
+        } else {
+            (
+                Accept {
+                    name: "new".into(),
+                    network_sharing: None,
+                },
+                Decline,
+            )
+        };
+        let (a, b) = tokio::join!(
+            local.client.answer_offer(id, left),
+            local.client.answer_offer(id, right)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let held = local.offers().await.held;
+        if a.is_ok() {
+            assert_eq!(held[0].answer.as_ref().unwrap().name, "new");
+        } else {
+            assert!(held.is_empty());
+        }
+        local.shutdown().await;
+        other.shutdown().await;
+    }
 }

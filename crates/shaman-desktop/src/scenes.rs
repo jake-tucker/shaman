@@ -2203,6 +2203,30 @@ pub(crate) const SCENES: &[Scene] = &[
         access::pose_peers(w);
     }),
     // A Peer's access being edited, its agents' taken away: the editor, and what saving it stops.
+    ("notice-strip-offer", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Notice)
+    }),
+    ("settings-peer-offer-review", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Review)
+    }),
+    ("settings-peer-offer-waiting", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Waiting)
+    }),
+    ("settings-peer-offer-redeeming", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Redeeming)
+    }),
+    ("settings-peer-offer-paused", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Paused)
+    }),
+    ("settings-peer-offer-decline", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Decline)
+    }),
+    ("settings-peer-offer-cancel", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Cancel)
+    }),
+    ("settings-peer-offer-error", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Error)
+    }),
     ("settings-peer-resume", access::pose_peer_resume),
     ("settings-peer-confirm", |w| {
         access::pose_peer_edited(w);

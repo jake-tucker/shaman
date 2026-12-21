@@ -26,7 +26,7 @@ use crate::run::own::{OwnRequest, PeersAnswer, PeersRequest};
 use crate::theme;
 use crate::window::Window;
 
-mod offers;
+pub(crate) mod offers;
 pub(crate) mod removal;
 #[cfg(test)]
 mod tests;
@@ -87,6 +87,7 @@ pub(crate) fn capability_key(capability: PeerCapability) -> String {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeersView {
     offer: Option<offers::Review>,
+    offer_message: Option<(String, String)>,
     #[cfg(any(debug_assertions, test))]
     pub(crate) preview_editor: bool,
     #[cfg(any(debug_assertions, test))]
@@ -197,11 +198,12 @@ impl PeersView {
         self.edit
             .as_ref()
             .is_some_and(|edit| !edit.is_saving() && edit.draft().request().is_some())
+            || self.offer.as_ref().is_some_and(offers::Review::has_input)
             || matches!(self.sharing_review, Some((_, true)))
     }
 
     pub(super) fn discard_input(&mut self) {
-        self.offer = None;
+        self.offer.take_if(|f| !f.busy);
         self.edit.take_if(|edit| !edit.is_saving());
         self.sharing_review = None;
     }
@@ -314,6 +316,9 @@ impl Window {
         }
         if self.model.access_reading().editor.draft().is_some() {
             self.cancel_remote_edit(tx);
+            return true;
+        }
+        if self.settings.peers.disarm_offer(tx) {
             return true;
         }
         if self.cancel_peer_edit(tx) {
@@ -1093,6 +1098,23 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
                 .child(direction("inbound", "Inbound", machine.inbound())),
         );
     if open {
+        if let Some((_, message)) = window
+            .settings
+            .peers
+            .offer_message
+            .as_ref()
+            .filter(|(target, _)| target == pin)
+        {
+            body = body.child(
+                text(message.clone())
+                    .key(key("offer-message"))
+                    .role("alert")
+                    .label(message.clone())
+                    .font(kit.ty.small)
+                    .color(theme::role(kit, StatusRole::Warning))
+                    .wrap(),
+            );
+        }
         let here = &window.local_machine;
         let pending = |part: &str, offer: PendingOffer| {
             let summary = offer.summary();

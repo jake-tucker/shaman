@@ -1437,13 +1437,11 @@ impl PairBack {
                     })?
                     .ok_or_else(offer_not_found)?;
             }
-            AnswerOfferRequest::Rename { expected, name } => {
-                (name.trim().to_owned(), None, Some(expected))
-            }
+            AnswerOfferRequest::Rename { expected, name } => (name, None, Some(expected)),
             AnswerOfferRequest::Accept {
                 name,
                 network_sharing,
-            } => (name.trim().to_owned(), network_sharing, None),
+            } => (name, network_sharing, None),
         };
         validate_remote_name(&name)?;
         redeemer.ensure_remote_name_available(&name)?;
@@ -1469,7 +1467,7 @@ impl PairBack {
                         format!("This offer is paused. {why} You can cancel acceptance."),
                     ));
                 }
-                Standing::Redeeming { .. } => {
+                Standing::Redeeming { name: current, .. } if expected.as_ref() == Some(current) => {
                     return Err(PairingFailure::new(
                         SessionErrorCode::OfferBeingRedeemed,
                         "Pairing is in progress. The name is locked.",

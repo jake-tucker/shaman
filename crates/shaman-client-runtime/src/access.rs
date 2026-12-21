@@ -212,6 +212,25 @@ pub fn spawn_offer_notice_claim<A: Send + 'static>(
     answers: tokio::sync::mpsc::UnboundedSender<A>,
     answer: fn(uuid::Uuid, bool) -> A,
 ) {
+    spawn_offer_notice_claim_with_retry(
+        commands,
+        id,
+        claimant,
+        answers,
+        answer,
+        TELLING_PACE.first,
+    );
+}
+
+/// Same attachment and claimant across lost replies. The first retry delay is injectable.
+pub fn spawn_offer_notice_claim_with_retry<A: Send + 'static>(
+    commands: Administration,
+    id: uuid::Uuid,
+    claimant: uuid::Uuid,
+    answers: tokio::sync::mpsc::UnboundedSender<A>,
+    answer: fn(uuid::Uuid, bool) -> A,
+    first: Duration,
+) {
     let channel = answers.clone();
     tokio::spawn(async move {
         let claim = || async {
@@ -233,7 +252,7 @@ pub fn spawn_offer_notice_claim<A: Send + 'static>(
         };
         tokio::select! {
             _ = channel.closed() => {}
-            _ = tell_until_heard(claim, TELLING_PACE) => {}
+            _ = tell_until_heard(claim, TellingPace { first, ..TELLING_PACE }) => {}
         }
     });
 }
