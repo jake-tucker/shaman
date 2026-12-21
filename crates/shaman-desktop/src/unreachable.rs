@@ -15,6 +15,7 @@ use shaman_protocol::{InterruptionPhase, UnreachableReason};
 
 use crate::theme;
 use crate::window::Window;
+use shaman_client_model::relays::RecoveryAction;
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ mod tests;
 pub(crate) const UNREACHABLE: &str = "unreachable";
 
 /// Action button label for retrying an Unreachable Remote.
+#[cfg(test)]
 pub(crate) const TRY_AGAIN: &str = "Try again";
 
 /// Action button label while an explicit retry attempt is in flight.
@@ -63,7 +65,7 @@ struct BannerReading {
     origin: shaman_protocol::Outlook,
     summary: String,
     detail: Option<String>,
-    login_relay: Option<(String, &'static str)>,
+    action: RecoveryAction,
     retrying: bool,
 }
 
@@ -90,7 +92,7 @@ fn banner_reading_for_origin(
                 .unwrap_or("Refreshing session")
                 .to_owned(),
             detail: None,
-            login_relay: None,
+            action: RecoveryAction::Retry,
             retrying: window.model.is_origin_retrying(origin),
         });
     }
@@ -106,30 +108,32 @@ fn banner_reading_for_origin(
                 phase.banner_label().unwrap_or("Reconnecting")
             ),
             detail: None,
-            login_relay: None,
+            action: RecoveryAction::Retry,
             retrying: window.model.is_origin_retrying(origin),
         }),
         InterruptionPhase::Unreachable => {
             window.model.connection().presented_recovery(origin)?;
             let reason = window.model.recovery_reason(origin);
             let retrying = window.model.is_origin_retrying(origin);
-            let summary = summary_text(name, reason);
-            let detail = reason.and_then(unreachable_reason_actionable_in_full);
-            let login_relay = match reason {
-                Some(UnreachableReason::RelayLoginNeeded { relay }) => {
-                    Some((relay.clone(), window.model.relay_remedy(relay).label()))
-                }
-                Some(UnreachableReason::RelayDifferentAccounts { relay, .. }) => Some((
-                    relay.clone(),
-                    shaman_client_model::relays::RelayRemedy::Review.label(),
-                )),
-                _ => None,
+            let action = window.interruption_action(origin);
+            let (summary, detail) = match &action {
+                RecoveryAction::Details {
+                    summary,
+                    explanation,
+                } => (
+                    format!("{name} · {summary}"),
+                    Some((*explanation).to_owned()),
+                ),
+                _ => (
+                    summary_text(name, reason),
+                    reason.and_then(unreachable_reason_actionable_in_full),
+                ),
             };
             Some(BannerReading {
                 origin: origin.clone(),
                 summary,
                 detail,
-                login_relay,
+                action,
                 retrying,
             })
         }
@@ -145,7 +149,7 @@ pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
     let action = action_button(
         UNREACHABLE_ACTION_KEY,
         reading.origin.clone(),
-        reading.login_relay,
+        reading.action.clone(),
         reading.retrying,
         kit,
     );
@@ -174,6 +178,7 @@ pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
         .child(action);
     let mut head = head;
     if let Some(name) = reading.origin.remote_name().map(str::to_owned)
+        && !matches!(reading.action, RecoveryAction::Details { .. })
         && window.model.remotes().named(&name).is_some()
     {
         head = head.child(details_button(name, "composer", kit));
@@ -224,7 +229,7 @@ pub(crate) fn dialog_banner_for_origin(
     let action = action_button(
         format!("{dialog_prefix}-unreachable-action"),
         reading.origin.clone(),
-        reading.login_relay,
+        reading.action.clone(),
         reading.retrying,
         kit,
     );
@@ -249,6 +254,7 @@ pub(crate) fn dialog_banner_for_origin(
         .child(action);
     let mut head = head;
     if let Some(name) = reading.origin.remote_name().map(str::to_owned)
+        && !matches!(reading.action, RecoveryAction::Details { .. })
         && window.model.remotes().named(&name).is_some()
     {
         head = head.child(details_button(name, dialog_prefix, kit));
@@ -282,47 +288,41 @@ pub(crate) fn dialog_banner_for_origin(
 fn action_button(
     key: impl Into<String>,
     origin: shaman_protocol::Outlook,
-    login_relay: Option<(String, &'static str)>,
+    action: RecoveryAction,
     retrying: bool,
     kit: &Kit,
 ) -> El {
-    let key = key.into();
-    if let Some((relay, label)) = login_relay {
-        Button::new(label)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.recover_at_relay(tx, &relay);
-            })
-            .build(kit)
-            .key(key)
-            .preserve_focus_on_press(true)
-    } else if retrying {
-        Button::new(TRYING)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(true)
-            .build(kit)
-            .key(key)
-            .preserve_focus_on_press(true)
-    } else {
-        Button::new(TRY_AGAIN)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |window: &mut Window, tx: &mut Tx| {
-                if origin == *window.model.outlook() {
-                    window.retry_unreachable_outlook(tx);
-                } else {
-                    window.retry_unreachable_origin(origin.clone());
-                }
-            })
-            .build(kit)
-            .key(key)
-            .preserve_focus_on_press(true)
-    }
+    let busy = retrying && action == RecoveryAction::Retry;
+    Button::new(if busy { TRYING } else { action.label() })
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(busy)
+        .on_press(move |w: &mut Window, tx: &mut Tx| w.recover_origin(tx, &origin))
+        .build(kit)
+        .key(key.into())
+        .preserve_focus_on_press(true)
 }
 
 impl Window {
+    pub(crate) fn recover_origin(&mut self, tx: &mut Tx, origin: &shaman_protocol::Outlook) {
+        self.sidebar.unreachable_menu = None;
+        match self.interruption_action(origin) {
+            RecoveryAction::Relay { address, remedy } => {
+                self.open_relay_remedy(tx, &address, remedy)
+            }
+            RecoveryAction::Details { .. } => {
+                if let Some(name) = origin.remote_name() {
+                    self.show_recovery_details(name, tx);
+                }
+            }
+            RecoveryAction::Retry => {
+                if !self.model.is_origin_retrying(origin) {
+                    self.retry_unreachable_origin(origin.clone());
+                }
+            }
+        }
+    }
+
     /// Retries the current Outlook's Unreachable Remote immediately (`"Try again"` or `⌘R` / `Ctrl+R`), or says why
     /// the command is unavailable on the composer line.
     pub(crate) fn retry_unreachable_outlook(&mut self, tx: &mut Tx) {
@@ -336,14 +336,7 @@ impl Window {
         let Some(origin) = self.model.remote_retry_origin() else {
             return;
         };
-        if self.model.is_origin_retrying(&origin) {
-            return;
-        }
-        if let Some(address) = self.model.recovery_login(&origin).map(str::to_owned) {
-            self.recover_at_relay(tx, &address);
-        } else {
-            self.retry_unreachable_origin(origin);
-        }
+        self.recover_origin(tx, &origin);
     }
 
     /// Refuses an act on a Session or Workspace of `origin` when `origin` is an Unreachable Remote, or one that does not
@@ -401,16 +394,7 @@ fn details_button(name: String, prefix: &str, kit: &Kit) -> El {
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .on_press(move |window: &mut Window, tx: &mut Tx| {
-            if window.has_picker_open() {
-                window.close_pickers_and_focus_composer();
-            }
-            if window.run_command(SemanticCommandId::RemoteAccessOpen, tx)
-                && window.settings.is_open()
-            {
-                window.toggle_remote_details(&name);
-                let row = crate::settings::serving::remote_row_key(&name);
-                tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, row);
-            }
+            window.show_recovery_details(&name, tx);
         })
         .build(kit)
         .key(key)

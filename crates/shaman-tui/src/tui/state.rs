@@ -2197,10 +2197,18 @@ impl TuiState {
         self.model.recovery_reason(outlook)
     }
 
-    /// The Relay a login is needed at for the Origin to be reached, where
-    /// that is why it cannot be.
-    pub(super) fn relay_login_needed(&self, outlook: &Outlook) -> Option<&str> {
-        self.unreachable_reason(outlook)?.relay_login_needed()
+    pub(super) fn recovery_action(
+        &self,
+        origin: &Outlook,
+    ) -> shaman_client_model::relays::RecoveryAction {
+        let name = origin.remote_name().unwrap_or_default();
+        self.model.recovery_action(
+            origin,
+            self.connect_overlay.checked_status(name),
+            self.connect_overlay.is_wrong_pin(name),
+            self.unreachable_reason(origin)
+                .or_else(|| self.connect_overlay.checked_reason(name)),
+        )
     }
 
     /// Tells the Sidebar which recovering Remotes wait on a login, read from
@@ -2212,7 +2220,9 @@ impl TuiState {
             .connection()
             .recoveries()
             .map(|(outlook, _)| outlook)
-            .filter(|outlook| self.relay_login_needed(outlook).is_some())
+            .filter(|outlook| {
+                self.recovery_action(outlook) != shaman_client_model::relays::RecoveryAction::Retry
+            })
             .cloned()
             .collect();
         self.sidebar.set_logins_needed(waiting);
@@ -2262,6 +2272,7 @@ impl TuiState {
         {
             return;
         }
+        self.model.relay_listing(&listing);
         self.picture_relays(|overlay| overlay.receive_pushed(listing));
     }
 
@@ -7974,13 +7985,25 @@ impl Application {
         if !self.state.is_unreachable(&outlook) {
             return ApplicationTransition::Continue;
         }
-        if let Some(relay) = self.state.relay_login_needed(&outlook) {
-            let relay = relay.to_owned();
-            return self.log_in_at_relay(relay);
+        use shaman_client_model::relays::{RecoveryAction, RelayRemedy};
+        match self.state.recovery_action(&outlook) {
+            RecoveryAction::Relay {
+                address,
+                remedy: RelayRemedy::Review,
+            } => {
+                self.state.close_composer_mode();
+                ApplicationTransition::ListRelays(self.state.relay_overlay.review_at(address))
+            }
+            RecoveryAction::Relay { address, .. } => self.log_in_at_relay(address),
+            RecoveryAction::Details { .. } => {
+                self.state.close_composer_mode();
+                self.state.connect_overlay.open_for(outlook);
+                ApplicationTransition::BeginConnecting
+            }
+            RecoveryAction::Retry => ApplicationTransition::RetryCatalogOrigin(
+                self.state.model.sidebar_mut().retry_origin(outlook),
+            ),
         }
-        ApplicationTransition::RetryCatalogOrigin(
-            self.state.model.sidebar_mut().retry_origin(outlook),
-        )
     }
 
     /// What the identity modal's button pressed asks for.
@@ -16385,11 +16408,6 @@ fn relay_login_transition(act: Option<RelayLoginAct>) -> ApplicationTransition {
     }
 }
 
-/// Follows each of the Relay logins named, where there are any to follow.
-/// Whether the Relay at `address` is, as `relays` picture it, still in the
-/// lapse `lapse` of its Login: held, its Login not standing again, and come
-/// to no later lapse. The Server no longer asking a Notice of it — given to
-/// a Client, this one perhaps — does not end it.
 /// What choosing whether a Relay is Served through asks of the Client's own
 /// Server, where it asks anything.
 fn serve_through_transition(

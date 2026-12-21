@@ -6,21 +6,11 @@
 
 use crate::protocol::UnreachableReason;
 
-/// What the offer to try again says where a login is what is in the way.
-pub(super) use shaman_client_model::relays::LOGIN_TO_RECONNECT;
-
-/// What the offer to try again a Remote out of reach for `reason` says: where
-/// a login is what is in the way, that it is needed, since that offer leads
-/// to the login rather than trying again at once.
-pub(super) fn offer(reason: Option<&UnreachableReason>) -> &'static str {
-    if reason
-        .and_then(UnreachableReason::relay_login_needed)
-        .is_some()
-    {
-        LOGIN_TO_RECONNECT
-    } else {
-        "Try again"
-    }
+pub(super) fn offer(
+    state: &super::state::TuiState,
+    origin: &crate::protocol::Outlook,
+) -> &'static str {
+    state.recovery_action(origin).label()
 }
 
 /// `reason` in brief.

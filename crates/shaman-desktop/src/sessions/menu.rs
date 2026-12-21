@@ -12,7 +12,7 @@ use rune_kit::{Kit, MenuItem, context_menu};
 use shaman_client_model::sidebar::words;
 
 use super::is_origin_unreachable;
-use crate::unreachable::{TRY_AGAIN, TRYING};
+use crate::unreachable::TRYING;
 use crate::window::Window;
 
 /// The list of rows, as the trigger of the menu a secondary press on a row opens over it.
@@ -112,27 +112,26 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
         .min_width(200.0)
         .on_close_tx(|window: &mut Window, _| window.sidebar.unreachable_menu = None);
     if let Some(menu) = unreachable_menu {
-        if let Some(relay) = window.model.recovery_login(&menu.origin).map(str::to_owned) {
-            unreachable_built = unreachable_built.item(
-                MenuItem::new(window.model.relay_remedy(&relay).label())
-                    .key("unreachable-menu-login")
-                    .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
-                        window.sidebar.unreachable_menu = None;
-                        window.recover_at_relay(tx, &relay);
-                    }),
-            );
+        let origin = menu.origin.clone();
+        let action = window.interruption_action(&origin);
+        let busy = action == shaman_client_model::relays::RecoveryAction::Retry
+            && window.model.is_origin_retrying(&origin);
+        let key = if matches!(
+            action,
+            shaman_client_model::relays::RecoveryAction::Relay { .. }
+        ) {
+            "unreachable-menu-login"
         } else {
-            let retrying = window.model.is_origin_retrying(&menu.origin);
-            let origin = menu.origin.clone();
-            unreachable_built = unreachable_built.item(
-                MenuItem::new(if retrying { TRYING } else { TRY_AGAIN })
-                    .key("unreachable-menu-retry")
-                    .disabled(retrying)
-                    .on_select(move |window: &mut Window| {
-                        window.retry_unreachable_origin(origin.clone());
-                    }),
-            );
-        }
+            "unreachable-menu-retry"
+        };
+        unreachable_built = unreachable_built.item(
+            MenuItem::new(if busy { TRYING } else { action.label() })
+                .key(key)
+                .disabled(busy)
+                .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
+                    window.recover_origin(tx, &origin)
+                }),
+        );
     }
     unreachable_built
         .build(kit, layer)

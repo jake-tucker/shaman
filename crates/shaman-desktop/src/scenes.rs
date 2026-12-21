@@ -1853,6 +1853,36 @@ pub(crate) const SCENES: &[Scene] = &[
         let listing = fixtures::lapsed_relay(w, None);
         fixtures::relay_listing(w, listing);
     }),
+    ("unreachable-different-accounts", |w| {
+        let account = shaman_protocol::RelayAccount {
+            username: "alex".into(),
+            provider: "github".into(),
+        };
+        pose_unreachable_remote_open(
+            w,
+            Some(shaman_protocol::UnreachableReason::RelayDifferentAccounts {
+                relay: "https://relay.example".into(),
+                account: Box::new(account.clone()),
+            }),
+        );
+        let mut listing = fixtures::lapsed_relay(w, None);
+        listing.relays[0].account = Some(account);
+        listing.relays[0].state = shaman_protocol::RelayState::LoggedIn;
+        fixtures::relay_listing(w, listing);
+    }),
+    ("unreachable-wrong-identity", |w| {
+        pose_unreachable_remote_open(w, None);
+        w.land_remote_connectivity_checked(
+            "studio".into(),
+            Ok(shaman_protocol::RemoteHealth {
+                status: shaman_protocol::RemoteStatus::Unavailable,
+                wrong_pin: true,
+                protocol_version: None,
+                host: None,
+                unreachable: None,
+            }),
+        );
+    }),
     // An unheld Remote Session waiting to open while its Remote is Unreachable.
     ("unreachable-waiting-open", |w| {
         attached(w, Platform::current());

@@ -954,13 +954,18 @@ async fn a_relays_state_reaches_the_servers_clients_and_each_lapse_asks_for_one_
 
     // Each Client claims as the one run it is.
     let (attached, slowest) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    // Lose the successful reply. A second client can race the retry, but
+    // the original claimant still owns this exact lapse.
+    let _ = server
+        .client
+        .claim_relay_login_needed_notice(&address, first, attached)
+        .await
+        .expect("deliver the claim");
     assert!(
-        server
-            .client
-            .claim_relay_login_needed_notice(&address, first, attached)
+        !slower
+            .claim_relay_login_needed_notice(&address, first, slowest)
             .await
-            .expect("claim the Notice"),
-        "the first Client to claim the lapse's Notice is given it"
+            .unwrap()
     );
     assert!(
         server

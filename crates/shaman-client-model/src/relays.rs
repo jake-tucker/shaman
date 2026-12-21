@@ -415,12 +415,18 @@ impl AccessFlow {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RelayLoginLapse {
+    address: String,
+    id: Uuid,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Recovery {
     observed: Option<(Uuid, u64)>,
-    heard: std::collections::HashSet<(String, Uuid)>,
-    pending: Vec<(String, Uuid)>,
-    claiming: Vec<(String, Uuid)>,
+    heard: std::collections::HashSet<RelayLoginLapse>,
+    pending: Vec<RelayLoginLapse>,
+    claiming: Vec<RelayLoginLapse>,
     logged_in: std::collections::HashSet<String>,
     pub(crate) retries: Vec<(shaman_protocol::Outlook, String)>,
 }
@@ -455,7 +461,32 @@ impl RelayRemedy {
     }
 }
 
-pub fn definitive(status: shaman_protocol::RemoteStatus) -> bool {
+/// Local action for an interruption, chosen before either client renders it.
+/// Reviewing a different account must never renew credentials automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Retry,
+    Relay {
+        address: String,
+        remedy: RelayRemedy,
+    },
+    Details {
+        summary: &'static str,
+        explanation: &'static str,
+    },
+}
+
+impl RecoveryAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Retry => "Try again",
+            Self::Relay { remedy, .. } => remedy.label(),
+            Self::Details { .. } => "Review connection details",
+        }
+    }
+}
+
+pub fn ends_transport_recovery(status: shaman_protocol::RemoteStatus) -> bool {
     use shaman_protocol::RemoteStatus::*;
     matches!(status, Revoked | Behind | Ahead)
 }
@@ -476,6 +507,81 @@ impl ClientModel {
         }
     }
 
+    pub fn recovery_action(
+        &self,
+        origin: &shaman_protocol::Outlook,
+        checked: Option<shaman_protocol::RemoteStatus>,
+        wrong_pin: bool,
+        reason: Option<&shaman_protocol::UnreachableReason>,
+    ) -> RecoveryAction {
+        use crate::connectivity::{PAUSED_ACCESS_REMEDY, WRONG_PIN_ATTEMPT_MESSAGE};
+        use shaman_protocol::{RemoteStatus as Status, UnreachableReason as Reason};
+        let remote = origin
+            .remote_name()
+            .and_then(|name| self.remotes().named(name));
+        let status = remote
+            .map(|r| r.status)
+            .filter(|s| ends_transport_recovery(*s))
+            .or(checked);
+        let details = |summary, explanation| RecoveryAction::Details {
+            summary,
+            explanation,
+        };
+        match status {
+            Some(Status::Revoked) => {
+                return details(
+                    "Pairing ended",
+                    "Pair again with a fresh invite in the terminal.",
+                );
+            }
+            Some(Status::Behind) => {
+                return details(
+                    "Update Shaman there",
+                    "Update Shaman on the remote machine. The pairing stays in place.",
+                );
+            }
+            Some(Status::Ahead) => {
+                return details(
+                    "Update Shaman here",
+                    "Update Shaman on this machine. The pairing stays in place.",
+                );
+            }
+            _ => {}
+        }
+        match self.access_on(origin).barred() {
+            Some(crate::remote_access::Barred::Paused) => {
+                return details("Access paused", PAUSED_ACCESS_REMEDY);
+            }
+            Some(crate::remote_access::Barred::SessionsNotAllowed) => {
+                return details(
+                    "Session access unavailable",
+                    "Ask the remote machine’s owner to allow reading sessions.",
+                );
+            }
+            None => {}
+        }
+        let relay = match reason.and_then(|r| self.current_transport_reason(r)) {
+            Some(Reason::RelayDifferentAccounts { relay, .. }) => {
+                Some((relay, RelayRemedy::Review))
+            }
+            Some(Reason::RelayLoginNeeded { relay }) => Some((relay, self.relay_remedy(relay))),
+            _ => None,
+        };
+        if let Some((address, remedy)) = relay
+            && (remedy == RelayRemedy::Login || !wrong_pin)
+        {
+            return RecoveryAction::Relay {
+                address: address.clone(),
+                remedy,
+            };
+        }
+        if wrong_pin {
+            details("Wrong server identity", WRONG_PIN_ATTEMPT_MESSAGE)
+        } else {
+            RecoveryAction::Retry
+        }
+    }
+
     pub fn recovery_reason(
         &self,
         origin: &shaman_protocol::Outlook,
@@ -484,7 +590,7 @@ impl ClientModel {
         if origin
             .remote_name()
             .and_then(|name| self.remotes().named(name))
-            .is_some_and(|r| definitive(r.status))
+            .is_some_and(|r| ends_transport_recovery(r.status))
         {
             return None;
         }
@@ -503,10 +609,6 @@ impl ClientModel {
         } else {
             Some(reason)
         }
-    }
-
-    pub fn recovery_login(&self, origin: &shaman_protocol::Outlook) -> Option<&str> {
-        self.recovery_reason(origin)?.relay_login_needed()
     }
 
     pub fn observe_local_relays(&mut self) {
@@ -530,18 +632,26 @@ impl ClientModel {
     pub fn observe_relay_recovery(&mut self, rows: &[Relay]) -> bool {
         let mut newly_logged_in = Vec::new();
         let state = &mut self.login_recovery;
-        state.pending.retain(|(address, id)| {
+        state.pending.retain(|RelayLoginLapse { address, id }| {
             rows.iter()
                 .any(|r| r.address == *address && r.login_needed_notice == Some(*id))
         });
-        state.claiming.retain(|(a, id)| lapse_lasts(rows, a, *id));
-        state.heard.retain(|(a, id)| lapse_lasts(rows, a, *id));
+        state
+            .claiming
+            .retain(|l| lapse_lasts(rows, &l.address, l.id));
+        state.heard.retain(|l| lapse_lasts(rows, &l.address, l.id));
         let mut fresh = false;
         for row in rows {
             if let Some(id) = row.login_needed_notice
-                && state.heard.insert((row.address.clone(), id))
+                && state.heard.insert(RelayLoginLapse {
+                    address: row.address.clone(),
+                    id,
+                })
             {
-                state.pending.push((row.address.clone(), id));
+                state.pending.push(RelayLoginLapse {
+                    address: row.address.clone(),
+                    id,
+                });
                 fresh = true;
             }
             if row.state == RelayState::LoggedIn && !state.logged_in.contains(&row.address) {
@@ -573,18 +683,21 @@ impl ClientModel {
     }
 
     pub fn pending_login_claim(&self) -> Option<Uuid> {
-        self.login_recovery.pending.first().map(|(_, id)| *id)
+        self.login_recovery.pending.first().map(|l| l.id)
     }
 
     pub fn take_login_claims(&mut self) -> Vec<(String, Uuid)> {
         let pending = std::mem::take(&mut self.login_recovery.pending);
         self.login_recovery.claiming.extend(pending.iter().cloned());
-        pending
+        pending.into_iter().map(|l| (l.address, l.id)).collect()
     }
 
     pub fn accept_login_claim(&mut self, address: &str, id: Uuid, claimed: bool) -> bool {
         let waiting = &mut self.login_recovery.claiming;
-        let Some(i) = waiting.iter().position(|(a, l)| a == address && *l == id) else {
+        let Some(i) = waiting
+            .iter()
+            .position(|l| l.address == address && l.id == id)
+        else {
             return false;
         };
         waiting.remove(i);
@@ -600,7 +713,8 @@ impl ClientModel {
                     && !origin
                         .remote_name()
                         .and_then(|name| self.remotes().named(name))
-                        .is_some_and(|r| definitive(r.status))
+                        .is_some_and(|r| ends_transport_recovery(r.status))
+                    && self.access_on(&origin).barred().is_none()
                     && !self.is_origin_retrying(&origin))
                 .then_some(origin)
             })
@@ -1103,6 +1217,35 @@ mod tests {
             assert_eq!(availability(row, serving) == "On", serving);
             row.serve_through = false;
             assert_eq!(availability(row, serving), "Off");
+        }
+    }
+
+    #[test]
+    fn an_eligible_login_beats_an_identity_mismatch_but_never_authenticated_removal_or_incompatibility()
+     {
+        use shaman_protocol::{Outlook, RemoteStatus, UnreachableReason};
+        let (list, _) = example();
+        let mut client = crate::fixtures::model();
+        let origin = Outlook::Remote("studio".into());
+        let reason = UnreachableReason::RelayLoginNeeded {
+            relay: list.relays[0].address.clone(),
+        };
+        client.relay_listing(&list);
+        let action = |status, reason| client.recovery_action(&origin, Some(status), true, reason);
+        assert_eq!(
+            action(RemoteStatus::Unavailable, Some(&reason)).label(),
+            "Log in to reconnect"
+        );
+        for (status, expected) in [
+            (RemoteStatus::Unavailable, "Wrong server identity"),
+            (RemoteStatus::Revoked, "Pairing ended"),
+            (RemoteStatus::Behind, "Update Shaman there"),
+            (RemoteStatus::Ahead, "Update Shaman here"),
+        ] {
+            let cause = (status != RemoteStatus::Unavailable).then_some(&reason);
+            assert!(
+                matches!(action(status,cause),RecoveryAction::Details{summary,..} if summary==expected)
+            );
         }
     }
 

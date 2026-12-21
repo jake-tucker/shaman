@@ -1612,6 +1612,88 @@ async fn route_ownership_distinct_relay_generations_and_policy_cuts() {
     .expect("test timed out");
 }
 
+/// Cut the actual UDP route carrying a live stream. With no standby the
+/// replacement has to validate after the loss, before it can carry work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_handoff_continues_one_stream_with_and_without_a_validated_backup() {
+    for ready in [true, false] {
+        timeout(TEST_TIMEOUT, async {
+            let relay = RouteOwner::Relay {
+                association_id: 178,
+                generation: 1,
+            };
+            let mut rig =
+                LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)])
+                    .await;
+            let target = || RouteDescriptor::from_remote(relay, rig.router.addr(1));
+            let standby = if ready {
+                Some(
+                    rig.client_coord
+                        .open_and_validate_standby(target())
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let connection = rig.client_conn.stable_id();
+            rig.read_next_revisions(2, Duration::from_secs(2)).await;
+            assert_eq!(
+                rig.client_coord
+                    .observed_paths()
+                    .borrow()
+                    .validated_backups
+                    .len(),
+                usize::from(ready)
+            );
+            rig.router.cut_both(0);
+            rig.client_coord
+                .mark_path_doubtful(PathId::ZERO)
+                .await
+                .unwrap();
+            let path = if let Some((_, path)) = standby {
+                path
+            } else {
+                let (route, path) = rig
+                    .client_coord
+                    .open_replacement(
+                        RouteDescriptor::from_remote(relay, rig.router.addr(1)),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rig.client_coord
+                        .wait_validated_both_ends(route)
+                        .await
+                        .unwrap(),
+                    path
+                );
+                path
+            };
+            wait_async_until(Duration::from_secs(2), || {
+                let coord = rig.client_coord.clone();
+                async move { coord.snapshot().await.unwrap().active_primary == Some(path) }
+            })
+            .await;
+            let before = rig.server_stream_frames(path);
+            rig.read_next_revisions(3, Duration::from_secs(2)).await;
+            assert!(rig.server_stream_frames(path) > before);
+            assert_eq!(rig.client_conn.stable_id(), connection);
+            assert!(
+                rig.client_coord
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .fresh_recovery
+                    .is_none()
+            );
+        })
+        .await
+        .expect("network handoff stalled");
+    }
+}
+
 /// Acceptance checks 2 & 3:
 /// - Loss of all routes with no replacement credit automatically emits
 ///   `MultipathEvent::FreshRecoveryRequired(AllRoutesLostNoCredit)` on silence detection

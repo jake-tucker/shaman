@@ -242,23 +242,32 @@ fn a_remote_its_relay_joins_under_another_account_says_so_and_what_to_do_until_i
             "the relay, the account and what to do are said at {width} columns: {rows:?}"
         );
     }
-    // Its offer tries again, as for any loss: no login is to be begun where
-    // this Server already stands.
-    let rows = rendered_application_rows_at(&application, 80, 15);
+    // Review the current account without starting another login.
+    let rows = rendered_application_rows_at(&application, 96, 15);
     assert!(
-        rows.iter()
-            .any(|row| row
-                .contains("studio is unreachable · retrying in 4s (attempt 3) · Try again")),
+        rows.iter().any(|row| row.contains("· Review relay")),
         "{rows:?}"
     );
-    assert!(matches!(
-        application
-            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-                SemanticCommandId::RemoteRetry,
-            )))
-            .expect("take the offer by key"),
-        ApplicationTransition::RetryCatalogOrigin(_)
-    ));
+    let ApplicationTransition::ListRelays(request) = application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::RemoteRetry,
+        )))
+        .expect("review the relay")
+    else {
+        panic!("open local relays")
+    };
+    let answer = application
+        .handle_event(ApplicationEvent::RelaysListed {
+            request,
+            listing: RelayListing {
+                instance: SERVER,
+                revision: 1,
+                relays: vec![company_relay(RelayState::LoggedIn)],
+            },
+        })
+        .unwrap();
+    assert_eq!(answer, ApplicationTransition::Continue);
+    crate::tui_rendering::support::key(&mut application, KeyCode::Esc);
 
     // What the reader asks of the Remote meanwhile is refused saying so.
     type_terminal_text(&mut application, "words worth keeping");
@@ -360,6 +369,11 @@ fn a_remote_out_of_reach_for_want_of_a_login_says_so_and_its_offer_leads_to_the_
     );
     grace_elapses(&mut application, studio());
 
+    push_relays(
+        &mut application,
+        0,
+        vec![company_relay(RelayState::LoginNeeded)],
+    );
     // Unreachable like any other, its offer to try again saying a login is
     // needed, and why said in full above it however narrow the terminal.
     for width in [80, 56] {
@@ -606,6 +620,43 @@ fn once_its_relay_is_logged_in_at_again_the_remote_offers_to_try_again() {
 }
 
 #[test]
+fn unreachable_relay_routes_retry_to_review_without_requesting_new_credentials() {
+    let mut app = application_looking_at_studio();
+    push_relays(&mut app, 1, vec![company_relay(RelayState::Unreachable)]);
+    studio_stops_answering_because(
+        &mut app,
+        1,
+        Duration::from_secs(5),
+        Some(relay_login_needed()),
+    );
+    grace_elapses(&mut app, studio());
+    let screen = prose(&rendered_application_rows_at(&app, 110, 15));
+    assert!(
+        screen.contains("Review relay") && !screen.contains("Log in to reconnect"),
+        "{screen}"
+    );
+    let ApplicationTransition::ListRelays(request) = app
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::RemoteRetry,
+        )))
+        .unwrap()
+    else {
+        panic!("review the unreachable relay")
+    };
+    let answer = app
+        .handle_event(ApplicationEvent::RelaysListed {
+            request,
+            listing: RelayListing {
+                instance: SERVER,
+                revision: 2,
+                relays: vec![company_relay(RelayState::Unreachable)],
+            },
+        })
+        .unwrap();
+    assert_eq!(answer, ApplicationTransition::Continue);
+}
+
+#[test]
 fn a_relay_the_server_holds_no_entry_for_is_offered_to_be_added_and_logged_in_at() {
     let mut application = application_looking_at_studio();
     studio_stops_answering_because(
@@ -614,6 +665,10 @@ fn a_relay_the_server_holds_no_entry_for_is_offered_to_be_added_and_logged_in_at
         Duration::from_secs(5),
         Some(relay_login_needed()),
     );
+    push_relays(&mut application, 1, Vec::new());
+    grace_elapses(&mut application, studio());
+    let screen = prose(&rendered_application_rows_at(&application, 140, 24));
+    assert!(screen.contains("Review and add relay"), "{screen}");
     let ApplicationTransition::ListRelays(listing) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::RemoteRetry,

@@ -308,6 +308,13 @@ impl RelayOverlay {
         self.ask_for_listing()
     }
 
+    /// Select the entry without starting or renewing a login.
+    pub(super) fn review_at(&mut self, address: String) -> RelayRequest {
+        let request = self.open();
+        self.select_on_listing = Some(address);
+        request
+    }
+
     pub(super) fn login_after_listing(&mut self, address: String) {
         self.log_in_at = Some(address);
     }
@@ -507,12 +514,20 @@ impl RelayOverlay {
             self.take(listing);
         }
         self.listing_landed(None);
+        if let Some(address) = self.select_on_listing.take()
+            && let Some(index) = self.position(&address)
+        {
+            self.selected = index;
+            self.window.reveal();
+        }
         if let Some(address) = self.log_in_at.take() {
             match self.position(&address) {
                 Some(index) => {
                     self.selected = index;
                     self.window.reveal();
-                    if let Some(act) = self.log_in_to(address, false) {
+                    if self.relays[index].state != RelayState::Unreachable
+                        && let Some(act) = self.log_in_to(address, false)
+                    {
                         return ListingLanded::LogIn(act);
                     }
                 }

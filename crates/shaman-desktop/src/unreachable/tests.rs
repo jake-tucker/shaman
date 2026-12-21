@@ -1222,6 +1222,132 @@ fn settlement_retries_only_the_blocked_origin_once_and_keeps_the_selected_draft(
 }
 
 #[test]
+fn mixed_failures_lead_to_login_then_review_the_identity_and_keep_details_open() {
+    use crate::testing::{land, server};
+    let (mut rt, _, mut replies, origin, _) = open_remote_working_session();
+    let listing = fixtures::lapsed_relay(&rt.state, None);
+    let reason = UnreachableReason::RelayLoginNeeded {
+        relay: listing.relays[0].address.clone(),
+    };
+    land(&mut rt, server(ManagedEvent::Relays(listing)));
+    mark_recovering(&mut rt, &origin, Some(reason), true);
+    rt.update(|w, _| {
+        w.land_remote_connectivity_checked(
+            "studio".into(),
+            Ok(shaman_protocol::RemoteHealth {
+                status: RemoteStatus::Unavailable,
+                wrong_pin: true,
+                protocol_version: None,
+                host: None,
+                unreachable: None,
+            }),
+        )
+    });
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, UNREACHABLE_ACTION_KEY), "Log in to reconnect");
+    mark_recovering(&mut rt, &origin, None, true);
+    assert!(text_of(&rt, UNREACHABLE_LINE_TEXT_KEY).contains("Wrong server identity"));
+    assert_eq!(
+        text_of(&rt, UNREACHABLE_ACTION_KEY),
+        "Review connection details"
+    );
+    press(&mut rt, UNREACHABLE_ACTION_KEY);
+    settle(&mut rt);
+    let key = crate::settings::serving::remote_part_key("studio", "details");
+    assert!(find(&rt, &key).is_some());
+    rt.update(|w, tx| w.show_recovery_details("studio", tx));
+    settle(&mut rt);
+    assert!(find(&rt, &key).is_some());
+    assert!(!asked(&mut replies).iter().any(|a| matches!(
+        a,
+        Ask::Own(crate::run::OwnRequest::CheckRemoteConnectivity { .. })
+            | Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(_))
+    )));
+}
+
+#[test]
+fn account_mismatch_offers_review_on_the_sidebar_and_retry_opens_the_existing_account() {
+    use crate::testing::{land, server};
+    let (mut rt, _, mut replies, origin, _) = open_remote_working_session();
+    let mut listing = fixtures::lapsed_relay(&rt.state, None);
+    let account = RelayAccount {
+        username: "alex".into(),
+        provider: "github".into(),
+    };
+    listing.relays[0].account = Some(account.clone());
+    listing.relays[0].state = shaman_protocol::RelayState::LoggedIn;
+    let reason = UnreachableReason::RelayDifferentAccounts {
+        relay: listing.relays[0].address.clone(),
+        account: Box::new(account),
+    };
+    land(&mut rt, server(ManagedEvent::Relays(listing)));
+    mark_recovering(&mut rt, &origin, Some(reason), true);
+    assert_eq!(text_of(&rt, "unreachable-studio-login"), "Review relay");
+    assert_eq!(text_of(&rt, UNREACHABLE_ACTION_KEY), "Review relay");
+    rt.update(|w, tx| {
+        w.run_command(SemanticCommandId::RemoteRetry, tx);
+    });
+    settle(&mut rt);
+    assert!(rt.state.settings.is_open());
+    assert!(find(&rt, "relay-login-https://relay.example").is_some());
+    assert!(!asked(&mut replies).iter().any(|a| matches!(
+        a,
+        Ask::Runtime(RuntimeRequest::RelayEntries(_) | RuntimeRequest::RetryCatalogOrigin(_))
+    )));
+}
+
+#[test]
+fn desktop_and_terminal_claim_the_same_lapse_and_only_the_winner_displays_it() {
+    use crate::run::{OwnAnswer, OwnRequest};
+    use crate::testing::{hand_own, land, server};
+    use shaman::tui::{Application, ApplicationEvent};
+    let (mut rt, _, mut replies, _, _) = open_remote_working_session();
+    let mut app = Application::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    for (revision, desktop_wins) in [(1, true), (2, false)] {
+        let lapse = uuid::Uuid::from_u128(revision.into());
+        let mut listing = fixtures::lapsed_relay(&rt.state, Some(lapse));
+        listing.revision = revision;
+        let address = listing.relays[0].address.clone();
+        app.handle_event(ApplicationEvent::Managed(
+            shaman::managed_client::ManagedEvent::Relays(listing.clone()),
+        ))
+        .unwrap();
+        assert!(app.take_relay_notice_claims().is_empty());
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_eq!(
+            app.take_relay_notice_claims(),
+            vec![(address.clone(), lapse)]
+        );
+        land(&mut rt, server(ManagedEvent::Relays(listing)));
+        settle(&mut rt);
+        assert!(asked(&mut replies).iter().any(
+            |a| matches!(a,Ask::Own(OwnRequest::ClaimLogin(a,id)) if a==&address && *id==lapse)
+        ));
+        hand_own(
+            &mut rt,
+            OwnAnswer::LoginClaim(address.clone(), lapse, desktop_wins),
+        );
+        app.handle_event(ApplicationEvent::RelayLoginNeededNoticeClaimed {
+            address,
+            lapse,
+            claimed: !desktop_wins,
+        })
+        .unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert_eq!(screen.contains("Login needed at"), !desktop_wins);
+        assert_eq!(find(&rt, "notice-strip-text").is_some(), desktop_wins);
+    }
+}
+
+#[test]
 fn direct_work_stays_connected_while_one_claimed_lapse_offers_login() {
     use crate::run::{OwnAnswer, OwnRequest};
     use crate::testing::{hand_own, land, server};
@@ -1271,6 +1397,8 @@ fn unreachable_debug_scenes_render_without_error() {
     for name in [
         "unreachable-open",
         "unreachable-login-needed",
+        "unreachable-different-accounts",
+        "unreachable-wrong-identity",
         "unreachable-waiting-open",
         "unreachable-provisional",
         "unreachable-landing",

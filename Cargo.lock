@@ -6604,6 +6604,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "png",
  "pulldown-cmark",
+ "ratatui",
  "ring",
  "rune",
  "rune-kit",

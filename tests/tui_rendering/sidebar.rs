@@ -6683,13 +6683,13 @@ fn an_unreachable_remotes_row_says_a_login_is_needed_and_its_offer_leads_to_it()
         .position(|row| sidebar_column(row).contains("studio [unreachable]"))
         .unwrap_or_else(|| panic!("the row is marked: {rows:?}"));
     assert!(
-        sidebar_column(&rows[marked + 1]).contains("Log in to reconnect"),
+        sidebar_column(&rows[marked + 1]).contains("Open relays"),
         "beneath it, its offer says a login is needed: {rows:?}"
     );
     let anchor = open_menu_on(&mut application, "studio [unreachable]");
     let rows = rendered_application_rows_at(&application, WIDE, PRESS_HEIGHT);
     assert!(
-        rows[usize::from(anchor + 1)].contains("Log in to reconnect"),
+        rows[usize::from(anchor + 1)].contains("Open relays"),
         "the menu's offer says a login is needed: {rows:?}"
     );
     let pressed = press_menu_item(&mut application, anchor, 0);
@@ -6737,7 +6737,7 @@ fn an_unreachable_row_keeps_its_mark_and_login_offer_at_the_narrowest_sidebar_an
             "what of the name there is room for leads the row: {rows:?}"
         );
         assert!(
-            sidebar_column(&rows[marked + 1]).contains("Log in to reconnect"),
+            sidebar_column(&rows[marked + 1]).contains("Open relays"),
             "the offer stands whole at {columns} columns: {rows:?}"
         );
     }
@@ -6748,7 +6748,7 @@ fn an_unreachable_row_keeps_its_mark_and_login_offer_at_the_narrowest_sidebar_an
 /// however narrow the Sidebar, and its offer tries it again rather than
 /// leading to a login: this Server already stands at that Relay.
 #[test]
-fn an_unreachable_row_whose_relay_accounts_differ_offers_to_try_again_however_narrow() {
+fn an_unreachable_row_whose_relay_accounts_differ_offers_review_however_narrow() {
     let workspace = workspace_dir();
     let accounts_differ = || shaman::protocol::UnreachableReason::RelayDifferentAccounts {
         relay: "https://relay.company.example".to_owned(),
@@ -6770,8 +6770,8 @@ fn an_unreachable_row_whose_relay_accounts_differ_offers_to_try_again_however_na
             .position(|row| sidebar_column(row).contains("studio [unreachable]"))
             .unwrap_or_else(|| panic!("the row keeps its mark at {columns} columns: {rows:?}"));
         assert!(
-            !sidebar_column(&rows[marked + 1]).contains("Log in"),
-            "no login is offered at {columns} columns: {rows:?}"
+            sidebar_column(&rows[marked + 1]).contains("Review relay"),
+            "review is offered at {columns} columns: {rows:?}"
         );
     }
 
@@ -6780,15 +6780,15 @@ fn an_unreachable_row_whose_relay_accounts_differ_offers_to_try_again_however_na
     let anchor = open_menu_on(&mut application, "studio [unreachable]");
     let rows = rendered_application_rows_at(&application, WIDE, PRESS_HEIGHT);
     assert!(
-        rows[usize::from(anchor + 1)].contains("Try again now"),
-        "the menu offers to try again: {rows:?}"
+        rows[usize::from(anchor + 1)].contains("Review relay"),
+        "the menu offers the relay: {rows:?}"
     );
     assert!(
         matches!(
             press_menu_item(&mut application, anchor, 0),
-            ApplicationTransition::RetryCatalogOrigin(_)
+            ApplicationTransition::ListRelays(_)
         ),
-        "the menu tries the remote again"
+        "the menu opens relay management"
     );
 }
 

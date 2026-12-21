@@ -3212,6 +3212,24 @@ fn expired_renewal_preserves_the_working_account_and_offers_no_automatic_retry()
 }
 
 #[test]
+fn account_review_from_another_settings_group_focuses_login_not_removal() {
+    let mut rt = Opening::new().open().rt;
+    let _replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-relays");
+    rt.update(|w, tx| w.show_settings_group(SettingGroup::General, false, tx));
+    settled(&mut rt);
+    assert_eq!(rt.state.settings.group, SettingGroup::General);
+    rt.update(|w, tx| w.recover_at_relay(tx, "https://relay.example"));
+    settled(&mut rt);
+    assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("relay-login-https://relay.example")
+    );
+}
+
+#[test]
 fn unreachable_relay_has_no_renewal_button() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
@@ -6365,6 +6383,11 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
         LOCAL_NETWORK_PERMISSION_REMEDY
     );
 
+    // Resume access before testing transport remedies independently.
+    let mut remote = remote;
+    remote.capabilities = None;
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
+    settled(&mut rt);
     // Explicit Check connectivity emits one bounded check and coalesces duplicate clicks.
     scroll_list_to(&mut rt, &remote_part_key("studio", "check"));
     settled(&mut rt);

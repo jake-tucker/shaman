@@ -675,6 +675,55 @@ impl Window {
         }
     }
 
+    pub(crate) fn interruption_action(
+        &self,
+        origin: &shaman_protocol::Outlook,
+    ) -> shaman_client_model::relays::RecoveryAction {
+        let health = origin
+            .remote_name()
+            .and_then(|name| self.settings.serving.observations.get(name))
+            .and_then(|o| o.health.as_ref().ok());
+        let reason = self
+            .model
+            .recovery_reason(origin)
+            .or_else(|| health.and_then(|h| h.unreachable.as_ref()));
+        self.model.recovery_action(
+            origin,
+            health.map(|h| h.status),
+            health.is_some_and(|h| h.wrong_pin),
+            reason,
+        )
+    }
+
+    pub(crate) fn show_recovery_details(&mut self, name: &str, tx: &mut Tx) {
+        if self.has_picker_open() {
+            self.close_pickers_and_focus_composer();
+        }
+        if !self.settings.is_open() {
+            self.run_command(super::SemanticCommandId::RemoteAccessOpen, tx);
+        }
+        if !self.settings.is_open() {
+            return;
+        }
+        self.show_settings_group(
+            shaman_protocol::settings::SettingGroup::RemoteAccess,
+            false,
+            tx,
+        );
+        let Some(remote) = self.model.remotes().named(name) else {
+            return;
+        };
+        let pin = remote.fingerprint.clone();
+        self.settings.peers.manage(pin.clone());
+        self.settings.serving.expanded_remote = Some(ExpandedRemote {
+            name: name.to_owned(),
+            pin,
+        });
+        let key = remote_part_key(name, "details-toggle");
+        tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, key.clone());
+        tx.focus_when_shown(key, true);
+    }
+
     /// Toggles the passive details panel for paired remote `name` without
     /// initiating any network probe.
     pub(crate) fn toggle_remote_details(&mut self, name: &str) {
@@ -1061,11 +1110,20 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
                 obs.wrong_pin,
             ),
         },
-        None => (remote.status, None, None, false),
+        None => {
+            let origin = shaman_protocol::Outlook::Remote(remote.name.clone());
+            let reason = window.model.recovery_reason(&origin).cloned();
+            let status = if reason.is_some() {
+                RemoteStatus::Unavailable
+            } else {
+                remote.status
+            };
+            (status, reason, None, false)
+        }
     };
 
     let (effective_status, unreachable_reason) =
-        if shaman_client_model::relays::definitive(remote.status) {
+        if shaman_client_model::relays::ends_transport_recovery(remote.status) {
             (remote.status, None)
         } else if effective_status == RemoteStatus::Unavailable {
             (
@@ -1102,7 +1160,7 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
                     }
                     _ => PresentedWayStanding::NotChecked,
                 }
-            } else if wrong_pin && remote.ways.len() == 1 {
+            } else if wrong_pin {
                 PresentedWayStanding::WrongPin
             } else {
                 PresentedWayStanding::NotChecked
@@ -1321,14 +1379,20 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
                 .color(theme::role(kit, StatusRole::Warning))
                 .wrap(),
         );
-        if let UnreachableReason::RelayLoginNeeded { relay } = reason {
-            let relay = relay.clone();
+        if let shaman_client_model::relays::RecoveryAction::Relay { address, remedy } =
+            window.model.recovery_action(
+                &shaman_protocol::Outlook::Remote(remote.name.clone()),
+                Some(effective_status),
+                wrong_pin,
+                Some(reason),
+            )
+        {
             card = card.child(
-                Button::new(window.model.relay_remedy(&relay).label())
+                Button::new(remedy.label())
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
-                        window.recover_at_relay(tx, &relay);
+                        window.open_relay_remedy(tx, &address, remedy);
                     })
                     .build(kit)
                     .key(remote_part_key(&remote.name, "login-remedy")),
