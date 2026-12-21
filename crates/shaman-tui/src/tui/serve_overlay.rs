@@ -2206,7 +2206,8 @@ impl ServeOverlay {
     /// Draws the Invite shown as a QR code in place of the overlay, where it
     /// still works.
     pub(super) fn show_qr_code(&mut self, now: std::time::SystemTime, model: &ClientModel) {
-        if self.view().is_some()
+        if model.issuance().showing_qr
+            && self.view().is_some()
             && self.invite_ended(now).is_none()
             && let Some(i) = model.private_invite(now)
             && let Some(shown) = &mut self.invite

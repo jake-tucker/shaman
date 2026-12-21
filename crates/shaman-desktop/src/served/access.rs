@@ -1659,3 +1659,92 @@ fn race_live_invite(terminal_issues: bool) {
     }
     window.close();
 }
+
+#[test]
+fn desktop_qr_pairs_the_scanning_phone_until_its_access_is_removed() {
+    use crate::run::own::OwnAnswer;
+    use shaman_protocol::{IssueInviteRequest, Way};
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("invite-qr-issuer"));
+    let address = tokio.block_on(local.enable_serving());
+    let (mut window, _holder) = on_its_landing(&local);
+    window.until("attached", |rt| {
+        rt.state.model.access_reading().ready.then_some(())
+    });
+    let mut review = IssueInviteRequest::offering(vec![Way::Direct(address)])
+        .granting(PeerGrantPreset::Observe.grant());
+    review.reviewed_invite = Some(0);
+    let id = uuid::Uuid::new_v4();
+    window.rt.update(|w, tx| {
+        w.open_settings(tx);
+        w.show_settings_group(SettingGroup::RemoteAccess, true, tx);
+        w.model
+            .choose_delivery(shaman_client_model::commands::SemanticCommandId::ServeInvitePhone);
+        assert!(w.model.track_issuance(id, &review));
+    });
+    let local_admin = local.user.administration();
+    let issue = || shaman_client_runtime::access::issue_invite(&local_admin, review.clone());
+    // Hold the window's stream until the real HTTP reply has been handled.
+    let invite = tokio.block_on(issue()).unwrap();
+    let secret = invite.invite.0.clone();
+    crate::testing::hand_own(&mut window.rt, OwnAnswer::InviteIssued(id, Ok(invite)));
+    window.until("private QR", |rt| find(rt, "invite-qr"));
+    let scanned = window
+        .rt
+        .state
+        .settings
+        .serving
+        .drawn_invite()
+        .expect("read the displayed pixels");
+    assert_eq!(scanned, secret);
+    assert!(tokio.block_on(local.user.list_peers()).unwrap().is_empty());
+
+    let phone = tokio.block_on(TestServer::start("invite-phone"));
+    let holder = tempfile::tempdir().unwrap();
+    let session = tokio.block_on(local.begin(&workspace(&holder), "Read on phone"));
+    tokio.block_on(async {
+        let admin = phone.user.administration();
+        let verified = admin
+            .verify_invite(shaman_protocol::PrepareInviteRequest {
+                invite: scanned.clone().into(),
+                ways: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(local.user.list_peers().await.unwrap().is_empty());
+        admin
+            .accept_review(
+                verified.reference,
+                shaman_protocol::RedeemInviteRequest::unreviewed(
+                    scanned.into(),
+                    Some("studio".into()),
+                    vec![],
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        let shaman_protocol::InviteCompletion::Saved(saved) =
+            admin.confirmation_status(verified.reference).await.unwrap()
+        else {
+            panic!("the phone saved its pairing");
+        };
+        let remote = phone
+            .user
+            .outlook(shaman_protocol::Outlook::Remote(saved.name));
+        assert_eq!(
+            remote.read_session(session).await.unwrap().session.id,
+            session
+        );
+        assert!(remote.set_session_title(session, "Denied").await.is_err());
+        let peer = local.user.list_peers().await.unwrap().remove(0);
+        assert_eq!(peer.grant.grant(), Some(PeerGrantPreset::Observe.grant()));
+        local.user.remove_peer(&peer.id).await.unwrap();
+        assert!(local.user.list_peers().await.unwrap().is_empty());
+        assert!(remote.read_session(session).await.is_err());
+    });
+    window.until("redemption removes QR", |rt| {
+        (!rt.state.model.issuance().showing_qr && find(rt, "invite-qr").is_none()).then_some(())
+    });
+    window.close();
+}

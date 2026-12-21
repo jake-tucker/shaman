@@ -633,7 +633,7 @@ pub(crate) fn invite_pixels(invite: &str) -> Option<(f32, rune::Pixels)> {
     let code = shaman_invite::qr::encode_qr(invite).ok()?;
     let width = code.width();
     let modules = width + 8;
-    let scale = 320 / modules;
+    let scale = (320 / modules).max(2);
     let side = modules * scale;
     let mut bytes = Vec::with_capacity(side * side * 4);
     for y in 0..side {
@@ -710,20 +710,30 @@ pub(crate) mod tests {
 
     const FORMS: [Form; 2] = [Form::Light, Form::Dark];
 
+    pub(crate) fn decode_invite(pixels: &rune::Pixels) -> String {
+        let (w, h, bytes) = pixels.to_rgba().unwrap();
+        let mut image =
+            rqrr::PreparedImage::prepare_from_greyscale(w as usize, h as usize, |x, y| {
+                bytes[4 * (y * w as usize + x)]
+            });
+        let grids = image.detect_grids();
+        assert_eq!(grids.len(), 1);
+        grids[0].decode().unwrap().1
+    }
+
     #[test]
     fn invite_pixels_decode_to_the_complete_copyable_text_or_report_overflow() {
         for payload in ["ABCD2345".repeat(24), "Z".repeat(1000)] {
             let invite = format!("shaman-v2-{payload}");
             let (_, pixels) = invite_pixels(&invite).unwrap();
-            let (w, h, bytes) = pixels.to_rgba().unwrap();
-            let mut image =
-                rqrr::PreparedImage::prepare_from_greyscale(w as usize, h as usize, |x, y| {
-                    bytes[4 * (y * w as usize + x)]
-                });
-            let grids = image.detect_grids();
-            assert_eq!(grids.len(), 1);
-            assert_eq!(grids[0].decode().unwrap().1, invite);
+            assert_eq!(decode_invite(&pixels), invite);
         }
+        let dense = format!("shaman-v2-{}", "ABCD2345".repeat(480));
+        let modules = shaman_invite::qr::encode_qr(&dense).unwrap().width();
+        assert!((157..=177).contains(&modules));
+        let (side, pixels) = invite_pixels(&dense).unwrap();
+        assert!(side >= 2.0 * (modules + 8) as f32);
+        assert_eq!(decode_invite(&pixels), dense);
         assert!(invite_pixels(&format!("shaman-v2-{}", "A".repeat(5548))).is_none());
     }
 

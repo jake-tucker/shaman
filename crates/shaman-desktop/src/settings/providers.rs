@@ -773,6 +773,8 @@ impl Window {
                     && self.settings.is_open()
                     && self.settings.group == shaman_protocol::settings::SettingGroup::RemoteAccess
                 {
+                    // Another server run can reuse a serial.
+                    self.settings.serving.forget_invite_qr();
                     tx.focus_when_shown("invite-copy", true);
                     tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, "invite-copy");
                 }

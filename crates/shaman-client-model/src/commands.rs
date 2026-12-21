@@ -472,6 +472,7 @@ pub enum SemanticCommandId {
     /// Begins a fresh Invite: the ways it offers, and what it lets whoever
     /// redeems it do.
     ServeIssueInvite,
+    /// Review the same grant and ways, then show the issued invite as a QR code.
     ServeInvitePhone,
     /// Opens the editor of what the Invite being begun lets its Peer do.
     ServeInviteGrant,

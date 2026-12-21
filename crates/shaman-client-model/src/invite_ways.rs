@@ -477,6 +477,14 @@ impl ClientModel {
     pub fn invite_choices(&self) -> Option<&Choices> {
         self.invite_choices.as_ref()
     }
+    /// A stopped listener invalidates the ways, but it can also be the initial
+    /// reading while the user is setting up identity or turning on serving.
+    pub(crate) fn reset_listener_draft(&mut self) {
+        let phone = self.issuance.phone;
+        self.cancel_invite_ways();
+        self.issuance.stop();
+        self.issuance.phone = phone;
+    }
     pub fn cancel_invite_ways(&mut self) {
         self.invite_choices = None;
         // Leaving a form abandons its edits, never the reply to a confirmed issue.
@@ -1609,6 +1617,8 @@ mod tests {
             );
             assert!(!format!("{client:?}").contains("private-value"));
         }
+        observer.show_invite_qr(true, now);
+        assert!(!observer.issuance().showing_qr);
         assert!(observer.private_invite(now).is_none());
         assert!(lifetime(issuer.private_invite(now).unwrap(), now).contains("10:00"));
         assert!(issuer.private_invite(expires_at).is_none());
@@ -1652,7 +1662,7 @@ mod tests {
         );
         assert!(m.start_issuance(&replacement, now).is_none());
         assert!(m.private_invite(now).is_none());
-        m.acknowledge_invite(now,Some(8));
+        m.acknowledge_invite(now, Some(8));
         let current = m.invite_ways().unwrap().request.unwrap();
         assert_eq!(current.reviewed_invite, Some(8));
         assert!(m.start_issuance(&current, now).is_some());

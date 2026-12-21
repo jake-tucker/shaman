@@ -2105,22 +2105,20 @@ pub(crate) const SCENES: &[Scene] = &[
         });
         w.model.begin_invite_ways();
     }),
-    ("settings-invite-handoff", |w| {
-        pose_invite_ways(w, "ways");
-        let review = w.model.invite_ways().unwrap().request.unwrap();
-        let (id, request) = w.model.start_issuance(&review, w.invite_now()).unwrap();
-        let expires_at = std::time::UNIX_EPOCH
-            + std::time::Duration::from_millis(w.session_clock.now().0 + 600_000);
-        w.model.finish_issuance(
-            id,
-            Ok(shaman_protocol::IssuedInvite {
-                direct: vec![],
-                serial: 1,
-                invite: "example-invite".into(),
-                ways: request.ways,
-                expires_at,
-            }),
-        );
+    ("settings-invite-handoff", |w| pose_handoff(w, None)),
+    ("settings-invite-qr", |w| {
+        pose_handoff(w, Some(crate::invite::example()))
+    }),
+    ("settings-invite-qr-overflow", |w| {
+        let ways = (1..=15)
+            .map(|n| {
+                shaman_protocol::Way::Relay(format!(
+                    "https://relay{n}.example.com/{}",
+                    "x".repeat(200)
+                ))
+            })
+            .collect();
+        pose_handoff(w, Some(crate::invite::example_with_ways(ways)));
     }),
     ("settings-invite-permissions", |w| {
         pose_invite_ways(w, "ways");
@@ -9173,6 +9171,29 @@ fn pose_invite_addresses(w: &mut Window, editing: bool) {
             .err();
     }
 }
+fn pose_handoff(w: &mut Window, phone: Option<String>) {
+    pose_invite_ways(w, "ways");
+    if phone.is_some() {
+        w.model.invite_way_command(
+            shaman_client_model::commands::SemanticCommandId::ServeInvitePhone,
+            None,
+        );
+    }
+    let review = w.model.invite_ways().unwrap().request.unwrap();
+    let (id, request) = w.model.start_issuance(&review, w.invite_now()).unwrap();
+    let expires_at = w.invite_now() + std::time::Duration::from_secs(600);
+    w.model.finish_issuance(
+        id,
+        Ok(shaman_protocol::IssuedInvite {
+            direct: vec![],
+            serial: 1,
+            invite: phone.unwrap_or_else(|| "example-invite".into()).into(),
+            ways: request.ways,
+            expires_at,
+        }),
+    );
+}
+
 fn pose_invite_ways(w: &mut Window, scene: &str) {
     use shaman_client_model::{
         commands::SemanticCommandId, events::ManagedEvent, invite_ways::Source,

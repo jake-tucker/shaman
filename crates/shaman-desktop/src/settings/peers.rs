@@ -336,6 +336,9 @@ impl Window {
             part_key(&id, "details")
         } else if let Some(key) = self.settings.serving.back_in_remote() {
             key
+        } else if self.model.issuance().showing_qr {
+            self.model.show_invite_qr(false, self.invite_now());
+            "invite-toggle-qr".to_owned()
         } else if self.model.issuance().revealed {
             self.model.reveal_invite(false);
             "invite-reveal".to_owned()

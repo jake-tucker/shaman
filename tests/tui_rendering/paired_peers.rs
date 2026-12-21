@@ -799,6 +799,7 @@ fn a_removal_is_asked_for_whole_however_short_the_terminal() {
 fn the_acts_of_the_view_have_names_of_their_own() {
     for (command, id) in [
         (SemanticCommandId::ServeIssueInvite, "serve.invite.begin"),
+        (SemanticCommandId::ServeInvitePhone, "serve.invite.phone"),
         (SemanticCommandId::ServeInviteGrant, "serve.invite.grant"),
         (SemanticCommandId::ServeEditPeer, "serve.peer.edit"),
         (SemanticCommandId::ServeGrantSave, "serve.grant.save"),
