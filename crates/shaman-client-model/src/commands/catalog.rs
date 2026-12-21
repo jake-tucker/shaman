@@ -2813,6 +2813,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ConnectRestoreOrder,
+        over_issues: OverIssues::Leaves,
+        title: "Restore original order",
+        reach: SemanticReach::Client,
+        description: "Restore the order of ways in this invite",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectMoveAddressUp,
         over_issues: OverIssues::Leaves,
         title: "Raise address priority",

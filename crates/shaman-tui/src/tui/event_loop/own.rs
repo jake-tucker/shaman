@@ -697,7 +697,7 @@ impl TuiClient {
                 });
             }
             ApplicationTransition::PreviewInvite { request, invite } => {
-                spawn_invite_preview(context.access_commands(), request, invite, pairing());
+                spawn_invite_preview(request, invite, pairing());
             }
             ApplicationTransition::PrepareInvite { request, prepare } => {
                 spawn_invite_prepare(context.access_commands(), request, prepare, pairing());
@@ -1103,13 +1103,12 @@ fn spawn_invite_prepare(
 }
 
 fn spawn_invite_preview(
-    commands: Administration,
     request: crate::tui::ConnectRequest,
     invite: crate::protocol::InviteText,
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let result = match commands.preview_invite(invite.clone()).await {
+        let result = match shaman_client_model::invite::decode(&invite.0) {
             Ok(preview) => PairingResult::InvitePreviewed {
                 request,
                 invite,
@@ -1117,7 +1116,7 @@ fn spawn_invite_preview(
             },
             Err(error) => PairingResult::InvitePreviewFailed {
                 request,
-                invite,
+                invite: Default::default(),
                 error: error.to_string(),
             },
         };

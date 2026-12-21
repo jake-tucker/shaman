@@ -424,6 +424,7 @@ pub enum SemanticCommandId {
     OutlookSelect,
     ConnectMoveAddressUp,
     ConnectMoveAddressDown,
+    ConnectRestoreOrder,
     ConnectPairAnother,
     /// Asks the Server's Relays again which machines are logged in there.
     ConnectLookAgain,
@@ -1175,6 +1176,7 @@ impl SemanticCommandId {
             Self::ConnectPrevious => "connect.previous",
             Self::ConnectNext => "connect.next",
             Self::OutlookSelect => "outlook.select",
+            Self::ConnectRestoreOrder => "connect.address.restore",
             Self::ConnectMoveAddressUp => "connect.address.move-up",
             Self::ConnectMoveAddressDown => "connect.address.move-down",
             Self::ConnectPairAnother => "connect.pair-another",

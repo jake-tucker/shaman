@@ -82,6 +82,7 @@ pub mod icon_picker;
 pub mod identity_copy;
 pub mod identity_step;
 pub mod integrations;
+pub mod invite;
 pub mod issues;
 pub mod keys;
 pub mod landing;

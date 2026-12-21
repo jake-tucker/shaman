@@ -818,7 +818,7 @@ fn the_invite_preview_shows_the_relay_it_travels_through_beside_the_fingerprint(
         ],
     );
 
-    let shown = rendered_application_rows(&application).join("\n");
+    let shown = rendered_application_rows_at(&application, 80, 40).join("\n");
     assert!(shown.contains("Confirm serving server"), "{shown}");
     assert!(shown.contains(FINGERPRINT), "{shown}");
     assert!(shown.contains("Reached by"), "{shown}");
@@ -839,25 +839,25 @@ fn the_invite_preview_shows_the_relay_it_travels_through_beside_the_fingerprint(
         prose(&application)
     );
     assert!(
-        shown.contains("Enter trust · y copy fingerprint · Esc cancel"),
+        shown.contains("Enter verify · y copy fingerprint · Esc cancel"),
         "{shown}"
     );
 
     // However narrow, each Relay is shown whole, and what is said of it
     // beneath where there is no room beside it.
-    let narrow = unbroken_at(&application, 40);
+    let narrow = boxed_rows_sized(&application, 40, 48).concat();
     assert!(
         narrow.contains(COMPANY) && narrow.contains(HOME),
         "{narrow}"
     );
-    let narrow = prose_at(&application, 40);
+    let narrow = boxed_rows_sized(&application, 40, 48).join(" ");
     assert!(
         narrow.contains(&format!("{COMPANY} logged in"))
             && narrow.contains(&format!("{HOME} login needed")),
         "{narrow}"
     );
     assert!(
-        narrow.contains("Enter trust · y copy fingerprint · Esc cancel"),
+        narrow.contains("Enter verify · y copy fingerprint · Esc cancel"),
         "{narrow}"
     );
 
@@ -867,7 +867,7 @@ fn the_invite_preview_shows_the_relay_it_travels_through_beside_the_fingerprint(
         2,
         vec![logged_in(COMPANY), logged_in(HOME)],
     );
-    let shown = rendered_application_rows(&application).join("\n");
+    let shown = rendered_application_rows_at(&application, 80, 40).join("\n");
     assert!(
         shown.contains(&format!("Relay {HOME} · logged in")),
         "{shown}"
@@ -1410,25 +1410,31 @@ fn the_invite_preview_shows_each_relays_whole_address_however_narrow() {
             vec![direct(), Way::Relay(LONG.to_owned())],
         );
 
-        let shown = unbroken_at(&application, width);
+        let shown = boxed_rows_sized(&application, width, 48).concat();
         assert!(
             shown.contains(LONG),
             "the whole address is shown at {width} columns, never shortened: {shown}"
         );
         assert!(
-            prose_at(&application, width).contains("login needed"),
+            boxed_rows_sized(&application, width, 48)
+                .join(" ")
+                .contains("login needed"),
             "{}",
-            prose_at(&application, width)
+            boxed_rows_sized(&application, width, 48).join(" ")
         );
         assert!(
-            !prose_at(&application, width).contains('…'),
+            !boxed_rows_sized(&application, width, 48)
+                .join(" ")
+                .contains('…'),
             "{}",
-            prose_at(&application, width)
+            boxed_rows_sized(&application, width, 48).join(" ")
         );
         assert!(
-            prose_at(&application, width).contains("Enter trust · y copy fingerprint · Esc cancel"),
+            boxed_rows_sized(&application, width, 48)
+                .join(" ")
+                .contains("Enter verify · y copy fingerprint · Esc cancel"),
             "{}",
-            prose_at(&application, width)
+            boxed_rows_sized(&application, width, 48).join(" ")
         );
 
         // And as the Remote's ways are ordered, once it is trusted.
@@ -1462,7 +1468,7 @@ fn every_way_an_invite_offers_can_be_read_before_it_is_trusted() {
     assert!(!shown.contains("… and"), "{shown}");
     assert!(
         shown.contains("↓ more below")
-            && shown.contains("↑↓ scroll · Enter trust · y copy fingerprint · Esc cancel"),
+            && shown.contains("↑↓ scroll · Enter verify · y copy fingerprint · Esc cancel"),
         "and the reader is told so, and how to see it: {shown}"
     );
     for _ in 0..30 {
@@ -1475,7 +1481,7 @@ fn every_way_an_invite_offers_can_be_read_before_it_is_trusted() {
     );
     assert!(shown.contains("↑ more above"), "{shown}");
     assert!(
-        shown.contains("Enter trust · y copy fingerprint · Esc cancel"),
+        shown.contains("Enter verify · y copy fingerprint · Esc cancel"),
         "the keys stay in view: {shown}"
     );
     for _ in 0..30 {

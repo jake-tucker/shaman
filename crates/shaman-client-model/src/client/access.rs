@@ -508,6 +508,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectPrevious
         | Id::ConnectNext
         | Id::OutlookSelect
+        | Id::ConnectRestoreOrder
         | Id::ConnectMoveAddressUp
         | Id::ConnectMoveAddressDown
         | Id::ConnectPairAnother

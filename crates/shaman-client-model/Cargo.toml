@@ -16,6 +16,7 @@ publish = false
 test-support = []
 
 [dependencies]
+shaman-pairing = { path = "../shaman-pairing" }
 shaman-protocol = { path = "../shaman-protocol" }
 # The Icon Catalog and the glyphs beside it, which a reading names an Icon's glyph by for every Client. It holds no I/O
 # and builds wherever the thin Client's core does, which links it already.

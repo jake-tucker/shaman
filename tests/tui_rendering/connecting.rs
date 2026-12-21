@@ -1315,17 +1315,17 @@ fn pairing_another_remote_refuses_a_duplicate_prefilled_name_in_the_draft() {
             },
         })
         .unwrap();
-    prepare_after_confirm(&mut application, "studio");
-
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::Continue
     );
     assert!(
         rendered_application_rows(&application)
-            .join("\n")
-            .contains("A remote named `studio` already exists")
+            .join(" ")
+            .contains("different machine")
     );
+    press(&mut application, KeyCode::Char('2'));
+    prepare_after_confirm(&mut application, "studio2");
 }
 
 /// Confirm the previewed fingerprint, expect `PrepareInvite`, and deliver a
@@ -1659,7 +1659,7 @@ fn pasted_invite_shows_its_fingerprint_before_pairing_can_advance() {
     let confirmation = rendered_application_rows(&application).join("\n");
     assert!(confirmation.contains("Confirm serving server"));
     assert!(confirmation.contains(&"0123456789abcdef".repeat(4)));
-    assert!(confirmation.contains("Enter trust"));
+    assert!(confirmation.contains("Enter verify"));
     assert!(!confirmation.contains("Remote name"));
 
     prepare_after_confirm(&mut application, "studio");
@@ -3020,7 +3020,7 @@ fn inline_invite_is_never_a_prompt_or_a_history_entry() {
         ApplicationTransition::Continue
     );
     let shown = rendered_application_rows(&app).join("\n");
-    assert!(shown.contains("Open /pair"), "{shown}");
+    assert!(shown.contains("Paste again"), "{shown}");
     press(&mut app, KeyCode::Up);
     assert!(
         !rendered_application_rows(&app)
@@ -3055,7 +3055,7 @@ fn a_collapsed_inline_invite_never_becomes_a_queued_prompt() {
         ApplicationTransition::Continue
     );
     let shown = rendered_application_rows(&app).join("\n");
-    assert!(shown.contains("Open /pair"), "{shown}");
+    assert!(shown.contains("Paste again"), "{shown}");
     assert!(!shown.contains("private-value"));
 }
 
@@ -3105,5 +3105,44 @@ fn a_withdrawal_after_closing_connect_still_reports_unconfirmed_cleanup() {
             .composer_line()
             .unwrap()
             .contains("delegated work")
+    );
+}
+
+#[test]
+fn inline_invite_reviews_all_ways_locally_and_restores_the_draft() {
+    use shaman_pairing::invite_v2::{IdentityPin, InviteToken, InviteV2, encode_invite_v2};
+    let invite = encode_invite_v2(&InviteV2 {
+        serving_pin: IdentityPin::from_bytes([66; 32]),
+        token: InviteToken::from_bytes([91; 32]),
+        hostname: "studio".into(),
+        ways: (1..=64)
+            .map(|n| Way::Direct(format!("10.1.2.{n}:7777").parse().unwrap()))
+            .collect(),
+    })
+    .unwrap();
+    let mut app = super::support::access_application();
+    type_terminal_text(&mut app, "unfinished");
+    assert_eq!(
+        app.handle_terminal_event(InputEvent::Paste(format!("/pair {}", invite.0)))
+            .unwrap(),
+        ApplicationTransition::Continue
+    );
+    let shown = rendered_application_rows(&app).join(" ");
+    assert!(shown.contains("Unverified hostname: studio"), "{shown}");
+    assert!(!shown.contains(&invite.0));
+    for _ in 0..80 {
+        press(&mut app, KeyCode::Down);
+    }
+    assert!(
+        rendered_application_rows(&app)
+            .join(" ")
+            .contains("10.1.2.64:7777")
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(app.client_model().invite_review.is_none());
+    assert!(
+        rendered_application_rows(&app)
+            .join(" ")
+            .contains("unfinished")
     );
 }
