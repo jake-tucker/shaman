@@ -116,6 +116,22 @@ impl<'a, A> OwnRequestContext<'a, A> {
             answer,
         );
     }
+    pub fn withdraw_offer(&self, id: uuid::Uuid, answer: fn(uuid::Uuid, Option<String>) -> A)
+    where
+        A: Send + 'static,
+    {
+        let commands = self.access_commands();
+        let answers = self.access_answers();
+        tokio::spawn(async move {
+            let error = commands
+                .withdraw_offer(id)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let _ = answers.send(answer(id, error));
+        });
+    }
+
     pub fn answer_offer(
         &self,
         id: uuid::Uuid,

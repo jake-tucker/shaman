@@ -647,6 +647,19 @@ fn an_offer_made_stands_with_its_remote_and_can_be_withdrawn() {
     assert!(shown.contains("w withdraw offer"), "{shown}");
     assert_eq!(
         press(&mut application, KeyCode::Char('w')),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&application).contains("w confirm withdrawal"));
+    assert_eq!(
+        press(&mut application, KeyCode::Char('x')),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('w')),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('w')),
         ApplicationTransition::WithdrawOffer(OFFER)
     );
     application
@@ -1052,8 +1065,17 @@ fn paused_reverse_offer_is_visible_and_cancellable_without_accepting_again() {
     press(&mut app, KeyCode::Enter);
     let shown = prose(&app);
     assert!(
-        shown.contains("Check pairing first") && shown.contains("x cancel acceptance"),
+        shown.contains("Check pairing first")
+            && shown.contains("x cancel acceptance")
+            && shown.contains("c check pairing"),
         "{shown}"
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Char('c')),
+        ApplicationTransition::AnswerOffer {
+            id: OFFER,
+            answer: AnswerOfferRequest::Check
+        }
     );
     press(&mut app, KeyCode::Char('x'));
     assert_eq!(

@@ -754,6 +754,10 @@ impl Window {
                 self.offer_claimed(id, won);
                 return Vec::new();
             }
+            OwnAnswer::OfferWithdrawn(id, error) => {
+                self.offer_withdrawn(id, error, tx);
+                return Vec::new();
+            }
             OwnAnswer::OfferAnswered(id, error) => {
                 self.offer_answered(id, error, tx);
                 return Vec::new();

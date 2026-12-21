@@ -165,6 +165,7 @@ pub enum AnswerOfferRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_sharing: Option<bool>,
     },
+    Check,
     Decline,
     Rename {
         expected: String,
@@ -275,6 +276,9 @@ impl OfferAcceptance {
 impl OfferHeldUp {
     pub fn pause_reason(&self) -> Option<&'static str> {
         match self {
+            Self::RedemptionFailed {
+                why: RedemptionFailure::WrongKey,
+            } => Some("The identity did not match. Review a fresh ordinary invite."),
             Self::TermsChanged => Some(
                 "Permissions or ceiling changed. Use a fresh ordinary invite and review access.",
             ),

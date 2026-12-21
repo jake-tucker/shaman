@@ -1214,6 +1214,38 @@ fn review_later_and_confirm_decline_on_each_platform() {
         )));
     }
 }
+#[test]
+fn uncertain_pairing_can_be_checked_without_accepting_again() {
+    use shaman_protocol::{AnswerOfferRequest, OfferAcceptance, OfferHeldUp, RedemptionFailure};
+    for platform in crate::platform::Platform::ALL {
+        let peer = laptop();
+        let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+        rt.update(|w, _| w.platform = platform);
+        let mut offers = standing_offer(&peer);
+        offers.held[0].notice = false;
+        offers.held[0].answer = Some(OfferAcceptance {
+            name: "studio".into(),
+            redeeming: false,
+            network_sharing: None,
+            held_up: Some(OfferHeldUp::RedemptionFailed {
+                why: RedemptionFailure::OutcomeUnknown,
+            }),
+        });
+        land(&mut rt, server(ManagedEvent::PairBack(offers)));
+        settled(&mut rt);
+        click(
+            &mut rt,
+            &part_key(&peer.fingerprint, "review-offer"),
+            "Review offer",
+        );
+        click(&mut rt, "settings-peer-offer-check", "Check pairing");
+        assert!(asked(&mut replies).iter().any(|a| matches!(
+            a,
+            Ask::Own(OwnRequest::AnswerOffer(_, AnswerOfferRequest::Check))
+        )));
+    }
+}
+
 fn standing_offer(peer: &Peer) -> shaman_protocol::PairBackOffers {
     use shaman_protocol::{HeldOffer, PairBackOffers, SessionTimestamp};
     let mut offers = PairBackOffers::default();
@@ -1381,34 +1413,48 @@ fn manage_tracks_a_held_offer_before_and_after_acceptance_without_claiming_it() 
 #[test]
 fn manage_shows_a_made_offer_without_peer_controls() {
     use shaman_protocol::{MadeOffer, PairBackOffers, RemoteStatus, SessionTimestamp};
-    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[]);
-    let pin = "a12bc123".repeat(8);
-    let remote = fixtures::remote("studio", &pin, RemoteStatus::Unavailable);
-    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
-    let mut offers = PairBackOffers::default();
-    offers.made.push(MadeOffer {
-        id: uuid::Uuid::nil(),
-        remote: "studio".into(),
-        made_at: SessionTimestamp(NOW),
-        withdrawn: false,
-        held_up: None,
-        grant: None,
-        network_sharing: None,
-    });
-    land(&mut rt, server(ManagedEvent::PairBack(offers)));
-    settled(&mut rt);
-    let _ = asked(&mut replies);
-    open_machine(&mut rt, &pin);
-    let key = |part: &str| part_key(&pin, part);
-    assert_eq!(text_of(&rt, &key("inbound")), "Offer sent · no access");
-    assert_eq!(text_of(&rt, &key("to-here")), "Inbound · studio → Desk");
-    assert_eq!(
-        text_of(&rt, &key("pending-inbound")),
-        "Offer sent · no access. Withdraw in /connect in the TUI."
-    );
-    assert!(find(&rt, &key("edit")).is_none());
-    assert!(find(&rt, &key("remove")).is_none());
-    assert!(asked(&mut replies).is_empty());
+    for platform in crate::platform::Platform::ALL {
+        let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[]);
+        rt.update(|w, _| w.platform = platform);
+        let pin = "a12bc123".repeat(8);
+        let remote = fixtures::remote("studio", &pin, RemoteStatus::Unavailable);
+        land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+        let mut offers = PairBackOffers::default();
+        offers.made.push(MadeOffer {
+            id: uuid::Uuid::nil(),
+            remote: "studio".into(),
+            made_at: SessionTimestamp(NOW),
+            withdrawn: false,
+            held_up: None,
+            grant: None,
+            network_sharing: None,
+        });
+        land(&mut rt, server(ManagedEvent::PairBack(offers)));
+        settled(&mut rt);
+        let _ = asked(&mut replies);
+        open_machine(&mut rt, &pin);
+        let key = |part: &str| part_key(&pin, part);
+        assert_eq!(text_of(&rt, &key("inbound")), "Offer sent · no access");
+        assert_eq!(text_of(&rt, &key("to-here")), "Inbound · studio → Desk");
+        assert_eq!(
+            text_of(&rt, &key("pending-inbound")),
+            "Offer sent · no access. Withdraw in Manage."
+        );
+        assert!(find(&rt, &key("edit")).is_none());
+        assert!(find(&rt, &key("remove")).is_none());
+        assert!(asked(&mut replies).is_empty());
+        click(&mut rt, &key("withdraw"), "Withdraw offer");
+        assert!(element(&rt, &key("withdraw-cancel")).focused);
+        click(&mut rt, &key("withdraw-cancel"), "Cancel");
+        assert!(asked(&mut replies).is_empty());
+        click(&mut rt, &key("withdraw"), "Withdraw offer");
+        click(&mut rt, &key("withdraw-confirm"), "Confirm withdrawal");
+        assert!(
+            asked(&mut replies)
+                .iter()
+                .any(|a| matches!(a,Ask::Own(OwnRequest::WithdrawOffer(id)) if id.is_nil()))
+        );
+    }
 }
 
 #[test]

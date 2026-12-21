@@ -1628,6 +1628,14 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "x confirm removal, which ends the offer too · any other key cancels"
         }
         (true, _, _) => "x confirm removal · any other key cancels",
+        (false, _, true) if overlay.withdrawing == overlay.offer_to_withdraw() => {
+            "w confirm withdrawal · your access stays · a new invite is needed later · any other key cancels"
+        }
+        (false, Some(PickerRow::Offer(o)), _)
+            if shaman_client_model::access::check_pairing(o).is_some() =>
+        {
+            "c check pairing · x cancel acceptance · Esc close"
+        }
         (false, Some(PickerRow::Offer(offer)), _) if offer.is_name_locked() => {
             "↑↓ choose · x cancel acceptance · Esc close"
         }
