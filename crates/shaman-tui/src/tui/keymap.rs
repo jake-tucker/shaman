@@ -1049,9 +1049,13 @@ pub(super) fn command_for_connect_overlay_event(
             KeyCode::Up,
             KeyModifiers::NONE,
         )
-        | (ConnectInputMode::InteractiveRelay, KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(
-            CommandId::InvokeSemantic(SemanticCommandId::ConnectPrevious),
-        ),
+        | (
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ) => Some(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectPrevious,
+        )),
         (
             ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
             KeyCode::Down,
@@ -1065,7 +1069,7 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Invite, KeyCode::Tab, KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectFocusNext),
         ),
-        (ConnectInputMode::Invite, KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(
+        (ConnectInputMode::Invite, KeyCode::Char('g'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectPasteSelected),
         ),
         (ConnectInputMode::Invite, KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(
