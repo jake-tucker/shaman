@@ -314,6 +314,10 @@ impl Default for ArmedStretches {
 }
 
 impl ArmedStretches {
+    pub(super) fn shrink_sparse(&mut self) {
+        super::shrink_sparse_map(&mut self.armed);
+    }
+
     /// Arms `stretch` for `session_id`, first found as of `now` unless that
     /// stretch is armed already, and its moment as `stretch` says it now. A
     /// stretch due when first found is judged there and then. Answers

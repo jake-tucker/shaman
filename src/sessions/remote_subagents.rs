@@ -390,6 +390,11 @@ impl Default for RemoteSubagents {
 }
 
 impl RemoteSubagents {
+    pub(super) fn shrink_sparse(&mut self) {
+        super::shrink_sparse_map(&mut self.links);
+        super::shrink_sparse_map(&mut self.reserved);
+    }
+
     pub(super) fn observations(&self) -> impl Iterator<Item = super::inactivity::Observation<'_>> {
         self.links.values().filter_map(RemoteLink::observation)
     }

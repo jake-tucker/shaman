@@ -44,6 +44,14 @@ impl Supervision {
         self.notice_only_turns
             .retain(|caller, _| !deleted.contains(caller));
     }
+
+    pub(super) fn shrink_sparse(&mut self) {
+        super::shrink_sparse_set(&mut self.active);
+        super::shrink_sparse_map(&mut self.clocks);
+        super::shrink_sparse_map(&mut self.overrides);
+        super::shrink_sparse_map(&mut self.commands);
+        super::shrink_sparse_map(&mut self.notice_only_turns);
+    }
 }
 
 #[derive(Default)]

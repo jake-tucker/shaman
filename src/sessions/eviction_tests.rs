@@ -3158,16 +3158,29 @@ async fn eviction_sweep_reclaims_sparse_map_capacity() {
     writer.shutdown().await.unwrap();
 }
 
-/// Sparse capacity reclamation drops empty tables to zero, shrinks large sparse
-/// tables, and leaves small (`<= 64`) or sufficiently dense tables untouched.
+/// Sparse capacity reclamation drops empty (including heavily tombstoned)
+/// tables to zero, shrinks large sparse or tombstoned tables down to their
+/// hysteresis floor, and leaves small or dense tables untouched across maps,
+/// sets, deques, and `AnsweredOperations`.
 #[test]
 fn shrink_sparse_helpers_respect_empty_hysteresis_and_density() {
     use std::collections::{HashMap, HashSet, VecDeque};
 
-    // Empty collections drop all heap capacity.
+    // Empty collections (both freshly reserved and filled-then-drained with
+    // tombstones) drop all heap capacity to zero.
     let mut empty_map: HashMap<u32, u32> = HashMap::with_capacity(256);
     super::shrink_sparse_map(&mut empty_map);
     assert_eq!(empty_map.capacity(), 0);
+
+    let mut tombstoned_empty_map: HashMap<u32, u32> = HashMap::new();
+    for i in 0..224 {
+        tombstoned_empty_map.insert(i, i);
+    }
+    for i in 0..224 {
+        tombstoned_empty_map.remove(&i);
+    }
+    super::shrink_sparse_map(&mut tombstoned_empty_map);
+    assert_eq!(tombstoned_empty_map.capacity(), 0);
 
     let mut empty_set: HashSet<u32> = HashSet::with_capacity(256);
     super::shrink_sparse_set(&mut empty_set);
@@ -3177,29 +3190,105 @@ fn shrink_sparse_helpers_respect_empty_hysteresis_and_density() {
     super::shrink_sparse_deque(&mut empty_deque);
     assert_eq!(empty_deque.capacity(), 0);
 
-    // Small non-empty collections (`capacity <= 64`) keep their capacity.
+    // Small non-empty collections keep their capacity without churning.
     let mut small_map: HashMap<u32, u32> = HashMap::with_capacity(32);
     small_map.insert(1, 1);
-    let small_cap = small_map.capacity();
-    assert!(small_cap <= super::SPARSE_RECLAIM_MIN_CAPACITY);
+    let small_map_cap = small_map.capacity();
     super::shrink_sparse_map(&mut small_map);
-    assert_eq!(small_map.capacity(), small_cap);
+    assert_eq!(small_map.capacity(), small_map_cap);
 
-    // Dense large collections (`len * 4 >= capacity`) keep their capacity.
-    let mut dense_map: HashMap<u32, u32> = HashMap::with_capacity(128);
-    let dense_cap = dense_map.capacity();
-    for i in 0..((dense_cap / 4) + 1) as u32 {
+    let mut small_set: HashSet<u32> = HashSet::with_capacity(32);
+    small_set.insert(1);
+    let small_set_cap = small_set.capacity();
+    super::shrink_sparse_set(&mut small_set);
+    assert_eq!(small_set.capacity(), small_set_cap);
+
+    let mut small_deque: VecDeque<u32> = VecDeque::with_capacity(32);
+    small_deque.push_back(1);
+    let small_deque_cap = small_deque.capacity();
+    super::shrink_sparse_deque(&mut small_deque);
+    assert_eq!(small_deque.capacity(), small_deque_cap);
+
+    // Dense large collections (`len * 4 >= capacity`, including exact boundary)
+    // keep their capacity untouched.
+    let mut dense_map: HashMap<u32, u32> = HashMap::with_capacity(224);
+    let dense_map_cap = dense_map.capacity();
+    for i in 0..(dense_map_cap / 4) as u32 {
         dense_map.insert(i, i);
     }
     super::shrink_sparse_map(&mut dense_map);
-    assert_eq!(dense_map.capacity(), dense_cap);
+    assert_eq!(dense_map.capacity(), dense_map_cap);
 
-    // Large sparse collections (`capacity > 64 && len * 4 < capacity`) shrink
-    // while retaining their entries.
-    let mut sparse_map: HashMap<u32, u32> = HashMap::with_capacity(512);
-    let sparse_cap = sparse_map.capacity();
-    sparse_map.insert(42, 99);
-    super::shrink_sparse_map(&mut sparse_map);
-    assert!(sparse_map.capacity() < sparse_cap);
-    assert_eq!(sparse_map.get(&42), Some(&99));
+    let mut dense_set: HashSet<u32> = HashSet::with_capacity(224);
+    let dense_set_cap = dense_set.capacity();
+    for i in 0..(dense_set_cap / 4) as u32 {
+        dense_set.insert(i);
+    }
+    super::shrink_sparse_set(&mut dense_set);
+    assert_eq!(dense_set.capacity(), dense_set_cap);
+
+    let mut dense_deque: VecDeque<u32> = VecDeque::with_capacity(128);
+    let dense_deque_cap = dense_deque.capacity();
+    for i in 0..(dense_deque_cap / 4) as u32 {
+        dense_deque.push_back(i);
+    }
+    super::shrink_sparse_deque(&mut dense_deque);
+    assert_eq!(dense_deque.capacity(), dense_deque_cap);
+
+    // Heavily tombstoned non-empty HashMap (filled to 224 entries, drained to 5
+    // entries) still shrinks cleanly even though tombstones deflate `capacity()`.
+    let mut tombstoned_sparse_map: HashMap<u32, u32> = HashMap::new();
+    for i in 0..224 {
+        tombstoned_sparse_map.insert(i, i * 2);
+    }
+    let peak_cap = tombstoned_sparse_map.capacity();
+    assert!(peak_cap >= 224);
+    for i in 5..224 {
+        tombstoned_sparse_map.remove(&i);
+    }
+    super::shrink_sparse_map(&mut tombstoned_sparse_map);
+    // Shrinking reallocates to a 64-bucket (56-slot) table and clears tombstones,
+    // so reported capacity lands in [32, 64] (< peak_cap) with all 5 entries intact.
+    assert!(
+        tombstoned_sparse_map.capacity() >= super::SPARSE_RECLAIM_MIN_CAPACITY
+            && tombstoned_sparse_map.capacity() <= 64
+            && tombstoned_sparse_map.capacity() < peak_cap,
+        "tombstoned sparse map should shrink to floor (peak={peak_cap}, after={})",
+        tombstoned_sparse_map.capacity()
+    );
+    for i in 0..5 {
+        assert_eq!(tombstoned_sparse_map.get(&i), Some(&(i * 2)));
+    }
+
+    // Large sparse HashSet and VecDeque shrink to floor while retaining entries.
+    let mut sparse_set: HashSet<u32> = HashSet::with_capacity(512);
+    let sparse_set_cap = sparse_set.capacity();
+    sparse_set.insert(42);
+    super::shrink_sparse_set(&mut sparse_set);
+    assert!(sparse_set.capacity() < sparse_set_cap);
+    assert!(sparse_set.contains(&42));
+
+    let mut sparse_deque: VecDeque<u32> = VecDeque::with_capacity(512);
+    let sparse_deque_cap = sparse_deque.capacity();
+    sparse_deque.push_back(7);
+    super::shrink_sparse_deque(&mut sparse_deque);
+    assert!(sparse_deque.capacity() < sparse_deque_cap);
+    assert_eq!(sparse_deque.front(), Some(&7));
+
+    // Populated `AnsweredOperations` shrinks after retaining only a few entries
+    // while preserving entries and FIFO eviction order.
+    let mut ring = super::AnsweredOperations::with_limit(512);
+    for i in 0..256u32 {
+        ring.insert((i / 4, i), i);
+    }
+    let (entries_before, order_before) = ring.capacity_for_test();
+    ring.retain(|(session, _)| *session == 0);
+    ring.shrink_sparse();
+    let (entries_after, order_after) = ring.capacity_for_test();
+    assert!(entries_after < entries_before);
+    assert!(order_after < order_before);
+    assert_eq!(ring.len(), 4);
+    for i in 0..4u32 {
+        assert_eq!(ring.get(&(0, i)), Some(&i));
+    }
 }

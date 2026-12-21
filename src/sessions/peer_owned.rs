@@ -223,6 +223,11 @@ impl PeerActs {
             .retain(|act, _| !deleted.contains(&act.session_id()));
         self.kept.retain(|act| !deleted.contains(&act.session_id()));
     }
+
+    pub(super) fn shrink_sparse(&mut self) {
+        super::shrink_sparse_map(&mut self.standing);
+        super::shrink_sparse_deque(&mut self.kept);
+    }
 }
 
 impl SessionStore {

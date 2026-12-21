@@ -181,45 +181,38 @@ const SESSION_UPDATE_CAPACITY: usize = 256;
 /// `agent_selection`) are kept store-wide, oldest evicted first (ADR-0022).
 const KEPT_ANSWERED_OPERATIONS: usize = 4_096;
 
-/// Minimum bucket/slot capacity a non-empty collection keeps before sparse
-/// reclamation shrinks it, avoiding allocation churn on small active maps.
-pub(super) const SPARSE_RECLAIM_MIN_CAPACITY: usize = 64;
+/// Target minimum capacity kept when shrinking non-empty collections,
+/// preventing small active tables from churning allocations while letting
+/// large sparse or tombstoned tables release excess buckets.
+const SPARSE_RECLAIM_MIN_CAPACITY: usize = 32;
 
-/// Reclaims excess heap capacity from an empty or sparsely populated `HashMap`
-/// (`capacity > 64` and `len * 4 < capacity`), dropping empty tables back to
-/// zero allocation.
-pub(super) fn shrink_sparse_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
-    if map.is_empty() && map.capacity() > 0 {
-        *map = HashMap::new();
-    } else if map.capacity() > SPARSE_RECLAIM_MIN_CAPACITY
-        && map.len().saturating_mul(4) < map.capacity()
-    {
-        map.shrink_to_fit();
+fn sparse_floor(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.saturating_mul(4).max(SPARSE_RECLAIM_MIN_CAPACITY)
     }
 }
 
-/// Reclaims excess heap capacity from an empty or sparsely populated `HashSet`
-/// (`capacity > 64` and `len * 4 < capacity`).
-pub(super) fn shrink_sparse_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
-    if set.is_empty() && set.capacity() > 0 {
-        *set = HashSet::new();
-    } else if set.capacity() > SPARSE_RECLAIM_MIN_CAPACITY
-        && set.len().saturating_mul(4) < set.capacity()
-    {
-        set.shrink_to_fit();
-    }
+/// Reclaims excess heap capacity from an empty, sparse, or heavily tombstoned
+/// `HashMap`. Delegates to [`HashMap::shrink_to`] so hashbrown compares
+/// against its true allocated bucket count rather than tombstone-deflated
+/// `capacity()`, dropping empty tables back to zero allocation and keeping a
+/// floor of `max(SPARSE_RECLAIM_MIN_CAPACITY, len * 4)` for non-empty ones.
+fn shrink_sparse_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    map.shrink_to(sparse_floor(map.len()));
 }
 
-/// Reclaims excess heap capacity from an empty or sparsely populated
-/// `VecDeque` (`capacity > 64` and `len * 4 < capacity`).
-pub(super) fn shrink_sparse_deque<T>(deque: &mut VecDeque<T>) {
-    if deque.is_empty() && deque.capacity() > 0 {
-        *deque = VecDeque::new();
-    } else if deque.capacity() > SPARSE_RECLAIM_MIN_CAPACITY
-        && deque.len().saturating_mul(4) < deque.capacity()
-    {
-        deque.shrink_to_fit();
-    }
+/// Reclaims excess heap capacity from an empty, sparse, or heavily tombstoned
+/// `HashSet` using the same policy as [`shrink_sparse_map`].
+fn shrink_sparse_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
+    set.shrink_to(sparse_floor(set.len()));
+}
+
+/// Reclaims excess heap capacity from an empty or sparse `VecDeque` using the
+/// same floor as [`shrink_sparse_map`].
+fn shrink_sparse_deque<T>(deque: &mut VecDeque<T>) {
+    deque.shrink_to(sparse_floor(deque.len()));
 }
 
 /// Bounded FIFO map of recent answered operations, preventing unbounded
@@ -546,10 +539,14 @@ struct SessionStoreState {
 }
 
 impl SessionStoreState {
-    /// Reclaims high-water-mark bucket/slot capacity across store-level
-    /// collections that have drained or become sparse after bursts of
-    /// hydration, checkout observation, deletions, or evictions.
+    /// Reclaims high-water-mark bucket/slot capacity across session-, request-,
+    /// and checkout-keyed store collections that have drained or become sparse
+    /// after bursts of hydration, checkout observation, deletions, or
+    /// evictions. Workspace-registry maps (`workspaces`, `standings`,
+    /// `repositories`) scale with the user's configured workspaces and are left
+    /// untouched.
     pub(super) fn shrink_sparse_maps(&mut self) {
+        self.supervision.shrink_sparse();
         shrink_sparse_map(&mut self.sessions);
         shrink_sparse_map(&mut self.unreadable_sessions);
         shrink_sparse_map(&mut self.prompts);
@@ -569,8 +566,12 @@ impl SessionStoreState {
         shrink_sparse_map(&mut self.title_renames);
         shrink_sparse_set(&mut self.continuations_awaited);
         shrink_sparse_map(&mut self.agent_moves);
+        self.scheduled_compactions.shrink_sparse();
         shrink_sparse_set(&mut self.actors_owing_work);
+        shrink_sparse_map(&mut self.peer_delegators);
         shrink_sparse_map(&mut self.brokered_event_logs);
+        self.peer_acts.shrink_sparse();
+        self.remote_subagents.shrink_sparse();
         self.viewed_operations.shrink_sparse();
         self.selection_operations.shrink_sparse();
         shrink_sparse_map(&mut self.forge_pins);
