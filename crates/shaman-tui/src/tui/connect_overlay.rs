@@ -262,6 +262,10 @@ impl ConnectDraft {
             return;
         };
         match self.focus {
+            ConnectFocus::Name if self.pair_back.reaches_here() => {
+                self.focus = ConnectFocus::Ways;
+                self.selected = last;
+            }
             ConnectFocus::Name => self.focus = ConnectFocus::PairBack,
             ConnectFocus::PairBack => {
                 self.focus = ConnectFocus::Ways;
@@ -282,7 +286,11 @@ impl ConnectDraft {
                 self.selected = 0;
             }
             ConnectFocus::Ways if self.selected + 1 >= self.ways.len() => {
-                self.focus = ConnectFocus::PairBack;
+                self.focus = if self.pair_back.reaches_here() {
+                    ConnectFocus::Name
+                } else {
+                    ConnectFocus::PairBack
+                };
             }
             ConnectFocus::Ways => self.selected += 1,
             ConnectFocus::PairBack => self.focus = ConnectFocus::Name,
@@ -1032,6 +1040,7 @@ impl ConnectOverlay {
             ConnectOverlayState::Details(draft) => {
                 draft.focus = match draft.focus {
                     ConnectFocus::Name => ConnectFocus::Ways,
+                    ConnectFocus::Ways if draft.pair_back.reaches_here() => ConnectFocus::Name,
                     ConnectFocus::Ways => ConnectFocus::PairBack,
                     ConnectFocus::PairBack => ConnectFocus::Name,
                 };
@@ -1146,42 +1155,25 @@ impl ConnectOverlay {
         resumed: bool,
     ) -> (ConnectRequest, RedeemInviteRequest) {
         let request = self.issue();
-        let (
-            network_sharing,
-            network_sharing_reviewed,
-            acked_serving_share,
-            pair_back_grant,
-            pair_back_network_sharing,
-            pair_back_reviewed,
-        ) = match &draft.prepared {
-            Some(prepared) => {
-                let reviewed = prepared.supports_network_sharing_review;
-                let pb_reviewed = draft.pair_back.chosen() && reviewed;
-                let pb_grant = pb_reviewed
-                    .then(|| crate::protocol::pair_back_terms(draft.pair_back_network_read).into());
-                (
-                    reviewed.then_some(draft.network_sharing),
-                    reviewed,
-                    reviewed.then_some(prepared.serving_share).flatten(),
-                    pb_grant,
-                    pb_reviewed.then_some(draft.pair_back_network_sharing),
-                    pb_reviewed,
-                )
-            }
-            None => (None, false, None, None, None, false),
-        };
-        let redemption = RedeemInviteRequest {
-            invite: draft.invite.clone(),
-            name: Some(draft.name.trim().to_owned()),
-            ways: draft.ways.clone(),
-            pair_back: draft.pair_back.chosen(),
-            network_sharing,
-            network_sharing_reviewed,
-            acked_serving_share,
-            pair_back_grant,
-            pair_back_network_sharing,
-            pair_back_reviewed,
-        };
+        let mut redemption = RedeemInviteRequest::unreviewed(
+            draft.invite.clone(),
+            Some(draft.name.trim().to_owned()),
+            draft.ways.clone(),
+            false,
+        );
+        if let Some(prepared) = &draft.prepared
+            && prepared.supports_network_sharing_review
+        {
+            redemption.network_sharing = Some(draft.network_sharing);
+            redemption.network_sharing_reviewed = true;
+            redemption.acked_serving_share = prepared.serving_share;
+        }
+        shaman_client_model::invite::apply_offer(
+            &mut redemption,
+            draft.pair_back.chosen(),
+            draft.pair_back_network_read,
+            draft.pair_back_network_sharing,
+        );
         self.logged_in_at = None;
         self.left_login = None;
         self.state = ConnectOverlayState::Redeeming {
@@ -1544,12 +1536,17 @@ impl ConnectOverlay {
         self.known_names.push(remote.name.clone());
         self.remote_statuses
             .insert(remote.name.clone(), RemoteProbeStatus::Available);
+        let offered = matches!(&self.state,ConnectOverlayState::Redeeming{draft,..} if draft.pair_back.chosen());
+        let message = shaman_client_model::invite::pairing_success(&remote, offered);
         self.known_remotes.push(remote);
         self.remotes_window.open();
         self.state = ConnectOverlayState::RemotePicker {
             selected: self.known_remotes.len(),
             armed: false,
-            note: None,
+            note: Some(PickerNote {
+                text: message,
+                failed: false,
+            }),
         };
     }
 

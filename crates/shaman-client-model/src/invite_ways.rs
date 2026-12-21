@@ -318,6 +318,26 @@ impl ClientModel {
             .as_ref()
             .map_or(&[], |l| &l.relays)
     }
+    pub fn offer_availability(&self, ways: &[Way]) -> crate::invite::ReverseAccess {
+        use crate::invite::ReverseAccess::*;
+        if !self.settings().serving.enabled {
+            return ServingOff;
+        }
+        if self.invite_sources().scan_overflow {
+            return Overflow;
+        }
+        let (addresses, names) = self.network_group();
+        if !addresses.is_empty()
+            || !names.is_empty()
+            || self.invite_relays().iter().any(eligible)
+            || (self.invite_sources().wsl_port.is_some()
+                && ways.iter().any(|w| matches!(w, Way::Wsl { .. })))
+        {
+            Available
+        } else {
+            NoWay
+        }
+    }
     fn network_group(&self) -> (Vec<SocketAddr>, Vec<String>) {
         let l = self.serving_listener();
         (

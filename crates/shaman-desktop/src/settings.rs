@@ -1513,6 +1513,7 @@ impl Window {
     }
 
     pub(crate) fn dismiss_settings(&mut self) {
+        self.offer_setup = false;
         self.model.cancel_invite_ways();
         self.model.identity_step = Default::default();
         self.settings.close();
@@ -1530,7 +1531,12 @@ impl Window {
             return;
         }
         let opener = self.settings.access_opener.take();
+        let resume = self.offer_setup && self.model.verification_open();
         self.dismiss_settings();
+        if resume {
+            tx.focus_when_shown("invite-connect.review.back-0", true);
+            return;
+        }
         match opener {
             Some(AccessOpener::Sidebar)
                 if self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking() =>

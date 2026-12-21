@@ -2314,7 +2314,8 @@ impl TuiState {
     pub(super) fn pair_back_option(&self) -> PairBackOption {
         PairBackOption::of(
             self.connect_overlay.reaches_here(),
-            self.model.settings().serving.enabled,
+            self.model
+                .offer_availability(self.connect_overlay.details().map_or(&[], |d| d.ways)),
             self.serve_ways(),
         )
     }
@@ -12421,6 +12422,18 @@ impl Application {
                 }
                 if let Some((request, address)) = self.state.connect_overlay.confirm_add() {
                     return Ok(ApplicationTransition::AddRelay { request, address });
+                }
+                if self
+                    .state
+                    .connect_overlay
+                    .details()
+                    .is_some_and(|d| d.pair_back.chosen())
+                    && self.state.pair_back_option() != PairBackOption::Offerable
+                {
+                    self.state
+                        .model
+                        .say("The offer is unavailable. Fix it or clear it to pair one way.");
+                    return Ok(ApplicationTransition::Continue);
                 }
                 if let Some((request, redemption)) = self
                     .state

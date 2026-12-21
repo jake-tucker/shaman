@@ -49,6 +49,15 @@ fn serving(application: &mut Application, enabled: bool, listener: ListenerState
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = enabled;
     deliver_settings(application, settings);
+    if let ListenerState::Open { address } = listener {
+        pushed(
+            application,
+            ManagedEvent::ServingDirectAddresses(shaman_protocol::InviteSources {
+                addresses: vec![address],
+                ..Default::default()
+            }),
+        );
+    }
     deliver_listener(application, listener);
 }
 
@@ -166,7 +175,7 @@ fn choosing_the_option_offers_and_says_what_it_lets_that_machine_do() {
     let shown = prose(&application);
     assert!(shown.contains("run commands here"), "{shown}");
     assert!(
-        shown.contains("Every address and relay this machine has is offered then"),
+        shown.contains("serving relays with usable logins"),
         "the reader is told it is not the choice /serve gives: {shown}"
     );
     assert!(shown.contains("Space toggle"), "{shown}");
@@ -274,17 +283,8 @@ fn with_no_relay_it_says_so_and_one_can_be_added_over_it() {
 fn a_machine_that_reaches_this_one_already_is_not_offered_it() {
     let mut application = super::support::access_application();
     serving(&mut application, true, listening());
-    on_the_option(&mut application, true);
-
-    let shown = prose(&application);
-    assert!(
-        shown.contains("That machine can reach this one already"),
-        "{shown}"
-    );
-    assert_eq!(
-        press(&mut application, KeyCode::Char(' ')),
-        ApplicationTransition::Continue
-    );
+    configure_remote(&mut application, true);
+    assert!(!prose(&application).contains("Also let studio"));
     assert!(!redeemed_offering(press(&mut application, KeyCode::Enter)));
 }
 
@@ -719,7 +719,7 @@ fn the_row_says_why_it_cannot_be_offered_with_the_keys_elsewhere() {
     let mut application = super::support::access_application();
     serving(&mut application, true, listening());
     configure_remote(&mut application, true);
-    assert!(prose(&application).contains("reach this machine · already reaches here"));
+    assert!(!prose(&application).contains("Also let studio"));
 }
 
 /// A listener on loopback is no way to offer, as the Server holds it, and says
