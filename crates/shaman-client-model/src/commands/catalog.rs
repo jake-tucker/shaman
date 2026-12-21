@@ -3009,6 +3009,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ConnectCheckOffer,
+        over_issues: OverIssues::Leaves,
+        title: "Check pairing",
+        reach: SemanticReach::Client,
+        description: "Check whether an uncertain reverse pairing completed",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectDeclineOffer,
         over_issues: OverIssues::Leaves,
         title: "Decline offer to pair back",

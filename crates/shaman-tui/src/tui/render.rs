@@ -1311,7 +1311,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             theme.text.primary,
         ));
         lines.extend(wrapped_lines(
-            &pair_back::held_detail(offer).join(". "),
+            &shaman_client_model::access::held_detail(offer).join(". "),
             content_width,
             theme.text.subdued,
         ));
@@ -1429,11 +1429,17 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     let now = SessionTimestamp::now();
     let selected_row = overlay.selected_row();
     let said_of_offer = match selected_row {
-        Some(PickerRow::Offer(offer)) => pair_back::held_detail(offer),
+        Some(PickerRow::Offer(offer)) => shaman_client_model::access::held_detail(offer),
         Some(PickerRow::Remote(remote)) => overlay
             .offers()
             .made_to(&remote.name)
-            .map(|offer| pair_back::made_detail(offer, now))
+            .map(|offer| {
+                if overlay.withdrawing == Some(offer.id) {
+                    vec![shaman_client_model::access::withdraw_effects(&offer.remote)]
+                } else {
+                    shaman_client_model::access::made_detail(offer, now)
+                }
+            })
             .unwrap_or_default(),
         Some(PickerRow::Local) | None => Vec::new(),
     };
@@ -1629,7 +1635,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         }
         (true, _, _) => "x confirm removal · any other key cancels",
         (false, _, true) if overlay.withdrawing == overlay.offer_to_withdraw() => {
-            "w confirm withdrawal · your access stays · a new invite is needed later · any other key cancels"
+            "w confirm withdrawal · any other key cancels"
         }
         (false, Some(PickerRow::Offer(o)), _)
             if shaman_client_model::access::check_pairing(o).is_some() =>

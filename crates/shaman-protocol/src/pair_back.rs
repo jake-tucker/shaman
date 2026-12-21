@@ -105,19 +105,26 @@ pub struct MadeOffer {
 pub enum OfferHeldUp {
     /// The prepared reverse permissions differed from the saved approval.
     TermsChanged,
+    CapabilitiesChanged,
+    CeilingChanged,
+    BothTermsChanged,
     /// The machine that made it is not Serving, so it offers nothing.
     ServingOff,
     /// The machine that made it Serves, and has no way to offer.
     NoWay,
     /// The accepting machine could not redeem what it was given. A closed set,
     /// so nothing the other machine chose reaches a reader here.
-    RedemptionFailed { why: RedemptionFailure },
+    RedemptionFailed {
+        why: RedemptionFailure,
+    },
     /// The machine accepting it did not redeem what this one gave it.
     NotRedeemed,
     /// This machine could not assemble an invite for the offer (for example,
     /// its direct addresses, configured hostnames, or relays exceed the invite
     /// limits).
-    CannotAssemble { reason: String },
+    CannotAssemble {
+        reason: String,
+    },
 }
 
 /// Why an Invite sent for an offer could not be redeemed, in terms the Server
@@ -274,6 +281,27 @@ impl OfferAcceptance {
 }
 
 impl OfferHeldUp {
+    pub fn uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::RedemptionFailed {
+                why: RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut
+            }
+        )
+    }
+
+    pub fn changed_terms(expected: &crate::StatedGrant, actual: &crate::StatedGrant) -> Self {
+        match (
+            expected.capabilities != actual.capabilities,
+            expected.posture_ceiling != actual.posture_ceiling,
+        ) {
+            (true, true) => Self::BothTermsChanged,
+            (true, false) => Self::CapabilitiesChanged,
+            (false, true) => Self::CeilingChanged,
+            _ => Self::TermsChanged,
+        }
+    }
+
     pub fn pause_reason(&self) -> Option<&'static str> {
         match self {
             Self::RedemptionFailed {
@@ -282,9 +310,16 @@ impl OfferHeldUp {
             Self::TermsChanged => Some(
                 "Permissions or ceiling changed. Use a fresh ordinary invite and review access.",
             ),
-            Self::RedemptionFailed {
-                why: RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut,
-            } => Some(
+            Self::CapabilitiesChanged => Some(
+                "The permissions changed. The posture ceiling stayed the same. Review a fresh ordinary invite.",
+            ),
+            Self::CeilingChanged => Some(
+                "The posture ceiling changed. The permissions stayed the same. Review a fresh ordinary invite.",
+            ),
+            Self::BothTermsChanged => Some(
+                "The permissions and posture ceiling both changed. Review a fresh ordinary invite.",
+            ),
+            _ if self.uncertain() => Some(
                 "Check pairing first. The other machine may already have granted access. If unresolved, review a fresh ordinary invite.",
             ),
             _ => None,

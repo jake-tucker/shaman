@@ -896,6 +896,8 @@ pub fn author_header(author: &crate::protocol::Author) -> header::HeaderValue {
 
 #[derive(Clone)]
 pub struct PairingFailure {
+    /// Local comparison only. Never populated from a peer failure.
+    pub reverse_terms: Option<Box<protocol::OfferHeldUp>>,
     pub code: SessionErrorCode,
     pub message: String,
     /// Why the Remote could not be reached, where its user can do something
@@ -915,6 +917,7 @@ impl PairingFailure {
             code,
             message: message.into(),
             unreachable: None,
+            reverse_terms: None,
             said_by_the_other: false,
             identity_problem: None,
         }
@@ -942,6 +945,7 @@ impl PairingFailure {
             code: refusal.code,
             message: refusal.message,
             unreachable: refusal.unreachable,
+            reverse_terms: None,
             said_by_the_other: false,
             identity_problem: None,
         }

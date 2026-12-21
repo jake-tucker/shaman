@@ -134,6 +134,8 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-peer-offer-review",
         "settings-peer-offer-waiting",
         "settings-peer-offer-redeeming",
+        "settings-peer-offer-check",
+        "settings-peer-offer-withdraw",
         "settings-peer-offer-paused",
         "settings-peer-offer-decline",
         "settings-peer-offer-cancel",

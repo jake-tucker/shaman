@@ -1508,7 +1508,7 @@ impl ConnectOverlay {
                     failed: true,
                 },
                 None => PickerNote {
-                    text: "Offer withdrawn. The other machine may learn later. Completed access stays until removed.".to_owned(),
+                    text: shaman_client_model::access::WITHDRAWN.to_owned(),
                     failed: false,
                 },
             });

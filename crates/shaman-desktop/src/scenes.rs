@@ -2238,6 +2238,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-peer-offer-redeeming", |w| {
         access::pose_offer(w, crate::settings::peers::offers::Pose::Redeeming)
     }),
+    ("settings-peer-offer-check", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Check)
+    }),
+    ("settings-peer-offer-withdraw", |w| {
+        access::pose_offer(w, crate::settings::peers::offers::Pose::Withdraw)
+    }),
     ("settings-peer-offer-paused", |w| {
         access::pose_offer(w, crate::settings::peers::offers::Pose::Paused)
     }),

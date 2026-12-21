@@ -12770,24 +12770,25 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ConnectCheckConnectivity => {
+            SemanticCommandId::ConnectCheckOffer => {
                 if let Some(super::pair_back::PickerRow::Offer(o)) =
                     self.state.connect_overlay.selected_row()
                     && let Some(answer) = shaman_client_model::access::check_pairing(o)
                 {
                     return Ok(ApplicationTransition::AnswerOffer { id: o.id, answer });
                 }
-                Ok(self
-                    .state
-                    .connect_overlay
-                    .begin_check_connectivity()
-                    .and_then(|remote| {
-                        self.state.model.begin_connectivity_check(remote).map(|id| {
-                            ApplicationTransition::CheckRemoteConnectivity(remote.name.clone(), id)
-                        })
-                    })
-                    .unwrap_or(ApplicationTransition::Continue))
+                Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ConnectCheckConnectivity => Ok(self
+                .state
+                .connect_overlay
+                .begin_check_connectivity()
+                .and_then(|remote| {
+                    self.state.model.begin_connectivity_check(remote).map(|id| {
+                        ApplicationTransition::CheckRemoteConnectivity(remote.name.clone(), id)
+                    })
+                })
+                .unwrap_or(ApplicationTransition::Continue)),
             SemanticCommandId::ConnectCopyFingerprint => {
                 let text =
                     if let Some(Review::Ready { preview, .. }) = self.state.model.invite_review() {

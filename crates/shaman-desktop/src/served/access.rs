@@ -1087,6 +1087,203 @@ async fn lose_first_offer_claim(local: &TestServer, id: uuid::Uuid) -> bool {
     won
 }
 
+fn click_offer(window: &mut Served, key: &str) {
+    window.until("control", |rt| find(rt, key));
+    window
+        .rt
+        .update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.to_owned()));
+    for _ in 0..40 {
+        window.pump();
+    }
+    press(&mut window.rt, key);
+}
+#[test]
+fn terminal_and_window_follow_confirmed_withdrawal_and_reverse_completion() {
+    use futures_util::FutureExt;
+    use shaman::tui::{Application, ApplicationEvent};
+    use shaman_client_model::client::ClientModel;
+    let tokio = runtime();
+
+    for complete in [false, true] {
+        let local = offering_server(&tokio);
+        let other = tokio.block_on(TestServer::start("reverse-studio"));
+        let address = tokio.block_on(other.enable_serving());
+        tokio.block_on(local.enable_serving());
+        tokio.block_on(local.pair_with_choice("studio", &other, address, true));
+        let mut stream = tokio
+            .block_on(ManagedClient::connect(local.client_config()))
+            .unwrap();
+        let mut terminal = Application::default();
+        let (mut window, _holder) = on_its_landing(&local);
+        let mut both = |window: &mut Served, what: &str, ready: &dyn Fn(&ClientModel) -> bool| {
+            window.until(what, |rt| {
+                while let Some(event) = stream.next().now_or_never() {
+                    terminal
+                        .handle_event(ApplicationEvent::Managed(event.unwrap()))
+                        .unwrap();
+                }
+                let current = |model: &ClientModel| {
+                    model.access_reading().ready
+                        && model.remotes().listed().len() == 1
+                        && ready(model)
+                };
+                (current(&rt.state.model) && current(terminal.client_model())).then_some(())
+            });
+        };
+        both(&mut window, "standing offer", &|m| {
+            m.access_reading().offers.made.len() == 1
+        });
+        let id = window.rt.state.model.access_reading().offers.made[0].id;
+        let pin = window.rt.state.model.remotes().listed()[0]
+            .fingerprint
+            .clone();
+        if complete {
+            tokio
+                .block_on(other.user.administration().answer_offer(
+                    id,
+                    shaman_protocol::AnswerOfferRequest::Accept {
+                        name: "desk".into(),
+                        network_sharing: None,
+                    },
+                ))
+                .unwrap();
+            tokio.block_on(local.user.probe_remote("studio")).unwrap();
+            both(&mut window, "reverse access", &|m| {
+                m.access_reading().offers.made.is_empty()
+                    && m.peers().iter().any(|p| p.fingerprint == pin)
+            });
+            assert_eq!(
+                tokio.block_on(other.user.list_remotes()).unwrap()[0].name,
+                "desk"
+            );
+        } else {
+            press(&mut window.rt, crate::settings::GEAR_BUTTON_KEY);
+            window
+                .rt
+                .update(|w, _| w.settings.group = SettingGroup::RemoteAccess);
+            click_offer(&mut window, &peers::part_key(&pin, "manage"));
+            click_offer(&mut window, &peers::part_key(&pin, "withdraw"));
+            assert!(
+                !tokio
+                    .block_on(local.user.administration().list_offers())
+                    .unwrap()
+                    .made[0]
+                    .withdrawn
+            );
+            click_offer(&mut window, &peers::part_key(&pin, "withdraw-confirm"));
+            both(&mut window, "withdrawal", &|m| {
+                m.access_reading().offers.made.iter().all(|o| o.withdrawn) && m.peers().is_empty()
+            });
+        }
+        window.close();
+    }
+}
+
+#[test]
+fn terminal_and_window_check_an_interrupted_reverse_pairing_after_restart() {
+    use shaman::tui::{
+        Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId as Id,
+    };
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("check-studio"));
+    let other = offering_server(&tokio);
+    let address = tokio.block_on(local.enable_serving());
+    tokio.block_on(other.enable_serving());
+    tokio.block_on(other.pair_with_choice("studio", &local, address, true));
+    tokio.block_on(other.stop_by_hand());
+    let (state, root, data, channel) = tokio.block_on(local.stop_for_replacement());
+    // Reopen exactly what a crash after starting redemption leaves on disk.
+    let local = tokio.block_on(TestServer::start_with_provider(
+        (state, root, data),
+        channel,
+        Arc::new(Scripted::default()),
+        true,
+        |dir, _| {
+            let path = dir.join("peers.json");
+            let mut peers: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            peers[0]["offer"]["standing"] = serde_json::json!({"redeeming":{"name":"desk"}});
+            std::fs::write(path, serde_json::to_vec(&peers).unwrap()).unwrap();
+        },
+        None,
+    ));
+    let mut stream = tokio
+        .block_on(ManagedClient::connect(local.client_config()))
+        .unwrap();
+    let mut terminal = Application::default();
+    let (mut window, _holder) = on_its_landing(&local);
+    tokio.block_on(async {
+        tokio::time::timeout(PROGRESS_DEADLINE, async {
+            while !terminal.client_model().access_reading().ready {
+                terminal
+                    .handle_event(ApplicationEvent::Managed(stream.next().await.unwrap()))
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    });
+    let offer = terminal.client_model().access_reading().offers.held[0].clone();
+    assert!(offer.is_paused());
+    let invoke = |app: &mut Application, cmd| {
+        app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(cmd)))
+            .unwrap()
+    };
+    invoke(&mut terminal, Id::ConnectOpen);
+    terminal
+        .handle_event(ApplicationEvent::RemotesListed(Vec::new()))
+        .unwrap();
+    invoke(&mut terminal, Id::ConnectNext);
+    let ApplicationTransition::AnswerOffer { id, answer } =
+        invoke(&mut terminal, Id::ConnectCheckOffer)
+    else {
+        panic!("check pairing")
+    };
+    assert_eq!(answer, shaman_protocol::AnswerOfferRequest::Check);
+    assert!(
+        tokio
+            .block_on(local.user.administration().answer_offer(id, answer))
+            .is_err()
+    );
+    window.until("paused", |rt| {
+        rt.state
+            .model
+            .access_reading()
+            .offers
+            .held
+            .first()
+            .filter(|o| o.is_paused())
+            .cloned()
+    });
+    press(&mut window.rt, crate::settings::GEAR_BUTTON_KEY);
+    window
+        .rt
+        .update(|w, _| w.settings.group = SettingGroup::RemoteAccess);
+
+    click_offer(&mut window, &peers::part_key(&offer.fingerprint, "manage"));
+    click_offer(
+        &mut window,
+        &peers::part_key(&offer.fingerprint, "review-offer"),
+    );
+    click_offer(&mut window, "settings-peer-offer-check");
+    window.until("unresolved check", |rt| {
+        find(rt, "settings-peer-offer-error").filter(|e| {
+            e.label
+                .as_deref()
+                .is_some_and(|s| s.contains("No completed pairing"))
+        })
+    });
+    assert!(window.rt.state.model.remotes().listed().is_empty());
+    assert!(
+        tokio
+            .block_on(local.user.administration().list_offers())
+            .unwrap()
+            .held[0]
+            .is_paused()
+    );
+    window.close();
+}
+
 #[test]
 fn terminal_claims_once_and_both_clients_follow_offline_offer_answers() {
     use shaman::tui::{
@@ -1170,28 +1367,19 @@ fn terminal_claims_once_and_both_clients_follow_offline_offer_answers() {
             .cloned()
     });
     assert!(window.rt.state.pending_offer_claim().is_none());
-    let click = |window: &mut Served, key: &str| {
-        window.until("control", |rt| find(rt, key));
-        window.rt.update(|_, tx| {
-            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.to_owned())
-        });
-        for _ in 0..40 {
-            window.pump();
-        }
-        press(&mut window.rt, key);
-    };
+
     let manage = peers::part_key(&offer.fingerprint, "manage");
     let review = peers::part_key(&offer.fingerprint, "review-offer");
-    click(&mut window, &manage);
-    click(&mut window, &review);
-    click(&mut window, "settings-peer-offer-accept");
+    click_offer(&mut window, &manage);
+    click_offer(&mut window, &review);
+    click_offer(&mut window, "settings-peer-offer-accept");
     follow(&mut terminal, &|held| {
         held.first().is_some_and(|o| o.answer.is_some())
     });
     window.until("accepted and focused", |rt| {
         find(rt, &review).filter(|e| e.focused)
     });
-    click(&mut window, &review);
+    click_offer(&mut window, &review);
     window.until("rename focused", |rt| {
         find(rt, "settings-peer-offer-name").filter(|e| e.focused)
     });
@@ -1202,7 +1390,7 @@ fn terminal_claims_once_and_both_clients_follow_offline_offer_answers() {
         });
         window.pump();
     }
-    click(&mut window, "settings-peer-offer-accept");
+    click_offer(&mut window, "settings-peer-offer-accept");
     let original = offer.offered_name;
     let renamed = format!("{original}2");
     follow(&mut terminal, &|held| {

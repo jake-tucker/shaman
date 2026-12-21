@@ -450,6 +450,7 @@ pub enum SemanticCommandId {
     ConnectAcceptOffer,
     /// Declines the offer to pair back the selected row is, asked twice.
     ConnectDeclineOffer,
+    ConnectCheckOffer,
     ConnectToggleOfferSharing,
     /// Withdraws the offer to pair back the selected Remote stands under.
     ConnectWithdrawOffer,
@@ -1203,6 +1204,7 @@ impl SemanticCommandId {
             Self::ConnectPairBackAddRelay => "connect.pair-back.add-relay",
             Self::ConnectAcceptOffer => "connect.pair-back.accept",
             Self::ConnectToggleOfferSharing => "connect.pair-back.toggle-sharing",
+            Self::ConnectCheckOffer => "connect.pair-back.check",
             Self::ConnectDeclineOffer => "connect.pair-back.decline",
             Self::ConnectWithdrawOffer => "connect.pair-back.withdraw",
             Self::ConnectScrollUp => "connect.scroll.up",
