@@ -2626,6 +2626,72 @@ async fn relay_generation_supersession_on_active_primary_and_no_credit_preservat
     .expect("test timed out");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_relay_status_cannot_undo_a_fresh_direct_switch_back() {
+    let relay = RouteOwner::Relay {
+        association_id: 149,
+        generation: 1,
+    };
+    let timings = fast_timings()
+        .with_suspect_silence_timeout(Duration::from_millis(500))
+        .with_probe_interval(Duration::from_millis(200));
+    let mut rig = LiveH3MultipathRig::start(
+        2,
+        fast_config(4).with_timings(timings),
+        RouteOwner::Direct,
+        &[(1, relay)],
+    )
+    .await;
+    let (route, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    rig.client_coord.promote_route(route).await.unwrap();
+    wait_async_until(Duration::from_secs(1), || async {
+        rig.client_coord
+            .snapshot()
+            .await
+            .unwrap()
+            .routes
+            .iter()
+            .any(|r| r.path_id == standby && r.remote_status == Some(PathStatus::Available))
+    })
+    .await;
+
+    // Let the on-path challenge reach the server, but hold the resulting
+    // switch announcement. The server still sees the relay as primary.
+    rig.router.set_gates(1, Gate::Hold, Gate::Open);
+    rig.router
+        .set_gates(0, Gate::AllowCountThenHold { remaining: 1 }, Gate::Open);
+    rig.client_coord
+        .revalidate_and_switch_back(rig.initial_route_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.server_coord.snapshot().await.unwrap().active_primary,
+        Some(standby)
+    );
+    let backups = || rig.client_conn.stats().frame_rx.path_status_backup;
+    let before = backups();
+    rig.server_conn
+        .path(PathId::ZERO)
+        .unwrap()
+        .announce_status(PathStatus::Backup)
+        .unwrap();
+    wait_until(Duration::from_millis(250), || backups() > before).await;
+    rig.router.release_held(0).await;
+    rig.router.release_held(1).await;
+    rig.read_next_revisions(3, Duration::from_secs(1)).await;
+    let client = rig.client_coord.snapshot().await.unwrap();
+    assert_eq!(client.promotions, 2);
+    assert_eq!(client.active_primary, Some(PathId::ZERO));
+    assert_eq!(
+        rig.server_coord.snapshot().await.unwrap().active_primary,
+        Some(PathId::ZERO)
+    );
+}
+
 /// Regression:
 /// - Client `on_remote_status` handles `Available(new)` arriving BEFORE `Backup(old)` on
 ///   active primary, coordinating onto `new` as soon as `Backup(old)` arrives.

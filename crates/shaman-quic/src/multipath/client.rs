@@ -485,6 +485,7 @@ pub struct ClientMultipathDriver {
     next_route_id: u64,
     active_primary: Option<PathId>,
     source_lost_primary: Option<PathId>,
+    switch_back_pending_since: Option<Instant>,
     routes: HashMap<PathId, ClientPathEntry>,
     route_to_path: HashMap<RouteId, PathId>,
     last_capacity: Option<MultipathCapacity>,
@@ -598,6 +599,7 @@ impl ClientMultipathCoordinator {
             next_route_id: 2,
             active_primary: Some(PathId::ZERO),
             source_lost_primary: None,
+            switch_back_pending_since: None,
             routes,
             route_to_path,
             last_capacity,
@@ -1323,6 +1325,7 @@ impl ClientMultipathDriver {
 
     fn invalidate_network(&mut self) {
         self.source_lost_primary = None;
+        self.switch_back_pending_since = None;
         let now = Instant::now();
         for entry in self
             .routes
@@ -1558,23 +1561,38 @@ impl ClientMultipathDriver {
         }
 
         if !entry.is_validated_permitted_survivor()
-            || (entry.needs_fresh_validation_for_backup
-                && entry.meta.liveness.suspect_since.is_some())
+            || (self.active_primary.is_none() && entry.needs_fresh_validation_for_backup)
             || self.awaiting_network()
         {
             return;
         }
 
+        // The peer can still be announcing the old primary when our
+        // on-path proof arrives. Let it mirror the switch before accepting
+        // another demotion. Silence, abandonment and policy cuts still
+        // act independently, even if the peer never confirms our choice.
+        if let Some(since) = self.switch_back_pending_since {
+            if self.active_primary == Some(id) && status == PathStatus::Available
+                || now.saturating_duration_since(since)
+                    >= self.config.timings.suspect_silence_timeout
+            {
+                self.switch_back_pending_since = None;
+            } else {
+                return;
+            }
+        }
+
         match status {
             PathStatus::Available => {
-                // Server initiated failover onto `id` (e.g. uplink-only silent failure on
-                // our active primary). Mirror once our active primary is Backup/suspect/unhealthy.
+                // A single outstanding ACK on the primary is ordinary
+                // traffic. Wait for demotion or actual doubt before
+                // treating a second Available as a request to switch.
                 if self.active_primary != Some(id) {
                     let active_demoted_or_unhealthy = self.active_primary.is_none_or(|pid| {
                         self.routes.get(&pid).is_none_or(|p| {
                             p.meta.remote_status == Some(PathStatus::Backup)
-                                || p.meta.liveness.suspect_since.is_some()
-                                || !p.is_healthy_survivor()
+                                || p.meta.liveness.organic_doubt_probed
+                                || !p.is_validated_permitted_survivor()
                         })
                     });
                     if active_demoted_or_unhealthy {
@@ -2149,6 +2167,9 @@ impl ClientMultipathDriver {
 
         self.active_primary = Some(target_id);
         self.source_lost_primary = None;
+        self.switch_back_pending_since = (reason == PromotionReason::SwitchBackRevalidated
+            && old_primary != Some(target_id))
+        .then_some(now);
         self.promotions += 1;
         shaman_pairing::traversal_event!(
             "client QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"
