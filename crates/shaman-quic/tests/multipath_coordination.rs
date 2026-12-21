@@ -699,6 +699,50 @@ async fn source_loss_switches_only_after_a_fresh_relay_reply_without_replacing_p
     );
 }
 
+#[tokio::test]
+async fn a_punched_upgrade_rechecks_the_demoted_relay_before_the_next_idle_batch() {
+    let relay = RouteOwner::Relay {
+        association_id: 81,
+        generation: 1,
+    };
+    let direct = RouteOwner::PunchedDirect;
+    let config = fast_config(4).with_timings(
+        fast_timings()
+            .with_probe_interval(Duration::from_millis(750))
+            .with_suspect_silence_timeout(Duration::from_millis(450)),
+    );
+    let rig = LiveH3MultipathRig::start(2, config, relay, &[(1, direct)]).await;
+    let (route, _) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(direct, rig.router.addr(1)))
+        .await
+        .unwrap();
+    let observed = rig.client_coord.observed_paths();
+    let sent = || {
+        rig.client_conn
+            .path_stats(PathId::ZERO)
+            .unwrap()
+            .frame_tx
+            .path_challenge
+    };
+    let before = sent();
+    rig.router.set_gates(0, Gate::Open, Gate::Hold);
+    rig.client_coord.promote_route(route).await.unwrap();
+    wait_until(Duration::from_millis(200), || {
+        sent() > before && rig.router.holds_reply(0)
+    })
+    .await;
+    assert!(observed.borrow().validated_backups.is_empty());
+    rig.router.release_held(0).await;
+    wait_until(Duration::from_millis(300), || {
+        observed.borrow().validated_backups == [(rig.initial_route_id, relay)]
+    })
+    .await;
+    let after = sent();
+    sleep(fast_timings().probe_interval * 3).await;
+    assert_eq!(sent(), after, "no extra checks before the next idle batch");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revoked_relay() {
     let relay = RouteOwner::Relay {
@@ -708,7 +752,7 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
     let mut rig =
         LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::PunchedDirect, &[(1, relay)])
             .await;
-    let (_, standby) = rig
+    let (relay_route, standby) = rig
         .client_coord
         .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
         .await
@@ -747,6 +791,10 @@ async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revok
             && rig.router.holds_reply(1)
     })
     .await;
+    assert!(
+        rig.client_coord.promote_route(relay_route).await.is_err(),
+        "an explicit choice also needs a post-roam answer"
+    );
     // Neither path works during this gap. Revoke the relay while an old
     // challenge is in flight, then deliver the delayed reply after resume.
     rig.router.cut_both(0);

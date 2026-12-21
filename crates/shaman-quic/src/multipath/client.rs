@@ -470,6 +470,12 @@ impl ClientPathEntry {
         self.meta.is_healthy_survivor(true)
     }
 
+    fn ready_backup(&self) -> bool {
+        self.meta.role == PathRole::Standby
+            && self.is_healthy_survivor()
+            && !self.needs_fresh_validation_for_backup
+    }
+
     fn accepts_peer_promotion(&self) -> bool {
         self.is_validated_permitted_survivor() && !self.needs_fresh_validation_for_backup
     }
@@ -856,7 +862,7 @@ impl ClientMultipathDriver {
                     && e.meta.liveness.probe_waiting_ack
                 {
                     shaman_protocol::BackupPathState::AwaitingValidation
-                } else if e.meta.role == PathRole::Standby && e.is_healthy_survivor() {
+                } else if e.ready_backup() {
                     shaman_protocol::BackupPathState::Ready
                 } else if !e.is_both_ends_validated() && e.meta.permitted {
                     shaman_protocol::BackupPathState::AwaitingValidation
@@ -886,7 +892,7 @@ impl ClientMultipathDriver {
                     Some(e.meta.path_id) == self.active_primary
                         && e.is_validated_permitted_survivor()
                 } else {
-                    e.meta.role == PathRole::Standby && e.is_healthy_survivor()
+                    e.ready_backup()
                 }
         });
         let punch_from = relay
@@ -928,12 +934,7 @@ impl ClientMultipathDriver {
         } else {
             self.routes
                 .values()
-                .filter(|e| {
-                    Some(e.meta.path_id) != self.active_primary
-                        && e.meta.role == PathRole::Standby
-                        && e.is_healthy_survivor()
-                        && !e.needs_fresh_validation_for_backup
-                })
+                .filter(|e| Some(e.meta.path_id) != self.active_primary && e.ready_backup())
                 .map(|e| (e.meta.route_id, e.meta.owner))
                 .collect()
         };
@@ -1196,6 +1197,12 @@ impl ClientMultipathDriver {
             });
         }
 
+        if self.awaiting_network() || entry.needs_fresh_validation_for_backup {
+            return Err(MultipathError::ValidationFailed {
+                path_id,
+                reason: "path needs fresh validation".into(),
+            });
+        }
         self.promote_path(path_id, PromotionReason::ExplicitSwitch);
         Ok(path_id)
     }
@@ -1429,13 +1436,17 @@ impl ClientMultipathDriver {
             .collect();
 
         for target in standbys {
-            let baseline = self.conn.path_progress(target);
-            if let Some(path) = self.conn.path(target) {
-                let _ = path.probe();
-            }
-            if let Some(entry) = self.routes.get_mut(&target) {
-                entry.meta.liveness.begin_probe(now, baseline, false);
-            }
+            self.probe_standby(target, now);
+        }
+    }
+
+    fn probe_standby(&mut self, target: PathId, now: Instant) {
+        let baseline = self.conn.path_progress(target);
+        if let Some(path) = self.conn.path(target)
+            && path.probe().is_ok()
+            && let Some(entry) = self.routes.get_mut(&target)
+        {
+            entry.meta.liveness.begin_probe(now, baseline, false);
         }
     }
 
@@ -2225,6 +2236,21 @@ impl ClientMultipathDriver {
 
         self.active_primary = Some(target_id);
         self.source_lost_primary = None;
+        // Check a retained relay at handoff. Otherwise an outstanding ACK
+        // at demotion can hide the backup until the next idle batch.
+        if owner.is_direct()
+            && !self.network.borrow().paused
+            && !self.awaiting_network()
+            && let Some(old) = old_primary
+            && self.routes.get(&old).is_some_and(|r| {
+                r.meta.owner.is_relay()
+                    && r.is_validated_permitted_survivor()
+                    && r.revalidation.is_none()
+                    && !r.meta.liveness.probe_waiting_ack
+            })
+        {
+            self.probe_standby(old, now);
+        }
         self.switch_back_pending_since = (reason == PromotionReason::SwitchBackRevalidated
             && old_primary != Some(target_id))
         .then_some(now);
