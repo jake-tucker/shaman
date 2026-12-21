@@ -275,7 +275,7 @@ impl<'a> PacketDialer<'a> {
                 recovery,
                 tx,
                 #[cfg(feature = "test-support")]
-                pressure: None,
+                on_rejected: None,
                 rx,
                 stop: Some(stop),
                 task,
@@ -365,7 +365,7 @@ pub struct PacketLeg {
     recovery: Recovery,
     tx: mpsc::Sender<Packet>,
     #[cfg(feature = "test-support")]
-    pressure: Option<Arc<tokio::sync::Notify>>,
+    on_rejected: Option<Arc<tokio::sync::Notify>>,
     rx: mpsc::Receiver<Packet>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<(Result<()>, Instant)>,
@@ -376,13 +376,13 @@ pub struct PacketLeg {
 #[cfg(feature = "test-support")]
 pub struct HeldQueue {
     _slots: Vec<mpsc::OwnedPermit<Packet>>,
-    pressure: Arc<tokio::sync::Notify>,
+    on_rejected: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(feature = "test-support")]
 impl HeldQueue {
     pub async fn rejected(&self) {
-        self.pressure.notified().await;
+        self.on_rejected.notified().await;
     }
 }
 
@@ -390,14 +390,14 @@ impl PacketLeg {
     /// Reserve the real transmit queue without sending artificial packets.
     #[cfg(feature = "test-support")]
     pub fn hold_transmit_queue(&mut self) -> HeldQueue {
-        let pressure = Arc::new(tokio::sync::Notify::new());
-        self.pressure = Some(pressure.clone());
+        let on_rejected = Arc::new(tokio::sync::Notify::new());
+        self.on_rejected = Some(on_rejected.clone());
         let slots = (0..CAPACITY)
             .map(|_| self.tx.clone().try_reserve_owned().unwrap())
             .collect();
         HeldQueue {
             _slots: slots,
-            pressure,
+            on_rejected,
         }
     }
 
@@ -462,10 +462,10 @@ impl PacketLeg {
         }
         let Ok(slot) = self.tx.try_reserve() else {
             #[cfg(feature = "test-support")]
-            if let Some(pressure) = &self.pressure
+            if let Some(on_rejected) = &self.on_rejected
                 && !self.tx.is_closed()
             {
-                pressure.notify_one();
+                on_rejected.notify_one();
             }
             return false;
         };

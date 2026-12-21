@@ -207,6 +207,17 @@ class GatewayTrial(Enum):
         if self == self.ONE_WAY:
             run(f"nft insert rule ip lab ingress iifname lan1 ip daddr {other} udp dport 6002 drop")
 
+    def verify(self, arrivals, origin, public, other):
+        if self == self.OFF:
+            check(origin is None, "peer traffic arrived without a lease")
+        else:
+            check(origin == (other, 6002), f"lease must forward the peer tuple, got {origin}")
+        if self == self.ONE_WAY:
+            check(not arrivals, "outbound traffic crossed the one-way block")
+        else:
+            check(arrivals and arrivals[0][1] == (public, self.port), "lease outbound tuple")
+        return self == self.STABLE
+
 
 def scenario(case, mode=Mode.STANDALONE):
     trial = GatewayTrial(case) if "+" in case else None
@@ -288,6 +299,7 @@ table ip lab {{
     a.sendto(marker, alternate.getsockname())
     check(receive(alternate)[1] == (public, 7001 if dependent else 6001), "mapping")
     if trial:
+        check(restricted and dependent, "gateway trials must use the same NAT")
         trial.prepare(a, b, stranger, public, other)
     if name == "rebind":
         # Use a new external port and retire the old port before the next probe.
@@ -338,21 +350,18 @@ table ip lab {{
     b.sendto(marker, (public, 6001))
     received, origin = receive(a)
     back = received == marker
-    if trial:
-        check(restricted and dependent, "gateway trials must use the same NAT")
-        if trial != GatewayTrial.OFF:
-            check(back and origin == (other, 6002), f"lease must forward the peer tuple, got {origin}")
-        if trial != GatewayTrial.ONE_WAY:
-            check(arrivals and arrivals[0][1] == (public, trial.port), "lease outbound tuple")
     if name == "hairpin-off":
         check(not arrivals and not back, "hairpin disabled")
     if mtu:
         check(fragmentation_failures() > before, "no router MTU drop")
-    if mtu or name == "one-way" or trial == GatewayTrial.ONE_WAY:
+    if mtu or name == "one-way":
         check(not arrivals and back, "asymmetric delivery")
     usable = any(source == (public, 6001) for _, source, _ in arrivals) and back
-    expected = name in ("independent", "filter", "hairpin-on", "expiry", "netem")
-    check(usable == (expected or trial == GatewayTrial.STABLE), "same tuples")
+    if trial:
+        expected = trial.verify(arrivals, origin if back else None, public, other)
+    else:
+        expected = name in ("independent", "filter", "hairpin-on", "expiry", "netem")
+    check(usable == expected, "same tuples")
     # Verify progress on the TCP stream opened before the impairment.
     control.sendall(b"control")
     check(channel.recv(7, socket.MSG_WAITALL) == b"control", "request")
