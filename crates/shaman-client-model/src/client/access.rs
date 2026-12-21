@@ -525,6 +525,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectPairBackAct
         | Id::ConnectPairBackAddRelay
         | Id::ConnectAcceptOffer
+        | Id::ConnectToggleOfferSharing
         | Id::ConnectDeclineOffer
         | Id::ConnectWithdrawOffer
         | Id::ConnectScrollUp

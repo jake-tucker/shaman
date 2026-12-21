@@ -639,3 +639,19 @@ pub(super) fn pose_expired_login(window: &mut Window) {
         };
     fixtures::relay_listing(window, listing);
 }
+
+pub(super) fn pose_offer(window: &mut Window, pose: crate::settings::peers::offers::Pose) {
+    if matches!(pose, crate::settings::peers::offers::Pose::Notice) {
+        working(window, Platform::current());
+    } else {
+        pose_managed_peers(window);
+    }
+    let peer = paired_peers(window.session_clock.now()).remove(0);
+    fixtures::peers(window, vec![peer]);
+    fixtures::remotes(window, vec![]);
+    let _ = window.apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
+        event: Box::new(fixtures::identity_standing()),
+        moment: std::time::Instant::now(),
+    });
+    window.pose_offer(pose);
+}

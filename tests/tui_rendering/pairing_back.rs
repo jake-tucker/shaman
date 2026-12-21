@@ -1066,3 +1066,63 @@ fn paused_reverse_offer_is_visible_and_cancellable_without_accepting_again() {
         }
     );
 }
+
+#[test]
+fn waiting_offer_keeps_a_rename_through_delivery_updates_and_locks_during_redemption() {
+    let mut app = super::support::access_application();
+    let mut offer = held(
+        "desk",
+        Some(OfferAcceptance {
+            name: "desk".into(),
+            redeeming: false,
+            network_sharing: Some(true),
+            held_up: None,
+        }),
+    );
+    offer.supports_network_sharing_review = true;
+    offers(&mut app, vec![offer.clone()], vec![]);
+    connect(&mut app, vec![]);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    type_terminal_text(&mut app, "2");
+    offer.answer.as_mut().unwrap().held_up = Some(OfferHeldUp::NoWay);
+    offers(&mut app, vec![offer.clone()], vec![]);
+    let shown = prose(&app);
+    assert!(
+        shown.contains("> desk2") && !shown.contains("Tab to toggle"),
+        "{shown}"
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::AnswerOffer {
+            id: OFFER,
+            answer: AnswerOfferRequest::Rename {
+                expected: "desk".into(),
+                name: "desk2".into()
+            }
+        }
+    );
+    app.handle_event(ApplicationEvent::OfferAnswered {
+        id: OFFER,
+        error: None,
+    })
+    .unwrap();
+    press(&mut app, KeyCode::Enter);
+    offer.answer.as_mut().unwrap().name = "elsewhere".into();
+    offers(&mut app, vec![offer.clone()], vec![]);
+    assert!(prose(&app).contains("That offer has changed"));
+    press(&mut app, KeyCode::Char('x'));
+    assert!(prose(&app).contains("new invite"));
+    offer.answer.as_mut().unwrap().redeeming = true;
+    offers(&mut app, vec![offer], vec![]);
+    press(&mut app, KeyCode::Enter);
+    let shown = prose(&app);
+    assert!(
+        shown.contains("name is locked") && !shown.contains("Enter save name"),
+        "{shown}"
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Char('x')),
+        ApplicationTransition::Continue
+    );
+}

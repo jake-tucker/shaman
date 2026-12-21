@@ -402,7 +402,7 @@ impl Accepting {
         if self.asked {
             return None;
         }
-        match shaman_client_model::access::approve_offer(
+        match shaman_client_model::access::accept_or_rename_offer(
             &self.offer,
             &self.name,
             self.network_sharing,

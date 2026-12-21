@@ -793,18 +793,7 @@ fn review_real_invite(action: ReviewAction) {
     use shaman_protocol::{IssueInviteRequest, Way};
     let tokio = runtime();
     let local = if matches!(action, ReviewAction::Offer) {
-        tokio.block_on(TestServer::start_with_provider(
-            (
-                tempfile::tempdir().unwrap(),
-                tempfile::tempdir().unwrap(),
-                tempfile::tempdir().unwrap(),
-            ),
-            "review-desk",
-            Arc::new(Scripted::default()),
-            true,
-            |_, timings| *timings = timings.clone().with_pair_back_offering_loopback(),
-            None,
-        ))
+        offering_server(&tokio)
     } else {
         tokio.block_on(TestServer::start("review-desk"))
     };
@@ -1001,6 +990,270 @@ fn review_real_invite(action: ReviewAction) {
             .unwrap()
             .is_empty()
     );
+    window.close();
+}
+
+fn offering_server(tokio: &tokio::runtime::Runtime) -> TestServer {
+    tokio.block_on(TestServer::start_with_provider(
+        (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ),
+        "review-desk",
+        Arc::new(Scripted::default()),
+        true,
+        |_, timings| *timings = timings.clone().with_pair_back_offering_loopback(),
+        None,
+    ))
+}
+
+/// The first POST reaches the real server and only its reply is lost. Watch
+/// both attempts and the standing read before the terminal can show a notice.
+async fn lose_first_offer_claim(local: &TestServer, id: uuid::Uuid) -> bool {
+    use axum::{
+        Json, Router,
+        body::{Body, Bytes},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use shaman_protocol::{OfferNoticeClaim, OfferNoticeClaimed};
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut descriptor = local.server.descriptor().clone();
+    descriptor.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio_mpsc::unbounded_channel();
+    let first = Arc::new(AtomicBool::new(true));
+    let claims = local.user.administration();
+    let listing = claims.clone();
+    let read = sent.clone();
+    let router = Router::new()
+        .route(
+            &format!("/v1/pairing/offers/{id}/notice"),
+            post(move |Json(request): Json<OfferNoticeClaim>| {
+                let real = claims.clone();
+                let sent = sent.clone();
+                let first = first.clone();
+                async move {
+                    let claimed = real.claim_offer_notice(id, request.claimant).await.unwrap();
+                    sent.send(Some(request.claimant)).unwrap();
+                    if first.swap(false, Ordering::SeqCst) {
+                        Body::from_stream(futures_util::stream::once(async {
+                            Err::<Bytes, _>(std::io::Error::other("lost claim reply"))
+                        }))
+                        .into_response()
+                    } else {
+                        Json(OfferNoticeClaimed { claimed }).into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/pairing/offers",
+            get(move || {
+                let listing = listing.clone();
+                let read = read.clone();
+                async move {
+                    read.send(None).unwrap();
+                    Json(listing.list_offers().await.unwrap())
+                }
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let admin = shaman_managed_client::Administration::new(
+        shaman::managed_client::loopback_http_client(),
+        tokio::sync::watch::channel(descriptor).1,
+    );
+    let (send, mut answers) = tokio_mpsc::unbounded_channel();
+    let claimant = uuid::Uuid::new_v4();
+    shaman_client_runtime::access::spawn_offer_notice_claim_with_retry(
+        admin,
+        id,
+        claimant,
+        send,
+        |_, won| won,
+        Duration::from_millis(2),
+    );
+    let won = tokio::time::timeout(PROGRESS_DEADLINE, answers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert_eq!(seen.try_recv(), Ok(Some(claimant)));
+    assert_eq!(seen.try_recv(), Ok(Some(claimant)));
+    assert_eq!(seen.try_recv(), Ok(None));
+    assert!(seen.try_recv().is_err());
+    won
+}
+
+#[test]
+fn terminal_claims_once_and_both_clients_follow_offline_offer_answers() {
+    use shaman::tui::{
+        Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId as Id,
+    };
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("shared-offer"));
+    let other = offering_server(&tokio);
+    let address = tokio.block_on(local.enable_serving());
+    tokio.block_on(other.enable_serving());
+    let mut stream = tokio
+        .block_on(ManagedClient::connect(local.client_config()))
+        .unwrap();
+    let mut terminal = Application::default();
+    let (mut window, _holder) = on_its_landing(&local);
+    window.until("local ready", |rt| {
+        rt.state.model.access_reading().ready.then_some(())
+    });
+    // Settings obscures the notice strip, so only the terminal can claim.
+    press(&mut window.rt, crate::settings::GEAR_BUTTON_KEY);
+    window
+        .rt
+        .update(|w, _| w.settings.group = SettingGroup::RemoteAccess);
+    tokio.block_on(other.pair_with_choice("studio", &local, address, true));
+    tokio.block_on(other.stop_by_hand());
+    let mut follow = |terminal: &mut Application,
+                      ready: &dyn Fn(&[shaman_protocol::HeldOffer]) -> bool| {
+        tokio.block_on(async {
+            tokio::time::timeout(PROGRESS_DEADLINE, async {
+                loop {
+                    let access = terminal.client_model().access_reading();
+                    if access.ready && ready(&access.offers.held) {
+                        break;
+                    }
+                    terminal
+                        .handle_event(ApplicationEvent::Managed(stream.next().await.unwrap()))
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+    };
+    follow(&mut terminal, &|held| {
+        held.first().is_some_and(|o| o.notice)
+    });
+    let offer = terminal.client_model().access_reading().offers.held[0].clone();
+    let id = offer.id;
+    window.until("same offer", |rt| {
+        rt.state
+            .model
+            .access_reading()
+            .offers
+            .held
+            .iter()
+            .find(|o| o.id == id)
+            .cloned()
+    });
+    assert!(terminal.take_offer_notice_claims().is_empty());
+    ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30))
+        .unwrap()
+        .draw(|f| terminal.render(f))
+        .unwrap();
+    assert_eq!(terminal.take_offer_notice_claims(), vec![id]);
+    let claimed = tokio.block_on(lose_first_offer_claim(&local, id));
+    assert!(claimed);
+    follow(&mut terminal, &|held| {
+        held.first().is_some_and(|o| !o.notice)
+    });
+    terminal
+        .handle_event(ApplicationEvent::OfferNoticeClaimed { id, claimed })
+        .unwrap();
+    window.until("claim observed", |rt| {
+        rt.state
+            .model
+            .access_reading()
+            .offers
+            .held
+            .first()
+            .filter(|o| !o.notice)
+            .cloned()
+    });
+    assert!(window.rt.state.pending_offer_claim().is_none());
+    let click = |window: &mut Served, key: &str| {
+        window.until("control", |rt| find(rt, key));
+        window.rt.update(|_, tx| {
+            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.to_owned())
+        });
+        for _ in 0..40 {
+            window.pump();
+        }
+        press(&mut window.rt, key);
+    };
+    let manage = peers::part_key(&offer.fingerprint, "manage");
+    let review = peers::part_key(&offer.fingerprint, "review-offer");
+    click(&mut window, &manage);
+    click(&mut window, &review);
+    click(&mut window, "settings-peer-offer-accept");
+    follow(&mut terminal, &|held| {
+        held.first().is_some_and(|o| o.answer.is_some())
+    });
+    window.until("accepted and focused", |rt| {
+        find(rt, &review).filter(|e| e.focused)
+    });
+    click(&mut window, &review);
+    window.until("rename focused", |rt| {
+        find(rt, "settings-peer-offer-name").filter(|e| e.focused)
+    });
+    for key in [Key::End, Key::Text("2".into())] {
+        window.rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        window.pump();
+    }
+    click(&mut window, "settings-peer-offer-accept");
+    let original = offer.offered_name;
+    let renamed = format!("{original}2");
+    follow(&mut terminal, &|held| {
+        held.first()
+            .and_then(|o| o.answer.as_ref())
+            .is_some_and(|a| a.name == renamed)
+    });
+    window.until("rename applied", |rt| find(rt, &review));
+    window
+        .rt
+        .update(|_, tx| tx.focus_when_shown(manage.clone(), true));
+    window.until("focus outside review", |rt| {
+        find(rt, &manage).filter(|e| e.focused)
+    });
+    let invoke = |app: &mut Application, cmd| {
+        app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(cmd)))
+            .unwrap()
+    };
+    invoke(&mut terminal, Id::ConnectOpen);
+    terminal
+        .handle_event(ApplicationEvent::RemotesListed(Vec::new()))
+        .unwrap();
+    invoke(&mut terminal, Id::ConnectNext);
+    invoke(&mut terminal, Id::ConnectDeclineOffer);
+    let ApplicationTransition::AnswerOffer { id, answer } =
+        invoke(&mut terminal, Id::ConnectDeclineOffer)
+    else {
+        panic!("terminal cancellation")
+    };
+    assert_eq!(
+        answer,
+        shaman_protocol::AnswerOfferRequest::Cancel { expected: renamed }
+    );
+    tokio
+        .block_on(local.user.administration().answer_offer(id, answer))
+        .unwrap();
+    terminal
+        .handle_event(ApplicationEvent::OfferAnswered { id, error: None })
+        .unwrap();
+    follow(&mut terminal, &|held| held.is_empty());
+    window.until("cancelled", |rt| {
+        rt.state
+            .model
+            .access_reading()
+            .offers
+            .held
+            .is_empty()
+            .then_some(())
+    });
+    assert!(find(&window.rt, &manage).unwrap().focused);
+    assert!(terminal.client_model().remotes().listed().is_empty());
     window.close();
 }
 

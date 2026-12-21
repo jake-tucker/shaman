@@ -516,17 +516,31 @@ async fn an_acceptance_cannot_change_while_it_is_being_redeemed() {
     let told = saying(&laptop, &workstation, invite, offer.id).await;
     route.holds_someone().await;
 
+    assert!(workstation.held_offer().await.is_name_locked());
+    let rename = |expected: &str| AnswerOfferRequest::Rename {
+        expected: expected.into(),
+        name: "another-name".into(),
+    };
+    for stale in [
+        AnswerOfferRequest::Accept {
+            name: "another-name".into(),
+            network_sharing: None,
+        },
+        rename("stale"),
+    ] {
+        let error = workstation
+            .client
+            .answer_offer(offer.id, stale)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), SessionErrorCode::PairBackNotOfferable);
+        assert!(error.to_string().contains("offer has changed"));
+    }
     let refused = workstation
         .client
-        .answer_offer(
-            offer.id,
-            AnswerOfferRequest::Accept {
-                name: "another-name".to_owned(),
-                network_sharing: None,
-            },
-        )
+        .answer_offer(offer.id, rename(LAPTOP))
         .await
-        .expect_err("it is being redeemed");
+        .unwrap_err();
     assert_eq!(error_code(&refused), SessionErrorCode::OfferBeingRedeemed);
 
     route.release();

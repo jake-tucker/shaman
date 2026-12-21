@@ -375,6 +375,22 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         }
         menu = menu.item(item);
     }
+    for machine in window.model.machines() {
+        let Some(offer) = machine.held_offer() else {
+            continue;
+        };
+        let id = offer.id;
+        let label = format!("Review offer from {}", machine.label());
+        menu = menu.item(
+            MenuItem::new(label.clone())
+                .key(format!("outlook-offer-{id}"))
+                .a11y_label(label)
+                .on_select_tx(move |w: &mut Window, tx: &mut Tx| {
+                    w.manage_from_sidebar(tx);
+                    w.offer_action(id, SemanticCommandId::ConnectAcceptOffer, tx);
+                }),
+        );
+    }
     menu = menu.item(
         MenuItem::new("Manage remote access…")
             .key("outlook-manage")

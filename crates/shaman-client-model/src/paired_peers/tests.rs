@@ -802,6 +802,12 @@ fn a_pending_offer_grants_nothing_and_can_be_reviewed_in_either_client() {
     assert!(flow.offers.held[0].notice);
 
     use crate::access::{OfferRoute, PendingOffer};
+    let mut other = crate::access::OfferNotices::default();
+    other.observe(&flow.offers.held);
+    flow.offers.held[0].notice = false;
+    other.observe(&flow.offers.held);
+    assert!(other.take_claims().is_empty());
+    flow.offers.held[0].notice = true;
     let mut notices = crate::access::OfferNotices::default();
     notices.observe(&flow.offers.held);
     let id = flow.offers.held[0].id;
@@ -816,19 +822,22 @@ fn a_pending_offer_grants_nothing_and_can_be_reviewed_in_either_client() {
     notices.observe(&flow.offers.held);
     assert!(notices.claimed(id, true, &flow.offers.held).is_none());
     let mut waiting = flow.offers.held[0].clone();
-    let approve = crate::access::approve_offer;
-    assert!(approve(&waiting, "other", true, &[]).is_err());
+    let accept = crate::access::accept_or_rename_offer;
+    assert!(accept(&waiting, "other", true, &[]).is_err());
     waiting.answer.as_mut().unwrap().held_up = None;
-    assert!(approve(&waiting, "other", true, &["other".into()]).is_err());
+    for bad in ["", " ", " other", "other ", "EvErYwHeRe"] {
+        assert!(accept(&waiting, bad, false, &[]).is_err());
+    }
+    assert!(accept(&waiting, "other", true, &["other".into()]).is_err());
     assert_eq!(
-        approve(&waiting, " other ", true, &[]).unwrap(),
+        accept(&waiting, "other", true, &[]).unwrap(),
         shaman_protocol::AnswerOfferRequest::Rename {
             expected: "studio".into(),
             name: "other".into()
         }
     );
     waiting.answer.as_mut().unwrap().redeeming = true;
-    assert!(approve(&waiting, "other", true, &[]).is_err());
+    assert!(accept(&waiting, "other", true, &[]).is_err());
     let peers = [peer];
     let rows = flow.machines(&peers, &[]);
     let pending = rows[0].pending_outbound().unwrap();

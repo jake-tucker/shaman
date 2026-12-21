@@ -278,6 +278,17 @@ impl TestServer {
         serving: &TestServer,
         serving_address: std::net::SocketAddr,
     ) {
+        self.pair_with_choice(name, serving, serving_address, false)
+            .await;
+    }
+
+    async fn pair_with_choice(
+        &self,
+        name: &str,
+        serving: &TestServer,
+        serving_address: std::net::SocketAddr,
+        pair_back: bool,
+    ) {
         use shaman::protocol::{IssueInviteRequest, PeerGrantPreset, RedeemInviteRequest, Way};
         let invite = serving
             .user
@@ -299,7 +310,12 @@ impl TestServer {
         admin
             .accept_review(
                 review.reference,
-                RedeemInviteRequest::unreviewed(invite.invite, Some(name.to_owned()), ways, false),
+                RedeemInviteRequest::unreviewed(
+                    invite.invite,
+                    Some(name.to_owned()),
+                    ways,
+                    pair_back,
+                ),
             )
             .await
             .expect("confirm pairing");

@@ -12590,6 +12590,10 @@ impl Application {
                     self.state.model.start_discovery(true),
                 ))
             }
+            SemanticCommandId::ConnectToggleOfferSharing => {
+                self.state.connect_overlay.toggle_network_sharing();
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ConnectAcceptOffer => {
                 self.state.connect_overlay.begin_accepting();
                 Ok(ApplicationTransition::Continue)
