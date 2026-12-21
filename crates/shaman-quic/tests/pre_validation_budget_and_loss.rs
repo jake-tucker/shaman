@@ -473,8 +473,25 @@ impl ProtoSim {
         gso: bool,
         require_retry: bool,
     ) -> Self {
+        Self::with_transport(
+            client_signer,
+            server_signer,
+            padding,
+            gso,
+            require_retry,
+            make_transport(gso, 20),
+        )
+    }
+
+    fn with_transport(
+        client_signer: &IdentitySigner,
+        server_signer: &IdentitySigner,
+        padding: QuicOpeningFlightPadding,
+        gso: bool,
+        require_retry: bool,
+        transport: Arc<TransportConfig>,
+    ) -> Self {
         let now = Instant::now();
-        let transport = make_transport(gso, 20);
         let pinned = QuicPinnedClient::new(
             server_signer.fingerprint(),
             client_signer,
@@ -828,6 +845,130 @@ impl ProtoSim {
         }
         self.client_connected && self.server_connected
     }
+}
+
+/// Deliver through both local addresses and let the virtual delayed ACK timers
+/// drain. No packets remain in flight when we start dropping confirmations.
+fn settle_paths(sim: &mut ProtoSim) {
+    for _ in 0..100 {
+        sim.now += Duration::from_millis(1);
+        sim.step_timers();
+        let mut packet = Vec::new();
+        while let Some(t) = sim
+            .client_conn
+            .poll_transmit(sim.now, NonZeroUsize::MIN, &mut packet)
+        {
+            let source = if t.src_ip == Some(CLIENT_MIGRATED_ADDR.ip()) {
+                CLIENT_MIGRATED_ADDR
+            } else {
+                CLIENT_ADDR
+            };
+            assert!(
+                sim.deliver_to_server(source, std::mem::take(&mut packet))
+                    .is_none()
+            );
+        }
+        sim.drain_client_events();
+        for (t, packet) in sim.drain_server_transmits() {
+            sim.client_addr = t.destination;
+            sim.deliver_to_client(SERVER_ADDR, packet);
+        }
+    }
+}
+
+fn established_backup() -> (ProtoSim, PathId) {
+    use noq_proto::PathStatus::Backup;
+
+    let (client, server) = make_pq_identities(19);
+    let mut transport = make_transport(false, 20);
+    Arc::get_mut(&mut transport)
+        .unwrap()
+        .max_concurrent_multipath_paths(2)
+        .default_incoming_path_status(Backup);
+    let mut sim = ProtoSim::with_transport(
+        &client,
+        &server,
+        QuicOpeningFlightPadding::TargetThreeDatagrams,
+        false,
+        false,
+        transport,
+    );
+    settle_paths(&mut sim);
+    assert!(sim.client_connected && sim.server_connected);
+    let backup = sim
+        .client_conn
+        .open_path(
+            FourTuple::new(SERVER_ADDR, Some(CLIENT_MIGRATED_ADDR.ip())),
+            Backup,
+            sim.now,
+        )
+        .unwrap();
+    settle_paths(&mut sim);
+    let conn = sim.server_conn.as_mut().unwrap();
+    assert!(conn.pre_validation_budget(backup).unwrap().validated);
+    assert!(!conn.has_pending_retransmits());
+    (sim, backup)
+}
+
+#[test]
+fn loss_of_an_older_status_cannot_schedule_an_empty_primary_packet() {
+    use noq_proto::PathStatus::Backup;
+
+    // Lose the first confirmation. Ask for a newer one just before the
+    // previous packet times out, without polling a transmit in between.
+    let (mut sim, backup) = established_backup();
+    let conn = sim.server_conn.as_mut().unwrap();
+    conn.announce_path_status(backup, Backup).unwrap();
+    let lost = sim.drain_server_transmits();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].0.destination, CLIENT_MIGRATED_ADDR);
+    let conn = sim.server_conn.as_mut().unwrap();
+    conn.announce_path_status(backup, Backup).unwrap();
+    let before = conn.path_stats(backup).unwrap().lost_packets;
+    sim.now += Duration::from_millis(200);
+    conn.handle_timeout(sim.now);
+    assert!(conn.path_stats(backup).unwrap().lost_packets > before);
+    assert!(
+        !conn.has_pending_retransmits(),
+        "superseded status made the primary writable"
+    );
+    let sent = sim.drain_server_transmits();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0.destination, CLIENT_MIGRATED_ADDR);
+}
+
+#[test]
+fn a_tail_loss_probe_leaves_the_confirmation_on_the_backup() {
+    use noq_proto::PathStatus::{Available, Backup};
+
+    let (mut sim, backup) = established_backup();
+    let conn = sim.server_conn.as_mut().unwrap();
+    // A demotion can travel via the primary. Lose that packet, then request
+    // a fresh confirmation before the primary's probe chooses what to retry.
+    conn.set_path_status(backup, Available).unwrap();
+    conn.set_path_status(backup, Backup).unwrap();
+    let lost = sim.drain_server_transmits();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].0.destination, CLIENT_ADDR);
+    let conn = sim.server_conn.as_mut().unwrap();
+    let before = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    let backup_before = conn.path_stats(backup).unwrap().frame_tx.path_status_backup;
+    conn.announce_path_status(backup, Backup).unwrap();
+    sim.now += Duration::from_millis(200);
+    conn.handle_timeout(sim.now);
+    let sent = sim.drain_server_transmits();
+    let conn = sim.server_conn.as_mut().unwrap();
+    let after = conn.path_stats(PathId::ZERO).unwrap().frame_tx;
+    assert_eq!(after.path_status_backup, before.path_status_backup);
+    assert!(after.ping > before.ping || after.immediate_ack > before.immediate_ack);
+    assert_eq!(
+        conn.path_stats(backup).unwrap().frame_tx.path_status_backup,
+        backup_before + 1,
+    );
+    assert!(
+        sent.iter()
+            .any(|(t, _)| t.destination == CLIENT_MIGRATED_ADDR)
+    );
 }
 
 #[test]

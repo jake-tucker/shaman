@@ -11,7 +11,9 @@ use core::{
 use rand::{CryptoRng, RngExt};
 use tracing::trace;
 
-use super::{PathId, packet_map::PacketMap, paths::PathResponses, paths::PathRetransmits};
+use super::{
+    PathId, PathState, packet_map::PacketMap, paths::PathResponses, paths::PathRetransmits,
+};
 use crate::{
     Dir, Duration, FourTuple, FxHashMap, FxHashSet, Instant, StreamId, TransportError,
     TransportErrorCode, VarInt,
@@ -102,6 +104,7 @@ impl PacketSpace {
         path_id: PathId,
         request_immediate_ack: bool,
         streams: &StreamsState,
+        paths: &BTreeMap<PathId, PathState>,
     ) {
         if request_immediate_ack {
             // The probe should be ACKed without delay (should only be used in the Data space and
@@ -121,6 +124,7 @@ impl PacketSpace {
             .values_mut()
             .flat_map(|s| s.sent_packets.values_mut())
         {
+            packet.retransmits.discard_reserved_status(paths);
             if !packet.retransmits.is_empty(streams) {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.
@@ -883,6 +887,19 @@ pub(super) struct ThinRetransmits {
 }
 
 impl ThinRetransmits {
+    /// A lost status only records a path ID. Requeueing it would send the
+    /// newest status, even when that confirmation belongs on the backup.
+    /// Filter before deciding whether there is a packet to send.
+    pub(super) fn discard_reserved_status(&mut self, paths: &BTreeMap<PathId, PathState>) {
+        if let Some(frames) = self.get_mut() {
+            frames.path_status.retain(|id| {
+                paths
+                    .get(id)
+                    .is_some_and(|path| !path.data.status.confirm_on_path())
+            });
+        }
+    }
+
     /// Returns `true` if no retransmits are necessary
     pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
         match &self.retransmits {

@@ -1941,6 +1941,7 @@ impl Connection {
                         path_id,
                         request_immediate_ack,
                         &self.streams,
+                        &self.paths,
                     );
 
                     self.spaces[space_id].for_path(path_id).loss_probes -= 1; // needs_loss_probe ensures loss_probes > 0
@@ -4180,7 +4181,9 @@ impl Connection {
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
                 }
-                self.spaces[pn_space].pending |= info.retransmits;
+                let mut retransmits = info.retransmits;
+                retransmits.discard_reserved_status(&self.paths);
+                self.spaces[pn_space].pending |= retransmits;
                 let path = self.path_data_mut(path_id);
                 path.pending |= info.path_retransmits;
                 path.mtud.on_non_probe_lost(packet, info.size);
@@ -6994,7 +6997,11 @@ impl Connection {
                 self.qlog.with_time(now),
             );
 
-            if is_multipath_negotiated && !path.validated && path.pending_challenge {
+            if is_multipath_negotiated
+                && !path.validated
+                && path.pending_challenge
+                && !path.status.confirm_on_path()
+            {
                 // queue informing the path status along with the challenge
                 space.pending.path_status.insert(path_id);
             }
@@ -7199,12 +7206,6 @@ impl Connection {
                 trace!(%path_id, "discarding queued path status for unknown path");
                 continue;
             };
-            // Loss of an earlier announcement can requeue this ID after
-            // a new confirmation was reserved for the backup itself.
-            if path.status.confirm_on_path() {
-                continue;
-            }
-
             let seq = path.status.seq();
             match path.local_status() {
                 PathStatus::Available => {
