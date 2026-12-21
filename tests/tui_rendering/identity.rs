@@ -1613,7 +1613,6 @@ fn only_a_replacement_discards_a_live_invite_and_offer() {
     let request = begin_invite(&mut app);
     app.handle_event(ApplicationEvent::ServingPrepared {
         request,
-        settings: None,
         candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
         addresses_unavailable: None,
     })
