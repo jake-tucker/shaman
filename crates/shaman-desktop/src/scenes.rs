@@ -2091,6 +2091,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-remote-access", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
     }),
+    ("settings-wsl", |w| {
+        pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
+        w.platform = Platform::Windows;
+        w.settings.preview_scroll_bottom = false;
+    }),
     ("settings-remote-saving", |w| {
         access::pose_edit(w, false);
         w.model.remote_editor().cycle_icon(true);
@@ -2168,6 +2173,24 @@ pub(crate) const SCENES: &[Scene] = &[
         w.settings
             .peers
             .pose_remote_removal(&w.model.remotes().listed()[0]);
+    }),
+    ("settings-wsl-removal", |w| {
+        use shaman_protocol::wsl::{WslDistroState, WslStoppedKind};
+        access::pose_peers(w);
+        w.platform = Platform::Windows;
+        let mut ubuntu = wsl_scene_distro(
+            "Ubuntu",
+            2,
+            true,
+            WslDistroState::PairedStopped {
+                reason: WslStoppedKind::Dormant,
+            },
+        );
+        let remote = &w.model.remotes().listed()[0];
+        ubuntu.remote_name = Some(remote.name.clone());
+        ubuntu.paired_back = true;
+        w.settings.peers.pose_remote_removal(remote);
+        w.model.wsl_mut().hear(wsl_scene_snapshot(vec![ubuntu]));
     }),
     ("settings-end-invite", |w| {
         access::pose_peers(w);

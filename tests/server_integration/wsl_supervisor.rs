@@ -673,6 +673,41 @@ async fn lazy_wake_sse_suppression_after_wsl_shutdown_and_explicit_wake_override
     .expect("SSE catalog stream recovers after explicit wake");
 
     drop(catalog);
+
+    // Manage the stopped distribution from the ordinary paired-machine routes.
+    host.simulate_wsl_shutdown(None).await;
+    wait_for_wake_state(&win_server, DISTRO_NAME, WslWakeState::ExternallyStopped).await;
+    let pin = win_client.list_remotes().await.unwrap()[0]
+        .fingerprint
+        .clone();
+    win_client
+        .rename_remote(DISTRO_NAME, "build")
+        .await
+        .unwrap();
+    assert_eq!(
+        win_server
+            .wsl_supervisor()
+            .records()
+            .by_distro(DISTRO_NAME)
+            .unwrap()
+            .remote_name,
+        "build"
+    );
+    let removal = win_client
+        .administration()
+        .remove_reviewed_remote("build", &pin)
+        .await
+        .unwrap();
+    assert!(!removal.acknowledged);
+    assert!(
+        win_server
+            .wsl_supervisor()
+            .records()
+            .by_distro(DISTRO_NAME)
+            .is_none()
+    );
+    assert!(win_client.list_remotes().await.unwrap().is_empty());
+    assert_eq!(host.spawn_count(), 2, "management must not wake WSL");
     drop(win_client);
     win_server
         .shutdown()

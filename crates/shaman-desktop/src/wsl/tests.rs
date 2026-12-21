@@ -27,7 +27,7 @@ use crate::palette::{PALETTE_SEARCH_KEY, palette_row_key};
 use crate::platform::Platform;
 use crate::run::own::OwnRequest;
 use crate::run::{Ask, Desktop};
-use crate::sessions::head::{OUTLOOK_WSL_KEY, PAIR_HINT, WSL_DISTROS_ITEM, WSL_SETUP_ITEM};
+use crate::sessions::head::{OUTLOOK_WSL_KEY, PAIR_HINT};
 use crate::sessions::{unreachable_reason_key, unreachable_retry_key};
 use crate::testing::{
     Opened, Opening, answered_with_onboarding, asked, element, find, hand, land, press, rect,
@@ -181,7 +181,7 @@ fn look_into_menu_places_active_wsl_item_directly_above_pair_hint_on_windows() {
     press(&mut rt, "sidebar-scope");
     let _ = element(&rt, OUTLOOK_WSL_KEY);
     let _ = element(&rt, "outlook-pair-hint");
-    assert_eq!(text_of(&rt, OUTLOOK_WSL_KEY), WSL_SETUP_ITEM);
+    assert_eq!(text_of(&rt, OUTLOOK_WSL_KEY), "Set up WSL…");
     assert!(
         !is_a11y_disabled(&rt, OUTLOOK_WSL_KEY),
         "Set up WSL… must be active"
@@ -218,7 +218,7 @@ fn look_into_menu_switches_to_wsl_distros_when_paired_and_is_absent_on_mac_and_l
     let (mut rt, _, _) = attached_on(Platform::Windows);
     feed_wsl_snapshot(&mut rt, snap.clone());
     press(&mut rt, "sidebar-scope");
-    assert_eq!(text_of(&rt, OUTLOOK_WSL_KEY), WSL_DISTROS_ITEM);
+    assert_eq!(text_of(&rt, OUTLOOK_WSL_KEY), "WSL distros…");
     assert!(rect(&rt, OUTLOOK_WSL_KEY).y < rect(&rt, "outlook-pair-hint").y);
 
     // macOS and Linux completely hide the WSL item even if a snapshot were present.
@@ -235,6 +235,26 @@ fn look_into_menu_switches_to_wsl_distros_when_paired_and_is_absent_on_mac_and_l
             find(&rt, "outlook-pair-hint").is_some(),
             "{platform:?} keeps PAIR_HINT"
         );
+    }
+}
+
+#[test]
+fn remote_access_returns_to_the_windows_wsl_button_after_escape() {
+    let (mut rt, mut replies, _) = attached_on(Platform::Windows);
+    crate::testing::pose(&mut rt, "settings-wsl");
+    let key = "settings-wsl";
+    assert!(find(&rt, key).is_some());
+    press(&mut rt, key);
+    assert!(find(&rt, WSL_DIALOG_KEY).is_some());
+    assert!(wsl_asks_from(&mut replies).contains(&WslAsk::Read { refresh: true }));
+    send_key(&mut rt, RuneKey::Escape, BARE);
+    rt.frame(0.0);
+    assert!(find(&rt, WSL_DIALOG_KEY).is_none());
+    assert_eq!(focused_key(&rt).as_deref(), Some(key));
+    for platform in [Platform::Mac, Platform::Linux] {
+        rt.update(move |w, _| w.platform = platform);
+        rt.frame(0.0);
+        assert!(find(&rt, key).is_none());
     }
 }
 

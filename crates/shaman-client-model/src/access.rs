@@ -80,7 +80,6 @@ pub enum PeerAnswer<R, E> {
 pub struct RemoteTarget {
     pub name: String,
     pub fingerprint: String,
-    wsl: bool,
 }
 
 impl From<&Remote> for RemoteTarget {
@@ -88,10 +87,6 @@ impl From<&Remote> for RemoteTarget {
         Self {
             name: remote.name.clone(),
             fingerprint: remote.fingerprint.clone(),
-            wsl: remote
-                .ways
-                .iter()
-                .any(|way| matches!(way, shaman_protocol::Way::Wsl { .. })),
         }
     }
 }
@@ -105,7 +100,13 @@ impl RemoteTarget {
         }
     }
 
-    pub fn effects(&self, here: &str, peer: Option<&Peer>, offered: bool) -> String {
+    fn effects(
+        &self,
+        here: &str,
+        peer: Option<&Peer>,
+        offered: bool,
+        distro: Option<&str>,
+    ) -> String {
         let mut words = format!(
             "{here} loses access to {} · {}. Delegated work through it fails. Ordinary sessions remain.",
             self.name,
@@ -114,8 +115,9 @@ impl RemoteTarget {
         if let Some(peer) = peer {
             words.push_str(&format!(" {} keeps access to {here}.", peer.name));
         }
-        if self.wsl {
-            words.push_str(" Windows stops supervision without waking the distribution. The Linux installation and its data remain.");
+        if let Some(distro) = distro {
+            words.push(' ');
+            words.push_str(&crate::wsl::removal_effects(distro));
         }
         if offered {
             words.push_str(" The offer to pair back ends.");
@@ -655,6 +657,15 @@ impl crate::client::ClientModel {
                     .made
                     .iter()
                     .any(|offer| offer.remote == target.name),
+                // A WSL way also exists on the Linux side of a reverse pairing.
+                // Only the supervising host has the distribution association.
+                self.wsl().snapshot().and_then(|snapshot| {
+                    snapshot
+                        .distros
+                        .iter()
+                        .find(|d| d.remote_name.as_deref() == Some(target.name.as_str()))
+                        .map(|d| d.name.as_str())
+                }),
             ),
             RemovalTarget::Invite(_) => String::new(),
             RemovalTarget::Every(review) => {
