@@ -607,8 +607,13 @@ impl ClientModel {
             Id::ServeIssueInvite | Id::ServeInvitePhone
                 if self.access_reading().ready && self.access_reading().running == Some(true) =>
             {
-                self.choose_delivery(command);
-                self.begin_invite_ways()
+                if self.invite_choices.is_none() {
+                    self.choose_delivery(command);
+                    self.begin_invite_ways();
+                } else {
+                    // Keep the grant, ways and reviewed serial when changing delivery.
+                    self.issuance.phone = command == Id::ServeInvitePhone;
+                }
             }
             Id::ServeNetworkDetails | Id::SettingsRowOpen if source == Some(Source::Network) => {
                 if let Some(c) = &mut self.invite_choices {

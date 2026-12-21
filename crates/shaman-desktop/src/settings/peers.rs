@@ -785,7 +785,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
             "Let another computer access this machine",
         ),
         (
-            SemanticCommandId::InvitePhone,
+            SemanticCommandId::ServeInvitePhone,
             "Invite a phone",
             "Show a QR code for your phone",
         ),

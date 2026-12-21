@@ -467,7 +467,6 @@ pub enum SemanticCommandId {
     /// the Invite that stands, changing neither.
     ServeOpen,
     InviteComputer,
-    InvitePhone,
     /// Stop serving while keeping pairings and saved grants.
     ServeTurnOff,
     ServeRetry,
@@ -1224,7 +1223,6 @@ impl SemanticCommandId {
             Self::ConnectClose => "connect.close",
             Self::ServeOpen => "serve.open",
             Self::InviteComputer => "serve.invite.computer",
-            Self::InvitePhone => "serve.invite.phone",
             Self::ServeTurnOff => "serve.off",
             Self::ServeRetry => "serve.retry",
             Self::ServeInvitePhone => "serve.invite.phone",

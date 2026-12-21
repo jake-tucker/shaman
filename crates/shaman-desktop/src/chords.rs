@@ -711,7 +711,7 @@ impl Window {
             | SemanticCommandId::RelayOpenBrowser => self.relay_instruction(id, tx),
             SemanticCommandId::ServeOpen
             | SemanticCommandId::InviteComputer
-            | SemanticCommandId::InvitePhone => self.open_serving(id, tx),
+            | SemanticCommandId::ServeInvitePhone => self.open_serving(id, tx),
             SemanticCommandId::PairOpen => {
                 self.pair_with_machine(tx);
                 true

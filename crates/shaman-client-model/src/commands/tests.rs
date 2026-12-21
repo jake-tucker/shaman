@@ -604,7 +604,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::PairOpen, CommandGroup::App),
         (SemanticCommandId::ServeOpen, CommandGroup::App),
         (SemanticCommandId::InviteComputer, CommandGroup::App),
-        (SemanticCommandId::InvitePhone, CommandGroup::App),
+        (SemanticCommandId::ServeInvitePhone, CommandGroup::App),
     ];
 
     let actual: Vec<_> = listed_commands()
@@ -771,7 +771,6 @@ fn client_only_commands_declare_their_client() {
         .collect();
     let expected_desktop_only: HashSet<_> = [
         SemanticCommandId::InviteComputer,
-        SemanticCommandId::InvitePhone,
         SemanticCommandId::SidebarScopeChoose,
         SemanticCommandId::ServerRestart,
         SemanticCommandId::LinkAdd,

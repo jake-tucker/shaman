@@ -80,7 +80,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::PairOpen,
     SemanticCommandId::ServeOpen,
     SemanticCommandId::InviteComputer,
-    SemanticCommandId::InvitePhone,
+    SemanticCommandId::ServeInvitePhone,
 ];
 
 const fn numeric_insert_descriptor(
@@ -3199,18 +3199,6 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
-        id: SemanticCommandId::InvitePhone,
-        over_issues: OverIssues::Leaves,
-        title: "Invite a phone",
-        reach: SemanticReach::Client,
-        description: "Review a one-use invite to access this machine",
-        only: Some(ClientKind::Desktop),
-        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
-        slash: None,
-        terminal: None,
-        window: None,
-    },
-    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeIssueInvite,
         over_issues: OverIssues::Leaves,
         title: "Issue invite",
@@ -3229,7 +3217,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         reach: SemanticReach::Client,
         description: "Review access and ways, then show the invite as a QR code",
         only: None,
-        listed: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
         slash: None,
         terminal: None,
         window: None,

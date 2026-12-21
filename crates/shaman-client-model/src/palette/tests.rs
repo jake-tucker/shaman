@@ -287,12 +287,12 @@ fn selection_passes_over_headers_and_reaches_dimmed_rows() {
         Some(SemanticCommandId::SubagentBrowse)
     );
 
-    // Wrapping up from the first command lands on the last command (InvitePhone).
+    // Wrapping up from the first command lands on the last command (ServeInvitePhone).
     model.command_palette_mut().open();
     model.move_palette_selection(&rows, -1);
     assert_eq!(
         model.active_palette_command(&rows),
-        Some(SemanticCommandId::InvitePhone)
+        Some(SemanticCommandId::ServeInvitePhone)
     );
 
     // Paging clamps at the ends without wrapping.
@@ -304,7 +304,7 @@ fn selection_passes_over_headers_and_reaches_dimmed_rows() {
     model.page_palette_selection(&rows, 100);
     assert_eq!(
         model.active_palette_command(&rows),
-        Some(SemanticCommandId::InvitePhone)
+        Some(SemanticCommandId::ServeInvitePhone)
     );
 }
 

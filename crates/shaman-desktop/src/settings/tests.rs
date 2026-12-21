@@ -6928,7 +6928,7 @@ fn serving_and_invite_commands_start_at_explicit_activation_on_a_fresh_machine()
         for command in [
             SemanticCommandId::ServeOpen,
             SemanticCommandId::InviteComputer,
-            SemanticCommandId::InvitePhone,
+            SemanticCommandId::ServeInvitePhone,
         ] {
             let (mut rt, mut replies) = attached_window(platform);
             crate::testing::access_snapshot(&mut rt);
@@ -6948,7 +6948,7 @@ fn serving_commands_switch_an_open_settings_sheet_to_remote_access() {
     for command in [
         SemanticCommandId::ServeOpen,
         SemanticCommandId::InviteComputer,
-        SemanticCommandId::InvitePhone,
+        SemanticCommandId::ServeInvitePhone,
     ] {
         let mut rt = Opening::new().open().rt;
         let _replies = running(&mut rt);
@@ -6971,7 +6971,7 @@ fn serving_commands_switch_an_open_settings_sheet_to_remote_access() {
 fn both_devices_open_the_same_unspent_review() {
     for command in [
         SemanticCommandId::InviteComputer,
-        SemanticCommandId::InvitePhone,
+        SemanticCommandId::ServeInvitePhone,
     ] {
         let mut rt = Opening::new().open().rt;
         let mut replies = running(&mut rt);
@@ -6987,7 +6987,34 @@ fn both_devices_open_the_same_unspent_review() {
         assert!(rt.state.model.invite_ways().is_some());
         assert!(!rt.state.model.issuance().pending());
         assert!(setting_mutations(&mut replies).is_empty());
+        activate_invite(&mut rt, "invite-create");
+        finish_reviewed_invite(&mut rt, &mut replies, 0);
+        assert_eq!(
+            find(&rt, "invite-qr").is_some(),
+            command == SemanticCommandId::ServeInvitePhone
+        );
+        assert!(find(&rt, "invite-copy").is_some());
     }
+}
+
+#[test]
+fn phone_shortcut_keeps_the_current_review_and_shows_the_qr_after_confirmation() {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-invite-ways");
+    settled(&mut rt);
+    activate_invite(&mut rt, "invite-share");
+    let reviewed = rt.state.model.invite_ways().unwrap().request.unwrap();
+    activate_invite(&mut rt, "access-serve.invite.phone");
+    assert_eq!(
+        rt.state.model.invite_ways().unwrap().request,
+        Some(reviewed)
+    );
+    assert!(!rt.state.model.issuance().pending());
+    activate_invite(&mut rt, "invite-create");
+    finish_reviewed_invite(&mut rt, &mut replies, 0);
+    assert!(find(&rt, "invite-qr").is_some());
 }
 
 #[test]
