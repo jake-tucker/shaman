@@ -1058,7 +1058,14 @@ async fn a_commit_that_landed_with_its_answer_lost_is_not_replayed() {
         1,
         "it holds the Peer all the same"
     );
-    assert!(workstation.held_offer().await.answer.is_some());
+    assert!(workstation.held_offer().await.is_paused());
+    let unresolved = workstation
+        .client
+        .answer_offer(offer.id, AnswerOfferRequest::Check)
+        .await
+        .unwrap_err();
+    assert!(unresolved.to_string().contains("No completed pairing"));
+    assert!(workstation.held_offer().await.is_paused());
 
     laptop.looks_at_remote().await;
     let next = reverse_invite(&laptop, laptop.serving_address()).await;
@@ -1073,6 +1080,36 @@ async fn a_commit_that_landed_with_its_answer_lost_is_not_replayed() {
     assert_eq!(laptop.peer_count().await, 1);
     assert_eq!(workstation.peer_count().await, 1);
 
+    workstation.shutdown().await;
+    laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_the_original_peer_after_reverse_commit_keeps_reverse_access() {
+    let (workstation, laptop) = offered_directly("remove-race").await;
+    let route = HoldingRoute::to(laptop.serving_address(), 2).await;
+    workstation.accept_offer().await;
+    let offer = workstation.held_offer().await;
+    let invite = reverse_invite(&laptop, route.address).await;
+    let told = saying(&laptop, &workstation, invite, offer.id).await;
+    route.holds_someone().await;
+    timeout(PROGRESS_DEADLINE, async {
+        while laptop.peer_count().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reverse commit landed");
+    // Removing the original peer closes its delivery connection. The
+    // independent redemption must finish even without that caller.
+    told.abort();
+    let peer = workstation.client.list_peers().await.unwrap().remove(0);
+    workstation.client.remove_peer(&peer.id).await.unwrap();
+    route.release();
+    workstation.remote_comes_to_be(LAPTOP).await;
+    assert_eq!(workstation.peer_count().await, 0);
+    assert!(workstation.offers().await.held.is_empty());
+    assert_eq!(laptop.peer_count().await, 1);
     workstation.shutdown().await;
     laptop.shutdown().await;
 }

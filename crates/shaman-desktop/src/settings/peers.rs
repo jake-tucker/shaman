@@ -86,6 +86,8 @@ pub(crate) fn capability_key(capability: PeerCapability) -> String {
 /// What the window holds of the section beside the Peers the model has.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeersView {
+    withdrawing: Option<(uuid::Uuid, String)>,
+    withdrawal_pending: Option<(uuid::Uuid, String)>,
     offer: Option<offers::Review>,
     offer_message: Option<(String, String)>,
     #[cfg(any(debug_assertions, test))]
@@ -203,6 +205,7 @@ impl PeersView {
     }
 
     pub(super) fn discard_input(&mut self) {
+        self.withdrawing = None;
         self.offer.take_if(|f| !f.busy);
         self.edit.take_if(|edit| !edit.is_saving());
         self.sharing_review = None;
@@ -357,6 +360,7 @@ impl Window {
             view.opened_here.push(pin.to_owned());
             return;
         }
+        view.withdrawing = None;
         view.opened_here.retain(|opened| opened != pin);
         view.offer
             .take_if(|form| form.offer.fingerprint == pin && !form.busy);
@@ -1170,6 +1174,9 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
             body = body.child(title("to-here", format!("Inbound · {name} → {here}")));
             if let Some(offer) = inbound {
                 body = body.child(pending("pending-inbound", offer));
+                if let Some(made) = machine.made_offer().filter(|o| !o.withdrawn) {
+                    body = body.child(offers::withdraw(window, pin, made, kit));
+                }
             }
             if let Some(peer) = machine.peer {
                 body = body.child(card(window, peer, stacked, kit));

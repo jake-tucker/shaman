@@ -1028,6 +1028,22 @@ impl PairBack {
         }
     }
 
+    // A late delivery or withdrawal reply belongs only to the offer sent.
+    // A new manual ceremony can have replaced it under the same pin.
+    fn finish_delivery(redeemer: &Redeemer, pin: Fingerprint, id: Uuid) {
+        if let Err(error) = redeemer.change_remotes(|remotes| {
+            for remote in remotes
+                .iter_mut()
+                .filter(|r| !r.uncommitted && r.server_pin == pin)
+            {
+                remote.offer.take_if(|o| o.id == id);
+            }
+            Ok(())
+        }) {
+            tracing::warn!("could not store the end of an offer: {}", error.message);
+        }
+    }
+
     async fn settle_once(
         &self,
         redeemer: &Redeemer,
@@ -1061,7 +1077,7 @@ impl PairBack {
                     told,
                     Spoken::Answered(OfferAnswer::Noted | OfferAnswer::Gone)
                 ) {
-                    redeemer.keep_only_offer(pin, None);
+                    Self::finish_delivery(redeemer, pin, id);
                 }
                 Settled::Done
             }
@@ -1114,6 +1130,11 @@ impl PairBack {
         {
             Ok(issued) => issued,
             Err(error) => {
+                if !error.said_by_the_other && error.code == SessionErrorCode::PairBackNotOfferable
+                {
+                    self.note_held_up(redeemer, id, OfferHeldUp::TermsChanged);
+                    return Settled::Done;
+                }
                 tracing::warn!("could not issue an Invite for an offer: {}", error.message);
                 self.note_held_up(
                     redeemer,
@@ -1134,7 +1155,7 @@ impl PairBack {
         self.retain_tokens(|issued| issued.token != token);
         match answer {
             Ok(Spoken::Answered(OfferAnswer::Formed | OfferAnswer::Gone)) => {
-                redeemer.keep_only_offer(pin, None);
+                Self::finish_delivery(redeemer, pin, id);
                 Settled::Done
             }
             Ok(Spoken::Refused) => Settled::Done,
@@ -1180,7 +1201,9 @@ impl PairBack {
             None if !made_offer.reviewed => crate::protocol::pair_back_terms(false),
             Some(terms) => {
                 let grant = terms.reviewed_grant().ok_or_else(invalid)?;
-                if !made_offer.reviewed && grant != crate::protocol::pair_back_terms(false) {
+                if grant != crate::protocol::pair_back_terms(false)
+                    && (!made_offer.reviewed || grant != crate::protocol::pair_back_terms(true))
+                {
                     return Err(invalid());
                 }
                 grant
@@ -1418,6 +1441,31 @@ impl PairBack {
             )
         };
         let (name, accepted_network_sharing, expected) = match answer {
+            AnswerOfferRequest::Check => {
+                let (pin, offer) = self
+                    .held_offer(|_, offer| offer.id == id)
+                    .ok_or_else(offer_not_found)?;
+                if !matches!(
+                    offer.standing,
+                    Standing::Paused {
+                        reason: OfferHeldUp::RedemptionFailed {
+                            why: RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut
+                        },
+                        ..
+                    }
+                ) {
+                    return Err(stale());
+                }
+                if !redeemer.holds_remote_of(pin) {
+                    return Err(PairingFailure::new(
+                        SessionErrorCode::PairBackNotOfferable,
+                        "No completed pairing was found here. The other machine may have granted access. Review a fresh ordinary invite.",
+                    ));
+                }
+                return self
+                    .change_held(redeemer, id, |slot| *slot = None)?
+                    .ok_or_else(stale);
+            }
             AnswerOfferRequest::Decline | AnswerOfferRequest::Cancel { .. } => {
                 return self
                     .change_held(redeemer, id, |slot| {
@@ -1605,6 +1653,22 @@ impl PairBack {
             Ok(staged) => shaman_pairing::ParsedInvite::from(staged),
             Err(err) => {
                 let (answer, failure) = err.as_offer_failure();
+                if failure == RedemptionFailure::WrongKey {
+                    let paused = self.change_held(redeemer, id, |slot| {
+                        let Some(offer) = slot else { return false };
+                        let Standing::Accepted { name, .. } = &offer.standing else {
+                            return false;
+                        };
+                        offer.standing = Standing::Paused {
+                            name: name.clone(),
+                            reason: OfferHeldUp::RedemptionFailed { why: failure },
+                        };
+                        true
+                    });
+                    if !matches!(paused, Ok(Some(true))) {
+                        return OfferAnswer::Failed;
+                    }
+                }
                 self.not_redeemed(redeemer, id, failure);
                 return answer;
             }
@@ -1696,7 +1760,9 @@ impl PairBack {
             Err(_) => RedemptionFailure::TimedOut,
         };
         let next = match failure {
-            RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut => Standing::Paused {
+            RedemptionFailure::WrongKey
+            | RedemptionFailure::OutcomeUnknown
+            | RedemptionFailure::TimedOut => Standing::Paused {
                 name,
                 reason: OfferHeldUp::RedemptionFailed { why: failure },
             },
@@ -2606,6 +2672,13 @@ mod tests {
             (false, None, None, true),
             (false, Some(pair_back_terms(true).into()), None, false),
             (true, None, Some(false), false),
+            (
+                true,
+                Some(crate::protocol::PeerGrantPreset::Full.grant().into()),
+                Some(false),
+                false,
+            ),
+            (true, Some(pair_back_terms(true).into()), Some(true), true),
             (true, Some(partial), Some(false), false),
             (true, Some(private.clone()), None, false),
             (true, Some(private), Some(false), true),
@@ -2626,6 +2699,7 @@ mod tests {
                 .await;
             assert_eq!(result.is_ok(), allowed, "{offer:?}");
             assert!(started.redeemer().holds_remote_of(pin));
+            PairBack::finish_delivery(started.redeemer(), pin, Uuid::new_v4());
             assert_eq!(started.redeemer().offers_made_to(pin), vec![offer]);
             started.shutdown().await;
         }
@@ -3238,6 +3312,11 @@ mod tests {
                 .pause_reason()
                 .is_some()
         );
+        let error = restarted
+            .answer_offer(offer_id, AnswerOfferRequest::Check)
+            .unwrap_err();
+        assert!(error.message.contains("No completed pairing"));
+        assert!(!restarted.pair_back.told_offer(pin_a).unwrap().accepted);
         assert_eq!(peer_a.commits(), 1);
         restarted.shutdown().await;
     }
@@ -4010,29 +4089,7 @@ mod tests {
             OfferAnswer::TooSoon
         );
 
-        // Wrong pin invite -> WrongKey (and starts retry throttle!).
-        let wrong_pin_invite =
-            shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
-                serving_pin: other_pin,
-                token: InviteToken::from_bytes([0x11; 32]),
-                hostname: "stranger".to_owned(),
-                ways: vec![Way::Direct("192.0.2.10:7777".parse().unwrap())],
-            })
-            .unwrap();
-        assert_eq!(
-            b.pair_back
-                .take_word(
-                    b.redeemer(),
-                    peer_pin,
-                    OfferWord::Invite {
-                        id: offer_id,
-                        invite: wrong_pin_invite,
-                    }
-                )
-                .await,
-            OfferAnswer::WrongKey
-        );
-
+        b.pair_back.came_to_nothing(offer_id);
         // Immediate retry within retry_interval -> TooSoon!
         let valid_invite =
             shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
@@ -4091,6 +4148,32 @@ mod tests {
                 why: RedemptionFailure::TooManyWays,
             })
         );
+        b.pair_back.start_afresh(offer_id);
+        // Wrong pin invite -> WrongKey (and starts retry throttle!).
+        let wrong_pin_invite =
+            shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
+                serving_pin: other_pin,
+                token: InviteToken::from_bytes([0x11; 32]),
+                hostname: "stranger".to_owned(),
+                ways: vec![Way::Direct("192.0.2.10:7777".parse().unwrap())],
+            })
+            .unwrap();
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::Invite {
+                        id: offer_id,
+                        invite: wrong_pin_invite,
+                    }
+                )
+                .await,
+            OfferAnswer::WrongKey
+        );
+
+        assert!(!b.pair_back.told_offer(peer_pin).unwrap().accepted);
+        assert!(b.offers().borrow().held[0].is_paused());
         b.shutdown().await;
     }
 

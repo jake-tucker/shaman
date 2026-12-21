@@ -462,9 +462,7 @@ fn failure_said(why: RedemptionFailure, peer: &str) -> Option<String> {
         RedemptionFailure::RelayFull => {
             format!("a relay {peer} offers carries no more for this account just now")
         }
-        RedemptionFailure::WrongKey => {
-            format!("what answered did not prove the key held for {peer}")
-        }
+        RedemptionFailure::WrongKey => return None,
         RedemptionFailure::NameTaken => {
             "a remote goes by that name now; press Enter to give it another".to_owned()
         }

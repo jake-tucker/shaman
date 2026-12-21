@@ -561,12 +561,9 @@ impl TuiClient {
                 });
             }
             ApplicationTransition::WithdrawOffer(id) => {
-                let commands = context.access_commands();
-                spawn_offer_act(
-                    async move { commands.withdraw_offer(id).await },
-                    |error| ApplicationEvent::OfferWithdrawn { error },
-                    relays(),
-                );
+                context.withdraw_offer(id, |_, error| {
+                    TuiAnswer::Relay(ApplicationEvent::OfferWithdrawn { error })
+                });
             }
             ApplicationTransition::ActOnIdentity {
                 request,
@@ -1132,19 +1129,6 @@ fn spawn_invite_issuance(
             Err(error) => PairingResult::InviteIssuanceFailed { request, error },
         };
         let _ = results.send(result);
-    });
-}
-
-/// Does what a reader asked of an offer to pair back, answering on `answers` as
-/// `answered` says of why it was refused, if it was.
-fn spawn_offer_act(
-    act: impl Future<Output = Result<()>> + Send + 'static,
-    answered: impl FnOnce(Option<String>) -> ApplicationEvent + Send + 'static,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let error = act.await.err().map(|error| error.to_string());
-        let _ = answers.send(answered(error));
     });
 }
 

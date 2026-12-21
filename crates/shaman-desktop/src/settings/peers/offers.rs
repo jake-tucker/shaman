@@ -45,6 +45,10 @@ impl Review {
 }
 impl PeersView {
     pub(super) fn disarm_offer(&mut self, tx: &mut Tx) -> bool {
+        if let Some((_, pin)) = self.withdrawing.take() {
+            tx.focus_when_shown(super::part_key(&pin, "withdraw"), true);
+            return true;
+        }
         if let Some(f) = self.offer.as_mut().filter(|f| f.armed && !f.busy) {
             f.armed = false;
             tx.focus_when_shown("settings-peer-offer-decline", true);
@@ -54,6 +58,13 @@ impl PeersView {
     }
 }
 impl Window {
+    pub(crate) fn offer_withdrawn(&mut self, id: Uuid, error: Option<String>, tx: &mut Tx) {
+        let view = &mut self.settings.peers;
+        if let Some((_, pin)) = view.withdrawal_pending.take_if(|(sent, _)| *sent == id) {
+            tx.focus_when_shown(super::part_key(&pin, "manage"), true);
+            view.offer_message = Some((pin,error.unwrap_or_else(|| "Offer withdrawn. The other machine may learn later. Completed access stays until removed.".into())));
+        }
+    }
     fn close_offer(&mut self, removed: bool, message: Option<String>, tx: &mut Tx) {
         let Some(form) = self.settings.peers.offer.take() else {
             return;
@@ -185,6 +196,12 @@ impl Window {
                 return;
             }
             Id::ConnectDeclineOffer => decline_offer(o),
+            Id::ConnectCheckConnectivity if !form.armed => {
+                let Some(check) = shaman_client_model::access::check_pairing(o) else {
+                    return;
+                };
+                check
+            }
             Id::ConnectConfirm if !form.armed => {
                 let names = self
                     .model
@@ -207,6 +224,71 @@ impl Window {
         self.reply(vec![Ask::Own(OwnRequest::AnswerOffer(id, answer))]);
     }
 }
+pub(super) fn withdraw(w: &Window, pin: &str, o: &shaman_protocol::MadeOffer, kit: &Kit) -> El {
+    let id = o.id;
+    let view = &w.settings.peers;
+    let armed = view
+        .withdrawing
+        .as_ref()
+        .is_some_and(|(target, _)| *target == id);
+    let button = |part: &str, label: &str, action: Id| {
+        let key = super::part_key(pin, part);
+        let pin = pin.to_owned();
+        reached(
+            Button::new(label.to_owned())
+                .disabled(!w.model.access_reading().ready || view.withdrawal_pending.is_some())
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    let flow = w.model.access_reading();
+                    if !flow.ready || !flow.offers.made.iter().any(|o| o.id == id && !o.withdrawn) {
+                        return;
+                    }
+                    let view = &mut w.settings.peers;
+                    match action {
+                        Id::ConnectReviewBack => {
+                            view.disarm_offer(tx);
+                        }
+                        Id::ConnectWithdrawOffer if !armed => {
+                            view.withdrawing = Some((id, pin.clone()));
+                            tx.focus_when_shown(super::part_key(&pin, "withdraw-cancel"), true);
+                        }
+                        Id::ConnectWithdrawOffer
+                            if view
+                                .withdrawing
+                                .as_ref()
+                                .is_some_and(|(target, _)| *target == id)
+                                && view.withdrawal_pending.is_none() =>
+                        {
+                            view.withdrawal_pending = view.withdrawing.take();
+                            w.reply(vec![Ask::Own(OwnRequest::WithdrawOffer(id))]);
+                        }
+                        _ => {}
+                    }
+                })
+                .build(kit)
+                .key(key)
+                .label(label.to_owned()),
+        )
+    };
+    if !armed {
+        return button("withdraw", "Withdraw offer", Id::ConnectWithdrawOffer);
+    }
+    col()
+        .key(super::part_key(pin, "withdraw-review"))
+        .gap(6.)
+        .child(
+            text(shaman_client_model::access::WITHDRAW_EFFECTS)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        )
+        .child(button("withdraw-cancel", "Cancel", Id::ConnectReviewBack))
+        .child(button(
+            "withdraw-confirm",
+            "Confirm withdrawal",
+            Id::ConnectWithdrawOffer,
+        ))
+}
+
 pub(super) fn view(w: &Window, o: &HeldOffer, kit: &Kit) -> El {
     let id = o.id;
     let form = w
@@ -341,6 +423,13 @@ pub(super) fn view(w: &Window, o: &HeldOffer, kit: &Kit) -> El {
                 "settings-peer-offer-disarm".into(),
                 Id::ConnectReviewBack,
             ));
+    }
+    if !form.armed && shaman_client_model::access::check_pairing(o).is_some() {
+        body = body.child(button(
+            "Check pairing",
+            "settings-peer-offer-check".into(),
+            Id::ConnectCheckConnectivity,
+        ));
     }
     let label = match (o.answer.is_some(), form.armed) {
         (false, false) => "Decline",

@@ -26,6 +26,7 @@ pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
 pub enum OwnRequest {
     IssueInvite(uuid::Uuid, Box<shaman_protocol::IssueInviteRequest>),
     ClaimOffer(uuid::Uuid),
+    WithdrawOffer(uuid::Uuid),
     AnswerOffer(uuid::Uuid, shaman_protocol::AnswerOfferRequest),
     ClaimLogin(String, uuid::Uuid),
     Providers(ProvidersRequest),
@@ -96,6 +97,7 @@ pub enum PassiveStandingUpdate {
 pub enum OwnAnswer {
     InviteIssued(uuid::Uuid, shaman_client_model::invite_ways::IssueResult),
     OfferClaim(uuid::Uuid, bool),
+    OfferWithdrawn(uuid::Uuid, Option<String>),
     OfferAnswered(uuid::Uuid, Option<String>),
     LoginClaim(String, uuid::Uuid, bool),
     Providers(ProvidersAnswer),
@@ -297,6 +299,10 @@ pub(crate) fn carry_out(
         context.claim_offer_notice(id, OwnAnswer::OfferClaim);
         return;
     }
+    if let OwnRequest::WithdrawOffer(id) = request {
+        context.withdraw_offer(id, OwnAnswer::OfferWithdrawn);
+        return;
+    }
     if let OwnRequest::AnswerOffer(id, answer) = request {
         context.answer_offer(id, answer, OwnAnswer::OfferAnswered);
         return;
@@ -319,6 +325,7 @@ pub(crate) fn carry_out(
                 let _ = answers.send(OwnAnswer::InviteIssued(id, result));
             }
             OwnRequest::ClaimOffer(..)
+            | OwnRequest::WithdrawOffer(..)
             | OwnRequest::AnswerOffer(..)
             | OwnRequest::ClaimLogin(..) => unreachable!(),
             OwnRequest::MarkOnboarded { request_id } => {

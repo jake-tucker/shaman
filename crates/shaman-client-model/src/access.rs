@@ -167,9 +167,6 @@ impl PendingOffer {
     pub fn guidance(self, route: OfferRoute) -> String {
         let destination = match route {
             OfferRoute::Terminal => "/connect",
-            OfferRoute::Desktop if matches!(self, Self::Made | Self::Withdrawing) => {
-                "/connect in the TUI"
-            }
             OfferRoute::Desktop => "Manage",
         };
         let action = match self {
@@ -522,12 +519,14 @@ impl MachineAccess<'_> {
     }
 
     pub fn pending_inbound(&self) -> Option<PendingOffer> {
+        self.made_offer().map(PendingOffer::made)
+    }
+    pub fn made_offer(&self) -> Option<&shaman_protocol::MadeOffer> {
         // Made offers identify an existing remote by its local name.
         self.offers
             .made
             .iter()
             .find(|offer| self.remotes.iter().any(|r| r.name == offer.remote))
-            .map(PendingOffer::made)
     }
 
     pub fn outbound(&self) -> String {
@@ -765,6 +764,21 @@ pub fn ending_offer(peer: &str) -> String {
         "{peer} keeps its access to this machine. To connect to {peer} later, you’ll need a new invite."
     )
 }
+pub fn check_pairing(
+    offer: &shaman_protocol::HeldOffer,
+) -> Option<shaman_protocol::AnswerOfferRequest> {
+    use shaman_protocol::{OfferHeldUp, RedemptionFailure};
+    matches!(
+        offer.answer.as_ref()?.held_up,
+        Some(OfferHeldUp::RedemptionFailed {
+            why: RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut
+        })
+    )
+    .then_some(shaman_protocol::AnswerOfferRequest::Check)
+}
+
+pub const WITHDRAW_EFFECTS: &str = "Your access stays. The other machine may learn later. Completed access stays until removed. Offering access again needs a new invite.";
+
 pub fn decline_offer(offer: &shaman_protocol::HeldOffer) -> shaman_protocol::AnswerOfferRequest {
     use shaman_protocol::AnswerOfferRequest as Answer;
     match &offer.answer {

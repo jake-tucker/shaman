@@ -12529,7 +12529,7 @@ impl Application {
                 ))
             }
             SemanticCommandId::ConnectWithdrawOffer => {
-                Ok(self.state.connect_overlay.offer_to_withdraw().map_or(
+                Ok(self.state.connect_overlay.confirm_withdrawal().map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::WithdrawOffer,
                 ))
@@ -12770,16 +12770,24 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ConnectCheckConnectivity => Ok(self
-                .state
-                .connect_overlay
-                .begin_check_connectivity()
-                .and_then(|remote| {
-                    self.state.model.begin_connectivity_check(remote).map(|id| {
-                        ApplicationTransition::CheckRemoteConnectivity(remote.name.clone(), id)
+            SemanticCommandId::ConnectCheckConnectivity => {
+                if let Some(super::pair_back::PickerRow::Offer(o)) =
+                    self.state.connect_overlay.selected_row()
+                    && let Some(answer) = shaman_client_model::access::check_pairing(o)
+                {
+                    return Ok(ApplicationTransition::AnswerOffer { id: o.id, answer });
+                }
+                Ok(self
+                    .state
+                    .connect_overlay
+                    .begin_check_connectivity()
+                    .and_then(|remote| {
+                        self.state.model.begin_connectivity_check(remote).map(|id| {
+                            ApplicationTransition::CheckRemoteConnectivity(remote.name.clone(), id)
+                        })
                     })
-                })
-                .unwrap_or(ApplicationTransition::Continue)),
+                    .unwrap_or(ApplicationTransition::Continue))
+            }
             SemanticCommandId::ConnectCopyFingerprint => {
                 let text =
                     if let Some(Review::Ready { preview, .. }) = self.state.model.invite_review() {
@@ -15427,6 +15435,9 @@ impl Application {
     fn settle_armed_removals(&mut self, command: Option<&CommandId>) -> bool {
         let aims = |aimed: SemanticCommandId| matches!(command, Some(CommandId::InvokeSemantic(id)) if *id == aimed);
         let mut changed = false;
+        if !aims(SemanticCommandId::ConnectWithdrawOffer) {
+            changed |= self.state.connect_overlay.withdrawing.take().is_some();
+        }
         if !aims(SemanticCommandId::ConnectRemoveRemote)
             && !aims(SemanticCommandId::ConnectDeclineOffer)
         {

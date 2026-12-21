@@ -52,6 +52,7 @@ pub use shaman_client_model::discovery::ConnectRequest;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ConnectOverlay {
+    pub(super) withdrawing: Option<uuid::Uuid>,
     pub(super) confirmation: Option<(uuid::Uuid, ConnectRequest)>,
     recovery_target: Option<Outlook>,
     state: ConnectOverlayState,
@@ -1367,6 +1368,7 @@ impl ConnectOverlay {
     /// Gives up what was last said of the offers, as the Server is connected
     /// to again, leaving whatever the reader has in hand as it is.
     pub(super) fn forget_offers(&mut self) {
+        self.withdrawing = None;
         self.offers.forget();
         self.keep_selection_on_a_row();
     }
@@ -1487,6 +1489,16 @@ impl ConnectOverlay {
             .map(|offer| offer.id)
     }
 
+    pub(super) fn confirm_withdrawal(&mut self) -> Option<uuid::Uuid> {
+        let id = self.offer_to_withdraw()?;
+        if self.withdrawing.take() == Some(id) {
+            return Some(id);
+        }
+        self.disarm_removal();
+        self.withdrawing = Some(id);
+        None
+    }
+
     /// Says what came of withdrawing an offer.
     pub(super) fn offer_withdrawn(&mut self, error: Option<String>) {
         if let ConnectOverlayState::RemotePicker { note, .. } = &mut self.state {
@@ -1496,7 +1508,7 @@ impl ConnectOverlay {
                     failed: true,
                 },
                 None => PickerNote {
-                    text: "Offer withdrawn".to_owned(),
+                    text: "Offer withdrawn. The other machine may learn later. Completed access stays until removed.".to_owned(),
                     failed: false,
                 },
             });
