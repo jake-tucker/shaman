@@ -791,7 +791,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
         .remote_name()
         .expect("an Unreachable entry is always a Remote");
     let key = unreachable_key(remote);
-    let login_relay = window.model.recovery_login(outlook).map(str::to_owned);
+    let action = window.interruption_action(outlook);
     let retrying = window.model.is_origin_retrying(outlook);
     let menu_origin = outlook.clone();
 
@@ -816,10 +816,18 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
                 .color(kit.c.text_faint),
         );
 
-    if let Some(relay) = login_relay {
-        let label = window.model.relay_remedy(&relay).label();
-        let login_btn_relay = relay.clone();
-        let login_row_relay = relay;
+    if action != shaman_client_model::relays::RecoveryAction::Retry {
+        let label = action.label();
+        let why = match &action {
+            shaman_client_model::relays::RecoveryAction::Details { summary, .. } => *summary,
+            shaman_client_model::relays::RecoveryAction::Relay {
+                remedy: shaman_client_model::relays::RelayRemedy::Review,
+                ..
+            } => "Review relay access",
+            _ => LOGIN_NEEDED,
+        };
+        let login_btn_relay = outlook.clone();
+        let login_row_relay = outlook.clone();
         let login_btn = kit
             .interactive(
                 row()
@@ -839,10 +847,10 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
             .label(format!("{label} for {remote}"))
             .preserve_focus_on_press(true)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.recover_at_relay(tx, &login_btn_relay);
+                window.recover_origin(tx, &login_btn_relay);
             });
         let content = col().grow(1.0).min_w(0.0).gap(2.0).child(name_line).child(
-            text(LOGIN_NEEDED)
+            text(why)
                 .key(unreachable_login_needed_key(remote))
                 .font(kit.ty.small)
                 .color(theme::role(
@@ -870,10 +878,10 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
             .interactive(built)
             .key(key)
             .role("button")
-            .label(format!("{remote}, unreachable, {LOGIN_NEEDED}"))
+            .label(format!("{remote}, unreachable, {why}"))
             .preserve_focus_on_press(true)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.recover_at_relay(tx, &login_row_relay);
+                window.recover_origin(tx, &login_row_relay);
             })
             .on_secondary_press(
                 move |window: &mut Window, press: PointerPress, _: &mut Tx| {

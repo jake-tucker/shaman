@@ -25,7 +25,13 @@ fn scenes() -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect();
-    assert!(scenes.iter().any(|s| s == "notice-strip-relay"));
+    for scene in [
+        "notice-strip-relay",
+        "unreachable-different-accounts",
+        "unreachable-wrong-identity",
+    ] {
+        assert!(scenes.iter().any(|s| s == scene));
+    }
     assert!(!scenes.is_empty(), "the executable lists its scenes");
     scenes
 }

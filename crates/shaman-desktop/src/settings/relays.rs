@@ -15,6 +15,15 @@ fn action_key(address: &str) -> String {
 }
 impl Window {
     pub(crate) fn recover_at_relay(&mut self, tx: &mut Tx, address: &str) {
+        self.open_relay_remedy(tx, address, self.model.relay_remedy(address));
+    }
+
+    pub(crate) fn open_relay_remedy(
+        &mut self,
+        tx: &mut Tx,
+        address: &str,
+        remedy: shaman_client_model::relays::RelayRemedy,
+    ) {
         use shaman_client_model::commands::SemanticCommandId;
         use shaman_client_model::relays::RelayRemedy;
         self.sidebar.unreachable_menu = None;
@@ -27,7 +36,8 @@ impl Window {
         if !self.settings.is_open() {
             return;
         }
-        let target = match self.model.relay_remedy(address) {
+        self.show_settings_group(SettingGroup::RemoteAccess, false, tx);
+        let target = match remedy {
             RelayRemedy::Refresh => {
                 self.open_relays(tx);
                 return;
@@ -42,7 +52,32 @@ impl Window {
                 self.start_relay_login(address, false);
                 format!("relay-login-{address}")
             }
-            RelayRemedy::Review => action_key(address),
+            RelayRemedy::Review => {
+                let access = self.model.access_reading();
+                if access
+                    .entries
+                    .display()
+                    .is_some_and(|d| d.address == address)
+                {
+                    "relay-login-browser".into()
+                } else if let Some(entry) = access
+                    .relays
+                    .iter()
+                    .flat_map(|l| &l.relays)
+                    .find(|r| r.address == address)
+                {
+                    if shaman_client_model::relays::usable(entry)
+                        && shaman_client_model::relays::login_label(entry).is_some()
+                    {
+                        format!("relay-login-{address}")
+                    } else {
+                        format!("relay-entry-{address}")
+                    }
+                } else {
+                    self.open_relays(tx);
+                    return;
+                }
+            }
         };
         tx.scroll_into_view_in(SETTINGS_LIST_KEY, target.clone());
         tx.focus_when_shown(target, true);

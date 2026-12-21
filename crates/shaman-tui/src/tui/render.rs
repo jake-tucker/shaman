@@ -7400,12 +7400,13 @@ fn render_sidebar_menu(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
     let Some(mut menu) = state.sidebar.menu() else {
         return;
     };
-    // An `[unreachable]` row's offer to try again says a login is needed
-    // where that is why, as the banner's does.
+    // Preserve "Try again now" unless the banner offers a local remedy.
     if let Some(origin) = &menu.unreachable
-        && state.relay_login_needed(origin).is_some()
+        && let action @ (shaman_client_model::relays::RecoveryAction::Details { .. }
+        | shaman_client_model::relays::RecoveryAction::Relay { .. }) =
+            state.recovery_action(origin)
     {
-        let offer = unreachable_reason::offer(state.unreachable_reason(origin));
+        let offer = action.label();
         for entry in &mut menu.items {
             if entry.item == SidebarMenuItem::TryAgain {
                 entry.label = offer;
@@ -7636,7 +7637,7 @@ fn sidebar_entry_lines(
             )]
         }
         SidebarEntry::Unreachable(remote) => {
-            sidebar_unreachable_lines(remote, width, driving, theme)
+            sidebar_unreachable_lines(remote, width, driving, theme, state)
         }
         SidebarEntry::Withheld(remote) => {
             // Read off the same access that withholds them.
@@ -7723,6 +7724,7 @@ fn sidebar_unreachable_lines(
     width: usize,
     driving: bool,
     theme: &Theme,
+    state: &TuiState,
 ) -> Vec<Line<'static>> {
     const MARK: &str = " [unreachable]";
     let style = sidebar_focus_style(remote.focused, driving, theme);
@@ -7735,7 +7737,13 @@ fn sidebar_unreachable_lines(
     )];
     if remote.login_needed {
         lines.push(sidebar_plain_line(
-            &format!("  {}", unreachable_reason::LOGIN_TO_RECONNECT),
+            &format!(
+                "  {}",
+                unreachable_reason::offer(
+                    state,
+                    &crate::protocol::Outlook::Remote(remote.name.to_owned())
+                )
+            ),
             width,
             style,
             theme.text.subdued,
@@ -10538,7 +10546,15 @@ fn render_unreachable_banner(
     // The affordance reads what a press on it does, and is the whole of what
     // that press has to land within: a login, where one is needed.
     let reason = state.unreachable_reason(state.model.open_origin());
-    let offer = unreachable_reason::offer(reason);
+    let action = state.recovery_action(state.model.open_origin());
+    let offer = action.label();
+    // Keep the whole action clickable even when the countdown won't fit.
+    let room = usize::from(composer.width).saturating_sub(offer.width());
+    let lead = if lead.width() <= room {
+        lead
+    } else {
+        truncate_to_width(&format!("{remote} is unreachable · "), room)
+    };
     // It, and why above it, stand over whatever the Transcript drew there,
     // so each is painted the whole way across.
     let rest = usize::from(composer.width).saturating_sub(lead.width() + offer.width());
@@ -10558,10 +10574,16 @@ fn render_unreachable_banner(
     if end <= composer.x.saturating_add(composer.width) {
         *state.unreachable_banner_area.borrow_mut() = Some(PointableSpan::new(row, start..end));
     }
-    let Some(reason) = reason else {
-        return 1;
+    let why = match action {
+        shaman_client_model::relays::RecoveryAction::Details {
+            summary,
+            explanation,
+        } => format!("{summary}. {explanation}"),
+        _ => match reason {
+            Some(reason) => unreachable_reason::in_full(reason),
+            None => return 1,
+        },
     };
-    let why = unreachable_reason::in_full(reason);
     let why = TextLayout::new(&why, composer.width)
         .rows()
         .map(|row| row.text.to_owned())

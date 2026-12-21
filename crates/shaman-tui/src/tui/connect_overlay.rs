@@ -68,6 +68,7 @@ impl ConnectRequest {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ConnectOverlay {
+    recovery_target: Option<Outlook>,
     state: ConnectOverlayState,
     known_names: Vec<String>,
     known_remotes: Vec<Remote>,
@@ -204,6 +205,9 @@ impl RemoteProbeStatus {
     }
 
     fn probed(health: RemoteHealth) -> Self {
+        if shaman_client_model::relays::ends_transport_recovery(health.status) {
+            return Self::remembered(health.status);
+        }
         if health.wrong_pin {
             return Self::WrongPin;
         }
@@ -355,7 +359,13 @@ pub(super) enum InteractiveMachineChoice {
 }
 
 impl ConnectOverlay {
+    pub(super) fn open_for(&mut self, origin: Outlook) {
+        self.open();
+        self.recovery_target = Some(origin);
+    }
+
     pub(super) fn open(&mut self) {
+        self.recovery_target = None;
         self.leave_login();
         self.machines.end();
         self.state = ConnectOverlayState::Loading;
@@ -571,8 +581,11 @@ impl ConnectOverlay {
             return;
         }
         self.remotes_window.open();
+        let target = self.recovery_target.take();
         self.state = ConnectOverlayState::RemotePicker {
-            selected: outlook
+            selected: target
+                .as_ref()
+                .unwrap_or(outlook)
                 .remote_name()
                 .and_then(|name| {
                     self.known_remotes
@@ -1981,6 +1994,21 @@ impl ConnectOverlay {
 
     /// Whether the most recent explicit Check connectivity for `name` observed
     /// a mismatched server identity pin (attempt-scoped; never revoked).
+    pub(super) fn checked_status(&self, name: &str) -> Option<RemoteStatus> {
+        match self.remote_statuses.get(name)? {
+            RemoteProbeStatus::Behind => Some(RemoteStatus::Behind),
+            RemoteProbeStatus::Ahead => Some(RemoteStatus::Ahead),
+            RemoteProbeStatus::Revoked => Some(RemoteStatus::Revoked),
+            _ => None,
+        }
+    }
+    pub(super) fn checked_reason(&self, name: &str) -> Option<&UnreachableReason> {
+        match self.remote_statuses.get(name)? {
+            RemoteProbeStatus::Unreachable(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_wrong_pin(&self, name: &str) -> bool {
         matches!(
             self.remote_statuses.get(name),
