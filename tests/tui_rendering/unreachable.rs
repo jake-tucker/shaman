@@ -49,6 +49,38 @@ fn a_remote_that_stops_answering_never_raises_the_whole_frame_modal() {
 }
 
 #[test]
+fn revoked_pairing_banner_names_the_invite_source_even_with_an_earlier_relay_failure() {
+    use shaman::protocol::{RemoteHealth, RemoteStatus};
+    for reason in [None, Some(relay_login_needed())] {
+        let mut application = application_looking_at_studio();
+        studio_stops_answering_because(&mut application, 1, Duration::from_secs(4), reason);
+        grace_elapses(&mut application, studio());
+        application
+            .handle_event(ApplicationEvent::RemoteProbed {
+                name: "studio".into(),
+                result: Ok(RemoteHealth {
+                    protocol_version: None,
+                    status: RemoteStatus::Revoked,
+                    unreachable: None,
+                    wrong_pin: false,
+                    host: None,
+                }),
+            })
+            .unwrap();
+        let rows = rendered_application_rows_at(&application, 120, 20);
+        let banner = rows
+            .iter()
+            .position(|row| row.contains("studio is unreachable"))
+            .unwrap();
+        assert!(rows[banner].contains("Pair again"), "{rows:?}");
+        assert!(
+            rows[banner - 1].contains("Pairing ended. Use a fresh invite from studio with /pair."),
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
 fn the_banner_names_the_remote_above_the_composer_and_leaves_when_it_answers() {
     let mut application = application_looking_at_studio();
     studio_stops_answering(&mut application, 3, Duration::from_secs(4));

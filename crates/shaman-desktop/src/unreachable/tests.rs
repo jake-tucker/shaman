@@ -1147,6 +1147,14 @@ fn revoked_access_targets_the_same_machine_from_the_banner_and_sidebar() {
             }
         });
         settle(&mut rt);
+        assert_eq!(
+            text_of(&rt, UNREACHABLE_DETAIL_KEY),
+            "Use a fresh invite from studio."
+        );
+        assert_eq!(
+            text_of(&rt, "unreachable-studio-login-needed"),
+            "Pairing ended"
+        );
         let (key, role) = if menu {
             ("unreachable-menu-pair-again", "menuitem")
         } else {

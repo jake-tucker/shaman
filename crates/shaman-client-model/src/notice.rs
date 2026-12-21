@@ -113,7 +113,7 @@ pub enum NoticeIdentity {
     AttachmentsDemoted(u64),
     /// One return to this machine's Landing from an ended or incompatible
     /// Remote, numbered monotonically.
-    RemoteEnded(u64, Option<String>),
+    RemoteEnded(u64, RemoteLeftReason, Option<String>),
     /// Serving could not start for want of hardware to keep the identity
     /// key, or of a hardware-backed key lost for good, for this cause.
     IdentityStartupBlocked(String),
@@ -362,10 +362,7 @@ impl ModelNotices {
         self.remote_endings += 1;
         self.raise(ModelNotice {
             kind: NoticeKind::RemoteEnded,
-            identity: NoticeIdentity::RemoteEnded(
-                self.remote_endings,
-                fingerprint.filter(|_| reason == RemoteLeftReason::RemovedByRemote),
-            ),
+            identity: NoticeIdentity::RemoteEnded(self.remote_endings, reason, fingerprint),
             severity: NoticeSeverity::Warning,
             text: reason.notice_text(remote),
             log: None,

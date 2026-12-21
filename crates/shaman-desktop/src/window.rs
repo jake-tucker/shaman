@@ -205,8 +205,8 @@ pub(crate) struct Window {
     /// What the window holds of the software update beside the model: which of its surfaces stands, where the band's
     /// pill was laid out, and whether Shaman was updated under the window.
     pub(crate) update: crate::update::UpdateView,
-    /// Settings temporarily covers a verified invite while fixing reverse access.
     pub(crate) invite_opener: Option<crate::invite::Opener>,
+    /// Settings temporarily covers a verified invite while fixing reverse access.
     pub(crate) offer_setup: bool,
     /// Rune editor for the local name or private paste field.
     pub(crate) invite_field: rune::TextEdit,
