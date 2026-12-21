@@ -1257,9 +1257,18 @@ fn direct_work_stays_connected_while_one_claimed_lapse_offers_login() {
 }
 
 #[test]
+fn login_notice_scene_survives_synchronising_the_strip() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "notice-strip-relay");
+    rt.update(|w, _| w.sync_notices());
+    settle(&mut rt);
+    assert!(text_of(&rt, "notice-strip-text").contains("Login needed at https://relay.example"));
+    assert!(find(&rt, UNREACHABLE_LINE_KEY).is_none());
+}
+
+#[test]
 fn unreachable_debug_scenes_render_without_error() {
     for name in [
-        "notice-strip-relay",
         "unreachable-open",
         "unreachable-login-needed",
         "unreachable-waiting-open",
