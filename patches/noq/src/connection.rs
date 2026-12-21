@@ -1037,6 +1037,14 @@ impl Connection {
         self.0.lock_without_waking("path_ids").inner.paths()
     }
 
+    /// As with `Endpoint::handle_network_change`, but scoped to this connection.
+    /// The hint runs while the connection is locked and must not call back into it.
+    pub fn handle_network_change(&self, hint: &dyn proto::NetworkChangeHint) {
+        let mut state = self.0.lock_and_wake("handle_network_change");
+        let now = state.runtime.now();
+        state.inner.handle_network_change(Some(hint), now);
+    }
+
     /// Registers one address at which this endpoint might be reachable
     ///
     /// When the NAT traversal extension is negotiated, servers send these addresses to clients in

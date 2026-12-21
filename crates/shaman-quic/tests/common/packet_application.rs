@@ -1430,8 +1430,32 @@ async fn check_traversal_demand(
         );
         assert!(timeout(quiet, attempts.recv()).await.is_err());
     }
+    // Two network changes in the background should result in one revalidation
+    // when a route returns, even when the generation then stays unchanged.
+    let quic = conn.quic_connection();
+    let responses = || {
+        quic.path_progress(noq::PathId::ZERO)
+            .unwrap()
+            .on_path_responses
+    };
+    let before = responses();
+    device.report_scene_state("scene", AppSceneState::Background);
     report(2);
-    assert_eq!(timeout(cooldown, attempts.recv()).await.unwrap(), Some(2));
+    report(3);
+    assert!(timeout(quiet, attempts.recv()).await.is_err());
+    assert_eq!(responses(), before);
+    device.report_scene_state("scene", AppSceneState::ForegroundActive);
+    report(3);
+    assert_eq!(timeout(cooldown, attempts.recv()).await.unwrap(), Some(3));
+    timeout(
+        cooldown * 2,
+        wait_until(|| responses() > before, "resumed relay probe"),
+    )
+    .await
+    .expect("revalidate the existing path on resume");
+    assert_eq!(quic.path_ids(), [noq::PathId::ZERO]);
+    report(4);
+    assert_eq!(timeout(cooldown, attempts.recv()).await.unwrap(), Some(4));
     assert!(matches!(
         conn.check_health().await.unwrap(),
         H3HealthCheckOutcome::Compatible(_)

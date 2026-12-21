@@ -204,6 +204,7 @@ Retire `patches/noq-proto` and remove the `noq-proto` line from root `Cargo.toml
 4. **Multipath capacity, progress, probing, and status announcement wrappers (#1186):** Stock `noq 1.7.0` does not expose `noq-proto`'s `multipath_capacity`, `path_progress`, `path_ids`, `remote_status`, `announce_path_status`, `probe_path`, or `cancel_path_probe` on `noq::Connection` / `noq::Path`, and `Path::close` passed wall-clock `Instant::now()` instead of `state.runtime.now()`.
 5. **Runtime-clocked path stats and measurement reset wrappers (#1252, #1282):** `State::path_stats` must evaluate the rolling 30-second sending-path loss window against `self.runtime.now()` via `path_stats_at`, and `Connection::{reset_path_measurements, reset_all_path_measurements}` must forward wake/roam/carrier-change measurement resets into `noq-proto`.
 6. **Per-path live remote socket address accessor (#1288):** Stock `noq 1.7.0` exposes `Connecting::remote_address` only during the handshake (`PathId::ZERO`), not the current live remote `SocketAddr` for an arbitrary active `PathId` on an established multipath `Connection`. Exposing `Connection::path_remote_address(&self, path_id: PathId) -> Option<SocketAddr>` lets Shaman correlate the actual live outer QUIC socket (including after multipath path handoffs) passively against local Tailscale status without relying on saved addresses or hostnames.
+7. **Network changes on one connection.** Stock `Endpoint::handle_network_change` wakes every connection sharing that socket. A foreground viewer can share an endpoint with other remotes. The coordinator needs to notify its own connection once, with a hint that preserves path IDs. It owns the route permissions, replacement credit and relay associations (ADRs 0121–0123).
 
 ### Exact narrow diff
 
@@ -215,6 +216,7 @@ Only four files are modified:
    - In `State::close`, released any unsent `self.buffered_transmit` via `self.inner.on_transmit_failed(now, &t)` before closing.
    - Updated `State::path_stats` to pass `self.runtime.now()` into `self.inner.path_stats_at(path_id, now)` and added `Connection::{reset_path_measurements, reset_all_path_measurements}`.
    - Added `Connection::path_remote_address(&self, path_id: PathId) -> Option<SocketAddr>` reading `self.0.lock_without_waking("path_remote_address").inner.network_path(path_id).ok().map(|p| p.remote())` (#1288).
+   - Added `Connection::handle_network_change` to call the existing protocol handler with the runtime clock and a required hint. Retire this wrapper when upstream provides a per-connection notification. The source-loss test in `multipath_coordination.rs` verifies stream continuity and stable path IDs.
    - Added `Connecting::pre_validation_budget`, `Connection::pre_validation_budget`, `Connection::stopped_watcher_count`, `Connection::multipath_capacity`, `Connection::path_progress`, and `Connection::path_ids`.
 2. `patches/noq/src/path.rs`:
    - Added `Path::{announce_status, remote_status, progress, probe, cancel_probe}` and updated `Path::close` to use `state.runtime.now()`.

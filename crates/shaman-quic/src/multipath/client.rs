@@ -18,7 +18,7 @@
 //!   routes; cancel timed-out probes cleanly; produce an explicit [`FreshRecoveryNeed`]
 //!   when no survivor remains and no replacement can be validated.
 
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, net::IpAddr, time::Instant};
 
 use futures_util::StreamExt;
 use noq::{Connection, MultipathCapacity, PathError, PathEvent, PathId, PathStatus};
@@ -40,7 +40,22 @@ use crate::multipath::{
 
 type PunchGuard = Box<dyn Fn() -> bool + Send + Sync>;
 
+// A false answer lets noq replace the path outside the coordinator. Only
+// Shaman may allocate replacement credit and associate paths with a grant.
+#[derive(Debug)]
+struct RecoverInPlace;
+
+impl noq::NetworkChangeHint for RecoverInPlace {
+    fn is_path_recoverable(&self, _: PathId, _: noq::FourTuple) -> bool {
+        true
+    }
+}
+
 enum ClientCommand {
+    NetworkChanged {
+        local_addresses: Option<Vec<IpAddr>>,
+        reply: oneshot::Sender<Result<(), MultipathError>>,
+    },
     OpenRoute {
         route: RouteDescriptor,
         promote_on_ready: bool,
@@ -260,6 +275,23 @@ impl ClientMultipathHandle {
         rx.await.map_err(|_| MultipathError::CoordinatorStopped)?
     }
 
+    /// Recheck the paths on this connection after a usable network returns.
+    /// Unknown local addresses allow recovery but give no evidence of source loss.
+    pub async fn network_changed(
+        &self,
+        local_addresses: Option<Vec<IpAddr>>,
+    ) -> Result<(), MultipathError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ClientCommand::NetworkChanged {
+                local_addresses,
+                reply,
+            })
+            .await
+            .map_err(|_| MultipathError::CoordinatorStopped)?;
+        rx.await.map_err(|_| MultipathError::CoordinatorStopped)?
+    }
+
     /// Signals that `path_id` looks doubtful: immediately probes both `path_id` and every
     /// validated permitted survivor together and starts suspect silence tracking.
     pub async fn mark_path_doubtful(&self, path_id: PathId) -> Result<(), MultipathError> {
@@ -421,6 +453,7 @@ pub struct ClientMultipathDriver {
     event_tx: broadcast::Sender<MultipathEvent>,
     next_route_id: u64,
     active_primary: Option<PathId>,
+    missing_source: Option<PathId>,
     routes: HashMap<PathId, ClientPathEntry>,
     route_to_path: HashMap<RouteId, PathId>,
     last_capacity: Option<MultipathCapacity>,
@@ -532,6 +565,7 @@ impl ClientMultipathCoordinator {
             event_tx,
             next_route_id: 2,
             active_primary: Some(PathId::ZERO),
+            missing_source: None,
             routes,
             route_to_path,
             last_capacity,
@@ -601,6 +635,12 @@ impl ClientMultipathDriver {
                         }
                         Some(ClientCommand::RevalidateAndSwitchBack { route_id, reply }) => {
                             self.handle_revalidate_and_switch_back(route_id, reply);
+                        }
+                        Some(ClientCommand::NetworkChanged { local_addresses, reply }) => {
+                            if !reply.is_closed() && !self.paused.load(Ordering::Acquire) {
+                                self.handle_network_change(local_addresses.as_deref());
+                            }
+                            let _ = reply.send(Ok(()));
                         }
                         Some(ClientCommand::MarkPathDoubtful { path_id, reply }) => {
                             let res = self.handle_mark_path_doubtful(path_id);
@@ -693,7 +733,8 @@ impl ClientMultipathDriver {
             ClientCommand::RevalidateAndSwitchBack { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
-            ClientCommand::MarkPathDoubtful { reply, .. } => {
+            ClientCommand::NetworkChanged { reply, .. }
+            | ClientCommand::MarkPathDoubtful { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
             ClientCommand::RetireDeadRoute { reply, .. } => {
@@ -743,7 +784,12 @@ impl ClientMultipathDriver {
                     && !e.meta.dead
             })
             .map(|e| {
-                let state = if e.meta.role == PathRole::Standby && e.is_healthy_survivor() {
+                let state = if e.needs_fresh_validation_for_backup
+                    && e.meta.permitted
+                    && e.meta.liveness.probe_waiting_ack
+                {
+                    shaman_protocol::BackupPathState::AwaitingValidation
+                } else if e.meta.role == PathRole::Standby && e.is_healthy_survivor() {
                     shaman_protocol::BackupPathState::Ready
                 } else if !e.is_both_ends_validated() && e.meta.permitted {
                     shaman_protocol::BackupPathState::AwaitingValidation
@@ -1174,6 +1220,59 @@ impl ClientMultipathDriver {
                     });
                 }
             }
+        }
+    }
+
+    fn handle_network_change(&mut self, local: Option<&[IpAddr]>) {
+        // Capture the previous source before noq clears it. A virtual relay
+        // address says nothing about whether its underlying socket survived.
+        self.missing_source = self.active_primary.filter(|&id| {
+            let Some(entry) = self.routes.get(&id) else {
+                return false;
+            };
+            let source = self
+                .conn
+                .path(id)
+                .and_then(|p| p.local_ip().ok().flatten())
+                .or(entry.meta.tuple.local_ip());
+            entry.meta.owner.is_direct()
+                && source.zip(local).is_some_and(|(ip, addresses)| {
+                    !ip.is_unspecified()
+                        && !addresses
+                            .iter()
+                            .any(|a| a.to_canonical() == ip.to_canonical())
+                })
+        });
+        let now = Instant::now();
+        for entry in self
+            .routes
+            .values_mut()
+            .filter(|e| e.is_validated_permitted_survivor())
+        {
+            // Never accept a delayed pre-roam PATH_RESPONSE as fresh proof.
+            if let Some(path) = self.conn.path(entry.meta.path_id) {
+                let _ = path.cancel_probe();
+            }
+            if let Some(pending) = &entry.revalidation {
+                entry.meta.role = pending.previous_role;
+                entry.resolve_revalidation_waiters(Err(MultipathError::ValidationFailed {
+                    path_id: entry.meta.path_id,
+                    reason: "network changed during path validation".into(),
+                }));
+            }
+            entry.standby_response = None;
+            entry.meta.liveness.probe_confirmed = false;
+            entry.meta.liveness.probe_waiting_ack = false;
+            entry.needs_fresh_validation_for_backup =
+                Some(entry.meta.path_id) != self.active_primary;
+            // A standby cannot win on evidence from the old network. Restart
+            // the primary's silence window when the route actually returns.
+            entry.meta.liveness.suspect_since =
+                entry.needs_fresh_validation_for_backup.then_some(now);
+        }
+        self.conn.handle_network_change(&RecoverInPlace);
+        if let Some(id) = self.active_primary {
+            let _ = self.handle_mark_path_doubtful(id);
         }
     }
 
@@ -1832,6 +1931,22 @@ impl ClientMultipathDriver {
             None => return,
         };
 
+        if self.missing_source == Some(primary_id) {
+            if self.routes[&primary_id]
+                .meta
+                .liveness
+                .suspect_since
+                .is_none()
+            {
+                self.missing_source = None;
+            } else if let Some(id) = self.best_healthy_survivor(Some(primary_id))
+                && self.routes[&id].meta.liveness.probe_confirmed
+            {
+                self.promote_path(id, PromotionReason::SourceAddressLost);
+                return;
+            }
+        }
+
         // Organic suspect-path probing: as soon as the active primary enters doubt,
         // validate all surviving standbys via on-path PATH_CHALLENGE immediately!
         if sample.newly_doubtful {
@@ -1950,6 +2065,7 @@ impl ClientMultipathDriver {
         };
 
         self.active_primary = Some(target_id);
+        self.missing_source = None;
         self.promotions += 1;
         shaman_pairing::traversal_event!(
             "client QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"

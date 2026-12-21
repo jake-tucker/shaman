@@ -76,3 +76,16 @@ Repeat the [one-way loss and quiet receiver cases](../crates/shaman-quic/tests/c
 - **Identity and relay admission.** Shaman pins a [whole identity with hardware and hybrid signing options](adr/0115-pin-and-prove-the-whole-identity.md). A [relay login grants no pairing trust](adr/0046-admit-to-a-relay-by-login-and-form-trust-by-invite-alone.md). Sharing [noq ancestry](quic-dependency-patches.md) makes transport ideas transferable. Replacing the endpoint would still require preserving these contracts and the HTTP/2 fallback.
 - **Router configuration.** iroh [enables port mapping in its default feature set](https://github.com/n0-computer/iroh/blob/395220b7901c9457534049d3f16dc75652155199/iroh/Cargo.toml#L150-L151). [UPnP, PCP and NAT-PMP](https://github.com/n0-computer/iroh/blob/395220b7901c9457534049d3f16dc75652155199/iroh/src/portmapper.rs#L10-L33) can improve reachability but change router state and can trigger prompts. Consider opt-in mapping only if measurements show a meaningful population that could benefit. Preserve [explicit external UDP configuration](adr/0121-carry-pairings-over-http3-with-automatic-fallback.md).
 - **Wire formats.** All three initial experiments can run locally using existing observations. None requires changing the pairing or relay wire.
+
+## Local results from the handoff change
+
+On macOS arm64, the [live HTTP/3 fixture](../crates/shaman-quic/tests/multipath_coordination.rs) cut the punched path, held relay replies until a new probe left the client and then let the relay answer. Both runs used a 400 ms silence threshold and the same loopback router. The control used the previous `mark_path_doubtful` call. The second run supplied a local address set without the old source. Timing starts at notification and includes the hold and polling. Output measures reading through a newly generated revision after both ends select the relay. The test checks sequence, HTTP/3 stream ID, TLS exporter and QUIC path IDs.
+
+| 20 runs per case, nearest-rank p95 | Both schedulers on relay | Live output |
+| --- | ---: | ---: |
+| Previous notification | 427 ms | 443 ms |
+| Missing local source and fresh relay proof | 27 ms | 52 ms |
+
+Run `cargo nextest run --locked --test multipath_coordination --stress-count 20 --success-output immediate -E 'test(source_loss_switches) | test(network_change_preserves)'`. The second case revokes the relay before releasing held replies. Both tests passed in all 20 local repetitions. The experiment supplies the network change directly. It does not measure OS notification delay, cellular radio behaviour, a physical VPN change or new connection setup.
+
+Separately, 20 runs of `udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replacement` on the unchanged `18b60dfd5` build measured p95 of 26 ms to output and 920 ms to control during active one-way loss. The 500 ms investigation threshold still warrants attention for control. The loss did not trigger a network notification.

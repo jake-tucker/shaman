@@ -466,7 +466,13 @@ impl LiveH3MultipathRig {
 
         let (client_coord, client_driver, initial_route_id) = ClientMultipathCoordinator::attach(
             client_conn.clone(),
-            RouteDescriptor::from_remote(initial_owner, router.addr(0)),
+            RouteDescriptor::new(
+                initial_owner,
+                noq::FourTuple::new(
+                    router.addr(0),
+                    Some(client_endpoint.local_addr().unwrap().ip()),
+                ),
+            ),
             RoutePolicy::default(),
             client_config,
         )
@@ -616,6 +622,125 @@ where
         );
         sleep(Duration::from_millis(15)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_loss_switches_only_after_a_fresh_relay_reply_without_replacing_paths() {
+    let relay = RouteOwner::Relay {
+        association_id: 81,
+        generation: 1,
+    };
+    let timings = fast_timings()
+        .with_probe_interval(Duration::from_millis(200))
+        .with_suspect_silence_timeout(Duration::from_millis(400));
+    let mut rig = LiveH3MultipathRig::start(
+        2,
+        fast_config(4).with_timings(timings),
+        RouteOwner::PunchedDirect,
+        &[(1, relay)],
+    )
+    .await;
+    let (_, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    let before = rig.client_conn.path_ids();
+    rig.router.cut_both(0);
+    rig.router.set_gates(1, Gate::Open, Gate::Hold);
+    let sent = rig.router.forwarded_counts(1).0;
+    let start = Instant::now();
+    rig.client_coord
+        .network_changed(Some(vec!["192.0.2.40".parse().unwrap()]))
+        .await
+        .unwrap();
+    wait_until(Duration::from_millis(300), || {
+        rig.router.forwarded_counts(1).0 > sent
+    })
+    .await;
+    assert_eq!(
+        rig.client_coord.snapshot().await.unwrap().active_primary,
+        Some(PathId::ZERO)
+    );
+    rig.router.release_held(1).await;
+    wait_async_until(Duration::from_secs(2), || async {
+        rig.client_coord.snapshot().await.unwrap().active_primary == Some(standby)
+            && rig.server_coord.snapshot().await.unwrap().active_primary == Some(standby)
+    })
+    .await;
+    let switched = start.elapsed();
+    rig.read_next_revisions(1, Duration::from_secs(2)).await;
+    eprintln!(
+        "source-loss switch_us={} output_us={}",
+        switched.as_micros(),
+        start.elapsed().as_micros()
+    );
+    assert_eq!(rig.client_conn.path_ids(), before);
+    assert!(
+        switched < timings.suspect_silence_timeout,
+        "waited for silence despite a lost source"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_change_preserves_the_surviving_source_and_cannot_revive_a_revoked_relay() {
+    let relay = RouteOwner::Relay {
+        association_id: 82,
+        generation: 1,
+    };
+    let mut rig =
+        LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    let (_, standby) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    let observed = rig.client_coord.observed_paths();
+    wait_until(Duration::from_secs(1), || {
+        !observed.borrow().validated_backups.is_empty()
+    })
+    .await;
+    rig.router.set_gates(1, Gate::Open, Gate::Hold);
+    let previous = rig
+        .client_conn
+        .path_progress(PathId::ZERO)
+        .unwrap()
+        .on_path_responses;
+    rig.client_coord
+        .network_changed(Some(vec![rig.router.client_addr.ip()]))
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(1), || {
+        rig.client_conn
+            .path_progress(PathId::ZERO)
+            .unwrap()
+            .on_path_responses
+            > previous
+            && !observed
+                .borrow()
+                .validated_backups
+                .iter()
+                .any(|(_, owner)| *owner == relay)
+            && !rig.router.controls[1].lock().unwrap().held_s2c.is_empty()
+    })
+    .await;
+    rig.client_coord
+        .apply_policy_cut(PolicyCut::DisableRelay)
+        .await
+        .unwrap();
+    rig.router.release_held(1).await;
+    rig.client_coord.network_changed(None).await.unwrap();
+    rig.read_next_revisions(4, Duration::from_secs(1)).await;
+    let after = rig.client_coord.snapshot().await.unwrap();
+    assert_eq!(after.active_primary, Some(PathId::ZERO));
+    assert_eq!(after.promotions, 0);
+    assert!(observed.borrow().validated_backups.is_empty());
+    assert!(
+        after
+            .routes
+            .iter()
+            .all(|r| r.path_id != standby || !r.permitted)
+    );
 }
 
 /// Acceptance checks 1 & 3:

@@ -56,18 +56,39 @@ pub(crate) async fn follow_viewing(
             lease = None;
             notify(&current);
         }
+        // Invalidate stale reflections immediately in the adapter, but only
+        // consume a change here when the device can actually probe again.
         if let Some(report) = &current
-            && network
-                .replace(report.network)
-                .is_some_and(|old| old != report.network)
+            && *network.get_or_insert(report.network) != report.network
             && report.foreground
-            && let Ok(snapshot) = paths.handle.snapshot().await
         {
-            if let Some(id) = snapshot.active_primary {
-                let _ = paths.handle.mark_path_doubtful(id).await;
+            let resume = async {
+                let addresses = if promoted {
+                    None
+                } else {
+                    tokio::task::spawn_blocking(|| {
+                        if_addrs::get_if_addrs().ok().map(|interfaces| {
+                            interfaces
+                                .into_iter()
+                                .map(|interface| interface.ip())
+                                .collect()
+                        })
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                paths.handle.network_changed(addresses).await
+            };
+            tokio::select! {
+                biased;
+                changed = upgrades.changed() => if changed.is_err() { return; } else { continue; },
+                result = resume => if result.is_err() { return; },
             }
+            network = Some(report.network);
             if promoted
                 && report.upgrades
+                && let Ok(snapshot) = paths.handle.snapshot().await
                 && let Some(direct) = snapshot
                     .routes
                     .iter()

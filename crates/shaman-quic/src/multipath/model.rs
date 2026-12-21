@@ -280,6 +280,7 @@ pub enum PromotionReason {
     ExplicitSwitch,
     SwitchBackRevalidated,
     SuspectPrimarySilence,
+    SourceAddressLost,
     PeerStatusCoordination,
     PolicyCutFailover,
     EmergencyReplacement,
