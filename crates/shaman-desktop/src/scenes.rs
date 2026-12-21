@@ -2034,6 +2034,31 @@ pub(crate) const SCENES: &[Scene] = &[
         access::pose_edit(w, false);
         w.settings.remote_icon_query = rune::TextEdit::new("md-bug");
     }),
+    ("settings-connection-details", |w| {
+        access::pose_peers(w);
+        let remote = w.model.remotes().listed()[0].clone();
+        w.settings.peers.manage(remote.fingerprint);
+        w.toggle_remote_details(&remote.name);
+        use shaman_protocol::{
+            ActiveConnectionDetail, RemoteConnectivitySnapshot, ServingPathKind,
+        };
+        w.settings
+            .serving
+            .set_connectivity_for_test(RemoteConnectivitySnapshot {
+                remote: remote.name,
+                selected_work_path: Some(ServingPathKind::RelayQuic),
+                connections: vec![ActiveConnectionDetail {
+                    path: ServingPathKind::RelayQuic,
+                    connections: 1,
+                    carrying_selected_work: true,
+                    this_device_carrier: None,
+                    remote_carrier: None,
+                }],
+                validated_backup: Some(ServingPathKind::DirectTcp),
+                last_check_age_ms: Some(4200),
+                ..Default::default()
+            });
+    }),
     ("settings-remote-edit", |w| access::pose_edit(w, false)),
     ("settings-remote-invalid", |w| access::pose_edit(w, true)),
     ("settings-relays", |w| access::pose_relays(w, false, false)),
@@ -7922,6 +7947,7 @@ fn pose_network_map_evidence_inspector(w: &mut Window, revealed: bool) {
             attempts: vec![RemoteAttemptDetail {
                 label: "Direct QUIC attempt".to_owned(),
             }],
+            way_checks: Vec::new(),
             last_check_age_ms: Some(45_000),
             udp_suppressed: true,
             diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),

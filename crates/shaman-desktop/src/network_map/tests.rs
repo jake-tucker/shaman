@@ -5585,6 +5585,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
             connections: Vec::new(),
             remotes: vec![RemoteConnectivitySnapshot {
                 remote: "Studio".to_owned(),
+                way_checks: Vec::new(),
                 last_check_age_ms: None,
                 ..Default::default()
             }],
@@ -5618,6 +5619,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
             connections: Vec::new(),
             remotes: vec![RemoteConnectivitySnapshot {
                 remote: "Studio".to_owned(),
+                way_checks: Vec::new(),
                 last_check_age_ms: None,
                 ..Default::default()
             }],
@@ -5652,6 +5654,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
             connections: Vec::new(),
             remotes: vec![RemoteConnectivitySnapshot {
                 remote: "Studio".to_owned(),
+                way_checks: Vec::new(),
                 last_check_age_ms: Some(1_000),
                 ..Default::default()
             }],
@@ -5672,6 +5675,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
             connections: Vec::new(),
             remotes: vec![RemoteConnectivitySnapshot {
                 remote: "Studio".to_owned(),
+                way_checks: Vec::new(),
                 last_check_age_ms: None,
                 ..Default::default()
             }],

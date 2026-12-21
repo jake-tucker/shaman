@@ -70,10 +70,7 @@ struct RemoteObservation {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServingView {
     /// Remote whose passive details drawer is expanded.
-    expanded_remote: Option<String>,
-    /// Remotes with an explicit Check connectivity request currently in flight
-    /// (coalesced per remote).
-    checking_remotes: HashSet<String>,
+    expanded_remote: Option<(String, String)>,
     /// Latest Check connectivity result per remote, expired automatically
     /// whenever the remote's ways or status change.
     observations: HashMap<String, RemoteObservation>,
@@ -162,11 +159,15 @@ impl ServingView {
         }
         self.expanded_remote
             .take()
-            .map(|name| remote_part_key(&name, "details-toggle"))
+            .map(|(name, _)| remote_part_key(&name, "details-toggle"))
     }
 
     pub(super) fn close_remote_details(&mut self, name: &str) {
-        if self.expanded_remote.as_deref() == Some(name) {
+        if self
+            .expanded_remote
+            .as_ref()
+            .is_some_and(|(n, _)| n == name)
+        {
             self.expanded_remote = None;
         }
         if self
@@ -270,8 +271,7 @@ impl ServingView {
     /// in flight or completed (`#1283`), so the map's 1 s tick can advance
     /// check ages and transition fresh checks to stale at 30 s.
     pub(crate) fn has_explicit_checks(&self) -> bool {
-        !self.checking_remotes.is_empty()
-            || !self.observations.is_empty()
+        !self.observations.is_empty()
             || self
                 .connectivity
                 .values()
@@ -305,6 +305,7 @@ impl ServingView {
         &self,
         now_clock: Option<f64>,
         connectivity_elapsed_ms: u64,
+        access: &shaman_client_model::access::AccessFlow,
     ) -> HashMap<String, ExplicitCheckStanding> {
         let mut standings = HashMap::new();
         for (name, snapshot) in &self.connectivity {
@@ -333,8 +334,8 @@ impl ServingView {
                 ExplicitCheckStanding::completed(obs.outcome, age_ms),
             );
         }
-        for name in &self.checking_remotes {
-            standings.insert(name.clone(), ExplicitCheckStanding::Checking);
+        for name in access.checking() {
+            standings.insert(name.to_owned(), ExplicitCheckStanding::Checking);
         }
         standings
     }
@@ -420,7 +421,7 @@ impl ServingView {
         self.forwarding_warnings = forwarding_warnings;
     }
 
-    #[cfg(test)]
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn set_connectivity_for_test(&mut self, snapshot: RemoteConnectivitySnapshot) {
         self.connectivity.insert(snapshot.remote.clone(), snapshot);
         self.passive_diagnostics_loaded = true;
@@ -661,14 +662,30 @@ impl Window {
         self.reconcile_network_map();
     }
 
+    pub(crate) fn connection_action(
+        &mut self,
+        action: super::SemanticCommandId,
+        target: &str,
+        tx: &mut Tx,
+    ) {
+        use super::SemanticCommandId as Id;
+        match action {
+            Id::ConnectCheckConnectivity => self.check_remote_connectivity(target),
+            Id::ConnectToggleRemoteDetails => self.toggle_remote_details(target),
+            Id::ServeTogglePeerDetails => self.toggle_peer_details(target),
+            Id::ConnectCopyRedactedHistory => self.copy_remote_redacted_history(target, tx),
+            _ => {}
+        }
+    }
+
     /// Toggles the passive details panel for paired remote `name` without
     /// initiating any network probe.
     pub(crate) fn toggle_remote_details(&mut self, name: &str) {
         let expanded = &mut self.settings.serving.expanded_remote;
-        if expanded.as_deref() == Some(name) {
+        if expanded.as_ref().is_some_and(|(n, _)| n == name) {
             *expanded = None;
-        } else {
-            *expanded = Some(name.to_owned());
+        } else if let Some(remote) = self.model.remotes().named(name) {
+            *expanded = Some((name.to_owned(), remote.fingerprint.clone()));
         }
     }
 
@@ -679,16 +696,13 @@ impl Window {
         if !self.model.access_reading().ready {
             return;
         }
-        if !self
-            .settings
-            .serving
-            .checking_remotes
-            .insert(name.to_owned())
-        {
+        let Some(remote) = self.model.remotes().named(name).cloned() else {
             return;
-        }
+        };
+        let Some(request_id) = self.model.begin_connectivity_check(&remote) else {
+            return;
+        };
         self.settings.serving.observations.remove(name);
-        let request_id = self.settings.serving.take_request_id();
         self.reconcile_network_map();
         self.reply(vec![Ask::Own(OwnRequest::CheckRemoteConnectivity {
             request_id,
@@ -702,7 +716,7 @@ impl Window {
         remote: String,
         result: Result<RemoteHealth, ProviderFailure>,
     ) {
-        self.settings.serving.checking_remotes.remove(&remote);
+        self.model.finish_connectivity_check(&remote);
         let Some(listed) = self.model.remotes().named(&remote) else {
             self.settings.serving.observations.remove(&remote);
             self.reconcile_network_map();
@@ -769,14 +783,17 @@ impl Window {
             }
             remote.status == obs.base_status
         });
-        self.settings
-            .serving
-            .checking_remotes
-            .retain(|name| by_name.contains_key(name.as_str()));
-        if let Some(expanded) = &self.settings.serving.expanded_remote
-            && !by_name.contains_key(expanded.as_str())
+        if let Some((name, pin)) = &mut self.settings.serving.expanded_remote
+            && !by_name
+                .get(name.as_str())
+                .is_some_and(|remote| remote.fingerprint == *pin)
         {
-            self.settings.serving.expanded_remote = None;
+            self.settings.serving.connectivity.remove(name);
+            if let Some(renamed) = listed.iter().find(|r| r.fingerprint == *pin) {
+                name.clone_from(&renamed.name);
+            } else {
+                self.settings.serving.expanded_remote = None;
+            }
         }
         if let Some((review_remote, _)) = &self.settings.serving.sharing_review
             && !by_name
@@ -1019,7 +1036,11 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
 pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     let c = &kit.c;
     let view = &window.settings.serving;
-    let checking = view.checking_remotes.contains(&remote.name);
+    let checking = window
+        .model
+        .access_reading()
+        .checking()
+        .any(|name| name == remote.name);
     let observation = view.observations.get(&remote.name);
     let discovery = view.browsing_discovery.unwrap_or_else(|| {
         if remote.status == RemoteStatus::Revoked {
@@ -1098,7 +1119,10 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     let name_for_check = remote.name.clone();
     let name_for_details = remote.name.clone();
     let name_for_map = remote.name.clone();
-    let expanded = view.expanded_remote.as_deref() == Some(remote.name.as_str());
+    let expanded = view
+        .expanded_remote
+        .as_ref()
+        .is_some_and(|(name, pin)| name == &remote.name && pin == &remote.fingerprint);
 
     let check_button = if checking {
         crate::controls::busy_button("Checking…", ControlSize::Small, kit)
@@ -1108,21 +1132,35 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
             .disabled(!window.model.access_reading().ready)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press(move |window: &mut Window, _tx: &mut Tx| {
-                window.check_remote_connectivity(&name_for_check);
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.connection_action(
+                    super::SemanticCommandId::ConnectCheckConnectivity,
+                    &name_for_check,
+                    tx,
+                );
             })
             .build(kit)
             .key(remote_part_key(&remote.name, "check"))
     };
 
-    let details_button = Button::new(if expanded { "Hide details" } else { "Details" })
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(move |window: &mut Window, _tx: &mut Tx| {
-            window.toggle_remote_details(&name_for_details);
-        })
-        .build(kit)
-        .key(remote_part_key(&remote.name, "details-toggle"));
+    let details_button = Button::new(if expanded {
+        "Hide details"
+    } else {
+        "Connection details"
+    })
+    .variant(ButtonVariant::Ghost)
+    .control_size(ControlSize::Small)
+    .on_press(move |window: &mut Window, tx: &mut Tx| {
+        window.connection_action(
+            super::SemanticCommandId::ConnectToggleRemoteDetails,
+            &name_for_details,
+            tx,
+        );
+    })
+    .build(kit)
+    .key(remote_part_key(&remote.name, "details-toggle"))
+    .expanded(expanded)
+    .label(format!("Connection details for {}", remote.name));
 
     let show_on_map_button = Button::new("Show on network map")
         .variant(ButtonVariant::Ghost)
@@ -1302,11 +1340,13 @@ fn remote_details_drawer(
             .map(|way| format!("{} ({})", way.address, way.origin.label()))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("Ways: {items}")
+        format!("Offered ways: {items}")
     };
 
     let mut drawer = col()
         .key(remote_part_key(&remote.name, "details"))
+        .role("group")
+        .label(format!("Connection details for {}", remote.name))
         .w_full()
         .min_w(0.0)
         .pt(8.0)
@@ -1323,11 +1363,11 @@ fn remote_details_drawer(
         );
     }
 
-    if details.has_overlapping_connections() {
+    if !details.connections.is_empty() {
         let conns_text = details
             .connections
             .iter()
-            .map(shaman_protocol::ActiveConnectionDetail::label)
+            .map(shaman_client_model::connectivity::connection_label)
             .collect::<Vec<_>>()
             .join(", ");
         drawer = drawer.child(
@@ -1430,7 +1470,11 @@ fn remote_details_drawer(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.copy_remote_redacted_history(&name_for_history, tx);
+                window.connection_action(
+                    super::SemanticCommandId::ConnectCopyRedactedHistory,
+                    &name_for_history,
+                    tx,
+                );
             })
             .build(kit)
             .key(remote_part_key(&remote.name, "copy-history")),

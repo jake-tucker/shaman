@@ -10967,6 +10967,7 @@ mod tests {
             connections: same_kind,
             validated_backup: None,
             attempts: Vec::new(),
+            way_checks: Vec::new(),
             last_check_age_ms: None,
             udp_suppressed: false,
             diagnostic_reason: None,

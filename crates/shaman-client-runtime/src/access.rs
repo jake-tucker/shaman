@@ -80,7 +80,7 @@ pub async fn check_connectivity(
 ) -> anyhow::Result<shaman_protocol::RemoteHealth> {
     tokio::time::timeout(
         shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
-        commands.probe_remote(name),
+        commands.check_connectivity(name),
     )
     .await
     .map_err(|_| anyhow::anyhow!("Connectivity check timed out."))?

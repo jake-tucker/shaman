@@ -301,6 +301,17 @@ pub const DEFAULT_CHECK_MAX_CONCURRENT_DIRECT: usize = 4;
 /// Shared default Phase 1 Check connectivity total deadline (Spec #1168 Phase 1).
 pub const DEFAULT_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+struct CheckEvidence {
+    at: std::time::Instant,
+    outcomes: Vec<shaman_protocol::WayCheck>,
+}
+
+struct PendingCheck {
+    network: u64,
+    ways: Vec<Way>,
+    answer: tokio::sync::watch::Receiver<Option<RemoteHealth>>,
+}
+
 /// How one way of a Remote stood when it was last asked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WayStanding {
@@ -626,7 +637,8 @@ pub struct Redeemer {
     /// Monotonic timestamp of the latest explicit `Check connectivity`
     /// completion per pairing, expired automatically on network, pairing, or
     /// way changes (ADR-0124, #1190).
-    last_check_completed_at: Arc<StdMutex<HashMap<PairingKey, std::time::Instant>>>,
+    checks: Arc<StdMutex<HashMap<PairingKey, PendingCheck>>>,
+    completed_checks: Arc<StdMutex<HashMap<PairingKey, CheckEvidence>>>,
     /// Latest typed diagnostic reason observed per pairing (never raw error
     /// strings; ADR-0124, #1190).
     last_diagnostic_reason:
@@ -731,7 +743,8 @@ impl Redeemer {
                     Arc::new(move || epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
                 Arc::new(StdMutex::new(default_clock))
             },
-            last_check_completed_at: Arc::default(),
+            checks: Arc::default(),
+            completed_checks: Arc::default(),
             last_diagnostic_reason: Arc::default(),
             connectivity_changes: Arc::new(watch::channel(0).0),
             apps: Arc::default(),
@@ -1209,10 +1222,16 @@ impl Redeemer {
     /// Records that an explicit `Check connectivity` completed for `remote_name`.
     pub fn note_explicit_check_completed(&self, remote_name: &str) {
         if let Ok(stored) = self.stored_remote(remote_name) {
-            self.last_check_completed_at
+            self.completed_checks
                 .lock()
                 .expect("last check timestamp lock is not poisoned")
-                .insert(PairingKey::of(&stored), std::time::Instant::now());
+                .insert(
+                    PairingKey::of(&stored),
+                    CheckEvidence {
+                        at: std::time::Instant::now(),
+                        outcomes: vec![],
+                    },
+                );
         }
         self.note_connectivity_transition(
             remote_name,
@@ -1225,17 +1244,21 @@ impl Redeemer {
     /// Expires cached `Check connectivity` evidence for one remote (`Some`) or
     /// every remote (`None`) on network, pairing, or way changes (ADR-0124).
     pub fn expire_check_results(&self, remote_name: Option<&str>) {
-        let mut checks = self
-            .last_check_completed_at
-            .lock()
-            .expect("last check timestamp lock is not poisoned");
-        match remote_name {
-            Some(name) => {
-                if let Ok(stored) = self.stored_remote(name) {
-                    checks.remove(&PairingKey::of(&stored));
-                }
-            }
-            None => checks.clear(),
+        let key = match remote_name {
+            Some(name) => match self.stored_remote(name) {
+                Ok(stored) => Some(PairingKey::of(&stored)),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        let mut pending = self.checks.lock().unwrap();
+        let mut completed = self.completed_checks.lock().unwrap();
+        if let Some(key) = key {
+            pending.remove(&key);
+            completed.remove(&key);
+        } else {
+            pending.clear();
+            completed.clear();
         }
     }
 
@@ -1261,7 +1284,6 @@ impl Redeemer {
         let selected_work_path = connections
             .iter()
             .find(|c| c.carrying_selected_work)
-            .or_else(|| connections.first())
             .map(|c| c.path);
         let attempts = client
             .as_ref()
@@ -1275,13 +1297,21 @@ impl Redeemer {
                 tokio::time::Instant::now(),
             )
         });
-        let last_check_age_ms = stored.as_ref().and_then(|s| {
-            self.last_check_completed_at
-                .lock()
-                .expect("last check timestamp lock is not poisoned")
-                .get(&PairingKey::of(s))
-                .map(|at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
-        });
+        let (last_check_age_ms, way_checks) = stored
+            .as_ref()
+            .and_then(|s| {
+                self.completed_checks
+                    .lock()
+                    .expect("last check timestamp lock is not poisoned")
+                    .get(&PairingKey::of(s))
+                    .map(|e| {
+                        (
+                            Some(e.at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+                            e.outcomes.clone(),
+                        )
+                    })
+            })
+            .unwrap_or_default();
         let stored_reason = stored.as_ref().and_then(|s| {
             self.last_diagnostic_reason
                 .lock()
@@ -1328,6 +1358,7 @@ impl Redeemer {
                 .then_some(shaman_protocol::ServingPathKind::RelayQuic),
             attempts,
             last_check_age_ms,
+            way_checks,
             udp_suppressed,
             diagnostic_reason,
             history,
@@ -2101,7 +2132,8 @@ impl Redeemer {
             .expect("transport support lock is not poisoned")
             .insert(key, update.transport_support.clone());
         if ways_changed {
-            self.last_check_completed_at
+            self.checks.lock().unwrap().remove(&key);
+            self.completed_checks
                 .lock()
                 .expect("last check timestamp lock is not poisoned")
                 .remove(&key);
@@ -4525,7 +4557,7 @@ impl Redeemer {
         let remote = self.stored_remote(name)?;
         let _awaiting = self.await_answer(name, 0)?;
         let started = self.next_observation();
-        let probe_result = match self.probe_remote_connection_with_facts(&remote).await {
+        match self.probe_remote_connection_with_facts(&remote).await {
             Ok(health) => Ok(RemoteProbe::answered(health)),
             // Unavailable as any Remote no way reaches is — including wrong-pin
             // or unsupported-identity attempts, which never revoke a Pairing —
@@ -4563,43 +4595,126 @@ impl Redeemer {
                 Ok(RemoteProbe::answered(health))
             }
             Err(ProbeConnectionError::Failure(error)) => Err(error),
-        };
-        if let Ok(ref probe) = probe_result {
-            if let Ok(stored) = self.stored_remote(name) {
-                self.last_check_completed_at
-                    .lock()
-                    .expect("last check timestamp lock is not poisoned")
-                    .insert(PairingKey::of(&stored), std::time::Instant::now());
-            }
-            let reason = if probe.health.wrong_pin {
-                shaman_protocol::RemoteDiagnosticReason::WrongIdentity
-            } else if let Some(ref unreachable) = probe.health.unreachable {
-                match unreachable {
-                    shaman_protocol::UnreachableReason::RelayLoginNeeded { .. } => {
-                        shaman_protocol::RemoteDiagnosticReason::LoginNeeded
-                    }
-                    shaman_protocol::UnreachableReason::RelayDifferentAccounts { .. } => {
-                        shaman_protocol::RemoteDiagnosticReason::OtherAccount
-                    }
-                    shaman_protocol::UnreachableReason::RelayCapReached { .. } => {
-                        shaman_protocol::RemoteDiagnosticReason::Overload
-                    }
-                    _ => shaman_protocol::RemoteDiagnosticReason::StalePath,
-                }
-            } else if probe.health.status == RemoteStatus::Unavailable {
-                shaman_protocol::RemoteDiagnosticReason::StalePath
-            } else {
-                shaman_protocol::RemoteDiagnosticReason::None
-            };
-            let current_path = self.connectivity_snapshot(name).selected_work_path;
-            self.note_connectivity_transition(
-                name,
-                shaman_protocol::ConnectivityTransitionKind::CheckCompleted,
-                current_path,
-                reason,
-            );
         }
-        probe_result
+    }
+
+    /// The task belongs to the server. Dropping even the first HTTP request
+    /// does not cancel work another window can join or inspect later.
+    pub async fn check_connectivity(
+        &self,
+        name: &str,
+    ) -> std::result::Result<RemoteHealth, PairingFailure> {
+        let remote = self.stored_remote(name)?;
+        let key = PairingKey::of(&remote);
+        let network = self.network_generation();
+        let mut answer = {
+            let mut checks = self.checks.lock().unwrap();
+            if let Some(check) = checks
+                .get(&key)
+                .filter(|c| c.network == network && c.ways == remote.remote.ways)
+            {
+                check.answer.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                checks.insert(
+                    key,
+                    PendingCheck {
+                        network,
+                        ways: remote.remote.ways.clone(),
+                        answer: rx.clone(),
+                    },
+                );
+                let owner = self.clone();
+                tokio::spawn(async move {
+                    let result = tokio::time::timeout(
+                        DEFAULT_CHECK_DEADLINE,
+                        owner.test_ways(
+                            &remote,
+                            DEFAULT_CHECK_MAX_CONCURRENT_DIRECT,
+                            DEFAULT_CHECK_DEADLINE,
+                        ),
+                    )
+                    .await;
+                    let records = owner.remotes.read().unwrap();
+                    let mut checks = owner.checks.lock().unwrap();
+                    if !checks
+                        .get(&key)
+                        .is_some_and(|check| check.answer.same_channel(&rx))
+                    {
+                        return;
+                    }
+                    checks.remove(&key);
+                    let Some(current) = records.iter().find(|record| {
+                        PairingKey::of(record) == key && record.remote.ways == remote.remote.ways
+                    }) else {
+                        return;
+                    };
+                    if network != owner.network_generation() {
+                        return;
+                    }
+                    let Ok(Ok(results)) = result else { return };
+                    let health = RemoteHealth {
+                        status: if results.iter().any(|(_, s)| *s == WayStanding::Answering) {
+                            RemoteStatus::Available
+                        } else {
+                            RemoteStatus::Unavailable
+                        },
+                        wrong_pin: results.iter().any(|(_, s)| *s == WayStanding::WrongPin),
+                        host: None,
+                        protocol_version: None,
+                        unreachable: None,
+                    };
+                    owner.completed_checks.lock().unwrap().insert(
+                        key,
+                        CheckEvidence {
+                            at: std::time::Instant::now(),
+                            outcomes: results
+                                .iter()
+                                .map(|(_, standing)| match standing {
+                                    WayStanding::Answering => shaman_protocol::WayCheck::Answered,
+                                    WayStanding::WrongPin => {
+                                        shaman_protocol::WayCheck::WrongIdentity
+                                    }
+                                    WayStanding::NotAnswering => {
+                                        shaman_protocol::WayCheck::NoAnswer
+                                    }
+                                    WayStanding::NotDialled => shaman_protocol::WayCheck::Skipped,
+                                })
+                                .collect(),
+                        },
+                    );
+                    // Record under the pairing read lock so a reused name
+                    // cannot inherit the completion in its history.
+                    let reason = if health.wrong_pin {
+                        shaman_protocol::RemoteDiagnosticReason::WrongIdentity
+                    } else if health.status == RemoteStatus::Unavailable {
+                        shaman_protocol::RemoteDiagnosticReason::StalePath
+                    } else {
+                        shaman_protocol::RemoteDiagnosticReason::None
+                    };
+                    owner.connectivity_history.lock().unwrap().record_event(
+                        &current.remote.name,
+                        shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                            shaman_protocol::ConnectivityTransitionKind::CheckCompleted,
+                        )
+                        .with_reason(reason),
+                        owner.history_now_ms(),
+                    );
+                    owner
+                        .connectivity_changes
+                        .send_modify(|seq| *seq = seq.wrapping_add(1));
+                    let _ = tx.send(Some(health));
+                });
+                checks[&key].answer.clone()
+            }
+        };
+        let _ = answer.changed().await;
+        answer.borrow_and_update().clone().ok_or_else(|| {
+            PairingFailure::new(
+                SessionErrorCode::PairingConnectionFailed,
+                "Connectivity check expired.",
+            )
+        })
     }
 
     /// Asks the Remote `name` whether it answers by each of its ways alone,
@@ -4632,9 +4747,27 @@ impl Redeemer {
         deadline: std::time::Duration,
     ) -> std::result::Result<Vec<(Way, WayStanding)>, PairingFailure> {
         let remote = self.stored_remote(name)?;
+        let results = self
+            .test_ways(&remote, max_concurrent_direct, deadline)
+            .await?;
+        if self.stored_remote(name).is_ok_and(|current| {
+            PairingKey::of(&current) == PairingKey::of(&remote)
+                && current.remote.ways == remote.remote.ways
+        }) {
+            self.note_explicit_check_completed(name);
+        }
+        Ok(results)
+    }
+
+    async fn test_ways(
+        &self,
+        remote: &StoredRemote,
+        max_concurrent_direct: usize,
+        deadline: std::time::Duration,
+    ) -> std::result::Result<Vec<(Way, WayStanding)>, PairingFailure> {
         let identity = self.identity.material().await?;
         let tls = self
-            .pinned_tls(&remote, &identity)
+            .pinned_tls(remote, &identity)
             .map_err(internal_pairing_failure)?;
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
@@ -4645,6 +4778,8 @@ impl Redeemer {
         let protocol = self.protocol;
         let resolver = Arc::clone(&self.host_resolver);
         let mut dial_limits = self.direct_dial_limits;
+        // Each hostname holds one permit, including while trying its resolved addresses.
+        dial_limits.max_concurrent_direct_attempts = 1;
         dial_limits.direct_attempt_timeout = dial_limits.direct_attempt_timeout.min(deadline);
         let direct_budget = Arc::new(tokio::sync::Semaphore::new(max_concurrent_direct.max(1)));
         let deadline_at = tokio::time::Instant::now() + deadline;
@@ -4733,7 +4868,7 @@ impl Redeemer {
             }
         });
         let results = futures_util::future::join_all(probes).await;
-        self.note_explicit_check_completed(name);
+
         Ok(results)
     }
 
@@ -4954,7 +5089,7 @@ impl Redeemer {
             .lock()
             .expect("connectivity history lock is not poisoned")
             .clear_all();
-        self.last_check_completed_at
+        self.completed_checks
             .lock()
             .expect("last check timestamp lock is not poisoned")
             .clear();
@@ -5352,7 +5487,7 @@ impl Redeemer {
             .lock()
             .expect("connectivity history lock is not poisoned")
             .clear_remote(&remote.remote.name);
-        self.last_check_completed_at
+        self.completed_checks
             .lock()
             .expect("last check timestamp lock is not poisoned")
             .remove(&key);
@@ -9846,6 +9981,76 @@ mod tests {
     /// Concurrent `probe_ways` hitting a wrong-pin way on the same `Redeemer`
     /// client does not interfere with concurrent `probe_remote` / `ask_remote`
     /// calls against a valid way.
+    #[tokio::test]
+    async fn shared_diagnostic_survives_close_and_expires_on_network_change() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let way = answering_at(&serving, move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            async {
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    )
+                    .body(Full::new(Bytes::from(
+                        serde_json::json!({"protocol_version":PairingProtocol::CURRENT.version})
+                            .to_string(),
+                    )))
+                    .unwrap()
+            }
+        })
+        .await;
+        let owner = holding_with_ways(
+            redeemer(&data),
+            &serving,
+            vec![way],
+            PeerGrant::new(PeerCapability::ALL, crate::protocol::PostureCeiling::Ask),
+        );
+        assert!(
+            owner
+                .connectivity_snapshot("workstation")
+                .last_check_age_ms
+                .is_none()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        {
+            let mut first = Box::pin(owner.check_connectivity("workstation"));
+            assert!(futures_util::poll!(&mut first).is_pending());
+        }
+        let (a, b) = tokio::join!(
+            owner.check_connectivity("workstation"),
+            owner.check_connectivity("workstation")
+        );
+        for answer in [a, b] {
+            assert_eq!(
+                answer.unwrap_or_else(|e| panic!("{}", e.message)).status,
+                RemoteStatus::Available
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            owner.connectivity_snapshot("workstation").way_checks,
+            vec![shaman_protocol::WayCheck::Answered]
+        );
+        assert!(
+            owner
+                .connectivity_snapshot("workstation")
+                .last_check_age_ms
+                .is_some()
+        );
+        owner.note_network_change();
+        assert!(
+            owner
+                .connectivity_snapshot("workstation")
+                .last_check_age_ms
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_probe_ways_hitting_wrong_pin_does_not_poison_unrelated_calls() {
         let data = tempfile::tempdir().unwrap();

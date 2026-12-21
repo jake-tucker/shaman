@@ -549,6 +549,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         .serving
         .stamp_and_connectivity_elapsed_ms(clock);
     if !window.settings.serving.live_connections().is_empty()
+        || window.model.access_reading().checking().next().is_some()
         || window.settings.serving.has_explicit_checks()
     {
         let tick_ms = if !window.settings.serving.live_connections().is_empty() {
@@ -682,10 +683,11 @@ impl Window {
             .settings
             .serving
             .connectivity_elapsed_ms(self.network_map.last_clock);
-        let check_standings = self
-            .settings
-            .serving
-            .check_standings(self.network_map.last_clock, connectivity_elapsed_ms);
+        let check_standings = self.settings.serving.check_standings(
+            self.network_map.last_clock,
+            connectivity_elapsed_ms,
+            self.model.access_reading(),
+        );
         let snapshot = NetworkMapSnapshot::from_local(
             &self.model,
             model::LocalNetworkEvidence {

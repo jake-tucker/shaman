@@ -5376,7 +5376,7 @@ pub enum ApplicationTransition {
     RemoveRemote(String),
     /// Explicitly runs a bounded connectivity check for one Remote in
     /// `/connect` (replaces automatic diagnostic polling on open, ADR-0124).
-    CheckRemoteConnectivity(String),
+    CheckRemoteConnectivity(String, u64),
     /// Answers the offer to pair back `id` as its reader did.
     AnswerOffer {
         id: uuid::Uuid,
@@ -7002,6 +7002,7 @@ impl Application {
                 }
             },
             ApplicationEvent::RemoteProbed { name, result } => {
+                self.state.model.finish_connectivity_check(&name);
                 self.state.connect_overlay.remote_probed(&name, result);
                 Ok(ApplicationTransition::Continue)
             }
@@ -12642,10 +12643,12 @@ impl Application {
                 .state
                 .connect_overlay
                 .begin_check_connectivity()
-                .map_or(
-                    ApplicationTransition::Continue,
-                    ApplicationTransition::CheckRemoteConnectivity,
-                )),
+                .and_then(|remote| {
+                    self.state.model.begin_connectivity_check(remote).map(|id| {
+                        ApplicationTransition::CheckRemoteConnectivity(remote.name.clone(), id)
+                    })
+                })
+                .unwrap_or(ApplicationTransition::Continue)),
             SemanticCommandId::ConnectCopyFingerprint => {
                 let text = if let Some(preview) = self.state.connect_overlay.confirmation() {
                     Some(preview.fingerprint.clone())

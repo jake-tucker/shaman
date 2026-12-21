@@ -572,8 +572,8 @@ impl TuiClient {
             ApplicationTransition::RemoveRemote(name) => {
                 spawn_remote_removal(context.access_commands(), name, pairing());
             }
-            ApplicationTransition::CheckRemoteConnectivity(name) => {
-                spawn_check_connectivity(context.access_commands(), name, pairing());
+            ApplicationTransition::CheckRemoteConnectivity(name, id) => {
+                spawn_check_connectivity(context.access_commands(), name, id, pairing());
             }
             ApplicationTransition::AnswerOffer { id, answer } => {
                 let commands = context.access_commands();
@@ -889,7 +889,7 @@ pub(super) enum PairingResult {
         result: Result<crate::protocol::RemoteRemoval, String>,
     },
     RemoteProbed {
-        name: String,
+        id: u64,
         result: Result<crate::protocol::RemoteHealth, String>,
     },
     RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
@@ -1224,13 +1224,14 @@ fn spawn_serving_standing(commands: Administration, results: Answers<PairingResu
 fn spawn_check_connectivity(
     commands: Administration,
     name: String,
+    id: u64,
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
         let result = shaman_client_runtime::access::check_connectivity(&commands, &name)
             .await
             .map_err(|error| error.to_string());
-        let _ = results.send(PairingResult::RemoteProbed { name, result });
+        let _ = results.send(PairingResult::RemoteProbed { id, result });
         if let Ok(snapshots) = commands.remote_connectivity().await {
             let _ = results.send(PairingResult::RemoteConnectivityUpdated(snapshots));
         }

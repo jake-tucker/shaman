@@ -381,7 +381,10 @@ impl Administration {
     /// explicit user retries (`"Try again"`) override the Windows WSL2
     /// supervisor's background retry suppression (ADR-0104).
     pub async fn probe_remote_with_wake(&self, name: &str, wake: bool) -> Result<RemoteHealth> {
-        let query = wake.then_some(crate::protocol::ProbeRemoteQuery { wake: true });
+        let query = wake.then_some(crate::protocol::ProbeRemoteQuery {
+            wake: true,
+            diagnostic: false,
+        });
         let response = self
             .send_with_query(
                 reqwest::Method::POST,
@@ -392,6 +395,22 @@ impl Administration {
             .await
             .context("send Remote probe command")?;
         decode_api_response(response, "Remote probe command").await
+    }
+
+    /// Share a bounded, isolated check with other local clients.
+    pub async fn check_connectivity(&self, name: &str) -> Result<RemoteHealth> {
+        let response = self
+            .send_with_query(
+                reqwest::Method::POST,
+                &["pairing", "remotes", name, "health"],
+                Some(&crate::protocol::ProbeRemoteQuery {
+                    diagnostic: true,
+                    wake: false,
+                }),
+                None::<&()>,
+            )
+            .await?;
+        decode_api_response(response, "Connectivity check").await
     }
 
     /// Changes what the Peer `peer_id` may do on this Server, its Pairing
@@ -1558,7 +1577,10 @@ mod tests {
 
     #[test]
     fn probe_remote_query_serializes_wake_flag() {
-        let query = crate::protocol::ProbeRemoteQuery { wake: true };
+        let query = crate::protocol::ProbeRemoteQuery {
+            wake: true,
+            diagnostic: false,
+        };
         let url = reqwest::Client::builder()
             .no_proxy()
             .build()

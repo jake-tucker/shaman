@@ -763,12 +763,15 @@ impl Window {
                 self.land_identity_rotated(request_id, result, tx);
                 return Vec::new();
             }
-            OwnAnswer::RemoteConnectivityChecked {
-                request_id: _,
-                remote,
-                result,
-            } => {
-                self.land_remote_connectivity_checked(remote, result);
+            OwnAnswer::RemoteConnectivityChecked { request_id, result } => {
+                if let Some(target) = self
+                    .model
+                    .access_reading()
+                    .check_target(request_id)
+                    .map(str::to_owned)
+                {
+                    self.land_remote_connectivity_checked(target, result);
+                }
                 return Vec::new();
             }
             OwnAnswer::PassiveServingDiagnosticsRead {

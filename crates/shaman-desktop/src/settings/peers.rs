@@ -1100,17 +1100,21 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                 Button::new(if details_open {
                     "Hide details"
                 } else {
-                    "Details"
+                    "Connection details"
                 })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |window: &mut Window, _tx: &mut Tx| {
-                    window.toggle_peer_details(&detailed);
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
+                    window.connection_action(
+                        super::SemanticCommandId::ServeTogglePeerDetails,
+                        &detailed,
+                        tx,
+                    );
                 })
                 .build(kit)
                 .key(key("details")),
             )
-            .label(format!("Identity details of {}", peer.name))
+            .label(format!("Connection and identity details of {}", peer.name))
             .expanded(details_open),
         )
         .child(
@@ -1282,8 +1286,21 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
     if details_open {
         let copied = window.settings.peers.copied.as_deref() == Some(peer.id.as_str());
         let copy_id = peer.id.clone();
+        let serving = &window.settings.serving;
+        let history = serving
+            .incoming_history()
+            .get(&peer.id)
+            .map_or(&[][..], Vec::as_slice);
+        let summary = shaman_client_model::connectivity::incoming_details(
+            &peer.id,
+            serving.live_connections(),
+            history,
+        );
+        let id = peer.id.clone();
         let mut panel = col()
             .key(key("details-panel"))
+            .role("group")
+            .label(format!("Connection details for {}", peer.name))
             .w_full()
             .min_w(0.0)
             .pt(8.0)
@@ -1361,6 +1378,14 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                 );
             }
         }
+        panel=panel
+            .child(text(summary).key(key("connections")).font(kit.ty.small).color(c.text_base).wrap())
+            .child(Button::new("Copy redacted history").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                .on_press(move |window:&mut Window,tx:&mut Tx|{
+                    let history=window.settings.serving.incoming_history().get(&id).map_or(&[][..],Vec::as_slice);
+                    window.services.clipboard.copy(tx,shaman_protocol::RemoteConnectivitySnapshot::format_redacted_history_copy(history));
+                }).build(kit).key(key("copy-history")))
+;
         card = card.child(panel);
     }
     card.children(editing.map(|edit| editor(window, edit, stacked, kit)))

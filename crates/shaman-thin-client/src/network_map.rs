@@ -701,6 +701,7 @@ impl NetworkMapProjectorHandle {
             .map(|server| {
                 let snapshot = RemoteConnectivitySnapshot {
                     remote: server.name.clone(),
+                    way_checks: Vec::new(),
                     last_check_age_ms: server.last_check_age_ms,
                     attempts: server
                         .attempts

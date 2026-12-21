@@ -1446,7 +1446,11 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             browsing_state,
             Vec::new(),
             None,
-            overlay.is_checking_remote(&remote.name),
+            state
+                .model
+                .access_reading()
+                .checking()
+                .any(|n| n == remote.name),
         );
         if let Some(obs) = state.remote_connectivity.get(&remote.name) {
             passive = passive.with_observation(obs);
@@ -1459,11 +1463,11 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             content_width,
             theme.text.primary,
         ));
-        if passive.has_overlapping_connections() {
+        if !passive.connections.is_empty() {
             let conn_labels: Vec<String> = passive
                 .connections
                 .iter()
-                .map(shaman_protocol::ActiveConnectionDetail::label)
+                .map(shaman_client_model::connectivity::connection_label)
                 .collect();
             details.extend(wrapped_lines(
                 &format!("Active connections: {}", conn_labels.join(", ")),
@@ -1558,7 +1562,12 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 ));
             }
         }
-        let detail_actions = if overlay.is_checking_remote(&remote.name) {
+        let detail_actions = if state
+            .model
+            .access_reading()
+            .checking()
+            .any(|n| n == remote.name)
+        {
             "Checking connectivity… · y copy fingerprint · h copy redacted history · v hide details"
         } else {
             "c check connectivity · y copy fingerprint · h copy redacted history · v hide details"

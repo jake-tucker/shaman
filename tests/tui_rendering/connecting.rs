@@ -906,7 +906,7 @@ fn paired_remote_picker_shows_each_pairing_status() {
     press(&mut application, KeyCode::Down);
     assert_eq!(
         press(&mut application, KeyCode::Char('c')),
-        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned())
+        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned(), 1)
     );
     // Pressing `c` again while in flight coalesces rather than starting a second check.
     assert_eq!(
@@ -2846,7 +2846,7 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
     // Explicit `c` checks connectivity; second press while checking coalesces.
     assert_eq!(
         press(&mut application, KeyCode::Char('c')),
-        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned())
+        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned(), 1)
     );
     assert_eq!(
         press(&mut application, KeyCode::Char('c')),
@@ -2938,7 +2938,7 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
     hear_remotes(&mut application, vec![unavailable_studio]);
     assert_eq!(
         press(&mut application, KeyCode::Char('c')),
-        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned())
+        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned(), 2)
     );
     application
         .handle_event(ApplicationEvent::RemoteProbed {

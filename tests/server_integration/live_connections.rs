@@ -906,7 +906,7 @@ async fn loopback_connectivity_history_records_changes_while_map_closed_and_clea
     // Trigger an explicit local connectivity check while map is still closed.
     let check_resp = http
         .post(format!(
-            "{}/v1/pairing/remotes/workstation/health",
+            "{}/v1/pairing/remotes/workstation/health?diagnostic=true",
             pair.connecting.descriptor().base_url
         ))
         .bearer_auth(&pair.connecting.descriptor().token)
@@ -1085,7 +1085,7 @@ async fn loopback_connectivity_history_records_changes_while_map_closed_and_clea
     // 5. Replacing a server's local identity clears all retained connectivity history.
     let check_before_rotate = http
         .post(format!(
-            "{}/v1/pairing/remotes/workstation/health",
+            "{}/v1/pairing/remotes/workstation/health?diagnostic=true",
             pair.connecting.descriptor().base_url
         ))
         .bearer_auth(&pair.connecting.descriptor().token)
@@ -1428,7 +1428,10 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
         ServerTimings {
             enable_lan_discovery: false,
             allow_loopback_direct_ways: true,
-            tailscale_refresh_interval: Duration::from_millis(35),
+            // Leave a wake poll and an SSE delivery between samples. The
+            // watch stream coalesces changes when the next sample arrives
+            // in the same scheduler turn as the invalidation.
+            tailscale_refresh_interval: Duration::from_millis(250),
             tailscale_sample_ttl: Duration::from_secs(60),
             tailscale_provider: Some(SharedTailscaleStatusProvider(Arc::clone(&provider) as _)),
             tailscale_wake_poll_interval: Duration::from_millis(20),

@@ -27,6 +27,14 @@ use crate::{
 mod tests;
 
 impl ClientModel {
+    pub fn begin_connectivity_check(&mut self, remote: &shaman_protocol::Remote) -> Option<u64> {
+        self.access_reading.begin_check(remote)
+    }
+
+    pub fn finish_connectivity_check(&mut self, name: &str) {
+        self.access_reading.finish_check(name);
+    }
+
     pub fn save_remote(&mut self) -> bool {
         self.access_reading.ready && self.access_reading.editor.submit(self.remotes.listed())
     }

@@ -115,7 +115,7 @@ pub use connectivity::{
     RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind,
     SubscriptionKind, TailscaleAddressMatch, TailscaleAttribution, TailscalePeerCarrier,
     TailscaleRouteKind, TailscaleStatusStanding, TrafficRateReading, TrafficRateSampler,
-    TransportByteCounters, UDP_DID_NOT_ANSWER, UdpBindStatus, classify_subscription_path,
+    TransportByteCounters, UDP_DID_NOT_ANSWER, UdpBindStatus, WayCheck, classify_subscription_path,
     format_bytes_per_sec, format_check_age, format_elapsed_age,
 };
 pub use direct_address::{
@@ -4145,6 +4145,9 @@ pub struct RemoteHostInfo {
 /// Query parameters accepted by `POST /v1/pairing/remotes/{name}/health`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProbeRemoteQuery {
+    /// Test each eligible way independently on an isolated client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic: bool,
     /// When `true`, signals explicit user wake intent (such as clicking
     /// `"Try again"` on `[unreachable]`) so a Windows Server's WSL2 supervisor
     /// overrides `ExternallyStopped` / `ManuallyStopped` and re-checks

@@ -2016,6 +2016,7 @@ mod tests {
             attempts: vec![RemoteAttemptDetail {
                 label: "Trying direct HTTP/3".to_owned(),
             }],
+            way_checks: Vec::new(),
             last_check_age_ms: Some(12_000),
             udp_suppressed: true,
             diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
@@ -2072,6 +2073,7 @@ mod tests {
             connections: Vec::new(),
             validated_backup: None,
             attempts: Vec::new(),
+            way_checks: Vec::new(),
             last_check_age_ms: None,
             udp_suppressed: false,
             diagnostic_reason: Some(RemoteDiagnosticReason::ListenerClosed),
