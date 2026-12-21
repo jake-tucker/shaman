@@ -116,13 +116,19 @@ async fn rotate_identity(State(state): State<AppState>, request: Request) -> Res
         Ok(store) => store,
         Err(failed) => return failure_response(&state, &failed),
     };
-    let result = state
-        .identity
-        .rotate_with_strategy(strategy, software_store)
-        .await;
-    if state.serving.redeemer().list_remotes().is_empty() {
-        let _ = state.wsl.on_all_remotes_forgotten().await;
-    }
+    let owner = state.clone();
+    let result = tokio::spawn(async move {
+        let result = owner
+            .identity
+            .rotate_reviewed(parsed.review, strategy, software_store)
+            .await;
+        if result.is_ok() && owner.serving.redeemer().list_remotes().is_empty() {
+            let _ = owner.wsl.on_all_remotes_forgotten().await;
+        }
+        result
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
     answered(&state, result)
 }
 

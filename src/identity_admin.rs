@@ -120,6 +120,7 @@ struct Inner {
     run: AdminRun,
     /// How the identity stands, as the Server's Clients are told.
     standing: watch::Sender<IdentityStanding>,
+    review_key: [u8; 32],
     /// What the hardware last answered of whether it could keep a key, for
     /// the software-backed key kept as it was asked.
     hardware_found: StdMutex<Option<HardwareFinding>>,
@@ -153,7 +154,9 @@ impl IdentityAdmin {
             relays,
             data_dir,
             run,
+            review_key: *blake3::hash(uuid::Uuid::new_v4().as_bytes()).as_bytes(),
             standing: watch::Sender::new(IdentityStanding {
+                review: None,
                 backing: protocol::IdentityBacking::None,
                 allow_software: None,
                 release_build: false,
@@ -576,28 +579,85 @@ impl IdentityAdmin {
         strategy: Option<StrategyControl>,
         software_store: Option<SoftwareStoreControl>,
     ) -> Result<IdentityRotateAnswer> {
+        self.rotate_reviewed(None, strategy, software_store).await
+    }
+
+    pub(crate) async fn rotate_reviewed(
+        &self,
+        review: Option<[u8; 32]>,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+    ) -> Result<IdentityRotateAnswer> {
         let inner = &self.0;
         let changing = inner.changing.lock().await;
+        self.refresh();
+        let before = inner.standing.borrow().clone();
+        let usable = matches!(
+            before.record,
+            Some(LocalIdentityRecordState::Present { .. })
+        );
+        if review.is_some() {
+            anyhow::ensure!(
+                before.review == review
+                    && (matches!(
+                        before.record,
+                        Some(LocalIdentityRecordState::Unusable { .. })
+                    ) || (usable && before.upgrade_offer.is_some())),
+                "Identity or access changed. Review the replacement again."
+            );
+        }
         let replacement = inner
             .identity
             .make_replacement_with(strategy, software_store)
             .await?;
         let warning = replacement.warning().map(str::to_owned);
+        let live_rotation = usable
+            && inner.run.settings.is_some()
+            && inner.identity.can_authenticate_existing().await;
+        if review.is_some() && usable && !live_rotation {
+            inner.identity.discard(replacement).await;
+            self.refresh();
+            anyhow::bail!(
+                "The old identity could not be verified. Restore access and review again."
+            );
+        }
         let mut pause = inner.serving.pause_for_identity().await;
-        let (remote_withdrawals_attempted, relay_forgets_attempted, _withdrawing) =
-            if inner.run.settings.is_some() {
-                let budget = inner.run.forget_budget;
-                let ((count, guard), logins) = tokio::join!(
-                    inner
-                        .serving
-                        .redeemer()
-                        .ask_every_remote_to_withdraw(budget),
-                    inner.relays.ask_every_relay_to_forget(budget),
+        self.refresh();
+        if review.is_some()
+            && (inner.standing.borrow().review != review
+                || before.upgrade_offer.as_ref().is_some_and(|offer| {
+                    offer.best_available != identity_kind_to_protocol(replacement.kind())
+                }))
+        {
+            inner.identity.discard(replacement).await;
+            self.resume(pause).await;
+            anyhow::bail!("Identity, protection or access changed. Review the replacement again.");
+        }
+        let (remote_withdrawals_attempted, relay_forgets_attempted, _withdrawing) = if live_rotation
+        {
+            let budget = inner.run.forget_budget.min(FORGET_BUDGET);
+            let ((count, guard), logins) = tokio::join!(
+                inner
+                    .serving
+                    .redeemer()
+                    .ask_every_remote_to_withdraw(budget),
+                inner.relays.ask_every_relay_to_forget(budget),
+            );
+            (count, logins, Some(guard))
+        } else {
+            (0, 0, None)
+        };
+        // The network wait allowed independent relay and remote edits to land.
+        if review.is_some() {
+            self.refresh();
+            if inner.standing.borrow().review != review {
+                inner.identity.discard(replacement).await;
+                self.resume(pause).await;
+                anyhow::bail!(
+                    "Access changed during cleanup. Check the other machines and relays before reviewing again."
                 );
-                (count, logins, Some(guard))
-            } else {
-                (0, 0, None)
-            };
+            }
+        }
         let ended = match self.end_everything(&mut pause).await {
             Ok(ended) => ended,
             Err(failed) => {
@@ -972,9 +1032,13 @@ impl IdentityAdmin {
                 fingerprint: None,
                 message: UNKNOWN_IDENTITY_MESSAGE.to_owned(),
             },
-            Err(MarkerReadError::Corrupt { detail } | MarkerReadError::Io { detail }) => {
-                LocalIdentityRecordState::Unreadable { detail }
-            }
+            Err(MarkerReadError::Corrupt { detail }) => LocalIdentityRecordState::Unusable {
+                storage: None,
+                algorithm: None,
+                fingerprint: None,
+                detail,
+            },
+            Err(MarkerReadError::Io { detail }) => LocalIdentityRecordState::Unreadable { detail },
             Ok(None) => {
                 if let Some(detail) = runtime_failure {
                     return LocalIdentityRecordState::Unusable {
@@ -985,8 +1049,11 @@ impl IdentityAdmin {
                     };
                 }
                 if self.blast_radius() != IdentityBlastRadius::default() {
-                    return LocalIdentityRecordState::Unreadable {
-                        detail: "This machine still has pairings or relay logins. Restore the missing identity before continuing.".into(),
+                    return LocalIdentityRecordState::Unusable {
+                        storage: None,
+                        algorithm: None,
+                        fingerprint: None,
+                        detail: "The identity is missing but pairings or relay logins remain. Restore the identity or review replacement.".into(),
                     };
                 }
                 LocalIdentityRecordState::Absent
@@ -1051,9 +1118,38 @@ impl IdentityAdmin {
         })
     }
 
-    /// Tells the Server's Clients how the identity stands, where that
-    /// changed: worked out and told under one lock, so a reading made before
-    /// another is never told after it.
+    /// A run-local digest keeps login material and private records off the wire.
+    fn review(
+        &self,
+        record: &LocalIdentityRecordState,
+        offer: &Option<IdentityUpgradeOffer>,
+    ) -> Result<[u8; 32]> {
+        let mut digest = blake3::Hasher::new_keyed(&self.0.review_key);
+        digest.update(&serde_json::to_vec(&(
+            record,
+            offer.as_ref().map(|o| o.best_available),
+            self.blast_radius(),
+        ))?);
+        for file in [
+            IDENTITY_MARKER_FILE,
+            "peers.json",
+            "remotes.json",
+            crate::pairing::relay::RELAYS_FILE,
+        ] {
+            match std::fs::read(self.0.data_dir.join(file)) {
+                Ok(bytes) => {
+                    digest.update(&[1]);
+                    digest.update(blake3::hash(&bytes).as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    digest.update(&[0]);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(*digest.finalize().as_bytes())
+    }
+
     fn refresh(&self) {
         let inner = &self.0;
         let _telling = inner
@@ -1107,6 +1203,7 @@ impl IdentityAdmin {
             })
         });
         let standing = IdentityStanding {
+            review: self.review(&record, &upgrade_offer).ok(),
             backing,
             allow_software,
             release_build: inner.run.release_build,
@@ -1584,6 +1681,44 @@ mod tests {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         (listener, address)
+    }
+
+    #[tokio::test]
+    async fn missing_identity_with_trust_requires_a_fresh_review_even_at_equal_counts() {
+        let fixture = Fixture::new();
+        let (_remote, way) = hanging();
+        fixture.pair(way, "https://relay.example.com");
+        let admin = fixture.admin(true, false);
+        admin.refresh();
+        let initial = admin.standing().borrow().clone();
+        assert!(matches!(
+            initial.record,
+            Some(LocalIdentityRecordState::Unusable { .. })
+        ));
+        let review = initial.review.unwrap();
+        let mut peers = fixture.read("peers.json");
+        peers[0]["id"] = json!("changed");
+        fixture.write("peers.json", &peers);
+        assert!(
+            admin
+                .rotate_reviewed(Some(review), None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(initial.blast_radius, admin.blast_radius());
+        assert_eq!(fixture.read("peers.json"), peers);
+        let fresh = admin.standing().borrow().review.unwrap();
+        assert_ne!(fresh, review);
+        let recovered = admin
+            .rotate_reviewed(Some(fresh), None, None)
+            .await
+            .unwrap();
+        assert_eq!(recovered.cleared.remote_withdrawals_attempted, 0);
+        assert_eq!(recovered.cleared.relay_forgets_attempted, 0);
+        assert_eq!(
+            recovered.status.blast_radius,
+            IdentityBlastRadius::default()
+        );
     }
 
     /// Replacing the identity while the Server runs puts a new key, made and
@@ -2360,12 +2495,22 @@ mod tests {
             other => panic!("expected software Present, got {other:?}"),
         }
 
-        // Unreadable marker: distinguished from absent.
-        fs::write(fixture.path().join(IDENTITY_MARKER_FILE), b"{corrupt json").unwrap();
+        // An uncertain read cannot authorize replacement.
+        let path = fixture.path().join(IDENTITY_MARKER_FILE);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            admin.status(false).await.unwrap().record,
+            Some(LocalIdentityRecordState::Unreadable { .. })
+        ));
+        fs::remove_dir(&path).unwrap();
+
+        // Confirmed corruption requires explicit replacement.
+        fs::write(path, b"{corrupt json").unwrap();
         let unreadable = admin.status(false).await.unwrap();
         assert!(matches!(
             unreadable.record,
-            Some(LocalIdentityRecordState::Unreadable { .. })
+            Some(LocalIdentityRecordState::Unusable { .. })
         ));
 
         // Unsupported future marker: exact unknown identity message.

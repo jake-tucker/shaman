@@ -397,6 +397,7 @@ pub async fn receive_onboarded(client: &mut ManagedClient) -> bool {
 /// fixture standing in for a Server tells its Clients on every connect.
 pub fn no_identity_key_yet() -> shaman::protocol::IdentityStanding {
     shaman::protocol::IdentityStanding {
+        review: Some([1; 32]),
         backing: shaman::protocol::IdentityBacking::None,
         allow_software: None,
         release_build: false,

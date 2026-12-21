@@ -10,7 +10,7 @@
 
 use rune::{Cursor, El, TextStyle, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
-use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::identity_copy::{CHANGED_REVIEW, replacement_target, reviewed_protection};
 use shaman_client_model::identity_step::*;
 use shaman_client_model::{
     identity_copy::{
@@ -22,8 +22,8 @@ use shaman_client_model::{
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{IdentityNoticeDismissal, SettingMutation};
 
-use super::MAIN_TAB_INDEX;
 use super::confirmation::Confirmation;
+use super::{MAIN_TAB_INDEX, SemanticCommandId};
 use crate::run::Ask;
 use crate::run::own::{OwnRequest, ProviderFailure};
 use crate::theme;
@@ -62,35 +62,40 @@ pub(crate) struct IdentityView {
     notice: Option<String>,
     /// Active voluntary upgrade confirmation dialog, when open.
     confirm: Option<UpgradeDialog>,
-    next_request_id: u64,
 }
 
 #[derive(Clone, Debug)]
 struct UpgradeDialog {
     target_label: String,
-    upgrading: Option<u64>,
     failure: Option<String>,
 }
 
 impl IdentityView {
+    pub(crate) fn invalidate_review(&mut self) {
+        self.confirm = None;
+        self.copied = false;
+    }
     pub(super) fn clear(&mut self) {
-        *self = Self {
-            next_request_id: self.next_request_id,
-            ..Self::default()
-        };
+        *self = Self::default();
     }
 
     pub(super) fn has_confirm(&self) -> bool {
         self.confirm.is_some()
     }
-
-    fn take_request_id(&mut self) -> u64 {
-        self.next_request_id += 1;
-        self.next_request_id
-    }
 }
 
 impl Window {
+    fn identity_command(&mut self, command: SemanticCommandId, tx: &mut Tx) {
+        match command {
+            SemanticCommandId::ServeMoveToHardware => self.open_identity_upgrade_confirmation(tx),
+            SemanticCommandId::ServeDismissIdentityNotice => self.dismiss_identity_upgrade_offer(),
+            SemanticCommandId::ServeCopyFingerprint => self.copy_local_identity_fingerprint(tx),
+            SemanticCommandId::IdentityModalChoose => self.confirm_identity_upgrade(),
+            SemanticCommandId::IdentityModalCancel => self.cancel_identity_upgrade(tx),
+            _ => {}
+        }
+    }
+
     /// Copies the complete local identity fingerprint to the clipboard.
     pub(crate) fn copy_local_identity_fingerprint(&mut self, tx: &mut Tx) {
         let Some(standing) = self.model.identity_standing() else {
@@ -109,17 +114,12 @@ impl Window {
         if !self.model.access_reading().ready {
             return;
         }
-        let Some(target_label) = self
-            .model
-            .identity_standing()
-            .and_then(|standing| standing.upgrade_offer.as_ref())
-            .map(|offer| offer.target_label.clone())
-        else {
+        let Some(target_label) = self.model.identity_standing().and_then(replacement_target) else {
             return;
         };
+        self.model.review_identity_replacement();
         self.settings.identity.confirm = Some(UpgradeDialog {
             target_label,
-            upgrading: None,
             failure: None,
         });
         tx.focus_when_shown(DIALOG_CANCEL_KEY, false);
@@ -150,7 +150,7 @@ impl Window {
             .settings
             .identity
             .confirm
-            .take_if(|dialog| dialog.upgrading.is_none())
+            .take_if(|_| !self.model.replacement_pending())
             .is_some()
         {
             tx.focus_when_shown(UPGRADE_BUTTON_KEY, false);
@@ -162,25 +162,31 @@ impl Window {
         if !self.model.access_reading().ready {
             return;
         }
-        let request_id = self.settings.identity.take_request_id();
+
         let Some(dialog) = self
             .settings
             .identity
             .confirm
             .as_mut()
-            .filter(|dialog| dialog.upgrading.is_none())
+            .filter(|_| !self.model.replacement_pending())
         else {
             return;
         };
-        dialog.upgrading = Some(request_id);
+        let Some((request_id, review)) = self.model.begin_identity_replacement() else {
+            dialog.failure = Some(CHANGED_REVIEW.into());
+            return;
+        };
+
         dialog.failure = None;
-        self.reply(vec![Ask::Own(OwnRequest::RotateIdentity { request_id })]);
+        self.reply(vec![Ask::Own(OwnRequest::RotateIdentity {
+            request_id,
+            review,
+        })]);
     }
 
     /// Handles the Server's response to [`OwnRequest::RotateIdentity`].
     ///
-    /// On failure, keeps the dialog open with the failure text so the user knows
-    /// the existing identity and relationships remain intact.
+    /// A lost reply cannot establish how far replacement progressed.
     pub(crate) fn land_identity_rotated(
         &mut self,
         request_id: u64,
@@ -190,10 +196,10 @@ impl Window {
         let Some(dialog) = self.settings.identity.confirm.as_mut() else {
             return;
         };
-        if dialog.upgrading != Some(request_id) {
+        if !self.model.finish_identity_replacement(request_id) {
             return;
         }
-        dialog.upgrading = None;
+
         match result {
             Ok(()) => {
                 self.settings.identity.confirm = None;
@@ -202,7 +208,7 @@ impl Window {
             }
             Err(failure) => {
                 dialog.failure = Some(format!(
-                    "{} Existing identity and pairings were left unchanged.",
+                    "{} Check the current identity and access before trying again.",
                     failure.message
                 ));
             }
@@ -228,6 +234,9 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     };
 
     let mut card = col()
+        .key("identity-status-card")
+        .role("group")
+        .label(HEADING)
         .w_full()
         .min_w(0.0)
         .padding(12.0)
@@ -298,7 +307,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press(|window: &mut Window, tx: &mut Tx| {
-                window.copy_local_identity_fingerprint(tx);
+                window.identity_command(SemanticCommandId::ServeCopyFingerprint, tx);
             })
             .build(kit)
             .key(COPY_FINGERPRINT_KEY)
@@ -333,6 +342,19 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
         card = card.child(fp_block);
     }
 
+    if shown.state == LocalIdentityDisplayState::Unusable {
+        card = card.child(
+            Button::new("Replace identity…")
+                .disabled(!window.model.access_reading().ready || standing.review.is_none())
+                .variant(ButtonVariant::Outline)
+                .on_press(|window: &mut Window, tx: &mut Tx| {
+                    window.identity_command(SemanticCommandId::ServeMoveToHardware, tx)
+                })
+                .build(kit)
+                .key(UPGRADE_BUTTON_KEY)
+                .tab_index(MAIN_TAB_INDEX),
+        );
+    }
     // Voluntary strongest-upgrade offer alongside the local identity.
     if let Some(offer) = &standing.upgrade_offer
         && standing.release_build
@@ -343,7 +365,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(|window: &mut Window, tx: &mut Tx| {
-                    window.open_identity_upgrade_confirmation(tx);
+                    window.identity_command(SemanticCommandId::ServeMoveToHardware, tx);
                 })
                 .build(kit)
                 .key(UPGRADE_BUTTON_KEY)
@@ -356,7 +378,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(|window: &mut Window, _tx: &mut Tx| {
-                        window.dismiss_identity_upgrade_offer();
+                        window.identity_command(SemanticCommandId::ServeDismissIdentityNotice, _tx);
                     })
                     .build(kit)
                     .key(DISMISS_UPGRADE_KEY)
@@ -416,29 +438,47 @@ pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>)
         .unwrap_or_default();
     let ending = format!("This will end {}.", blast_radius_summary(radius));
     let effects = col()
+        .key("identity-review-effects")
+        .role("group")
+        .label("Replacement effects")
+        .child(
+            text(
+                window
+                    .model
+                    .identity_standing()
+                    .map(reviewed_protection)
+                    .unwrap_or_default(),
+            )
+            .key("identity-review-current")
+            .font(kit.ty.small)
+            .wrap(),
+        )
         .w_full()
         .gap(6.0)
         .child(
             text(ending)
+                .key("identity-review-ending")
                 .font(kit.ty.small_medium)
                 .color(c.text_base)
                 .wrap(),
         )
         .child(
             text(REPLACEMENT_COST_EXPLANATION)
+                .key("identity-review-replacement-cost-explanation")
                 .font(kit.ty.small)
                 .color(c.text_muted)
                 .wrap(),
         )
         .child(
             text(LINGERING_AUTHORITY_WARNING)
+                .key("identity-review-lingering-authority-warning")
                 .font(kit.ty.small)
                 .color(c.text_muted)
                 .wrap(),
         );
     Confirmation {
         key: DIALOG_KEY,
-        label: "Upgrade identity".to_owned(),
+        label: "Replace identity".to_owned(),
         header: None,
         question: format!(
             "Replace this machine's identity with one {}?",
@@ -446,10 +486,10 @@ pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>)
         ),
         effects,
         failure: dialog.failure.clone(),
-        confirm: "Upgrade identity",
-        running: dialog.upgrading.map(|_| "Upgrading…"),
-        on_confirm: |w, _| w.confirm_identity_upgrade(),
-        on_cancel: Window::cancel_identity_upgrade,
+        confirm: "Replace identity",
+        running: window.model.replacement_pending().then_some("Replacing…"),
+        on_confirm: |w, tx| w.identity_command(SemanticCommandId::IdentityModalChoose, tx),
+        on_cancel: |w, tx| w.identity_command(SemanticCommandId::IdentityModalCancel, tx),
     }
     .draw(window, kit, layer);
 }
@@ -793,6 +833,7 @@ mod tests {
         upgrade_offer: Option<IdentityUpgradeOffer>,
     ) -> IdentityStanding {
         IdentityStanding {
+            review: Some([1; 32]),
             backing: IdentityBacking::None,
             allow_software: None,
             release_build: true,
@@ -825,6 +866,23 @@ mod tests {
         settled(&mut opened.rt);
         let _ = asked(&mut replies);
         (opened, replies)
+    }
+
+    #[test]
+    fn recovery_scene_reviews_lost_work_and_retires_a_stale_confirmation() {
+        let mut opened = opened();
+        let rt = &mut opened.rt;
+        crate::testing::pose(rt, "settings-identity-recovery");
+        settled(rt);
+        assert!(find(rt, DIALOG_KEY).is_some());
+        let cost = text_of(rt, "identity-review-replacement-cost-explanation");
+        assert!(cost.contains("Peer-owned work") && cost.contains("terminal"));
+        assert!(text_of(rt, "identity-review-current").contains(&"abcd".repeat(16)));
+        let mut changed = rt.state.model.identity_standing().unwrap().clone();
+        changed.review = Some([7; 32]);
+        land(rt, server(ManagedEvent::IdentityStanding(changed)));
+        settled(rt);
+        assert!(find(rt, DIALOG_KEY).is_none());
     }
 
     fn fresh_identity() -> (Opened, Replies) {
@@ -1363,7 +1421,7 @@ mod tests {
         let request_id = asks
             .iter()
             .find_map(|ask| match ask {
-                Ask::Own(OwnRequest::RotateIdentity { request_id }) => Some(*request_id),
+                Ask::Own(OwnRequest::RotateIdentity { request_id, .. }) => Some(*request_id),
                 _ => None,
             })
             .expect("asked server to rotate identity");
@@ -1381,7 +1439,7 @@ mod tests {
         settled(&mut opened.rt);
         let err = text_of(&opened.rt, DIALOG_ERROR_KEY);
         assert!(err.contains("Secure Enclave busy."), "{err}");
-        assert!(err.contains("left unchanged"), "{err}");
+        assert!(err.contains("Check the current identity"), "{err}");
         assert_eq!(text_of(&opened.rt, FINGERPRINT_KEY), full_fp);
     }
 }

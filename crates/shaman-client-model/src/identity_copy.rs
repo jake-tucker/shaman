@@ -23,7 +23,37 @@ pub const NO_IDENTITY_CREATED_YET: &str = "No identity created yet";
 /// replacement or upgrade (ADR-0116, #1116, #1123).
 pub const REPLACEMENT_COST_EXPLANATION: &str = "Replacing this machine's identity ends existing \
      pairings and relay logins; you will need to pair devices and log in to relays again. \
-     Configured relay addresses and serve-through settings are kept, and local sessions carry on.";
+     Peer-owned work is removed. Local sessions, settings, relay addresses, pins and serving preferences are kept. Restore pairings in the terminal.";
+
+pub const CHANGED_REVIEW: &str = "Identity or access changed. Close and review again.";
+
+pub fn replacement_target(standing: &IdentityStanding) -> Option<String> {
+    if matches!(
+        standing.record,
+        Some(LocalIdentityRecordState::Unusable { .. })
+    ) {
+        return Some(
+            if standing.release_build {
+                "using the strongest available hardware protection"
+            } else {
+                "in an owner-only software file"
+            }
+            .into(),
+        );
+    }
+    standing
+        .upgrade_offer
+        .as_ref()
+        .map(|o| o.target_label.clone())
+}
+
+pub fn reviewed_protection(standing: &IdentityStanding) -> String {
+    let shown = describe_local_standing(standing);
+    match shown.fingerprint {
+        Some(fp) => format!("{} · {fp}", shown.summary),
+        None => shown.summary,
+    }
+}
 
 /// Plain-English warning surfaced for compromised users whenever an identity is
 /// replaced, recovered, or reset (ADR-0116, #1116).

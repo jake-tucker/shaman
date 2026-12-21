@@ -33,6 +33,7 @@ pub enum OwnRequest {
     },
     /// `POST /v1/server/identity/rotate`: replaces this machine's identity with a stronger one.
     RotateIdentity {
+        review: [u8; 32],
         request_id: u64,
     },
     /// `GET /v1/pairing/remotes/{remote}/probe`: explicit, user-triggered,
@@ -303,12 +304,11 @@ pub(crate) fn carry_out(
                 let result = general.mark_onboarded().await.map_err(failure);
                 let _ = other.send(OwnAnswer::MarkedOnboarded { request_id, result });
             }
-            OwnRequest::RotateIdentity { request_id } => {
-                let result = administration
-                    .rotate_identity()
-                    .await
-                    .map(drop)
-                    .map_err(failure);
+            OwnRequest::RotateIdentity { request_id, review } => {
+                let result =
+                    shaman_client_runtime::access::replace_identity(&administration, Some(review))
+                        .await
+                        .map_err(failure);
                 let _ = answers.send(OwnAnswer::IdentityRotated { request_id, result });
             }
             OwnRequest::CheckRemoteConnectivity { request_id, remote } => {

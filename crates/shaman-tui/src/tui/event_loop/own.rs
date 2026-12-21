@@ -581,7 +581,11 @@ impl TuiClient {
                     relays(),
                 );
             }
-            ApplicationTransition::ActOnIdentity { request, act } => {
+            ApplicationTransition::ActOnIdentity {
+                request,
+                act,
+                review,
+            } => {
                 let commands = context.access_commands();
                 let answers = Answers::access(context, TuiAnswer::Identity);
                 tokio::spawn(async move {
@@ -590,9 +594,9 @@ impl TuiClient {
                             .allow_identity_software(false, tier)
                             .await
                             .map(drop),
-                        crate::tui::IdentityAct::Reset => commands.reset_identity().await.map(drop),
-                        crate::tui::IdentityAct::MoveToHardware => {
-                            commands.rotate_identity().await.map(drop)
+                        crate::tui::IdentityAct::Replace
+                        | crate::tui::IdentityAct::MoveToHardware => {
+                            shaman_client_runtime::access::replace_identity(&commands, review).await
                         }
                     }
                     .map_err(|error| identity_refusal_said(&error));

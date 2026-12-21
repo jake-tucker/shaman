@@ -964,6 +964,9 @@ impl Window {
                 .peers
                 .retain_paired(self.model.peers(), self.model.remotes().listed());
         }
+        if identity_told && self.model.reviewed_identity().is_none() {
+            self.settings.identity.invalidate_review();
+        }
         if identity_told
             && self.model.identity_step.is_open()
             && let Some(notice) = self

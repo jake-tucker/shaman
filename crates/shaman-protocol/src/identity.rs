@@ -318,6 +318,9 @@ pub struct IdentityUpgradeOffer {
 /// event stream.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IdentityStanding {
+    /// Opaque local review of the saved identity and trust records.
+    #[serde(default)]
+    pub review: Option<[u8; 32]>,
     pub backing: IdentityBacking,
     /// The software this machine's user allows a new key to be kept in.
     #[serde(default)]
@@ -533,6 +536,9 @@ impl std::str::FromStr for IdentityStrategyChoice {
 /// Local administration only — outside the held Pairing wire.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IdentityRotateRequest {
+    /// Opaque local review of the saved identity and trust records.
+    #[serde(default)]
+    pub review: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<IdentityStrategyChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

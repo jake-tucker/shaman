@@ -1631,6 +1631,7 @@ pub(crate) const SCENES: &[Scene] = &[
         let _ = w.apply(ClientEvent::Lifecycle {
             event: Box::new(shaman_client_model::events::ManagedEvent::IdentityStanding(
                 shaman_protocol::IdentityStanding {
+                    review: Some([1; 32]),
                     backing: shaman_protocol::IdentityBacking::Software {
                         tier: shaman_protocol::SoftwareFallbackTier::System,
                         fingerprint: "sha256:soft".to_owned(),
@@ -2074,6 +2075,31 @@ pub(crate) const SCENES: &[Scene] = &[
             }),
             false,
         )
+    }),
+    ("settings-identity-recovery", |w| {
+        pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
+        use shaman_client_model::events::ManagedEvent;
+        fixtures::peers(w, vec![]);
+        fixtures::remotes(w, vec![]);
+        let ManagedEvent::IdentityStanding(mut standing) = fixtures::identity_standing() else {
+            unreachable!()
+        };
+        standing.record = Some(shaman_protocol::LocalIdentityRecordState::Unusable {
+            storage: Some("In the login keychain".into()),
+            algorithm: Some("ML-DSA-87".into()),
+            fingerprint: Some("abcd".repeat(16)),
+            detail: "The signing key was permanently lost.".into(),
+        });
+        standing.blast_radius = shaman_protocol::IdentityBlastRadius {
+            peers: 2,
+            remotes: 1,
+            relay_logins: 1,
+        };
+        let _ = w.apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::IdentityStanding(standing)),
+            moment: std::time::Instant::now(),
+        });
+        w.open_identity_upgrade_confirmation(&mut rune::Tx::default());
     }),
     ("settings-identity-setup", |w| {
         use shaman_client_model::identity_step::{IdentityUse, RequestingOverlay};

@@ -300,6 +300,12 @@ pub(super) enum RelayLoginAct {
 }
 
 impl RelayOverlay {
+    pub(super) fn invalidate_identity(&mut self) {
+        *self = Self {
+            last_request: self.last_request,
+            ..Self::default()
+        };
+    }
     /// Opens the list, answering the listing it asks for.
     pub(super) fn open(&mut self) -> RelayRequest {
         self.state = RelayOverlayState::Loading;

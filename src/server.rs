@@ -8350,6 +8350,7 @@ mod tests {
         let (onboarded, _) = watch::channel(true);
         let updates = watch::channel(updates::dev_build_snapshot()).0;
         let (standing, _) = watch::channel(crate::protocol::IdentityStanding {
+            review: Some([1; 32]),
             backing: crate::protocol::IdentityBacking::None,
             allow_software: None,
             release_build: false,
@@ -8516,6 +8517,7 @@ mod tests {
         let (offers, _) = watch::channel(crate::protocol::PairBackOffers::default());
         let (onboarded, _) = watch::channel(true);
         let (identity, _) = watch::channel(crate::protocol::IdentityStanding {
+            review: Some([1; 32]),
             backing: crate::protocol::IdentityBacking::None,
             allow_software: None,
             release_build: false,

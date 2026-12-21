@@ -1110,6 +1110,16 @@ impl ServePickerLayout {
 }
 
 impl ServeOverlay {
+    pub(super) fn invalidate_identity(&mut self) {
+        let reopen = self.is_open();
+        *self = Self {
+            last_request: self.last_request,
+            ..Self::default()
+        };
+        if reopen {
+            self.open();
+        }
+    }
     /// Opens the view of the Peers, which asks nothing of the Server.
     pub(super) fn open(&mut self) {
         self.forget_frame();

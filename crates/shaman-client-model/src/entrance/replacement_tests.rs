@@ -1090,6 +1090,7 @@ fn the_own_servers_identity_standing_is_held_as_last_told() {
     let mut model = model();
     assert_eq!(model.identity_standing(), None);
     let standing = shaman_protocol::IdentityStanding {
+        review: Some([1; 32]),
         backing: shaman_protocol::IdentityBacking::Software {
             tier: shaman_protocol::SoftwareFallbackTier::File,
             fingerprint: "sha256:aa".to_owned(),
@@ -1119,6 +1120,7 @@ fn the_own_servers_identity_standing_is_held_as_last_told() {
     assert_eq!(model.identity_standing(), Some(&standing));
 
     let reset = shaman_protocol::IdentityStanding {
+        review: Some([1; 32]),
         backing: shaman_protocol::IdentityBacking::None,
         blast_radius: shaman_protocol::IdentityBlastRadius::default(),
         ..standing

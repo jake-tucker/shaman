@@ -751,6 +751,7 @@ mod tests {
             blast_radius: None,
         });
         shaman_protocol::IdentityStanding {
+            review: Some([1; 32]),
             backing,
             allow_software: None,
             release_build: true,

@@ -12,6 +12,25 @@ pub async fn prepare_serving(
     local.prepare_reviewed_serving(review).await
 }
 
+/// A missing or superseded review can never become an unguarded CLI rotation.
+pub async fn replace_identity(
+    local: &Administration,
+    review: Option<[u8; 32]>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        review.is_some(),
+        "{}",
+        shaman_client_model::identity_copy::CHANGED_REVIEW
+    );
+    local
+        .rotate_identity_with(shaman_protocol::IdentityRotateRequest {
+            review,
+            ..Default::default()
+        })
+        .await
+        .map(drop)
+}
+
 /// An unanswered submission is reconciled by its original ID, never submitted again.
 pub async fn edit_remote(
     local: &Administration,

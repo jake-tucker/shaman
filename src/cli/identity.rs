@@ -764,6 +764,7 @@ async fn rotate(
         Reached::Online(administration) => {
             administration
                 .rotate_identity_with(IdentityRotateRequest {
+                    review: None,
                     strategy: strategy.map(Into::into),
                     software_store: software_store.map(software_store_to_protocol),
                 })

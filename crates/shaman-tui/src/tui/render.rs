@@ -2752,6 +2752,13 @@ fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line
             {
                 summary_line.push_str(" · n create identity");
             }
+            if matches!(
+                record,
+                crate::protocol::LocalIdentityRecordState::Unusable { .. }
+            ) && keys.move_to_hardware
+            {
+                summary_line.push_str(" · h replace identity");
+            }
             if let Some(detail) = &shown.detail {
                 summary_line.push_str(&format!(" ({detail})"));
             }

@@ -1553,6 +1553,7 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
     deliver(ManagedEvent::Remotes(vec![remote.clone()]));
     deliver(ManagedEvent::IdentityStanding(
         shaman_protocol::IdentityStanding {
+            review: Some([1; 32]),
             backing: shaman_protocol::IdentityBacking::None,
             allow_software: None,
             release_build: false,

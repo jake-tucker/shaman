@@ -191,6 +191,9 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
+    pub(crate) fn kind(&self) -> IdentityKind {
+        self.verified.kind()
+    }
     /// Optional warning emitted when an explicit `--identity` override chose a
     /// weaker strategy or software-only storage.
     pub(crate) fn warning(&self) -> Option<&str> {
@@ -308,6 +311,16 @@ impl IdentityKey {
         let _turn = self.0.turn.lock().await;
         self.off_workers("get server identity key", |kept| kept.load_or_create())
             .await?
+    }
+
+    /// Cleanup must never trigger first use when old custody has disappeared.
+    pub(crate) async fn can_authenticate_existing(&self) -> bool {
+        let _turn = self.0.turn.lock().await;
+        self.off_workers("verify existing identity", |kept| {
+            kept.custody.load().is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn off_workers<T: Send + 'static>(

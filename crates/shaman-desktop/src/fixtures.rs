@@ -810,6 +810,7 @@ pub(crate) fn remotes(window: &mut Window, remotes: Vec<shaman_protocol::Remote>
 /// Last event of the ordered access snapshot.
 pub(crate) fn identity_standing() -> ManagedEvent {
     ManagedEvent::IdentityStanding(shaman_protocol::IdentityStanding {
+        review: Some([1; 32]),
         backing: shaman_protocol::IdentityBacking::None,
         allow_software: None,
         release_build: false,
