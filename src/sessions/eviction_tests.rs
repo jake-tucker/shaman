@@ -1283,8 +1283,9 @@ async fn the_tree_a_prompt_is_of_stays_until_the_act_asked_under_it_is_done() {
     writer.shutdown().await.unwrap();
 }
 
-/// Update broadcast channels are allocated only while a subscriber listens, so
-/// deferred and unwatched sessions do not keep a 256-slot ring buffer pinned.
+/// Update broadcast channels are allocated on first subscription and released
+/// at the next send or eviction sweep after the last subscriber leaves, so
+/// deferred and unwatched sessions do not keep a ring buffer pinned.
 #[tokio::test]
 async fn session_update_channel_is_allocated_lazily_and_released_when_unsubscribed() {
     let data_dir = tempfile::tempdir().unwrap();
@@ -1325,14 +1326,39 @@ async fn session_update_channel_is_allocated_lazily_and_released_when_unsubscrib
         "a commit with no subscribers drops the idle channel"
     );
 
-    // Re-subscribing allocates a fresh channel; dropping it and running
-    // eviction releases it even when no further commits land.
-    let mut second_feed = store.subscribe(root_id).expect("re-subscribe works");
+    // Even when a session stays held and is not evicted, an eviction sweep
+    // still releases its unsubscribed update channel.
+    let held = store.hydrate(root_id).await.unwrap();
+    let second_feed = store.subscribe(root_id).expect("re-subscribe works");
+    assert!(store.has_allocated_update_channel(root_id));
+    drop(second_feed);
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        [],
+        "in-use guard keeps the tree from being evicted"
+    );
+    assert!(
+        !store.has_allocated_update_channel(root_id),
+        "the eviction sweep releases unsubscribed channels even on held sessions"
+    );
+    drop(held);
+
+    // Evicting and re-hydrating leaves no channel allocated until re-subscribed,
+    // and re-subscribing delivers subsequent updates as before.
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        [root_id]
+    );
+    let rehydrated = store.hydrate(root_id).await.unwrap();
+    assert!(!store.has_allocated_update_channel(root_id));
+    let mut third_feed = store
+        .subscribe(root_id)
+        .expect("re-subscribe after rehydration works");
     assert!(store.has_allocated_update_channel(root_id));
     store
         .set_title(root_id, "Third title")
         .expect("rename reaches re-subscribed reader");
-    let update = second_feed
+    let update = third_feed
         .updates
         .try_recv()
         .expect("re-subscribed reader receives update");
@@ -1340,19 +1366,14 @@ async fn session_update_channel_is_allocated_lazily_and_released_when_unsubscrib
         update.changes.as_slice(),
         [SessionChange::TitleChanged { title, .. }] if title == "Third title"
     ));
-    drop(second_feed);
-    assert_eq!(
-        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
-        [root_id]
-    );
-    assert!(
-        !store.has_allocated_update_channel(root_id),
-        "evicting an idle tree releases its unsubscribed update channel"
-    );
+    drop(third_feed);
+    drop(rehydrated);
     writer.shutdown().await.unwrap();
 
     // Restored deferred sessions allocate no update channels at startup either.
     let (_repository, writer, restarted) = store_over(repository).await;
+    assert!(restarted.has_session(root_id));
+    assert!(restarted.has_session(child_id));
     assert!(!restarted.has_allocated_update_channel(root_id));
     assert!(!restarted.has_allocated_update_channel(child_id));
     writer.shutdown().await.unwrap();

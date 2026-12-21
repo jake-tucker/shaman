@@ -416,9 +416,10 @@ enum HeldContextBreakdown {
     Absent,
 }
 
-/// A session's subscriber broadcast channel, allocated only while at least one
-/// subscriber listens so deferred or unwatched sessions do not pin a 256-slot
-/// ring buffer in memory.
+/// A session's subscriber broadcast channel, allocated on first subscription
+/// and released at the next send or eviction sweep after the last subscriber
+/// leaves, so deferred or unwatched sessions do not keep a
+/// [`SESSION_UPDATE_CAPACITY`]-slot ring buffer pinned in memory.
 #[derive(Default)]
 struct SessionUpdates {
     channel: Option<broadcast::Sender<SessionUpdate>>,
@@ -442,12 +443,9 @@ impl SessionUpdates {
     }
 
     fn send_with(&mut self, build: impl FnOnce() -> SessionUpdate) {
+        self.drop_if_unsubscribed();
         if let Some(channel) = &self.channel {
-            if channel.receiver_count() > 0 {
-                let _ = channel.send(build());
-            } else {
-                self.channel = None;
-            }
+            let _ = channel.send(build());
         }
     }
 
