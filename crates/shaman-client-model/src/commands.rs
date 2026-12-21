@@ -510,6 +510,8 @@ pub enum SemanticCommandId {
     ServeRelayAdd,
     /// Opens the inline invite-only hostname prompt in `/serve`.
     ServeAddHostname,
+    ServeEditAddress,
+    ServeShareHostname,
     /// Opens the inline manual IP endpoint prompt in `/serve`.
     ServeAddManualIp,
     /// Inserts typed or pasted text into the `/serve` direct extra prompt.
@@ -1238,6 +1240,8 @@ impl SemanticCommandId {
             Self::ServeRelayLogin => "serve.relay.login",
             Self::ServeRelayServeThrough => "serve.relay.serve-through",
             Self::ServeRelayAdd => "serve.relay.add",
+            Self::ServeEditAddress => "serve.direct.edit",
+            Self::ServeShareHostname => "serve.direct.share-hostname",
             Self::ServeAddHostname => "serve.direct.add-hostname",
             Self::ServeAddManualIp => "serve.direct.add-manual-ip",
             Self::ServeDirectExtraInsert => "serve.direct.extra.insert",

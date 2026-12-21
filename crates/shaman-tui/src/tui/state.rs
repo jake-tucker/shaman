@@ -12940,6 +12940,14 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
+            command @ (SemanticCommandId::ServeEditAddress
+            | SemanticCommandId::ServeShareHostname) => {
+                self.state.with_serve_ways(|overlay, ways| {
+                    overlay
+                        .edit_direct_extra(ways, command == SemanticCommandId::ServeShareHostname)
+                });
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ServeAddHostname => {
                 self.state.with_serve_ways(|overlay, ways| {
                     overlay.begin_direct_extra(DirectExtraKind::Hostname, ways);
@@ -12963,7 +12971,13 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeDirectExtraConfirm => {
-                self.state.serve_overlay.confirm_direct_extra();
+                if let Some(mutation) = self
+                    .state
+                    .serve_overlay
+                    .confirm_direct_extra(&self.state.model.settings().serving.hostnames)
+                {
+                    return Ok(ApplicationTransition::mutate_setting(mutation));
+                }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeDirectExtraCancel => {

@@ -561,6 +561,8 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeRelayLogin
         | Id::ServeRelayServeThrough
         | Id::ServeRelayAdd
+        | Id::ServeEditAddress
+        | Id::ServeShareHostname
         | Id::ServeAddHostname
         | Id::ServeAddManualIp
         | Id::ServeDirectExtraInsert

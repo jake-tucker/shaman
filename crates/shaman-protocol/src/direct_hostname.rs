@@ -404,15 +404,27 @@ pub struct HostnameSpec {
     pub port_mode: HostnamePortMode,
 }
 
+// Share the display spelling between settings, invite review and issuance.
+fn forwarding(input: &str) -> Result<(&str, Option<NonZeroU16>), EndpointParseError> {
+    let Some((endpoint, udp)) = input.split_once(" (udp ") else {
+        return Ok((input, None));
+    };
+    let port = udp
+        .strip_suffix(')')
+        .ok_or(EndpointParseError::InvalidPort)?;
+    Ok((endpoint, Some(parse_strict_port(port)?)))
+}
+
 impl HostnameSpec {
     /// Parses `HOST` (listener-following) or `HOST:PORT` (explicit TCP-only
-    /// forwarding), trimming outer whitespace.
+    /// forwarding), optionally followed by ` (udp PORT)` for explicit TCP.
     pub fn parse(input: &str) -> Result<Self, EndpointParseError> {
         Self::parse_exact(input.trim())
     }
 
-    /// Parses exact `HOST` or `HOST:PORT` with no surrounding whitespace.
+    /// Parses exact `HOST`, `HOST:TCP` or `HOST:TCP (udp UDP)` with no surrounding whitespace.
     pub fn parse_exact(input: &str) -> Result<Self, EndpointParseError> {
+        let (input, udp) = forwarding(input)?;
         validate_common_host_chars(input)?;
         if input.contains('[') || input.contains(']') {
             return Err(classify_colon_or_bracket_host(input));
@@ -420,6 +432,7 @@ impl HostnameSpec {
 
         let mut colons = input.match_indices(':');
         match (colons.next(), colons.next()) {
+            (None, _) if udp.is_some() => Err(EndpointParseError::InvalidPort),
             (None, _) => Ok(Self {
                 host: DirectHostname::parse_exact(input)?,
                 port_mode: HostnamePortMode::FollowListener,
@@ -431,7 +444,7 @@ impl HostnameSpec {
                 let host = DirectHostname::parse_exact(host_part)?;
                 Ok(Self {
                     host,
-                    port_mode: HostnamePortMode::Explicit(DirectPorts::tcp_only(port)),
+                    port_mode: HostnamePortMode::Explicit(DirectPorts { tcp: port, udp }),
                 })
             }
             (Some(_), Some(_)) => Err(classify_colon_or_bracket_host(input)),
@@ -553,6 +566,7 @@ impl ManualIpEndpoint {
         input: &str,
         policy: DirectAddressPolicy,
     ) -> Result<Self, EndpointParseError> {
+        let (input, udp) = forwarding(input)?;
         validate_common_host_chars(input)?;
         if input.contains('%') {
             return Err(EndpointParseError::IneligibleAddress(
@@ -599,7 +613,7 @@ impl ManualIpEndpoint {
             .map_err(EndpointParseError::IneligibleAddress)?;
         Ok(Self {
             ip: normalized.ip(),
-            ports: DirectPorts::tcp_only(port),
+            ports: DirectPorts { tcp: port, udp },
         })
     }
 
@@ -643,8 +657,6 @@ impl ManualEndpoint {
     /// `policy`.
     pub fn parse(input: &str, policy: DirectAddressPolicy) -> Result<Self, EndpointParseError> {
         let trimmed = input.trim();
-        validate_common_host_chars(trimmed)?;
-
         if trimmed.starts_with('[') || trimmed.matches(':').count() >= 2 {
             return ManualIpEndpoint::parse_exact(trimmed, policy).map(Self::Ip);
         }

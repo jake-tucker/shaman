@@ -2964,7 +2964,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: SERVING_HOSTNAMES,
         label: "Serving hostnames",
-        description: "Persistent hostnames (HOST or HOST:PORT) offered to every enrolled peer while the serving listener is open; bare names follow the listener port",
+        description: "Share hostnames with all paired devices while the listener is open. Bare names follow local ports. For forwarding use host:443 for TCP only or host:443 (udp 8443) for both.",
         group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
@@ -4620,6 +4620,7 @@ mod tests {
             "Workstation".to_owned(),
             "Büro.Example.".to_owned(),
             "Edge.Example:443".to_owned(),
+            "dual.example:443 (udp 8443)".to_owned(),
             "lab.local".to_owned(),
         ];
         assert_eq!(

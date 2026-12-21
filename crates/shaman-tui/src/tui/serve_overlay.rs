@@ -142,7 +142,7 @@ pub(super) const TOO_SMALL: &str = "This terminal is too small to show what serv
 pub(super) struct ServeWays<'a> {
     pub(super) listener: &'a ListenerState,
     pub(super) relays: &'a RelayOverlay,
-    selected: &'a Choices,
+    pub(super) selected: &'a Choices,
     pub(super) sources: &'a crate::protocol::InviteSources,
     pub(super) configured_hostnames: &'a [String],
 }
@@ -397,6 +397,8 @@ pub(super) enum DirectExtraKind {
 /// endpoint in `/serve`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DirectExtraPrompt {
+    original: Option<String>,
+    pub(super) sharing: bool,
     pub(super) kind: DirectExtraKind,
     pub(super) buffer: String,
 }
@@ -699,7 +701,11 @@ impl Choice {
                     withheld: None,
                     action: Some(WayAction::RemoveExtra),
                     notes: vec![ListNote {
-                        text: "manual direct TCP endpoint".to_owned(),
+                        text: invite_ways::port_details(
+                            ways.listener,
+                            ways.sources,
+                            Some(manual.ports),
+                        ),
                         failed: false,
                     }],
                 });
@@ -714,7 +720,11 @@ impl Choice {
                     withheld: None,
                     action: Some(WayAction::RemoveExtra),
                     notes: vec![ListNote {
-                        text: "invite-only hostname".to_owned(),
+                        text: invite_ways::port_details(
+                            ways.listener,
+                            ways.sources,
+                            spec.resolve_effective(None),
+                        ),
                         failed: false,
                     }],
                 });
@@ -1417,9 +1427,33 @@ impl ServeOverlay {
         }
         choice.error = None;
         choice.adding_extra = Some(DirectExtraPrompt {
+            original: None,
+            sharing: false,
             kind,
             buffer: String::new(),
         });
+    }
+
+    pub(super) fn edit_direct_extra(&mut self, ways: ServeWays<'_>, sharing: bool) {
+        let ServeOverlayState::Choosing(choice) = &mut self.state else {
+            return;
+        };
+        let rows = choice.candidates(ways, self.staged_direct_ways);
+        if let Some(CandidateKind::StagedExtra { kind, label }) =
+            rows.get(choice.focused(&rows)).map(|r| &r.kind)
+        {
+            if sharing && *kind != DirectExtraKind::Hostname {
+                choice.error = Some("Only hostnames can be shared with all paired devices.".into());
+                return;
+            }
+            choice.error = None;
+            choice.adding_extra = Some(DirectExtraPrompt {
+                sharing,
+                kind: *kind,
+                buffer: label.clone(),
+                original: Some(label.clone()),
+            });
+        }
     }
 
     /// Inserts typed or pasted text into the active `/serve` direct extra prompt.
@@ -1430,6 +1464,9 @@ impl ServeOverlay {
         let Some(prompt) = choice.adding_extra.as_mut() else {
             return;
         };
+        if prompt.sharing {
+            return;
+        }
         for ch in text.chars() {
             if !ch.is_control() {
                 prompt.buffer.push(ch);
@@ -1444,6 +1481,9 @@ impl ServeOverlay {
             return;
         };
         if let Some(prompt) = choice.adding_extra.as_mut() {
+            if prompt.sharing {
+                return;
+            }
             prompt.buffer.pop();
             choice.error = None;
         }
@@ -1459,31 +1499,54 @@ impl ServeOverlay {
 
     /// Validates and adds the active `/serve` direct extra prompt value,
     /// closing the prompt on success or surfacing the validation error inline.
-    pub(super) fn confirm_direct_extra(&mut self) {
-        let (kind, raw) = {
-            let ServeOverlayState::Choosing(choice) = &self.state else {
-                return;
-            };
-            let Some(prompt) = choice.adding_extra.as_ref() else {
-                return;
-            };
-            (prompt.kind, prompt.buffer.trim().to_owned())
+    pub(super) fn confirm_direct_extra(
+        &mut self,
+        existing: &[String],
+    ) -> Option<shaman_protocol::SettingMutation> {
+        let ServeOverlayState::Choosing(choice) = &mut self.state else {
+            return None;
         };
-        let result = match kind {
-            DirectExtraKind::Hostname => self.add_staged_invite_hostname(&raw),
-            DirectExtraKind::ManualIp => self.add_staged_manual_ip(&raw),
-        };
-        if let ServeOverlayState::Choosing(choice) = &mut self.state {
-            match result {
-                Ok(()) => {
-                    choice.adding_extra = None;
-                    choice.error = None;
+        let prompt = choice.adding_extra.as_ref()?;
+        if prompt.sharing {
+            let list = shaman_protocol::settings::SERVING_HOSTNAMES_LIST;
+            let result = shaman_client_model::settings::validate_text_list_entry(
+                list,
+                existing,
+                &prompt.buffer,
+            )
+            .and_then(|entry| {
+                let mut names = existing.to_vec();
+                names.push(entry);
+                list.accept(names)
+                    .map_err(|_| "Review the configured hostnames.".to_owned())
+            });
+            choice.adding_extra = None;
+            return match result {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    choice.error = Some(e);
+                    None
                 }
-                Err(err) => {
-                    choice.error = Some(err);
-                }
-            }
+            };
         }
+        let mut extras = invite_ways::Extras {
+            names: choice.invite_only_hostnames.clone(),
+            manual: choice.manual_ips.clone(),
+        };
+        match extras.save(
+            prompt.original.as_deref(),
+            &prompt.buffer,
+            prompt.kind == DirectExtraKind::Hostname,
+        ) {
+            Ok(()) => {
+                choice.invite_only_hostnames = extras.names;
+                choice.manual_ips = extras.manual;
+                choice.adding_extra = None;
+                choice.error = None;
+            }
+            Err(e) => choice.error = Some(e),
+        }
+        None
     }
 
     /// Adds a validated invite-only hostname to the active staged `/serve`
@@ -2664,6 +2727,42 @@ mod tests {
             .issue_request(ways)
             .expect("picker can still issue WSL invite when direct scan failed/overflowed");
         assert_eq!(issued.ways, vec![wsl_way]);
+    }
+
+    #[test]
+    fn editing_and_sharing_an_extra_are_separate_actions() {
+        let listener = ListenerState::Open {
+            address: "10.0.0.1:7777".parse().unwrap(),
+        };
+        let relays = RelayOverlay::default();
+        let sources = crate::protocol::InviteSources::default();
+        let ways = ServeWays::with_hostnames(&listener, &relays, &[], &sources);
+        let mut overlay = ServeOverlay::default();
+        let req = overlay.begin_invite(false);
+        overlay.choose(req, None);
+        overlay
+            .add_staged_invite_hostname("edge.example:443")
+            .unwrap();
+        overlay.edit_direct_extra(ways, false);
+        overlay.insert_direct_extra(" (udp 444)");
+        assert!(overlay.confirm_direct_extra(&[]).is_none());
+        overlay.edit_direct_extra(ways, true);
+        overlay.cancel_direct_extra();
+        overlay.edit_direct_extra(ways, true);
+        assert_eq!(
+            overlay.confirm_direct_extra(&[]),
+            Some(shaman_protocol::SettingMutation::ServingHostnames {
+                value: Some(vec!["edge.example:443 (udp 444)".into()])
+            })
+        );
+        assert_eq!(
+            overlay
+                .staged_draft(ways)
+                .unwrap()
+                .invite_only_hostnames
+                .len(),
+            1
+        );
     }
 
     #[test]
