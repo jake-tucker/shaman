@@ -68,9 +68,16 @@ async fn interactive_status(State(state): State<AppState>, headers: HeaderMap) -
 struct InteractiveStreamGuard(watch::Sender<u32>);
 
 impl InteractiveStreamGuard {
-    fn begin(sender: watch::Sender<u32>) -> Self {
-        sender.send_modify(|n| *n += 1);
-        Self(sender)
+    fn begin(sender: watch::Sender<u32>) -> Option<Self> {
+        // Reserve before either role starts any work, including the dial.
+        let claimed = sender.send_if_modified(|active| {
+            if *active != 0 {
+                return false;
+            }
+            *active = 1;
+            true
+        });
+        claimed.then(|| Self(sender))
     }
 }
 
@@ -91,11 +98,14 @@ async fn open_desktop(State(state): State<AppState>, request: Request) -> Respon
         Ok(request) => request,
         Err(response) => return response,
     };
+    let Some(activity) = InteractiveStreamGuard::begin(state.interactive_activity.clone()) else {
+        return open_failure_response(InteractiveOpenFailure::AttemptAlreadyOpen);
+    };
     match state.interactive_pairing.open_desktop(request).await {
         Ok(handle) => Sse::new(desktop_events(
             handle,
             state.shutdown.subscribe_to_intent(),
-            InteractiveStreamGuard::begin(state.interactive_activity.clone()),
+            activity,
         ))
         .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
         .into_response(),
@@ -144,11 +154,14 @@ async fn start_laptop(State(state): State<AppState>, request: Request) -> Respon
         Ok(request) => request,
         Err(response) => return response,
     };
+    let Some(activity) = InteractiveStreamGuard::begin(state.interactive_activity.clone()) else {
+        return open_failure_response(InteractiveOpenFailure::AttemptAlreadyOpen);
+    };
     match state.interactive_pairing.start_laptop(request).await {
         Ok(handle) => Sse::new(laptop_events(
             handle,
             state.shutdown.subscribe_to_intent(),
-            InteractiveStreamGuard::begin(state.interactive_activity.clone()),
+            activity,
         ))
         .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
         .into_response(),

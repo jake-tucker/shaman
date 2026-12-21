@@ -565,6 +565,7 @@ impl Window {
         match action {
             IdentityStepAction::Nothing => return,
             IdentityStepAction::Cancelled { explanation, .. } => {
+                self.interactive_setup = None;
                 view.notice = Some(explanation.into());
                 self.model.hide_relay_login();
                 return;
@@ -577,7 +578,9 @@ impl Window {
             }
             IdentityStepAction::Completed(done) => {
                 view.notice = Some(done.notice);
-                if done.resume == IdentityUse::PrepareInvite {
+                if done.resume == IdentityUse::InteractiveLaptop {
+                    self.resume_interactive_receiver();
+                } else if done.resume == IdentityUse::PrepareInvite {
                     self.verify_machine();
                 } else if let IdentityUse::RelayLogin(address) = &done.resume
                     && self.model.access_reading().ready
@@ -1470,6 +1473,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn interactive_receiver_prepares_an_absent_identity_before_starting() {
+        let (mut opened, mut replies) = fresh_identity();
+        let rt = &mut opened.rt;
+        rt.update(|w, _| {
+            let _ = w.model.apply(crate::fixtures::settings_event(|s| {
+                s.interactive_pairing = true
+            }));
+            crate::invite::pose_discovery(w, false);
+        });
+        settled(rt);
+        press(rt, "interactive-receive-https://home.example");
+        settled(rt);
+        assert!(find(rt, "identity-setup").is_some());
+        only_request(&mut replies, IdentityOperation::Probe);
+        assert!(rt.state.interactive.is_none());
+        press(rt, "identity-setup-cancel");
+        assert!(rt.state.interactive_setup.is_none());
+    }
     #[test]
     fn invite_verification_prepares_an_absent_identity_from_settings() {
         let (mut opened, mut replies) = fresh_identity();

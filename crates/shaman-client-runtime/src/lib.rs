@@ -47,6 +47,7 @@ mod asks;
 mod attach;
 mod client;
 mod events;
+mod interactive;
 pub mod owed;
 mod refusals;
 pub mod relays;

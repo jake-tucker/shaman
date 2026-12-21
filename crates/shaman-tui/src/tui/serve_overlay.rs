@@ -1283,75 +1283,34 @@ impl ServeOverlay {
         now: std::time::SystemTime,
         model: &ClientModel,
     ) -> bool {
-        if model.private_invite(now).is_none() || !interactive_enabled || self.interactive.is_some()
-        {
-            return false;
-        }
-        let Some(shown) = self.shown() else {
-            return false;
-        };
-        self.invite_ended(now).is_none()
-            && shown.ways.iter().any(|way| matches!(way, Way::Relay(_)))
+        interactive_enabled
+            && self.interactive.is_none()
+            && self.invite_ended(now).is_none()
+            && self
+                .shown()
+                .is_some_and(|i| model.interactive_offers(i.serial, now).is_ok())
     }
 
-    /// Explicitly opens ONE interactive pairing attempt on `D` for the live
-    /// invite shown. Refuses cleanly when `interactive_pairing` is off or no
-    /// live relay-offering invite stands.
     pub(super) fn open_interactive(
         &mut self,
-        interactive_enabled: bool,
         now: std::time::SystemTime,
         model: &ClientModel,
     ) -> Result<OpenInteractiveDesktopRequest, String> {
-        if !interactive_enabled {
-            return Err(
-                "Interactive pairing is turned off in Experimental settings on this server."
-                    .to_owned(),
-            );
-        }
         if self.interactive.is_some() {
-            return Err(
-                "An interactive pairing attempt is already open; cancel or finish it first."
-                    .to_owned(),
-            );
+            return Err("An attempt is already open.".into());
         }
-        let Some(shown) = self.shown() else {
-            return Err(
-                "Issue an invite offering a relay before starting interactive pairing.".to_owned(),
-            );
-        };
-        if self.invite_ended(now).is_some() {
-            return Err("This invite is no longer live; issue a fresh invite first.".to_owned());
-        }
-        let offered_relays: Vec<String> = shown
-            .ways
-            .iter()
-            .filter_map(|way| match way {
-                Way::Relay(address) => Some(address.clone()),
-                _ => None,
-            })
-            .collect();
-        if offered_relays.is_empty() {
-            return Err(
-                "Interactive pairing requires an invite offering at least one shared relay."
-                    .to_owned(),
-            );
-        }
-        let owner_id = Uuid::new_v4();
-        let invite = model
-            .private_invite(now)
-            .ok_or("This invite is no longer live.")?
-            .invite
-            .clone();
+        let serial = self
+            .shown()
+            .filter(|_| self.invite_ended(now).is_none())
+            .ok_or("Start from a live invite.")?
+            .serial;
+        let request = model.send_interactively(serial, now)?;
+        self.hide_qr_code();
         self.interactive = Some(DesktopInteractiveSession::opening(
-            owner_id,
-            offered_relays.clone(),
+            request.owner_id,
+            request.offered_relays.clone(),
         ));
-        Ok(OpenInteractiveDesktopRequest {
-            owner_id,
-            invite,
-            offered_relays,
-        })
+        Ok(request)
     }
 
     pub(super) fn interactive(&self) -> Option<&DesktopInteractiveSession> {

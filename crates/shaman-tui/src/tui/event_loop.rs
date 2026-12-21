@@ -616,6 +616,16 @@ impl RunLoop {
         let runtime = |request| Ask::Runtime(request);
         match transition {
             Transition::Continue => {}
+            Transition::OpenInteractiveDesktop(r) => asks.push(runtime(
+                RuntimeRequest::Interactive(shaman_client_model::interactive::Start::Send(r)),
+            )),
+            Transition::StartInteractiveLaptop(r) => asks.push(runtime(
+                RuntimeRequest::Interactive(shaman_client_model::interactive::Start::Receive(r)),
+            )),
+            Transition::CancelInteractiveDesktop { owner_id }
+            | Transition::CancelInteractiveLaptop { owner_id } => {
+                asks.push(runtime(RuntimeRequest::EndInteractive(owner_id)))
+            }
             Transition::PrepareInvite { prepare, .. } => {
                 if let Some(ask) = self.application.verification_request(prepare) {
                     asks.push(runtime(RuntimeRequest::VerifyInvite(ask)));
@@ -1224,10 +1234,9 @@ impl RunLoop {
     /// Server-side attempt.
     fn sync_interactive_owners(&mut self) {
         let (desktop, laptop) = self.application.live_interactive_owners();
-        let _ = self.carry_out(vec![Ask::Own(TuiRequest::KeepInteractiveOwners {
-            desktop,
-            laptop,
-        })]);
+        let _ = self.carry_out(vec![Ask::Runtime(RuntimeRequest::KeepInteractive(
+            desktop.or(laptop),
+        ))]);
     }
 
     fn sync_issues(&mut self) {
@@ -1784,6 +1793,36 @@ impl RunLoop {
                 self.application.finish_remote_edit(answer);
                 self.needs_redraw = true;
             }
+            RuntimeEvent::Interactive(owner_id, update) => {
+                use shaman_client_model::interactive::Update;
+                let event = match update {
+                    Update::Sending(state) => {
+                        ApplicationEvent::InteractiveDesktopUpdated { owner_id, state }
+                    }
+                    Update::Receiving(state) => {
+                        ApplicationEvent::InteractiveLaptopUpdated { owner_id, state }
+                    }
+                    Update::Cancelled(answer) => {
+                        ApplicationEvent::InteractiveDesktopCancelAnswered { owner_id, answer }
+                    }
+                    Update::Refused {
+                        sending: true,
+                        error,
+                    } => ApplicationEvent::InteractiveDesktopOpenFailed {
+                        owner_id,
+                        error: error.message,
+                    },
+                    Update::Refused {
+                        sending: false,
+                        error,
+                    } => ApplicationEvent::InteractiveLaptopStartFailed {
+                        owner_id,
+                        error: error.message,
+                    },
+                };
+                self.apply(event, asks)?;
+                self.needs_redraw = true;
+            }
             RuntimeEvent::Discovery(request, answer) => {
                 self.apply(ApplicationEvent::Discovery(request, answer), asks)?;
                 self.needs_redraw = true;
@@ -2288,23 +2327,8 @@ impl RunLoop {
             PairingResult::EverywhereRemoteListingFailed { request, error } => {
                 ApplicationEvent::EverywhereRemoteListingFailed { request, error }
             }
-            PairingResult::InteractiveDesktopUpdated { owner_id, state } => {
-                ApplicationEvent::InteractiveDesktopUpdated { owner_id, state }
-            }
-            PairingResult::InteractiveDesktopOpenFailed { owner_id, error } => {
-                ApplicationEvent::InteractiveDesktopOpenFailed { owner_id, error }
-            }
             PairingResult::InteractiveDesktopCodeAnswered { owner_id, answer } => {
                 ApplicationEvent::InteractiveDesktopCodeAnswered { owner_id, answer }
-            }
-            PairingResult::InteractiveDesktopCancelAnswered { owner_id, answer } => {
-                ApplicationEvent::InteractiveDesktopCancelAnswered { owner_id, answer }
-            }
-            PairingResult::InteractiveLaptopUpdated { owner_id, state } => {
-                ApplicationEvent::InteractiveLaptopUpdated { owner_id, state }
-            }
-            PairingResult::InteractiveLaptopStartFailed { owner_id, error } => {
-                ApplicationEvent::InteractiveLaptopStartFailed { owner_id, error }
             }
             PairingResult::InteractiveLaptopCodeAnswered { owner_id, answer } => {
                 ApplicationEvent::InteractiveLaptopCodeAnswered { owner_id, answer }

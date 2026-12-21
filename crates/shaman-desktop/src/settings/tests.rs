@@ -7988,3 +7988,309 @@ fn contact_loss_and_ended_invites_remove_private_qr_controls() {
         find(&observer, "invite-qr").is_none() && find(&observer, "invite-toggle-qr").is_none()
     );
 }
+
+#[test]
+fn interactive_receiver_requires_a_fresh_explicit_choice_and_ends_on_close() {
+    use shaman_client_model::interactive::Start;
+    for platform in Platform::ALL {
+        let (mut rt, mut replies) = attached_window(platform);
+        rt.update(|w, _| crate::invite::pose_discovery(w, false));
+        settled(&mut rt);
+        let key = "interactive-receive-https://home.example";
+        assert!(find(&rt, key).is_none());
+        land(&mut rt, settings_as(|s| s.interactive_pairing = true));
+        settled(&mut rt);
+        assert!(
+            !asked(&mut replies)
+                .iter()
+                .any(|a| matches!(a, Ask::Runtime(RuntimeRequest::Interactive(_))))
+        );
+        land(&mut rt, server(ManagedEvent::InteractiveBusy(true)));
+        settled(&mut rt);
+        assert!(find(&rt, key).is_none());
+        assert!(find(&rt, "invite-retry").is_some());
+        let status = element(&rt, "interactive-receive-status");
+        assert_eq!(status.role, "status");
+        assert_eq!(
+            status.label.as_deref(),
+            Some(shaman_client_model::interactive::BUSY)
+        );
+        land(&mut rt, server(ManagedEvent::InteractiveBusy(false)));
+        settled(&mut rt);
+        let control = element(&rt, key);
+        assert_eq!(control.role, "button");
+        assert_eq!(
+            control.label.as_deref(),
+            Some("Pair interactively via https://home.example")
+        );
+        press(&mut rt, key);
+        settled(&mut rt);
+        let request = asked(&mut replies)
+            .into_iter()
+            .find_map(|a| match a {
+                Ask::Runtime(RuntimeRequest::Interactive(Start::Receive(r))) => Some(r),
+                _ => None,
+            })
+            .expect("explicit start");
+        assert_eq!(request.expected_serving_pin, "42".repeat(32));
+        assert_eq!(request.selected_relay, "https://home.example");
+        let end = element(&rt, "interactive-receive-end");
+        assert_eq!(end.role, "button");
+        assert_eq!(end.label.as_deref(), Some("Cancel attempt"));
+        rt.update(|_, tx| tx.focus_when_shown("invite-retry", true));
+        settled(&mut rt);
+        assert!(rt.state.interactive.is_some());
+        rt.update(|w, _| w.close_invite());
+        settled(&mut rt);
+        assert!(asked(&mut replies).iter().any(|a| {
+            matches!(a, Ask::Runtime(RuntimeRequest::EndInteractive(id)) if *id == request.owner_id)
+        }));
+        assert!(rt.state.interactive.is_none());
+    }
+}
+
+#[test]
+fn interactive_sender_hides_the_live_copy_until_the_owner_ends_the_attempt() {
+    use shaman_client_model::interactive::Start;
+    use shaman_protocol::{IssueInviteRequest, IssuedInvite, Way};
+    for platform in Platform::ALL {
+        let (mut rt, mut replies) = attached_window(platform);
+        crate::testing::pose(&mut rt, "settings-invite-ways");
+        land(
+            &mut rt,
+            settings_as(|s| {
+                s.serving.enabled = true;
+                s.interactive_pairing = true;
+            }),
+        );
+        rt.update(|w, _| {
+            let id = uuid::Uuid::new_v4();
+            let ways = vec![
+                Way::Relay("https://home.example".into()),
+                Way::Relay("https://office.example".into()),
+            ];
+            let expires_at = w.invite_now() + std::time::Duration::from_secs(120);
+            assert!(
+                w.model
+                    .track_issuance(id, &IssueInviteRequest::offering(ways.clone()))
+            );
+            assert!(w.model.finish_issuance(
+                id,
+                Ok(IssuedInvite {
+                    direct: vec![],
+                    invite: "private".into(),
+                    serial: 7,
+                    expires_at,
+                    ways
+                })
+            ));
+            w.model.reveal_invite(true);
+        });
+        settled(&mut rt);
+        assert!(find(&rt, "invite-secret").is_some());
+        activate_invite(&mut rt, "invite-toggle-qr");
+        invite_accessible(&rt, "invite-qr", "image", "One-use invite QR code");
+        scroll_list_to(&mut rt, "interactive-send");
+        let send = element(&rt, "interactive-send");
+        assert_eq!(send.role, "button");
+        assert_eq!(send.label.as_deref(), Some("Pair interactively"));
+        press(&mut rt, "interactive-send");
+        settled(&mut rt);
+        assert!(find(&rt, "invite-secret").is_none());
+        assert!(find(&rt, "invite-qr").is_none());
+        assert!(find(&rt, "invite-toggle-qr").is_none());
+        assert!(find(&rt, "invite-copy").is_none());
+        assert!(asked(&mut replies).iter().any(|a| {
+            matches!(a, Ask::Runtime(RuntimeRequest::Interactive(Start::Send(r)))
+                if r.offered_relays == ["https://home.example","https://office.example"])
+        }));
+        scroll_list_to(&mut rt, "interactive-send-end");
+        press(&mut rt, "interactive-send-end");
+        settled(&mut rt);
+        invite_accessible(&rt, "invite-toggle-qr", "button", "Show QR code");
+        assert!(find(&rt, "invite-copy").is_some());
+        assert!(find(&rt, "invite-secret").is_none());
+        assert!(find(&rt, "invite-qr").is_none());
+    }
+}
+
+#[test]
+fn interactive_receiver_chooses_another_relay_without_moving_to_a_namesake() {
+    use shaman_client_model::interactive::{NO_WAITING, Start, Update};
+    use shaman_protocol::interactive_pairing::{
+        InteractiveLaptopCloseReason, InteractiveLaptopState,
+    };
+    for platform in Platform::ALL {
+        let (mut rt, mut replies) = attached_window(platform);
+        crate::testing::pose(&mut rt, "interactive-receive-ready");
+        settled(&mut rt);
+        let pin = "42".repeat(32);
+        let target = format!("candidate-select-{pin}");
+        for relay in ["home", "office"] {
+            let button = element(&rt, &format!("interactive-receive-https://{relay}.example"));
+            assert_eq!(button.role, "button");
+            assert_eq!(
+                button.label,
+                Some(format!("Pair interactively via https://{relay}.example"))
+            );
+        }
+        press(&mut rt, "interactive-receive-https://office.example");
+        settled(&mut rt);
+        let request = asked(&mut replies)
+            .into_iter()
+            .find_map(|a| match a {
+                Ask::Runtime(RuntimeRequest::Interactive(Start::Receive(r))) => Some(r),
+                _ => None,
+            })
+            .expect("one explicit request");
+        assert_eq!(request.expected_serving_pin, pin);
+        assert_eq!(request.selected_relay, "https://office.example");
+        crate::testing::hand(
+            &mut rt,
+            RuntimeEvent::Interactive(
+                request.owner_id,
+                Update::Receiving(InteractiveLaptopState::Closed {
+                    reason: InteractiveLaptopCloseReason::HandshakeFailed,
+                }),
+            ),
+        );
+        settled(&mut rt);
+        let retry = element(&rt, "interactive-receive-end");
+        assert_eq!(retry.role, "button");
+        assert_eq!(retry.label.as_deref(), Some("Choose another relay"));
+        assert!(find(&rt, "invite-retry").is_some());
+        press(&mut rt, "interactive-receive-end");
+        settled(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(target.as_str()));
+        assert!(
+            !asked(&mut replies)
+                .iter()
+                .any(|a| matches!(a, Ask::Runtime(RuntimeRequest::Interactive(_))))
+        );
+        rt.update(|w, _| w.model.discovery.select(&"ab".repeat(32)));
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "interactive-receive-status"), NO_WAITING);
+        assert!(find(&rt, "interactive-receive-https://office.example").is_none());
+    }
+}
+
+#[test]
+fn interactive_scenes_hide_the_copy_and_clear_on_escape_disable_expiry_or_disconnect() {
+    for platform in Platform::ALL {
+        for scene in [
+            "interactive-send-ready",
+            "interactive-sending",
+            "interactive-receiving",
+            "interactive-busy",
+        ] {
+            let (mut rt, _replies) = attached_window(platform);
+            let now = std::rc::Rc::new(std::cell::Cell::new(crate::testing::NOW));
+            rt.update(|w, _| w.session_clock = crate::window::SessionClock::at(now.clone()));
+            crate::testing::pose(&mut rt, scene);
+            rt.update(|w, _| w.platform = platform);
+            settled(&mut rt);
+            match scene {
+                "interactive-send-ready" => {
+                    assert!(find(&rt, "invite-copy").is_some());
+                    scroll_list_to(&mut rt, "interactive-send");
+                    press(&mut rt, "interactive-send");
+                    settled(&mut rt);
+                    send_key(&mut rt, Key::Escape, BARE);
+                    settled(&mut rt);
+                    assert!(rt.state.interactive.is_none());
+                    assert!(find(&rt, "invite-copy").is_some());
+                }
+                "interactive-sending" => {
+                    assert!(
+                        find(&rt, "invite-copy").is_none() && find(&rt, "invite-secret").is_none()
+                    );
+                    assert!(find(&rt, "invite-time").is_some());
+                    let end = element(&rt, "interactive-send-end");
+                    assert_eq!(end.role, "button");
+                    assert_eq!(end.label.as_deref(), Some("Cancel attempt"));
+                    now.set(crate::testing::NOW + 601_000);
+                    rt.frame(1.1);
+                    settled(&mut rt);
+                    assert!(rt.state.interactive.is_none());
+                }
+                "interactive-receiving" => {
+                    assert!(rt.state.interactive.is_some());
+                    land(&mut rt, settings_as(|s| s.interactive_pairing = false));
+                    settled(&mut rt);
+                    assert!(rt.state.interactive.is_none());
+                    assert!(find(&rt, "invite-retry").is_some());
+                }
+                _ => {
+                    assert_eq!(
+                        text_of(&rt, "interactive-receive-status"),
+                        shaman_client_model::interactive::BUSY
+                    );
+                    assert!(find(&rt, "interactive-receive-end").is_none());
+                }
+            }
+        }
+        let (mut rt, _replies) = attached_window(platform);
+        crate::testing::pose(&mut rt, "interactive-sending");
+        assert!(rt.state.interactive.is_some());
+        rt.update(|w, _| w.end_run());
+        assert!(rt.state.interactive.is_none());
+    }
+}
+
+#[test]
+fn interactive_sender_requires_an_offered_relay_and_observer_sees_only_busy() {
+    for platform in Platform::ALL {
+        let (mut rt, _replies) = attached_window(platform);
+        crate::testing::pose(&mut rt, "settings-invite-ways");
+        land(
+            &mut rt,
+            settings_as(|s| {
+                s.serving.enabled = true;
+                s.interactive_pairing = true;
+            }),
+        );
+        rt.update(|w, _| {
+            let ways = vec![shaman_protocol::Way::Wsl { port: 8443 }];
+            let id = uuid::Uuid::new_v4();
+            let expiry = w.invite_now() + std::time::Duration::from_secs(60);
+            assert!(w.model.track_issuance(
+                id,
+                &shaman_protocol::IssueInviteRequest::offering(ways.clone())
+            ));
+            assert!(w.model.finish_issuance(
+                id,
+                Ok(shaman_protocol::IssuedInvite {
+                    direct: vec![],
+                    invite: "private".into(),
+                    serial: 1,
+                    ways,
+                    expires_at: expiry
+                })
+            ));
+        });
+        settled(&mut rt);
+        assert_eq!(
+            text_of(&rt, "interactive-send-status"),
+            shaman_client_model::interactive::NO_RELAY
+        );
+        assert!(find(&rt, "interactive-send").is_none());
+        assert!(find(&rt, "invite-copy").is_some());
+        land(
+            &mut rt,
+            server(ManagedEvent::InviteStanding(
+                shaman_protocol::InviteStanding {
+                    serial: 2,
+                    state: shaman_protocol::InviteState::Standing,
+                    ..Default::default()
+                },
+            )),
+        );
+        land(&mut rt, server(ManagedEvent::InteractiveBusy(true)));
+        settled(&mut rt);
+        assert!(find(&rt, "invite-copy").is_none() && find(&rt, "interactive-send-end").is_none());
+        assert_eq!(
+            text_of(&rt, "interactive-send-status"),
+            shaman_client_model::interactive::BUSY
+        );
+    }
+}

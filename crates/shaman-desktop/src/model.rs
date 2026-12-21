@@ -193,6 +193,8 @@ impl Window {
     /// again of the next run's Server. An instance the start asked for and no Server
     /// answered is asked for no longer.
     pub(crate) fn end_run(&mut self) {
+        self.interactive_setup = None;
+        self.end_interactive();
         self.offer_setup = false;
         self.model.reset_pairing();
         self.close_invite();
@@ -592,6 +594,12 @@ impl Window {
             }
             RuntimeEvent::RemoteEdit(answer) => {
                 self.remote_edit_answer(answer, tx);
+                return Vec::new();
+            }
+            RuntimeEvent::Interactive(id, update) => {
+                if let Some(attempt) = &mut self.interactive {
+                    attempt.apply(id, update);
+                }
                 return Vec::new();
             }
             RuntimeEvent::Discovery(request, answer) => {

@@ -208,6 +208,9 @@ pub(crate) struct Window {
     pub(crate) invite_opener: Option<crate::invite::Opener>,
     /// Settings temporarily covers a verified invite while fixing reverse access.
     pub(crate) offer_setup: bool,
+    pub(crate) interactive_setup:
+        Option<shaman_protocol::interactive_pairing::StartInteractiveLaptopRequest>,
+    pub(crate) interactive: Option<shaman_client_model::interactive::Attempt>,
     /// Rune editor for the local name or private paste field.
     pub(crate) invite_field: rune::TextEdit,
     /// What the window holds of the Windows WSL2 modal dialog beside the shared model's `WslFlow`.
@@ -435,6 +438,8 @@ impl Window {
             update: crate::update::UpdateView::default(),
             invite_opener: None,
             offer_setup: false,
+            interactive_setup: None,
+            interactive: None,
             invite_field: rune::TextEdit::new(""),
             wsl: crate::wsl::WslView::default(),
             synced_surface: None,

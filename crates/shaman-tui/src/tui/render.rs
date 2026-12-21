@@ -1973,10 +1973,28 @@ fn invite_entry_lines(
     let walking = match (on_the_field, machines.any_relays()) {
         (false, _) if machines.missing().is_some() => "Tab invite · ",
         (false, _) if manage => "Enter Manage remote · Ctrl+G Pair again · Tab invite · ",
-        (false, _) => "↑↓ choose · Enter choose · Ctrl+G Paste invite · Tab invite · ",
+        (false, _) => "↑↓ choose · Ctrl+G Paste invite · Tab invite · ",
         (true, true) => "↑↓ machines · Enter inspect · ",
         (true, false) => "Enter inspect · ",
     };
+    if let Some(machine) = machines.selected() {
+        let hint = match state.model.interactive_available() {
+            Err(reason) => reason,
+            Ok(()) if machines.waiting_relays(&machine.fingerprint).is_empty() => {
+                shaman_client_model::interactive::NO_WAITING
+            }
+            Ok(()) if manage => {
+                "Ctrl+Y Pair interactively · Use the same account on a shared relay."
+            }
+            Ok(()) => "Enter Pair interactively · Use the same account on a shared relay.",
+        };
+        below.extend(wrapped_lines(hint, width, theme.text.subdued));
+    }
+    if machines.selected().is_none()
+        && let Err(reason) = state.model.interactive_available()
+    {
+        below.extend(wrapped_lines(reason, width, theme.text.subdued));
+    }
     let again = if machines.can_refresh() {
         "Ctrl+R Refresh · "
     } else {

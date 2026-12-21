@@ -110,6 +110,7 @@ pub struct Runtime<C: Client> {
     timings: RuntimeTimings,
     whereabouts: Whereabouts,
     tasks: SessionTasks,
+    interactive: Option<crate::interactive::Owner>,
     reference_search: Option<tokio::task::AbortHandle>,
     arrivals: Arrivals,
     arrived: UnboundedReceiver<Arrival>,
@@ -265,6 +266,7 @@ impl<C: Client> Runtime<C> {
             apply_spawn: ApplySpawn::ByServer,
             client,
             timings,
+            interactive: None,
             reference_search: None,
             whereabouts,
             tasks: SessionTasks::default(),
@@ -783,6 +785,7 @@ impl<C: Client> Runtime<C> {
             | ManagedEvent::Recovering(_)
             | ManagedEvent::ServerShutdown(_)
             | ManagedEvent::Fatal(_) => {
+                self.interactive = None;
                 self.server_run = match &event {
                     ManagedEvent::Connected(health) => Some(health.instance_id),
                     _ => None,
@@ -1603,6 +1606,24 @@ impl<C: Client> Runtime<C> {
                     let event = crate::access::edit_remote(&local, edit).await;
                     let _ = arrivals.send(Arrival::Answer(event));
                 });
+            }
+            RuntimeRequest::Interactive(start) => {
+                self.interactive = Some(crate::interactive::spawn(
+                    self.managed.attached_administration(self.server_run),
+                    start,
+                    self.arrivals.clone(),
+                ));
+            }
+            RuntimeRequest::EndInteractive(id) => {
+                if let Some(owner) = self.interactive.take_if(|o| o.id == id) {
+                    owner.cancel(
+                        self.managed.attached_administration(self.server_run),
+                        self.arrivals.clone(),
+                    );
+                }
+            }
+            RuntimeRequest::KeepInteractive(id) => {
+                self.interactive.take_if(|o| Some(o.id) != id);
             }
             RuntimeRequest::Discover(ticket) => self.discover(ticket, None),
             RuntimeRequest::SearchRelay(ticket, address) => self.discover(ticket, Some(address)),

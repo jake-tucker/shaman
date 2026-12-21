@@ -73,7 +73,7 @@ use super::{
     completion::{CompletionConfirmation, CompletionMode, ComposerCompletion},
     composer::{ComposerCarets, Composers, ComposersMut, DraftKey, SelectionMotion},
     composer_menu::{ComposerMenu, ComposerMenuItem},
-    connect_overlay::{ConnectOverlay, ConnectRequest, InteractiveMachineChoice},
+    connect_overlay::{ConnectOverlay, ConnectRequest},
     context_overlay::{ContextBreakdownRefusal, ContextOverlay},
     destination::{Destination, DestinationPurpose},
     directory_browser::{
@@ -2738,6 +2738,8 @@ impl TuiState {
             }
             ManagedEvent::SettingsSnapshot(_) => {
                 self.adopt_settings();
+                // Only the owning stream can distinguish a disabled attempt
+                // from a cancellation that raced delivery.
                 self.offer_onboarding();
                 // An Enablement or a definition by hand may have moved a
                 // Provider between the groups it is listed in, or another
@@ -8245,11 +8247,7 @@ impl Application {
             IdentityUse::InteractiveDesktop => self
                 .state
                 .serve_overlay
-                .open_interactive(
-                    self.state.settings().interactive_pairing,
-                    self.state.invite_now(),
-                    &self.state.model,
-                )
+                .open_interactive(self.state.invite_now(), &self.state.model)
                 .map_or_else(
                     |error| {
                         self.state.serve_overlay.set_view_error(error);
@@ -8257,26 +8255,15 @@ impl Application {
                     },
                     ApplicationTransition::OpenInteractiveDesktop,
                 ),
-            IdentityUse::InteractiveLaptop => {
-                if !self.state.settings().interactive_pairing {
-                    return ApplicationTransition::Continue;
-                }
-                let start = if let Some(session) = self.state.connect_overlay.interactive_mut() {
-                    session.confirm_relay()
-                } else if let InteractiveMachineChoice::Started(start) = self
-                    .state
-                    .connect_overlay
-                    .choose_machine_interactive(&mut self.state.model.discovery)
-                {
-                    start
-                } else {
-                    None
-                };
-                start.map_or(
+            IdentityUse::InteractiveLaptop => self
+                .state
+                .connect_overlay
+                .interactive_mut()
+                .and_then(|session| session.confirm_relay(&self.state.model))
+                .map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::StartInteractiveLaptop,
-                )
-            }
+                ),
             IdentityUse::LoginSelected(ref address, _)
             | IdentityUse::LoginFromServe(ref address)
             | IdentityUse::LoginFromConnect(ref address)
@@ -11885,6 +11872,30 @@ impl Application {
         self.dispatch_semantic(invocation.into(), None)
     }
 
+    fn start_interactive_receiver(&mut self) -> ApplicationTransition {
+        if let Some(session) = self.state.connect_overlay.interactive_mut() {
+            if session.choose_another_relay() {
+                return ApplicationTransition::Continue;
+            }
+            if self.state.model.interactive_available().is_err() {
+                session.confirm_relay(&self.state.model);
+                return ApplicationTransition::Continue;
+            }
+        } else if self.state.model.interactive_available().is_err()
+            || !self
+                .state
+                .connect_overlay
+                .choose_machine_interactive(&self.state.model.discovery)
+        {
+            return ApplicationTransition::Continue;
+        }
+        if self.state.needs_first_use_identity() {
+            self.setup_identity(RequestingOverlay::Pair, IdentityUse::InteractiveLaptop)
+        } else {
+            self.use_identity_again(IdentityUse::InteractiveLaptop)
+        }
+    }
+
     // A draft belongs to an invocation only when the reader submitted it.
     // A palette choice or shortcut can happen over identical unsent text.
     fn dispatch_semantic(
@@ -12259,6 +12270,16 @@ impl Application {
                 Ok(ApplicationTransition::BeginConnecting)
             }
             SemanticCommandId::PairOpen => Ok(self.begin_pairing(None)),
+            SemanticCommandId::ConnectInteractivePair => Ok(self.start_interactive_receiver()),
+            SemanticCommandId::EndInteractivePair => {
+                if self.state.serve_overlay.interactive().is_some() {
+                    self.invoke_semantic(SemanticCommandId::ServeClose)
+                } else if self.state.connect_overlay.interactive().is_some() {
+                    self.invoke_semantic(SemanticCommandId::ConnectClose)
+                } else {
+                    Ok(ApplicationTransition::Continue)
+                }
+            }
             SemanticCommandId::ConnectConfirm => {
                 if self.state.model.has_retarget_warning() {
                     self.state.model.accept_invite_target();
@@ -12296,30 +12317,15 @@ impl Application {
                 if self.state.connect_overlay.accepting().is_some() {
                     return Ok(ApplicationTransition::Continue);
                 }
-                if self.state.needs_first_use_identity()
-                    && self.state.settings().interactive_pairing
-                    && (self
-                        .state
-                        .connect_overlay
-                        .interactive()
-                        .is_some_and(|session| session.is_choosing_relay())
-                        || matches!(
-                            self.state
-                                .connect_overlay
-                                .clone()
-                                .choose_machine_interactive(
-                                    &mut self.state.model.discovery.clone()
-                                ),
-                            InteractiveMachineChoice::Started(Some(_))
-                        ))
+                if self
+                    .state
+                    .connect_overlay
+                    .interactive()
+                    .is_some_and(|s| s.is_choosing_relay())
                 {
-                    return Ok(self
-                        .setup_identity(RequestingOverlay::Pair, IdentityUse::InteractiveLaptop));
+                    return Ok(self.start_interactive_receiver());
                 }
                 if let Some(session) = self.state.connect_overlay.interactive_mut() {
-                    if let Some(start_req) = session.confirm_relay() {
-                        return Ok(ApplicationTransition::StartInteractiveLaptop(start_req));
-                    }
                     if let Some(code_req) = session.submit_code() {
                         return Ok(ApplicationTransition::SubmitInteractiveLaptopCode(code_req));
                     }
@@ -12335,24 +12341,20 @@ impl Application {
                         self.use_identity_again(IdentityUse::PrepareInvite)
                     });
                 }
-                if self.state.settings().interactive_pairing {
-                    match self
-                        .state
-                        .connect_overlay
-                        .choose_machine_interactive(&mut self.state.model.discovery)
-                    {
-                        InteractiveMachineChoice::Started(maybe_start) => {
-                            return Ok(maybe_start.map_or(
-                                ApplicationTransition::Continue,
-                                ApplicationTransition::StartInteractiveLaptop,
-                            ));
-                        }
-                        InteractiveMachineChoice::Told => {
-                            return Ok(ApplicationTransition::Continue);
-                        }
-                        InteractiveMachineChoice::Nothing => {}
-                    }
-                } else if self
+                if self.state.connect_overlay.invite_entry().is_some()
+                    && self.state.model.discovery.selected().is_some_and(|m| {
+                        !self
+                            .state
+                            .model
+                            .discovery
+                            .waiting_relays(&m.fingerprint)
+                            .is_empty()
+                    })
+                    && self.state.model.interactive_available().is_ok()
+                {
+                    return Ok(self.start_interactive_receiver());
+                }
+                if self
                     .state
                     .connect_overlay
                     .choose_machine(&mut self.state.model)

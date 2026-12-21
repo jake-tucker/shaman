@@ -2082,6 +2082,25 @@ pub(crate) const SCENES: &[Scene] = &[
         });
         w.model.begin_invite_ways();
     }),
+    ("interactive-send-ready", |w| {
+        pose_interactive_sender(w, false)
+    }),
+    ("interactive-sending", |w| pose_interactive_sender(w, true)),
+    ("interactive-receive-ready", |w| {
+        pose_interactive_receiver(w, false)
+    }),
+    ("interactive-receiving", |w| {
+        pose_interactive_receiver(w, true)
+    }),
+    ("interactive-busy", |w| {
+        pose_interactive_receiver(w, false);
+        let _ = w.model.apply(ClientEvent::Lifecycle {
+            event: Box::new(shaman_client_model::events::ManagedEvent::InteractiveBusy(
+                true,
+            )),
+            moment: std::time::Instant::now(),
+        });
+    }),
     ("settings-invite-handoff", |w| pose_handoff(w, None)),
     ("settings-invite-qr", |w| {
         pose_handoff(w, Some(crate::invite::example()))
@@ -9169,6 +9188,69 @@ fn pose_handoff(w: &mut Window, phone: Option<String>) {
             expires_at,
         }),
     );
+}
+
+fn pose_interactive_sender(w: &mut Window, active: bool) {
+    use shaman_client_model::interactive::{Attempt, Start};
+    pose_invite_ways(w, "ways");
+    let mut settings = w.model.settings().clone();
+    settings.interactive_pairing = true;
+    let _ = w.model.apply(fixtures::settings_event(|s| *s = settings));
+    let request = w.model.invite_ways().unwrap().request.unwrap();
+    let now = w.invite_now();
+    let id = uuid::Uuid::new_v4();
+    assert!(w.model.track_issuance(id, &request));
+    assert!(w.model.finish_issuance(
+        id,
+        Ok(shaman_protocol::IssuedInvite {
+            direct: vec![],
+            serial: 1,
+            invite: "example-invite".into(),
+            ways: request.ways,
+            expires_at: now + std::time::Duration::from_secs(600),
+        })
+    ));
+    if active {
+        let request = w.model.send_interactively(1, now).unwrap();
+        w.interactive = Some(Attempt::opening(&Start::Send(request), Some(1)));
+    }
+}
+
+fn pose_interactive_receiver(w: &mut Window, active: bool) {
+    use shaman_client_model::interactive::{Attempt, Start};
+    use shaman_protocol::{RelayMachine, RelayMachines, RelayMachinesAnswer};
+    working(w, w.platform);
+    let _ = w
+        .model
+        .apply(fixtures::settings_event(|s| s.interactive_pairing = true));
+    fixtures::peers(w, vec![]);
+    fixtures::remotes(w, vec![]);
+    let _ = w.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(fixtures::identity_standing()),
+        moment: std::time::Instant::now(),
+    });
+    crate::invite::pose_discovery(w, false);
+    let pin = "42".repeat(32);
+    let address = "https://office.example";
+    w.model.discovery.answered(
+        w.model.discovery.request().unwrap(),
+        RelayMachines {
+            address: address.into(),
+            answer: RelayMachinesAnswer::Listed {
+                machines: vec![RelayMachine {
+                    fingerprint: pin.clone(),
+                    hostname: "Studio".into(),
+                    waiting: true,
+                    remote: None,
+                }],
+                cut_short: false,
+            },
+        },
+    );
+    if active {
+        let request = w.model.receive_interactively(&pin, address).unwrap();
+        w.interactive = Some(Attempt::opening(&Start::Receive(request), None));
+    }
 }
 
 fn pose_invite_ways(w: &mut Window, scene: &str) {

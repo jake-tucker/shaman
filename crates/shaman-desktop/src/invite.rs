@@ -29,6 +29,14 @@ impl Window {
     }
     pub(crate) fn close_invite(&mut self) {
         self.invite_opener = None;
+        self.interactive_setup = None;
+        if self
+            .interactive
+            .as_ref()
+            .is_some_and(|a| a.serial.is_none())
+        {
+            self.end_interactive();
+        }
         self.offer_setup = false;
         self.model.close_invite();
         self.invite_field = TextEdit::new("");
@@ -234,6 +242,10 @@ fn discovery_body(w: &Window, kit: &Kit, mut body: El, line: impl Fn(String, Str
         return body;
     }
     let saved = w.model.machines();
+    body = crate::interactive::controls(w, kit, body, None);
+    if w.interactive.as_ref().is_some_and(|a| a.serial.is_none()) {
+        return body;
+    }
     if let Some(status) = found.status() {
         body = body.child(line("discovery-status".into(), status.into()).role("status"));
     }
@@ -746,6 +758,9 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             0,
         ))
         .modal_tx(true, move |w: &mut Window, tx: &mut Tx| {
+            if w.end_visible_attempt(false, tx) {
+                return;
+            }
             let command =
                 if verified || w.model.has_retarget_warning() || w.model.invite_login_open() {
                     Command::ConnectReviewBack

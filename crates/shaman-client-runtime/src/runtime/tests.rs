@@ -547,3 +547,82 @@ async fn discovery_cannot_cross_a_server_run() {
         matches!(handed(&mut runtime,arrival),Some(RuntimeEvent::Discovery(id,shaman_client_model::discovery::Answer::Offline)) if id==ticket)
     );
 }
+
+#[tokio::test]
+async fn interactive_stream_preserves_refusals_eof_and_owned_cancellation() {
+    use crate::RuntimeRequest;
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use shaman_client_model::interactive::{Start, Update};
+    use shaman_protocol::{SessionError, SessionErrorCode, interactive_pairing::*};
+    use uuid::Uuid;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = ManagedClient::reaching(&format!("http://{}", listener.local_addr().unwrap()));
+    let run = local.fed_instance_id();
+    let mut runtime = Runtime::new(
+        local,
+        Nothing,
+        Whereabouts::default(),
+        RuntimeTimings::default(),
+    );
+    runtime.server_run = Some(run);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let opened = tx.clone();
+    let app = Router::new()
+        .route(
+            "/v1/pairing/interactive/laptop",
+            post(async move |Json(r): Json<StartInteractiveLaptopRequest>| {
+                match r.selected_relay.as_str() {
+                    "eof" => Ok(""),
+                    "wait" => {
+                        opened.send(r.owner_id).unwrap();
+                        std::future::pending().await
+                    }
+                    _ => Err((
+                        StatusCode::CONFLICT,
+                        Json(SessionError::new(
+                            SessionErrorCode::InvalidCommand,
+                            "Already busy.",
+                        )),
+                    )),
+                }
+            }),
+        )
+        .route(
+            "/v1/pairing/interactive/laptop/cancel",
+            post(async move |Json(r): Json<CancelInteractiveRequest>| {
+                tx.send(r.owner_id).unwrap();
+                Json(InteractiveLaptopCancelAnswer::Ok)
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let start = |relay: &str, id| {
+        RuntimeRequest::Interactive(Start::Receive(StartInteractiveLaptopRequest {
+            owner_id: id,
+            expected_serving_pin: "aa".repeat(32),
+            selected_relay: relay.into(),
+        }))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3),async {
+        for relay in ["refused","eof"]{
+            let id=Uuid::new_v4();
+            runtime.runtime(start(relay,id));
+            let arrival=runtime.arrived.recv().await.unwrap();
+            let Some(RuntimeEvent::Interactive(owner,update))=handed(&mut runtime,arrival) else{panic!("missing interactive update")};
+            assert_eq!(owner,id);
+            if relay=="refused"{
+                assert!(matches!(update,Update::Refused{sending:false,error} if error.message=="Already busy." && error.code==SessionErrorCode::InvalidCommand));
+            }else{
+                assert!(matches!(update,Update::Receiving(InteractiveLaptopState::Closed{reason:InteractiveLaptopCloseReason::Disconnected})));
+            }
+        }
+        let id=Uuid::new_v4();
+        runtime.runtime(start("wait",id));
+        assert_eq!(rx.recv().await,Some(id));
+        runtime.runtime(RuntimeRequest::EndInteractive(Uuid::new_v4()));
+        assert!(runtime.interactive.is_some());
+        runtime.runtime(RuntimeRequest::EndInteractive(id));
+        assert_eq!(rx.recv().await,Some(id));
+        assert!(runtime.interactive.is_none());
+    }).await.unwrap();
+    task.abort();
+}

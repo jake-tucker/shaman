@@ -1095,6 +1095,17 @@ mod tests {
             "in the order the server holds them"
         );
         assert_eq!(row.also_named, Vec::<String>::new());
+        found.select("aaaa0000");
+        assert_eq!(found.waiting_relays("aaaa0000"), [ONE, TWO]);
+        assert!(found.waiting_relays("namesake").is_empty());
+        found.look_again(asking(2));
+        assert!(found.waiting_relays("aaaa0000").is_empty());
+        found.relays_known(asking(2), vec![ONE.to_owned(), TWO.to_owned()]);
+        found.answered(
+            asking(2),
+            listed(TWO, vec![machine("aaaa0000", "box", true)]),
+        );
+        assert_eq!(found.waiting_relays("aaaa0000"), [TWO]);
     }
 
     #[test]
