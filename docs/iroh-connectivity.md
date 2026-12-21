@@ -1,6 +1,6 @@
 # What Shaman can learn from iroh
 
-Reviewed 21 December 2026 against [iroh 395220b](https://github.com/n0-computer/iroh/tree/395220b7901c9457534049d3f16dc75652155199) and Shaman `8c8815dd1`. This is a source review. The measurements below come from earlier Shaman validation. There is no head-to-head benchmark.
+Reviewed 21 December 2026 against [iroh 395220b](https://github.com/n0-computer/iroh/tree/395220b7901c9457534049d3f16dc75652155199) and Shaman `8c8815dd1`. The comparison uses source and earlier Shaman validation. Local results at the end measure changes within Shaman. There is no head-to-head benchmark.
 
 **Keep Shaman’s transport and try iroh’s approach to network changes first.** Both systems can get a useful connection through a relay, discover a direct path and move live QUIC traffic onto it. The interesting difference is what the transport knows when a phone leaves Wi-Fi. We can test that difference with the noq dependency already in the tree.
 
@@ -95,6 +95,18 @@ Run `cargo nextest run --locked --test multipath_coordination --test h3_pairing_
 Connection details now distinguish a relay check that got no reply, a short or full-size reply, an unanswered direct probe, an authenticated answer and a QUIC-validated path. The last direct result belongs to the selected peer. Relay observations are shared locally within a network generation. Both expire after 60 seconds. The snapshot contains no addresses, and the note shared with peers omits these observations.
 
 The [Linux namespace fixture](validation/phase-4-udp-traversal.md#4-reproducible-commands-placeholders) sent full-size checks from one socket to two lab destinations. With only one reply the comparison stayed unknown. The second reply showed the same mapping under independent translation and a different mapping under destination-dependent translation. Blocking outgoing UDP produced two unanswered checks. The comparison expires after five seconds and requires the same local socket, address, interface when known, and address family. Separate HTTP/3 tests cover IPv6-only success and refreshing a relay leg. These diagnostics add no discovery traffic and do not change retry timing.
+
+## Local results for path choice
+
+**Keep the current selector.** I counted simultaneous direct routes on each change of primary or validated backups in the [client coordinator](../crates/shaman-quic/src/multipath/client.rs). The first pass required both ends to have validated the route, permission, fresh standby proof and no outstanding suspicion. The second pass counted the direct primary even while waiting for an ACK, plus every ready direct backup. Both passes treated configured and punched direct paths as direct, even though they have different priorities.
+
+| HTTP/3 cases on macOS arm64 | Runs per pass | Two healthy direct paths | Two direct paths including a primary awaiting an ACK |
+| --- | ---: | ---: | ---: |
+| Stream handoff, relay start and retry, phone wake, IPv6 punch | 80 | 0 | 0 |
+| Relay UDP retirement and listener withdrawal | 40 | 0 | 0 |
+| Positive control with Wi-Fi and Ethernet deliberately opened together | 20 | 18 | 20 |
+
+The counts use 20 runs per fixture. A run counts once if the pair ever appeared. The second pass saw both paths in every positive control. The first pass can miss the brief interval before the fixture cuts Wi-Fi. The Linux namespace run also showed at most one healthy direct path during each of its 12 scenarios. These controlled workloads cannot establish rates on user networks. They give no reason to open more paths, bias IPv6 or add a second decision maker. Revisit the switch rate and interactive latency experiment if a workload regularly has two ready paths of the same priority.
 
 ## Local results for silent loss
 
