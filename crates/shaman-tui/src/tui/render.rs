@@ -1338,10 +1338,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             theme.text.subdued,
         ));
         lines.extend(wrapped_lines(
-            &format!(
-                "Operate · routine ceiling · {} · {}",
-                review.proposed_read_access, review.other_sharing_line
-            ),
+            &review.terms(),
             content_width,
             theme.text.primary,
         ));
@@ -1351,7 +1348,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 content_width,
                 theme.feedback.warning,
             ));
-        } else {
+        } else if offer.answer.is_none() {
             let share_mark = if accepting.network_sharing() {
                 "x"
             } else {
@@ -1371,7 +1368,9 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         if let Some(error) = error {
             lines.extend(wrapped_lines(error, content_width, theme.feedback.error));
         }
-        let accept_keys = if review.supports_review {
+        let accept_keys = if offer.answer.is_some() {
+            "Enter save name · Esc back"
+        } else if review.supports_review {
             "Tab toggle sharing · Enter accept · Esc back"
         } else {
             "Enter accept · Esc back"
@@ -1641,7 +1640,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         selected_row,
         overlay.offer_to_withdraw().is_some(),
     ) {
-        (true, Some(PickerRow::Offer(offer)), _) if offer.is_paused() => {
+        (true, Some(PickerRow::Offer(offer)), _) if offer.answer.is_some() => {
             "x end offer and keep original access · any other key cancels"
         }
         (true, Some(PickerRow::Offer(_)), _) => "x confirm declining · any other key cancels",
@@ -1651,8 +1650,13 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "x confirm removal, which ends the offer too · any other key cancels"
         }
         (true, _, _) => "x confirm removal · any other key cancels",
-        (false, Some(PickerRow::Offer(offer)), _) if offer.is_paused() => {
+        (false, Some(PickerRow::Offer(offer)), _)
+            if offer.is_paused() || offer.answer.as_ref().is_some_and(|a| a.redeeming) =>
+        {
             "↑↓ choose · x cancel acceptance · Esc close"
+        }
+        (false, Some(PickerRow::Offer(o)), _) if o.answer.is_some() => {
+            "↑↓ choose · Enter change name · x cancel acceptance · Esc close"
         }
         (false, Some(PickerRow::Offer(_)), _) => {
             "↑↓ choose · Enter name & accept · x decline · Esc close"
@@ -1738,7 +1742,10 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     if let Some(rows) = overlay.picker_rows() {
         remote_rows.extend(rows.offers().map(|(index, offer)| {
             let selected = index == overlay.selected();
-            let answered = offer.answer.as_ref().map_or("", |_| {
+            let answered = offer.answer.as_ref().map_or("", |answer| {
+                if answer.redeeming {
+                    return " · pairing now";
+                }
                 if offer.is_paused() {
                     " · paused"
                 } else {

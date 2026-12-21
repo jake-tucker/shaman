@@ -1703,10 +1703,23 @@ impl ConnectOverlay {
     /// longer stands has its reader told so, back at the picker; where its
     /// answer is awaited, that answer says.
     pub(super) fn take_offers(&mut self, offers: PairBackOffers) {
+        let before = self.selected_row().and_then(|row| match row {
+            PickerRow::Offer(o) => Some((o.id, o.answer.clone())),
+            _ => None,
+        });
         self.offers.take(offers);
+        if let Some((id, answer)) = before
+            && !matches!(self.selected_row(),Some(PickerRow::Offer(o)) if o.id==id && o.answer==answer)
+            && let ConnectOverlayState::RemotePicker { armed, .. } = &mut self.state
+        {
+            *armed = false;
+        }
         let exit = match &self.state {
             ConnectOverlayState::Accepting(form) => match self.offers.held(form.offer().id) {
                 Some(offer) if offer.is_paused() => Some("This offer is paused"),
+                Some(o) if !form.asked() && o.answer != form.offer().answer => {
+                    Some("That offer has changed")
+                }
                 None if !form.asked() => Some("That offer no longer stands"),
                 _ => None,
             },
@@ -1767,7 +1780,7 @@ impl ConnectOverlay {
         let Some(PickerRow::Offer(offer)) = self.selected_row() else {
             return;
         };
-        if offer.is_paused() {
+        if offer.is_paused() || offer.answer.as_ref().is_some_and(|a| a.redeeming) {
             return;
         }
         let offer = offer.clone();
@@ -1784,7 +1797,9 @@ impl ConnectOverlay {
 
     /// Asks for the offer being accepted to be, under the name typed, where it
     /// names anything, carrying the reviewed reverse sharing choice.
-    pub(super) fn accept_offer(&mut self) -> Option<(uuid::Uuid, String, Option<bool>)> {
+    pub(super) fn accept_offer(
+        &mut self,
+    ) -> Option<(uuid::Uuid, crate::protocol::AnswerOfferRequest)> {
         let ConnectOverlayState::Accepting(accepting) = &mut self.state else {
             return None;
         };
@@ -1821,11 +1836,13 @@ impl ConnectOverlay {
 
     /// Declining is asked for twice, as ending a Pairing is: the first press
     /// arms it, and the second answers the offer the selected row is.
-    pub(super) fn decline_selected(&mut self) -> Option<uuid::Uuid> {
+    pub(super) fn decline_selected(
+        &mut self,
+    ) -> Option<(uuid::Uuid, crate::protocol::AnswerOfferRequest)> {
         let Some(PickerRow::Offer(offer)) = self.selected_row() else {
             return None;
         };
-        let id = offer.id;
+        let id = (offer.id, shaman_client_model::access::decline_offer(offer));
         let ConnectOverlayState::RemotePicker { armed, .. } = &mut self.state else {
             return None;
         };

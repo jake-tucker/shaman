@@ -769,7 +769,7 @@ fn machine_access_joins_only_full_pins_and_keeps_each_direction_independent() {
 }
 
 #[test]
-fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
+fn a_pending_offer_grants_nothing_and_can_be_reviewed_in_either_client() {
     let peer = operating();
     let mut flow = crate::access::AccessFlow::default();
     flow.offers.held.push(shaman_protocol::HeldOffer {
@@ -797,17 +797,38 @@ fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
     assert!(
         flow.outstanding(crate::access::OfferRoute::Desktop)[0]
             .1
-            .ends_with("Answer in /connect in the TUI.")
+            .ends_with("Answer in Manage.")
     );
     assert!(flow.offers.held[0].notice);
 
     use crate::access::{OfferRoute, PendingOffer};
+    let mut notices = crate::access::OfferNotices::default();
+    notices.observe(&flow.offers.held);
+    let id = flow.offers.held[0].id;
+    assert_eq!(notices.take_claims(), vec![id]);
     flow.offers.held[0].notice = false;
     flow.offers.held[0].answer = Some(shaman_protocol::OfferAcceptance {
+        redeeming: false,
         name: "studio".into(),
         network_sharing: None,
         held_up: Some(shaman_protocol::OfferHeldUp::TermsChanged),
     });
+    notices.observe(&flow.offers.held);
+    assert!(notices.claimed(id, true, &flow.offers.held).is_none());
+    let mut waiting = flow.offers.held[0].clone();
+    let approve = crate::access::approve_offer;
+    assert!(approve(&waiting, "other", true, &[]).is_err());
+    waiting.answer.as_mut().unwrap().held_up = None;
+    assert!(approve(&waiting, "other", true, &["other".into()]).is_err());
+    assert_eq!(
+        approve(&waiting, " other ", true, &[]).unwrap(),
+        shaman_protocol::AnswerOfferRequest::Rename {
+            expected: "studio".into(),
+            name: "other".into()
+        }
+    );
+    waiting.answer.as_mut().unwrap().redeeming = true;
+    assert!(approve(&waiting, "other", true, &[]).is_err());
     let peers = [peer];
     let rows = flow.machines(&peers, &[]);
     let pending = rows[0].pending_outbound().unwrap();
@@ -820,7 +841,7 @@ fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
     );
     for (route, destination) in [
         (OfferRoute::Terminal, "/connect"),
-        (OfferRoute::Desktop, "/connect in the TUI"),
+        (OfferRoute::Desktop, "Manage"),
     ] {
         let guidance = pending.guidance(route);
         assert!(guidance.contains("fresh ordinary invite"));

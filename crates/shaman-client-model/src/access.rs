@@ -167,7 +167,10 @@ impl PendingOffer {
     pub fn guidance(self, route: OfferRoute) -> String {
         let destination = match route {
             OfferRoute::Terminal => "/connect",
-            OfferRoute::Desktop => "/connect in the TUI",
+            OfferRoute::Desktop if matches!(self, Self::Made | Self::Withdrawing) => {
+                "/connect in the TUI"
+            }
+            OfferRoute::Desktop => "Manage",
         };
         let action = match self {
             Self::Paused(reason) => return format!("{reason} Cancel acceptance in {destination}."),
@@ -508,12 +511,14 @@ impl MachineAccess<'_> {
         format!("All inbound access to {here} ends. Outbound pairings stay in place.")
     }
 
-    pub fn pending_outbound(&self) -> Option<PendingOffer> {
+    pub fn held_offer(&self) -> Option<&shaman_protocol::HeldOffer> {
         self.offers
             .held
             .iter()
             .find(|offer| offer.fingerprint == self.fingerprint)
-            .map(PendingOffer::held)
+    }
+    pub fn pending_outbound(&self) -> Option<PendingOffer> {
+        self.held_offer().map(PendingOffer::held)
     }
 
     pub fn pending_inbound(&self) -> Option<PendingOffer> {
@@ -722,5 +727,99 @@ impl crate::client::ClientModel {
         } else {
             format!("{effects} {}", words.effects)
         }
+    }
+}
+
+/// The id pins immutable terms. A name edit never authorises new terms.
+pub fn approve_offer(
+    offer: &shaman_protocol::HeldOffer,
+    input: &str,
+    sharing: bool,
+    known: &[String],
+) -> Result<shaman_protocol::AnswerOfferRequest, String> {
+    use shaman_protocol::AnswerOfferRequest as Answer;
+    let name = input.trim().to_owned();
+    if name.is_empty() {
+        return Err("Remote name cannot be empty".into());
+    }
+    if known.contains(&name) {
+        return Err(format!("A remote named `{name}` already exists"));
+    }
+    match &offer.answer {
+        None => Ok(Answer::Accept {
+            name,
+            network_sharing: offer.supports_network_sharing_review.then_some(sharing),
+        }),
+        Some(answer) if !answer.redeeming && !offer.is_paused() => Ok(Answer::Rename {
+            expected: answer.name.clone(),
+            name,
+        }),
+        _ => Err("This name is locked.".into()),
+    }
+}
+pub fn decline_offer(offer: &shaman_protocol::HeldOffer) -> shaman_protocol::AnswerOfferRequest {
+    use shaman_protocol::AnswerOfferRequest as Answer;
+    match &offer.answer {
+        Some(answer) => Answer::Cancel {
+            expected: answer.name.clone(),
+        },
+        None => Answer::Decline,
+    }
+}
+pub fn pending_notice(offer: &shaman_protocol::HeldOffer, id: uuid::Uuid) -> bool {
+    offer.id == id && offer.answer.is_none()
+}
+
+/// Local to one attachment. A claim update can clear the notice flag before
+/// its reply arrives. Only an answer or removal invalidates an in-flight claim.
+#[derive(Clone, Debug, Default)]
+pub struct OfferNotices {
+    pending: Vec<uuid::Uuid>,
+    claiming: std::collections::HashSet<uuid::Uuid>,
+    heard: std::collections::HashSet<uuid::Uuid>,
+}
+impl OfferNotices {
+    pub fn observe(&mut self, held: &[shaman_protocol::HeldOffer]) {
+        let standing = |id: &uuid::Uuid| held.iter().any(|o| pending_notice(o, *id));
+        self.claiming.retain(standing);
+        self.heard.retain(standing);
+        self.pending.retain(standing);
+        for o in held {
+            if o.notice && o.answer.is_none() && self.heard.insert(o.id) {
+                self.pending.push(o.id);
+            }
+        }
+    }
+    pub fn next_claim(&self) -> Option<uuid::Uuid> {
+        self.pending.first().copied()
+    }
+    pub fn take_claims(&mut self) -> Vec<uuid::Uuid> {
+        let ids = std::mem::take(&mut self.pending);
+        self.claiming.extend(ids.iter().copied());
+        ids
+    }
+    pub fn claimed<'a>(
+        &mut self,
+        id: uuid::Uuid,
+        won: bool,
+        held: &'a [shaman_protocol::HeldOffer],
+    ) -> Option<&'a shaman_protocol::HeldOffer> {
+        if !self.claiming.remove(&id) || !won {
+            return None;
+        }
+        held.iter().find(|o| pending_notice(o, id))
+    }
+}
+/// How long ago `at` was, as long as an offer has stood.
+pub fn offer_age(
+    at: shaman_protocol::SessionTimestamp,
+    now: shaman_protocol::SessionTimestamp,
+) -> String {
+    let seconds = now.0.saturating_sub(at.0) / 1_000;
+    match seconds {
+        0..=59 => "just now".to_owned(),
+        60..=3_599 => format!("{}m ago", seconds / 60),
+        3_600..=86_399 => format!("{}h ago", seconds / 3_600),
+        _ => format!("{}d ago", seconds / 86_400),
     }
 }

@@ -26,6 +26,7 @@ use crate::run::own::{OwnRequest, PeersAnswer, PeersRequest};
 use crate::theme;
 use crate::window::Window;
 
+mod offers;
 pub(crate) mod removal;
 #[cfg(test)]
 mod tests;
@@ -85,6 +86,7 @@ pub(crate) fn capability_key(capability: PeerCapability) -> String {
 /// What the window holds of the section beside the Peers the model has.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeersView {
+    offer: Option<offers::Review>,
     #[cfg(any(debug_assertions, test))]
     pub(crate) preview_editor: bool,
     #[cfg(any(debug_assertions, test))]
@@ -199,6 +201,7 @@ impl PeersView {
     }
 
     pub(super) fn discard_input(&mut self) {
+        self.offer = None;
         self.edit.take_if(|edit| !edit.is_saving());
         self.sharing_review = None;
     }
@@ -317,7 +320,9 @@ impl Window {
             return true;
         }
         let peers = &mut self.settings.peers;
-        let key = if let Some((id, _)) = peers.sharing_review.take() {
+        let key = if let Some(review) = peers.offer.take_if(|f| !f.busy) {
+            part_key(&review.offer.fingerprint, "review-offer")
+        } else if let Some((id, _)) = peers.sharing_review.take() {
             part_key(&id, "sharing-toggle")
         } else if let Some(id) = peers.expanded_details.take() {
             part_key(&id, "details")
@@ -348,6 +353,8 @@ impl Window {
             return;
         }
         view.opened_here.retain(|opened| opened != pin);
+        view.offer
+            .take_if(|form| form.offer.fingerprint == pin && !form.busy);
 
         if self.model.access_reading().editor.editing(pin) {
             self.model.remote_editor().close();
@@ -1104,6 +1111,9 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
             ));
             if let Some(offer) = outbound {
                 body = body.child(pending("pending-outbound", offer));
+                if let Some(held) = machine.held_offer() {
+                    body = body.child(offers::view(window, held, kit));
+                }
             }
             for remote in &machine.remotes {
                 body = body.child(remote_controls(window, remote, kit));

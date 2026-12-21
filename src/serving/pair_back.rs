@@ -603,6 +603,7 @@ impl PairBack {
                 let answer = match &offer.standing {
                     Standing::Waiting => None,
                     Standing::Paused { name, reason } => Some(OfferAcceptance {
+                        redeeming: false,
                         name: name.clone(),
                         held_up: Some(reason.clone()),
                         network_sharing: None,
@@ -615,6 +616,7 @@ impl PairBack {
                         name,
                         network_sharing,
                     } => Some(OfferAcceptance {
+                        redeeming: matches!(offer.standing, Standing::Redeeming { .. }),
                         name: name.clone(),
                         held_up: self.held_up(offer.id),
                         network_sharing: *network_sharing,
@@ -1409,16 +1411,39 @@ impl PairBack {
         id: Uuid,
         answer: AnswerOfferRequest,
     ) -> std::result::Result<(), PairingFailure> {
-        let (name, accepted_network_sharing) = match answer {
-            AnswerOfferRequest::Decline => {
+        let stale = || {
+            PairingFailure::new(
+                SessionErrorCode::PairBackNotOfferable,
+                "The offer has changed. Review it again.",
+            )
+        };
+        let (name, accepted_network_sharing, expected) = match answer {
+            AnswerOfferRequest::Decline | AnswerOfferRequest::Cancel { .. } => {
                 return self
-                    .change_held(redeemer, id, |offer| *offer = None)?
-                    .ok_or_else(offer_not_found);
+                    .change_held(redeemer, id, |slot| {
+                        let offer = slot.as_ref().ok_or_else(offer_not_found)?;
+                        match (&answer, &offer.standing) {
+                            (AnswerOfferRequest::Decline, Standing::Waiting) => {}
+                            (
+                                AnswerOfferRequest::Cancel { expected },
+                                Standing::Accepted { name, .. }
+                                | Standing::Redeeming { name, .. }
+                                | Standing::Paused { name, .. },
+                            ) if expected == name => {}
+                            _ => return Err(stale()),
+                        }
+                        *slot = None;
+                        Ok(())
+                    })?
+                    .ok_or_else(offer_not_found)?;
+            }
+            AnswerOfferRequest::Rename { expected, name } => {
+                (name.trim().to_owned(), None, Some(expected))
             }
             AnswerOfferRequest::Accept {
                 name,
                 network_sharing,
-            } => (name.trim().to_owned(), network_sharing),
+            } => (name.trim().to_owned(), network_sharing, None),
         };
         validate_remote_name(&name)?;
         redeemer.ensure_remote_name_available(&name)?;
@@ -1433,38 +1458,44 @@ impl PairBack {
             ));
         }
         self.change_held(redeemer, id, |offer| {
-                let offer = offer.as_mut().ok_or_else(offer_not_found)?;
-                match &offer.standing {
-                    Standing::Paused { reason, .. } => {
-                        let why = reason.pause_reason().unwrap_or("Review a fresh ordinary invite.");
-                        return Err(PairingFailure::new(SessionErrorCode::PairBackNotOfferable,
-                            format!("This offer is paused. {why} You can cancel acceptance.")));
-                    }
-                    Standing::Redeeming { .. } => return Err(PairingFailure::new(
+            let offer = offer.as_mut().ok_or_else(offer_not_found)?;
+            let network_sharing = match &offer.standing {
+                Standing::Paused { reason, .. } => {
+                    let why = reason
+                        .pause_reason()
+                        .unwrap_or("Review a fresh ordinary invite.");
+                    return Err(PairingFailure::new(
+                        SessionErrorCode::PairBackNotOfferable,
+                        format!("This offer is paused. {why} You can cancel acceptance."),
+                    ));
+                }
+                Standing::Redeeming { .. } => {
+                    return Err(PairingFailure::new(
                         SessionErrorCode::OfferBeingRedeemed,
-                        "This machine is pairing with that one right now, under the name it was given. Look again in a moment",
-                    )),
-                    Standing::Waiting | Standing::Accepted { .. } => {}
+                        "Pairing is in progress. The name is locked.",
+                    ));
                 }
-                let network_sharing = offer.reviewed.and(accepted_network_sharing);
-                if offer.standing == Standing::Waiting {
-                    offer.approved = Some(
-                        crate::protocol::pair_back_terms(
-                            offer.reviewed.is_some_and(|r| r.proposed_network_read),
-                        )
-                        .into(),
-                    );
+                Standing::Waiting if expected.is_none() => {
+                    let read = offer.reviewed.is_some_and(|r| r.proposed_network_read);
+                    offer.approved = Some(crate::protocol::pair_back_terms(read).into());
+                    offer.reviewed.and(accepted_network_sharing)
                 }
-                offer.standing = Standing::Accepted {
-                    name,
+                Standing::Accepted {
+                    name: current,
                     network_sharing,
-                };
-                if offer.notice == Notice::Untold {
-                    offer.notice = Notice::Passed;
-                }
-                Ok(())
-            })?
-            .ok_or_else(offer_not_found)??;
+                } if expected.as_ref() == Some(current) => *network_sharing,
+                _ => return Err(stale()),
+            };
+            offer.standing = Standing::Accepted {
+                name,
+                network_sharing,
+            };
+            if offer.notice == Notice::Untold {
+                offer.notice = Notice::Passed;
+            }
+            Ok(())
+        })?
+        .ok_or_else(offer_not_found)??;
         self.start_afresh(id);
         self.offers_changed(redeemer);
         Ok(())
@@ -1482,6 +1513,9 @@ impl PairBack {
     ) -> std::result::Result<bool, PairingFailure> {
         self.change_held(redeemer, id, |held| {
             let offer = held.as_mut().expect("change_held matched the offer ID");
+            if offer.standing != Standing::Waiting {
+                return false;
+            }
             match offer.notice {
                 Notice::Given(given_to) => given_to == claimant,
                 Notice::Passed => false,
@@ -2528,8 +2562,14 @@ mod tests {
                 assert!(
                     refusal.message.contains("paused") && refusal.message.contains("Check pairing")
                 );
+                let expected = started.offers().borrow().held[0]
+                    .answer
+                    .as_ref()
+                    .unwrap()
+                    .name
+                    .clone();
                 started
-                    .answer_offer(id, AnswerOfferRequest::Decline)
+                    .answer_offer(id, AnswerOfferRequest::Cancel { expected })
                     .unwrap_or_else(|e| panic!("{}", e.message));
                 check_access(&started);
             } else {

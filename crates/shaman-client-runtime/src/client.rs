@@ -104,6 +104,37 @@ impl<'a, A> OwnRequestContext<'a, A> {
         self.refusals.clone()
     }
 
+    pub fn claim_offer_notice(&self, id: uuid::Uuid, answer: fn(uuid::Uuid, bool) -> A)
+    where
+        A: Send + 'static,
+    {
+        crate::access::spawn_offer_notice_claim(
+            self.access_commands(),
+            id,
+            self.claimant,
+            self.access_answers(),
+            answer,
+        );
+    }
+    pub fn answer_offer(
+        &self,
+        id: uuid::Uuid,
+        request: shaman_protocol::AnswerOfferRequest,
+        answer: fn(uuid::Uuid, Option<String>) -> A,
+    ) where
+        A: Send + 'static,
+    {
+        let commands = self.access_commands();
+        let answers = self.access_answers();
+        tokio::spawn(async move {
+            let error = commands
+                .answer_offer(id, request)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let _ = answers.send(answer(id, error));
+        });
+    }
     /// Retry a lost claim reply as this same client, on this attachment only.
     pub fn claim_login_notice(
         &self,

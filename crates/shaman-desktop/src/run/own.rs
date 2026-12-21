@@ -25,6 +25,8 @@ pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnRequest {
     IssueInvite(uuid::Uuid, Box<shaman_protocol::IssueInviteRequest>),
+    ClaimOffer(uuid::Uuid),
+    AnswerOffer(uuid::Uuid, shaman_protocol::AnswerOfferRequest),
     ClaimLogin(String, uuid::Uuid),
     Providers(ProvidersRequest),
     Peers(PeersRequest),
@@ -93,6 +95,8 @@ pub enum PassiveStandingUpdate {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnAnswer {
     InviteIssued(uuid::Uuid, shaman_client_model::invite_ways::IssueResult),
+    OfferClaim(uuid::Uuid, bool),
+    OfferAnswered(uuid::Uuid, Option<String>),
     LoginClaim(String, uuid::Uuid, bool),
     Providers(ProvidersAnswer),
     Peers(PeersAnswer),
@@ -289,6 +293,14 @@ pub(crate) fn carry_out(
     request: OwnRequest,
     context: shaman_client_runtime::OwnRequestContext<'_, OwnAnswer>,
 ) {
+    if let OwnRequest::ClaimOffer(id) = request {
+        context.claim_offer_notice(id, OwnAnswer::OfferClaim);
+        return;
+    }
+    if let OwnRequest::AnswerOffer(id, answer) = request {
+        context.answer_offer(id, answer, OwnAnswer::OfferAnswered);
+        return;
+    }
     if let OwnRequest::ClaimLogin(address, lapse) = request {
         context.claim_login_notice(address, lapse, OwnAnswer::LoginClaim);
         return;
@@ -301,12 +313,14 @@ pub(crate) fn carry_out(
     tokio::spawn(async move {
         let failure = |error: anyhow::Error| ProviderFailure::of(&error);
         match request {
-            OwnRequest::ClaimLogin(..) => unreachable!(),
             OwnRequest::IssueInvite(id, request) => {
                 let result =
                     shaman_client_runtime::access::issue_invite(&administration, *request).await;
                 let _ = answers.send(OwnAnswer::InviteIssued(id, result));
             }
+            OwnRequest::ClaimOffer(..)
+            | OwnRequest::AnswerOffer(..)
+            | OwnRequest::ClaimLogin(..) => unreachable!(),
             OwnRequest::MarkOnboarded { request_id } => {
                 let result = general.mark_onboarded().await.map_err(failure);
                 let _ = other.send(OwnAnswer::MarkedOnboarded { request_id, result });

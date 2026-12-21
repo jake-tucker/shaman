@@ -1086,7 +1086,12 @@ async fn a_withdrawal_losing_the_race_to_a_landed_commit_leaves_an_ordinary_pair
         if decline {
             workstation
                 .client
-                .answer_offer(offer.id, AnswerOfferRequest::Decline)
+                .answer_offer(
+                    offer.id,
+                    AnswerOfferRequest::Cancel {
+                        expected: offer.answer.unwrap().name,
+                    },
+                )
                 .await
                 .unwrap();
         } else {
@@ -1331,9 +1336,9 @@ async fn a_look_inside_the_bound_on_tries_is_owed_a_try_when_it_passes() {
         .client
         .answer_offer(
             offer.id,
-            AnswerOfferRequest::Accept {
+            AnswerOfferRequest::Rename {
                 name: "free-name".to_owned(),
-                network_sharing: None,
+                expected: offer.answer.unwrap().name,
             },
         )
         .await

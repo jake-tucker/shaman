@@ -1163,10 +1163,52 @@ fn narrow_namesakes_keep_separate_buttons_and_paused_grants_in_each_direction() 
 }
 
 #[test]
-fn manage_tracks_a_held_offer_before_and_after_acceptance_without_claiming_it() {
-    use shaman_protocol::{HeldOffer, OfferAcceptance, PairBackOffers, SessionTimestamp};
-    let peer = laptop();
-    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+fn review_later_and_confirm_decline_on_each_platform() {
+    for platform in crate::platform::Platform::ALL {
+        let peer = laptop();
+        let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+        rt.update(|w, _| w.platform = platform);
+        land(
+            &mut rt,
+            server(ManagedEvent::PairBack(standing_offer(&peer))),
+        );
+        settled(&mut rt);
+        let open = part_key(&peer.fingerprint, "review-offer");
+        let click = |rt: &mut Runtime<Window>, key: &str, label: &str| {
+            rt.update(|_, tx| {
+                tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key.to_owned())
+            });
+            settled(rt);
+            let node = element(rt, key);
+            assert_eq!(node.role, "button");
+            assert_eq!(node.label.as_deref(), Some(label));
+            press(rt, key);
+            settled(rt);
+        };
+        click(&mut rt, &open, "Review offer");
+        let name = element(&rt, "offer-name");
+        assert_eq!(name.label.as_deref(), Some("Local name"));
+        assert_eq!(name.role, "textbox");
+        click(&mut rt, "offer-later", "Later");
+        click(&mut rt, &open, "Review offer");
+        click(&mut rt, "offer-decline", "Decline");
+        assert!(
+            !asked(&mut replies)
+                .iter()
+                .any(|a| matches!(a, Ask::Own(OwnRequest::AnswerOffer(..))))
+        );
+        click(&mut rt, "offer-decline", "Confirm decline");
+        assert!(asked(&mut replies).iter().any(|a| matches!(
+            a,
+            Ask::Own(OwnRequest::AnswerOffer(
+                _,
+                shaman_protocol::AnswerOfferRequest::Decline
+            ))
+        )));
+    }
+}
+fn standing_offer(peer: &Peer) -> shaman_protocol::PairBackOffers {
+    use shaman_protocol::{HeldOffer, PairBackOffers, SessionTimestamp};
     let mut offers = PairBackOffers::default();
     offers.held.push(HeldOffer {
         id: uuid::Uuid::nil(),
@@ -1180,37 +1222,102 @@ fn manage_tracks_a_held_offer_before_and_after_acceptance_without_claiming_it() 
         peer_network_sharing: None,
         supports_network_sharing_review: false,
     });
+    offers
+}
+#[test]
+fn winning_notice_opens_review_and_acceptance_is_local() {
+    let Opened { mut rt, .. } = opened();
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    let peer = laptop();
+    tell(&mut rt, std::slice::from_ref(&peer));
+    let mut offers = standing_offer(&peer);
+    let id = offers.held[0].id;
+    land(&mut rt, server(ManagedEvent::PairBack(offers.clone())));
+    settled(&mut rt);
+    offers.held[0].notice = false;
+    land(&mut rt, server(ManagedEvent::PairBack(offers)));
+    hand_own(&mut rt, OwnAnswer::OfferClaim(id, true));
+    settled(&mut rt);
+    let action = element(&rt, "notice-strip-action");
+    assert_eq!(action.role, "button");
+    assert_eq!(action.label.as_deref(), Some("Review offer"));
+    press(&mut rt, "notice-strip-action");
+    settled(&mut rt);
+    let accept = element(&rt, "offer-accept");
+    assert_eq!(accept.role, "button");
+    assert_eq!(accept.label.as_deref(), Some("Accept"));
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, "offer-accept"));
+    settled(&mut rt);
+    press(&mut rt, "offer-accept");
+    assert!(asked(&mut replies).iter().any(|a|matches!(a,Ask::Own(OwnRequest::AnswerOffer(actual,shaman_protocol::AnswerOfferRequest::Accept{name,network_sharing:None})) if actual==&id && name=="studio")));
+}
+#[test]
+fn late_claim_does_not_interrupt_after_an_answer() {
+    let Opened { mut rt, .. } = opened();
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    let mut offers = standing_offer(&laptop());
+    let id = offers.held[0].id;
+    rt.update(|w, tx| w.land(tx, server(ManagedEvent::PairBack(offers.clone()))));
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|a| matches!(a, Ask::Own(OwnRequest::ClaimOffer(_))))
+    );
+    settled(&mut rt);
+    assert_eq!(
+        asked(&mut replies)
+            .iter()
+            .filter(|a| matches!(a, Ask::Own(OwnRequest::ClaimOffer(_))))
+            .count(),
+        1
+    );
+    offers.held[0].notice = false;
+    offers.held[0].answer = Some(shaman_protocol::OfferAcceptance {
+        redeeming: false,
+        name: "studio".into(),
+        held_up: None,
+        network_sharing: None,
+    });
+    land(&mut rt, server(ManagedEvent::PairBack(offers)));
+    hand_own(&mut rt, OwnAnswer::OfferClaim(id, true));
+    assert!(!matches!(
+        rt.state.notices.current().map(|n| &n.id),
+        Some(crate::notice_strip::StripNoticeId::Offer(_))
+    ));
+}
+#[test]
+fn manage_tracks_a_held_offer_before_and_after_acceptance_without_claiming_it() {
+    use shaman_protocol::{OfferAcceptance, PairBackOffers};
+    let peer = laptop();
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+    let mut offers = standing_offer(&peer);
     let key = |part: &str| part_key(&peer.fingerprint, part);
     let accepted = OfferAcceptance {
+        redeeming: false,
         name: "studio".into(),
         held_up: None,
         network_sharing: None,
     };
     let paused = OfferAcceptance {
+        redeeming: false,
         held_up: Some(shaman_protocol::OfferHeldUp::TermsChanged),
         ..accepted.clone()
     };
     for (answer, summary, guidance) in [
-        (
-            None,
-            "Offer pending · no access",
-            "Answer in /connect in the TUI.",
-        ),
+        (None, "Offer pending · no access", "Answer in Manage."),
         (
             Some(accepted),
             "Pairing back pending · no access",
-            "Check progress in /connect in the TUI.",
+            "Check progress in Manage.",
         ),
         (
             Some(paused),
             "Pairing back paused",
-            "Permissions or ceiling changed. Use a fresh ordinary invite and review access. Cancel acceptance in /connect in the TUI.",
+            "Permissions or ceiling changed. Use a fresh ordinary invite and review access. Cancel acceptance in Manage.",
         ),
-        (
-            None,
-            "Offer pending · no access",
-            "Answer in /connect in the TUI.",
-        ),
+        (None, "Offer pending · no access", "Answer in Manage."),
     ] {
         offers.held[0].notice = answer.is_none();
         offers.held[0].answer = answer;

@@ -432,6 +432,13 @@ pub struct PairBackOfferReview {
 }
 
 impl PairBackOfferReview {
+    pub fn terms(&self) -> String {
+        format!(
+            "Operate · routine ceiling · {} · {}",
+            self.proposed_read_access, self.other_sharing_line
+        )
+    }
+
     /// Builds the reverse pair-back review for `offer`.
     pub fn of(offer: &HeldOffer) -> Self {
         if !offer.supports_network_sharing_review {

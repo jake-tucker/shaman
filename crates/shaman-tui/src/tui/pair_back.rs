@@ -358,7 +358,7 @@ impl Accepting {
     }
 
     pub(super) fn toggle_network_sharing(&mut self) -> bool {
-        if !self.review.supports_review || self.asked {
+        if self.offer.answer.is_some() || !self.review.supports_review || self.asked {
             return false;
         }
         self.network_sharing = !self.network_sharing;
@@ -395,25 +395,28 @@ impl Accepting {
     /// Asks for it to be accepted under the name typed, where that can name a
     /// Remote among those `known`, carrying this machine's reviewed reverse
     /// sharing choice (`None` for legacy offers, which stay private).
-    pub(super) fn ask(&mut self, known: &[String]) -> Option<(uuid::Uuid, String, Option<bool>)> {
+    pub(super) fn ask(
+        &mut self,
+        known: &[String],
+    ) -> Option<(uuid::Uuid, crate::protocol::AnswerOfferRequest)> {
         if self.asked {
             return None;
         }
-        let name = self.name.trim().to_owned();
-        if name.is_empty() {
-            self.error = Some("Remote name cannot be empty".to_owned());
-            return None;
+        match shaman_client_model::access::approve_offer(
+            &self.offer,
+            &self.name,
+            self.network_sharing,
+            known,
+        ) {
+            Ok(answer) => {
+                self.asked = true;
+                Some((self.offer.id, answer))
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
         }
-        if known.iter().any(|known| known == &name) {
-            self.error = Some(format!("A remote named `{name}` already exists"));
-            return None;
-        }
-        self.asked = true;
-        Some((
-            self.offer.id,
-            name,
-            self.review.supports_review.then_some(self.network_sharing),
-        ))
     }
 
     /// Takes that the Server refused it for `error`, with the name to change.
@@ -433,17 +436,7 @@ pub(super) fn said_name(name: &str) -> String {
     }
 }
 
-/// How long ago `at` was, as long as an offer has stood.
-fn since(at: SessionTimestamp, now: SessionTimestamp) -> String {
-    let seconds = now.0.saturating_sub(at.0) / 1_000;
-    match seconds {
-        0..=59 => "just now".to_owned(),
-        60..=3_599 => format!("{}m ago", seconds / 60),
-        3_600..=86_399 => format!("{}h ago", seconds / 3_600),
-        _ => format!("{}d ago", seconds / 86_400),
-    }
-}
-
+use shaman_client_model::access::offer_age as since;
 /// The row of an offer this Server holds: which machine it is, told apart from
 /// any other using its name, and how long it has stood.
 pub(super) fn held_row(offer: &HeldOffer, now: SessionTimestamp) -> String {
@@ -493,6 +486,12 @@ pub(super) fn held_detail(offer: &HeldOffer) -> Vec<String> {
              it does not already have"
         )];
     };
+    if answer.redeeming {
+        return vec![format!(
+            "Pairing as {}. The name is locked.",
+            said_name(&answer.name)
+        )];
+    }
     let paused = || {
         let reason = answer
             .pause_reason()
