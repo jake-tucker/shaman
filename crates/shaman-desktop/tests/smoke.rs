@@ -154,6 +154,7 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-serving-partial",
         "settings-serving-running",
         "settings-identity-setup",
+        "settings-identity-recovery",
         "subagent-remote-management",
         "settings-experimental",
         "settings-providers",

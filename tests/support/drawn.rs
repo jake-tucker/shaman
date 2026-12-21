@@ -52,6 +52,7 @@ pub fn access_snapshot(application: &mut Application) {
         ManagedEvent::Peers(vec![]),
         ManagedEvent::Remotes(vec![]),
         ManagedEvent::IdentityStanding(shaman_protocol::IdentityStanding {
+            review: Some([1; 32]),
             backing: shaman_protocol::IdentityBacking::None,
             allow_software: None,
             release_build: false,

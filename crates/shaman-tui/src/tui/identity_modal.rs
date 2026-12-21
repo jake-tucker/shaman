@@ -16,7 +16,7 @@
 //!   is offered over a locked keychain, and no new identity over a key that
 //!   may yet be got: the command line keeps both, deliberately.
 //! - The key is gone for good: what a new identity would end, and starting
-//!   again with one (`Start again with a new identity`).
+//!   again with one (`Replace identity`).
 //!
 //! Allowing software, or starting again, tries the use it interrupted again
 //! at once, so the reader lands where they were going. `/serve`'s move of a
@@ -65,8 +65,8 @@ pub use shaman_client_model::identity_step::IdentityUse;
 pub enum IdentityAct {
     /// Let a new key be kept in this software, on this machine alone.
     AllowSoftware(SoftwareFallbackTier),
-    /// Start again with a new identity, ending every Pairing and Relay Login.
-    Reset,
+    /// Replace identity, ending every Pairing and Relay Login.
+    Replace,
     /// Replace the software-backed key with one in hardware, ending every
     /// Pairing and Relay Login.
     MoveToHardware,
@@ -78,7 +78,7 @@ impl IdentityAct {
         match self {
             Self::AllowSoftware(SoftwareFallbackTier::System) => "Use platform credential store",
             Self::AllowSoftware(_) => "Use owner-only file",
-            Self::Reset => "Start again with a new identity",
+            Self::Replace => "Replace identity",
             Self::MoveToHardware => "Move to hardware",
         }
     }
@@ -146,6 +146,7 @@ pub(super) struct IdentityButtons {
 /// The modal, while it stands.
 #[derive(Clone, Debug, Default)]
 pub(super) struct IdentityModal {
+    pub(super) current: Option<String>,
     open: Option<Open>,
     last_request: u64,
     buttons: RefCell<Option<IdentityButtons>>,
@@ -202,7 +203,7 @@ impl IdentityModal {
                 strongest_software_tier:
                     tier @ (SoftwareFallbackTier::System | SoftwareFallbackTier::File),
             } => Ask::Act(IdentityAct::AllowSoftware(tier)),
-            IdentityProblemDisposition::ConfirmedPermanentLoss => Ask::Act(IdentityAct::Reset),
+            IdentityProblemDisposition::ConfirmedPermanentLoss => Ask::Act(IdentityAct::Replace),
             // A tier or kind this build does not know offers nothing it
             // cannot say the risk of: the reader puts it right and tries again.
             IdentityProblemDisposition::FallbackEligible { .. }
@@ -264,6 +265,19 @@ impl IdentityModal {
         });
     }
 
+    pub(super) fn recover(&mut self, target: String, radius: IdentityBlastRadius) {
+        if self.is_acting() {
+            return;
+        }
+        self.open_voluntary_upgrade(target, radius);
+        if let Some(open) = &mut self.open {
+            open.ask = Ask::Act(IdentityAct::Replace);
+        }
+    }
+    pub(super) fn invalidate(&mut self) {
+        self.open = None;
+        self.current = None;
+    }
     pub(super) fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -351,7 +365,11 @@ impl IdentityModal {
                 };
                 Some(IdentityActed {
                     act,
-                    retry: open.retry,
+                    retry: if act == IdentityAct::Replace {
+                        None
+                    } else {
+                        open.retry
+                    },
                 })
             }
             Err(error) => {
@@ -397,6 +415,13 @@ impl IdentityModal {
             format!("{} will end; {KEPT}", ending(open.blast_radius)),
             true,
         );
+        if matches!(
+            open.ask,
+            Ask::Act(IdentityAct::Replace | IdentityAct::MoveToHardware)
+        ) && let Some(current) = &self.current
+        {
+            said.push((current.clone(), false));
+        }
         let heading = match open.ask {
             Ask::Act(IdentityAct::AllowSoftware(tier)) => {
                 let risk = match tier {
@@ -407,8 +432,13 @@ impl IdentityModal {
                 "Hardware identity is unavailable"
             }
             Ask::Retry => "This server's identity key could not be used",
-            Ask::Act(IdentityAct::Reset) => {
+            Ask::Act(IdentityAct::Replace) => {
+                if let Some(target) = &open.upgrade_target {
+                    said.push((format!("Create a new identity {target}."), false));
+                }
                 said.push(ending);
+                said.push((REPLACEMENT_COST_EXPLANATION.to_owned(), false));
+                said.push((LINGERING_AUTHORITY_WARNING.to_owned(), false));
                 "This server's identity key is lost for good"
             }
             Ask::Act(IdentityAct::MoveToHardware) => {
@@ -523,10 +553,7 @@ mod tests {
             IdentityBlastRadius::default(),
             IdentityUse::Redeem,
         );
-        assert_eq!(
-            modal.view().map(|view| view.act),
-            Some("Start again with a new identity")
-        );
+        assert_eq!(modal.view().map(|view| view.act), Some("Replace identity"));
         modal.cancel();
         assert!(!modal.is_open());
     }

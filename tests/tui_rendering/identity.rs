@@ -101,6 +101,7 @@ fn software(tier: SoftwareFallbackTier, hardware_available: bool) -> IdentityBac
 
 pub(super) fn standing(backing: IdentityBacking) -> IdentityStanding {
     IdentityStanding {
+        review: Some([1; 32]),
         backing,
         allow_software: None,
         release_build: true,
@@ -298,7 +299,7 @@ fn fallback(tier: SoftwareFallbackTier) -> IdentityKeyProblem {
 /// The act `transition` asks of the Server, and the request it is asked under.
 fn acting(transition: ApplicationTransition) -> (IdentityRequest, IdentityAct) {
     match transition {
-        ApplicationTransition::ActOnIdentity { request, act } => (request, act),
+        ApplicationTransition::ActOnIdentity { request, act, .. } => (request, act),
         other => panic!("expected an act on the identity, got {other:?}"),
     }
 }
@@ -396,7 +397,7 @@ fn a_locked_keychain_or_anything_else_put_right_offers_retry_alone() {
         for withheld in [
             "Use owner-only file",
             "Use platform credential store",
-            "Start again with a new identity",
+            "Replace identity",
         ] {
             assert!(!modal.contains(withheld), "{withheld:?} in {modal}");
         }
@@ -429,7 +430,7 @@ fn a_key_lost_for_good_says_what_a_new_identity_ends_and_starts_again_guarded() 
         ),
         "{modal}"
     );
-    assert!(modal.contains("Start again with a new identity"), "{modal}");
+    assert!(modal.contains("Replace identity"), "{modal}");
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::Continue,
@@ -441,7 +442,7 @@ fn a_key_lost_for_good_says_what_a_new_identity_ends_and_starts_again_guarded() 
     let mut application = serve_refused(lost);
     press(&mut application, KeyCode::Tab);
     let (request, act) = acting(press(&mut application, KeyCode::Enter));
-    assert_eq!(act, IdentityAct::Reset);
+    assert_eq!(act, IdentityAct::Replace);
     // A refusal says why and leaves the modal standing.
     assert_eq!(
         acted(
@@ -460,10 +461,6 @@ fn a_key_lost_for_good_says_what_a_new_identity_ends_and_starts_again_guarded() 
     assert!(matches!(
         acted(&mut application, request, Ok(())),
         ApplicationTransition::Continue
-    ));
-    assert!(matches!(
-        press(&mut application, KeyCode::Enter),
-        ApplicationTransition::BeginServing { .. }
     ));
 }
 
@@ -817,7 +814,7 @@ fn a_kind_or_tier_this_build_does_not_know_offers_retry_alone() {
         for withheld in [
             "Use owner-only file",
             "Use platform credential store",
-            "Start again with a new identity",
+            "Replace identity",
             "plaintext",
         ] {
             assert!(!modal.contains(withheld), "{withheld:?} in {modal}");

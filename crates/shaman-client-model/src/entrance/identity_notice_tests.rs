@@ -30,6 +30,7 @@ fn software(hardware_available: bool, notice_dismissed: bool) -> IdentityBacking
 
 fn standing(backing: IdentityBacking) -> IdentityStanding {
     IdentityStanding {
+        review: Some([1; 32]),
         backing,
         allow_software: None,
         release_build: true,
@@ -330,4 +331,30 @@ fn serving_retries_a_damaged_identity_before_confirming() {
             IdentityStepAction::RetryProbe
         );
     }
+}
+
+#[test]
+fn replacement_reviews_do_not_revive_and_identity_change_retires_access() {
+    let mut model = model();
+    let mut current = standing(software(true, false));
+    current.record = Some(shaman_protocol::LocalIdentityRecordState::Unusable {
+        storage: None,
+        algorithm: None,
+        fingerprint: None,
+        detail: "Lost".into(),
+    });
+    hear(&mut model, current.clone());
+    model.review_identity_replacement();
+    assert_eq!(model.reviewed_identity(), current.review);
+    current.review = Some([2; 32]);
+    hear(&mut model, current.clone());
+    current.review = Some([1; 32]);
+    hear(&mut model, current.clone());
+    assert_eq!(model.reviewed_identity(), None);
+    model.access_reading.invite.serial = 8;
+    model.access_reading.interactive_busy = true;
+    current.record = Some(shaman_protocol::LocalIdentityRecordState::Absent);
+    hear(&mut model, current);
+    assert_eq!(model.access_reading().invite.serial, 0);
+    assert!(!model.access_reading().interactive_busy);
 }

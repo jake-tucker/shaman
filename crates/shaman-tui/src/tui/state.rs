@@ -2454,8 +2454,17 @@ impl TuiState {
             .identity_standing()
             .map(|standing| standing.blast_radius)
             .unwrap_or_default();
+        self.review_identity();
         self.identity_modal
             .open_problem(*problem, blast_radius, interrupted);
+    }
+
+    fn review_identity(&mut self) {
+        self.model.review_identity_replacement();
+        self.identity_modal.current = self
+            .model
+            .identity_standing()
+            .map(shaman_client_model::identity_copy::reviewed_protection);
     }
 
     pub(super) fn needs_first_use_identity(&self) -> bool {
@@ -2487,6 +2496,15 @@ impl TuiState {
         let Some(standing) = self.model.identity_standing().filter(|_| drawn) else {
             return ServeIdentityKeys::default();
         };
+        if matches!(
+            standing.record,
+            Some(crate::protocol::LocalIdentityRecordState::Unusable { .. })
+        ) {
+            return ServeIdentityKeys {
+                move_to_hardware: true,
+                dismiss_notice: false,
+            };
+        }
         if let Some(offer) = &standing.upgrade_offer {
             return if standing.release_build {
                 ServeIdentityKeys {
@@ -2553,10 +2571,7 @@ impl TuiState {
         }
         let standing = self.model.identity_standing()?;
         Some((
-            standing
-                .upgrade_offer
-                .as_ref()
-                .map(|offer| offer.target_label.clone()),
+            shaman_client_model::identity_copy::replacement_target(standing),
             standing.blast_radius,
         ))
     }
@@ -5371,6 +5386,7 @@ pub enum ApplicationTransition {
     /// in the identity modal, and answers with
     /// [`ApplicationEvent::IdentityActed`] under `request`.
     ActOnIdentity {
+        review: Option<[u8; 32]>,
         request: IdentityRequest,
         act: IdentityAct,
     },
@@ -5835,6 +5851,21 @@ impl Application {
     }
 
     pub fn handle_event(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
+        if let ApplicationEvent::Managed(ManagedEvent::IdentityStanding(next)) = &event
+            && let Some(old) = self.state.model.identity_standing()
+            && old.record != next.record
+        {
+            self.state.identity_modal.invalidate();
+            if !matches!(
+                old.record,
+                None | Some(crate::protocol::LocalIdentityRecordState::Absent)
+            ) {
+                self.state.serve_overlay.invalidate_identity();
+                self.state.connect_overlay.close();
+                self.state.receive_offers(Default::default());
+                self.state.relay_overlay.invalidate_identity();
+            }
+        }
         let winner =
             if let ApplicationEvent::Managed(ManagedEvent::IdentityStanding(standing)) = &event {
                 standing
@@ -8065,9 +8096,11 @@ impl Application {
         match choice {
             IdentityChoice::Nothing => ApplicationTransition::Continue,
             IdentityChoice::Retry(interrupted) => self.use_identity_again(interrupted),
-            IdentityChoice::Act { request, act } => {
-                ApplicationTransition::ActOnIdentity { request, act }
-            }
+            IdentityChoice::Act { request, act } => ApplicationTransition::ActOnIdentity {
+                request,
+                act,
+                review: self.state.model.reviewed_identity(),
+            },
         }
     }
 
@@ -12616,10 +12649,22 @@ impl Application {
             SemanticCommandId::ServeMoveToHardware => {
                 if let Some((upgrade_target, blast_radius)) = self.state.move_to_hardware_offered()
                 {
+                    self.state.review_identity();
                     if let Some(target_label) = upgrade_target {
-                        self.state
-                            .identity_modal
-                            .open_voluntary_upgrade(target_label, blast_radius);
+                        if self.state.model.identity_standing().is_some_and(|s| {
+                            matches!(
+                                s.record,
+                                Some(crate::protocol::LocalIdentityRecordState::Unusable { .. })
+                            )
+                        }) {
+                            self.state
+                                .identity_modal
+                                .recover(target_label, blast_radius);
+                        } else {
+                            self.state
+                                .identity_modal
+                                .open_voluntary_upgrade(target_label, blast_radius);
+                        }
                     } else {
                         self.state
                             .identity_modal

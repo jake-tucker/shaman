@@ -237,6 +237,9 @@ pub struct ClientModel {
     local_onboarded: Option<bool>,
     /// How this machine's own Server's identity key stands, as its lifecycle
     /// stream last said.
+    replacement_review: Option<[u8; 32]>,
+    replacement_request: Option<u64>,
+    replacement_sequence: u64,
     identity_standing: Option<shaman_protocol::IdentityStanding>,
     /// How this machine's own Server's Serving TCP listener stands, as its
     /// lifecycle stream last said.
@@ -359,6 +362,9 @@ impl ClientModel {
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
+            replacement_review: None,
+            replacement_request: None,
+            replacement_sequence: 0,
             identity_standing: None,
             serving_listener: shaman_protocol::ListenerState::Off,
             serving_direct_addresses: Vec::new(),
@@ -1593,7 +1599,57 @@ impl ClientModel {
         self.identity_standing.as_ref()
     }
 
+    /// Freeze the affected set at the start of review, never at submission.
+    pub fn review_identity_replacement(&mut self) {
+        self.replacement_request = None;
+        self.replacement_review = self.identity_standing.as_ref().and_then(|s| s.review);
+    }
+
+    pub fn begin_identity_replacement(&mut self) -> Option<(u64, [u8; 32])> {
+        let review = self.reviewed_identity()?;
+        if self.replacement_request.is_some() {
+            return None;
+        }
+        self.replacement_sequence += 1;
+        self.replacement_request = Some(self.replacement_sequence);
+        Some((self.replacement_sequence, review))
+    }
+
+    pub fn replacement_pending(&self) -> bool {
+        self.replacement_request.is_some()
+    }
+
+    pub fn finish_identity_replacement(&mut self, id: u64) -> bool {
+        self.replacement_request
+            .take_if(|request| *request == id)
+            .is_some()
+    }
+
+    pub fn reviewed_identity(&self) -> Option<[u8; 32]> {
+        self.replacement_review
+            .filter(|id| Some(*id) == self.identity_standing.as_ref().and_then(|s| s.review))
+    }
+
     pub(crate) fn hear_identity_standing(&mut self, standing: shaman_protocol::IdentityStanding) {
+        if self.identity_standing.as_ref().is_some_and(|old| {
+            !matches!(
+                old.record,
+                None | Some(shaman_protocol::LocalIdentityRecordState::Absent)
+            ) && old.record != standing.record
+        }) {
+            let access = &mut self.access_reading;
+            access.entries.reset();
+            access.entries.notice = "Identity changed. Start a fresh login.".into();
+            access.editor.close();
+            access.offers = Default::default();
+            access.invite = Default::default();
+            access.interactive_busy = false;
+            self.reset_login_recovery();
+        }
+        if self.replacement_review != standing.review {
+            self.replacement_review = None;
+            self.replacement_request = None;
+        }
         self.identity_standing = Some(standing);
     }
 
