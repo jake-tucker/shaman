@@ -2693,7 +2693,11 @@ async fn relay_generation_supersession_on_active_primary_and_no_credit_preservat
         // --- Part A: No credit must preserve working active Relay gen 1 (never false-fence) ---
         let mut no_credit = LiveH3MultipathRig::start(
             3,
-            fast_config_no_spare(2),
+            fast_config_no_spare(2).with_timings(
+                fast_timings()
+                    .with_probe_interval(Duration::from_millis(250))
+                    .with_suspect_silence_timeout(Duration::from_millis(600)),
+            ),
             relay_g1, // Active primary IS Relay gen 1!
             &[(1, RouteOwner::Direct), (2, relay_g2)],
         )
@@ -2709,6 +2713,24 @@ async fn relay_generation_supersession_on_active_primary_and_no_credit_preservat
             .await
             .unwrap();
 
+        // A single outstanding ACK across a tick is normal even on
+        // a working primary. It cannot turn credit pressure into total loss.
+        no_credit.router.set_gates(0, Gate::Open, Gate::Hold);
+        no_credit
+            .client_conn
+            .path(PathId::ZERO)
+            .unwrap()
+            .ping()
+            .unwrap();
+        wait_until(Duration::from_millis(100), || {
+            no_credit
+                .client_conn
+                .path_progress(PathId::ZERO)
+                .unwrap()
+                .has_unacked_ack_eliciting()
+        })
+        .await;
+        sleep(fast_timings().poll_tick * 2).await;
         let err = no_credit
             .client_coord
             .open_replacement(
@@ -2717,13 +2739,17 @@ async fn relay_generation_supersession_on_active_primary_and_no_credit_preservat
             )
             .await
             .expect_err("open_replacement must fail with NoReplacementCredit");
-        assert!(matches!(
-            err,
-            MultipathError::NoReplacementCredit {
-                error: PathError::MaxPathIdReached,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                err,
+                MultipathError::NoReplacementCredit {
+                    error: PathError::MaxPathIdReached,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        no_credit.router.release_held(0).await;
         // Active Relay gen 1 MUST still be primary, permitted, unfenced, and carrying HTTP/3!
         let snap = no_credit.client_coord.snapshot().await.unwrap();
         assert!(snap.fresh_recovery.is_none());

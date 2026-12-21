@@ -470,6 +470,12 @@ impl ClientPathEntry {
         self.meta.is_healthy_survivor(true)
     }
 
+    // A newly outstanding ACK starts a silence window. It is not
+    // evidence of loss until the coordinator actually probes for doubt.
+    fn primary_in_doubt(&self) -> bool {
+        self.meta.liveness.organic_doubt_probed || !self.is_validated_permitted_survivor()
+    }
+
     fn ready_backup(&self) -> bool {
         self.meta.role == PathRole::Standby
             && self.is_healthy_survivor()
@@ -956,10 +962,16 @@ impl ClientMultipathDriver {
             .map(|r| r.meta.owner)
     }
 
-    fn has_healthy_survivor(&self) -> bool {
-        self.routes
-            .values()
-            .any(ClientPathEntry::is_healthy_survivor)
+    fn can_still_make_progress(&self) -> bool {
+        self.awaiting_network()
+            || self.routes.values().any(|entry| {
+                entry.is_healthy_survivor()
+                    || (Some(entry.meta.path_id) == self.active_primary
+                        && !entry.primary_in_doubt())
+                    || (entry.is_validated_permitted_survivor()
+                        && entry.needs_fresh_validation_for_backup
+                        && entry.meta.liveness.probe_waiting_ack)
+            })
     }
 
     fn has_any_validated_permitted_survivor(&self) -> bool {
@@ -1042,7 +1054,7 @@ impl ClientMultipathDriver {
                 PathError::ValidationFailed
             };
 
-            if !protect_survivor && !self.has_healthy_survivor() {
+            if !protect_survivor && !self.can_still_make_progress() {
                 let need = self.fence_connection(
                     FreshRecoveryReason::AllRoutesLostNoCredit {
                         last_open_error: Some(err),
@@ -1636,9 +1648,7 @@ impl ClientMultipathDriver {
                 if self.active_primary != Some(id) {
                     let active_demoted_or_unhealthy = self.active_primary.is_none_or(|pid| {
                         self.routes.get(&pid).is_none_or(|p| {
-                            p.meta.remote_status == Some(PathStatus::Backup)
-                                || p.meta.liveness.organic_doubt_probed
-                                || !p.is_validated_permitted_survivor()
+                            p.meta.remote_status == Some(PathStatus::Backup) || p.primary_in_doubt()
                         })
                     });
                     if active_demoted_or_unhealthy {
@@ -2135,16 +2145,7 @@ impl ClientMultipathDriver {
     }
 
     fn evaluate_total_loss(&mut self, due_to_validation_failure: bool) {
-        if self.fresh_recovery.is_some() || self.awaiting_network() {
-            return;
-        }
-        if self.has_healthy_survivor()
-            || self.routes.values().any(|entry| {
-                entry.is_validated_permitted_survivor()
-                    && entry.needs_fresh_validation_for_backup
-                    && entry.meta.liveness.probe_waiting_ack
-            })
-        {
+        if self.fresh_recovery.is_some() || self.can_still_make_progress() {
             return;
         }
         let has_validating = self
