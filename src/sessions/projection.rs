@@ -465,7 +465,8 @@ impl SessionStoreState {
                 tracing::warn!(session_id = %current, "Session Usage did not roll up: {error}");
             }
             let reading = record.snapshot.total_usage();
-            if record.summary.total_usage == reading && previous_own_cost == own_cost {
+            let current_own_cost = record.snapshot.own_cost;
+            if record.summary.total_usage == reading && previous_own_cost == current_own_cost {
                 continue;
             }
             record.summary.total_usage = reading;
@@ -473,7 +474,7 @@ impl SessionStoreState {
                 self.publish_catalog_change(SessionCatalogChange::UsageChanged {
                     session_id: *current,
                     total_usage: reading,
-                    own_cost,
+                    own_cost: current_own_cost,
                 });
             }
         }
@@ -1099,12 +1100,11 @@ impl SessionRecord {
     /// carries what the catalog reads of it to the summary, answering with
     /// the update that says so.
     fn close_revision(&mut self, mut revision: OpenRevision) -> SessionUpdate {
-        let empty_admissions = HashMap::new();
-        let admissions = self
-            .live
-            .as_deref()
-            .map_or(&empty_admissions, |live| &live.turn_start_admissions);
-        let status = session_status(revision.turn_running, &self.snapshot, admissions);
+        let status = session_status(
+            revision.turn_running,
+            &self.snapshot,
+            self.turn_start_admissions(),
+        );
         if self.snapshot.session.status != status {
             self.derive(
                 &mut revision,

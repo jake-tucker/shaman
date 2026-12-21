@@ -454,7 +454,7 @@ impl SessionStoreState {
             snapshot.attachments = Vec::new();
             // Saved by now, and read from storage once asked for.
             if let Some(live) = record.live.as_deref_mut() {
-                live.file_diffs.clear();
+                live.file_diffs = Default::default();
             }
             record.compact_live();
             record.unsaved = Unsaved::unheld();

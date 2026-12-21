@@ -405,15 +405,20 @@ impl SessionStore {
             let clears_reclaim = reading.availability == SourceControlAvailability::Available
                 && (clears_reclaim || fresh_after_reclaim);
             if !clears_reclaim && let Some(reclaim) = &checkout.reclaim {
-                reading.availability = SourceControlAvailability::Unavailable {
+                let target_availability = SourceControlAvailability::Unavailable {
                     reason: reclaim.reason.clone(),
                 };
-                reading.association.reclaim = Some(reclaim.clone());
-                shared_reading = None;
-            } else if reading.availability == SourceControlAvailability::Available {
-                if reading.association.reclaim.take().is_some() {
+                if reading.availability != target_availability
+                    || reading.association.reclaim.as_ref() != Some(reclaim)
+                {
+                    reading.availability = target_availability;
+                    reading.association.reclaim = Some(reclaim.clone());
                     shared_reading = None;
                 }
+            } else if reading.availability == SourceControlAvailability::Available
+                && reading.association.reclaim.take().is_some()
+            {
+                shared_reading = None;
             }
             let recovery_changed = reading.availability == SourceControlAvailability::Available
                 && (checkout.recovery_revision != reading.revision
@@ -811,6 +816,72 @@ mod tests {
         store.begin_subagent_turn(child_id, None).unwrap();
         let working = store.checkout_activity(&there);
         assert_eq!((working.affected, working.working), (1, 1));
+        writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sessions_on_the_same_checkout_share_checkout_summary_arc() {
+        let directory = tempfile::tempdir().unwrap();
+        let there = worktree(&directory.path().join("there"));
+        let first = standing_in(persisted(directory.path(), None), Some(&there));
+        let second = standing_in(persisted(directory.path(), None), Some(&there));
+        let first_id = first.snapshot.session.id;
+        let second_id = second.snapshot.session.id;
+        let (store, writer) = restore(directory.path(), vec![first, second]).await;
+        let _catalog_feed = store.subscribe_catalog(Default::default());
+
+        let reading = CheckoutSummary {
+            association: there.clone(),
+            availability: SourceControlAvailability::Available,
+            revision: Some(crate::protocol::CheckoutRevision::Detached {
+                commit: "abc1234".to_owned(),
+            }),
+        };
+        store.record_checkout(reading.clone()).unwrap();
+        let first_arc = store
+            .checkout_state_arc(first_id)
+            .expect("first has checkout summary");
+        let second_arc = store
+            .checkout_state_arc(second_id)
+            .expect("second has checkout summary");
+        assert!(
+            std::sync::Arc::ptr_eq(&first_arc, &second_arc),
+            "sessions on the same checkout share one Arc<CheckoutSummary>"
+        );
+
+        // Reclaimed checkouts also share one Arc across sessions carrying the
+        // same reclaim metadata.
+        let reclaim = crate::protocol::CheckoutReclaim {
+            operation_id: crate::protocol::ReclaimOperationId(uuid::Uuid::new_v4()),
+            phase: CheckoutReclaimPhase::Removed,
+            reason: "worktree reclaimed".to_owned(),
+        };
+        {
+            let mut state = store.state.lock().unwrap();
+            for id in [first_id, second_id] {
+                state
+                    .sessions
+                    .get_mut(&id)
+                    .unwrap()
+                    .snapshot
+                    .session
+                    .checkout = Some(CheckoutAssociation {
+                    reclaim: Some(reclaim.clone()),
+                    ..there.clone()
+                });
+            }
+        }
+        store.record_checkout(reading).unwrap();
+        let reclaimed_first = store
+            .checkout_state_arc(first_id)
+            .expect("first has reclaimed checkout summary");
+        let reclaimed_second = store
+            .checkout_state_arc(second_id)
+            .expect("second has reclaimed checkout summary");
+        assert!(
+            std::sync::Arc::ptr_eq(&reclaimed_first, &reclaimed_second),
+            "reclaimed sessions on the same checkout share one Arc<CheckoutSummary>"
+        );
         writer.shutdown().await.unwrap();
     }
 }

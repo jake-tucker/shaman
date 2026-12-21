@@ -901,15 +901,13 @@ impl Walk<'_> {
         let state = self.store.state.lock().unwrap();
         let record = &state.sessions[&self.session_id];
         let carried = record.carried_opener();
-        let empty_admissions = std::collections::HashMap::new();
-        let admissions = record
-            .live()
-            .map_or(&empty_admissions, |live| &live.turn_start_admissions);
-        let owed =
-            crate::sessions::projection::undelivered_turn_starts(&record.snapshot, admissions)
-                .map(|prompt| prompt.id)
-                .filter(|id| Some(*id) != carried)
-                .collect::<Vec<_>>();
+        let owed = crate::sessions::projection::undelivered_turn_starts(
+            &record.snapshot,
+            record.turn_start_admissions(),
+        )
+        .map(|prompt| prompt.id)
+        .filter(|id| Some(*id) != carried)
+        .collect::<Vec<_>>();
         if let Some(pick) = ahead
             && !owed.is_empty()
         {

@@ -110,7 +110,7 @@ impl ScheduledCompactionRule {
     /// asks them at the moment before reading any history in.
     pub(crate) fn admits(
         &self,
-        summary: &SessionSummary,
+        summary: impl FnOnce() -> SessionSummary,
         as_of: SessionTimestamp,
     ) -> Result<(), ScheduledCompactionSkip> {
         use ScheduledCompactionSkip as Skip;
@@ -124,7 +124,7 @@ impl ScheduledCompactionRule {
         if self.settings.sessions == ScheduledCompactionSessions::Active
             && self
                 .auto_settle
-                .settles(&SessionListItem::Readable(Box::new(summary.clone())), as_of)
+                .settles(&SessionListItem::Readable(Box::new(summary())), as_of)
         {
             return Err(Skip::Settled);
         }
@@ -504,7 +504,7 @@ impl SessionStoreState {
         if as_of < stretch.due_at {
             return Err(Skip::NotDue);
         }
-        rule.admits(&record.summary(), as_of)?;
+        rule.admits(|| record.summary(), as_of)?;
         if self.actors_owing_work.contains(&session_id) {
             return Err(Skip::HoldsWork);
         }
@@ -579,7 +579,7 @@ impl SessionStoreState {
         let record = self.sessions.get(&session_id).ok_or(Skip::NotHeld)?;
         self.scheduled_compaction_rule(session_id)
             .ok_or(Skip::ProviderCannot)?
-            .admits(&record.summary(), now)
+            .admits(|| record.summary(), now)
     }
 }
 

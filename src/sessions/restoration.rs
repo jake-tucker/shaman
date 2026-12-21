@@ -121,11 +121,9 @@ impl SessionStoreState {
             // process that made them) and an open Turn is read as ended above,
             // so a history the derivation can read is Idle until hydration
             // settles that Turn for real (ADR 0029).
-            let empty_admissions = HashMap::new();
-            let admissions = record
-                .live()
-                .map_or(&empty_admissions, |live| &live.turn_start_admissions);
-            let status = if derived_session_status(&record.snapshot, admissions).is_ok() {
+            let status = if derived_session_status(&record.snapshot, record.turn_start_admissions())
+                .is_ok()
+            {
                 SessionStatus::Idle
             } else {
                 record.snapshot.session.status

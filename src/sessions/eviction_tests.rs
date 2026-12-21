@@ -1396,10 +1396,17 @@ async fn deferred_session_records_stay_compact_and_preserve_summary_metadata() {
     let data_dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let (repository, writer, store) = store(data_dir.path()).await;
-    let (root_id, _child_id) = settled_tree(&store, workspace.path());
+    let (root_id, child_id) = settled_tree(&store, workspace.path());
     store
-        .set_title(root_id, "Compact summary check")
-        .expect("rename succeeds");
+        .publish(
+            root_id,
+            vec![SessionChange::TitleChanged {
+                title: "Compact summary check".to_owned(),
+                title_pending: false,
+                icon: Some("flame".to_owned()),
+            }],
+        )
+        .expect("title and icon update succeeds");
     let listed_summary = |store: &SessionStore, id: SessionId| {
         store
             .list(None)
@@ -1412,6 +1419,7 @@ async fn deferred_session_records_stay_compact_and_preserve_summary_metadata() {
     };
     let before = listed_summary(&store, root_id);
     assert_eq!(before.title, "Compact summary check");
+    assert_eq!(before.icon.as_deref(), Some("flame"));
     writer.shutdown().await.unwrap();
 
     // Restart into deferred mode: summary metadata must match before restart
@@ -1419,27 +1427,88 @@ async fn deferred_session_records_stay_compact_and_preserve_summary_metadata() {
     let (_repository, writer, restarted) = store_over(repository).await;
     assert!(restarted.snapshot(root_id).is_none());
     assert!(!restarted.has_allocated_live_state(root_id));
-    assert!(!restarted.has_allocated_live_state(_child_id));
+    assert!(!restarted.has_allocated_live_state(child_id));
     let after = listed_summary(&restarted, root_id);
     assert_eq!(after.session.id, before.session.id);
     assert_eq!(after.title, before.title);
+    assert_eq!(after.icon, before.icon);
     assert_eq!(after.session.workspace, before.session.workspace);
+    assert_eq!(after.standing_inputs, before.standing_inputs);
+    assert_eq!(after.linked_issues, before.linked_issues);
+    assert_eq!(after.linked_pull_requests, before.linked_pull_requests);
+    assert_eq!(after.checkout_state, before.checkout_state);
     assert_eq!(after.created_at, before.created_at);
     assert_eq!(after.updated_at, before.updated_at);
     assert_eq!(after.total_usage, before.total_usage);
     assert_eq!(after.own_cost, before.own_cost);
     assert_eq!(after.settled_at, before.settled_at);
 
-    // Hydrate and then evict an idle tree: records without retained runtime
-    // state compact `live` back to None when evicted.
+    // Hydrate, allocate clearable live state (file diffs) and mark title
+    // derivation pending, then evict: eviction clears the file diffs, compacts
+    // `live` back to None, and preserves `title_pending` across rehydration.
     drop(restarted.hydrate(root_id).await.unwrap());
     assert!(restarted.snapshot(root_id).is_some());
+    let prompt_id = PromptId::new();
+    restarted
+        .admit(
+            root_id,
+            AdmitPromptRequest {
+                delivery: PromptDelivery::Queue,
+                prompt: InitialPrompt {
+                    id: prompt_id,
+                    text: "Record a file diff".to_owned(),
+                    references: Vec::new(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+            },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    let turn_id = restarted
+        .deliver_prompt(root_id, prompt_id, None, DeliveredTurnStatus::Active)
+        .unwrap()
+        .unwrap()
+        .turn_id;
+    let change_id = file_change(&restarted, root_id, turn_id);
+    let _ = made(&restarted, root_id, change_id);
+    settle(&restarted, root_id, turn_id);
+    restarted
+        .publish(
+            root_id,
+            vec![SessionChange::TitlePendingChanged {
+                title_pending: true,
+            }],
+        )
+        .unwrap();
+    assert!(
+        restarted.has_allocated_live_state(root_id),
+        "live state is allocated while file diffs are held"
+    );
     assert_eq!(
         restarted.evict_idle_trees(Duration::ZERO, &NoActors).await,
         vec![root_id]
     );
     assert!(restarted.snapshot(root_id).is_none());
-    assert!(!restarted.has_allocated_live_state(root_id));
+    assert!(
+        !restarted.has_allocated_live_state(root_id),
+        "evicting drops cleared live state back to None"
+    );
+
+    // Rehydrating preserves in-flight `title_pending` so finishing derivation
+    // still publishes `TitlePendingChanged`.
+    drop(restarted.hydrate(root_id).await.unwrap());
+    assert!(
+        restarted
+            .snapshot(root_id)
+            .expect("rehydrated")
+            .title_pending
+    );
+    assert_eq!(
+        restarted.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![root_id]
+    );
 
     // If a deferred session disappears or becomes unreadable in storage before
     // hydration, invalidation still builds its UnreadableSessionSummary from
@@ -1458,7 +1527,7 @@ async fn deferred_session_records_stay_compact_and_preserve_summary_metadata() {
         .expect("invalidated deferred session is listed as unreadable");
     assert_eq!(unreadable.title, before.title);
     assert_eq!(unreadable.created_at, before.created_at);
-    assert_eq!(unreadable.updated_at, before.updated_at);
+    assert!(unreadable.updated_at >= before.updated_at);
     assert_eq!(unreadable.workspace, Some(before.session.workspace));
     writer.shutdown().await.unwrap();
 }

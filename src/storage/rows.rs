@@ -24,10 +24,9 @@ use crate::{
         Message, MessageId, MessageRole, MessageStatus, ModelDescriptor, ModelId,
         ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, Prompt,
         PromptCache, PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal,
-        ProviderId, Session, SessionId, SessionRevision, SessionSnapshot, SessionStandingInputs,
-        SessionSummary, SessionTimestamp, SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn,
-        TurnId, TurnStatus, UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription,
-        WorkspaceId,
+        ProviderId, Session, SessionId, SessionRevision, SessionStandingInputs, SessionSummary,
+        SessionTimestamp, SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId,
+        TurnStatus, UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription, WorkspaceId,
     },
     provider::{ProviderResumeState, ProviderSubagentId},
 };
@@ -528,35 +527,17 @@ impl StoredRows {
         session: &SessionRows<'_>,
         unsaved: &UnsavedRows,
     ) -> Result<Self, StorageError> {
-        let SessionRows {
-            settled_at,
-            viewed_at,
-            created_at,
-            updated_at,
-            snapshot,
-            subagent_identity,
-            brokered,
-            moved_from,
-            heard_peers,
-            issue_context,
-            pull_request_context,
-            server_watches,
-            file_diffs,
-        } = *session;
+        let snapshot = session.snapshot;
+        let subagent_identity = session.subagent_identity;
+        let issue_context = session.issue_context;
+        let pull_request_context = session.pull_request_context;
+        let server_watches = session.server_watches;
+        let file_diffs = session.file_diffs;
         let whole = unsaved.is_whole();
         let stored = unsaved.stored_counts();
         let session_id = snapshot.session.id;
         let id = session_id.to_string();
-        let mut session = SessionRow::from_parts(
-            snapshot,
-            settled_at,
-            viewed_at,
-            created_at,
-            updated_at,
-            brokered,
-            moved_from,
-            heard_peers,
-        )?;
+        let mut session = SessionRow::from_rows(session)?;
         session.issue_context = issue_context
             .map(|context| encode(session_id, "issue context", context))
             .transpose()?;
@@ -792,32 +773,25 @@ fn moved_payloads<T>(
 }
 
 impl SessionRow {
-    #[allow(clippy::too_many_arguments)]
-    fn from_parts(
-        snapshot: &SessionSnapshot,
-        settled_at: Option<SessionTimestamp>,
-        viewed_at: Option<SessionTimestamp>,
-        created_at: SessionTimestamp,
-        updated_at: SessionTimestamp,
-        brokered: bool,
-        moved_from: Option<&crate::protocol::ExecutionDirectory>,
-        heard_peers: &std::collections::BTreeSet<String>,
-    ) -> Result<Self, StorageError> {
+    fn from_rows(rows: &SessionRows<'_>) -> Result<Self, StorageError> {
+        let snapshot = rows.snapshot;
         let session = &snapshot.session;
         let session_id = session.id;
         Ok(Self {
             id: session_id.to_string(),
             title: snapshot.title.clone(),
             icon: snapshot.icon.clone(),
-            settled_at: settled_at
+            settled_at: rows
+                .settled_at
                 .map(|settled_at| u64_to_i64(session_id, "settled_at", settled_at.0))
                 .transpose()?,
-            viewed_at: viewed_at
+            viewed_at: rows
+                .viewed_at
                 .map(|viewed_at| u64_to_i64(session_id, "viewed_at", viewed_at.0))
                 .transpose()?,
-            created_at: u64_to_i64(session_id, "created_at", created_at.0)?,
-            updated_at: u64_to_i64(session_id, "updated_at", updated_at.0)?,
-            workspace: Self::session_metadata_payload(session, moved_from)?,
+            created_at: u64_to_i64(session_id, "created_at", rows.created_at.0)?,
+            updated_at: u64_to_i64(session_id, "updated_at", rows.updated_at.0)?,
+            workspace: Self::session_metadata_payload(session, rows.moved_from)?,
             agent_selection: session
                 .agent_selection
                 .clone()
@@ -838,7 +812,7 @@ impl SessionRow {
                 .as_ref()
                 .map(|fill| encode(session_id, "Context Fill", fill))
                 .transpose()?,
-            brokered,
+            brokered: rows.brokered,
             remote_parent: session
                 .remote_parent
                 .as_ref()
@@ -850,8 +824,8 @@ impl SessionRow {
                 .as_ref()
                 .map(|cache| encode(session_id, "Prompt Cache", &StoredPromptCache::from(cache)))
                 .transpose()?,
-            heard_peers: (!heard_peers.is_empty())
-                .then(|| encode(session_id, "Peers heard", heard_peers))
+            heard_peers: (!rows.heard_peers.is_empty())
+                .then(|| encode(session_id, "Peers heard", rows.heard_peers))
                 .transpose()?,
             pull_request_context: None,
         })

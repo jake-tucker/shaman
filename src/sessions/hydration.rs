@@ -189,8 +189,8 @@ impl SessionStore {
                     persisted.snapshot.session.workspace = held.snapshot.session.workspace.clone();
                     persisted.snapshot.session.checkout = held.snapshot.session.checkout.clone();
                     persisted.snapshot.revision = held.snapshot.revision;
-                    // Preserve the derived subtree reading and startup summary.
-                    persisted.summary = held.summary();
+                    // Preserve the derived subtree reading and in-flight title derivation.
+                    persisted.snapshot.title_pending = held.snapshot.title_pending;
                     persisted.snapshot.session.working_since = held.snapshot.session.working_since;
                     persisted.snapshot.session.monitoring_since =
                         held.snapshot.session.monitoring_since;
@@ -619,7 +619,7 @@ impl SessionRecord {
     fn keep_runtime_of(&mut self, held: SessionRecord) {
         let SessionRecord {
             snapshot: _,
-            summary: _,
+            summary,
             updates,
             mut live,
             next_prompt_order,
@@ -632,11 +632,12 @@ impl SessionRecord {
             unsaved: _,
             used_at: _,
         } = held;
+        self.summary = summary;
         let hydrated = self.live.take();
         if let Some(held_live) = live.as_deref_mut() {
             // Read for one commit alone, and cleared by it.
             held_live.unstaged_declarations.clear();
-            held_live.file_diffs.clear();
+            held_live.file_diffs = Default::default();
             held_live.resume_states.clear();
             held_live.subagent_identity = None;
         }

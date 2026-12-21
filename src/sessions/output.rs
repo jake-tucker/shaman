@@ -141,11 +141,7 @@ impl SessionStore {
             let Some(record) = state.sessions.get(&session_id) else {
                 return Ok(None);
             };
-            match record
-                .live()
-                .map_or(&HeldContextBreakdown::Unloaded, |live| {
-                    &live.context_breakdown
-                }) {
+            match record.context_breakdown() {
                 HeldContextBreakdown::Recorded(breakdown) => return Ok(Some(breakdown.clone())),
                 HeldContextBreakdown::Absent => return Ok(None),
                 HeldContextBreakdown::Unloaded => match state.deferred.as_ref() {
@@ -160,11 +156,7 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         if let Some(record) = state.sessions.get_mut(&session_id) {
-            match record
-                .live()
-                .map_or(&HeldContextBreakdown::Unloaded, |live| {
-                    &live.context_breakdown
-                }) {
+            match record.context_breakdown() {
                 HeldContextBreakdown::Unloaded => {
                     record.live_mut().context_breakdown = match &loaded {
                         Some(breakdown) => HeldContextBreakdown::Recorded(breakdown.clone()),

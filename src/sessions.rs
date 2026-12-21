@@ -489,7 +489,9 @@ impl SummaryMetadata {
 
 /// Live-only and hydrated runtime bookkeeping for a Session, kept behind an
 /// `Option<Box<...>>` on [`SessionRecord`] so deferred sessions allocate none
-/// of these maps, queues, or staging structs while waiting in storage.
+/// of these maps, queues, or staging structs while waiting in storage; once
+/// allocated, retained per-process records (such as answered operations kept
+/// per ADR-0022) may keep the box alive until empty.
 #[derive(Default)]
 struct SessionLiveState {
     context_fill_order: Option<(TurnId, u64)>,
@@ -769,6 +771,19 @@ impl SessionRecord {
         if self.live.as_deref().is_some_and(SessionLiveState::is_empty) {
             self.live = None;
         }
+    }
+
+    fn turn_start_admissions(&self) -> &HashMap<PromptId, SessionTimestamp> {
+        static EMPTY: std::sync::LazyLock<HashMap<PromptId, SessionTimestamp>> =
+            std::sync::LazyLock::new(HashMap::new);
+        self.live()
+            .map_or(&*EMPTY, |live| &live.turn_start_admissions)
+    }
+
+    fn context_breakdown(&self) -> &HeldContextBreakdown {
+        const UNLOADED: HeldContextBreakdown = HeldContextBreakdown::Unloaded;
+        self.live()
+            .map_or(&UNLOADED, |live| &live.context_breakdown)
     }
 }
 
@@ -1097,6 +1112,19 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .is_some_and(|record| record.live.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn checkout_state_arc(
+        &self,
+        session_id: SessionId,
+    ) -> Option<Arc<crate::protocol::CheckoutSummary>> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .get(&session_id)
+            .and_then(|record| record.summary.checkout_state.clone())
     }
 
     /// Ensures `session_id` (and any unsaved ancestor Sessions) have landed in

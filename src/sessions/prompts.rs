@@ -1059,13 +1059,10 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let empty_admissions = HashMap::new();
-        state.sessions.get(&session_id).is_some_and(|record| {
-            let admissions = record
-                .live()
-                .map_or(&empty_admissions, |live| &live.turn_start_admissions);
-            owes_a_turn(&record.snapshot, admissions)
-        })
+        state
+            .sessions
+            .get(&session_id)
+            .is_some_and(|record| owes_a_turn(&record.snapshot, record.turn_start_admissions()))
     }
 
     pub(crate) fn next_pending_steer(
