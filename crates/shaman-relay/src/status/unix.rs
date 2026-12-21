@@ -97,8 +97,9 @@ async fn status_requires_the_same_user_even_with_an_open_socket() {
     let key = dir.path().join("relay.db");
     let mut listener = Listener::bind(&key).unwrap();
     assert_eq!(fs::metadata(&listener.path).unwrap().mode() & 0o777, 0o600);
-    let _client = connect(&key).await.unwrap();
+    let client = connect(&key).await.unwrap();
     let stream = listener.accept().await.unwrap();
+    drop(client);
     assert_eq!(
         authorize(stream, uid().wrapping_add(1)).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
