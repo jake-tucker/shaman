@@ -479,6 +479,7 @@ struct Inner {
     settings: watch::Receiver<SettingsSnapshot>,
     env_wsl_binary: Option<String>,
     state: StdMutex<ServiceState>,
+    listing: StdMutex<()>,
     snapshot_tx: watch::Sender<WslSnapshot>,
 }
 
@@ -545,6 +546,7 @@ impl WslService {
                     jobs: HashMap::new(),
                     meta: HashMap::new(),
                 }),
+                listing: StdMutex::new(()),
                 snapshot_tx,
             }),
         };
@@ -1211,6 +1213,8 @@ impl WslService {
             )));
         }
 
+        let (cancel_tx, mut cancelled) = watch::channel(false);
+        let update = cancel_tx.clone();
         // Serialize per distro against active setup or update jobs.
         {
             let mut state = self
@@ -1223,7 +1227,6 @@ impl WslService {
                     "an operation is already in progress for `{distro}`"
                 )));
             }
-            let (cancel_tx, _) = watch::channel(false);
             state.jobs.insert(
                 distro.to_owned(),
                 ActiveJob {
@@ -1242,16 +1245,17 @@ impl WslService {
         }
         self.publish_snapshot();
 
-        let output = self
-            .inner
-            .supervisor
-            .host()
-            .run_command(WslCommand::exec(
-                distro,
-                &record.linux_executable,
-                ["update", "--yes", "--json"],
-            ))
-            .await;
+        let host = self.inner.supervisor.host();
+        let command = WslCommand::exec(
+            distro,
+            &record.linux_executable,
+            ["update", "--yes", "--json"],
+        );
+        let output = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err(WslServiceError::conflict("Distribution was removed")),
+            result = host.run_command(command) => result,
+        };
 
         let outcome = match output {
             Ok(out) => parse_delegated_update_output(&out.stdout, &out.stderr, out.exit_code),
@@ -1266,14 +1270,11 @@ impl WslService {
             outcome,
             WslUpdateOutcome::Updated { .. } | WslUpdateOutcome::UpToDate { .. }
         ) {
-            probe_build_info(
-                self.inner.supervisor.host().as_ref(),
-                distro,
-                &record.linux_executable,
-            )
-            .await
-            .ok()
-            .flatten()
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(WslServiceError::conflict("Distribution was removed")),
+                result = probe_build_info(host.as_ref(), distro, &record.linux_executable) => result.ok().flatten(),
+            }
         } else {
             None
         };
@@ -1284,6 +1285,13 @@ impl WslService {
                 .state
                 .lock()
                 .expect("WSL service state lock is not poisoned");
+            if !state
+                .jobs
+                .get(distro)
+                .is_some_and(|job| job.cancel_tx.same_channel(&update))
+            {
+                return Err(WslServiceError::conflict("Distribution was removed"));
+            }
             state.jobs.remove(distro);
             let meta = state.meta.entry(distro.to_owned()).or_default();
             if let Some(info) = refreshed_info {
@@ -1323,20 +1331,12 @@ impl WslService {
                 "WSL2 distro `{distro}` is not configured"
             )));
         };
-        // Cancel any active job for this distro first.
-        let _ = self.cancel_setup(distro).await;
-
-        // Remove the Windows Remote (withdraws Peer if reachable; ignores RemoteNotFound
-        // if already removed out-of-band).
-        match self
-            .inner
-            .serving
-            .redeemer()
-            .remove_remote(&record.remote_name)
-            .await
-        {
+        match self.remove_reviewed_distro(&record.remote_name, None).await {
             Ok(_) => {}
-            Err(failure) if failure.code == SessionErrorCode::RemoteNotFound => {}
+            Err(failure) if failure.code == SessionErrorCode::RemoteNotFound => {
+                // The dedicated distro route can also forget a broken association.
+                self.forget_distribution(&record.remote_name).await;
+            }
             Err(failure) => {
                 return Err(WslServiceError {
                     code: failure.code,
@@ -1345,21 +1345,51 @@ impl WslService {
                 });
             }
         }
-        let _ = self
+        Ok(self.current_snapshot())
+    }
+
+    /// Both removal routes use the same withdrawal and supervision cleanup.
+    /// A stale review must not cancel a replacement machine's job.
+    pub(crate) async fn remove_reviewed_distro(
+        &self,
+        name: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<crate::protocol::RemoteRemoval, crate::pairing::PairingFailure> {
+        let removal = self
             .inner
-            .supervisor
-            .on_remote_removed(&record.remote_name)
-            .await;
-        {
+            .serving
+            .redeemer()
+            .remove_reviewed_remote(name, fingerprint)
+            .await?;
+        self.forget_distribution(name).await;
+        Ok(removal)
+    }
+
+    async fn forget_distribution(&self, name: &str) {
+        let record = match self.inner.supervisor.on_remote_removed(name).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(remote = %name, "could not clear WSL distro record after remote removal: {error:#}");
+                return;
+            }
+        };
+        let job = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .expect("WSL service state lock is not poisoned");
-            state.meta.remove(distro);
+            state.meta.remove(&record.distro);
+            state.jobs.remove(&record.distro)
+        };
+        if let Some(job) = job {
+            let _ = job.cancel_tx.send(true);
+            if let Some(abort) = job.abort_handle {
+                abort.abort();
+            }
         }
         self.publish_snapshot();
-        Ok(self.current_snapshot())
     }
 
     // -----------------------------------------------------------------------
@@ -2328,15 +2358,23 @@ impl WslService {
         }
     }
 
+    /// Serialize the two halves of a remote rename with snapshot publication.
+    pub(crate) fn with_stable_listing<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self.inner.listing.lock().expect("WSL listing lock");
+        f()
+    }
+
     fn publish_snapshot(&self) {
-        let snapshot = self.build_snapshot();
-        self.inner.snapshot_tx.send_if_modified(|current| {
-            if *current != snapshot {
-                *current = snapshot;
-                true
-            } else {
-                false
-            }
+        self.with_stable_listing(|| {
+            let snapshot = self.build_snapshot();
+            self.inner.snapshot_tx.send_if_modified(|current| {
+                if *current != snapshot {
+                    *current = snapshot;
+                    true
+                } else {
+                    false
+                }
+            });
         });
     }
 

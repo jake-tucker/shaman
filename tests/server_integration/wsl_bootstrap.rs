@@ -679,6 +679,66 @@ async fn one_click_setup_with_automatic_pair_back_live_sse_streaming_and_secret_
         .unwrap();
     assert_eq!(health.status, RemoteStatus::Available);
 
+    // The other attached client must never see setup offered during a rename.
+    client1.rename_remote(DISTRO_NAME, "build").await.unwrap();
+    timeout(PROGRESS_DEADLINE, async {
+        while let Some(event) = client2.next().await {
+            if let ManagedEvent::WslStatus(snapshot) = event {
+                let row = snapshot.distro(DISTRO_NAME).unwrap();
+                assert_ne!(row.state, WslDistroState::ReadyToSetup);
+                if row.remote_name.as_deref() == Some("build") {
+                    return;
+                }
+            }
+        }
+        panic!("WSL stream ended during rename");
+    })
+    .await
+    .expect("renamed distribution published");
+
+    let admin = client1.administration();
+    assert!(
+        admin
+            .remove_reviewed_remote("build", "stale")
+            .await
+            .is_err()
+    );
+    let still_paired = admin.wsl_status(false).await.unwrap();
+    let row = still_paired.distro(DISTRO_NAME).unwrap();
+    assert_eq!(row.remote_name.as_deref(), Some("build"));
+    assert!(row.last_setup.is_some());
+    let removal = admin
+        .remove_reviewed_remote("build", &win_remotes[0].fingerprint)
+        .await
+        .unwrap();
+    assert!(removal.acknowledged);
+    timeout(PROGRESS_DEADLINE, async {
+        while let Some(event) = client2.next().await {
+            if let ManagedEvent::WslStatus(snapshot) = event {
+                let row = snapshot.distro(DISTRO_NAME).unwrap();
+                if row.state == WslDistroState::ReadyToSetup
+                    && row.linux_executable.is_none()
+                    && row.last_setup.is_none()
+                {
+                    assert!(row.remote_name.is_none());
+                    assert!(!row.paired_back);
+                    return;
+                }
+            }
+        }
+        panic!("WSL stream ended during removal");
+    })
+    .await
+    .expect("removed distribution and cleared setup metadata published");
+    assert!(
+        win_server
+            .wsl_supervisor()
+            .records()
+            .by_distro(DISTRO_NAME)
+            .is_none()
+    );
+    assert_eq!(wsl_client.list_remotes().await.unwrap().len(), 1);
+
     // Verify ADR-0008 stdin-only secret hygiene across every recorded command!
     host.assert_no_invite_secrets_leaked();
 

@@ -657,15 +657,7 @@ impl crate::client::ClientModel {
                     .made
                     .iter()
                     .any(|offer| offer.remote == target.name),
-                // A WSL way also exists on the Linux side of a reverse pairing.
-                // Only the supervising host has the distribution association.
-                self.wsl().snapshot().and_then(|snapshot| {
-                    snapshot
-                        .distros
-                        .iter()
-                        .find(|d| d.remote_name.as_deref() == Some(target.name.as_str()))
-                        .map(|d| d.name.as_str())
-                }),
+                self.wsl().distro_for_remote(&target.name),
             ),
             RemovalTarget::Invite(_) => String::new(),
             RemovalTarget::Every(review) => {

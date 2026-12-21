@@ -598,7 +598,11 @@ impl WslSupervisor {
     /// Keeps Windows's channel-local WSL distro record in sync when a paired
     /// WSL Remote is renamed.
     pub fn on_remote_renamed(&self, old_name: &str, new_name: &str) -> Result<bool> {
-        self.inner.records.rename_remote(old_name, new_name)
+        let renamed = self.inner.records.rename_remote(old_name, new_name)?;
+        if renamed {
+            self.notify_watcher();
+        }
+        Ok(renamed)
     }
 
     /// Clears every channel-local WSL distro record and terminates all anchors
