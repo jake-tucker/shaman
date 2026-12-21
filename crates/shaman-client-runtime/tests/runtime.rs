@@ -1532,6 +1532,27 @@ async fn serving_invite_sources_arrive_on_the_loopback_event_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unknown_pairing_attempt_reports_a_local_refusal_for_status_and_save() {
+    use shaman_protocol::{SessionError, SessionErrorCode};
+
+    let desk = TestServer::start("missing-pairing").await;
+    let local = desk.connect().await;
+    let admin = local.administration();
+    let id = uuid::Uuid::new_v4();
+    for result in [
+        admin.confirmation_status(id).await,
+        admin.retry_save_confirmation(id).await,
+    ] {
+        let error = result.unwrap_err().downcast::<SessionError>().unwrap();
+        assert_eq!(error.code, SessionErrorCode::InvalidCommand);
+        assert_eq!(
+            error.message,
+            "This pairing attempt is no longer pending. Verify the machine again."
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pairing_dismissal_and_replacement_refresh_both_clients_without_switching() {
     use shaman_client_runtime::{Ask, RuntimeRequest, RuntimeTimings};
     use shaman_protocol::{IssueInviteRequest, Way};

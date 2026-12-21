@@ -4644,7 +4644,11 @@ async fn read_confirmation(state: AppState, request: Request, save: bool) -> Res
         .find(|(key, _)| *key == id)
         .map(|(_, rx)| rx.clone())
     else {
-        return StatusCode::NOT_FOUND.into_response();
+        return session_error_response(
+            StatusCode::NOT_FOUND,
+            SessionErrorCode::InvalidCommand,
+            "This pairing attempt is no longer pending. Verify the machine again.",
+        );
     };
     let Ok(answer) = result.wait_for(Option::is_some).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();

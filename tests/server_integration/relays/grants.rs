@@ -1587,9 +1587,10 @@ async fn offline_withdrawal_persists_without_dialling_and_syncs_on_next_connecti
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
-    // Alias consistency + retained pairing preservation + removal reset:
-    // Re-enabling sharing on workstation and redeeming a second alias on laptop
-    // preserves sharing choices on both ends and keeps aliases in lockstep.
+    // Confirming a replacement under a new name preserves both sharing choices.
+    let fingerprint = servers.laptop.client.list_remotes().await.unwrap()[0]
+        .fingerprint
+        .clone();
     servers
         .laptop
         .client
@@ -1604,45 +1605,26 @@ async fn offline_withdrawal_persists_without_dialling_and_syncs_on_next_connecti
         )]))
         .await
         .unwrap();
+    let renamed = "workstation-renamed";
+    confirm_replacement(
+        &servers.laptop.client,
+        RedeemInviteRequest::unreviewed(invite.invite, Some(renamed.into()), vec![], false),
+    )
+    .await
+    .unwrap();
+    let remotes = servers.laptop.client.list_remotes().await.unwrap();
+    assert_eq!(remotes.len(), 1);
+    assert_eq!(remotes[0].name, renamed);
+    assert_eq!(remotes[0].fingerprint, fingerprint);
+    assert!(remotes[0].network_sharing.local_share);
     servers
         .laptop
         .client
-        .redeem_invite(RedeemInviteRequest {
-            invite: invite.invite,
-            name: Some("workstation-alias".to_owned()),
-            ways: Vec::new(),
-            pair_back: false,
-            network_sharing: None,
-            network_sharing_reviewed: false,
-            acked_serving_share: None,
-            pair_back_grant: None,
-            pair_back_network_sharing: None,
-            pair_back_reviewed: false,
-        })
+        .set_remote_network_sharing(renamed, false)
         .await
         .unwrap();
     let remotes = servers.laptop.client.list_remotes().await.unwrap();
-    assert_eq!(remotes.len(), 2);
-    assert!(
-        remotes
-            .iter()
-            .all(|remote| remote.network_sharing.local_share),
-        "new alias targeting the same server identity must inherit sharing state"
-    );
-    // Withdrawing via the alias updates the original remote too.
-    servers
-        .laptop
-        .client
-        .set_remote_network_sharing("workstation-alias", false)
-        .await
-        .unwrap();
-    let remotes = servers.laptop.client.list_remotes().await.unwrap();
-    assert!(
-        remotes
-            .iter()
-            .all(|remote| !remote.network_sharing.local_share),
-        "alias withdrawal must apply to every name for the same directed identity"
-    );
+    assert!(!remotes[0].network_sharing.local_share);
     // Retained peer on workstation preserved its local_share == true across re-enroll.
     let peers = servers.workstation.client.list_peers().await.unwrap();
     assert!(
@@ -1664,23 +1646,17 @@ async fn offline_withdrawal_persists_without_dialling_and_syncs_on_next_connecti
         )]))
         .await
         .unwrap();
-    servers
-        .laptop
-        .client
-        .redeem_invite(RedeemInviteRequest {
-            invite: fresh_invite.invite,
-            name: Some("workstation-fresh".to_owned()),
-            ways: Vec::new(),
-            pair_back: false,
-            network_sharing: None,
-            network_sharing_reviewed: false,
-            acked_serving_share: None,
-            pair_back_grant: None,
-            pair_back_network_sharing: None,
-            pair_back_reviewed: false,
-        })
-        .await
-        .unwrap();
+    confirm_replacement(
+        &servers.laptop.client,
+        RedeemInviteRequest::unreviewed(
+            fresh_invite.invite,
+            Some("workstation-fresh".into()),
+            vec![],
+            false,
+        ),
+    )
+    .await
+    .unwrap();
     let fresh_peers = servers.workstation.client.list_peers().await.unwrap();
     assert_eq!(
         fresh_peers[0].network_sharing,
@@ -2265,7 +2241,13 @@ async fn pairing_review_prepare_cancel_and_commit_with_mutual_sharing() {
             .await
             .is_err()
     );
-    assert!(admin.confirmation_status(first.reference).await.is_err());
+    let missing = admin
+        .confirmation_status(first.reference)
+        .await
+        .unwrap_err()
+        .downcast::<SessionError>()
+        .unwrap();
+    assert_eq!(missing.code, SessionErrorCode::InvalidCommand);
     assert!(workstation.client.list_peers().await.unwrap().is_empty());
     let descriptor = laptop.server.as_ref().unwrap().descriptor();
     // Discard the local reply without decoding even the acceptance bit.
@@ -3123,13 +3105,15 @@ async fn restart_after_confirmation(save: bool) {
     }
     drop(redeemer);
     desk.restart().await;
-    assert!(
-        desk.client
-            .administration()
-            .confirmation_status(id)
-            .await
-            .is_err()
-    );
+    let missing = desk
+        .client
+        .administration()
+        .confirmation_status(id)
+        .await
+        .unwrap_err()
+        .downcast::<SessionError>()
+        .unwrap();
+    assert_eq!(missing.code, SessionErrorCode::InvalidCommand);
     assert_eq!(
         desk.client.list_remotes().await.unwrap().len(),
         usize::from(save)
