@@ -3081,3 +3081,29 @@ fn a_late_withdrawal_answer_cannot_remove_a_new_machine_with_the_same_name() {
     let picker = rendered_application_rows(&application).join("\n");
     assert!(picker.contains("studio  Available"), "{picker}");
 }
+
+#[test]
+fn a_withdrawal_after_closing_connect_still_reports_unconfirmed_cleanup() {
+    let (mut application, request_id) = removal_in_flight();
+    press(&mut application, KeyCode::Esc);
+    hear_remotes(&mut application, vec![]);
+    application
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::RemoteRemoved {
+            request_id,
+            result: Ok(RemoteRemoval {
+                name: "studio".into(),
+                acknowledged: false,
+            }),
+        }))
+        .unwrap();
+    let landing = rendered_application_rows(&application).join("\n");
+    assert!(!landing.contains("Paired remotes"), "{landing}");
+    assert!(landing.contains("may still allow"), "{landing}");
+    assert!(
+        application
+            .client_model()
+            .composer_line()
+            .unwrap()
+            .contains("delegated work")
+    );
+}

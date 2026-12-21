@@ -145,28 +145,14 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
             theme.text.subdued,
         ));
     }
-    if let Some(words) = &asked {
+    if let Some((target, words)) = &asked {
         said.extend(wrapped_lines(
             &words.question,
             width,
             theme.feedback.warning.add_modifier(Modifier::BOLD),
         ));
-        if !overlay.ending_invite()
-            && !overlay.removes_every()
-            && let Some(peer) = selected.and_then(|i| peers.get(i))
-            && let Some(machine) = state
-                .model
-                .machines()
-                .into_iter()
-                .find(|m| m.fingerprint == peer.fingerprint)
-        {
-            said.extend(wrapped_lines(
-                &machine.removal_effects("this machine"),
-                width,
-                theme.feedback.warning,
-            ));
-        }
-        said.extend(wrapped_lines(words.effects, width, theme.feedback.warning));
+        let effects = state.model.removal_effects(target, "this machine", words);
+        said.extend(wrapped_lines(&effects, width, theme.feedback.warning));
     } else if overlay.is_removing() {
         said.push(Line::styled("Removing…", theme.text.subdued));
     } else if let Some(error) = overlay.error() {

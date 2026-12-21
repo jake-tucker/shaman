@@ -43,10 +43,11 @@ pub(crate) fn is_remote_unreachable_code(code: Option<SessionErrorCode>) -> bool
 impl ClientModel {
     /// What the composer line says, where it says anything.
     pub fn composer_line(&self) -> Option<&str> {
-        self.drafts
-            .get(&self.draft_in_view())
-            .and_then(|draft| draft.recovery_label())
-            .or_else(|| self.submissions.composer_line())
+        self.submissions.composer_line().or_else(|| {
+            self.drafts
+                .get(&self.draft_in_view())
+                .and_then(|draft| draft.recovery_label())
+        })
     }
 
     /// Says `text` in the composer line, in place of whatever it said.

@@ -165,9 +165,9 @@ impl PeersView {
 
     /// Stands the confirmation for removing the Peer `id`, or every one, for a scene.
     #[cfg(any(debug_assertions, test))]
-    pub(crate) fn pose_removal(&mut self, id: Option<&Peer>) {
+    pub(crate) fn pose_removal(&mut self, peer: Option<&Peer>) {
         self.removal = Some(removal::RemovalDialog::of(
-            id.map_or(removal::Target::Every, |p| {
+            peer.map_or(removal::Target::Every, |p| {
                 removal::Target::One(p.id.clone(), p.paired_at)
             }),
         ));
@@ -545,10 +545,7 @@ impl Window {
             .as_ref()
             .is_some_and(|dialog| dialog.words(peers).is_none())
         {
-            view.removal = None;
-            if self.settings.is_open() {
-                tx.focus_when_shown(REMOVE_ALL_KEY, false);
-            }
+            self.finish_removal(tx);
         }
         self.reconcile_fleet_sharing();
     }
@@ -608,6 +605,27 @@ impl Window {
                             .report_removal(shaman_client_model::access::removal_outcome(answer));
                     }
                     self.land_peer_removal(request_id, result.map(drop), tx);
+                } else {
+                    use crate::notice_strip::{StripNotice, StripNoticeId, StripNoticeKind};
+                    use shaman_client_model::notice::NoticeSeverity;
+                    let (text, severity) = match result {
+                        Ok(answer) => (
+                            shaman_client_model::access::removal_outcome(&answer),
+                            if answer.acknowledged {
+                                NoticeSeverity::Info
+                            } else {
+                                NoticeSeverity::Warning
+                            },
+                        ),
+                        Err(error) => (error.message, NoticeSeverity::Error),
+                    };
+                    self.notices.raise(StripNotice {
+                        kind: StripNoticeKind::RemoteRemoval,
+                        id: StripNoticeId::RemoteRemoval(request_id),
+                        severity,
+                        text,
+                        action: None,
+                    });
                 }
             }
             PeersAnswer::Removed { request_id, result } => {
