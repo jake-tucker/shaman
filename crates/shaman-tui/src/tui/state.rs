@@ -1721,12 +1721,15 @@ impl TuiState {
 
     fn show_invite(&mut self) {
         self.close_composer_mode();
-        match self.model.invite_review.as_ref() {
+        match self.model.invite_review() {
             Some(Review::Ready { .. }) => self.connect_overlay.reviewing(),
+            Some(Review::Entry) => {
+                self.connect_overlay.open_invite_entry();
+            }
             Some(Review::Error(error)) => {
                 self.connect_overlay.open_invite_entry();
                 self.connect_overlay.fail_invite_entry((*error).into());
-                self.model.invite_review = None;
+                self.model.close_invite();
             }
             None => {}
         }
@@ -2772,7 +2775,7 @@ impl TuiState {
                 self.identity_step = Default::default();
                 self.identity_step_notice = None;
                 self.serve_overlay.disconnect();
-                self.model.invite_review = None;
+                self.model.close_invite();
                 self.connect_overlay.close();
                 self.relay_overlay = Default::default();
                 self.remote_connectivity.clear();
@@ -7703,16 +7706,16 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             CommandId::InsertConnectText(text) => {
-                if let Some(Review::Ready { name, .. }) = &mut self.state.model.invite_review {
-                    name.extend(text.chars().filter(|c| !c.is_control()));
+                if self.state.model.invite_review().is_some() {
+                    self.state.model.insert_invite_name(&text);
                 } else {
                     self.state.connect_overlay.insert(&text);
                 }
                 Ok(ApplicationTransition::Continue)
             }
             CommandId::DeleteConnectTextBackward => {
-                if let Some(Review::Ready { name, .. }) = &mut self.state.model.invite_review {
-                    name.pop();
+                if self.state.model.invite_review().is_some() {
+                    self.state.model.backspace_invite_name();
                 } else {
                     self.state.connect_overlay.delete_backward();
                 }
@@ -8193,7 +8196,7 @@ impl Application {
             IdentityUse::PrepareInvite => self
                 .state
                 .connect_overlay
-                .begin_prepare(self.state.model.invite_review.take())
+                .begin_prepare(self.state.model.take_invite_for_verification())
                 .map_or(ApplicationTransition::Continue, |(request, prepare)| {
                     ApplicationTransition::PrepareInvite { request, prepare }
                 }),
@@ -12331,7 +12334,7 @@ impl Application {
                     }
                     return Ok(ApplicationTransition::Continue);
                 }
-                if self.state.model.invite_review.is_some() {
+                if self.state.model.invite_review().is_some() {
                     if self.state.model.invite_name_error().is_some() {
                         return Ok(ApplicationTransition::Continue);
                     }
@@ -12380,11 +12383,8 @@ impl Application {
                     }))
             }
             SemanticCommandId::ConnectFocusNext => {
-                if let Some(Review::Ready {
-                    preview, selected, ..
-                }) = &mut self.state.model.invite_review
-                {
-                    *selected = (*selected + 1) % preview.ways.len().max(1);
+                if self.state.model.invite_review().is_some() {
+                    self.state.model.focus_next_invite_field();
                 } else {
                     self.state.connect_overlay.focus_next();
                 }
@@ -12414,22 +12414,20 @@ impl Application {
                 })
             }
             SemanticCommandId::ConnectRestoreOrder => {
-                if let Some(review) = &mut self.state.model.invite_review {
-                    review.restore_order();
-                }
+                self.state.model.restore_invite_order();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectMoveAddressUp => {
-                if let Some(review) = &mut self.state.model.invite_review {
-                    review.move_selected(-1);
+                if self.state.model.invite_review().is_some() {
+                    self.state.model.move_invite_way(None, -1);
                 } else {
                     self.state.connect_overlay.move_way_up();
                 }
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectMoveAddressDown => {
-                if let Some(review) = &mut self.state.model.invite_review {
-                    review.move_selected(1);
+                if self.state.model.invite_review().is_some() {
+                    self.state.model.move_invite_way(None, 1);
                 } else {
                     self.state.connect_overlay.move_way_down();
                 }
@@ -12544,7 +12542,7 @@ impl Application {
                         }),
                     );
                 }
-                self.state.model.invite_review = None;
+                self.state.model.close_invite();
                 self.state.connect_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }
@@ -12711,7 +12709,7 @@ impl Application {
                 .unwrap_or(ApplicationTransition::Continue)),
             SemanticCommandId::ConnectCopyFingerprint => {
                 let text =
-                    if let Some(Review::Ready { preview, .. }) = &self.state.model.invite_review {
+                    if let Some(Review::Ready { preview, .. }) = self.state.model.invite_review() {
                         Some(preview.fingerprint.clone())
                     } else if self.state.connect_remote_details_open {
                         match self.state.connect_overlay.selected_row() {
@@ -15786,6 +15784,7 @@ impl Application {
                     return command_for_connect_overlay_event(
                         event,
                         self.state.connect_overlay.input_mode(),
+                        self.state.model.editing_invite_name(),
                     );
                 }
                 SelectionSurface::Serve => {

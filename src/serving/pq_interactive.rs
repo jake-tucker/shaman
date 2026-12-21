@@ -2118,7 +2118,7 @@ mod tests {
         use std::task::{Context, Poll};
 
         use shaman_pairing::{
-            invite_v2::{InviteToken, InviteV2, encode_invite_v2},
+            invite_v2::{InviteV2, encode_invite_v2},
             pq::interactive::{
                 InteractiveServerChannel, InteractiveServerTls, interactive_server_config,
                 read_response_frame, write_commitment_frame, write_invite_frame_tracked,
@@ -2388,7 +2388,7 @@ mod tests {
             // Case 1: different serving pin inside delivered invite
             encode_invite_v2(&InviteV2 {
                 serving_pin: other_pin,
-                token: InviteToken::generate().unwrap(),
+                token: shaman_pairing::generate_invite_token().unwrap(),
                 hostname: "wrong-pin".to_owned(),
                 ways: vec![Way::Relay(selected_relay.to_string())],
             })
@@ -2396,7 +2396,7 @@ mod tests {
             // Case 2: correct serving pin, but selected relay omitted from delivered invite
             encode_invite_v2(&InviteV2 {
                 serving_pin: honest_d_signer.fingerprint(),
-                token: InviteToken::generate().unwrap(),
+                token: shaman_pairing::generate_invite_token().unwrap(),
                 hostname: "wrong-relay".to_owned(),
                 ways: vec![Way::Relay(other_relay.to_string())],
             })

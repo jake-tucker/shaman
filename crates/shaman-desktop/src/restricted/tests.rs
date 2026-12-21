@@ -769,3 +769,24 @@ fn local_management_over_read_only_work_keeps_the_draft_and_returns_to_the_acces
     assert_eq!(rt.state.model.open().route(), route.as_ref());
     assert_eq!(rt.state.composer.text, "Then run it on the build box");
 }
+
+#[test]
+fn restricted_views_offer_a_private_paste_without_touching_the_draft() {
+    for scene in ["access-read-only", "access-paused"] {
+        let (Opened { mut rt, .. }, mut replies) = asking(scene);
+        let draft = rt.state.composer.text.clone();
+        let memory = rune::clipboard::memory();
+        rt.use_clipboard(&memory);
+        press(&mut rt, "access-paste-invite");
+        settled(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some("invite-retry"));
+        rt.paste(format!("/pair {}", crate::invite::example()));
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, "invite-pin"), "42".repeat(32));
+        press(&mut rt, "invite-connect.close-0");
+        settled(&mut rt);
+        assert!(rt.state.model.invite_review().is_none());
+        assert_eq!(rt.state.composer.text, draft);
+        assert!(asked(&mut replies).is_empty());
+    }
+}

@@ -907,18 +907,9 @@ impl ConnectOverlay {
     /// without spending the invite or modifying permissions (#1274, #1292).
     pub(super) fn begin_prepare(
         &mut self,
-        review: Option<shaman_client_model::invite::Review>,
+        review: Option<(InviteText, InvitePreview, String)>,
     ) -> Option<(ConnectRequest, crate::protocol::PrepareInviteRequest)> {
-        let Some(shaman_client_model::invite::Review::Ready {
-            invite,
-            mut preview,
-            name,
-            ..
-        }) = review
-        else {
-            return None;
-        };
-        let invite = invite.into_invite();
+        let (invite, mut preview, name) = review?;
         preview.hostname = name;
         let request = self.issue();
         let prepare = crate::protocol::PrepareInviteRequest {

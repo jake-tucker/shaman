@@ -214,9 +214,9 @@ pub struct ClientModel {
     /// How this machine's Server's updater stands, whichever way the Outlook
     /// is turned.
     pub(crate) update: crate::update::UpdateStanding,
+    pub(crate) invite_review: Option<crate::invite::Review>,
     /// Shared pure Windows WSL2 management and bootstrap flow state, whichever
     /// way the Outlook is turned.
-    pub invite_review: Option<crate::invite::Review>,
     pub(crate) wsl: crate::wsl::WslFlow,
     /// Settings → Integrations, and the standing of Remotes' Forge Hosts.
     pub(crate) integrations: crate::integrations::IntegrationsSettings,

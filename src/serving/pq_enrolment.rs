@@ -136,7 +136,7 @@ impl PqInviteLedger {
         grant: PeerGrant,
         expires_at: tokio::time::Instant,
     ) -> std::result::Result<(InviteV2, InviteText), PairingFailure> {
-        let token = InviteToken::generate().map_err(|_| {
+        let token = shaman_pairing::generate_invite_token().map_err(|_| {
             PairingFailure::new(
                 SessionErrorCode::PairingConnectionFailed,
                 "could not generate invite token",
@@ -180,7 +180,7 @@ impl PqInviteLedger {
         grant: PeerGrant,
         expires_at: tokio::time::Instant,
     ) -> std::result::Result<(InviteV2, InviteText), PairingFailure> {
-        let token = InviteToken::generate().map_err(|_| {
+        let token = shaman_pairing::generate_invite_token().map_err(|_| {
             PairingFailure::new(
                 SessionErrorCode::PairingConnectionFailed,
                 "could not generate pair-back invite token",

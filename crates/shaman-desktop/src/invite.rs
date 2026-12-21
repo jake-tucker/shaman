@@ -8,30 +8,33 @@ impl Window {
     pub(crate) fn present_invite(&mut self) {
         self.composer_completion.dismiss_active();
         self.show_draft();
-        self.invite_field = TextEdit::new(match &self.model.invite_review {
+        self.invite_field = TextEdit::new(match self.model.invite_review() {
             Some(Review::Ready { name, .. }) => name.as_str(),
             _ => "",
         });
     }
-    fn invite_action(&mut self, command: Command, index: usize, tx: &mut Tx) {
-        let Some(review) = &mut self.model.invite_review else {
-            return;
-        };
+    pub(crate) fn close_invite(&mut self) {
+        self.model.close_invite();
+        self.invite_field = TextEdit::new("");
+    }
+    pub(crate) fn invite_action(&mut self, command: Command, index: usize, tx: &mut Tx) {
         match command {
-            Command::ConnectClose => {
-                self.model.invite_review = None;
-                self.invite_field = TextEdit::new("");
+            Command::PairOpen => {
+                self.model.open_invite_entry();
+                self.present_invite();
+                tx.focus_when_shown("invite-retry", true);
             }
+            Command::ConnectClose => self.close_invite(),
             Command::ConnectCopyFingerprint => {
-                if let Review::Ready { preview, .. } = review {
+                if let Some(Review::Ready { preview, .. }) = self.model.invite_review() {
                     self.services
                         .clipboard
                         .copy(tx, preview.fingerprint.clone());
                 }
             }
-            Command::ConnectRestoreOrder => review.restore_order(),
-            Command::ConnectMoveAddressUp => review.move_way(index, -1),
-            Command::ConnectMoveAddressDown => review.move_way(index, 1),
+            Command::ConnectRestoreOrder => self.model.restore_invite_order(),
+            Command::ConnectMoveAddressUp => self.model.move_invite_way(Some(index), -1),
+            Command::ConnectMoveAddressDown => self.model.move_invite_way(Some(index), 1),
             _ => {}
         }
     }
@@ -46,7 +49,7 @@ fn action(kit: &Kit, label: &'static str, command: Command, index: usize) -> El 
 }
 
 pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
-    let Some(review) = &w.model.invite_review else {
+    let Some(review) = w.model.invite_review() else {
         return;
     };
     let c = &kit.c;
@@ -70,30 +73,34 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             stick_bottom: false,
         });
     match review {
-        Review::Error(message) => {
-            body = body
-                .child(line("invite-error".into(), (*message).into()))
-                .child(
-                    rune::text_input(&w.invite_field, kit.ty.ui_medium)
-                        .key("invite-retry")
-                        .role("textbox")
-                        .label("Paste again")
-                        .placeholder("Paste again", c.text_muted)
-                        .secure()
-                        .w_full()
-                        .padding(10.)
-                        .radius(kit.radius.md)
-                        .fill(c.layer_02)
-                        .on_edit(|w: &mut Window| &mut w.invite_field)
-                        .on_input_change(|w: &mut Window, _| w.invite_field = TextEdit::new(""))
-                        .on_input_paste(|w: &mut Window, content, _| {
-                            if !w.model.review_input(content.text()) {
-                                w.model.review_raw(content.text());
-                            }
-                            w.present_invite();
-                            true
-                        }),
-                );
+        Review::Entry | Review::Error(_) => {
+            let label = if let Review::Error(message) = review {
+                body = body.child(line("invite-error".into(), (*message).into()));
+                "Paste again"
+            } else {
+                "Paste invite"
+            };
+            body = body.child(
+                rune::text_input(&w.invite_field, kit.ty.ui_medium)
+                    .key("invite-retry")
+                    .role("textbox")
+                    .label(label)
+                    .placeholder(label, c.text_muted)
+                    .secure()
+                    .w_full()
+                    .padding(10.)
+                    .radius(kit.radius.md)
+                    .fill(c.layer_02)
+                    .on_edit(|w: &mut Window| &mut w.invite_field)
+                    .on_input_change(|w: &mut Window, _| w.invite_field = TextEdit::new(""))
+                    .on_input_paste(|w: &mut Window, content, _| {
+                        if !w.model.review_input(content.text()) {
+                            w.model.review_raw(content.text());
+                        }
+                        w.present_invite();
+                        true
+                    }),
+            );
         }
         Review::Ready { preview, .. } => {
             body = body
@@ -130,9 +137,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .width(None)
                         .on_edit(|w: &mut Window| &mut w.invite_field)
                         .on_change(|w: &mut Window, _| {
-                            if let Some(Review::Ready { name, .. }) = &mut w.model.invite_review {
-                                name.clone_from(&w.invite_field.text)
-                            }
+                            w.model.set_invite_name(&w.invite_field.text);
                         })
                         .build(kit)
                         .key("invite-name"),
@@ -172,7 +177,15 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 body = body
                     .child(line(
                         format!("invite-way-{i}"),
-                        format!("{}. {}", i + 1, w.model.invite_way(way)),
+                        format!(
+                            "{}. {}",
+                            i + 1,
+                            w.model.invite_way(
+                                way,
+                                w.platform == crate::platform::Platform::Windows,
+                                None
+                            )
+                        ),
                     ))
                     .child(controls);
             }
@@ -229,16 +242,20 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
 
 #[cfg(any(test, debug_assertions))]
 pub(crate) fn example() -> String {
-    use shaman_pairing::invite_v2::{IdentityPin, InviteToken, InviteV2, encode_invite_v2};
     use shaman_protocol::Way;
+    example_with_ways(vec![
+        Way::Direct("10.1.2.3:7777".parse().unwrap()),
+        Way::Relay("https://relay.example.org".into()),
+    ])
+}
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn example_with_ways(ways: Vec<shaman_protocol::Way>) -> String {
+    use shaman_pairing::invite_v2::{IdentityPin, InviteToken, InviteV2, encode_invite_v2};
     encode_invite_v2(&InviteV2 {
         serving_pin: IdentityPin::from_bytes([0x42; 32]),
         token: InviteToken::from_bytes([17; 32]),
         hostname: "studio".into(),
-        ways: vec![
-            Way::Direct("10.1.2.3:7777".parse().unwrap()),
-            Way::Relay("https://relay.example.org".into()),
-        ],
+        ways,
     })
     .unwrap()
     .0

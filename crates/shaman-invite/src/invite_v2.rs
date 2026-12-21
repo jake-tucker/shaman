@@ -49,11 +49,11 @@ use shaman_protocol::{InvitePreview, InviteText, RelayAddressError, Way};
 use shaman_text::shown_text::shown;
 use subtle::ConstantTimeEq;
 
-use crate::{
+use crate::{MAX_PEER_NAME_CHARS, direct_hostname::StagedInvitePreview};
+use shaman_protocol::{
     DirectAddressPolicy, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
-    HostnameProvenance, IpProvenance, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES,
-    MAX_PEER_NAME_CHARS, MAX_RELAYS, MAX_WSL_WAYS, StagedDirectWay, StagedInvitePreview, StagedWay,
-    deduplicate_for_dialling,
+    HostnameProvenance, IpProvenance, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES, MAX_RELAYS,
+    MAX_WSL_WAYS, StagedDirectWay, StagedWay, deduplicate_for_dialling,
 };
 
 /// How every version 2 Invite string opens: lowercase, followed immediately by
@@ -168,17 +168,6 @@ pub struct InviteToken([u8; Self::LEN]);
 impl InviteToken {
     /// Length of a raw Invite token in bytes.
     pub const LEN: usize = 32;
-
-    /// Generates 32 uniformly random bytes directly from the OS cryptographic
-    /// random source.
-    pub fn generate() -> Result<Self, TokenGenerationError> {
-        Self::generate_with(|bytes| {
-            crate::crypto_provider()
-                .secure_random
-                .fill(bytes)
-                .map_err(|_| TokenGenerationError)
-        })
-    }
 
     /// Generates a token using a caller-supplied random source, allowing
     /// deterministic and failure-path tests without touching production paths.
@@ -538,6 +527,7 @@ impl fmt::Display for WayLimitOverflow {
 pub struct InviteDecodeError {
     kind: InviteErrorKind,
     message: String,
+    incomplete: bool,
     way_limit_exceeded: Option<WayLimitOverflow>,
 }
 
@@ -546,14 +536,28 @@ impl InviteDecodeError {
         Self {
             kind,
             message: message.into(),
+            incomplete: false,
             way_limit_exceeded: None,
         }
+    }
+
+    fn incomplete() -> Self {
+        Self {
+            incomplete: true,
+            ..Self::new(InviteErrorKind::Malformed, "Invite payload is malformed")
+        }
+    }
+
+    /// The envelope or a length-delimited record ended early.
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete
     }
 
     fn way_limit(overflow: WayLimitOverflow) -> Self {
         Self {
             kind: InviteErrorKind::Malformed,
             message: overflow.reader_message(),
+            incomplete: false,
             way_limit_exceeded: Some(overflow),
         }
     }
@@ -856,11 +860,12 @@ fn decode_trimmed_v2_envelope(invite: &str) -> Result<WipedBytes, InviteDecodeEr
         }
     }
 
-    if encoded.is_empty() {
-        return Err(InviteDecodeError::new(
-            InviteErrorKind::Malformed,
-            "Invite payload is malformed",
-        ));
+    // A prefix of a Base32 payload may end mid-symbol. Decide whether
+    // the mandatory header fits before enforcing canonical trailing bits.
+    if encoded.len() < base32_encoded_len(IdentityPin::LEN + InviteToken::LEN + 1)
+        && encoded.bytes().all(|b| decode_base32_symbol(b).is_ok())
+    {
+        return Err(InviteDecodeError::incomplete());
     }
     let binary = decode_base32(encoded).map_err(|_| {
         InviteDecodeError::new(InviteErrorKind::Malformed, "Invite payload is malformed")
@@ -884,10 +889,7 @@ fn decode_v2_header(
     }
     const HEADER_LEN: usize = IdentityPin::LEN + InviteToken::LEN + 1;
     if bytes.len() < HEADER_LEN {
-        return Err(InviteDecodeError::new(
-            InviteErrorKind::Malformed,
-            "Invite payload is malformed",
-        ));
+        return Err(InviteDecodeError::incomplete());
     }
 
     let serving_pin = IdentityPin::from_bytes(
@@ -903,10 +905,7 @@ fn decode_v2_header(
     let hostname_len = usize::from(bytes[IdentityPin::LEN + InviteToken::LEN]);
     let ways_start = HEADER_LEN + hostname_len;
     if ways_start > bytes.len() {
-        return Err(InviteDecodeError::new(
-            InviteErrorKind::Malformed,
-            "Invite payload is malformed",
-        ));
+        return Err(InviteDecodeError::incomplete());
     }
 
     let hostname = std::str::from_utf8(&bytes[HEADER_LEN..ways_start]).map_err(|_| {
@@ -930,10 +929,7 @@ fn read_framed_record<'a>(
     *cursor += 1;
 
     if *cursor >= bytes.len() {
-        return Err(InviteDecodeError::new(
-            InviteErrorKind::Malformed,
-            "Invite payload is malformed",
-        ));
+        return Err(InviteDecodeError::incomplete());
     }
     let len_tag = bytes[*cursor];
     *cursor += 1;
@@ -942,10 +938,7 @@ fn read_framed_record<'a>(
         usize::from(len_tag)
     } else {
         if *cursor + 2 > bytes.len() {
-            return Err(InviteDecodeError::new(
-                InviteErrorKind::Malformed,
-                "Invite payload is malformed",
-            ));
+            return Err(InviteDecodeError::incomplete());
         }
         let extended = u16::from_be_bytes([bytes[*cursor], bytes[*cursor + 1]]);
         *cursor += 2;
@@ -959,10 +952,7 @@ fn read_framed_record<'a>(
     };
 
     if *cursor + value_len > bytes.len() {
-        return Err(InviteDecodeError::new(
-            InviteErrorKind::Malformed,
-            "Invite payload is malformed",
-        ));
+        return Err(InviteDecodeError::incomplete());
     }
     let value = &bytes[*cursor..*cursor + value_len];
     *cursor += value_len;
@@ -1189,7 +1179,7 @@ fn prepare_way(
 }
 
 fn prepare_relay_way(relay: &str) -> Result<PreparedWay<'_>, InviteEncodeError> {
-    match shaman_relay_protocol::parse_address(relay) {
+    match shaman_relay_address::parse_address(relay) {
         Ok(canonical) if canonical == relay => {}
         Ok(_) => {
             return Err(InviteEncodeError::InvalidWay(
@@ -1246,7 +1236,7 @@ fn decode_relay_url(scheme: &str, value: &[u8]) -> Result<String, InviteDecodeEr
     full.push_str(scheme);
     full.push_str(rest);
 
-    match shaman_relay_protocol::parse_address(&full) {
+    match shaman_relay_address::parse_address(&full) {
         Ok(canonical) if canonical == full && !authority_has_port_zero(rest) => Ok(full),
         Err(RelayAddressError::NotHttps) => Err(InviteDecodeError::new(
             InviteErrorKind::Malformed,

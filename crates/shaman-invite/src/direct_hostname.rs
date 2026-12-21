@@ -104,7 +104,7 @@ mod tests {
     use std::{net::SocketAddr, num::NonZeroU16};
 
     use super::*;
-    use crate::{DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES};
+    use shaman_protocol::{DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES};
 
     #[test]
     fn parses_single_label_idna_local_and_absolute_names_preserving_spelling() {

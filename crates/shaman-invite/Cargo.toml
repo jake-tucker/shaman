@@ -1,0 +1,17 @@
+[package]
+name = "shaman-invite"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Pure encoding, decoding and offline readings shared by pairing and the client model.
+[dependencies]
+base64 = "0.22.1"
+shaman-identity = { path = "../shaman-identity" }
+shaman-protocol = { path = "../shaman-protocol" }
+shaman-relay-address = { path = "../shaman-relay-address" }
+shaman-text = { path = "../shaman-text" }
+subtle = "2.6.1"
+
+[dev-dependencies]
+serde_json = "1.0.143"

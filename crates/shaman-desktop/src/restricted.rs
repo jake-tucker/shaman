@@ -82,7 +82,12 @@ pub(crate) fn bar(window: &Window, kit: &Kit) -> Option<El> {
                 }
             })
             .on_key(crate::subagent::handle_reading_key)
-            .child(rune::icon(kit.glyph.lock, 14.0).color(c.icon_muted))
+            .child(
+                rune::icon(kit.glyph.lock, 14.0)
+                    .key("access-lock")
+                    .a11y_hidden()
+                    .color(c.icon_muted),
+            )
             .child(
                 text(why)
                     .key(BAR_TEXT_KEY)
@@ -91,6 +96,20 @@ pub(crate) fn bar(window: &Window, kit: &Kit) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0)
                     .wrap(),
+            )
+            .child(
+                Button::new("Paste invite")
+                    .control_size(ControlSize::Small)
+                    .on_press(|w: &mut Window, tx: &mut Tx| {
+                        w.invite_action(
+                            shaman_client_model::commands::SemanticCommandId::PairOpen,
+                            0,
+                            tx,
+                        )
+                    })
+                    .build(kit)
+                    .key("access-paste-invite")
+                    .label("Paste invite"),
             ),
     )
 }

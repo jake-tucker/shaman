@@ -6556,7 +6556,7 @@ version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
  "shaman-icons",
- "shaman-pairing",
+ "shaman-invite",
  "shaman-protocol",
  "shaman-text",
  "unicode-segmentation",
@@ -6660,6 +6660,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shaman-invite"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
+ "shaman-identity",
+ "shaman-protocol",
+ "shaman-relay-address",
+ "shaman-text",
+ "subtle",
+]
+
+[[package]]
 name = "shaman-macos-enclave"
 version = "0.1.0"
 dependencies = [
@@ -6725,6 +6738,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shaman-identity",
+ "shaman-invite",
  "shaman-private-files",
  "shaman-protocol",
  "shaman-relay",

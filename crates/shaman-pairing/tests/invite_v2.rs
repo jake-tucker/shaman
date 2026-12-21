@@ -1284,7 +1284,7 @@ fn os_token_generation_and_equivalent_raw_and_cn_encodings() {
     // UUID v4 fixed version/variant nibbles (byte 6 high nibble = 0x40,
     // byte 8 top two bits = 0x80).
     let tokens: Vec<InviteToken> = (0..64)
-        .map(|_| InviteToken::generate().expect("OS CSPRNG produces 32 bytes"))
+        .map(|_| shaman_pairing::generate_invite_token().expect("OS CSPRNG produces 32 bytes"))
         .collect();
     for i in 0..tokens.len() {
         for j in (i + 1)..tokens.len() {

@@ -763,7 +763,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         main.width.saturating_sub(4).min(88),
         main.height
             .saturating_sub(2)
-            .min(if state.model.invite_review.is_some() {
+            .min(if state.model.invite_review().is_some() {
                 38
             } else {
                 22
@@ -911,23 +911,15 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         return;
     }
     if let Some(shaman_client_model::invite::Review::Ready {
-        preview, selected, ..
-    }) = &state.model.invite_review
+        preview,
+        selected,
+        name,
+        editing_name,
+        ..
+    }) = state.model.invite_review()
     {
         let content_width = area.width.saturating_sub(2);
         let room = usize::from(area.height.saturating_sub(2)).saturating_sub(1);
-        let held = |address: &str| state.relay_overlay.held_state(address);
-        let needs_login = |address: &str| {
-            !matches!(
-                held(address),
-                Some(RelayState::LoggedIn | RelayState::Unreachable)
-            )
-        };
-        let standing = |address: &str| match held(address) {
-            Some(RelayState::LoggedIn) => "logged in",
-            Some(RelayState::Unreachable) => "Unreachable",
-            Some(RelayState::LoginNeeded) | None => "login needed",
-        };
         let mut body = step_notice;
         body.push(Line::styled("Fingerprint", theme.text.subdued));
         body.extend(wrapped_lines(
@@ -935,11 +927,17 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             content_width,
             theme.text.primary,
         ));
+        let caret = if *editing_name { "▏" } else { "" };
+        body.extend(wrapped_lines(
+            &format!("Local name: {name}{caret}"),
+            content_width,
+            theme.text.primary,
+        ));
         for line in state.model.review_lines() {
             body.extend(wrapped_lines(&line, content_width, theme.text.primary));
         }
         body.extend(wrapped_lines(
-            "Type to edit name · Tab select way · Shift+↑↓ reorder · Ctrl+R restore",
+            "Tab name or way · Shift+↑↓ reorder · Ctrl+R restore",
             content_width,
             theme.text.subdued,
         ));
@@ -947,25 +945,32 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         // saying how this Server stands there — and a login it would be
         // asked for first.
         body.push(Line::styled("Reached by", theme.text.subdued));
+        let mut needs_login = false;
         for (index, way) in preview.ways.iter().enumerate() {
-            let standing = match way {
-                Way::Relay(address) => Some(standing(address)),
-                Way::Direct(_) | Way::Hostname { .. } | Way::Wsl { .. } => None,
-                Way::Unknown => None,
+            let held = if let Way::Relay(address) = way {
+                state.relay_overlay.held_state(address)
+            } else {
+                None
             };
+            let way = state.model.invite_way(
+                way,
+                state.platform == shaman_client_model::chord::Platform::Windows,
+                held,
+            );
+            needs_login |= way.needs_login;
             body.extend(way_lines(
-                if *selected == index { "› " } else { "" },
-                &way.to_string(),
-                standing,
+                if !*editing_name && *selected == index {
+                    "› "
+                } else {
+                    ""
+                },
+                &way.address,
+                way.status,
                 content_width,
                 theme.text.primary,
             ));
         }
-        if preview
-            .ways
-            .iter()
-            .any(|way| matches!(way, Way::Relay(address) if needs_login(address)))
-        {
+        if needs_login {
             body.extend(wrapped_lines(
                 "To pair through a relay that needs a login, this server logs in there first",
                 content_width,
@@ -979,7 +984,11 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         // Nothing an Invite offers is left out before it is trusted: what
         // the box cannot hold scrolls, and says where more of it is.
         let keys = wrapped_lines(
-            "Enter verify · y copy fingerprint · Esc cancel",
+            if *editing_name {
+                "Enter verify · Tab ways · Esc cancel"
+            } else {
+                "Enter verify · y copy fingerprint · Esc cancel"
+            },
             content_width,
             theme.text.subdued,
         );
@@ -988,7 +997,11 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             lines.extend(keys);
         } else {
             let keys = wrapped_lines(
-                "↑↓ scroll · Enter verify · y copy fingerprint · Esc cancel",
+                if *editing_name {
+                    "↑↓ scroll · Enter verify · Tab ways · Esc cancel"
+                } else {
+                    "↑↓ scroll · Enter verify · y copy fingerprint · Esc cancel"
+                },
                 content_width,
                 theme.text.subdued,
             );

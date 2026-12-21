@@ -2419,11 +2419,11 @@ fn private_pair_argument_in_a_restricted_composer_leaves_the_other_client_and_dr
         .unwrap();
     assert!(first.intercept_invite(restricted.clone()));
     assert!(matches!(
-        first.invite_review,
+        first.invite_review(),
         Some(Review::Error(crate::invite::TOO_LONG))
     ));
     assert!(first.drafts().text(&restricted).is_empty());
     assert_eq!(first.drafts().text(&ordinary), "unfinished");
-    assert!(second.invite_review.is_none());
+    assert!(second.invite_review().is_none());
     assert!(second.drafts().text(&restricted).is_empty());
 }

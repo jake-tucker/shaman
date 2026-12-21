@@ -8,8 +8,7 @@ use shaman_text::shown_text::{composed, unseen};
 
 use crate::protocol::{EVERYWHERE, names_everywhere};
 
-/// The most characters a Peer's name runs to.
-pub const MAX_PEER_NAME_CHARS: usize = 64;
+pub use shaman_invite::MAX_PEER_NAME_CHARS;
 
 /// `name` as a Peer goes by it, where a reader can be shown it as a name:
 /// kept as given, outer whitespace aside and composed canonically (NFC),

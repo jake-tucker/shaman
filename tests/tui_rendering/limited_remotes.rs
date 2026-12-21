@@ -1287,3 +1287,20 @@ fn palette_cannot_change_a_read_only_session_or_a_subagents_model_options() {
         assert!(said(&app, (100, 24)).contains("Command palette"));
     }
 }
+
+#[test]
+fn paused_composer_keeps_an_inline_invite_private() {
+    let mut app = looking_at(Some(PeerGrantPreset::Full.grant()));
+    type_terminal_text(&mut app, "words worth keeping");
+    grants(&mut app, PeerGrant::new([], PostureCeiling::Ask));
+    type_terminal_text(&mut app, "/pair secret-argument");
+    assert_eq!(
+        key(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert_says(&app, "Paste again");
+    assert_says_nothing_of(&app, "secret-argument");
+    key(&mut app, KeyCode::Esc);
+    grants(&mut app, PeerGrantPreset::Full.grant());
+    assert_says(&app, "words worth keeping");
+}

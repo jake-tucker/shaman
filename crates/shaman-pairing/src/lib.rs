@@ -53,12 +53,12 @@ use crate::protocol::{
 mod client;
 pub mod compression;
 pub mod direct_address;
-pub mod direct_hostname;
+pub use shaman_invite::direct_hostname;
 pub mod direct_quic;
 pub mod direct_resolver;
 pub mod discovery;
 pub mod discovery_store;
-pub mod invite_v2;
+pub use shaman_invite::invite_v2;
 pub mod lan_discovery;
 pub mod network_report;
 mod peer_name;
@@ -1563,8 +1563,17 @@ pub fn internal_pairing_failure(_error: anyhow::Error) -> PairingFailure {
     )
 }
 
+pub fn generate_invite_token() -> Result<invite_v2::InviteToken, invite_v2::TokenGenerationError> {
+    invite_v2::InviteToken::generate_with(|bytes| {
+        crypto_provider()
+            .secure_random
+            .fill(bytes)
+            .map_err(|_| invite_v2::TokenGenerationError)
+    })
+}
+
 pub fn new_token() -> invite_v2::InviteToken {
-    invite_v2::InviteToken::generate().expect("OS cryptographic random source generates token")
+    generate_invite_token().expect("OS cryptographic random source generates token")
 }
 
 /// The name this Server reports itself by: its machine's hostname.
