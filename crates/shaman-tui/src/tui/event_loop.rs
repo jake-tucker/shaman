@@ -1039,8 +1039,7 @@ impl RunLoop {
                 let state = &mut self.application.state;
                 if let Some(command) = state
                     .model
-                    .pairing
-                    .retry()
+                    .retry_pairing_save()
                     .or_else(|| state.model.confirm_pairing(redemption))
                 {
                     state.connect_overlay.confirmation = Some((command.reference(), request));
@@ -1820,7 +1819,7 @@ impl RunLoop {
                     self.retries_waiting_on_relays(asks);
                 }
             }
-            RuntimeEvent::PairingFinished(id, result) => {
+            RuntimeEvent::PairingFinished(_, id, result) => {
                 let state = &mut self.application.state;
                 if !state.model.finish_pairing(id, result.as_ref().as_ref()) {
                     return Ok(());
@@ -1845,27 +1844,21 @@ impl RunLoop {
                             }
                         }
                         Err(error)
-                            if error
-                                .downcast_ref::<crate::protocol::SessionError>()
-                                .is_some_and(|e| {
-                                    e.code
-                                        == crate::protocol::SessionErrorCode::PairingOutcomeUnknown
-                                }) =>
+                            if error.code
+                                == crate::protocol::SessionErrorCode::PairingOutcomeUnknown =>
                         {
-                            if state.connect_overlay.awaits_redemption(request) {
-                                state.connect_overlay.fail_invite_entry(
-                                    shaman_client_model::invite::UNCERTAIN.into(),
-                                );
-                            }
+                            state.connect_overlay.pairing_uncertain(request);
                             return Ok(());
                         }
                         Err(error) => ApplicationEvent::InviteRedemptionFailed {
                             request,
-                            login_needed_at: own::relay_login_needed(&error),
-                            identity_problem: error
-                                .downcast_ref::<crate::protocol::SessionError>()
-                                .and_then(|e| e.identity_problem.clone()),
-                            error: error.to_string(),
+                            login_needed_at: error
+                                .unreachable
+                                .as_ref()
+                                .and_then(|why| why.relay_login_needed())
+                                .map(str::to_owned),
+                            identity_problem: error.identity_problem,
+                            error: error.message,
                         },
                     };
                     self.apply(event, asks)?;

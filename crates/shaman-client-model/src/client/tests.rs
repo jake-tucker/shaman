@@ -2544,3 +2544,139 @@ fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_re
         Some(crate::invite::REVIEW_CHANGED)
     );
 }
+
+fn verified_pairing_draft(replace: bool) -> ClientModel {
+    use crate::invite::{ReviewLease, VerificationAnswer, Verified};
+    use shaman_protocol::{InvitePreview, InviteVerification, PreparedInvite};
+    struct Lease;
+    impl ReviewLease for Lease {}
+    let mut client = model();
+    let previous: Vec<_> = replace
+        .then(|| crate::fixtures::paired("studio", "issuer"))
+        .into_iter()
+        .collect();
+    crate::fixtures::apply(
+        &mut client,
+        crate::entrance::ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(previous.clone())),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    client.review_preview(
+        "private".into(),
+        InvitePreview {
+            hostname: "studio".into(),
+            fingerprint: "issuer".into(),
+            ways: vec![],
+            reaches_here: false,
+        },
+    );
+    assert!(client.pair_draft().is_none());
+    let ask = client.verify_draft().unwrap();
+    let review = InviteVerification {
+        reference: uuid::Uuid::new_v4(),
+        previous,
+        replaces_offer: false,
+        terms: PreparedInvite {
+            hostname: "studio".into(),
+            fingerprint: "issuer".into(),
+            grant: Default::default(),
+            serving_share: None,
+            supports_network_sharing_review: false,
+            retained_identity: replace,
+            existing_local_share: None,
+            initial_local_share: false,
+        },
+    };
+    client.receive_verification(VerificationAnswer::Prepared(
+        ask.id,
+        Box::new(Ok(Verified {
+            review,
+            lease: std::sync::Arc::new(Lease),
+        })),
+    ));
+    client
+}
+
+#[test]
+fn pairing_progress_takes_one_confirmation_and_only_its_own_result() {
+    use crate::invite::PairCommand;
+    use shaman_protocol::InviteCompletion;
+    for (replace, label) in [(false, "Pair"), (true, "Pair again")] {
+        let mut client = verified_pairing_draft(replace);
+        assert_eq!(client.pair_label(), Some(label));
+        let id = client.verified_invite().unwrap().review.reference;
+        let Some(PairCommand::Confirm(input)) = client.pair_draft() else {
+            panic!("expected confirmation")
+        };
+        assert_eq!(input.1.name.as_deref(), Some("studio"));
+        assert!(!input.1.pair_back);
+        assert!(client.confirm_pairing(input.1).is_none());
+        let failed = InviteCompletion::RetrySaving(crate::fixtures::paired("studio", "issuer"));
+        assert!(!client.finish_pairing(uuid::Uuid::new_v4(), Ok(&failed)));
+        assert!(client.pairing().busy());
+        assert!(client.finish_pairing(id, Ok(&failed)));
+        assert!(matches!(client.retry_pairing_save(),Some(PairCommand::Save(key,_)) if key==id));
+        assert!(client.retry_pairing_save().is_none());
+        client.finish_pairing(id, Ok(&failed));
+        client.close_invite();
+        assert!(client.retry_pairing_save().is_none());
+    }
+}
+
+#[test]
+fn pairing_progress_discards_retry_and_pending_on_disconnect_and_does_not_reopen() {
+    use shaman_protocol::InviteCompletion;
+    for pending in [true, false] {
+        let mut client = verified_pairing_draft(false);
+        let id = client.pair_draft().unwrap().reference();
+        client.show_pairing_progress();
+        let failed = InviteCompletion::RetrySaving(crate::fixtures::paired("studio", "issuer"));
+        if !pending {
+            client.finish_pairing(id, Ok(&failed));
+            assert!(client.pairing().needs_save());
+        }
+        crate::fixtures::apply(
+            &mut client,
+            crate::entrance::ClientEvent::Lifecycle {
+                event: Box::new(ManagedEvent::Connecting),
+                moment: crate::fixtures::moment(),
+            },
+        );
+        assert!(!client.pairing().busy());
+        assert!(!client.pairing().needs_save());
+        assert!(!client.finish_pairing(id, Ok(&failed)));
+        assert!(client.invite_review().is_none());
+    }
+}
+
+#[test]
+fn pairing_draft_survives_recoverable_refusal_but_dismissal_drops_retry() {
+    let mut client = verified_pairing_draft(false);
+    let id = client.pair_draft().unwrap().reference();
+    client.show_pairing_progress();
+    client.finish_pairing(
+        id,
+        Err(&shaman_protocol::SessionError::new(
+            shaman_protocol::SessionErrorCode::RemoteNameConflict,
+            "Changed",
+        )),
+    );
+    assert_eq!(client.verification_error(), Some("Changed"));
+    client.leave_verification();
+    assert_eq!(client.verify_draft().unwrap().prepare.invite.0, "private");
+    let mut client = verified_pairing_draft(false);
+    let id = client.pair_draft().unwrap().reference();
+    client.open_invite_entry();
+    client.finish_pairing(
+        id,
+        Ok(&shaman_protocol::InviteCompletion::RetrySaving(
+            crate::fixtures::paired("studio", "issuer"),
+        )),
+    );
+    assert!(client.retry_pairing_save().is_none());
+    assert!(matches!(
+        client.invite_review(),
+        Some(crate::invite::Review::Entry)
+    ));
+}

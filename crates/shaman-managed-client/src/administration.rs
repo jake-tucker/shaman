@@ -396,17 +396,31 @@ impl Administration {
         )
         .await
     }
-    pub async fn confirmation(
+    pub async fn confirmation_status(
         &self,
         reference: uuid::Uuid,
-        save: bool,
     ) -> Result<shaman_protocol::InviteCompletion> {
         self.post(
-            &["pairing", "invites", if save { "save" } else { "status" }],
+            &["pairing", "invites", "status"],
             &reference,
             "Pairing result",
         )
         .await
+    }
+    pub async fn retry_save_confirmation(
+        &self,
+        reference: uuid::Uuid,
+    ) -> Result<shaman_protocol::InviteCompletion> {
+        self.post(&["pairing", "invites", "save"], &reference, "Save pairing")
+            .await
+    }
+    /// Only a transport failure after the request could have left this
+    /// process needs reconciliation. A missing descriptor never dispatched.
+    pub fn may_have_sent(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| !e.is_connect() && !e.is_builder())
+            || error.downcast_ref::<serde_json::Error>().is_some()
     }
     pub async fn redeem_invite(&self, request: RedeemInviteRequest) -> Result<Remote> {
         self.post(

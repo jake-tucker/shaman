@@ -290,8 +290,9 @@ pub enum RuntimeEvent {
     RemoteEdit(shaman_client_model::remote_edit::Answer),
     RelayEntries(shaman_client_model::relays::Answer),
     PairingFinished(
+        Option<uuid::Uuid>,
         uuid::Uuid,
-        Box<anyhow::Result<shaman_protocol::InviteCompletion>>,
+        Box<Result<shaman_protocol::InviteCompletion, shaman_protocol::SessionError>>,
     ),
     InviteVerification(shaman_client_model::invite::VerificationAnswer),
     Identity(shaman_client_model::identity_step::IdentityAnswer),

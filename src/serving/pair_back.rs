@@ -1678,6 +1678,15 @@ impl PairBack {
         remote: &Remote,
         pin: Fingerprint,
     ) -> OfferAnswer {
+        // A manual pairing may have overtaken this redemption even under
+        // the very same name. Its record must never be taken back here.
+        if !redeemer
+            .committed_remotes()
+            .iter()
+            .any(|r| r.edit_revision == remote.edit_revision)
+        {
+            return OfferAnswer::Gone;
+        }
         if self.settle_held(redeemer, id, None) {
             return OfferAnswer::Formed;
         }

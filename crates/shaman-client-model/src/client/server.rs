@@ -93,6 +93,7 @@ impl ClientModel {
             _ => {}
         }
         if self.access_reading.hear(event) {
+            self.reset_pairing();
             self.identity_step = Default::default();
             self.close_invite();
             self.remotes.forget_own_fingerprint();

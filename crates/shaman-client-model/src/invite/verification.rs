@@ -60,6 +60,7 @@ impl ClientModel {
         ))
     }
     pub fn verify_request(&mut self, prepare: PrepareInviteRequest, fingerprint: String) -> Verify {
+        self.pairing.dismiss();
         let id = Uuid::new_v4();
         self.verification = Some(Verification {
             id,
@@ -281,12 +282,15 @@ pub fn access_lines(review: &InviteVerification, name: &str) -> Vec<String> {
 #[derive(Clone, Debug, Default)]
 pub struct PairingProgress {
     pending: Option<Uuid>,
-    retry: Option<Uuid>,
+    retry: Option<(Uuid, Box<shaman_protocol::Remote>)>,
+    saved: Option<Box<shaman_protocol::Remote>>,
+    draft: Option<Box<Review>>,
+    dismissed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairCommand {
     Confirm(Box<(Verified, shaman_protocol::RedeemInviteRequest)>),
-    Save(Uuid),
+    Save(Uuid, Box<shaman_protocol::Remote>),
 }
 impl PartialEq for Verified {
     fn eq(&self, other: &Self) -> bool {
@@ -298,7 +302,7 @@ impl PairCommand {
     pub fn reference(&self) -> Uuid {
         match self {
             Self::Confirm(input) => input.0.review.reference,
-            Self::Save(id) => *id,
+            Self::Save(id, _) => *id,
         }
     }
 }
@@ -311,13 +315,31 @@ impl PairingProgress {
     pub fn needs_save(&self) -> bool {
         self.retry.is_some()
     }
-    pub fn retry(&mut self) -> Option<PairCommand> {
-        let id = self.retry.take()?;
+    pub(super) fn dismiss(&mut self) {
+        self.dismissed = true;
+        self.draft = None;
+        self.saved = None;
+        self.retry = None;
+    }
+    fn retry(&mut self) -> Option<PairCommand> {
+        let (id, remote) = self.retry.take()?;
         self.pending = Some(id);
-        Some(PairCommand::Save(id))
+        Some(PairCommand::Save(id, remote))
     }
 }
 impl ClientModel {
+    pub fn pairing(&self) -> &PairingProgress {
+        &self.pairing
+    }
+    pub fn reset_pairing(&mut self) {
+        self.pairing = Default::default();
+    }
+    pub fn retry_pairing_save(&mut self) -> Option<PairCommand> {
+        self.pairing.retry()
+    }
+    pub fn paired_remote(&self) -> Option<&shaman_protocol::Remote> {
+        self.pairing.saved.as_deref()
+    }
     pub fn pair_label(&self) -> Option<&'static str> {
         Some(if self.verified_invite()?.review.previous.is_empty() {
             "Pair"
@@ -333,12 +355,16 @@ impl ClientModel {
             return None;
         }
         let verified = self.verified_invite()?.clone();
+        self.pairing.dismissed = false;
+        self.pairing.saved = None;
         self.pairing.pending = Some(verified.review.reference);
         self.leave_verification();
         Some(PairCommand::Confirm(Box::new((verified, request))))
     }
     pub fn show_pairing_progress(&mut self) {
-        self.close_invite();
+        if matches!(self.invite_review, Some(Review::Ready { .. })) {
+            self.pairing.draft = self.invite_review.take().map(Box::new);
+        }
         self.invite_review = Some(Review::Completion(
             "Closing lets accepted work finish.".into(),
         ));
@@ -371,27 +397,49 @@ impl ClientModel {
     pub fn finish_pairing(
         &mut self,
         id: Uuid,
-        outcome: Result<&shaman_protocol::InviteCompletion, impl std::fmt::Display>,
+        outcome: Result<&shaman_protocol::InviteCompletion, &shaman_protocol::SessionError>,
     ) -> bool {
         if self.pairing.pending != Some(id) {
             return false;
         }
         self.pairing.pending = None;
+        let draft = self.pairing.draft.take();
         let message = match outcome {
-            Ok(shaman_protocol::InviteCompletion::Saved(remote)) => format!(
-                "Paired with {}. Access: {}. Use another invite for access in the other direction.",
-                remote.name,
-                remote
-                    .grant()
-                    .as_ref()
-                    .map(rights)
-                    .unwrap_or_else(|| "unknown".into())
-            ),
-            Ok(shaman_protocol::InviteCompletion::RetrySaving(_)) => {
-                self.pairing.retry = Some(id);
+            Ok(shaman_protocol::InviteCompletion::Saved(remote)) => {
+                if !self.pairing.dismissed {
+                    self.pairing.saved = Some(Box::new(remote.clone()));
+                }
+                format!(
+                    "Paired with {}. Access: {}. Use another invite for access in the other direction.",
+                    remote.name,
+                    remote
+                        .grant()
+                        .as_ref()
+                        .map(rights)
+                        .unwrap_or_else(|| "unknown".into())
+                )
+            }
+            Ok(shaman_protocol::InviteCompletion::RetrySaving(remote)) => {
+                if !self.pairing.dismissed {
+                    self.pairing.retry = Some((id, Box::new(remote.clone())));
+                }
                 UNSAVED.into()
             }
-            Err(e) => e.to_string(),
+            Err(e) if e.code == shaman_protocol::SessionErrorCode::PairingOutcomeUnknown => {
+                UNCERTAIN.into()
+            }
+            Err(e) => {
+                if let Some(draft) = draft {
+                    self.invite_review = Some(*draft);
+                    if let Some(ask) = self.verify_draft() {
+                        self.receive_verification(VerificationAnswer::Prepared(
+                            ask.id,
+                            Box::new(Err(e.message.clone())),
+                        ));
+                    }
+                }
+                e.message.clone()
+            }
         };
         if let Some(Review::Completion(text)) = &mut self.invite_review {
             text.clone_from(&message);

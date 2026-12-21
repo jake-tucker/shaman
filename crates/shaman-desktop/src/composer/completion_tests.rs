@@ -1576,14 +1576,55 @@ fn pairing_recovery_distinguishes_unknown_delivery_from_a_failed_save() {
         let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
         crate::testing::pose(&mut rt, "invite-uncertain");
         assert!(text_of(&rt, "invite-result").contains("fresh invite"));
-        assert!(!rt.state.model.pairing.needs_save());
+        assert!(!rt.state.model.pairing().needs_save());
+        let close = find(&rt, "invite-connect.close-0").unwrap();
+        assert_eq!(close.role, "button");
+        assert_eq!(close.label.as_deref(), Some("Close"));
         crate::testing::pose(&mut rt, "invite-retry-saving");
         assert!(text_of(&rt, "invite-save-warning").contains("restarting"));
-        press(&mut rt, "invite-connect.confirm-2");
-        assert!(rt.state.model.pairing.busy());
+        for (key, label) in [
+            ("invite-connect.confirm-0", "Retry saving"),
+            ("invite-connect.close-0", "Close"),
+        ] {
+            let control = find(&rt, key).unwrap();
+            assert_eq!(control.role, "button");
+            assert_eq!(control.label.as_deref(), Some(label));
+        }
+        press(&mut rt, "invite-connect.confirm-0");
+        assert!(rt.state.model.pairing().busy());
     }
 }
 
+#[test]
+fn pairing_success_offers_an_explicit_switch_or_done() {
+    for platform in Platform::ALL {
+        let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
+        crate::testing::pose(&mut rt, "invite-verified");
+        let origin = rt.state.model.outlook().clone();
+        rt.update(|w, _| {
+            let command = w.model.pair_draft().unwrap();
+            w.model.show_pairing_progress();
+            let remote =
+                fixtures::granting("studio", shaman_protocol::PeerGrantPreset::Observe.grant());
+            w.model.finish_pairing(
+                command.reference(),
+                Ok(&shaman_protocol::InviteCompletion::Saved(remote)),
+            );
+        });
+        rt.frame(0.0);
+        for (key, label) in [
+            ("invite-outlook.select-0", "Look into studio"),
+            ("invite-connect.close-0", "Done"),
+        ] {
+            let control = find(&rt, key).unwrap();
+            assert_eq!(control.role, "button");
+            assert_eq!(control.label.as_deref(), Some(label));
+        }
+        press(&mut rt, "invite-connect.close-0");
+        assert_eq!(rt.state.model.outlook(), &origin);
+        assert!(rt.state.model.invite_review().is_none());
+    }
+}
 #[test]
 fn verifying_an_invite_only_reviews_access() {
     for platform in Platform::ALL {
@@ -1605,6 +1646,11 @@ fn verifying_an_invite_only_reviews_access() {
                     _ => None,
                 }
             );
+            if let Some(label) = rt.state.model.pair_label() {
+                let button = find(&rt, "invite-connect.confirm-0").unwrap();
+                assert_eq!(button.role, "button");
+                assert_eq!(button.label.as_deref(), Some(label));
+            }
             if scene == "invite-replacement" {
                 assert!(text_of(&rt, "invite-access-2").contains("Paused"));
                 assert!(text_of(&rt, "invite-access-4").contains("replaces all access"));

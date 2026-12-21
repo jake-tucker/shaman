@@ -900,8 +900,9 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
         )]))
         .await
         .unwrap();
-    let default_named = connecting_client
-        .redeem_invite(RedeemInviteRequest {
+    let default_named = confirm_replacement(
+        &connecting_client,
+        RedeemInviteRequest {
             invite: default_name_invite.invite,
             name: None,
             ways: Vec::new(),
@@ -912,9 +913,10 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
-        })
-        .await
-        .expect("default the Remote name from the Serving hostname");
+        },
+    )
+    .await
+    .expect("default the Remote name from the Serving hostname");
     assert!(!default_named.name.is_empty());
     let duplicate_name_invite = serving_client
         .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
@@ -942,8 +944,9 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
         pairing_error_code(&error),
         SessionErrorCode::RemoteNameConflict
     );
-    connecting_client
-        .redeem_invite(RedeemInviteRequest {
+    confirm_replacement(
+        &connecting_client,
+        RedeemInviteRequest {
             invite: reusable_invite,
             name: Some("other-workstation".to_owned()),
             ways: Vec::new(),
@@ -954,9 +957,11 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
-        })
-        .await
-        .expect("a rejected default name neither spends the Invite nor enrolls a Peer");
+        },
+    )
+    .await
+    .expect("a rejected default name neither spends the Invite nor enrolls a Peer");
+    assert_eq!(connecting_client.list_remotes().await.unwrap().len(), 1);
 
     drop(connecting_client);
     drop(serving_client);
@@ -7064,4 +7069,24 @@ async fn next_remote_tree_event(
         .await
         .expect("a tree event arrives through the Remote")
         .expect("the Remote tree subscription stays open")
+}
+
+/// Existing relationships require the caller to review and explicitly confirm replacement.
+async fn confirm_replacement(
+    client: &ManagedClient,
+    request: shaman::protocol::RedeemInviteRequest,
+) -> anyhow::Result<shaman::protocol::Remote> {
+    use shaman::protocol::{InviteCompletion, PrepareInviteRequest};
+    let admin = client.administration();
+    let review = admin
+        .verify_invite(PrepareInviteRequest {
+            invite: request.invite.clone(),
+            ways: request.ways.clone(),
+        })
+        .await?;
+    admin.accept_review(review.reference, request).await?;
+    match admin.confirmation_status(review.reference).await? {
+        InviteCompletion::Saved(remote) => Ok(remote),
+        InviteCompletion::RetrySaving(_) => anyhow::bail!("expected a durable pairing"),
+    }
 }

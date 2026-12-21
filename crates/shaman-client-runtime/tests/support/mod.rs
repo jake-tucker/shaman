@@ -72,6 +72,9 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    pub fn transport(&self) -> shaman::server::ServingTransportSeam {
+        self.server.as_ref().unwrap().serving_transport_seam()
+    }
     pub fn invite_requests(&self) -> u64 {
         self.server.as_ref().unwrap().invite_requests()
     }
@@ -607,9 +610,8 @@ impl Held {
                 self.listing.load(&request, sessions);
                 return Vec::new();
             }
-            RuntimeEvent::PairingFinished(id, result) => {
-                self.model
-                    .finish_pairing(id, result.as_ref().as_ref().map_err(|_| "Pairing failed"));
+            RuntimeEvent::PairingFinished(_, id, result) => {
+                self.model.finish_pairing(id, result.as_ref().as_ref());
                 return vec![];
             }
             RuntimeEvent::InviteVerification(answer) => {

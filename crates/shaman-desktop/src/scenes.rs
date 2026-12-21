@@ -8874,12 +8874,16 @@ fn invite_completion(w: &mut Window, confirmed: bool) {
         "studio",
         shaman_protocol::PeerGrantPreset::Operate.grant(),
     ));
+    let uncertain = shaman_protocol::SessionError::new(
+        shaman_protocol::SessionErrorCode::PairingOutcomeUnknown,
+        shaman_client_model::invite::UNCERTAIN,
+    );
     w.model.finish_pairing(
         id,
         if confirmed {
             Ok(&unsaved)
         } else {
-            Err(shaman_client_model::invite::UNCERTAIN)
+            Err(&uncertain)
         },
     );
 }

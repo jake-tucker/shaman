@@ -447,3 +447,91 @@ async fn a_lost_attachment_discards_both_queued_and_late_access_answers() {
     runtime.access_answers.send(()).unwrap();
     assert!(runtime.next().now_or_never().is_some());
 }
+
+#[tokio::test]
+async fn pairing_rejects_a_late_result_from_a_previous_server_run() {
+    let mut runtime = whereabouts_as(Whereabouts {
+        outlook: Outlook::Local,
+        session: None,
+        held_posture: None,
+    });
+    let run = uuid::Uuid::new_v4();
+    let id = uuid::Uuid::new_v4();
+    let answer = || {
+        Arrival::Answer(RuntimeEvent::PairingFinished(
+            Some(run),
+            id,
+            Box::new(Err(shaman_protocol::SessionError::new(
+                shaman_protocol::SessionErrorCode::PairingOutcomeUnknown,
+                "lost",
+            ))),
+        ))
+    };
+    assert!(handed(&mut runtime, answer()).is_none());
+    runtime.server_run = Some(uuid::Uuid::new_v4());
+    assert!(handed(&mut runtime, answer()).is_none());
+    runtime.server_run = Some(run);
+    assert!(
+        matches!(handed(&mut runtime,answer()),Some(RuntimeEvent::PairingFinished(_,key,_)) if key==id)
+    );
+}
+
+#[tokio::test]
+async fn pairing_local_pre_send_failure_is_not_issuer_uncertainty_and_save_remains_retryable() {
+    use shaman_client_model::invite::{PairCommand, ReviewLease, Verified};
+    use shaman_protocol::{
+        InviteCompletion, InviteVerification, PreparedInvite, RedeemInviteRequest, Remote,
+        RemoteStatus,
+    };
+    struct Lease;
+    impl ReviewLease for Lease {}
+    let id = uuid::Uuid::new_v4();
+    let review = InviteVerification {
+        reference: id,
+        previous: vec![],
+        replaces_offer: false,
+        terms: PreparedInvite {
+            hostname: "studio".into(),
+            fingerprint: "issuer".into(),
+            grant: Default::default(),
+            serving_share: None,
+            supports_network_sharing_review: false,
+            retained_identity: false,
+            existing_local_share: None,
+            initial_local_share: false,
+        },
+    };
+    let command = PairCommand::Confirm(Box::new((
+        Verified {
+            review,
+            lease: std::sync::Arc::new(Lease),
+        },
+        RedeemInviteRequest::unreviewed("private".into(), Some("studio".into()), vec![], false),
+    )));
+    let local = ManagedClient::offline().attached_administration(None);
+    let interval = std::time::Duration::from_millis(1);
+    let error = super::complete_pairing(&local, command, interval)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        shaman_protocol::SessionErrorCode::PairingConnectionFailed
+    );
+    assert!(error.message.contains("local server"));
+    let remote = Remote {
+        edit_revision: uuid::Uuid::new_v4(),
+        name: "studio".into(),
+        fingerprint: "issuer".into(),
+        status: RemoteStatus::Available,
+        ways: vec![],
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    let retry = PairCommand::Save(id, Box::new(remote.clone()));
+    assert!(
+        matches!(super::complete_pairing(&local,retry,interval).await.unwrap(),InviteCompletion::RetrySaving(saved) if saved==remote)
+    );
+}

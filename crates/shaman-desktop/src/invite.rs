@@ -33,14 +33,31 @@ impl Window {
             }
             Command::ConnectClose => self.close_invite(),
             Command::ConnectReviewBack => self.model.leave_verification(),
-            Command::ConnectConfirm if index == 1 || index == 2 => {
-                let command = if index == 2 {
-                    self.model.pairing.retry()
-                } else {
-                    self.model.pair_draft()
-                };
-                if let Some(command) = command {
+            Command::OutlookSelect => {
+                if let Some(saved) = self.model.paired_remote()
+                    && let Some(target) = self
+                        .model
+                        .remotes()
+                        .listed()
+                        .iter()
+                        .find(|r| r.fingerprint == saved.fingerprint)
+                {
+                    let outlook = shaman_protocol::Outlook::Remote(target.name.clone());
                     self.close_invite();
+                    if self.settings.is_open() {
+                        self.close_settings(tx);
+                    }
+                    self.turn_outlook(outlook);
+                }
+            }
+            Command::ConnectConfirm
+                if self.model.pairing().needs_save() || self.model.verified_invite().is_some() =>
+            {
+                if let Some(command) = self
+                    .model
+                    .retry_pairing_save()
+                    .or_else(|| self.model.pair_draft())
+                {
                     self.model.show_pairing_progress();
                     self.reply(vec![crate::run::Ask::Runtime(
                         shaman_client_runtime::RuntimeRequest::Pair(command),
@@ -74,8 +91,9 @@ impl Window {
     }
 }
 
-fn action(kit: &Kit, label: &'static str, command: Command, index: usize) -> El {
-    Button::new(label)
+fn action(kit: &Kit, label: impl Into<String>, command: Command, index: usize) -> El {
+    let label = label.into();
+    Button::new(label.clone())
         .on_press(move |w: &mut Window, tx: &mut Tx| w.invite_action(command, index, tx))
         .build(kit)
         .key(format!("invite-{}-{index}", command.as_str()))
@@ -125,7 +143,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
         });
     match review {
         Review::Completion(message) => {
-            if !w.model.pairing.needs_save() && !w.model.pairing.busy() {
+            if !w.model.pairing().needs_save() && !w.model.pairing().busy() {
                 body = body.child(line("invite-result".into(), message.clone()));
             }
         }
@@ -297,7 +315,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let panel = col()
         .key("invite-dialog")
         .role("dialog")
-        .label("Review invite")
+        .label(title)
         .w_full()
         .max_w(640.)
         .max_h(680.)
@@ -317,14 +335,21 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .color(c.text_base),
         )
         .child(body);
-    let panel = if w.model.pairing.needs_save() {
+    let panel = if let Some(saved) = w.model.paired_remote() {
+        panel.child(action(
+            kit,
+            format!("Look into {}", saved.name),
+            Command::OutlookSelect,
+            0,
+        ))
+    } else if w.model.pairing().needs_save() {
         panel
             .child(line(
                 "invite-save-warning".into(),
                 shaman_client_model::invite::UNSAVED.into(),
             ))
-            .child(action(kit, "Retry saving", Command::ConnectConfirm, 2))
-    } else if w.model.pairing.busy() {
+            .child(action(kit, "Retry saving", Command::ConnectConfirm, 0))
+    } else if w.model.pairing().busy() {
         panel.child(line(
             "invite-busy".into(),
             "Pairing in progress. Closing lets accepted work finish.".into(),
@@ -335,7 +360,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .child(action(kit, "Try again", Command::ConnectConfirm, 0))
                 .child(action(kit, "Use another invite", Command::PairOpen, 0))
         } else if let Some(label) = w.model.pair_label() {
-            panel.child(action(kit, label, Command::ConnectConfirm, 1))
+            panel.child(action(kit, label, Command::ConnectConfirm, 0))
         } else {
             panel
         };
@@ -348,7 +373,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             kit,
             if verified {
                 "Cancel"
-            } else if matches!(review, Review::Completion(_)) && !w.model.pairing.busy() {
+            } else if w.model.paired_remote().is_some() {
                 "Done"
             } else {
                 "Close"
