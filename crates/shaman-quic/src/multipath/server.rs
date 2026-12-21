@@ -117,6 +117,7 @@ impl ServerRouteRegistry {
 }
 
 enum ServerCommand {
+    RelayFallback(crate::packet::RelayFallback),
     ApplyPolicyCut {
         cut: PolicyCut,
         reply: oneshot::Sender<Result<PolicyCutOutcome, MultipathError>>,
@@ -143,6 +144,11 @@ pub struct ServerMultipathHandle {
 }
 
 impl ServerMultipathHandle {
+    pub(crate) fn relay_fallback(&self, fallback: crate::packet::RelayFallback) {
+        // Never block control replies. QUIC's own loss recovery remains armed.
+        let _ = self.cmd_tx.try_send(ServerCommand::RelayFallback(fallback));
+    }
+
     /// Passive performance metrics for one route (or `PathId::ZERO` when
     /// `route_id` is `None`), without initiating probes or wakeups (`#1252`,
     /// `#1282`).
@@ -496,6 +502,7 @@ impl ServerMultipathDriver {
         loop {
             if conn_closed {
                 match self.cmd_rx.recv().await {
+                    Some(ServerCommand::RelayFallback(_)) => {}
                     Some(ServerCommand::Snapshot { reply }) => {
                         let _ = reply.send(self.build_snapshot());
                     }
@@ -525,6 +532,15 @@ impl ServerMultipathDriver {
 
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
+                        Some(ServerCommand::RelayFallback(fallback)) => {
+                            if self.fresh_recovery.is_none()
+                                && let Some(id) = self.active_primary
+                                && let Some(entry) = self.routes.get(&id)
+                                && entry.is_validated_permitted_survivor(true)
+                            {
+                                fallback.probe(&self.conn, id, entry.owner);
+                            }
+                        }
                         Some(ServerCommand::ApplyPolicyCut { cut, reply }) => {
                             let res = self.handle_policy_cut(cut);
                             let _ = reply.send(res);

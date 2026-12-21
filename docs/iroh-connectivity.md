@@ -4,7 +4,7 @@ Reviewed 21 December 2026 against [iroh 395220b](https://github.com/n0-computer/
 
 **Shaman can use iroh’s approach to network changes with its existing QUIC transport.** Both systems can start on a relay and move live traffic onto a direct path. When a phone leaves Wi-Fi, the missing piece was telling QUIC which paths might still work. Shaman now checks the old source address and asks surviving paths for fresh proof. In the [simulated handoff](#local-results-from-the-handoff-change), the p95 time to live output fell from 443 ms to 52 ms.
 
-[Connection details](#local-results-for-relay-diagnostics) can now explain why traffic stayed on the relay. We kept the [path selector](#local-results-for-path-choice) and [router settings](#local-results-for-router-mapping) unchanged. [Silent one-way loss](#local-results-for-silent-loss) remains the main delay measured here. It can happen without a network change.
+[Connection details](#local-results-for-relay-diagnostics) can now explain why traffic stayed on the relay. We kept the [path selector](#local-results-for-path-choice) and [router settings](#local-results-for-router-mapping) unchanged. [Silent one-way loss](#local-results-for-silent-loss) remains the main delay measured here. It can happen without a network change. Once the relay replies, [a stalled sender can now probe the existing path](#how-shaman-handles-a-framed-fallback).
 
 ## Follow one connection
 
@@ -45,7 +45,7 @@ The two projects also put traversal at different layers. iroh uses noq’s exten
 
 [iroh’s network handler](https://github.com/n0-computer/iroh/blob/395220b7901c9457534049d3f16dc75652155199/iroh/src/socket.rs#L1665-L1765) distinguishes major and minor changes. Major changes trigger rebinding, checking the relay and resetting DNS on native platforms. If the interface comes up before the default route, iroh coalesces events and waits to notify QUIC. Its hint treats relay addresses as recoverable and checks whether a direct path’s local IP still exists.
 
-Shaman already had network generations and a multipath coordinator. The original implementation did not call [noq’s endpoint hook](../patches/noq/src/endpoint.rs#L300-L322) in Shaman application code. **Calling it with no hint is risky.** [The pinned implementation](../patches/noq-proto/src/connection/mod.rs#L6659-L6686) defaults to replacing client multipath paths and attempting in-place recovery on the server. A replacement path ID can invalidate the coordinator’s understanding of who owns a path.
+Shaman already had network generations and a multipath coordinator. The original implementation did not call [noq’s endpoint hook](../patches/noq/src/endpoint.rs#L300-L322) in Shaman application code. **Calling it with no hint is risky.** [The pinned implementation](../patches/noq-proto/src/connection/mod.rs#L6716-L6743) defaults to replacing client multipath paths and attempting in-place recovery on the server. A replacement path ID can invalidate the coordinator’s understanding of who owns a path.
 
 Use the [multipath test harness](../crates/shaman-quic/tests/multipath_coordination.rs) to compare current behaviour with one notification per affected endpoint after a usable route returns. Invalidate stale evidence immediately. Delay only the recovery attempt that needs a route. Check direct source availability and relay association ownership separately. Keep permission checks authoritative even if the socket still works.
 
@@ -142,9 +142,9 @@ Run `cargo nextest run --locked --test h3_pairing_application --run-ignored only
 
 An isolated build of `136360c40` on macOS arm64 tried four actions at the [relay reply](../crates/shaman-relay-protocol/unstable-3.md#L217-L224). That reply acknowledges the request for framed returns. Older relays can echo the request without acting on it. Only the peer can acknowledge a QUIC packet. All runs used one QUIC path on loopback. They do not measure other paths sharing the connection, internet latency or mobile networks.
 
-Each trial kept [one authenticated HTTP/3 connection](../crates/shaman-quic/tests/common/packet_udp.rs#L529-L655) open. The active cases used the manual profile’s requests and offsets, rotating the order of the methods. The two extra cases cut server sends at 0 and 250 ms, ten trials per offset, without a concurrent health request. The last case discarded the first outgoing QUIC datagram after the relay reply, before the WebSocket queue. Each cell gives nearest-rank p95 **milliseconds from the relay reply**, calculated from individual waits.
+Each trial kept [one authenticated HTTP/3 connection](../crates/shaman-quic/tests/common/packet_udp.rs#L561-L687) open. The active cases used the manual profile’s requests and offsets, rotating the order of the methods. The two extra cases cut server sends at 0 and 250 ms, ten trials per offset, without a concurrent health request. The last case discarded the first outgoing QUIC datagram after the relay reply, before the WebSocket queue. Each cell gives nearest-rank p95 **milliseconds from the relay reply**, calculated from individual waits.
 
-| Loss and outcome | Trials per action | No signal | [Path ping](../patches/noq/src/path.rs#L323-L328) | [Network change](../patches/noq-proto/src/connection/mod.rs#L6628-L6768) | Guarded probe |
+| Loss and outcome | Trials per action | No signal | [Path ping](../patches/noq/src/path.rs#L323-L328) | [Network change](../patches/noq-proto/src/connection/mod.rs#L6685-L6826) | Guarded probe |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Server to relay, live update | 80 | 825 | 8 | 6 | 11 |
 | Caller to relay, health response | 80 | 817 | 7 | 9 | 11 |
@@ -161,9 +161,19 @@ The guard acted in 152 of the 160 active trials. The table includes all 160. It 
 
 **The earlier deadline can fire too soon.** A separate test held each outgoing WebSocket datagram on the server leg until 80 ms after enqueue. It added no delay to relay control or the other direction. Each action got eight trials with a small update and no health request. The guard intervened seven times. In all seven, the old path’s timing estimate caused a timeout and two extra immediate ACK requests before the first ping left the queue. In all eight plain ping trials, the peer answered before the next timeout.
 
-The [relay reply hook](../crates/shaman-pairing/src/relay/packet.rs#L662-L672) is test-only. A production signal should recheck the relay association, UDP grant, route permission and active path, then [release the route table before calling QUIC](../crates/shaman-quic/src/packet/automatic.rs#L256-L281). Keep [QUIC backoff](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1) and [congestion limits](https://www.rfc-editor.org/rfc/rfc9002.html#section-7) intact. The earlier deadline remains experimental. No production code or timers changed.
+The experiment used a test-only relay reply hook. It left production code and timers unchanged.
 
 **From the cut**, the guarded probe reduced p95 to live output from 1,808 to 1,012 ms and to a health response from 1,751 to 1,011 ms in the active cases. Detection alone still took about a second at p95 on loopback.
+
+### How Shaman handles a framed fallback
+
+When a verified UDP check goes unanswered, the sender switches to WebSocket and requests framed returns. The [matching relay reply](../crates/shaman-pairing/src/relay/packet/udp.rs#L685-L728) can now wake the sending connection. A relay can only acknowledge the request. The peer still has to acknowledge a QUIC packet before QUIC can use that evidence to recover missing stream data.
+
+The notification expires when the recheck ends, UDP recovers, the UDP grant changes or expires, or the port is withdrawn. The scheduler checks the active path and route permission. The [packet adapter](../crates/shaman-quic/src/packet.rs#L86-L115) checks the live relay association and generation, releases the route table and matches the path’s remote address. A full scheduler queue drops the notification. Paused clients and clients waiting for a new network also skip it.
+
+[QUIC can send one ping](../patches/noq-proto/src/connection/mod.rs#L3316-L3374) with an immediate ACK request where supported. The validated sender must have an outstanding stream frame, spare congestion credit and more than one ordinary probe interval left on a backed-off timer. A pending time-based loss decision takes priority. The ping follows [congestion control](https://www.rfc-editor.org/rfc/rfc9002.html#section-7) and pacing. Losing it leaves the existing [probe timeout](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1) in place. Fresh application writes still start their usual wait. Repeated replies cannot trigger more pings in the same stall.
+
+A full congestion window or another lost packet can still leave the sender waiting for the ordinary timeout. A quiet receiver cannot probe on the sender’s behalf. The UDP check intervals are unchanged.
 
 ## Local results for router mapping
 

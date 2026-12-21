@@ -1,4 +1,4 @@
-//! Manual timings on a live subscription. All events share a monotonic clock.
+//! Relay recovery on a live subscription. All events share a monotonic clock.
 use super::*;
 use std::time::Instant;
 
@@ -267,6 +267,74 @@ impl Cut {
             (output - issued).as_micros()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_fallback_probes_the_stalled_update_sender() {
+    let interval = Duration::from_millis(150);
+    timeout(
+        TEST_TIMEOUT,
+        with_subscription(interval, FULL_CHECK, async |mut sub| {
+            let leg = sub.server.traffic.clone();
+            leg.wait_echoes(1, |c| c.echoes).await;
+            let quic = sub.conn.quic_connection();
+            let received = || quic.path_stats(noq::PathId::ZERO).unwrap().frame_rx.ping;
+            let before = received();
+            leg.blackhole.store(true, Ordering::Release);
+            sub.usage_update().await;
+            assert_eq!(received(), before + 1);
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_fallback_probes_the_stalled_request_sender() {
+    let interval = Duration::from_millis(150);
+    timeout(
+        TEST_TIMEOUT,
+        with_subscription(interval, FULL_CHECK, async |sub| {
+            let leg = &sub.caller.traffic;
+            leg.wait_echoes(1, |c| c.echoes).await;
+            let quic = sub.conn.quic_connection();
+            let sent = || quic.path_stats(noq::PathId::ZERO).unwrap().frame_tx.ping;
+            let before = sent();
+            leg.blackhole.store(true, Ordering::Release);
+            health(sub.conn).await;
+            assert_eq!(sent(), before + 1);
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_fallback_leaves_a_backgrounded_caller_to_normal_recovery() {
+    let interval = Duration::from_millis(100);
+    timeout(
+        TEST_TIMEOUT,
+        with_subscription(interval, Duration::ZERO, async |mut sub| {
+            let leg = &sub.caller.traffic;
+            leg.wait_echoes(1, |c| c.echoes).await;
+            let quic = sub.conn.quic_connection();
+            let sent = || quic.path_stats(noq::PathId::ZERO).unwrap().frame_tx.ping;
+            let before = sent();
+            leg.blackhole.store(true, Ordering::Release);
+            let pause = async {
+                // Leave the fixture's explicit port in place so the relay
+                // still replies after the client stops foreground work.
+                leg.wait_for_losses(1).await;
+                sub.demand.foreground = false;
+                sub.viewer.set_packet_demand(sub.demand);
+                leg.framed.notified().await;
+            };
+            tokio::join!(health(sub.conn), pause);
+            assert_eq!(sent(), before);
+        }),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

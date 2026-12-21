@@ -11,7 +11,7 @@ use shaman_relay_protocol::v3::{
 };
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -22,7 +22,9 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
-pub use udp::{PacketCarrier, PacketPort};
+pub use udp::{FramedFallback, PacketCarrier, PacketPort};
+
+type FallbackHandler = Arc<OnceLock<Box<dyn Fn(FramedFallback) + Send + Sync>>>;
 
 type Ws = WebSocketStream<reqwest::Upgraded>;
 type Result<T> = std::result::Result<T, Refusal>;
@@ -250,7 +252,9 @@ impl<'a> PacketDialer<'a> {
             let (selected, ready) = oneshot::channel();
             let terminated = Arc::new(AtomicBool::new(false));
             let (carrier, changes) = udp::channel(self.address);
+            let on_fallback = FallbackHandler::default();
             let driver = Driver {
+                on_fallback: on_fallback.clone(),
                 viewers: carrier.viewers(),
                 changes,
                 udp: self.udp,
@@ -264,6 +268,7 @@ impl<'a> PacketDialer<'a> {
             };
             let task = tokio::spawn(async move { (driver.run(selected).await, Instant::now()) });
             let leg = PacketLeg {
+                on_fallback,
                 udp: self.udp,
                 carrier,
                 terminated,
@@ -354,6 +359,7 @@ impl PacketWait {
 /// Lossy, bounded queues on both sides of the WebSocket. Neither a slow
 /// consumer nor a full transmit queue can block a control reply.
 pub struct PacketLeg {
+    on_fallback: FallbackHandler,
     udp: UdpTimings,
     carrier: PacketCarrier,
     terminated: Arc<AtomicBool>,
@@ -387,6 +393,11 @@ impl HeldQueue {
 }
 
 impl PacketLeg {
+    /// Register the owning scheduler's nonblocking notifier once per leg.
+    pub fn on_framed_fallback(&mut self, notify: impl Fn(FramedFallback) + Send + Sync + 'static) {
+        self.on_fallback.get_or_init(|| Box::new(notify));
+    }
+
     /// Reserve the real transmit queue without sending artificial packets.
     #[cfg(feature = "test-support")]
     pub fn hold_transmit_queue(&mut self) -> HeldQueue {
@@ -520,6 +531,7 @@ impl Drop for PacketLeg {
 }
 
 struct Driver {
+    on_fallback: FallbackHandler,
     viewers: tokio::sync::watch::Receiver<usize>,
     changes: udp::Changes,
     udp: UdpTimings,
@@ -665,7 +677,7 @@ impl Driver {
                                 if let Some(port) = udp.framed_return_port(id) {
                                     port.framed_return_confirmed();
                                 }
-                                if return_path.pong(id) {
+                                if return_path.pong(id, &udp, &self.on_fallback) {
                                     negotiating = false;
                                     udp.acknowledge();
                                 }

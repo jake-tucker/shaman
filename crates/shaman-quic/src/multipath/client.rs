@@ -65,6 +65,10 @@ pub enum NetworkResume {
 }
 
 enum ClientCommand {
+    RelayFallback {
+        network: watch::Receiver<NetworkState>,
+        fallback: crate::packet::RelayFallback,
+    },
     ResumeNetwork {
         generation: u64,
         local_addresses: Option<Vec<IpAddr>>,
@@ -180,6 +184,14 @@ pub struct ClientMultipathHandle {
 }
 
 impl ClientMultipathHandle {
+    pub(crate) fn relay_fallback(&self, fallback: crate::packet::RelayFallback) {
+        // Don't delay relay control or carry a hint across a pause and resume.
+        let _ = self.cmd_tx.try_send(ClientCommand::RelayFallback {
+            network: self.network.subscribe(),
+            fallback,
+        });
+    }
+
     /// Atomic watch over this connection's primary path and currently validated,
     /// permitted, ready standby backups (`#1279`).
     pub fn observed_paths(&self) -> watch::Receiver<ObservedMultipathPaths> {
@@ -762,6 +774,16 @@ impl ClientMultipathDriver {
 
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
+                        Some(ClientCommand::RelayFallback { network, fallback }) => {
+                            if self.fresh_recovery.is_none()
+                                && self.network_is_current(&network)
+                                && let Some(id) = self.active_primary
+                                && let Some(entry) = self.routes.get(&id)
+                                && entry.is_validated_permitted_survivor()
+                            {
+                                fallback.probe(&self.conn, id, entry.meta.owner);
+                            }
+                        }
                         Some(ClientCommand::OpenRoute {
                             network,
                             route,
@@ -911,7 +933,7 @@ impl ClientMultipathDriver {
             ClientCommand::RetireDeadRoute { reply, .. } => {
                 let _ = reply.send(Err(err));
             }
-            ClientCommand::ReleaseLostStandby { .. } => {}
+            ClientCommand::ReleaseLostStandby { .. } | ClientCommand::RelayFallback { .. } => {}
             ClientCommand::ReclaimDeadRoutes { reply } => {
                 let _ = reply.send(Vec::new());
             }
@@ -1140,11 +1162,8 @@ impl ClientMultipathDriver {
         if !self.policy.is_permitted(route.owner) {
             return Err(MultipathError::PolicyDenied(route.owner));
         }
-        {
-            let request = network.borrow();
-            if request.has_changed() || request.paused || request.change != self.resumed {
-                return Err(MultipathError::NetworkChanged);
-            }
+        if !self.network_is_current(network) {
+            return Err(MultipathError::NetworkChanged);
         }
         if punch
             .as_ref()
@@ -1457,6 +1476,11 @@ impl ClientMultipathDriver {
 
     fn awaiting_network(&self) -> bool {
         self.network.borrow().change != self.resumed
+    }
+
+    fn network_is_current(&self, network: &watch::Receiver<NetworkState>) -> bool {
+        let request = network.borrow();
+        !request.has_changed() && !request.paused && request.change == self.resumed
     }
 
     fn resume_network(

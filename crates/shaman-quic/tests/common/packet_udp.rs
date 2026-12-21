@@ -357,6 +357,38 @@ async fn verified_socket_recovers_then_withdraws_during_a_later_retry() {
 }
 
 #[tokio::test]
+async fn a_framed_fallback_expires_on_udp_recovery_rotation_or_withdrawal() {
+    verified_leg(false, 80, async |left, _, counts| {
+        let (send, mut signals) = tokio::sync::mpsc::channel(2);
+        left.on_framed_fallback(move |event| assert!(send.try_send(event).is_ok()));
+
+        counts.blackhole.store(true, Ordering::Release);
+        let recovered = signals.recv().await.unwrap();
+        assert!(recovered.is_current());
+        counts.blackhole.store(false, Ordering::Release);
+        counts.reflected.notified().await;
+        assert!(!recovered.is_current());
+
+        counts.blackhole.store(true, Ordering::Release);
+        let rotated = signals.recv().await.unwrap();
+        assert!(rotated.is_current());
+        counts.rotate.store(true, Ordering::Release);
+        counts.rebound.notified().await;
+        assert!(!rotated.is_current());
+        counts.blackhole.store(false, Ordering::Release);
+        counts.reflected.notified().await;
+
+        counts.blackhole.store(true, Ordering::Release);
+        let withdrawn = signals.recv().await.unwrap();
+        assert!(withdrawn.is_current());
+        assert!(left.carrier().replace(None).await);
+        assert!(!withdrawn.is_current());
+        assert!(signals.try_recv().is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn idle_loss_stops_checks_and_new_work_wakes_the_same_leg() {
     verified_leg(false, 100, async |left, right, counts| {
         counts.blackhole.store(true, Ordering::Relaxed);

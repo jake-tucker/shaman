@@ -12,7 +12,7 @@ use crate::{
 };
 use futures_util::task::AtomicWaker;
 use noq::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, UdpSender, udp};
-use shaman_pairing::relay::PacketLeg;
+use shaman_pairing::relay::{FramedFallback, PacketLeg};
 use shaman_relay_protocol::v3::{Leg, MAX_PACKET_LEN, Token};
 use std::{
     collections::HashMap,
@@ -81,6 +81,41 @@ type Claim = Arc<OnceLock<(ConnectionId, Scheduler)>>;
 enum Scheduler {
     Client(ClientMultipathHandle),
     Server(ServerMultipathHandle),
+}
+
+/// A hint can wait behind a policy cut or a relay replacement. The virtual
+/// address identifies one generation and is never reused by this adapter.
+pub(crate) struct RelayFallback {
+    routes: Weak<Inner>,
+    remote: SocketAddr,
+    fallback: FramedFallback,
+}
+
+impl RelayFallback {
+    pub(crate) fn probe(self, conn: &noq::Connection, id: noq::PathId, owner: RouteOwner) {
+        let Some(routes) = self.routes.upgrade() else {
+            return;
+        };
+        let live = {
+            let table = routes.table.lock().unwrap();
+            table.entries.get(&self.remote).is_some_and(|entry| {
+                entry.owner == owner
+                    && entry
+                        .leg
+                        .as_ref()
+                        .is_some_and(|leg| !leg.is_closed() && !leg.terminated())
+            })
+        };
+        // QUIC can synchronously poll this adapter. Never enter it under
+        // the route table lock.
+        if live
+            && conn.path_remote_address(id) == Some(self.remote)
+            && self.fallback.is_current()
+            && let Some(path) = conn.path(id)
+        {
+            path.probe_stalled_streams();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -357,7 +392,7 @@ impl PacketRoutes {
         self.insert(leg, None)
     }
 
-    fn insert(&self, leg: PacketLeg, previous: Option<&PacketPath>) -> io::Result<PacketPath> {
+    fn insert(&self, mut leg: PacketLeg, previous: Option<&PacketPath>) -> io::Result<PacketPath> {
         let (association, role, generation) = leg.association();
         if self.0.serving != (role == Leg::Serving) {
             return Err(io::Error::other("wrong packet leg role"));
@@ -415,6 +450,25 @@ impl PacketRoutes {
             self.detach(&mut table, addr);
         }
         let (lost, loss) = tokio::sync::oneshot::channel();
+        let routes = Arc::downgrade(&self.0);
+        let claim = Arc::downgrade(&claimed);
+        leg.on_framed_fallback(move |fallback| {
+            let Some(claim) = claim.upgrade() else {
+                return;
+            };
+            let Some((_, scheduler)) = claim.get() else {
+                return;
+            };
+            let hint = RelayFallback {
+                routes: routes.clone(),
+                remote,
+                fallback,
+            };
+            match scheduler {
+                Scheduler::Client(handle) => handle.relay_fallback(hint),
+                Scheduler::Server(handle) => handle.relay_fallback(hint),
+            }
+        });
         let relay = leg.relay_address().to_owned();
         let observation = Arc::new(automatic::Observation::default());
         if self.0.shared.is_none() && relay.starts_with("https://") {

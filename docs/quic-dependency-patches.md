@@ -240,6 +240,7 @@ Only four files are modified:
 
 Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crates/shaman-quic/tests/pre_validation_budget_and_loss.rs`, `crates/shaman-quic/tests/h3_streams_and_cancellation.rs`, and `crates/shaman-quic/tests/multipath_coordination.rs`:
 
+- The `framed_fallback` cases in `h3_pairing_application::packet_udp` check a real grant rotation, withdrawal, UDP recovery and both send directions on an authenticated connection, including a backgrounded caller.
 - `dependency_regression_sync_callback_stalls_endpoint_while_suspended_signing_advances`
 - `client_side_suspended_signing_preserves_established_streams_timers_and_cancellation`
 - `shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_recovery`

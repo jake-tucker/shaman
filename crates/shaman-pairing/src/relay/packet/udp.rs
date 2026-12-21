@@ -135,7 +135,22 @@ impl PacketCarrier {
 
 const INITIAL_CHECKS: u8 = 3;
 
-#[derive(Clone, Copy, Debug, Default)]
+/// A relay acknowledged framed returns after a verified UDP check failed.
+/// This is a local transport hint. Only QUIC can confirm peer progress.
+pub struct FramedFallback {
+    round: std::sync::Weak<()>,
+    expires: u64,
+}
+
+impl FramedFallback {
+    /// Replacing the port or grant, restoring UDP or ending this round
+    /// invalidates even a notification already queued at the scheduler.
+    pub fn is_current(&self) -> bool {
+        self.round.strong_count() != 0 && now() < self.expires
+    }
+}
+
+#[derive(Debug, Default)]
 enum Phase {
     #[default]
     Unbound,
@@ -151,6 +166,7 @@ enum Phase {
         deadline: Instant,
         delay: Duration,
         wrote: bool,
+        fallback: Option<Arc<()>>,
     },
     Cooling,
     Idle,
@@ -174,8 +190,9 @@ pub(super) struct Path {
     // Correlate a missed check with the local probe offer when several
     // connections share the same relay destination.
     last_observed: Option<SocketAddr>,
+    grant_expires: u64,
     #[cfg(feature = "test-support")]
-    grant_clock: (u64, u64),
+    grant_serial: u64,
 }
 
 pub(super) enum Event {
@@ -247,9 +264,10 @@ impl Path {
         }
         self.relay = None;
         self.route = grant.route.0;
+        self.grant_expires = grant.expires_unix_seconds.get();
         #[cfg(feature = "test-support")]
         {
-            self.grant_clock = (grant.serial.get(), grant.expires_unix_seconds.get());
+            self.grant_serial = grant.serial.get();
         }
         self.remaining = Default::default();
         self.phase = Phase::Unbound;
@@ -304,9 +322,9 @@ impl Path {
     pub(super) fn rekey_time(&self) -> u64 {
         #[cfg(feature = "test-support")]
         if let Some(port) = &self.port
-            && port.poll_before_expiry(self.grant_clock.0)
+            && port.poll_before_expiry(self.grant_serial)
         {
-            return self.grant_clock.1 - 1;
+            return self.grant_expires - 1;
         }
         now()
     }
@@ -356,6 +374,9 @@ impl Path {
     fn begin_round(&mut self, interval: Duration) {
         self.echo_network = self.echo_network.wrapping_add(1);
         self.phase = Phase::Rechecking {
+            // Rotation and cooling can also start a round. Only a missed
+            // check on a verified leg changed the transport under QUIC.
+            fallback: self.verified().then(|| Arc::new(())),
             deadline: Instant::now() + 8 * interval,
             delay: interval,
             wrote: false,
@@ -645,6 +666,7 @@ impl Path {
 pub(super) struct ReturnPath {
     pending: bool,
     framed: bool,
+    fallback: Option<FramedFallback>,
 }
 
 const WITHDRAWN: u64 = 1;
@@ -672,6 +694,17 @@ impl ReturnPath {
         };
         queue_control(control, queue, S::Ping { id })?;
         self.pending = true;
+        if id == PING_PREFER_FRAMED
+            && let Phase::Rechecking {
+                fallback: Some(round),
+                ..
+            } = &path.phase
+        {
+            self.fallback = Some(FramedFallback {
+                round: Arc::downgrade(round),
+                expires: path.grant_expires,
+            });
+        }
         #[cfg(feature = "test-support")]
         if let Some(port) = path.framed_return_port(id) {
             port.framed_return_requested();
@@ -679,8 +712,16 @@ impl ReturnPath {
         Ok(())
     }
 
-    pub(super) fn pong(&mut self, id: u64) -> bool {
+    pub(super) fn pong(&mut self, id: u64, path: &Path, notify: &FallbackHandler) -> bool {
         self.pending = false;
+        if let Some(fallback) = self.fallback.take()
+            && id == PING_PREFER_FRAMED
+            && fallback.is_current()
+            && path.port.as_ref().is_some_and(|port| !port.source_lost())
+            && let Some(on_fallback) = notify.get()
+        {
+            on_fallback(fallback);
+        }
         id == WITHDRAWN
     }
 }
