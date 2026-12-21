@@ -198,6 +198,7 @@ impl Window {
         self.restart.clear();
         self.update.surface = crate::update::Surface::Closed;
         self.close_wsl_quietly();
+        self.model.identity_step = Default::default();
         self.settings.close_and_clear();
         self.metrics.clear_in_flight();
         self.onboarding.close();
@@ -589,7 +590,7 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::Identity(answer) => {
-                let action = self.settings.identity.step.receive(answer);
+                let action = self.model.identity_step.receive(answer);
                 self.advance_identity(action);
                 return Vec::new();
             }
@@ -958,14 +959,14 @@ impl Window {
                 .retain_paired(self.model.peers(), self.model.remotes().listed());
         }
         if identity_told
-            && self.settings.identity.step.is_open()
+            && self.model.identity_step.is_open()
             && let Some(notice) = self
                 .model
                 .identity_standing()
                 .and_then(|s| s.record.as_ref())
                 .and_then(shaman_client_model::identity_step::saved_notice)
         {
-            let action = self.settings.identity.step.ready(notice);
+            let action = self.model.identity_step.ready(notice);
             self.advance_identity(action);
         }
         self.reconcile_removal(tx);
@@ -1844,6 +1845,7 @@ impl Window {
             self.reply(vec![ask]);
         }
         self.close_work_quietly();
+        self.model.identity_step = Default::default();
         self.settings.close();
         self.onboarding.close();
         self.close_wsl_quietly();

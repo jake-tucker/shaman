@@ -3105,6 +3105,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeTurnOff,
+        over_issues: OverIssues::Leaves,
+        title: "Turn off serving",
+        reach: SemanticReach::Client,
+        description: "Disconnect peers and discard live invites while keeping pairings and grants",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeIssueInvite,
         over_issues: OverIssues::Leaves,
         title: "Issue invite",

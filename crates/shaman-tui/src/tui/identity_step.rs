@@ -38,6 +38,18 @@ impl RenderStep for IdentityStep {
         let bold = |style: Style| style.add_modifier(Modifier::BOLD);
         let mut lines = Vec::new();
         match phase {
+            StepPhase::ConfirmServing(detail, _) => {
+                lines.push(Line::styled(TURN_ON, bold(theme.text.primary)));
+                lines.extend(wrapped_lines(detail, width, theme.feedback.warning));
+                lines.extend(key_lines(
+                    &["Enter turn on serving", "Esc cancel"],
+                    width,
+                    theme.text.primary,
+                ));
+            }
+            StepPhase::Activating(_) => {
+                lines.push(Line::styled("Turning on serving…", theme.text.subdued))
+            }
             StepPhase::TurningOffServing => {
                 lines.push(Line::styled("Turning serving off…", theme.text.subdued))
             }

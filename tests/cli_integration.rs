@@ -4228,7 +4228,7 @@ fn fixture_relays_event() -> Event {
 fn fixture_serving_listener_event() -> Event {
     Event::default()
         .event(shaman::protocol::SERVING_LISTENER_EVENT)
-        .json_data(shaman::protocol::ListenerState::Off)
+        .json_data((shaman::protocol::ListenerState::Off, false))
         .expect("serialize fixture serving listener state")
 }
 

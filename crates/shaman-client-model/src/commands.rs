@@ -461,6 +461,8 @@ pub enum SemanticCommandId {
     /// Opens the view of how this machine serves: the Peers paired with it and
     /// the Invite that stands, changing neither.
     ServeOpen,
+    /// Stop serving while keeping pairings and saved grants.
+    ServeTurnOff,
     /// Begins a fresh Invite: the ways it offers, and what it lets whoever
     /// redeems it do.
     ServeIssueInvite,
@@ -1200,6 +1202,7 @@ impl SemanticCommandId {
             Self::ConnectPageDown => "connect.scroll.page-down",
             Self::ConnectClose => "connect.close",
             Self::ServeOpen => "serve.open",
+            Self::ServeTurnOff => "serve.off",
             Self::ServeIssueInvite => "serve.invite.begin",
             Self::ServeInviteGrant => "serve.invite.grant",
             Self::ServeEditPeer => "serve.peer.edit",

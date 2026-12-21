@@ -1387,7 +1387,7 @@ fn fixture_lifecycle_stream()
             Ok::<_, Infallible>(
                 Event::default()
                     .event(shaman::protocol::SERVING_LISTENER_EVENT)
-                    .json_data(shaman::protocol::ListenerState::Off)
+                    .json_data((shaman::protocol::ListenerState::Off, false))
                     .expect("serialize fixture Serving listener state"),
             )
         }))

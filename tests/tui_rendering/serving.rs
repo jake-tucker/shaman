@@ -19,7 +19,7 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AppearanceMode, AppearanceSettings, EffectiveSettings, InviteStanding, InviteState,
-        IssuedInvite, LandingPage, ListenerState, Peer, PeerGrantPreset, SettingsSnapshot, Way,
+        IssuedInvite, LandingPage, ListenerState, Peer, PeerGrantPreset, Way,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId},
 };
@@ -51,7 +51,6 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![Way::Direct(SocketAddr::from((
                 Ipv4Addr::new(10, 0, 0, 8),
                 7777,
@@ -201,21 +200,33 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
         ApplicationTransition::Continue,
         "/serve opens turning nothing on"
     );
-    let ApplicationTransition::BeginServing { request } =
-        press(&mut application, KeyCode::Char('i'))
+    for _ in 0..2 {
+        assert_eq!(
+            press(&mut application, KeyCode::Char('i')),
+            ApplicationTransition::Continue
+        );
+        let review = rendered_application_rows_at(&application, 80, 24).join(" ");
+        assert!(
+            review.contains("Turn on serving") && review.contains("VPN"),
+            "{review}"
+        );
+        assert_eq!(
+            press(&mut application, KeyCode::Esc),
+            ApplicationTransition::Continue
+        );
+    }
+    press(&mut application, KeyCode::Char('i'));
+    let ApplicationTransition::BeginServing { request, .. } =
+        press(&mut application, KeyCode::Enter)
     else {
         panic!("beginning an invite has the server turn serving on");
     };
 
     settings.serving.enabled = true;
+    deliver_settings(&mut application, settings);
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: Some(SettingsSnapshot {
-                settings,
-                pinned: [("serving.enabled".to_owned(), std::path::PathBuf::new())].into(),
-                diagnostics: Vec::new(),
-            }),
             candidates: vec![
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443))),
@@ -295,7 +306,6 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![Way::Direct(SocketAddr::from((
                 Ipv4Addr::new(10, 0, 0, 8),
                 7777,
@@ -391,7 +401,6 @@ fn showing_an_invite_beside(invite: &str, peers: Vec<Peer>) -> Application {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![Way::Direct(SocketAddr::from((
                 Ipv4Addr::new(10, 0, 0, 8),
                 7777,
@@ -432,7 +441,6 @@ fn showing_a_direct_invite(serial: u64) -> Application {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![way.clone()],
             addresses_unavailable: None,
         })
@@ -537,7 +545,6 @@ fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![way.clone()],
             addresses_unavailable: None,
         })
@@ -574,7 +581,6 @@ fn reopening_serve_says_an_invite_with_no_code_stands() {
         application
             .handle_event(ApplicationEvent::ServingPrepared {
                 request,
-                settings: None,
                 candidates: vec![Way::Direct(SocketAddr::from((
                     Ipv4Addr::new(10, 0, 0, 8),
                     7777,
@@ -673,7 +679,6 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![way.clone()],
             addresses_unavailable: None,
         })
@@ -1287,7 +1292,7 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
     // even at 80 × 24 with many direct addresses, keeps pre-cutover configured
     // hostnames out of the live offered-ways picker so nothing is silently
     // dropped, and replaces per-IP selection with automatic direct-way omission.
-    let ApplicationTransition::BeginServing { request } =
+    let ApplicationTransition::BeginServing { request, .. } =
         press(&mut application, KeyCode::Char('i'))
     else {
         panic!("i begins invite creation");
@@ -1295,7 +1300,6 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 9), 7443))),
@@ -1487,7 +1491,7 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
 
     type_terminal_text(&mut application, "/serve");
     press(&mut application, KeyCode::Enter);
-    let ApplicationTransition::BeginServing { request } =
+    let ApplicationTransition::BeginServing { request, .. } =
         press(&mut application, KeyCode::Char('i'))
     else {
         panic!("i begins invite creation");
@@ -1497,7 +1501,6 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![Way::Direct(old_addr)],
             addresses_unavailable: None,
         })
@@ -1630,7 +1633,7 @@ fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_i
         "live serving summary must show advertising state: {summary}"
     );
 
-    let ApplicationTransition::BeginServing { request } =
+    let ApplicationTransition::BeginServing { request, .. } =
         press(&mut application, KeyCode::Char('i'))
     else {
         panic!("i begins invite creation");
@@ -1639,7 +1642,6 @@ fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_i
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![Way::Direct(addr)],
             addresses_unavailable: None,
         })
@@ -1766,4 +1768,35 @@ fn bulk_removal_elsewhere_after_replacement_keeps_the_qr_and_copy_controls_down(
         press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
         ApplicationTransition::Continue
     );
+}
+
+#[test]
+fn serving_dismissed_after_acceptance_stays_on_until_a_separate_stop() {
+    let mut application = super::support::access_application();
+    let request = begin_invite(&mut application);
+    assert_eq!(
+        press(&mut application, KeyCode::Esc),
+        ApplicationTransition::Continue
+    );
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = true;
+    deliver_settings(&mut application, settings);
+    deliver_listener(&mut application, open_at(7443));
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            candidates: vec![],
+            addresses_unavailable: None,
+        })
+        .unwrap();
+    let view = rendered_application_rows_at(&application, 120, 40).join(" ");
+    assert!(!view.contains("Choose invite addresses"), "{view}");
+    assert!(view.contains("o turn off serving"), "{view}");
+    assert!(matches!(
+        press(&mut application, KeyCode::Char('o')),
+        ApplicationTransition::MutateSetting {
+            mutation: shaman::protocol::SettingMutation::ServingEnabled { value: Some(false) },
+            ..
+        }
+    ));
 }

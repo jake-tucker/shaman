@@ -52,7 +52,7 @@ async fn next_snapshot(client: &mut ManagedClient) -> SettingsSnapshot {
             ManagedEvent::SettingsSnapshot(snapshot) => return snapshot,
             ManagedEvent::ModelCatalog(_)
             | ManagedEvent::Relays(_)
-            | ManagedEvent::ServingListener(_)
+            | ManagedEvent::ServingListener(..)
             | ManagedEvent::ServingDirectAddresses(_)
             | ManagedEvent::PairBack(_)
             | ManagedEvent::InteractiveBusy(_)

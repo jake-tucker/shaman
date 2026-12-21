@@ -333,7 +333,10 @@ struct Prepared {
 /// Document says only once it is in force (ADR-0067). It is a change of the
 /// Setting, written to the document as the settings panel writes it.
 #[allow(clippy::result_large_err)]
-async fn turn_serving_on(state: &AppState) -> Result<Prepared, Response> {
+async fn turn_serving_on(
+    state: &AppState,
+    review: Option<crate::protocol::ServingReview>,
+) -> Result<Prepared, Response> {
     let enabled = state.settings.borrow().settings.serving.enabled;
     let failed = matches!(
         *state.serving.listener().borrow(),
@@ -343,18 +346,45 @@ async fn turn_serving_on(state: &AppState) -> Result<Prepared, Response> {
         *state.serving.wsl_listener().borrow(),
         crate::serving::WslListenerState::Failed { .. }
     );
-    if enabled && !failed && !wsl_failed && state.serving.is_serving() {
+    let relays = state.relays.clone();
+    let controller = state.serving.clone();
+    let identity = state.identity.standing();
+    let changed = state
+        .operations
+        .change_settings_as(move |current| {
+            let settings = &current.settings.serving;
+            let standing = identity.borrow();
+            if let Some(review) = review
+                && (!matches!(
+                    standing.record,
+                    Some(crate::protocol::LocalIdentityRecordState::Present { .. })
+                ) || review
+                    != crate::protocol::ServingReview::new(
+                        settings,
+                        &relays.list(),
+                        standing.record.as_ref(),
+                    ))
+            {
+                return Err(crate::settings::SettingsMutationError::Refused {
+                    key: "serving.enabled".into(),
+                    reason: "serving or identity changed. Review remote access and try again"
+                        .into(),
+                });
+            }
+            if settings.enabled && !failed && !wsl_failed && controller.is_serving() {
+                return Ok(vec![]);
+            }
+            Ok(vec![SettingMutation::ServingEnabled { value: Some(true) }])
+        })
+        .await
+        .map_err(|error| settings_mutation_response(&error))?;
+    let Some(SettingChanged { snapshot, serving }) = changed else {
         return Ok(Prepared {
             change: None,
             settings: None,
             not_adopted: None,
         });
-    }
-    let SettingChanged { snapshot, serving } = state
-        .operations
-        .change_setting(SettingMutation::ServingEnabled { value: Some(true) })
-        .await
-        .map_err(|error| settings_mutation_response(&error))?;
+    };
     let still_failed = matches!(
         *state.serving.listener().borrow(),
         ListenerState::Failed { .. }
@@ -375,11 +405,18 @@ async fn turn_serving_on(state: &AppState) -> Result<Prepared, Response> {
     })
 }
 
-async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_authenticated(&headers, &state.descriptor.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let prepared = match turn_serving_on(&state).await {
+async fn prepare_serving(State(state): State<AppState>, request: Request) -> Response {
+    let review = match decode_session_command::<Option<crate::protocol::ServingReview>>(
+        &state,
+        request,
+        "Serving preparation",
+    )
+    .await
+    {
+        Ok(review) => review,
+        Err(response) => return response,
+    };
+    let prepared = match turn_serving_on(&state, review).await {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -481,7 +518,7 @@ async fn enable_wsl_serving(State(state): State<AppState>, request: Request) -> 
     };
     state.wsl.notify_watcher();
 
-    let prepared = match turn_serving_on(&state).await {
+    let prepared = match turn_serving_on(&state, None).await {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -736,7 +773,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
             return answer(InviteOfferAnswer::NothingToOffer { serving: None, why });
         }
     }
-    let prepared = match turn_serving_on(&state).await {
+    let prepared = match turn_serving_on(&state, None).await {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };

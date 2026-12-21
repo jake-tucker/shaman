@@ -372,7 +372,7 @@ pub fn deliver_settings(
 pub fn deliver_listener(application: &mut Application, state: shaman::protocol::ListenerState) {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::ServingListener(
-            state,
+            state, true,
         )))
         .expect("receive how the serving listener stands");
 }
@@ -391,7 +391,11 @@ pub fn begin_invite(application: &mut Application) -> shaman::tui::ServeRequest 
         ApplicationTransition::Continue,
         "/serve opens on what stands, asking nothing of the server"
     );
-    let ApplicationTransition::BeginServing { request } = press(KeyCode::Char('i')) else {
+    let mut transition = press(KeyCode::Char('i'));
+    if transition == ApplicationTransition::Continue {
+        transition = press(KeyCode::Enter);
+    }
+    let ApplicationTransition::BeginServing { request, .. } = transition else {
         panic!("i has the server prepare serving for an invite");
     };
     request

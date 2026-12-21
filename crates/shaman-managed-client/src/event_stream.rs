@@ -93,9 +93,9 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
             Ok(ManagedEvent::Relays(listing))
         }
         SERVING_LISTENER_EVENT => {
-            let state: ListenerState =
+            let (state, running): (ListenerState, bool) =
                 serde_json::from_str(&event.data).context("decode the Serving listener's state")?;
-            Ok(ManagedEvent::ServingListener(state))
+            Ok(ManagedEvent::ServingListener(state, running))
         }
         SERVING_DIRECT_ADDRESSES_EVENT => {
             let addresses: Vec<std::net::SocketAddr> = serde_json::from_str(&event.data)

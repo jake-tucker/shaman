@@ -84,6 +84,7 @@ impl ClientModel {
             return Applied::default();
         }
         if self.access_reading.hear(event) {
+            self.identity_step = Default::default();
             self.remotes.forget_own_fingerprint();
             self.peers_heard = false;
             self.identity_standing = None;
@@ -460,7 +461,8 @@ impl ClientModel {
                 self.notices.receive_identity_standing(standing);
                 self.hear_identity_standing(standing.clone());
             }
-            ManagedEvent::ServingListener(state) => {
+            ManagedEvent::ServingListener(state, running) => {
+                self.access_reading.running = Some(*running);
                 self.hear_serving_listener(state.clone());
             }
             ManagedEvent::ServingDirectAddresses(addresses) => {

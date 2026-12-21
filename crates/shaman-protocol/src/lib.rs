@@ -3520,6 +3520,39 @@ pub struct ServingStanding {
     pub local_discovery: LocalDiscoverySnapshot,
 }
 
+/// Local administration only. Tie an interactive preparation to the
+/// listener and relay choices actually shown by this client.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ServingReview {
+    pub fingerprint: Option<String>,
+    pub settings: ServingSettings,
+    pub instance: uuid::Uuid,
+    pub relays: Vec<String>,
+}
+impl ServingReview {
+    pub fn new(
+        settings: &ServingSettings,
+        listing: &RelayListing,
+        record: Option<&LocalIdentityRecordState>,
+    ) -> Self {
+        let mut relays: Vec<_> = listing
+            .relays
+            .iter()
+            .filter(|r| r.serve_through)
+            .map(|r| r.address.clone())
+            .collect();
+        relays.sort();
+        Self {
+            settings: settings.clone(),
+            instance: listing.instance,
+            fingerprint: record
+                .and_then(LocalIdentityRecordState::fingerprint)
+                .map(str::to_owned),
+            relays,
+        }
+    }
+}
+
 /// What came of making a Server ready to issue an Invite, as every surface that
 /// issues one does first: Serving turned on where it was off, or asked for again
 /// where it could not start.

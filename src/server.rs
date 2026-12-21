@@ -3839,6 +3839,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             state.model_catalog.clone(),
             state.relays.subscribe(),
             ServingEvents {
+                stretch: state.serving.serving(),
                 listener: state.serving.listener(),
                 direct_addresses: state.serving.subscribe_direct_addresses(),
                 interactive: state.interactive_activity.subscribe(),
@@ -3880,6 +3881,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
 /// What the event stream tells a Client of how Serving stands.
 struct ServingEvents {
+    stretch: watch::Receiver<crate::serving::ServingStretch>,
     listener: watch::Receiver<ListenerState>,
     direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
     interactive: watch::Receiver<u32>,
@@ -3916,6 +3918,7 @@ struct EventStreamState {
     /// catalog as the client already has it is not pushed again.
     pushed_catalog: ModelCatalog,
     relays: watch::Receiver<RelayListing>,
+    stretch: watch::Receiver<crate::serving::ServingStretch>,
     listener: watch::Receiver<ListenerState>,
     direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
     pushed_direct_addresses: Vec<std::net::SocketAddr>,
@@ -4025,10 +4028,10 @@ fn identity_standing_event(standing: &crate::protocol::IdentityStanding) -> Even
         .expect("how an identity key stands always serializes")
 }
 
-fn serving_listener_event(state: &ListenerState) -> Event {
+fn serving_listener_event(state: &ListenerState, running: bool) -> Event {
     Event::default()
         .event(SERVING_LISTENER_EVENT)
-        .json_data(state)
+        .json_data((state, running))
         .expect("listener states always serialize")
 }
 
@@ -4045,6 +4048,7 @@ fn event_stream(
     model_catalog: ModelCatalogService,
     mut relays: watch::Receiver<RelayListing>,
     ServingEvents {
+        mut stretch,
         mut listener,
         mut direct_addresses,
         mut interactive,
@@ -4079,7 +4083,10 @@ fn event_stream(
     // direct addresses, and then each change of either, so a Client offers
     // this machine's addresses only while it listens and detects stale invites
     // even across disconnects.
-    let listening = serving_listener_event(&listener.borrow_and_update());
+    let listening = serving_listener_event(
+        &listener.borrow_and_update(),
+        stretch.borrow_and_update().serving,
+    );
     let pushed_direct_addresses = direct_addresses
         .borrow_and_update()
         .active_direct_addresses();
@@ -4161,6 +4168,7 @@ fn event_stream(
         catalog_changes,
         pushed_catalog,
         relays,
+        stretch,
         listener,
         direct_addresses,
         pushed_direct_addresses,
@@ -4268,11 +4276,15 @@ fn event_stream(
                     let event = invite_standing_event(&state.invite.borrow_and_update());
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
+                Ok(()) = state.stretch.changed() => {
+                    let event = serving_listener_event(&state.listener.borrow_and_update(), state.stretch.borrow_and_update().serving);
+                    return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
                 changed = state.listener.changed() => {
                     if changed.is_err() {
                         return None;
                     }
-                    let event = serving_listener_event(&state.listener.borrow_and_update());
+                    let event = serving_listener_event(&state.listener.borrow_and_update(), state.stretch.borrow_and_update().serving);
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
                 changed = state.direct_addresses.changed() => {
@@ -8362,6 +8374,7 @@ mod tests {
             model_catalog,
             relays.subscribe(),
             ServingEvents {
+                stretch: watch::channel(Default::default()).1,
                 listener: listener.subscribe(),
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
@@ -8529,6 +8542,7 @@ mod tests {
             model_catalog.clone(),
             relays.subscribe(),
             ServingEvents {
+                stretch: watch::channel(Default::default()).1,
                 listener: listener.subscribe(),
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,
@@ -8551,6 +8565,7 @@ mod tests {
             model_catalog,
             relays.subscribe(),
             ServingEvents {
+                stretch: watch::channel(Default::default()).1,
                 listener: listener.subscribe(),
                 direct_addresses: direct_addresses.subscribe(),
                 interactive: watch::channel(0).1,

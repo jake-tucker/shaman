@@ -442,7 +442,7 @@ pub async fn receive_serving_listener(
         .await
         .expect("the Serving listener's state arrives")
         .expect("managed client remains open");
-    let ManagedEvent::ServingListener(state) = event else {
+    let ManagedEvent::ServingListener(state, _) = event else {
         panic!("expected the Serving listener's state, got {event:?}");
     };
     state

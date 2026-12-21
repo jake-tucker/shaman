@@ -151,6 +151,7 @@ impl Window {
             return;
         }
         if self.settings.is_open() {
+            self.model.identity_step = Default::default();
             self.settings.close();
         }
         if self.model.command_palette().is_open() {

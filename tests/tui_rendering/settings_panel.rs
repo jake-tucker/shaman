@@ -1744,6 +1744,11 @@ fn remote_access_reads_peers_passively_and_resumes_inviting_after_identity_setup
             result: IdentityResult::Ready("In hardware".into())
         }))
         .unwrap(),
+        ApplicationTransition::Continue
+    ));
+    assert!(screen(&app).contains("Turn on serving"));
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE),
         ApplicationTransition::BeginServing { .. }
     ));
 }
@@ -1835,9 +1840,10 @@ fn the_remote_access_tab_stands_before_the_experimental_one_and_presents_the_ser
     focus_setting(&mut application, "serving.enabled");
     assert_eq!(
         press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
-        MutatesSetting(SettingMutation::ServingEnabled { value: Some(true) }),
-        "and Space cycles it on, as it cycles any other setting"
+        ApplicationTransition::Continue
     );
+    assert!(screen(&application).contains("Turn on serving"));
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     assert!(
@@ -5656,8 +5662,12 @@ fn a_setting_a_document_is_ahead_on_shows_the_value_in_force_and_says_so() {
     assert!(pane.contains("next start"), "{pane}");
     assert_eq!(
         press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
-        MutatesSetting(SettingMutation::ServingEnabled { value: Some(true) }),
-        "a step goes on from the value on screen"
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Enter, KeyModifiers::NONE),
+        ApplicationTransition::ActivateServing,
+        "confirm the change from the value on screen"
     );
 }
 

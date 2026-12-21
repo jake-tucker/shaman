@@ -196,6 +196,7 @@ impl PendingOffer {
 /// to the workflow that requested them.
 #[derive(Clone, Debug, Default)]
 pub struct AccessFlow {
+    pub running: Option<bool>,
     pub removal_report: Option<String>,
     pub interactive_busy: bool,
     pub invite: shaman_protocol::InviteStanding,

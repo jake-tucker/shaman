@@ -179,6 +179,8 @@ pub enum FirstUseProbeResult {
 /// Action returned by key handling inside [`IdentityStep`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IdentityStepAction {
+    Activate,
+    PrepareInvite(Box<shaman_protocol::ServingReview>),
     Completed(IdentityStepCompleted),
     Nothing,
     /// Re-run the capability probe (`r`).
@@ -205,6 +207,8 @@ pub struct IdentityStepCompleted {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepPhase {
+    ConfirmServing(String, Box<shaman_protocol::ServingReview>),
+    Activating(Box<shaman_protocol::ServingReview>),
     ReviewServing,
     TurningOffServing,
     Probing {
@@ -441,6 +445,8 @@ impl IdentityStep {
                 *on_accept = !*on_accept;
             }
             StepPhase::TurningOffServing
+            | StepPhase::ConfirmServing(..)
+            | StepPhase::Activating(_)
             | StepPhase::ReviewServing
             | StepPhase::Probing { .. }
             | StepPhase::PreparingHardware { .. }
@@ -531,6 +537,8 @@ impl IdentityStep {
                 IdentityStepAction::Prepare(target)
             }
             StepPhase::TurningOffServing
+            | StepPhase::ConfirmServing(..)
+            | StepPhase::Activating(_)
             | StepPhase::ReviewServing
             | StepPhase::Probing { .. }
             | StepPhase::PreparingHardware { .. }
@@ -547,6 +555,8 @@ impl IdentityStep {
         if matches!(
             active.phase,
             StepPhase::ReviewServing
+                | StepPhase::ConfirmServing(..)
+                | StepPhase::Activating(_)
                 | StepPhase::TurningOffServing
                 | StepPhase::PreparingHardware { .. }
                 | StepPhase::PreparingChosen { .. }
@@ -644,6 +654,19 @@ impl IdentityStep {
                 };
                 IdentityStepAction::Nothing
             }
+            StepPhase::Activating(_) | StepPhase::ConfirmServing(..) => {
+                let overlay = active.overlay;
+                let busy = matches!(active.phase, StepPhase::Activating(_));
+                self.active = None;
+                IdentityStepAction::Cancelled {
+                    overlay,
+                    explanation: if busy {
+                        "Serving may still start. Check serving status."
+                    } else {
+                        "Serving change cancelled."
+                    },
+                }
+            }
             StepPhase::TurningOffServing => IdentityStepAction::Nothing,
             StepPhase::ReviewServing
             | StepPhase::Probing { .. }
@@ -708,9 +731,11 @@ impl IdentityStep {
             | StepPhase::ChooseHybrid { folded_summary, .. }
             | StepPhase::ConfirmSoftware { folded_summary, .. }
             | StepPhase::Blocked { folded_summary, .. } => folded_summary.clone(),
-            StepPhase::TurningOffServing | StepPhase::ReviewServing | StepPhase::Probing { .. } => {
-                "Checked this machine's key stores".to_owned()
-            }
+            StepPhase::Activating(_)
+            | StepPhase::ConfirmServing(..)
+            | StepPhase::TurningOffServing
+            | StepPhase::ReviewServing
+            | StepPhase::Probing { .. } => "Checked this machine's key stores".to_owned(),
         };
         active.phase = StepPhase::Blocked {
             cause,
@@ -734,6 +759,7 @@ impl IdentityStep {
     pub fn ask(&self) -> Option<IdentityAsk> {
         let active = self.active.as_ref()?;
         let operation = match active.phase {
+            StepPhase::Activating(ref review) => IdentityOperation::Activate(review.clone()),
             StepPhase::TurningOffServing => IdentityOperation::TurnOffServing,
             StepPhase::Probing { .. } => IdentityOperation::Probe,
             StepPhase::PreparingHardware { target, .. }
@@ -752,6 +778,16 @@ impl IdentityStep {
             return IdentityStepAction::Nothing;
         }
         match answer.result {
+            IdentityResult::ServingChanged(message) => {
+                if matches!(self.phase(), Some(StepPhase::Activating(_))) {
+                    let active = self.active.take().unwrap();
+                    return IdentityStepAction::Completed(IdentityStepCompleted {
+                        overlay: active.overlay,
+                        resume: IdentityUse::Create,
+                        notice: message,
+                    });
+                }
+            }
             IdentityResult::ServingOff => {
                 if let Some(active) = self
                     .active
@@ -776,7 +812,14 @@ impl IdentityStep {
     }
     pub fn ready(&mut self, notice: String) -> IdentityStepAction {
         // A concurrent winner cannot stand in for the settings acknowledgement.
-        if matches!(self.phase(), Some(StepPhase::TurningOffServing)) {
+        if matches!(
+            self.phase(),
+            Some(
+                StepPhase::TurningOffServing
+                    | StepPhase::ConfirmServing(..)
+                    | StepPhase::Activating(_)
+            )
+        ) {
             return IdentityStepAction::Nothing;
         }
         let Some(active) = self.active.take() else {
@@ -958,6 +1001,7 @@ pub const PURPOSE: &str = "Pairing, serving and relay logins use the same identi
 pub const RESUME_WARNING: &str = "Serving is enabled. Creating an identity or allowing software can resume serving immediately. Turn it off first to keep it off.";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IdentityOperation {
+    Activate(Box<shaman_protocol::ServingReview>),
     Probe,
     TurnOffServing,
     Prepare(FirstUseTarget),
@@ -976,6 +1020,7 @@ pub struct IdentityAnswer {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IdentityResult {
+    ServingChanged(String),
     ServingOff,
     Progress(Duration),
     Probed(FirstUseProbeResult),
@@ -991,6 +1036,148 @@ pub fn saved_notice(record: &shaman_protocol::LocalIdentityRecordState) -> Optio
         Some(format!("{storage} ({algorithm})"))
     } else {
         None
+    }
+}
+
+pub const STOP_EFFECTS: &str =
+    "Stopping disconnects peers and ends invites. Pairings and saved grants stay intact.";
+pub const TURN_ON: &str = "Turn on serving";
+pub const TURN_OFF: &str = "Turn off serving";
+
+impl crate::client::ClientModel {
+    pub fn needs_first_use_identity(&self) -> bool {
+        self.identity_standing().is_some_and(|s| {
+            matches!(
+                s.record,
+                Some(shaman_protocol::LocalIdentityRecordState::Absent)
+            ) && s.runtime_permanent_failure.is_none()
+        })
+    }
+
+    pub fn start_identity_step(
+        &mut self,
+        overlay: RequestingOverlay,
+        resume: IdentityUse,
+    ) -> IdentityStepAction {
+        let release = self.identity_standing().is_some_and(|s| s.release_build);
+        self.identity_step
+            .start(overlay, resume, self.settings().serving.enabled, release)
+    }
+
+    pub fn stop_serving(&self) -> Option<shaman_protocol::SettingMutation> {
+        (self.access_reading.ready && self.settings().serving.enabled)
+            .then_some(shaman_protocol::SettingMutation::ServingEnabled { value: Some(false) })
+    }
+
+    pub fn serving_status(&self) -> String {
+        let saved = if self.settings().serving.enabled {
+            "on"
+        } else {
+            "off"
+        };
+        let running = match self.access_reading().running {
+            Some(true)
+                if matches!(
+                    self.serving_listener(),
+                    shaman_protocol::ListenerState::Failed { .. }
+                ) =>
+            {
+                "running without TCP. Check the bind address and port"
+            }
+            Some(true) => "running",
+            Some(false) if self.settings().serving.enabled => {
+                "stopped. Check identity and listener settings, then retry"
+            }
+            Some(false) => "stopped",
+            None => "checking",
+        };
+        format!("Serving saved {saved} · {running}")
+    }
+
+    pub fn serving_review(&self) -> shaman_protocol::ServingReview {
+        let settings = &self.settings().serving;
+        match self.access_reading().relays.as_ref() {
+            Some(list) => shaman_protocol::ServingReview::new(
+                settings,
+                list,
+                self.identity_standing().and_then(|s| s.record.as_ref()),
+            ),
+            None => shaman_protocol::ServingReview {
+                fingerprint: None,
+                settings: settings.clone(),
+                instance: uuid::Uuid::nil(),
+                relays: vec![],
+            },
+        }
+    }
+
+    pub fn serving_ways(&self) -> String {
+        let review = self.serving_review();
+        let settings = review.settings;
+        let listener = if settings.listener {
+            std::net::SocketAddr::new(settings.bind_address, settings.port).to_string()
+        } else {
+            "off".into()
+        };
+        let relays = if review.instance.is_nil() {
+            "checking".into()
+        } else if review.relays.is_empty() {
+            "none".into()
+        } else {
+            review.relays.join(", ")
+        };
+        format!("TCP listener preference {listener} · Enabled relays {relays}")
+    }
+
+    pub fn review_serving(&mut self, overlay: RequestingOverlay) {
+        if self.identity_step.is_open() {
+            return;
+        }
+        let name = self.settings().server.description.trim();
+        let name = if name.is_empty() {
+            "This machine"
+        } else {
+            name
+        };
+        let detail = format!(
+            "{name} · {}. {}. Existing peers can reconnect. An open network listener shares eligible addresses (including VPN addresses) and configured hostnames with all paired devices, even paused or relay-only peers, regardless of invite choices. Serving stays on if you leave or an invite fails. {STOP_EFFECTS}",
+            self.serving_status(),
+            self.serving_ways()
+        );
+        self.identity_step.active = Some(ActiveStep {
+            id: uuid::Uuid::new_v4(),
+            overlay,
+            resume: IdentityUse::EnableServing,
+            serving: false,
+            turned_off: false,
+            release: false,
+            phase: StepPhase::ConfirmServing(detail, Box::new(self.serving_review())),
+        });
+    }
+
+    pub fn confirm_identity_step(&mut self) -> IdentityStepAction {
+        if !matches!(
+            self.identity_step.phase(),
+            Some(StepPhase::ConfirmServing(..))
+        ) {
+            return self.identity_step.confirm();
+        }
+        let mut active = self.identity_step.active.take().unwrap();
+        let StepPhase::ConfirmServing(_, review) = active.phase else {
+            unreachable!()
+        };
+        if *review != self.serving_review() || !self.access_reading.ready {
+            return IdentityStepAction::Cancelled {
+                overlay: active.overlay,
+                explanation: "Serving changed or the server disconnected. Review serving again.",
+            };
+        }
+        if active.overlay == RequestingOverlay::Serve {
+            return IdentityStepAction::PrepareInvite(review);
+        }
+        active.phase = StepPhase::Activating(review);
+        self.identity_step.active = Some(active);
+        IdentityStepAction::Activate
     }
 }
 

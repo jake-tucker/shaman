@@ -339,7 +339,7 @@ fn no_hardware_offers_the_platform_credential_store_with_its_risk_guarded_and_se
     assert!(!shown(&application).contains("Use platform credential store"));
 
     // Moved onto the act, Enter allows it, and once the Server has, `/serve`
-    // prepares Serving again at once.
+    // returns to review before preparing serving.
     let mut application = serve_refused(fallback(SoftwareFallbackTier::System));
     press(&mut application, KeyCode::Right);
     let (request, act) = acting(press(&mut application, KeyCode::Enter));
@@ -349,6 +349,10 @@ fn no_hardware_offers_the_platform_credential_store_with_its_risk_guarded_and_se
     );
     assert!(matches!(
         acted(&mut application, request, Ok(())),
+        ApplicationTransition::Continue
+    ));
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
         ApplicationTransition::BeginServing { .. }
     ));
     assert!(!shown(&application).contains("Use platform credential store"));
@@ -397,6 +401,10 @@ fn a_locked_keychain_or_anything_else_put_right_offers_retry_alone() {
             assert!(!modal.contains(withheld), "{withheld:?} in {modal}");
         }
         // Retry is no change to the identity, so the keys open on it.
+        assert!(matches!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::Continue
+        ));
         assert!(matches!(
             press(&mut application, KeyCode::Enter),
             ApplicationTransition::BeginServing { .. }
@@ -451,6 +459,10 @@ fn a_key_lost_for_good_says_what_a_new_identity_ends_and_starts_again_guarded() 
     let (request, _) = acting(press(&mut application, KeyCode::Enter));
     assert!(matches!(
         acted(&mut application, request, Ok(())),
+        ApplicationTransition::Continue
+    ));
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
         ApplicationTransition::BeginServing { .. }
     ));
 }
@@ -583,7 +595,6 @@ fn serving_with(standing: IdentityStanding) -> Application {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: Vec::new(),
             addresses_unavailable: None,
         })
@@ -717,7 +728,6 @@ fn first_use_from_invite_review_keeps_the_selected_ways_until_a_fresh_confirmati
     let request = begin_invite(&mut app);
     app.handle_event(ApplicationEvent::ServingPrepared {
         request,
-        settings: None,
         candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
         addresses_unavailable: None,
     })
@@ -758,7 +768,6 @@ fn an_invite_refused_for_want_of_the_key_needs_new_confirmation_after_recovery()
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             addresses_unavailable: None,
         })
@@ -815,6 +824,10 @@ fn a_kind_or_tier_this_build_does_not_know_offers_retry_alone() {
         }
         assert!(matches!(
             press(&mut application, KeyCode::Enter),
+            ApplicationTransition::Continue
+        ));
+        assert!(matches!(
+            press(&mut application, KeyCode::Enter),
             ApplicationTransition::BeginServing { .. }
         ));
     }
@@ -836,6 +849,10 @@ fn an_act_awaiting_the_server_stands_through_esc_a_press_outside_and_another_ref
     // Its answer still lands, and the use it put right is tried again.
     assert!(matches!(
         acted(&mut application, request, Ok(())),
+        ApplicationTransition::Continue
+    ));
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
         ApplicationTransition::BeginServing { .. }
     ));
 }
@@ -923,7 +940,6 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
-            settings: None,
             candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
             addresses_unavailable: None,
         })

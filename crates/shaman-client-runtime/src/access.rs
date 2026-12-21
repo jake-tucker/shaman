@@ -3,6 +3,15 @@ use shaman_client_model::access::{PeerAnswer, PeerAsk};
 use shaman_managed_client::Administration;
 use std::time::Duration;
 
+/// Never retry a lost activation reply. Both clients follow the authoritative
+/// settings and running state on their local event stream.
+pub async fn prepare_serving(
+    local: &Administration,
+    review: &shaman_protocol::ServingReview,
+) -> anyhow::Result<shaman_protocol::ServingPreparation> {
+    local.prepare_reviewed_serving(review).await
+}
+
 /// An unanswered submission is reconciled by its original ID, never submitted again.
 pub async fn edit_remote(
     local: &Administration,
