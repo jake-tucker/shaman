@@ -39,6 +39,14 @@ impl CheckoutActivity {
     }
 }
 
+/// Count and last update timestamp of guarded checkout recordings for a single
+/// Worktree, kept long enough to reject stale observations begun before a
+/// guarded mutation and pruned on idle sweeps once the Worktree is gone.
+pub(super) struct GuardedCheckoutRecording {
+    count: u64,
+    updated_at: std::time::Instant,
+}
+
 impl SessionStore {
     /// Whether `directory` is where some Session here works: its Execution
     /// Directory, or the root of the Worktree it works in. Reading Git there is
@@ -336,8 +344,7 @@ impl SessionStore {
             .unwrap()
             .guarded_checkout_recordings
             .get(checkout)
-            .copied()
-            .unwrap_or_default()
+            .map_or(0, |recording| recording.count)
     }
 
     /// Record a reading taken under source control's mutation guard. It stands
@@ -374,19 +381,32 @@ impl SessionStore {
         reading.association.recovery_revision = None;
         let observed_reclaim = reading.association.reclaim.clone();
         let mut state = self.state.lock().unwrap();
-        let guarded = state
-            .guarded_checkout_recordings
-            .entry(reading.association.id.clone())
-            .or_default();
         let clears_reclaim = match recording {
             Recording::Guarded { clears_reclaim } => {
-                *guarded += 1;
+                let now = std::time::Instant::now();
+                let guarded = state
+                    .guarded_checkout_recordings
+                    .entry(reading.association.id.clone())
+                    .or_insert(GuardedCheckoutRecording {
+                        count: 0,
+                        updated_at: now,
+                    });
+                guarded.count += 1;
+                guarded.updated_at = now;
                 clears_reclaim
             }
             // Nothing of it is published either, so clients never see the
             // Worktree step back to what it was before that guarded mutation.
-            Recording::Observed { began } if began != *guarded => return Ok(()),
-            Recording::Observed { .. } => false,
+            Recording::Observed { began } => {
+                let guarded = state
+                    .guarded_checkout_recordings
+                    .get(&reading.association.id)
+                    .map_or(0, |recording| recording.count);
+                if began != guarded {
+                    return Ok(());
+                }
+                false
+            }
         };
         let observed = state.catalog.has_subscribers();
         let mut invalidated = Vec::new();
@@ -459,10 +479,16 @@ impl SessionStore {
             reason: reclaim.reason,
         };
         let mut state = self.state.lock().unwrap();
-        *state
+        let now = std::time::Instant::now();
+        let guarded = state
             .guarded_checkout_recordings
             .entry(recovery.association.id.clone())
-            .or_default() += 1;
+            .or_insert(GuardedCheckoutRecording {
+                count: 0,
+                updated_at: now,
+            });
+        guarded.count += 1;
+        guarded.updated_at = now;
         let observed = state.catalog.has_subscribers();
         let shared_recovery = observed.then(|| std::sync::Arc::new(recovery.clone()));
         let mut invalidated = Vec::new();
@@ -489,6 +515,40 @@ impl SessionStore {
 }
 
 impl SessionStoreState {
+    /// Drops guarded recording counters for Worktrees that are neither
+    /// currently observed nor referenced by any Session (or pending Move) once
+    /// their last guarded recording has aged past `idle`.
+    pub(super) fn prune_stale_checkout_recordings(
+        &mut self,
+        idle: Duration,
+        now: std::time::Instant,
+    ) {
+        if self.guarded_checkout_recordings.is_empty() {
+            return;
+        }
+        let mut active: std::collections::HashSet<CheckoutId> =
+            self.observed_checkouts.keys().cloned().collect();
+        for record in self.sessions.values() {
+            if let Some(checkout) = record.snapshot.session.checkout.as_ref() {
+                active.insert(checkout.id.clone());
+            }
+            if let Some(checkout) = record
+                .snapshot
+                .session
+                .pending_move
+                .as_ref()
+                .and_then(|pending| pending.checkout.as_ref())
+            {
+                active.insert(checkout.clone());
+            }
+        }
+        self.guarded_checkout_recordings
+            .retain(|checkout_id, recording| {
+                active.contains(checkout_id)
+                    || now.saturating_duration_since(recording.updated_at) < idle
+            });
+    }
+
     /// Whether `session_id` is a native Subagent's Session standing in
     /// `checkout` only because the Session whose Provider process it rides has
     /// Moved on. It stays where it was (ADR 0059), but it cannot work on its
@@ -882,6 +942,38 @@ mod tests {
             std::sync::Arc::ptr_eq(&reclaimed_first, &reclaimed_second),
             "reclaimed sessions on the same checkout share one Arc<CheckoutSummary>"
         );
+        writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn observed_recording_does_not_allocate_zero_guarded_counter() {
+        let directory = tempfile::tempdir().unwrap();
+        let there = worktree(&directory.path().join("there"));
+        let (store, writer) = restore(directory.path(), Vec::new()).await;
+        let reading = CheckoutSummary {
+            association: there.clone(),
+            availability: SourceControlAvailability::Available,
+            revision: None,
+        };
+        store
+            .record_checkout_with_recovery(reading.clone(), Recording::Observed { began: 0 })
+            .unwrap();
+        assert!(
+            !store
+                .state
+                .lock()
+                .unwrap()
+                .guarded_checkout_recordings
+                .contains_key(&there.id),
+            "plain observed recording must not insert a zero guarded counter"
+        );
+        // Once a guarded recording occurs, a stale observation with began == 0 is ignored.
+        store.record_checkout(reading.clone()).unwrap();
+        assert_eq!(store.guarded_recordings_of(&there.id), 1);
+        store
+            .record_checkout_with_recovery(reading, Recording::Observed { began: 0 })
+            .unwrap();
+        assert_eq!(store.guarded_recordings_of(&there.id), 1);
         writer.shutdown().await.unwrap();
     }
 }

@@ -43,11 +43,69 @@ use std::{
     time::SystemTime,
 };
 
+/// Maximum number of Repositories whose parsed `packed-refs` tables stay
+/// cached in memory at once.
+const MAX_PACKED_REFS_CACHES: usize = 64;
+
 #[derive(Default)]
 pub(super) struct OnDisk {
     /// Each Repository's packed branches, kept while its `packed-refs` is
     /// unchanged: a large one would otherwise be read whole on every poll.
-    packed: Mutex<HashMap<PathBuf, Packed>>,
+    packed: Mutex<PackedCache>,
+}
+#[derive(Default)]
+struct PackedCache {
+    entries: HashMap<PathBuf, Packed>,
+    next_use: u64,
+}
+impl PackedCache {
+    fn get(
+        &mut self,
+        common: &Path,
+        stamp: Stamp,
+        id_length: usize,
+    ) -> Option<Arc<HashMap<String, String>>> {
+        let packed = self.entries.get_mut(common)?;
+        if packed.stamp == stamp && packed.id_length == id_length {
+            self.next_use += 1;
+            packed.last_used = self.next_use;
+            return Some(packed.branches.clone());
+        }
+        None
+    }
+
+    fn remove(&mut self, common: &Path) {
+        self.entries.remove(common);
+    }
+
+    fn insert(
+        &mut self,
+        common: PathBuf,
+        stamp: Stamp,
+        id_length: usize,
+        branches: Arc<HashMap<String, String>>,
+    ) {
+        if !self.entries.contains_key(&common) && self.entries.len() >= MAX_PACKED_REFS_CACHES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.next_use += 1;
+        self.entries.insert(
+            common,
+            Packed {
+                stamp,
+                id_length,
+                branches,
+                last_used: self.next_use,
+            },
+        );
+    }
 }
 struct Packed {
     stamp: Stamp,
@@ -55,6 +113,7 @@ struct Packed {
     /// changes must not be answered from ids read at the old width.
     id_length: usize,
     branches: Arc<HashMap<String, String>>,
+    last_used: u64,
 }
 /// What tells a rewritten `packed-refs` from the one last read, as Git's own
 /// cache of it tells them: its size, modification time, and on Unix the
@@ -340,32 +399,48 @@ impl OnDisk {
     ) -> Option<Arc<HashMap<String, String>>> {
         let path = common.join("packed-refs");
         let stamp = match std::fs::metadata(&path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Some(Arc::default()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.packed.lock().unwrap().remove(common);
+                return Some(Arc::default());
+            }
             Err(_) => return None,
             Ok(metadata) => Stamp::of(&metadata)?,
         };
-        if let Some(packed) = self.packed.lock().unwrap().get(common)
-            && packed.stamp == stamp
-            && packed.id_length == format.id_length
+        if let Some(branches) = self
+            .packed
+            .lock()
+            .unwrap()
+            .get(common, stamp, format.id_length)
         {
-            return Some(packed.branches.clone());
+            return Some(branches);
         }
         // Stamped before reading: a file replaced in between is read again
         // next time, since its stamp no longer matches.
         let branches = match std::fs::read(&path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Some(Arc::default()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.packed.lock().unwrap().remove(common);
+                return Some(Arc::default());
+            }
             Err(_) => return None,
             Ok(bytes) => Arc::new(packed_branches(&bytes, format)?),
         };
         self.packed.lock().unwrap().insert(
             common.to_owned(),
-            Packed {
-                stamp,
-                id_length: format.id_length,
-                branches: branches.clone(),
-            },
+            stamp,
+            format.id_length,
+            branches.clone(),
         );
         Some(branches)
+    }
+
+    #[cfg(test)]
+    fn packed_cache_len(&self) -> usize {
+        self.packed.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
+    fn packed_cache_contains(&self, common: &Path) -> bool {
+        self.packed.lock().unwrap().entries.contains_key(common)
     }
 }
 
@@ -2505,5 +2580,65 @@ mod tests {
             OriginUrl::Declined,
             "declines configs with url rewrites so Git resolves insteadOf"
         );
+    }
+
+    #[test]
+    fn packed_branches_cache_bounds_entries_lru_and_drops_removed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = OnDisk::default();
+        let format = super::Format {
+            id_length: 40,
+            bare: Some(false),
+            worktree_config: false,
+        };
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let content = format!("{commit} refs/heads/main\n");
+
+        let mut commons = Vec::new();
+        for index in 0..66 {
+            let common = dir.path().join(format!("repo-{index}"));
+            std::fs::create_dir(&common).unwrap();
+            std::fs::write(common.join("packed-refs"), &content).unwrap();
+            commons.push(common);
+        }
+
+        // Fill the cache to its cap (64 entries).
+        for common in &commons[..64] {
+            let branches = on_disk.packed_branches(common, &format).unwrap();
+            assert_eq!(
+                branches.get("refs/heads/main").map(String::as_str),
+                Some(commit)
+            );
+        }
+        assert_eq!(on_disk.packed_cache_len(), 64);
+
+        // Touch entry 0 so entry 1 becomes least recently used, then read entry 64.
+        assert!(on_disk.packed_branches(&commons[0], &format).is_some());
+        assert!(on_disk.packed_branches(&commons[64], &format).is_some());
+        assert_eq!(
+            on_disk.packed_cache_len(),
+            64,
+            "packed-refs cache must stay bounded at 64 entries"
+        );
+        assert!(
+            on_disk.packed_cache_contains(&commons[0]),
+            "recently used entry 0 must stay cached"
+        );
+        assert!(
+            !on_disk.packed_cache_contains(&commons[1]),
+            "least recently used entry 1 must be evicted"
+        );
+        assert!(on_disk.packed_cache_contains(&commons[64]));
+
+        // Removing a repository's packed-refs file removes its cached entry on
+        // the next read instead of leaking it indefinitely.
+        std::fs::remove_file(commons[0].join("packed-refs")).unwrap();
+        let gone = on_disk.packed_branches(&commons[0], &format).unwrap();
+        assert!(gone.is_empty());
+        assert!(
+            !on_disk.packed_cache_contains(&commons[0]),
+            "removed packed-refs file must drop its cached entry"
+        );
+        assert_eq!(on_disk.packed_cache_len(), 63);
     }
 }

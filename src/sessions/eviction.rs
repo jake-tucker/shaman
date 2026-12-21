@@ -118,21 +118,40 @@ impl SessionStore {
                 .state
                 .lock()
                 .expect("Session store lock is not poisoned");
+            let swept_at = Instant::now();
             // Release broadcast channels whose subscribers have all
-            // disconnected, even for deferred or still-held sessions that
-            // won't be evicted.
+            // disconnected, prune idle brokered-event catch-up buffers, and
+            // drop stale guarded checkout counters even for deferred or
+            // still-held sessions that won't be evicted.
             for record in state.sessions.values_mut() {
                 record.updates.drop_if_unsubscribed();
             }
-            for log in state.brokered_event_logs.values_mut() {
-                log.drop_if_unsubscribed();
+            let brokered_log_ids = state
+                .brokered_event_logs
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            for session_id in brokered_log_ids {
+                let busy = state
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|record| state.holds_work(session_id, record));
+                if let Some(log) = state.brokered_event_logs.get_mut(&session_id) {
+                    if busy {
+                        log.drop_if_unsubscribed();
+                        log.note_activity(swept_at);
+                    } else {
+                        log.prune_kept_if_idle(idle, swept_at);
+                    }
+                }
             }
             state.subagent_trees.drop_unsubscribed();
+            state.prune_stale_checkout_recordings(idle, swept_at);
             if state.deferred.is_none() {
                 // Nothing could read an evicted history back.
                 return Vec::new();
             }
-            let judged_at = Instant::now();
+            let judged_at = swept_at;
             let candidates = state.idle_trees(idle, judged_at, true);
             if candidates.is_empty() {
                 return Vec::new();

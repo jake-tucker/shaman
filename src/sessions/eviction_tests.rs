@@ -2648,3 +2648,324 @@ fn answered_operations_ring_evicts_oldest_and_retains_by_predicate() {
     assert!(!ring.contains(&(1, 20)));
     assert_eq!(ring.get(&(2, 30)), Some(&"c"));
 }
+
+/// Deleting a session removes its entries from every auxiliary per-session map
+/// and set in `SessionStoreState` (including title renames, forge pins, remote
+/// notices, resumable preparations, awaited continuations, and actors owing
+/// work).
+#[tokio::test]
+async fn delete_clears_auxiliary_per_session_maps() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_repository, writer, store) = store(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+    settle(&store, session_id, turn_id);
+
+    // Populate all six auxiliary maps/sets for `session_id`.
+    store.set_title(session_id, "Renamed session").unwrap();
+    store.pin_forge_remotes(
+        session_id,
+        vec![super::PinnedRemote {
+            repository: crate::protocol::PinnedForgeRepository {
+                host: "github.com".to_owned(),
+                repository: "org/repo".to_owned(),
+            },
+            leads_to: vec!["origin".to_owned()],
+        }],
+    );
+    {
+        let mut state = store.state.lock().unwrap();
+        state.resumable_preparations.insert(session_id);
+        state.continuations_awaited.insert(session_id);
+        state.actors_owing_work.insert(session_id);
+        store.tell_under_lock(&mut state, session_id, "Remotes moved".to_owned());
+
+        assert!(state.title_renames.contains_key(&session_id));
+        assert!(state.forge_pins.contains_key(&session_id));
+        assert!(state.remote_notices.contains_key(&session_id));
+        assert!(state.resumable_preparations.contains(&session_id));
+        assert!(state.continuations_awaited.contains(&session_id));
+        assert!(state.actors_owing_work.contains(&session_id));
+    }
+
+    store.delete(session_id).unwrap();
+
+    let state = store.state.lock().unwrap();
+    assert!(
+        !state.title_renames.contains_key(&session_id),
+        "delete must clear title_renames"
+    );
+    assert!(
+        !state.forge_pins.contains_key(&session_id),
+        "delete must clear forge_pins"
+    );
+    assert!(
+        !state.remote_notices.contains_key(&session_id),
+        "delete must clear remote_notices"
+    );
+    assert!(
+        !state.resumable_preparations.contains(&session_id),
+        "delete must clear resumable_preparations"
+    );
+    assert!(
+        !state.continuations_awaited.contains(&session_id),
+        "delete must clear continuations_awaited"
+    );
+    assert!(
+        !state.actors_owing_work.contains(&session_id),
+        "delete must clear actors_owing_work"
+    );
+    drop(state);
+    writer.shutdown().await.unwrap();
+}
+
+/// Eviction sweeps prune stale `guarded_checkout_recordings` entries once they
+/// are neither observed nor referenced by any session and have aged past
+/// `idle`, while keeping active and recently recorded checkouts intact.
+#[tokio::test]
+async fn eviction_sweep_prunes_stale_guarded_checkout_recordings() {
+    use crate::protocol::{
+        ActivityId, CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutSummary,
+        ExecutionDirectory, PendingMove, RepositoryId, SourceControlAvailability,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_repository, writer, store) = store(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+    settle(&store, session_id, turn_id);
+
+    let repo_id = RepositoryId::from_metadata("git", &workspace.path().join(".git"));
+    let make_summary = |name: &str| {
+        let root = workspace.path().join(name);
+        CheckoutSummary {
+            association: CheckoutAssociation {
+                id: CheckoutId::from_root(&repo_id, &root),
+                repository: repo_id.clone(),
+                root,
+                kind: CheckoutKind::Linked,
+                recovery_revision: None,
+                reclaim: None,
+            },
+            revision: None,
+            availability: SourceControlAvailability::Available,
+        }
+    };
+
+    let session_checkout = make_summary("wt-session");
+    let pending_move_checkout = make_summary("wt-move");
+    let observed_checkout = make_summary("wt-observed");
+    let orphan_checkout = make_summary("wt-orphan");
+
+    // Attach `session_checkout` and `pending_move_checkout` to the session, and
+    // keep a catalog subscriber open while recording `observed_checkout`.
+    {
+        let mut state = store.state.lock().unwrap();
+        let record = state.sessions.get_mut(&session_id).unwrap();
+        record.snapshot.session.checkout = Some(session_checkout.association.clone());
+        record.snapshot.session.pending_move = Some(PendingMove {
+            activity_id: ActivityId::new(),
+            destination: ExecutionDirectory {
+                path: pending_move_checkout.association.root.clone(),
+            },
+            checkout: Some(pending_move_checkout.association.id.clone()),
+        });
+    }
+    store.record_checkout(session_checkout.clone()).unwrap();
+    store
+        .record_checkout(pending_move_checkout.clone())
+        .unwrap();
+    store.record_checkout(orphan_checkout.clone()).unwrap();
+    let _catalog = store.subscribe_catalog(Default::default());
+    store.record_checkout(observed_checkout.clone()).unwrap();
+
+    // Before `idle` has elapsed, even the unreferenced orphan stays guarded so
+    // an in-flight observation cannot race with pruning.
+    let _ = store
+        .evict_idle_trees(Duration::from_secs(60), &NoActors)
+        .await;
+    {
+        let state = store.state.lock().unwrap();
+        assert!(
+            state
+                .guarded_checkout_recordings
+                .contains_key(&orphan_checkout.association.id),
+            "recently recorded orphan checkout stays guarded until idle elapses"
+        );
+    }
+
+    // Once `idle` elapses, the unreferenced orphan is pruned while all three
+    // active checkouts remain.
+    let _ = store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+    {
+        let state = store.state.lock().unwrap();
+        assert!(
+            !state
+                .guarded_checkout_recordings
+                .contains_key(&orphan_checkout.association.id),
+            "unreferenced, unobserved checkout recording is pruned after idle"
+        );
+        assert!(
+            state
+                .guarded_checkout_recordings
+                .contains_key(&session_checkout.association.id),
+            "checkout referenced by a session is retained"
+        );
+        assert!(
+            state
+                .guarded_checkout_recordings
+                .contains_key(&pending_move_checkout.association.id),
+            "checkout referenced by a pending move is retained"
+        );
+        assert!(
+            state
+                .guarded_checkout_recordings
+                .contains_key(&observed_checkout.association.id),
+            "currently observed checkout is retained"
+        );
+    }
+
+    // Pruning also runs when the store has no deferred storage (so the early
+    // `deferred.is_none()` return does not skip cleanup). Drop `_catalog` first
+    // so `record_checkout` does not mark `no_deferred_orphan` as observed.
+    drop(_catalog);
+    let no_deferred_orphan = make_summary("wt-no-deferred");
+    store.record_checkout(no_deferred_orphan.clone()).unwrap();
+    store.state.lock().unwrap().deferred = None;
+    let _ = store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+    assert!(
+        !store
+            .state
+            .lock()
+            .unwrap()
+            .guarded_checkout_recordings
+            .contains_key(&no_deferred_orphan.association.id),
+        "stale guarded checkout recordings are pruned even when deferred storage is absent"
+    );
+
+    writer.shutdown().await.unwrap();
+}
+
+/// Eviction sweeps prune buffered events in `BrokeredEventLog.kept` once a
+/// settled, unfollowed peer-owned subagent has gone idle, preserving `last_seq`
+/// monotonicity while never pruning while the subagent is still working or
+/// actively followed.
+#[tokio::test]
+async fn eviction_sweep_prunes_idle_brokered_event_buffer_while_preserving_sequence() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_repository, writer, store) = store(data_dir.path()).await;
+    let (session_id, turn_id) = working(&store, workspace.path());
+
+    // Mark the session as a peer-owned remote brokered subagent while its turn
+    // is still actively running.
+    store
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&session_id)
+        .unwrap()
+        .snapshot
+        .session
+        .remote_parent = Some(crate::protocol::RemoteParent {
+        peer_fingerprint: "peer-fp".to_owned(),
+        peer_name: "remote".to_owned(),
+        parent_session_id: SessionId::new(),
+        root_session_id: SessionId::new(),
+        delegator_name: None,
+        subagent_name: Some("worker".to_owned()),
+        ancestor_depth: 1,
+        origin_max_depth: 3,
+        origin_max_concurrent: 4,
+        forge: Box::default(),
+    });
+
+    assert!(store.tell_owning_peer(
+        session_id,
+        crate::protocol::BrokeredSubagentEvent::DelegationStarted {
+            act_id: crate::protocol::ActId::new(),
+            turn_id,
+        },
+    ));
+
+    // While the subagent holds work, an idle sweep must NOT prune `kept`.
+    let _ = store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+    let feed = store
+        .follow_brokered_events(session_id, None)
+        .expect("follow while working");
+    assert_eq!(
+        feed.snapshot.buffered_events.len(),
+        1,
+        "working peer-owned subagent keeps its buffered events across sweeps"
+    );
+    let seq_before_prune = feed.snapshot.seq;
+
+    // Settle the turn, but keep the follower subscribed: sweeps must still NOT
+    // prune `kept` while a peer is following.
+    settle(&store, session_id, turn_id);
+    let _ = store.evict_idle_trees(Duration::ZERO, &NoActors).await;
+    let feed2 = store
+        .follow_brokered_events(session_id, None)
+        .expect("second follower while first is live");
+    assert_eq!(
+        feed2.snapshot.buffered_events.len(),
+        1,
+        "followed peer-owned subagent keeps its buffered events across sweeps"
+    );
+    drop(feed);
+    drop(feed2);
+
+    // Immediately after the last follower leaves, a non-zero idle window must
+    // still preserve `kept` for reconnect catch-up.
+    let _ = store
+        .evict_idle_trees(Duration::from_secs(60), &NoActors)
+        .await;
+    let reconnected = store
+        .follow_brokered_events(session_id, None)
+        .expect("reconnect within idle grace period");
+    assert_eq!(
+        reconnected.snapshot.buffered_events.len(),
+        1,
+        "buffered events survive within the idle reconnect grace window"
+    );
+    drop(reconnected);
+
+    // Once the settled, unfollowed subagent has gone idle for `idle`, the sweep
+    // drops `kept` while keeping `last_seq` intact (even across eviction &
+    // rehydration).
+    assert_eq!(
+        store.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![session_id]
+    );
+    let _hydrated = store.hydrate(session_id).await.unwrap();
+    let after_prune = store
+        .follow_brokered_events(session_id, None)
+        .expect("follow after idle prune");
+    assert!(
+        after_prune.snapshot.buffered_events.is_empty(),
+        "idle settled unfollowed brokered event log prunes its kept buffer"
+    );
+    assert_eq!(
+        after_prune.snapshot.seq, seq_before_prune,
+        "pruning kept events preserves last_seq"
+    );
+    drop(after_prune);
+
+    // A later event stamps a strictly greater sequence number.
+    assert!(store.tell_owning_peer(
+        session_id,
+        crate::protocol::BrokeredSubagentEvent::DelegationStarted {
+            act_id: crate::protocol::ActId::new(),
+            turn_id,
+        },
+    ));
+    let after_new_event = store
+        .follow_brokered_events(session_id, Some(seq_before_prune))
+        .expect("follow after new event");
+    assert_eq!(after_new_event.snapshot.buffered_events.len(), 1);
+    assert!(after_new_event.snapshot.buffered_events[0].seq > seq_before_prune);
+    drop(after_new_event);
+
+    writer.shutdown().await.unwrap();
+}

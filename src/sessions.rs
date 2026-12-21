@@ -338,7 +338,8 @@ struct SessionStoreState {
     /// Worktree has had recorded. Observation reads without that guard, so a
     /// reading it began before the latest of them is dropped rather than
     /// written over what the guarded one recorded.
-    guarded_checkout_recordings: HashMap<crate::protocol::CheckoutId, u64>,
+    guarded_checkout_recordings:
+        HashMap<crate::protocol::CheckoutId, checkouts::GuardedCheckoutRecording>,
     deferred: Option<DeferredSessions>,
     /// How many acts upon each Session are under way, which keep its tree in
     /// memory (see [`hydration::InUse`]).
@@ -1817,6 +1818,12 @@ impl SessionStore {
             state.agent_moves.remove(doomed_id);
             state.posture_generations.remove(doomed_id);
             state.running_postures.remove(doomed_id);
+            state.title_renames.remove(doomed_id);
+            state.forge_pins.remove(doomed_id);
+            state.remote_notices.remove(doomed_id);
+            state.resumable_preparations.remove(doomed_id);
+            state.continuations_awaited.remove(doomed_id);
+            state.actors_owing_work.remove(doomed_id);
             state.unreadable_sessions.remove(doomed_id);
             if let Some(deferred) = &mut state.deferred {
                 deferred.sessions.remove(doomed_id);

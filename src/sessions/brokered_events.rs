@@ -13,7 +13,10 @@
 //! stamped before; nothing of the stream is stored, and a Peer reconciles
 //! what a restart cut short by the Turns it was told of.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use tokio::sync::broadcast;
 
@@ -31,9 +34,11 @@ use super::{LazyBroadcast, SessionStore, SessionStoreState};
 pub(super) const KEPT_EVENTS: usize = 64;
 
 /// One remote brokered Subagent's stream: the sequence number it stamped
-/// last, what it keeps of what it told, and its followers.
+/// last, what it keeps of what it told, its last activity time, and its
+/// followers.
 pub(super) struct BrokeredEventLog {
     last_seq: u64,
+    last_activity: Instant,
     kept: VecDeque<SequencedBrokeredEvent>,
     followers: LazyBroadcast<SequencedBrokeredEvent>,
 }
@@ -44,12 +49,14 @@ impl BrokeredEventLog {
             // Microseconds of this process's clock, so a stream begun after
             // a restart stamps later numbers than any before it.
             last_seq: SessionTimestamp::now().0.saturating_mul(1_000),
+            last_activity: Instant::now(),
             kept: VecDeque::new(),
             followers: LazyBroadcast::default(),
         }
     }
 
     fn subscribe(&mut self) -> broadcast::Receiver<SequencedBrokeredEvent> {
+        self.last_activity = Instant::now();
         self.followers.subscribe()
     }
 
@@ -57,7 +64,28 @@ impl BrokeredEventLog {
         self.followers.drop_if_unsubscribed();
     }
 
+    pub(super) fn note_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+    }
+
+    /// Drops unsubscribed follower channels and, once no follower is attached
+    /// and the stream has been idle for `idle`, frees the catch-up buffer while
+    /// keeping `last_seq` intact for future monotonic sequence numbers.
+    pub(super) fn prune_kept_if_idle(&mut self, idle: Duration, now: Instant) {
+        self.followers.drop_if_unsubscribed();
+        if self.followers.has_subscribers() {
+            // Refresh while followed so a disconnecting peer still gets a full
+            // `idle` reconnect window before its catch-up buffer drops.
+            self.last_activity = now;
+            return;
+        }
+        if !self.kept.is_empty() && now.saturating_duration_since(self.last_activity) >= idle {
+            self.kept = VecDeque::new();
+        }
+    }
+
     fn stamp(&mut self, event: BrokeredSubagentEvent) -> SequencedBrokeredEvent {
+        self.last_activity = Instant::now();
         self.last_seq = self.last_seq.saturating_add(1);
         SequencedBrokeredEvent {
             seq: self.last_seq,
