@@ -396,7 +396,7 @@ impl IdentityKey {
     /// active identity or local trust.
     #[cfg(test)]
     pub(crate) async fn make_replacement(&self) -> Result<Replacement> {
-        self.make_replacement_with(None, None).await
+        self.make_replacement_with(None, None, false).await
     }
 
     /// Prepares and verifies a replacement PQ identity using optional explicit
@@ -406,9 +406,10 @@ impl IdentityKey {
         &self,
         strategy: Option<StrategyControl>,
         software_store: Option<SoftwareStoreControl>,
+        recovering: bool,
     ) -> Result<Replacement> {
         self.off_workers("make a replacement server identity key", move |kept| {
-            kept.make_replacement_with(strategy, software_store)
+            kept.make_replacement_with(strategy, software_store, recovering)
         })
         .await?
     }
@@ -788,6 +789,7 @@ impl KeptKey {
         &self,
         strategy: Option<StrategyControl>,
         software_store: Option<SoftwareStoreControl>,
+        recovering: bool,
     ) -> Result<Replacement> {
         let mut controls = self.keeping.controls();
         if strategy.is_some() {
@@ -796,7 +798,10 @@ impl KeptKey {
         if software_store.is_some() {
             controls.software_store = software_store;
         }
-        let require_hardware = controls.strategy != Some(StrategyControl::Software)
+        // Recovery may use existing warned consent for the selected tier,
+        // but ordinary rotation must not downgrade a working identity.
+        let require_hardware = !recovering
+            && controls.strategy != Some(StrategyControl::Software)
             && self.keeping.selection.warns_of_software();
         let selected = self.select_target(controls, require_hardware)?;
         let prepared = self

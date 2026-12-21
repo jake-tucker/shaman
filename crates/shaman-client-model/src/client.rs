@@ -235,8 +235,8 @@ pub struct ClientModel {
     /// Whether this machine's own Server has been onboarded, as its health and
     /// lifecycle stream last reported.
     local_onboarded: Option<bool>,
-    /// How this machine's own Server's identity key stands, as its lifecycle
-    /// stream last said.
+    /// The last decisive reading survives temporary custody failures.
+    last_identity: Option<EstablishedIdentity>,
     replacement_review: Option<[u8; 32]>,
     replacement_request: Option<u64>,
     replacement_sequence: u64,
@@ -362,6 +362,7 @@ impl ClientModel {
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
+            last_identity: None,
             replacement_review: None,
             replacement_request: None,
             replacement_sequence: 0,
@@ -1630,23 +1631,38 @@ impl ClientModel {
             .filter(|id| Some(*id) == self.identity_standing.as_ref().and_then(|s| s.review))
     }
 
+    /// A failed read is not evidence of replacement. Compare the next decisive
+    /// reading with the last known identity, even across a run of failed reads.
+    pub fn identity_changed(&self, next: &shaman_protocol::IdentityStanding) -> bool {
+        use shaman_protocol::LocalIdentityRecordState as Record;
+        match (&self.last_identity, &next.record) {
+            (Some(_), Some(Record::Absent)) => true,
+            (Some(EstablishedIdentity::Lost), Some(Record::Present { .. })) => true,
+            (Some(EstablishedIdentity::Known(old)), Some(record)) => {
+                record.fingerprint().is_some_and(|fp| fp != old)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn hear_identity_standing(&mut self, standing: shaman_protocol::IdentityStanding) {
-        if self.identity_standing.as_ref().is_some_and(|old| {
-            !matches!(
-                old.record,
-                None | Some(shaman_protocol::LocalIdentityRecordState::Absent)
-            ) && old.record != standing.record
-        }) {
-            let access = &mut self.access_reading;
-            access.entries.reset();
-            access.entries.notice = "Identity changed. Start a fresh login.".into();
-            access.editor.close();
-            access.offers = Default::default();
-            access.invite = Default::default();
-            access.interactive_busy = false;
+        use shaman_protocol::LocalIdentityRecordState as Record;
+        let changed = self.identity_changed(&standing);
+        if changed {
+            self.access_reading.clear_on_identity_change();
             self.reset_login_recovery();
         }
-        if self.replacement_review != standing.review {
+        match &standing.record {
+            Some(Record::Absent) => self.last_identity = None,
+            Some(Record::Unusable {
+                fingerprint: None, ..
+            }) => self.last_identity = Some(EstablishedIdentity::Lost),
+            Some(record) if let Some(fp) = record.fingerprint() => {
+                self.last_identity = Some(EstablishedIdentity::Known(fp.into()))
+            }
+            _ => {}
+        }
+        if changed || self.replacement_review != standing.review {
             self.replacement_review = None;
             self.replacement_request = None;
         }
@@ -2155,4 +2171,10 @@ impl ClientModel {
                 .any(|remote| Some(remote.name.as_str()) == origin.remote_name()),
         })
     }
+}
+
+#[derive(Clone, Debug)]
+enum EstablishedIdentity {
+    Known(String),
+    Lost,
 }

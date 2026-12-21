@@ -6550,6 +6550,90 @@ async fn descriptor_replacement_never_exposes_a_partial_publication() {
 }
 
 #[tokio::test]
+async fn reviewed_identity_recovery_preserves_an_ordinary_session_and_pinned_settings() {
+    let state = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let docs = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let channel = "reviewed-recovery";
+    let config = ServerConfig::new(state.path(), channel)
+        .unwrap()
+        .with_data_dir(data.path())
+        .with_config_dir(docs.path());
+    let document = docs.path().join("shaman.jsonc");
+    let preferences = r#"{"serving":{"enabled":false,"port":8276}}"#;
+    std::fs::write(&document, preferences).unwrap();
+    std::fs::create_dir_all(config.data_dir()).unwrap();
+    std::fs::write(config.data_dir().join("server-identity.json"), b"{damaged").unwrap();
+    let server = server::spawn_with_provider(
+        config,
+        std::sync::Arc::new(failing_provider_support::FailingProviderRuntime),
+    )
+    .await
+    .unwrap();
+    let preferences = std::fs::read_to_string(&document).unwrap();
+    let mut client =
+        ManagedClient::connect(ManagedClientConfig::new(state.path(), channel).unwrap())
+            .await
+            .unwrap();
+    let review = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let ManagedEvent::IdentityStanding(standing) = client.next().await.unwrap() {
+                assert!(
+                    matches!(
+                        standing.record,
+                        Some(shaman::protocol::LocalIdentityRecordState::Unusable { .. })
+                    ),
+                    "observed {standing:?}"
+                );
+                break standing.review.expect("review of confirmed damage");
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let created = client
+        .create_session(CreateSessionRequest {
+            linked_issues: vec![],
+            linked_pull_requests: vec![],
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Keep this session".into(),
+                references: vec![],
+                skill_invocations: vec![],
+                attachments: vec![],
+            },
+            approval_posture: None,
+        })
+        .await
+        .unwrap();
+    let answer = client
+        .administration()
+        .rotate_identity_with(shaman::protocol::IdentityRotateRequest {
+            review: Some(review),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        answer.status.record,
+        Some(shaman::protocol::LocalIdentityRecordState::Present { .. })
+    ));
+    let reopened = client.read_session(created.session.id).await.unwrap();
+    assert_eq!(reopened.session.id, created.session.id);
+    assert_eq!(std::fs::read_to_string(document).unwrap(), preferences);
+    assert!(server.serving_address().is_none());
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn managed_client_connects_without_periodic_domain_events() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let server = server::spawn(

@@ -89,8 +89,7 @@ pub enum NoticeKind {
     UpdateRolledBack,
 }
 
-/// What an identity Notice says, and what its reader does about it at
-/// `/serve`, apart, for each Client to point there in its own way.
+/// Shared summary and action for each client's identity controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IdentityNoticeWords {
     pub summary: &'static str,
@@ -137,10 +136,7 @@ pub enum NoticeIdentity {
 }
 
 impl NoticeIdentity {
-    /// What a Notice of this condition says and what its reader does about
-    /// it at `/serve`, where it is one of the Server's identity key: each
-    /// points there, where its reader acts on fallback, replacement or
-    /// recovery.
+    /// The terminal points to /serve and desktop opens remote access settings.
     pub fn identity_words(&self) -> Option<IdentityNoticeWords> {
         let (summary, act) = match self {
             Self::IdentityStartupBlocked(_) => (IDENTITY_STARTUP_BLOCKED, "resolve"),
@@ -431,8 +427,7 @@ impl ModelNotices {
     }
 
     /// Raises the identity Notice of `kind` as `raised` names it, or
-    /// withdraws any of that kind where nothing is. The desktop app shows
-    /// it as said here, pointing at `/serve` in `shaman`.
+    /// withdraws any of that kind where nothing is. Each client provides its own action.
     fn stand(&mut self, kind: NoticeKind, raised: Option<(NoticeIdentity, NoticeSeverity)>) {
         let Some((identity, severity, words)) = raised.and_then(|(identity, severity)| {
             let words = identity.identity_words()?;
@@ -442,10 +437,7 @@ impl ModelNotices {
             return;
         };
         self.raise(ModelNotice {
-            text: format!(
-                "{} — run `shaman` and open /serve to {}.",
-                words.summary, words.act
-            ),
+            text: format!("{}.", words.summary),
             kind,
             identity,
             severity,

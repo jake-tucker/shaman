@@ -64,7 +64,7 @@ fn ago(minutes: u64) -> Option<SessionTimestamp> {
 
 /// A desk that works here, connected, and a phone that only reads, which went a
 /// while ago and is too old to be let in.
-fn two_peers() -> Vec<Peer> {
+pub(super) fn two_peers() -> Vec<Peer> {
     vec![
         Peer {
             connected: true,
@@ -97,7 +97,7 @@ fn application(serving: bool, peers: Vec<Peer>) -> Application {
     application
 }
 
-fn opened(serving: bool, peers: Vec<Peer>) -> Application {
+pub(super) fn opened(serving: bool, peers: Vec<Peer>) -> Application {
     let mut application = application(serving, peers);
     type_terminal_text(&mut application, "/serve");
     assert_eq!(

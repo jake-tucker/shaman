@@ -5853,13 +5853,11 @@ impl Application {
     pub fn handle_event(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
         if let ApplicationEvent::Managed(ManagedEvent::IdentityStanding(next)) = &event
             && let Some(old) = self.state.model.identity_standing()
-            && old.record != next.record
         {
-            self.state.identity_modal.invalidate();
-            if !matches!(
-                old.record,
-                None | Some(crate::protocol::LocalIdentityRecordState::Absent)
-            ) {
+            if old.record != next.record || old.review != next.review {
+                self.state.identity_modal.invalidate();
+            }
+            if self.state.model.identity_changed(next) {
                 self.state.serve_overlay.invalidate_identity();
                 self.state.connect_overlay.close();
                 self.state.receive_offers(Default::default());

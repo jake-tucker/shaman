@@ -874,6 +874,11 @@ impl Window {
         let before_origins = self.catalog_origins();
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
         let identity_told = matches!(event, ManagedEvent::IdentityStanding(_));
+        if let ManagedEvent::IdentityStanding(next) = &event
+            && self.model.identity_changed(next)
+        {
+            self.settings.clear_identity_confirmations();
+        }
         let peers_told = matches!(event, ManagedEvent::Peers(_));
         let pairings_told = peers_told || matches!(event, ManagedEvent::Remotes(_));
         let machine = pairings_told.then(|| self.focused_machine(tx)).flatten();

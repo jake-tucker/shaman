@@ -1794,3 +1794,14 @@ fn renewal_keeps_the_account_and_standing_login_visible_and_remotes_disarm_remov
     );
     assert!(prose(&application).contains("desk may lose connectivity"));
 }
+
+pub(super) fn login_for_identity_test() -> Application {
+    let mut app = open_on(vec![relay(COMPANY)]);
+    let request = beginning(press(&mut app, KeyCode::Enter), COMPANY);
+    begun(&mut app, request, pending());
+    app
+}
+
+pub(super) fn relay_for_identity_test() -> Application {
+    open_on(vec![relay(COMPANY)])
+}

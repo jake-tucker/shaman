@@ -57,6 +57,7 @@ pub(crate) enum NoticeAction {
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
     Login(String),
+    Identity,
     /// Reveals the log the Notice points at, an apply helper's, in the platform's file manager.
     ShowNoticeLog(std::path::PathBuf),
     /// Opens the "Restart server" confirmation dialog (offered on the
@@ -78,6 +79,7 @@ pub(crate) enum NoticeAction {
 impl NoticeAction {
     fn label(&self) -> &'static str {
         match self {
+            NoticeAction::Identity => "Remote access",
             NoticeAction::Login(_) => "Log in",
             NoticeAction::ShowLog | NoticeAction::ShowNoticeLog(_) => "Show log",
             NoticeAction::RestartServer => crate::restart::TITLE,
@@ -193,17 +195,16 @@ impl NoticeStrip {
         });
         for notice in active_model {
             // A Notice pointing at a log of its own, a rollback's, offers it.
-            // The detail of the diagnostics, and of the identity key that
-            // stopped Serving or was refused, is in the Log; nothing is of a
-            // software-backed key hardware could keep instead.
+            // Identity notices lead to local management even when viewing a remote.
             let action = match (&notice.log, &notice.kind) {
                 (Some(log), _) => Some(NoticeAction::ShowNoticeLog(log.clone())),
                 (
                     None,
-                    NoticeKind::SettingsDiagnostics
-                    | NoticeKind::IdentityStartupBlocked
-                    | NoticeKind::IdentityRuntimeFailed,
-                ) if has_log => Some(NoticeAction::ShowLog),
+                    NoticeKind::IdentityStartupBlocked
+                    | NoticeKind::IdentityRuntimeFailed
+                    | NoticeKind::IdentitySoftwareKeyHardwareAvailable,
+                ) => Some(NoticeAction::Identity),
+                (None, NoticeKind::SettingsDiagnostics) if has_log => Some(NoticeAction::ShowLog),
                 (None, _) => None,
             };
             self.raise(StripNotice {
@@ -286,6 +287,24 @@ impl Window {
             return;
         };
         match action {
+            NoticeAction::Identity => {
+                if self.settings.is_open() {
+                    self.show_settings_group(
+                        shaman_protocol::settings::SettingGroup::RemoteAccess,
+                        true,
+                        tx,
+                    );
+                } else if !self.run_command(
+                    shaman_client_model::commands::SemanticCommandId::RemoteAccessOpen,
+                    tx,
+                ) {
+                    return;
+                }
+                tx.scroll_into_view_in(
+                    crate::settings::SETTINGS_LIST_KEY,
+                    crate::settings::identity::SECTION_KEY,
+                );
+            }
             NoticeAction::Login(address) => self.recover_at_relay(tx, &address),
             NoticeAction::ShowLog => self.reveal_server_log(tx),
             NoticeAction::ShowNoticeLog(log) => self.services.files.reveal(tx, &log),
@@ -774,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn an_identity_key_the_hardware_refused_points_at_serve_in_shaman_and_offers_the_log() {
+    fn a_permanent_failure_opens_local_remote_access() {
         let Opened {
             mut rt, recorded, ..
         } = Opening::new().open();
@@ -788,15 +807,19 @@ mod tests {
         );
         assert_eq!(
             text_of(&rt, "notice-strip-text"),
-            "This server's hardware identity key can no longer sign — run shaman and open /serve \
-             to recover."
+            "This server's hardware identity key can no longer sign."
         );
         assert_eq!(
             element(&rt, "notice-strip-action").label.as_deref(),
-            Some("Show log")
+            Some("Remote access")
         );
         press(&mut rt, "notice-strip-action");
-        assert!(recorded.revealed.borrow()[0].ends_with("server.log"));
+        assert!(recorded.revealed.borrow().is_empty());
+        assert!(rt.state.settings.is_open());
+        assert_eq!(
+            rt.state.settings.group,
+            shaman_protocol::settings::SettingGroup::RemoteAccess
+        );
 
         // Started again with a new identity, the Server says so, and it goes.
         land(
@@ -810,8 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn serving_blocked_at_startup_for_want_of_hardware_points_at_serve_in_shaman_and_offers_the_log()
-     {
+    fn blocked_serving_opens_local_remote_access() {
         let Opened {
             mut rt, recorded, ..
         } = Opening::new().open();
@@ -827,12 +849,17 @@ mod tests {
         land(&mut rt, server(ManagedEvent::IdentityStanding(blocked)));
         assert_eq!(
             text_of(&rt, "notice-strip-text"),
-            "Serving could not start because hardware identity is unavailable — run shaman and \
-             open /serve to resolve."
+            "Serving could not start because hardware identity is unavailable."
         );
         press(&mut rt, "notice-strip-action");
-        assert!(recorded.revealed.borrow()[0].ends_with("server.log"));
+        assert!(recorded.revealed.borrow().is_empty());
+        assert!(rt.state.settings.is_open());
+        assert_eq!(
+            rt.state.settings.group,
+            shaman_protocol::settings::SettingGroup::RemoteAccess
+        );
 
+        key(&mut rt, Key::Escape);
         // Closing it keeps nothing at the Server: it is of this run alone.
         let _ = asked(&mut replies);
         press(&mut rt, "notice-strip-close");
@@ -870,13 +897,18 @@ mod tests {
         );
         assert_eq!(
             text_of(&rt, "notice-strip-text"),
-            "This server's identity key is software-backed, and hardware security is available — \
-             run shaman and open /serve to move to hardware."
+            "This server's identity key is software-backed, and hardware security is available."
         );
-        assert!(
-            find(&rt, "notice-strip-action").is_none(),
-            "nothing of it is in the log"
+        assert_eq!(
+            element(&rt, "notice-strip-action").label.as_deref(),
+            Some("Remote access")
         );
+        press(&mut rt, "notice-strip-action");
+        assert_eq!(
+            rt.state.settings.group,
+            shaman_protocol::settings::SettingGroup::RemoteAccess
+        );
+        key(&mut rt, Key::Escape);
         let _ = asked(&mut replies);
         press(&mut rt, "notice-strip-close");
         assert!(find(&rt, "notice-strip-text").is_none());
