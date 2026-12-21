@@ -83,6 +83,15 @@ impl ClientModel {
         {
             return Applied::default();
         }
+        match event {
+            ManagedEvent::PairBack(offers) => self.observe_review_offers(offers),
+            ManagedEvent::OwnFingerprint(pin)
+                if self.remotes().own_fingerprint() != Some(pin.as_str()) =>
+            {
+                self.invalidate_review()
+            }
+            _ => {}
+        }
         if self.access_reading.hear(event) {
             self.identity_step = Default::default();
             self.close_invite();

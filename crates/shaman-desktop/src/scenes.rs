@@ -8887,11 +8887,13 @@ fn invite_verification(w: &mut Window, result: InvitePose) {
     use shaman_client_model::invite::{ReviewLease, VerificationAnswer, Verified};
     struct Scene;
     impl ReviewLease for Scene {}
-    working(w, Platform::Windows);
+    working(w, w.platform);
+    fixtures::remotes(w, vec![]);
     w.model.review_raw(&crate::invite::example());
     w.present_invite();
-    let ask = w.model.verify_draft().unwrap();
-    if !matches!(result, InvitePose::Checking) {
+    if matches!(result, InvitePose::Checking) {
+        w.model.verify_draft().unwrap();
+    } else {
         let replacement = matches!(result, InvitePose::Replacement);
         let mut previous = vec![];
         let mut grant = shaman_protocol::PeerGrantPreset::Operate.grant();
@@ -8901,6 +8903,10 @@ fn invite_verification(w: &mut Window, result: InvitePose) {
             previous.push(old);
             grant = shaman_protocol::PeerGrant::new([], shaman_protocol::PostureCeiling::Ask);
         }
+        if replacement {
+            fixtures::remotes(w, previous.clone());
+        }
+        let ask = w.model.verify_draft().unwrap();
         let answer = if !matches!(result, InvitePose::Refused) {
             Ok(Verified {
                 review: shaman_protocol::InviteVerification {

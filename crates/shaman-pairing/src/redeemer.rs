@@ -193,6 +193,7 @@ impl Drop for Withdrawing<'_> {
 /// thin Client — sets them as it needs and a test injects milliseconds.
 #[derive(Clone, Copy, Debug)]
 pub struct RedeemerTimings {
+    pub invite_review_ttl: tokio::time::Duration,
     /// How long a connection to a Serving Server may take to finish its TLS
     /// handshake, and then to begin HTTP/2, before it is dropped; and how
     /// long a Remote is given to first tell which Relays it Serves through.
@@ -220,6 +221,9 @@ pub struct RedeemerTimings {
 impl Default for RedeemerTimings {
     fn default() -> Self {
         Self {
+            invite_review_ttl: tokio::time::Duration::from_secs(
+                shaman_protocol::INVITE_REVIEW_SECONDS,
+            ),
             handshake_timeout: tokio::time::Duration::from_secs(10),
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
@@ -4127,6 +4131,7 @@ impl Redeemer {
         if epoch != current || previous != records || offers != now_offers {
             return Err(Self::changed_remote());
         }
+        let expires = tokio::time::Instant::now() + self.timings.invite_review_ttl;
         let reference = Uuid::new_v4();
         let verified = shaman_protocol::InviteVerification {
             reference,
@@ -4149,17 +4154,13 @@ impl Redeemer {
                     request,
                     verified: verified.clone(),
                     offers,
-                    expires: tokio::time::Instant::now()
-                        + std::time::Duration::from_secs(shaman_protocol::INVITE_REVIEW_SECONDS),
+                    expires,
                 },
             );
         }
         let weak = Arc::downgrade(&self.reviews);
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(
-                shaman_protocol::INVITE_REVIEW_SECONDS,
-            ))
-            .await;
+            tokio::time::sleep_until(expires).await;
             if let Some(reviews) = weak.upgrade() {
                 reviews.lock().unwrap().remove(&reference);
             }
@@ -8570,6 +8571,92 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn invite_verification_refuses_expiry_and_changes_to_records_offers_and_grants() {
+        use crate::invite_v2::{InviteV2, encode_invite_v2_with_policy};
+        let data = tempfile::tempdir().unwrap();
+        let server = IdentityMaterial::fresh();
+        let mut desk = redeemer(&data);
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = changed.clone();
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = commits.clone();
+        let way = answering_at(&server, move |request| {
+            let flag = flag.clone();
+            let counter = counter.clone();
+            async move {
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if asked["phase"] != "prepare" {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let preset = if flag.load(Ordering::Relaxed) {
+                    PeerGrantPreset::Observe
+                } else {
+                    PeerGrantPreset::Operate
+                };
+                let mut answer = serde_json::to_value(StatedGrant::from(preset.grant())).unwrap();
+                answer["protocol_version"] = crate::protocol::PROTOCOL_VERSION.into();
+                answer["hostname"] = "studio".into();
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(answer.to_string())))
+                    .unwrap()
+            }
+        })
+        .await;
+        let pin = server.fingerprint();
+        let text = encode_invite_v2_with_policy(
+            &InviteV2 {
+                serving_pin: pin,
+                hostname: "studio".into(),
+                token: crate::new_token(),
+                ways: vec![way],
+            },
+            DirectAddressPolicy::ALLOWING_LOOPBACK,
+        )
+        .unwrap();
+        let prepare = PrepareInviteRequest {
+            invite: text,
+            ways: vec![],
+        };
+        let (mut confirm, _) = replacing_as("studio");
+        confirm.invite = prepare.invite.clone();
+        desk.timings.invite_review_ttl = tokio::time::Duration::from_millis(5);
+        let verify = |desk: &Redeemer| {
+            let prepare = prepare.clone();
+            let desk = desk.clone();
+            async move {
+                desk.verify_invite(prepare)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}", e.message))
+                    .reference
+            }
+        };
+        let expired = verify(&desk).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        assert!(desk.redeem_review(expired, confirm.clone()).await.is_err());
+        desk.timings.invite_review_ttl = tokio::time::Duration::from_secs(10);
+        let grant = verify(&desk).await;
+        changed.store(true, Ordering::Relaxed);
+        assert!(desk.redeem_review(grant, confirm.clone()).await.is_err());
+        let record = verify(&desk).await;
+        desk.remotes.write().unwrap().push(stored("another", pin));
+        assert!(desk.redeem_review(record, confirm.clone()).await.is_err());
+        let offer = verify(&desk).await;
+        desk.remotes.write().unwrap()[0].offer = Some(StoredMadeOffer {
+            id: Uuid::new_v4(),
+            made_at: SessionTimestamp::now(),
+            withdrawn: false,
+            grant: None,
+            network_sharing: None,
+            reviewed: false,
+        });
+        assert!(desk.redeem_review(offer, confirm).await.is_err());
+        assert_eq!(commits.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

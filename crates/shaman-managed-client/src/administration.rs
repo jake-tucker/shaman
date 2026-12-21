@@ -379,12 +379,9 @@ impl Administration {
         .await
     }
     pub async fn prepare_invite(&self, request: PrepareInviteRequest) -> Result<PreparedInvite> {
-        self.post(
-            &["pairing", "invites", "prepare"],
-            &request,
-            "Invite preparation command",
-        )
-        .await
+        let review = self.verify_invite(request).await?;
+        self.release_invite(review.reference).await?;
+        Ok(review.terms)
     }
 
     pub async fn redeem_review(
@@ -394,7 +391,7 @@ impl Administration {
     ) -> Result<Remote> {
         self.post(
             &["pairing", "invites", "confirm"],
-            &(reference, request),
+            &shaman_protocol::ConfirmInviteReview { reference, request },
             "Confirm invite review",
         )
         .await

@@ -2954,6 +2954,22 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
 }
 
 #[test]
+fn verified_invite_copies_the_full_fingerprint_and_forgets_terms_on_reconnect() {
+    let mut app = configure_remote_draft();
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('y')),
+        ApplicationTransition::CopyToClipboard("fingerprint".to_string().into())
+    );
+    app.handle_event(ApplicationEvent::Managed(ManagedEvent::Connecting))
+        .unwrap();
+    assert!(
+        !rendered_application_rows_at(&app, 100, 30)
+            .join(" ")
+            .contains("Network read: allowed")
+    );
+}
+#[test]
 fn tui_prepare_before_commit_reviews_sharing_and_cancel_preserves_invite() {
     let mut application = configure_remote_draft();
     let review = rendered_application_rows_at(&application, 100, 30)

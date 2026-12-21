@@ -503,6 +503,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::PeersOpen
         | Id::ConnectOpen
         | Id::PairOpen
+        | Id::ConnectReviewBack
         | Id::ConnectConfirm
         | Id::ConnectFocusNext
         | Id::ConnectPrevious

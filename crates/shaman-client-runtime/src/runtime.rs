@@ -46,6 +46,7 @@ use crate::{
 /// How long the runtime's own timers run, which a test sets to milliseconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeTimings {
+    pub invite_review_ttl: Duration,
     /// How long an Origin's loss is held back before showing subdued
     /// `"Reconnecting"` for Remotes (or presenting Local loss) (default 1 s).
     pub reconnect_grace: Duration,
@@ -60,6 +61,7 @@ pub struct RuntimeTimings {
 impl Default for RuntimeTimings {
     fn default() -> Self {
         Self {
+            invite_review_ttl: Duration::from_secs(shaman_protocol::INVITE_REVIEW_SECONDS),
             reconnect_grace: shaman_protocol::DEFAULT_RECONNECTING_AFTER,
             unreachable_after: shaman_protocol::DEFAULT_UNREACHABLE_AFTER,
             tick: Duration::from_millis(32),
@@ -1595,6 +1597,7 @@ impl<C: Client> Runtime<C> {
                 });
             }
             RuntimeRequest::VerifyInvite(ask) => {
+                let ttl = self.timings.invite_review_ttl;
                 let commands = self.managed.attached_administration(self.server_run);
                 let arrivals = self.arrivals.clone();
                 tokio::spawn(async move {
@@ -1622,9 +1625,10 @@ impl<C: Client> Runtime<C> {
                     let _ = send(Answer::Prepared(id, Box::new(result)));
                     if let Some(reference) = reference {
                         tokio::select! {
-                        _=rx=>{let _=commands.release_invite(reference).await;}
-                        _=tokio::time::sleep(std::time::Duration::from_secs(shaman_protocol::INVITE_REVIEW_SECONDS))=>{let _=send(Answer::Expired(id));}
+                            _ = rx => {},
+                            _ = tokio::time::sleep(ttl) => {let _ = send(Answer::Expired(id));}
                         }
+                        let _ = commands.release_invite(reference).await;
                     }
                 });
             }

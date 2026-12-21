@@ -215,6 +215,7 @@ fn summarize(
 
 fn fast_timings(policy: DirectAddressPolicy) -> RedeemerTimings {
     RedeemerTimings {
+        invite_review_ttl: RedeemerTimings::default().invite_review_ttl,
         handshake_timeout: Duration::from_secs(2),
         direct_head_start: Duration::from_millis(20),
         direct_retry_interval: Duration::from_secs(60),

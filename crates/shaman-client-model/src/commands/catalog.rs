@@ -2753,6 +2753,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ConnectReviewBack,
+        over_issues: OverIssues::Leaves,
+        title: "Back to invite",
+        reach: SemanticReach::Client,
+        description: "Leave verification and edit the invite before trying again",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectConfirm,
         over_issues: OverIssues::Leaves,
         title: "Confirm connect step",

@@ -2689,15 +2689,25 @@ impl TuiState {
         }
     }
     fn apply_managed_event(&mut self, event: ManagedEvent, applied: &Applied) {
-        if self.model.verification_open()
-            && self.model.verified_invite().is_none()
-            && self
-                .connect_overlay
-                .details()
-                .is_some_and(|draft| draft.prepared.is_some())
-        {
-            self.connect_overlay
-                .expire_review("This pairing changed. Verify the machine again.".into());
+        if matches!(
+            event,
+            ManagedEvent::Connecting
+                | ManagedEvent::Connected(_)
+                | ManagedEvent::Recovering(_)
+                | ManagedEvent::ServerShutdown(_)
+                | ManagedEvent::Fatal(_)
+        ) {
+            if self.connect_overlay.details().is_some()
+                || self.connect_overlay.preparing().is_some()
+            {
+                self.connect_overlay.close()
+            }
+        } else if let Some(error) = self.model.verification_error() {
+            if let Some((request, _)) = self.connect_overlay.preparing() {
+                self.connect_overlay.fail_prepare(request, error.into())
+            } else {
+                self.connect_overlay.expire_review(error.into())
+            }
         }
         // Every change the session-catalog stream reports leaves the Sidebar
         // asking the server for its listing again. What the change says is
@@ -12593,7 +12603,7 @@ impl Application {
                 self.state.connect_overlay.page_by(1);
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ConnectClose => {
+            SemanticCommandId::ConnectReviewBack | SemanticCommandId::ConnectClose => {
                 self.state.model.remote_editor().close();
                 self.state.model.hide_relay_login();
                 if let Some(live_owner) = self.state.connect_overlay.leave_interactive() {
@@ -12799,6 +12809,13 @@ impl Application {
                 let text =
                     if let Some(Review::Ready { preview, .. }) = self.state.model.invite_review() {
                         Some(preview.fingerprint.clone())
+                    } else if let Some(prepared) = self
+                        .state
+                        .connect_overlay
+                        .details()
+                        .and_then(|d| d.prepared)
+                    {
+                        Some(prepared.fingerprint.clone())
                     } else if self.state.connect_remote_details_open {
                         match self.state.connect_overlay.selected_row() {
                             Some(super::pair_back::PickerRow::Remote(remote)) => {

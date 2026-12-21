@@ -254,6 +254,7 @@ impl std::fmt::Debug for SharedWakeClock {
 /// observe periodic behavior without waiting out production-scale delays.
 #[derive(Clone, Debug)]
 pub struct ServerTimings {
+    pub invite_review_ttl: Duration,
     pub sse_keepalive_interval: Duration,
     /// Interval between local loopback connectivity SSE delivery heartbeats
     /// (`GET /v1/pairing/connectivity/events`, `#1280`). Confirms stream
@@ -760,6 +761,7 @@ impl Default for ServerTimings {
             remote_silence_limit: Duration::from_secs(30),
             remote_follow_limits: RemoteFollowLimits::default(),
             remote_requests_at_once: crate::pairing::AWAITED_AT_ONCE,
+            invite_review_ttl: redeemer.invite_review_ttl,
             serving_handshake_timeout: redeemer.handshake_timeout,
             direct_head_start: redeemer.direct_head_start,
             direct_retry_interval: redeemer.direct_retry_interval,
@@ -2605,6 +2607,7 @@ async fn started(
                 timings.pairing_protocol,
                 identity,
                 crate::pairing::RedeemerTimings {
+                    invite_review_ttl: timings.invite_review_ttl,
                     handshake_timeout: timings.serving_handshake_timeout,
                     direct_head_start: timings.direct_head_start,
                     direct_retry_interval: timings.direct_retry_interval,
@@ -4478,26 +4481,6 @@ async fn preview_invite(State(state): State<AppState>, request: Request) -> Resp
     }
 }
 
-async fn prepare_invite(State(state): State<AppState>, request: Request) -> Response {
-    state
-        .invite_requests
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let request = match decode_session_command::<crate::protocol::PrepareInviteRequest>(
-        &state,
-        request,
-        "Invite preparation",
-    )
-    .await
-    {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    match state.serving.redeemer().prepare_invite(request).await {
-        Ok(prepared) => Json(prepared).into_response(),
-        Err(error) => own_pairing_error_response(&state, error),
-    }
-}
-
 async fn verify_invite(State(state): State<AppState>, request: Request) -> Response {
     state
         .invite_requests
@@ -4523,20 +4506,25 @@ async fn release_invite(State(state): State<AppState>, request: Request) -> Resp
             Ok(v) => v,
             Err(e) => return e,
         };
-    Json(state.serving.redeemer().release_invite(reference)).into_response()
+    let released = state.serving.redeemer().release_invite(reference);
+    state
+        .invite_requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Json(released).into_response()
 }
 
 async fn redeem_review(State(state): State<AppState>, request: Request) -> Response {
-    let (reference, request) = match decode_session_command::<(Uuid, RedeemInviteRequest)>(
-        &state,
-        request,
-        "Confirm invite review",
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
+    let crate::protocol::ConfirmInviteReview { reference, request } =
+        match decode_session_command::<crate::protocol::ConfirmInviteReview>(
+            &state,
+            request,
+            "Confirm invite review",
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
     match state
         .serving
         .redeemer()
@@ -5367,7 +5355,6 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/pairing/invites", issue_invite)
         .delete("/v1/pairing/invites/{serial}", end_invite)
         .post("/v1/pairing/invites/preview", preview_invite)
-        .post("/v1/pairing/invites/prepare", prepare_invite)
         .post("/v1/pairing/invites/verify", verify_invite)
         .post("/v1/pairing/invites/confirm", redeem_review)
         .post("/v1/pairing/invites/release", release_invite)

@@ -2485,4 +2485,62 @@ fn invite_verification_rejects_stale_answers_and_releases_changed_and_expired_re
     client.receive_verification(Answer::Expired(id));
     assert!(client.verified_invite().is_none());
     assert!(client.receive_verification(reply(id)).is_none());
+
+    let hear = |client: &mut ClientModel, event| {
+        crate::fixtures::apply(
+            client,
+            crate::entrance::ClientEvent::Lifecycle {
+                event: Box::new(event),
+                moment: crate::fixtures::moment(),
+            },
+        );
+    };
+    let id = client.verify_request(request(), "issuer".into()).id;
+    hear(
+        &mut client,
+        ManagedEvent::OwnFingerprint("new-local".into()),
+    );
+    assert!(client.receive_verification(reply(id)).is_none());
+    let mut remote = crate::fixtures::paired("studio", "issuer");
+    remote.capabilities = Some(vec![]);
+    let id = client.verify_request(request(), "issuer".into()).id;
+    hear(&mut client, ManagedEvent::Remotes(vec![remote.clone()]));
+    assert!(client.receive_verification(reply(id)).is_none());
+    let id = client.verify_request(request(), "issuer".into()).id;
+    assert!(client.receive_verification(reply(id)).unwrap().is_err());
+    let id = client.verify_request(request(), "issuer".into()).id;
+    let Answer::Prepared(_, mut result) = reply(id) else {
+        unreachable!()
+    };
+    let review = &mut result.as_mut().as_mut().unwrap().review;
+    review.previous.push(remote);
+    review.terms.grant = Default::default();
+    assert!(
+        client
+            .receive_verification(Answer::Prepared(id, result))
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        client
+            .verification_lines("studio")
+            .join(" ")
+            .contains("cannot be compared")
+    );
+    let mut offers = shaman_protocol::PairBackOffers::default();
+    offers.made.push(shaman_protocol::MadeOffer {
+        id: uuid::Uuid::new_v4(),
+        remote: "studio".into(),
+        made_at: shaman_protocol::SessionTimestamp::now(),
+        withdrawn: false,
+        held_up: None,
+        grant: None,
+        network_sharing: None,
+    });
+    hear(&mut client, ManagedEvent::PairBack(offers));
+    assert!(client.verified_invite().is_none());
+    assert_eq!(
+        client.verification_error(),
+        Some(crate::invite::REVIEW_CHANGED)
+    );
 }

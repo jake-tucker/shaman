@@ -784,6 +784,10 @@ fn window_verifies_a_real_invite_without_spending_it() {
         )
         .unwrap();
     let (mut window, _holder) = on_its_landing(&local);
+    let (mut second, _second_holder) = on_its_landing(&local);
+    second.until("second attached client", |rt| {
+        rt.state.model.access_reading().ready.then_some(())
+    });
     window.until("local snapshot", |rt| {
         rt.state.model.access_reading().ready.then_some(())
     });
@@ -795,6 +799,12 @@ fn window_verifies_a_real_invite_without_spending_it() {
     assert_eq!(local.server.invite_requests(), 0);
     press(&mut window.rt, "invite-connect.confirm-0");
     window.until("offered access", |rt| find(rt, "invite-access-3"));
+    second.pump();
+    assert!(find(&second.rt, "invite-dialog").is_none());
+    assert!(!second.rt.state.model.verification_open());
+    assert!(second.rt.state.model.invite_review().is_none());
+    assert!(window.rt.state.model.verified_invite().is_some());
+    second.close();
     assert_eq!(local.server.invite_requests(), 1);
     assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());
     press(&mut window.rt, "invite-connect.close-0");

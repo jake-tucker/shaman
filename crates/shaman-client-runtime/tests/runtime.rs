@@ -1413,3 +1413,81 @@ async fn a_client_commits_and_pushes_through_the_runtime_and_tries_a_failed_push
         .await;
     client.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invite_verification_expires_and_releases_on_drop() {
+    use shaman_client_runtime::{Ask, RuntimeRequest, RuntimeTimings};
+    use shaman_protocol::{IssueInviteRequest, Way};
+    let local = TestServer::start("runtime-review-local").await;
+    local.serve().await;
+    let studio = TestServer::start("runtime-review-studio").await;
+    let address = studio.serve().await;
+    let user = studio.connect().await;
+    let invite = user
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(address)]))
+        .await
+        .unwrap()
+        .invite;
+    let holder = tempfile::tempdir().unwrap();
+    let client = TestClient::start_with(
+        local.connect().await,
+        &workspace(&holder),
+        RuntimeTimings {
+            invite_review_ttl: std::time::Duration::from_millis(250),
+            ..Default::default()
+        },
+    );
+    client
+        .until("attached", |h| h.model.access_reading().ready.then_some(()))
+        .await;
+    for drop_early in [true, false] {
+        let before = local.invite_requests();
+        let text = invite.0.clone();
+        client
+            .act(move |h| {
+                h.model.review_raw(&text);
+                h.model.set_invite_name("studio");
+                vec![Ask::Runtime(RuntimeRequest::VerifyInvite(
+                    h.model.verify_draft().unwrap(),
+                ))]
+            })
+            .await;
+        let reference = client
+            .until("verified", |h| {
+                h.model.verified_invite().map(|v| v.review.reference)
+            })
+            .await;
+        if drop_early {
+            client
+                .act(|h| {
+                    h.model.close_invite();
+                    vec![]
+                })
+                .await;
+        } else {
+            client
+                .until("review expired", |h| {
+                    h.model
+                        .verification_error()
+                        .filter(|e| e.contains("expired"))
+                        .map(|_| ())
+                })
+                .await;
+        }
+        support::until("release received", || {
+            (local.invite_requests() == before + 2).then_some(())
+        })
+        .await;
+        assert!(
+            !local
+                .connect()
+                .await
+                .administration()
+                .release_invite(reference)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(user.list_peers().await.unwrap().is_empty());
+    client.stop().await;
+}
