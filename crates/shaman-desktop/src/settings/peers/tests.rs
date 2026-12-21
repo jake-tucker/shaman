@@ -425,6 +425,72 @@ fn paired_peers_stand_under_remote_access_rows_alone() {
 }
 
 #[test]
+fn incoming_details_copy_passive_history_without_opening_map() {
+    use shaman_protocol::{
+        BackupEvidence, BackupPathObservation, ConnectionDirection, ConnectionWorkState,
+        ConnectivityTransitionKind, IncomingPeerHistorySnapshot, LiveConnectionRecord,
+        LocalConnectivitySnapshot, PathInstance, RedactedHistoryEntry, RemoteConnectivitySnapshot,
+        RemoteDiagnosticReason, ServingPathKind,
+    };
+    let peer = laptop();
+    let id = peer.id.clone();
+    let (opened, _replies) = on_paired_peers(&[peer]);
+    let mut rt = opened.rt;
+    let copied = opened.recorded.copied;
+    let event = RedactedHistoryEntry {
+        transition: ConnectivityTransitionKind::UdpSuppressed,
+        reason: RemoteDiagnosticReason::UdpDidNotAnswer,
+        connection_id: Some("secret-connection".into()),
+        ..Default::default()
+    };
+    let expected =
+        RemoteConnectivitySnapshot::format_redacted_history_copy(std::slice::from_ref(&event));
+    let snapshot = LocalConnectivitySnapshot {
+        revision: 10,
+        incoming_history: vec![IncomingPeerHistorySnapshot {
+            peer_id: id.clone(),
+            history: vec![event],
+        }],
+        connections: vec![LiveConnectionRecord {
+            connection_id: "secret-connection".into(),
+            correlation_id: None,
+            direction: ConnectionDirection::Incoming,
+            peer_fingerprint: id.clone(),
+            remote_alias: None,
+            peer_id: Some(id.clone()),
+            primary: Some(PathInstance::new("p", ServingPathKind::RelayQuic)),
+            backups: vec![BackupPathObservation::ready(
+                "b",
+                ServingPathKind::DirectTcp,
+            )],
+            backup_evidence: BackupEvidence::Complete,
+            work_state: ConnectionWorkState::Idle,
+            subscriptions: vec![],
+            missing_evidence: vec![],
+        }],
+        ..Default::default()
+    };
+    assert!(!expected.contains("secret-connection"));
+    assert!(!expected.contains(&id));
+    rt.update(|w, _| {
+        assert!(!w.network_map_open());
+        w.land_passive_local_snapshot_fallback(snapshot);
+    });
+    settled(&mut rt);
+    press(&mut rt, &part_key(&id, "details"));
+    settled(&mut rt);
+    let details = text_of(&rt, &part_key(&id, "connections"));
+    for label in ["Relay · QUIC", "Backup ready", "UDP didn't answer"] {
+        assert!(details.contains(label), "{details}");
+    }
+    let copy = part_key(&id, "copy-history");
+    crate::settings::tests::scroll_list_to(&mut rt, &copy);
+    settled(&mut rt);
+    press(&mut rt, &copy);
+    assert_eq!(copied.borrow().last(), Some(&expected));
+}
+
+#[test]
 fn peer_details_reveal_full_fingerprint_and_attributed_storage_claim_without_list_warnings() {
     use shaman_protocol::{IdentityAlgorithmTag, IdentityStrategyTag, SavedIdentityDetails};
 

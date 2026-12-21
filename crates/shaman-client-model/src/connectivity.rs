@@ -1554,6 +1554,7 @@ pub struct PassiveRemoteDetails {
     pub attempts: Vec<RemoteAttemptDetail>,
     /// Formatted age of the last explicit check (`None` when not checked or expired).
     pub last_check_age: Option<String>,
+    pub way_checks: Vec<shaman_protocol::WayCheck>,
     /// Whether per-network/per-destination UDP suppression is active.
     pub udp_suppressed: bool,
     /// Typed diagnostic note (e.g. `"UDP didn't answer"` without guessing why).
@@ -1602,25 +1603,20 @@ pub fn incoming_details(
     lines.join("\n")
 }
 
-/// Each relay leg can change carrier independently.
-pub fn connection_label(connection: &ActiveConnectionDetail) -> String {
-    let mut label = connection.label();
-    if connection.path == ServingPathKind::RelayQuic {
-        if connection
-            .this_device_carrier
-            .and_then(|c| c.label())
-            .is_none()
-        {
-            label.push_str(" · This device: Unknown");
-        }
-        if connection.remote_carrier.and_then(|c| c.label()).is_none() {
-            label.push_str(" · Remote: Unknown");
-        }
-    }
-    label
-}
-
 impl PassiveRemoteDetails {
+    pub fn check_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.way_checks.iter().enumerate().map(|(index, check)| {
+            use shaman_protocol::WayCheck;
+            let outcome = match check {
+                WayCheck::Answered => "Answered",
+                WayCheck::NoAnswer => "No answer",
+                WayCheck::WrongIdentity => "Different identity",
+                WayCheck::Skipped => "Not attempted",
+            };
+            format!("Way {} · {outcome}", index + 1)
+        })
+    }
+
     pub fn validated_backup_label(&self) -> Option<String> {
         self.validated_backup
             .map(|path| format!("{} · {BACKUP_COST}", path.label()))
@@ -1634,20 +1630,12 @@ impl PassiveRemoteDetails {
         self.connections = obs.connections.clone();
         self.validated_backup = obs.validated_backup;
         self.attempts = obs.attempts.clone();
-        self.last_check_age = obs.last_check_age_ms.map(|age| {
-            use shaman_protocol::WayCheck;
-            let mut summary = format_check_age(age);
-            for (index, check) in obs.way_checks.iter().enumerate() {
-                let outcome = match check {
-                    WayCheck::Answered => "Answered",
-                    WayCheck::NoAnswer => "No answer",
-                    WayCheck::WrongIdentity => "Different identity",
-                    WayCheck::Skipped => "Not attempted",
-                };
-                summary.push_str(&format!("\nWay {} · {outcome}", index + 1));
-            }
-            summary
-        });
+        self.last_check_age = obs.last_check_age_ms.map(format_check_age);
+        self.way_checks = if self.last_check_age.is_some() {
+            obs.way_checks.clone()
+        } else {
+            Vec::new()
+        };
         self.udp_suppressed = obs.udp_suppressed;
         self.diagnostic_note = obs.diagnostic_note();
         self.history = obs.history.clone();
@@ -1719,6 +1707,7 @@ impl PassiveRemoteDetails {
         }
         if let Some(age) = &self.last_check_age {
             lines.push(format!("  {age}"));
+            lines.extend(self.check_lines());
         }
         let offered = if self.ways.is_empty() {
             "none".to_owned()
@@ -1825,6 +1814,7 @@ impl PassiveRemoteDetails {
             validated_backup: None,
             attempts: Vec::new(),
             last_check_age: None,
+            way_checks: Vec::new(),
             udp_suppressed: false,
             diagnostic_note: None,
             history: Vec::new(),
@@ -2259,7 +2249,7 @@ mod tests {
             this_device_carrier: None,
             remote_carrier: None,
         };
-        let label = connection_label(&path);
+        let label = path.label();
         assert_eq!(label.matches("Unknown").count(), 2);
         assert!(!label.contains("WebSocket"));
     }

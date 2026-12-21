@@ -65,12 +65,18 @@ struct RemoteObservation {
     checked_at_clock: Option<f64>,
 }
 
+#[derive(Clone, Debug)]
+struct ExpandedRemote {
+    name: String,
+    pin: String,
+}
+
 /// Transient view state for the passive Serving status and Paired remotes
 /// sections inside `Remote access` settings.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServingView {
     /// Remote whose passive details drawer is expanded.
-    expanded_remote: Option<(String, String)>,
+    expanded_remote: Option<ExpandedRemote>,
     /// Latest Check connectivity result per remote, expired automatically
     /// whenever the remote's ways or status change.
     observations: HashMap<String, RemoteObservation>,
@@ -159,14 +165,14 @@ impl ServingView {
         }
         self.expanded_remote
             .take()
-            .map(|(name, _)| remote_part_key(&name, "details-toggle"))
+            .map(|remote| remote_part_key(&remote.name, "details-toggle"))
     }
 
     pub(super) fn close_remote_details(&mut self, name: &str) {
         if self
             .expanded_remote
             .as_ref()
-            .is_some_and(|(n, _)| n == name)
+            .is_some_and(|remote| remote.name == name)
         {
             self.expanded_remote = None;
         }
@@ -531,43 +537,9 @@ impl Window {
         {
             return;
         }
-        let clock = self.network_map.last_clock();
-        if snapshot.server_epoch != 0 {
-            self.settings.serving.local_connectivity_epoch = snapshot.server_epoch;
-        }
-        self.settings.serving.local_connectivity_revision = snapshot.revision;
-        self.settings.serving.live_connections = snapshot.connections;
-        self.settings.serving.tailscale_status = snapshot.tailscale_status;
-        self.settings.serving.tailscale_sample_age_ms = snapshot.tailscale_sample_age_ms;
-        self.settings.serving.tailscale_sample_ttl_ms = snapshot.tailscale_sample_ttl_ms;
-        self.settings.serving.connectivity_received_at_clock = clock;
-        self.settings.serving.connectivity_stream_progress_at_clock = clock;
+        self.settings.serving.connectivity_stream_progress_at_clock = self.network_map.last_clock();
         self.settings.serving.connectivity_stream_stale = false;
-        let previously_recorded = self.settings.serving.remotes_with_server_check_age();
-        self.settings.serving.connectivity.clear();
-        for remote in snapshot.remotes {
-            self.settings
-                .serving
-                .connectivity
-                .insert(remote.remote.clone(), remote);
-        }
-        self.settings
-            .serving
-            .reconcile_observations_with_connectivity(&previously_recorded);
-        self.settings.serving.incoming_history.clear();
-        for peer in snapshot.incoming_history {
-            self.settings
-                .serving
-                .incoming_history
-                .insert(peer.peer_id, peer.history);
-        }
-        self.settings.serving.passive_diagnostics_loaded = true;
-        self.network_map.sample_traffic_rates(
-            self.settings.serving.local_connectivity_epoch,
-            clock,
-            &self.settings.serving.live_connections,
-        );
-        self.reconcile_network_map();
+        self.apply_connectivity_snapshot(snapshot);
     }
 
     /// Applies fresh live connection ages and backup readiness from
@@ -589,6 +561,10 @@ impl Window {
         {
             return;
         }
+        self.apply_connectivity_snapshot(snapshot);
+    }
+
+    fn apply_connectivity_snapshot(&mut self, snapshot: LocalConnectivitySnapshot) {
         let clock = self.network_map.last_clock();
         if snapshot.server_epoch != 0 {
             self.settings.serving.local_connectivity_epoch = snapshot.server_epoch;
@@ -610,6 +586,13 @@ impl Window {
         self.settings
             .serving
             .reconcile_observations_with_connectivity(&previously_recorded);
+        self.settings.serving.incoming_history.clear();
+        for peer in snapshot.incoming_history {
+            self.settings
+                .serving
+                .incoming_history
+                .insert(peer.peer_id, peer.history);
+        }
         self.settings.serving.passive_diagnostics_loaded = true;
         self.network_map.sample_traffic_rates(
             self.settings.serving.local_connectivity_epoch,
@@ -672,6 +655,20 @@ impl Window {
         match action {
             Id::ConnectCheckConnectivity => self.check_remote_connectivity(target),
             Id::ConnectToggleRemoteDetails => self.toggle_remote_details(target),
+            Id::ServeCopyPeerRedactedHistory => {
+                if self.model.peers().iter().any(|peer| peer.id == target) {
+                    let history = self
+                        .settings
+                        .serving
+                        .incoming_history()
+                        .get(target)
+                        .map_or(&[][..], Vec::as_slice);
+                    self.services.clipboard.copy(
+                        tx,
+                        RemoteConnectivitySnapshot::format_redacted_history_copy(history),
+                    );
+                }
+            }
             Id::ServeTogglePeerDetails => self.toggle_peer_details(target),
             Id::ConnectCopyRedactedHistory => self.copy_remote_redacted_history(target, tx),
             _ => {}
@@ -682,10 +679,13 @@ impl Window {
     /// initiating any network probe.
     pub(crate) fn toggle_remote_details(&mut self, name: &str) {
         let expanded = &mut self.settings.serving.expanded_remote;
-        if expanded.as_ref().is_some_and(|(n, _)| n == name) {
+        if expanded.as_ref().is_some_and(|remote| remote.name == name) {
             *expanded = None;
         } else if let Some(remote) = self.model.remotes().named(name) {
-            *expanded = Some((name.to_owned(), remote.fingerprint.clone()));
+            *expanded = Some(ExpandedRemote {
+                name: name.to_owned(),
+                pin: remote.fingerprint.clone(),
+            });
         }
     }
 
@@ -783,7 +783,7 @@ impl Window {
             }
             remote.status == obs.base_status
         });
-        if let Some((name, pin)) = &mut self.settings.serving.expanded_remote
+        if let Some(ExpandedRemote { name, pin }) = &mut self.settings.serving.expanded_remote
             && !by_name
                 .get(name.as_str())
                 .is_some_and(|remote| remote.fingerprint == *pin)
@@ -1036,11 +1036,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
 pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     let c = &kit.c;
     let view = &window.settings.serving;
-    let checking = window
-        .model
-        .access_reading()
-        .checking()
-        .any(|name| name == remote.name);
+    let checking = window.model.access_reading().is_checking(&remote.name);
     let observation = view.observations.get(&remote.name);
     let discovery = view.browsing_discovery.unwrap_or_else(|| {
         if remote.status == RemoteStatus::Revoked {
@@ -1122,7 +1118,7 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     let expanded = view
         .expanded_remote
         .as_ref()
-        .is_some_and(|(name, pin)| name == &remote.name && pin == &remote.fingerprint);
+        .is_some_and(|expanded| expanded.name == remote.name && expanded.pin == remote.fingerprint);
 
     let check_button = if checking {
         crate::controls::busy_button("Checking…", ControlSize::Small, kit)
@@ -1367,7 +1363,7 @@ fn remote_details_drawer(
         let conns_text = details
             .connections
             .iter()
-            .map(shaman_client_model::connectivity::connection_label)
+            .map(shaman_protocol::ActiveConnectionDetail::label)
             .collect::<Vec<_>>()
             .join(", ");
         drawer = drawer.child(
@@ -1415,6 +1411,17 @@ fn remote_details_drawer(
         );
     }
 
+    for (index, line) in details.check_lines().enumerate() {
+        drawer = drawer.child(
+            text(line.clone())
+                .key(remote_part_key(&remote.name, &format!("check-way-{index}")))
+                .role("status")
+                .label(line)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
     if let Some(note) = &details.diagnostic_note {
         drawer = drawer.child(
             text(note.clone())

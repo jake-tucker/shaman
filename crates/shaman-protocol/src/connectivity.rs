@@ -528,6 +528,22 @@ impl ActiveConnectionDetail {
         if let Some(carrier) = self.remote_carrier.and_then(RelayLegCarrier::label) {
             parts.push(format!("{carrier} on remote"));
         }
+        if self.path == ServingPathKind::RelayQuic {
+            if self
+                .this_device_carrier
+                .and_then(RelayLegCarrier::label)
+                .is_none()
+            {
+                parts.push("This device: Unknown".into());
+            }
+            if self
+                .remote_carrier
+                .and_then(RelayLegCarrier::label)
+                .is_none()
+            {
+                parts.push("Remote: Unknown".into());
+            }
+        }
         parts.join(" · ")
     }
 }

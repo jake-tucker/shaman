@@ -131,8 +131,16 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
                 ));
             }
         }
+        let (live, history) = state.model.access_reading().incoming(&peer.id);
+        // Leave room for the controls. Copy includes every retained event.
+        let history = &history[history.len().saturating_sub(4)..];
+        for line in
+            shaman_client_model::connectivity::incoming_details(&peer.id, live, history).lines()
+        {
+            said.extend(wrapped_lines(line, width, theme.text.subdued));
+        }
         said.extend(wrapped_lines(
-            "y copy fingerprint · v hide details",
+            "y copy fingerprint · c copy redacted history · v hide details",
             width,
             theme.text.subdued,
         ));

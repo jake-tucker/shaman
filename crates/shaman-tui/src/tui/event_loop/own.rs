@@ -893,6 +893,7 @@ pub(super) enum PairingResult {
         result: Result<crate::protocol::RemoteHealth, String>,
     },
     RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
+    IncomingConnectivity(Box<crate::protocol::LocalConnectivitySnapshot>),
     ServingStandingRead(crate::protocol::ServingStanding),
 }
 
@@ -1212,6 +1213,9 @@ fn spawn_remote_listing(commands: Administration, results: Answers<PairingResult
 
 fn spawn_serving_standing(commands: Administration, results: Answers<PairingResult>) {
     tokio::spawn(async move {
+        if let Ok(snapshot) = commands.local_connectivity_snapshot().await {
+            let _ = results.send(PairingResult::IncomingConnectivity(Box::new(snapshot)));
+        }
         if let Ok(standing) = commands.serving_standing().await {
             let _ = results.send(PairingResult::ServingStandingRead(standing));
         }

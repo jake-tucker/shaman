@@ -1428,10 +1428,7 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
         ServerTimings {
             enable_lan_discovery: false,
             allow_loopback_direct_ways: true,
-            // Leave a wake poll and an SSE delivery between samples. The
-            // watch stream coalesces changes when the next sample arrives
-            // in the same scheduler turn as the invalidation.
-            tailscale_refresh_interval: Duration::from_millis(250),
+            tailscale_refresh_interval: Duration::from_millis(35),
             tailscale_sample_ttl: Duration::from_secs(60),
             tailscale_provider: Some(SharedTailscaleStatusProvider(Arc::clone(&provider) as _)),
             tailscale_wake_poll_interval: Duration::from_millis(20),
