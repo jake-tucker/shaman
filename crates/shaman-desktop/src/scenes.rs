@@ -2058,9 +2058,25 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("settings-serving-confirm", |w| pose_serving(w, None, false)),
     ("settings-serving-starting", |w| pose_serving(w, None, true)),
+    ("settings-invite-handoff", |w| {
+        pose_invite_ways(w, "ways");
+        let review = w.model.invite_ways().unwrap().request.unwrap();
+        let (id, request) = w.model.start_issuance(&review).unwrap();
+        let expires_at = std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis(w.session_clock.now().0 + 600_000);
+        w.model.finish_issuance(
+            id,
+            Ok(shaman_protocol::IssuedInvite {
+                serial: 1,
+                invite: "example-invite".into(),
+                ways: request.ways,
+                expires_at,
+            }),
+        );
+    }),
     ("settings-invite-permissions", |w| {
         pose_invite_ways(w, "ways");
-        w.model.issuance.expanded = true;
+        w.model.edit_issuance(|draft| draft.expanded = true);
     }),
     ("settings-invite-ways", |w| pose_invite_ways(w, "ways")),
     ("settings-invite-empty", |w| pose_invite_ways(w, "empty")),

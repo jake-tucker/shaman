@@ -774,8 +774,7 @@ pub(super) enum PairingResult {
     },
     InviteIssuanceFailed {
         request: crate::tui::ServeRequest,
-        error: String,
-        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
+        error: shaman_client_model::invite_ways::IssueFailure,
     },
     Peers(PeerAnswer<crate::tui::ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
@@ -1155,11 +1154,7 @@ fn spawn_invite_issuance(
     tokio::spawn(async move {
         let result = match shaman_client_runtime::access::issue_invite(&commands, issuance).await {
             Ok(invite) => PairingResult::InviteIssued { request, invite },
-            Err(error) => PairingResult::InviteIssuanceFailed {
-                request,
-                identity_problem: identity_problem(&error),
-                error: error.to_string(),
-            },
+            Err(error) => PairingResult::InviteIssuanceFailed { request, error },
         };
         let _ = results.send(result);
     });

@@ -250,7 +250,7 @@ pub struct ClientModel {
     /// lifecycle stream last said.
     serving_listener: shaman_protocol::ListenerState,
     invite_sources: shaman_protocol::InviteSources,
-    pub issuance: invite_ways::Issuance,
+    issuance: invite_ways::Issuance,
     invite_choices: Option<crate::invite_ways::Choices>,
     /// The per-tree Subagent subscription followed for the open Session.
     pub(crate) subagent_tree: SubagentTreeFollow,

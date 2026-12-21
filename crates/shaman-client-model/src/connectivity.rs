@@ -867,33 +867,20 @@ impl DirectOfferFingerprint {
     }
 }
 
-/// Tracks a single fixed issued invite string across copy, QR, and interactive
-/// delivery, detecting staleness when live addresses or listener state change
-/// after issuance so the user can explicitly regenerate.
+/// Non-secret comparison against the network at issuance. Only the issuer model
+/// holds the original invite text.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FixedIssuedInvite {
-    invite: shaman_protocol::InviteText,
+pub struct IssuedWays {
     issued_against: DirectOfferFingerprint,
     included_automatic_direct: bool,
 }
 
-impl FixedIssuedInvite {
-    pub fn new(
-        invite: String,
-        issued_against: DirectOfferFingerprint,
-        included_automatic_direct: bool,
-    ) -> Self {
+impl IssuedWays {
+    pub fn new(issued_against: DirectOfferFingerprint, included_automatic_direct: bool) -> Self {
         Self {
-            invite: invite.into(),
             issued_against,
             included_automatic_direct,
         }
-    }
-
-    /// Exact fixed invite string shared verbatim across copy, QR, and
-    /// interactive delivery until explicitly regenerated.
-    pub fn invite(&self) -> &str {
-        &self.invite.0
     }
 
     /// Whether live addresses or listener state have drifted since issuance.
@@ -1970,9 +1957,8 @@ mod tests {
             vec!["192.168.1.20:7777".parse().unwrap()],
             vec!["box.example".to_owned()],
         );
-        let fixed =
-            FixedIssuedInvite::new("shaman-v2-FIXEDINVITE".to_owned(), initial.clone(), true);
-        assert_eq!(fixed.invite(), "shaman-v2-FIXEDINVITE");
+        let fixed = IssuedWays::new(initial.clone(), true);
+
         assert!(!fixed.is_stale(&initial));
         assert!(fixed.stale_warning(&initial).is_none());
 
@@ -1986,7 +1972,6 @@ mod tests {
         );
         assert!(fixed.is_stale(&moved));
         assert!(fixed.stale_warning(&moved).is_some());
-        assert_eq!(fixed.invite(), "shaman-v2-FIXEDINVITE");
     }
 
     #[test]

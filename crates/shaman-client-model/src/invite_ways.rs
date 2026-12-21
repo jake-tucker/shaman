@@ -279,9 +279,11 @@ impl ClientModel {
     }
     pub fn cancel_invite_ways(&mut self) {
         self.invite_choices = None;
-        let private = self.issuance.private.take();
+        // Leaving a form abandons its edits, never the reply to a confirmed issue.
         self.issuance = Issuance {
-            private,
+            private: self.issuance.private.take(),
+            pending: self.issuance.pending.take(),
+            ended: self.issuance.ended.take(),
             ..Default::default()
         };
     }
@@ -549,8 +551,41 @@ pub fn review_grant(
     ))
 }
 
-pub const TERMS: &str = "The first device to use this invite gets access here. Pairing again replaces its entire grant. Access in the other direction stays the same.";
-pub const PRESETS: &str = "Observe / Ask reads sessions. Operate / Routine (default) also runs sessions, browses directories, reads usage and reads and changes GitHub with this machine’s account. Full / Unrestricted includes autonomous work. Choose individual permissions for custom access or Paused for none.";
+pub fn permissions(grant: &shaman_protocol::PeerGrant) -> String {
+    grant
+        .capabilities()
+        .iter()
+        .map(|cap| crate::paired_peers::capability_words(*cap).label)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub const TERMS: &str = "The first device gets access here, replacing its entire previous grant.";
+pub const PRESETS: &str = "Observe / ask reads sessions. Operate / routine (default) also runs sessions, browses directories, reads usage and reads and changes GitHub as this machine is signed in to GitHub. Full / unrestricted includes autonomous work. Choose individual permissions for custom access or paused for none.";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IssueFailure {
+    Refused(Box<shaman_protocol::SessionError>),
+    Unconfirmed,
+}
+impl IssueFailure {
+    pub fn message(&self) -> String {
+        match self{
+            Self::Refused(error)=>error.message.clone(),
+            Self::Unconfirmed=>"Could not confirm creation. Check serving, current invites and selected ways before trying again.".into(),
+        }
+    }
+}
+pub type IssueResult = Result<IssuedInvite, IssueFailure>;
+
+/// Non-secret outcome kept for the issuing view after its copy is withdrawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InviteEnd {
+    Replaced,
+    Expired,
+    Spent,
+    Discarded,
+}
 
 #[derive(Clone, Debug)]
 pub struct Issuance {
@@ -558,10 +593,11 @@ pub struct Issuance {
     pub expanded: bool,
     pub sharing: Option<bool>,
     pub read_explicit: bool,
-    pending: Option<uuid::Uuid>,
+    pending: Option<(uuid::Uuid, shaman_protocol::PeerGrant)>,
     private: Option<IssuedInvite>,
     pub revealed: bool,
-    pub message: Option<&'static str>,
+    pub message: Option<String>,
+    ended: Option<(u64, InviteEnd)>,
 }
 
 impl Default for Issuance {
@@ -575,6 +611,7 @@ impl Default for Issuance {
             private: None,
             revealed: false,
             message: None,
+            ended: None,
         }
     }
 }
@@ -583,62 +620,122 @@ impl Issuance {
         self.pending.is_some()
     }
     pub(crate) fn observe(&mut self, standing: &shaman_protocol::InviteStanding) {
-        if self.private.as_ref().is_some_and(|i| {
-            standing.serial > i.serial || (standing.serial == i.serial && !standing.is_standing())
-        }) {
-            *self = Self::default();
+        let Some(i) = self.private.as_ref() else {
+            return;
+        };
+        if standing.serial < i.serial {
+            return;
         }
+        let reason = if standing.serial > i.serial {
+            InviteEnd::Replaced
+        } else {
+            use shaman_protocol::InviteState;
+            match standing.state {
+                InviteState::Standing => return,
+                InviteState::Expired => InviteEnd::Expired,
+                InviteState::Discarded => InviteEnd::Discarded,
+                InviteState::Spent => InviteEnd::Spent,
+            }
+        };
+        self.ended = Some((i.serial, reason));
+        self.private = None;
+        self.revealed = false;
+        self.message = None;
+    }
+    pub fn ended(&self, serial: u64) -> Option<InviteEnd> {
+        self.ended.filter(|(s, _)| *s == serial).map(|(_, end)| end)
     }
     pub fn copy_result(&mut self, serial: u64, ok: bool) {
         if self.private.as_ref().is_some_and(|i| i.serial == serial) {
-            self.message = Some(if ok {
-                "Invite copied"
-            } else {
-                "Copy failed. Show the invite, select all its text and copy manually."
-            });
+            self.message = Some(
+                (if ok {
+                    "Invite copied"
+                } else {
+                    "Copy failed. Show the invite, select all its text and copy manually."
+                })
+                .into(),
+            );
         }
     }
 }
 impl ClientModel {
+    pub fn issuance(&self) -> &Issuance {
+        &self.issuance
+    }
+    pub fn edit_issuance(&mut self, edit: impl FnOnce(&mut Issuance)) {
+        if self.invite_choices.is_some() && !self.issuance.pending() {
+            edit(&mut self.issuance)
+        }
+    }
+    pub fn reveal_invite(&mut self, reveal: bool) {
+        self.issuance.revealed = reveal && self.issuance.private.is_some()
+    }
+    pub fn invite_copied(&mut self, serial: u64, ok: bool) {
+        self.issuance.copy_result(serial, ok)
+    }
+    /// The direct reply is authoritative even when the standing stream lags.
+    /// Loss of the local connection clears this state in take_lifecycle_event.
     pub fn private_invite(&self, now: SystemTime) -> Option<&IssuedInvite> {
-        let i = self.issuance.private.as_ref()?;
-        let a = self.access_reading();
-        (a.ready
-            && a.running == Some(true)
-            && now < i.expires_at
-            && a.invite.serial == i.serial
-            && a.invite.is_standing())
-        .then_some(i)
+        self.issuance
+            .private
+            .as_ref()
+            .filter(|i| now < i.expires_at)
+    }
+    /// Register either renderer's confirmed request before dispatch.
+    pub fn track_issuance(&mut self, id: uuid::Uuid, request: &IssueInviteRequest) -> bool {
+        if self.issuance.pending() {
+            return false;
+        }
+        self.issuance.pending = Some((
+            id,
+            request
+                .grant
+                .grant()
+                .unwrap_or_else(|| PeerGrantPreset::Operate.unreviewed_grant()),
+        ));
+        self.issuance.message = None;
+        true
     }
     pub fn start_issuance(
         &mut self,
         reviewed: &IssueInviteRequest,
     ) -> Option<(uuid::Uuid, IssueInviteRequest)> {
-        if self.issuance.pending() || self.access_reading().invite.is_standing() {
+        if self.issuance.pending()
+            || self.issuance.private.is_some()
+            || self.access_reading().invite.is_standing()
+        {
             return None;
         }
         let request = self.invite_ways()?.request?;
         if &request != reviewed {
-            self.issuance.message = Some("The ways changed. Review them again.");
+            self.issuance.message = Some("The ways changed. Review them again.".into());
             return None;
         }
         let id = uuid::Uuid::new_v4();
-        self.issuance.pending = Some(id);
-        self.issuance.message = None;
+        self.track_issuance(id, &request);
         Some((id, request))
     }
-    pub fn finish_issuance(&mut self, id: uuid::Uuid, result: Option<IssuedInvite>) -> bool {
-        if self.issuance.pending != Some(id) {
+    pub fn pending_grant(&self, id: uuid::Uuid) -> Option<&shaman_protocol::PeerGrant> {
+        self.issuance
+            .pending
+            .as_ref()
+            .filter(|(key, _)| *key == id)
+            .map(|(_, grant)| grant)
+    }
+    pub fn finish_issuance(&mut self, id: uuid::Uuid, result: IssueResult) -> bool {
+        if self.pending_grant(id).is_none() {
             return false;
         }
         self.issuance.pending = None;
-        let Some(i) = result else {
-            self.issuance.message = Some(
-                "Could not confirm creation. Check serving, current invites and selected ways before trying again.",
-            );
-            return false;
+        let i = match result {
+            Err(reason) => {
+                self.issuance.message = Some(reason.message());
+                return false;
+            }
+            Ok(invite) => invite,
         };
         self.cancel_invite_ways();
+        self.issuance.ended = None;
         self.issuance.private = Some(i);
         self.issuance.observe(&self.access_reading.invite);
         self.issuance.private.is_some()
@@ -670,7 +767,7 @@ mod tests {
         let _ = m.take_lifecycle_event(&event, std::time::Instant::now());
     }
     #[test]
-    fn private_copy_requires_a_matching_live_standing_and_unexpired_server_deadline() {
+    fn direct_reply_precedes_standing_and_only_the_issuer_can_copy_before_expiry() {
         let mut issuer = model();
         let mut observer = model();
         let now = SystemTime::UNIX_EPOCH;
@@ -684,9 +781,9 @@ mod tests {
             expires_at,
             ways: review.ways,
         };
-        assert!(!issuer.finish_issuance(uuid::Uuid::new_v4(), Some(issued.clone())));
-        assert!(issuer.finish_issuance(id, Some(issued)));
-        assert!(issuer.private_invite(now).is_none());
+        assert!(!issuer.finish_issuance(uuid::Uuid::new_v4(), Ok(issued.clone())));
+        assert!(issuer.finish_issuance(id, Ok(issued)));
+        assert!(issuer.private_invite(now).is_some());
         for client in [&mut issuer, &mut observer] {
             event(
                 client,
@@ -701,6 +798,41 @@ mod tests {
         assert!(observer.private_invite(now).is_none());
         assert!(lifetime(issuer.private_invite(now).unwrap(), now).contains("10:00"));
         assert!(issuer.private_invite(expires_at).is_none());
+    }
+    #[test]
+    fn an_older_invite_ending_preserves_a_new_review_and_request() {
+        let mut m = model();
+        m.prepare_invite_ways(vec![Way::Wsl { port: 1234 }], None, &[]);
+        let review = m.invite_ways().unwrap().request.unwrap();
+        let (id, _) = m.start_issuance(&review).unwrap();
+        assert!(m.finish_issuance(
+            id,
+            Ok(IssuedInvite {
+                invite: "old".into(),
+                serial: 1,
+                expires_at: SystemTime::UNIX_EPOCH,
+                ways: review.ways.clone()
+            })
+        ));
+        m.prepare_invite_ways(review.ways.clone(), None, &[]);
+        m.edit_issuance(|draft| {
+            draft.expanded = true;
+            draft.sharing = Some(false)
+        });
+        let id = uuid::Uuid::new_v4();
+        assert!(m.track_issuance(id, &review));
+        event(
+            &mut m,
+            crate::events::ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                serial: 1,
+                state: shaman_protocol::InviteState::Expired,
+                ..Default::default()
+            }),
+        );
+        assert!(m.issuance().expanded);
+        assert_eq!(m.issuance().sharing, Some(false));
+        assert!(m.pending_grant(id).is_some());
+        assert!(m.issuance().private.is_none());
     }
     #[test]
     fn preparation_before_listener_never_adds_host_only_to_a_network_invite() {

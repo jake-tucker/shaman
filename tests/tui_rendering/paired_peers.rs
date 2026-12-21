@@ -193,6 +193,19 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
             addresses_unavailable: None,
         })
         .expect("load the ways");
+    let review = said(&application, (140, 40));
+    for detail in [
+        "Observe / ask",
+        "Operate / routine",
+        "Full / unrestricted",
+        "Read GitHub",
+        "Change GitHub",
+        "as this machine is signed in to GitHub",
+        "first device gets access here",
+        "entire previous grant",
+    ] {
+        assert!(review.contains(detail), "{detail}: {review}");
+    }
     assert_says(&application, "Whoever redeems it gets: Operate · routine");
 
     // Let go of, what was changed there changes nothing.

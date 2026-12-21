@@ -1966,6 +1966,7 @@ impl TuiState {
             self.serve_overlay.hear_peers(self.model.peers());
             self.connect_overlay.observe_reverse(&self.model);
         }
+        self.serve_overlay.reconcile_handoff(&self.model);
         self.serve_overlay.reconcile_removal(&self.model);
         self.adopt_workspace_paths(&Outlook::Local, &event);
         self.reconcile_questionnaire_catalog(&Outlook::Local, &event);
@@ -2831,15 +2832,14 @@ impl TuiState {
             // on screen; a Remote's is taken in `apply_origin_catalog`.
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
-            ManagedEvent::ServingListener(..) | ManagedEvent::ServingDirectAddresses(_) => {}
+            ManagedEvent::ServingListener(..)
+            | ManagedEvent::ServingDirectAddresses(_)
+            | ManagedEvent::InviteStanding(_) => {}
             // How the identity key stands is the model's to hold, and the
             // Notices it raised of it are said here.
             ManagedEvent::IdentityStanding(_) => self
                 .application_notice
                 .receive_identity_notices(self.model.notices().active()),
-            ManagedEvent::InviteStanding(standing) => {
-                self.serve_overlay.hear_invite_standing(&standing);
-            }
             ManagedEvent::PairBack(offers) => self.receive_offers(offers),
             ManagedEvent::RemoteFailed { message, .. } => self.settle_remote_failure(message),
             // The Application carries out what the Remotes listed changed,
@@ -3764,6 +3764,9 @@ impl TuiState {
     }
 
     /// The moment now on the clock a Session's timestamps are read against.
+    pub(super) fn invite_now(&self) -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(self.session_now().0)
+    }
     pub(super) fn session_now(&self) -> crate::protocol::SessionTimestamp {
         self.session_clock.now()
     }
@@ -4578,9 +4581,7 @@ pub enum ApplicationEvent {
     /// shown.
     InviteIssuanceFailed {
         request: ServeRequest,
-        error: String,
-        /// Why the Server's identity key could not be got, where that is why.
-        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
+        error: shaman_client_model::invite_ways::IssueFailure,
     },
     Peers(PeerAnswer<ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
@@ -5712,6 +5713,11 @@ impl Application {
         self
     }
 
+    /// Complete a clipboard write for this invite only.
+    pub fn invite_copied(&mut self, serial: u64, ok: bool) {
+        self.state.model.invite_copied(serial, ok)
+    }
+
     /// Injects the wall clock the Aside's elapsed times are read against.
     /// Production reads the system clock, as the Server stamps its Sessions;
     /// tests move a deterministic one to see a time advance.
@@ -6773,21 +6779,34 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InviteIssued { request, invite } => {
-                self.state
-                    .with_serve_ways(|overlay, ways| overlay.show_invite(request, invite, ways));
-                // The Server may have told of what came of it before this.
-                let standing = self.state.model.access_reading().invite.clone();
-                self.state.serve_overlay.hear_invite_standing(&standing);
+                let id = request.issuance_id();
+                if let Some(grant) = self.state.model.pending_grant(id).cloned() {
+                    self.state
+                        .with_serve_ways(|overlay, ways| overlay.show_invite(&invite, ways, grant));
+                    self.state.model.finish_issuance(id, Ok(invite));
+                    self.state
+                        .serve_overlay
+                        .reconcile_handoff(&self.state.model);
+                }
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::InviteIssuanceFailed {
-                request,
-                error,
-                identity_problem,
-            } => {
-                let awaited = self.state.serve_overlay.awaits_issuance(request);
-                self.state.serve_overlay.issuance_failed(request, error);
-                if awaited {
+            ApplicationEvent::InviteIssuanceFailed { request, error } => {
+                let id = request.issuance_id();
+                if self.state.model.pending_grant(id).is_none() {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                let identity_problem = match &error {
+                    shaman_client_model::invite_ways::IssueFailure::Refused(e) => {
+                        e.identity_problem.clone()
+                    }
+                    _ => None,
+                };
+                let picker = self.state.serve_overlay.submitting();
+                self.state.model.finish_issuance(id, Err(error));
+                if let Some(note) = self.state.model.issuance().message.clone() {
+                    self.state.serve_overlay.issuance_failed(note);
+                }
+                if picker {
                     self.state
                         .open_identity_problem(identity_problem, IdentityUse::IssueInvite);
                 }
@@ -8217,7 +8236,15 @@ impl Application {
             self.state
                 .with_serve_ways(|overlay, ways| overlay.reviewed_request(ways, live))
                 .map_or(ApplicationTransition::Continue, |(request, issuance)| {
-                    ApplicationTransition::IssueInvite { request, issuance }
+                    if self
+                        .state
+                        .model
+                        .track_issuance(request.issuance_id(), &issuance)
+                    {
+                        ApplicationTransition::IssueInvite { request, issuance }
+                    } else {
+                        ApplicationTransition::Continue
+                    }
                 })
         } else {
             self.use_identity_again(action)
@@ -8244,7 +8271,11 @@ impl Application {
             IdentityUse::InteractiveDesktop => self
                 .state
                 .serve_overlay
-                .open_interactive(self.state.settings().interactive_pairing)
+                .open_interactive(
+                    self.state.settings().interactive_pairing,
+                    self.state.invite_now(),
+                    &self.state.model,
+                )
                 .map_or_else(
                     |error| {
                         self.state.serve_overlay.set_view_error(error);
@@ -12650,6 +12681,7 @@ impl Application {
             }
             SemanticCommandId::ServeOpen | SemanticCommandId::PeersOpen => {
                 self.state.close_composer_mode();
+                self.state.model.reveal_invite(false);
                 self.state.serve_overlay.open();
                 Ok(ApplicationTransition::Continue)
             }
@@ -12669,7 +12701,9 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeIssueInvite | SemanticCommandId::ServeRegenerateInvite => {
-                if self.serve_input_mode() != Some(ServeInputMode::Peers) {
+                if self.state.model.issuance().pending()
+                    || self.serve_input_mode() != Some(ServeInputMode::Peers)
+                {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if matches!(command, SemanticCommandId::ServeRegenerateInvite)
@@ -12946,20 +12980,30 @@ impl Application {
                 Ok(self.start_serve_action(IdentityUse::IssueInvite))
             }
             SemanticCommandId::ServeRevealInvite => {
-                if self.state.serve_overlay.invite().is_some()
-                    && self.state.serve_overlay.invite_ended().is_none()
+                if self.state.serve_overlay.showing_invite()
+                    && self
+                        .state
+                        .serve_overlay
+                        .invite_ended(self.state.invite_now())
+                        .is_none()
                 {
                     self.state.serve_overlay.secret_row = 0;
-                    self.state.serve_overlay.revealed ^= true;
+                    self.state
+                        .model
+                        .reveal_invite(!self.state.model.issuance().revealed);
                 }
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ServeCopyInvite => {
-                Ok(self.state.serve_overlay.copy_text().map(Into::into).map_or(
+            SemanticCommandId::ServeCopyInvite => Ok(self
+                .state
+                .model
+                .private_invite(self.state.invite_now())
+                .filter(|_| self.state.serve_overlay.showing_invite())
+                .map(|i| i.invite.0.clone().into())
+                .map_or(
                     ApplicationTransition::Continue,
                     ApplicationTransition::CopyToClipboard,
-                ))
-            }
+                )),
             SemanticCommandId::ServeEndInvite => {
                 let invite = &self.state.model.access_reading().invite;
                 let serial = invite.serial;
@@ -13042,7 +13086,9 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeShowQrCode => {
-                self.state.serve_overlay.show_qr_code();
+                self.state
+                    .serve_overlay
+                    .show_qr_code(self.state.invite_now(), &self.state.model);
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeHideQrCode => {
@@ -13050,11 +13096,10 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeInteractivePair => Ok(
-                if self
-                    .state
-                    .serve_overlay
-                    .can_open_interactive(self.state.settings().interactive_pairing)
-                {
+                if self.state.serve_overlay.can_open_interactive(
+                    self.state.settings().interactive_pairing,
+                    self.state.invite_now(),
+                ) {
                     self.start_serve_action(IdentityUse::InteractiveDesktop)
                 } else {
                     self.use_identity_again(IdentityUse::InteractiveDesktop)
@@ -13065,7 +13110,15 @@ impl Application {
                 .serve_overlay
                 .begin_interactive_replacement()
                 .map_or(ApplicationTransition::Continue, |(request, issuance)| {
-                    ApplicationTransition::IssueInvite { request, issuance }
+                    if self
+                        .state
+                        .model
+                        .track_issuance(request.issuance_id(), &issuance)
+                    {
+                        ApplicationTransition::IssueInvite { request, issuance }
+                    } else {
+                        ApplicationTransition::Continue
+                    }
                 })),
             SemanticCommandId::ServeClose => {
                 if let Some(session) = self.state.serve_overlay.interactive() {

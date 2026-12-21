@@ -485,9 +485,8 @@ impl ClientModel {
                 self.hear_identity_standing(standing.clone());
             }
             ManagedEvent::ServingListener(state, running) => {
-                if !running {
-                    self.invite_choices = None;
-                    self.issuance = Default::default();
+                if !running && !self.issuance.pending() {
+                    self.cancel_invite_ways();
                 }
                 self.access_reading.running = Some(*running);
                 self.hear_serving_listener(state.clone());

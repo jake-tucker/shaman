@@ -2639,7 +2639,7 @@ fn context_row_line(row: &ContextRow, width: usize, theme: &Theme) -> Line<'stat
 
 fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
     let overlay = &state.serve_overlay;
-    if let Some(view) = overlay.qr_code() {
+    if let Some(view) = overlay.qr_code(state.invite_now()) {
         render_invite_qr_code(frame, state, view, theme);
         return;
     }
@@ -2675,7 +2675,7 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         return draw(area(18), INVITE, lines);
     }
     if let Some(editor) = overlay.grant_editor() {
-        let area = area(19);
+        let area = area(if editor.peer_id.is_some() { 19 } else { 27 });
         let title = if editor.peer_id.is_some() {
             VIEW
         } else {
@@ -2688,7 +2688,8 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         let area = area(26);
         return draw(area, VIEW, serve::peers_lines(state, area, theme));
     };
-    let area = area(26);
+    // Use the outer margins for the mandatory review when space is tight.
+    let area = centered_rect(main, area(38).width, main.height.min(38));
 
     // A software-backed identity key is said first, whatever else `/serve`
     // shows, and quiet where the key is hardware-backed.
@@ -2939,6 +2940,7 @@ fn render_invite_qr_code(
     );
     const BACK: &str = "q or Esc back";
     const COPY_AND_BACK: &str = "c copy invite · q or Esc back";
+    let copy_status = state.model.issuance().message.as_deref();
     let said = |frame: &mut Frame<'_>, heading: Option<&str>, text: &str, keys: &str| {
         let width = area.width.saturating_sub(4).min(72);
         let mut lines = heading
@@ -2951,6 +2953,11 @@ fn render_invite_qr_code(
             .into_iter()
             .collect::<Vec<_>>();
         lines.extend(wrapped_lines(text, width, theme.text.primary));
+        if keys == COPY_AND_BACK
+            && let Some(status) = copy_status
+        {
+            lines.extend(wrapped_lines(status, width, theme.text.primary));
+        }
         lines.extend(wrapped_lines(keys, width, theme.text.subdued));
         let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         frame.render_widget(Paragraph::new(lines), centered_rect(area, width, height));
@@ -3030,7 +3037,10 @@ fn render_invite_qr_code(
             ..drawn
         },
     );
-    let caption = format!("Scan it with Shaman on your phone · {COPY_AND_BACK}");
+    let caption = format!(
+        "{} · {COPY_AND_BACK}",
+        copy_status.unwrap_or("Scan it with Shaman on your phone")
+    );
     frame.render_widget(
         Paragraph::new(
             Line::styled(
@@ -3119,7 +3129,19 @@ fn serve_picker_lines(
             grant.summary()
         )
     };
-    let access = wrapped_lines(&access_text, content_width, theme.text.primary);
+    let mut access = wrapped_lines(&access_text, content_width, theme.text.primary);
+    use shaman_client_model::invite_ways::{PRESETS, TERMS, permissions};
+    // Reserve the terms with the grant before measuring the ways. The grant
+    // editor carries the same detail when the picker has only a few rows.
+    access.extend(wrapped_lines(TERMS, content_width, theme.text.subdued));
+    if area.height >= 32 {
+        access.extend(wrapped_lines(
+            &permissions(grant),
+            content_width,
+            theme.text.primary,
+        ));
+        access.extend(wrapped_lines(PRESETS, content_width, theme.text.subdued));
+    }
     let disclosure_text = match &sharing_review.eligible_relationships_summary {
         Some(eligible) => format!("{eligible} {}", sharing_review.disclosure),
         None => sharing_review.disclosure.to_owned(),
@@ -3288,18 +3310,7 @@ fn serve_picker_lines(
         lines.extend(no_relay);
     }
     if layout.grant {
-        let spare = layout
-            .ways
-            .saturating_sub(entries.iter().map(|e| e.rows).sum());
-        let terms = wrapped_lines(
-            shaman_client_model::invite_ways::TERMS,
-            content_width,
-            theme.text.subdued,
-        );
         lines.extend(access);
-        if terms.len() <= spare {
-            lines.extend(terms);
-        }
     }
     if layout.sharing_disclosure {
         lines.extend(sharing_disclosure);

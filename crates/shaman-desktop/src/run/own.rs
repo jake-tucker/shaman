@@ -92,7 +92,7 @@ pub enum PassiveStandingUpdate {
 /// What one of the window's own requests answered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnAnswer {
-    InviteIssued(uuid::Uuid, Option<shaman_protocol::IssuedInvite>),
+    InviteIssued(uuid::Uuid, shaman_client_model::invite_ways::IssueResult),
     LoginClaim(String, uuid::Uuid, bool),
     Providers(ProvidersAnswer),
     Peers(PeersAnswer),
@@ -303,9 +303,8 @@ pub(crate) fn carry_out(
         match request {
             OwnRequest::ClaimLogin(..) => unreachable!(),
             OwnRequest::IssueInvite(id, request) => {
-                let result = shaman_client_runtime::access::issue_invite(&administration, *request)
-                    .await
-                    .ok();
+                let result =
+                    shaman_client_runtime::access::issue_invite(&administration, *request).await;
                 let _ = answers.send(OwnAnswer::InviteIssued(id, result));
             }
             OwnRequest::MarkOnboarded { request_id } => {
