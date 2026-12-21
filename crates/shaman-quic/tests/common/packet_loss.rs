@@ -1,9 +1,9 @@
-//! Manual timings on one loopback leg. All events share one monotonic clock.
+//! Manual timings on a live subscription. All events share a monotonic clock.
 use super::*;
 use std::time::Instant;
 
 pub(super) const CHECK: Duration = Duration::from_millis(500);
-const FULL_CHECK: Duration = Duration::from_millis(2_000);
+pub(super) const FULL_CHECK: Duration = Duration::from_millis(2_000);
 
 #[derive(Default)]
 pub(super) struct Checks {
@@ -11,76 +11,152 @@ pub(super) struct Checks {
     pub(super) sent_bytes: usize,
     pub(super) received_bytes: usize,
     pub(super) echoes: usize,
+    pub(super) full_echoes: usize,
     pub(super) full: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Timeline {
     cut: Option<Instant>,
     first_loss: Option<Duration>,
     detected: Option<Duration>,
+    local: Option<Duration>,
     requested: Option<Duration>,
     confirmed: Option<Duration>,
 }
 
-impl Checks {
-    pub(super) fn lost(&mut self) {
-        if let Some(cut) = self.cut {
-            self.first_loss.get_or_insert_with(|| cut.elapsed());
+impl Timeline {
+    fn stamp(start: Option<Instant>, slot: &mut Option<Duration>) {
+        if let Some(start) = start {
+            slot.get_or_insert_with(|| start.elapsed());
         }
+    }
+
+    pub(super) fn lost(&mut self) {
+        Self::stamp(self.cut, &mut self.first_loss);
     }
 
     pub(super) fn detected(&mut self) {
-        self.detected = self.cut.map(|at| at.elapsed());
+        Self::stamp(self.cut, &mut self.detected);
+    }
+
+    pub(super) fn switched(&mut self) {
+        Self::stamp(self.cut, &mut self.local);
     }
 
     pub(super) fn requested(&mut self) {
-        self.requested = self.cut.map(|at| at.elapsed());
+        Self::stamp(self.cut, &mut self.requested);
     }
 
     pub(super) fn confirmed(&mut self) {
-        self.confirmed = self.cut.map(|at| at.elapsed());
-    }
-
-    pub(super) fn report(&self, case: &str, offset_ms: u64) {
-        let lost = self.first_loss.unwrap();
-        let detected = self.detected.unwrap();
-        let requested = self.requested.unwrap();
-        let confirmed = self.confirmed.unwrap();
-        assert!(lost <= detected && detected <= requested && requested <= confirmed);
-        eprintln!(
-            "loss-{case} offset_ms={offset_ms} first_loss_us={} detected_us={} local_us={} confirmed_us={}",
-            lost.as_micros(),
-            detected.as_micros(),
-            requested.as_micros(),
-            confirmed.as_micros()
-        );
+        if self.requested.is_some() {
+            Self::stamp(self.cut, &mut self.confirmed);
+        }
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    CallerOutbound,
+    ServerOutbound,
+    QuietReceiver,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Cut {
+    loss: Loss,
+    offset: Duration,
+}
+
 impl Traffic {
-    pub(super) async fn wait_echoes(&self, n: usize) {
-        let target = self.checks.lock().unwrap().echoes + n;
-        while self.checks.lock().unwrap().echoes < target {
+    async fn wait_echoes(&self, n: usize, full_only: bool) {
+        let count = || {
+            let checks = self.checks.lock().unwrap();
+            if full_only {
+                checks.full_echoes
+            } else {
+                checks.echoes
+            }
+        };
+        let target = count() + n;
+        while count() < target {
             self.reflected.notified().await;
         }
     }
+}
 
-    pub(super) async fn cut_after_echo(&self, offset_ms: u64, flag: &AtomicBool) -> Instant {
-        if offset_ms > 0 {
-            sleep(Duration::from_millis(offset_ms)).await;
+impl Cut {
+    pub(super) async fn measure(
+        self,
+        caller: &Traffic,
+        server: &Traffic,
+        update: impl AsyncFnOnce(),
+        health: impl AsyncFnOnce(),
+    ) {
+        let (leg, flag) = match self.loss {
+            Loss::CallerOutbound => (caller, &caller.blackhole),
+            Loss::ServerOutbound => (server, &server.blackhole),
+            Loss::QuietReceiver => (caller, &caller.short_return),
+        };
+        let quiet = matches!(self.loss, Loss::QuietReceiver);
+        // A quiet receiver continues to answer short exchanges. Anchor
+        // that cut at a full reply instead of an arbitrary short check.
+        leg.wait_echoes(1, quiet).await;
+        if !self.offset.is_zero() {
+            sleep(self.offset).await;
         }
-        let mut checks = self.checks.lock().unwrap();
-        let cut = Instant::now();
-        checks.cut = Some(cut);
-        flag.store(true, Ordering::Relaxed);
-        cut
+        let cut = {
+            let mut time = leg.timeline.lock().unwrap();
+            let cut = Instant::now();
+            time.cut = Some(cut);
+            flag.store(true, Ordering::Release);
+            cut
+        };
+        let output = async {
+            update().await;
+            cut.elapsed()
+        };
+        let control = async {
+            if quiet {
+                // Keep the receiver idle until the next application update.
+                return None;
+            }
+            health().await;
+            Some(cut.elapsed())
+        };
+        let (output, control) = tokio::join!(output, control);
+        while leg.timeline.lock().unwrap().confirmed.is_none() {
+            leg.framed.notified().await;
+        }
+        let time = leg.timeline.lock().unwrap();
+        let lost = time.first_loss.unwrap();
+        let detected = time.detected.unwrap();
+        let local = time.local.unwrap();
+        let queued = time.requested.unwrap();
+        let confirmed = time.confirmed.unwrap();
+        assert!(lost <= detected && detected <= local && local <= queued && queued <= confirmed);
+        let control = control.map_or_else(|| "idle".to_owned(), |t| t.as_micros().to_string());
+        eprintln!(
+            "loss case={:?} offset_ms={} first_loss_us={} detected_us={} local_us={} queued_us={} confirmed_us={} output_us={} control_us={control}",
+            self.loss,
+            self.offset.as_millis(),
+            lost.as_micros(),
+            detected.as_micros(),
+            local.as_micros(),
+            queued.as_micros(),
+            confirmed.as_micros(),
+            output.as_micros()
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual 500 ms UDP check and return-path timing profile"]
 async fn measure_silent_udp_loss_at_four_check_phases() {
-    verified_leg_with_size_check(false, 500, FULL_CHECK, async |_, _, counts| {
+    verified_leg_with_size_check(false, CHECK, FULL_CHECK, async |_, _, counts| {
         *counts.checks.lock().unwrap() = Checks::default();
         let start = Instant::now();
-        counts.wait_echoes(8).await;
+        counts.wait_echoes(8, false).await;
         let checks = counts.checks.lock().unwrap();
         assert_eq!(checks.echoes, 8);
         // A check sends a request, then proves receipt of the challenge.
@@ -88,40 +164,32 @@ async fn measure_silent_udp_loss_at_four_check_phases() {
         assert_eq!(counts.sent.load(Ordering::Relaxed), 0);
         eprintln!(
             "idle elapsed_us={} exchanges={} sent_packets={} full_packets={} sent_bytes={} received_bytes={}",
-            start.elapsed().as_micros(),
-            checks.echoes,
-            checks.sent,
-            checks.full,
-            checks.sent_bytes,
-            checks.received_bytes
+            start.elapsed().as_micros(), checks.echoes, checks.sent, checks.full,
+            checks.sent_bytes, checks.received_bytes
         );
     })
     .await;
 
-    for offset_ms in [0, 125, 250, 375] {
-        timeout(
-            super::TEST_TIMEOUT,
-            exercise_with_phase(false, Some(offset_ms)),
-        )
-        .await
-        .unwrap();
-        // As in the quiet-receiver regression, only full-size replies
-        // disappear. Short checks still arrive until the size recheck.
-        verified_leg_with_size_check(false, 500, FULL_CHECK, async |left, right, counts| {
-            let cut = counts.cut_after_echo(offset_ms, &counts.short_return).await;
-            counts.framed.notified().await;
-            let send = Instant::now();
-            assert!(right.try_send(b"quiet"));
-            assert_eq!(left.recv().await.unwrap().as_ref(), b"quiet");
-            let delivered = Instant::now();
-            assert_eq!(counts.received.load(Ordering::Relaxed), 0);
-            counts.checks.lock().unwrap().report("quiet", offset_ms);
-            eprintln!(
-                "quiet-delivery offset_ms={offset_ms} packet_us={} output_us={}",
-                delivered.duration_since(send).as_micros(),
-                delivered.duration_since(cut).as_micros()
-            );
-        })
-        .await;
+    for quarter in 0..4 {
+        for loss in [
+            Loss::CallerOutbound,
+            Loss::ServerOutbound,
+            Loss::QuietReceiver,
+        ] {
+            // The additional half-second per quarter covers the entire
+            // size check cycle while sampling the same four short phases.
+            let step = if matches!(loss, Loss::QuietReceiver) {
+                (FULL_CHECK + CHECK) / 4
+            } else {
+                CHECK / 4
+            };
+            let cut = Cut {
+                loss,
+                offset: step * quarter,
+            };
+            timeout(super::TEST_TIMEOUT, exercise_with_phase(false, Some(cut)))
+                .await
+                .unwrap_or_else(|_| panic!("{loss:?} at {:?} timed out", cut.offset));
+        }
     }
 }

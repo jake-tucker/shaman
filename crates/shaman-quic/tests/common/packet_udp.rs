@@ -11,6 +11,7 @@ mod loss;
 #[derive(Default)]
 struct Traffic {
     checks: Mutex<loss::Checks>,
+    timeline: Mutex<loss::Timeline>,
     sent: AtomicUsize,
     received: AtomicUsize,
     full: AtomicUsize,
@@ -81,42 +82,43 @@ impl PacketPort for Observed {
     }
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
         let packet = self.0.poll_recv(cx);
-        if let Poll::Ready(Some((_, wire))) = &packet
-            && wire[0] != UDP_DATA
-        {
-            self.1.checks.lock().unwrap().received_bytes += wire.len();
-        }
-        if self.1.short_return.load(Ordering::Relaxed)
-            && let Poll::Ready(Some((_, wire))) = &packet
-            && wire.len() >= FULL_UDP_LEN
-        {
-            if wire[0] != UDP_DATA {
-                self.1.checks.lock().unwrap().lost();
-                self.1.blocked.notify_one();
+        if let Poll::Ready(Some((_, wire))) = &packet {
+            let data = wire[0] == UDP_DATA;
+            if !data {
+                self.1.checks.lock().unwrap().received_bytes += wire.len();
             }
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        if let Poll::Ready(Some((_, wire))) = &packet
-            && wire[0] == UDP_DATA
-        {
-            self.1.received.fetch_add(1, Ordering::Relaxed);
+            if self.1.short_return.load(Ordering::Acquire) && wire.len() >= FULL_UDP_LEN {
+                if !data {
+                    self.1.timeline.lock().unwrap().lost();
+                    self.1.blocked.notify_one();
+                }
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if data {
+                self.1.received.fetch_add(1, Ordering::Relaxed);
+            }
         }
         packet
     }
     fn suspend_reflection(&self) {
-        self.1.checks.lock().unwrap().detected();
+        self.1.timeline.lock().unwrap().detected();
         self.1.rechecking.notify_one();
     }
+    fn framed_send_selected(&self) {
+        self.1.timeline.lock().unwrap().switched();
+    }
     fn framed_return_requested(&self) {
-        self.1.checks.lock().unwrap().requested();
+        self.1.timeline.lock().unwrap().requested();
     }
     fn framed_return_confirmed(&self) {
-        self.1.checks.lock().unwrap().confirmed();
+        self.1.timeline.lock().unwrap().confirmed();
         self.1.framed.notify_one();
     }
-    fn checked_echo(&self, _: SocketAddr, _: SocketAddr, _: bool) {
-        self.1.checks.lock().unwrap().echoes += 1;
+    fn checked_echo(&self, _: SocketAddr, _: SocketAddr, full_size: bool) {
+        let mut checks = self.1.checks.lock().unwrap();
+        checks.echoes += 1;
+        checks.full_echoes += usize::from(full_size);
         self.1.reflected.notify_one();
     }
     fn unanswered(&self, _: SocketAddr) {
@@ -128,9 +130,6 @@ impl PacketPort for Observed {
             checks.sent += 1;
             checks.sent_bytes += wire.len();
             checks.full += usize::from(wire.len() == FULL_UDP_LEN);
-            if self.1.blackhole.load(Ordering::Relaxed) {
-                checks.lost();
-            }
         }
         if wire[0] != UDP_DATA && self.1.miss_echo.swap(false, Ordering::Relaxed) {
             self.1.missed.notify_one();
@@ -151,7 +150,10 @@ impl PacketPort for Observed {
         if self.1.bad_source.load(Ordering::Relaxed) {
             return true;
         }
-        if self.1.blackhole.load(Ordering::Relaxed) {
+        if self.1.blackhole.load(Ordering::Acquire) {
+            if wire[0] != UDP_DATA {
+                self.1.timeline.lock().unwrap().lost();
+            }
             if wire.len() == FULL_UDP_LEN && wire[0] != UDP_DATA {
                 self.1.lost_checks.fetch_add(1, Ordering::Relaxed);
                 self.1.lost_check.notify_one();
@@ -243,12 +245,18 @@ async fn verified_leg(
     interval_ms: u64,
     check: impl AsyncFnOnce(&mut PacketLeg, &mut PacketLeg, &Traffic),
 ) {
-    verified_leg_with_size_check(dual, interval_ms, Duration::ZERO, check).await;
+    verified_leg_with_size_check(
+        dual,
+        Duration::from_millis(interval_ms),
+        Duration::ZERO,
+        check,
+    )
+    .await;
 }
 
 async fn verified_leg_with_size_check(
     dual: bool,
-    interval_ms: u64,
+    interval: Duration,
     size_recheck: Duration,
     check: impl AsyncFnOnce(&mut PacketLeg, &mut PacketLeg, &Traffic),
 ) {
@@ -262,7 +270,7 @@ async fn verified_leg_with_size_check(
     .await;
     let addr = fixture.udp.unwrap();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
-        .with_udp_check_interval(Duration::from_millis(interval_ms))
+        .with_udp_check_interval(interval)
         .with_udp_size_recheck(size_recheck);
     let mut wait = packets.wait(&server).await.unwrap();
     let (mut left, mut right) =
@@ -476,7 +484,7 @@ pub(super) async fn exercise(_linux_mtu: bool) {
     exercise_with_phase(_linux_mtu, None).await;
 }
 
-async fn exercise_with_phase(_linux_mtu: bool, offset_ms: Option<u64>) {
+async fn exercise_with_phase(_linux_mtu: bool, profile: Option<loss::Cut>) {
     let harness = RealPairingHarness::start("packet-udp").await;
     let signer = harness.seam.identity_signer().await.unwrap();
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [42; 32]);
@@ -492,8 +500,10 @@ async fn exercise_with_phase(_linux_mtu: bool, offset_ms: Option<u64>) {
         super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
     let addr = fixture.udp.unwrap();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
-    let packets = if offset_ms.is_some() {
-        packets.with_udp_check_interval(loss::CHECK)
+    let packets = if profile.is_some() {
+        packets
+            .with_udp_check_interval(loss::CHECK)
+            .with_udp_size_recheck(loss::FULL_CHECK)
     } else {
         packets
             .with_udp_check_interval(Duration::from_millis(260))
@@ -577,157 +587,169 @@ async fn exercise_with_phase(_linux_mtu: bool, offset_ms: Option<u64>) {
     viewer.set_packet_demand(demand.clone());
     // This fixture owns its ports. Don't start actual direct traversal.
     assert!(viewer.start_traversal(Default::default(), |_| std::future::pending()));
-    for (i, (left, right)) in [
-        (true, true),
-        (false, true),
-        (false, false),
-        (true, false),
-        (true, true),
-        (true, true),
-        (true, false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if offset_ms.is_some() && i > 0 {
-            // The measurement starts on the same mixed pair as the
-            // active-loss regression. Skip its earlier port replacements.
-            assert!(serve.replace(None).await);
-            break;
-        }
-        let start = std::time::Instant::now();
-        match i {
-            0 => (),
-            1 => {
-                c.blackhole.store(true, Ordering::Relaxed);
-                c.wait_for_losses(3).await;
-                // Establish framed ingress before measuring replies.
-                conn.check_health().await.unwrap();
-            }
-            2 => assert!(serve.replace(None).await),
-            3 => {
-                // Rotate while suspect. New keys still need their own full proof.
-                c.standby.store(true, Ordering::Relaxed);
-                c.rotate.store(true, Ordering::Relaxed);
-                c.rebound.notified().await;
-                c.wait_for_losses(6).await;
-                // No further check once the round closes on an inactive leg.
-                assert!(
-                    timeout(Duration::from_millis(850), c.wait_for_losses(7))
-                        .await
-                        .is_err()
+    if let Some(cut) = profile {
+        cut.measure(
+            &c,
+            &s,
+            async || {
+                harness
+                    .update_peer(
+                        peer.fingerprint(),
+                        UpdatePeerRequest::holding([PeerCapability::UsageRead]),
+                    )
+                    .await;
+                assert_eq!(
+                    updates.next().await.unwrap().grant.capabilities,
+                    Some(vec![PeerCapability::UsageRead])
                 );
-                c.standby.store(false, Ordering::Relaxed);
-                demand.upgrades = true;
-                viewer.set_packet_demand(demand.clone());
-                timeout(Duration::from_secs(2), c.rebound.notified())
-                    .await
-                    .expect("app demand wakes idle recovery");
-                // Drain the last successful observation before restoring the link.
-                c.reflected.notified().await;
-                c.blackhole.store(false, Ordering::Relaxed);
-                c.reflected.notified().await;
-            }
-            4 => assert!(serve.replace(Some(observe(&served, &s))).await),
-            6 => {
-                // A reduced MTU on just the return path still passes small echoes.
-                // A replacement has dropped the original observer already.
-                s.retired.notified().await;
-                if _linux_mtu {
-                    #[cfg(feature = "test-support")]
-                    super::nat_lab::reject_oversized_return(&serve, addr).await;
-                } else {
-                    s.short_return.store(true, Ordering::Relaxed);
-                    s.wait_for_return_loss().await;
-                }
-            }
-            _ => {
-                assert!(serve.replace(Some(observe(&served, &s))).await);
-                assert!(call.replace(Some(observe(&caller, &c))).await);
-            }
-        }
-        let counts = || {
-            [&c, &s].map(|leg| {
-                [
-                    leg.sent.load(Ordering::Relaxed),
-                    leg.received.load(Ordering::Relaxed),
-                ]
-            })
-        };
-        let before = counts();
-        let cap = if i % 2 == 0 {
-            PeerCapability::SessionsRead
-        } else {
-            PeerCapability::UsageRead
-        };
-        harness
-            .update_peer(peer.fingerprint(), UpdatePeerRequest::holding([cap]))
-            .await;
-        let load = async {
-            for result in futures_util::future::join_all((0..8).map(|_| conn.check_health())).await
-            {
+            },
+            async || {
                 assert!(matches!(
-                    result.unwrap(),
+                    conn.check_health().await.unwrap(),
                     H3HealthCheckOutcome::Compatible(_)
                 ));
-            }
-        };
-        let (update, control) = tokio::join!(
-            async {
-                let update = updates.next().await;
-                (update, start.elapsed().as_micros())
             },
-            async {
-                load.await;
-                start.elapsed().as_micros()
-            }
-        );
-        let (update, output) = update;
-        eprintln!("transition-{i} control_us={control} output_us={output}");
-        assert_eq!(update.unwrap().grant.capabilities, Some(vec![cap]));
-        for ((old, new), enabled) in before.into_iter().zip(counts()).zip([left, right]) {
-            for (a, b) in old.into_iter().zip(new) {
-                assert_eq!(b > a, enabled, "transition {i}, counts {old:?} -> {new:?}");
-            }
-        }
-        assert_eq!(id, conn.stable_id());
-        assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
-    }
-    // Now interrupt the remaining UDP leg while issuing real work. Do
-    // not wait for the driver to detect loss before asking for output.
-    let interrupted = if let Some(offset) = offset_ms {
-        c.wait_echoes(1).await;
-        c.cut_after_echo(offset, &c.blackhole).await
+        )
+        .await;
     } else {
+        for (i, (left, right)) in [
+            (true, true),
+            (false, true),
+            (false, false),
+            (true, false),
+            (true, true),
+            (true, true),
+            (true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = std::time::Instant::now();
+            match i {
+                0 => (),
+                1 => {
+                    c.blackhole.store(true, Ordering::Relaxed);
+                    c.wait_for_losses(3).await;
+                    // Establish framed ingress before measuring replies.
+                    conn.check_health().await.unwrap();
+                }
+                2 => assert!(serve.replace(None).await),
+                3 => {
+                    // Rotate while suspect. New keys still need their own full proof.
+                    c.standby.store(true, Ordering::Relaxed);
+                    c.rotate.store(true, Ordering::Relaxed);
+                    c.rebound.notified().await;
+                    c.wait_for_losses(6).await;
+                    // No further check once the round closes on an inactive leg.
+                    assert!(
+                        timeout(Duration::from_millis(850), c.wait_for_losses(7))
+                            .await
+                            .is_err()
+                    );
+                    c.standby.store(false, Ordering::Relaxed);
+                    demand.upgrades = true;
+                    viewer.set_packet_demand(demand.clone());
+                    timeout(Duration::from_secs(2), c.rebound.notified())
+                        .await
+                        .expect("app demand wakes idle recovery");
+                    // Drain the last successful observation before restoring the link.
+                    c.reflected.notified().await;
+                    c.blackhole.store(false, Ordering::Relaxed);
+                    c.reflected.notified().await;
+                }
+                4 => assert!(serve.replace(Some(observe(&served, &s))).await),
+                6 => {
+                    // A reduced MTU on just the return path still passes small echoes.
+                    // A replacement has dropped the original observer already.
+                    s.retired.notified().await;
+                    if _linux_mtu {
+                        #[cfg(feature = "test-support")]
+                        super::nat_lab::reject_oversized_return(&serve, addr).await;
+                    } else {
+                        s.short_return.store(true, Ordering::Relaxed);
+                        s.wait_for_return_loss().await;
+                    }
+                }
+                _ => {
+                    assert!(serve.replace(Some(observe(&served, &s))).await);
+                    assert!(call.replace(Some(observe(&caller, &c))).await);
+                }
+            }
+            let counts = || {
+                [&c, &s].map(|leg| {
+                    [
+                        leg.sent.load(Ordering::Relaxed),
+                        leg.received.load(Ordering::Relaxed),
+                    ]
+                })
+            };
+            let before = counts();
+            let cap = if i % 2 == 0 {
+                PeerCapability::SessionsRead
+            } else {
+                PeerCapability::UsageRead
+            };
+            harness
+                .update_peer(peer.fingerprint(), UpdatePeerRequest::holding([cap]))
+                .await;
+            let load = async {
+                for result in
+                    futures_util::future::join_all((0..8).map(|_| conn.check_health())).await
+                {
+                    assert!(matches!(
+                        result.unwrap(),
+                        H3HealthCheckOutcome::Compatible(_)
+                    ));
+                }
+            };
+            let (update, control) = tokio::join!(
+                async {
+                    let update = updates.next().await;
+                    (update, start.elapsed().as_micros())
+                },
+                async {
+                    load.await;
+                    start.elapsed().as_micros()
+                }
+            );
+            let (update, output) = update;
+            eprintln!("transition-{i} control_us={control} output_us={output}");
+            assert_eq!(update.unwrap().grant.capabilities, Some(vec![cap]));
+            for ((old, new), enabled) in before.into_iter().zip(counts()).zip([left, right]) {
+                for (a, b) in old.into_iter().zip(new) {
+                    assert_eq!(b > a, enabled, "transition {i}, counts {old:?} -> {new:?}");
+                }
+            }
+            assert_eq!(id, conn.stable_id());
+            assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
+        }
+        // Now interrupt the remaining UDP leg while issuing real work. Do
+        // not wait for the driver to detect loss before asking for output.
         c.blackhole.store(true, Ordering::Relaxed);
-        std::time::Instant::now()
-    };
-    let output = async {
-        harness
-            .update_peer(
-                peer.fingerprint(),
-                UpdatePeerRequest::holding([PeerCapability::UsageRead]),
-            )
-            .await;
-        assert_eq!(
-            updates.next().await.unwrap().grant.capabilities,
-            Some(vec![PeerCapability::UsageRead])
-        );
-        interrupted.elapsed().as_micros()
-    };
-    let control = async {
-        assert!(matches!(
-            conn.check_health().await.unwrap(),
-            H3HealthCheckOutcome::Compatible(_)
-        ));
-        interrupted.elapsed().as_micros()
-    };
-    let (output, control) = tokio::join!(output, control);
-    if let Some(offset_ms) = offset_ms {
-        c.framed.notified().await;
-        c.checks.lock().unwrap().report("active", offset_ms);
+        let interrupted = std::time::Instant::now();
+        let output = async {
+            harness
+                .update_peer(
+                    peer.fingerprint(),
+                    UpdatePeerRequest::holding([PeerCapability::UsageRead]),
+                )
+                .await;
+            assert_eq!(
+                updates.next().await.unwrap().grant.capabilities,
+                Some(vec![PeerCapability::UsageRead])
+            );
+            interrupted.elapsed().as_micros()
+        };
+        let control = async {
+            assert!(matches!(
+                conn.check_health().await.unwrap(),
+                H3HealthCheckOutcome::Compatible(_)
+            ));
+            interrupted.elapsed().as_micros()
+        };
+        let (output, control) = tokio::join!(output, control);
+        eprintln!("active-loss control_us={control} output_us={output}");
     }
-    eprintln!("active-loss control_us={control} output_us={output}");
     assert_eq!(id, conn.stable_id());
     assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
     drop((updates, conn, outgoing, _incoming, wait));

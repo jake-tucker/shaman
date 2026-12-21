@@ -625,7 +625,9 @@ impl Driver {
                             }
                             R::Pong { id } => {
                                 #[cfg(feature = "test-support")]
-                                udp.observe_pong(id);
+                                if let Some(port) = udp.framed_return_port(id) {
+                                    port.framed_return_confirmed();
+                                }
                                 if return_path.pong(id) {
                                     negotiating = false;
                                     udp.acknowledge();

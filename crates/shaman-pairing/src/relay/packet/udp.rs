@@ -18,7 +18,10 @@ pub trait PacketPort: Send + Sync {
     fn poll_before_expiry(&self, _serial: u64) -> bool {
         false
     }
-    /// The local leg has switched and queued the relay preference.
+    /// UDP is no longer eligible for local sends on this leg.
+    #[cfg(feature = "test-support")]
+    fn framed_send_selected(&self) {}
+    /// The return-path preference was queued for the relay.
     #[cfg(feature = "test-support")]
     fn framed_return_requested(&self) {}
     /// The relay processed our request to return data over the stream.
@@ -192,12 +195,8 @@ impl Path {
     }
 
     #[cfg(feature = "test-support")]
-    pub(super) fn observe_pong(&self, id: u64) {
-        if id == PING_PREFER_FRAMED
-            && let Some(port) = &self.port
-        {
-            port.framed_return_confirmed();
-        }
+    pub(super) fn framed_return_port(&self, id: u64) -> Option<&dyn PacketPort> {
+        self.port.as_deref().filter(|_| id == PING_PREFER_FRAMED)
     }
 
     pub(super) fn retire(&mut self, control: &mut Control, queue: &mpsc::Sender<S>) -> Result<()> {
@@ -445,6 +444,10 @@ impl Path {
                     self.last_observed.take()
                 );
                 self.begin_round(timings.interval);
+                #[cfg(feature = "test-support")]
+                if let Some(port) = &self.port {
+                    port.framed_send_selected();
+                }
             }
             Phase::Rechecking {
                 deadline, wrote, ..
@@ -670,9 +673,7 @@ impl ReturnPath {
         queue_control(control, queue, S::Ping { id })?;
         self.pending = true;
         #[cfg(feature = "test-support")]
-        if id == PING_PREFER_FRAMED
-            && let Some(port) = &path.port
-        {
+        if let Some(port) = path.framed_return_port(id) {
             port.framed_return_requested();
         }
         Ok(())
