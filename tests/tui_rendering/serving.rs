@@ -321,6 +321,15 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
             .join("\n")
             .contains("https://relay-20.example")
     );
+    // Exceeding the relay limit never silently shortens the offer.
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    for _ in 0..4 {
+        press(&mut application, KeyCode::Char(' '));
+        press(&mut application, KeyCode::Up);
+    }
     let ApplicationTransition::IssueInvite { request, .. } =
         press(&mut application, KeyCode::Enter)
     else {
@@ -1404,11 +1413,20 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::Managed(
-                ManagedEvent::ServingDirectAddresses(updated_picker_addrs.clone()),
+                ManagedEvent::ServingDirectAddresses(shaman::protocol::InviteSources {
+                    addresses: updated_picker_addrs.clone(),
+                    ..Default::default()
+                }),
             ))
             .expect("update open picker addresses"),
         ApplicationTransition::Continue
     );
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let changed = rendered_application_rows_at(&application, 120, 32).join(" ");
+    assert!(changed.contains("selected ways changed"), "{changed}");
     let ApplicationTransition::IssueInvite { request, issuance } =
         press(&mut application, KeyCode::Enter)
     else {
@@ -1449,10 +1467,10 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::Managed(
-                ManagedEvent::ServingDirectAddresses(vec![SocketAddr::from((
-                    Ipv4Addr::new(10, 0, 0, 99),
-                    7443,
-                ))]),
+                ManagedEvent::ServingDirectAddresses(shaman::protocol::InviteSources {
+                    addresses: vec![SocketAddr::from((Ipv4Addr::new(10, 0, 0, 99), 7443,))],
+                    ..Default::default()
+                }),
             ))
             .expect("apply read-only direct address push"),
         ApplicationTransition::Continue,
@@ -1515,7 +1533,10 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::Managed(
-                ManagedEvent::ServingDirectAddresses(vec![new_addr]),
+                ManagedEvent::ServingDirectAddresses(shaman::protocol::InviteSources {
+                    addresses: vec![new_addr],
+                    ..Default::default()
+                }),
             ))
             .expect("push newer live direct addresses"),
         ApplicationTransition::Continue

@@ -3,6 +3,14 @@ use shaman_client_model::access::{PeerAnswer, PeerAsk};
 use shaman_managed_client::Administration;
 use std::time::Duration;
 
+/// Submit the reviewed sources once. A changed offer needs a new decision.
+pub async fn issue_invite(
+    local: &Administration,
+    request: shaman_protocol::IssueInviteRequest,
+) -> anyhow::Result<shaman_protocol::IssuedInvite> {
+    local.issue_invite(request).await
+}
+
 /// Never retry a lost activation reply. Both clients follow the authoritative
 /// settings and running state on their local event stream.
 pub async fn prepare_serving(

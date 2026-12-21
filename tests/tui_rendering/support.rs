@@ -404,7 +404,17 @@ pub fn begin_invite(application: &mut Application) -> shaman::tui::ServeRequest 
 /// The Invite asked for where `ways` are chosen, and nothing is changed of what
 /// whoever redeems it may do.
 pub fn offering(ways: Vec<shaman::protocol::Way>) -> shaman::protocol::IssueInviteRequest {
-    shaman::protocol::IssueInviteRequest::offering(ways)
+    let network = ways.iter().find_map(|w| match w {
+        shaman::protocol::Way::Direct(a) => Some(shaman::protocol::ReviewedNetwork {
+            listener: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, a.port())),
+            udp: None,
+            automatic: true,
+        }),
+        _ => None,
+    });
+    let mut request = shaman::protocol::IssueInviteRequest::offering(ways);
+    request.reviewed_network = network;
+    request
         .granting(shaman::protocol::PeerGrantPreset::Operate.grant())
         .with_reviewed_sharing(true, false, false)
 }

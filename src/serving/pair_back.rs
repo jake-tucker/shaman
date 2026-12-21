@@ -4006,6 +4006,7 @@ mod tests {
         // and holds an accepted pair-back offer.
         let (invite, _) = b
             .issue_invite_granting(crate::protocol::IssueInviteRequest {
+                reviewed_network: None,
                 ways: vec![b_way],
                 configured_hostnames: Vec::new(),
                 invite_only_hostnames: Vec::new(),

@@ -958,7 +958,15 @@ impl Window {
         command: shaman_client_model::commands::SemanticCommandId,
         tx: &mut Tx,
     ) {
-        if command == super::SemanticCommandId::ServeRetry && self.model.serving_needs_retry() {
+        if matches!(
+            command,
+            super::SemanticCommandId::ServeIssueInvite | super::SemanticCommandId::ServeClose
+        ) {
+            self.model.invite_way_command(command, None);
+            tx.focus_when_shown("invite-ways", true);
+        } else if command == super::SemanticCommandId::ServeRetry
+            && self.model.serving_needs_retry()
+        {
             self.defer_for_identity(&shaman_protocol::SettingMutation::ServingEnabled {
                 value: Some(true),
             });
@@ -1054,6 +1062,67 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .label(TURN_OFF)
                 .press_on_return(),
         );
+    }
+    if serving.enabled {
+        use shaman_client_model::invite_ways::Source;
+        let review = window.model.invite_ways();
+        let (label, command) = if review.is_some() {
+            ("Cancel invite draft", SemanticCommandId::ServeClose)
+        } else {
+            ("Review invite ways", SemanticCommandId::ServeIssueInvite)
+        };
+        card = card.child(
+            Button::new(label)
+                .variant(ButtonVariant::Outline)
+                .disabled(
+                    review.is_none()
+                        && (!window.model.access_reading().ready
+                            || window.model.access_reading().running != Some(true)),
+                )
+                .on_press(move |w: &mut Window, tx: &mut Tx| w.serving_command(command, tx))
+                .build(kit)
+                .key("invite-ways")
+                .tab_index(super::MAIN_TAB_INDEX)
+                .label(label)
+                .press_on_return(),
+        );
+        if let Some(review) = review {
+            for (source, checked, name) in review.rows {
+                let key = match &source {
+                    Source::Network => "invite-network".into(),
+                    Source::Wsl => "invite-wsl".into(),
+                    Source::Relay(a) => format!("invite-relay-{a}"),
+                };
+                let label = format!("{} · {name}", if checked { "Included" } else { "Omitted" });
+                card = card.child(
+                    Button::new(label.clone())
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!window.model.access_reading().ready)
+                        .on_press(move |w: &mut Window, _: &mut Tx| {
+                            w.model.invite_way_command(
+                                SemanticCommandId::ServeToggleAddress,
+                                Some(source.clone()),
+                            );
+                        })
+                        .build(kit)
+                        .key(key)
+                        .tab_index(super::MAIN_TAB_INDEX)
+                        .label(label)
+                        .press_on_return(),
+                );
+            }
+            for (i, note) in review.notices {
+                card = card.child(
+                    text(note.clone())
+                        .key(format!("invite-way-note-{i}"))
+                        .role("status")
+                        .label(note)
+                        .font(kit.ty.small)
+                        .color(c.text_base)
+                        .wrap(),
+                );
+            }
+        }
     }
     if window.model.serving_needs_retry() {
         card = card.child(

@@ -2569,6 +2569,94 @@ impl ServingController {
         Ok(self.issue_invite_granting(request).await?.0)
     }
 
+    // Re-read only the selected sources at the point we replace the live token.
+    fn check_invite_sources(
+        &self,
+        request: &IssueInviteRequest,
+    ) -> std::result::Result<(), PairingFailure> {
+        let listener = self.listening.borrow().clone();
+        let host = self.wsl_listening.borrow().clone();
+        let changed = |what: &str| {
+            PairingFailure::new(
+                SessionErrorCode::InvalidInviteWays,
+                format!("{what} changed. Review the ways and create the invite again."),
+            )
+        };
+        for way in &request.ways {
+            if matches!(way, Way::Relay(_) | Way::Wsl { .. })
+                && self.offered(way, &listener, &host).ok().flatten().is_none()
+            {
+                return Err(changed(&way.to_string()));
+            }
+        }
+        let Some(review) = &request.reviewed_network else {
+            return Ok(());
+        };
+        if !listener.reachable_by_others()
+            || listener
+                != (ListenerState::Open {
+                    address: review.listener,
+                })
+            || self
+                .advertised_udp_listener()
+                .map(|u| (u.address, u.dual_stack))
+                != review.udp
+        {
+            return Err(changed("Network listener or ports"));
+        }
+        if review.automatic {
+            let snapshot = self.direct_addresses.snapshot();
+            if let DirectAddressSnapshot::Open {
+                last_error: Some(reason @ DirectScanFailure::Overflow { .. }),
+                ..
+            }
+            | DirectAddressSnapshot::OpenUnavailable {
+                reason: reason @ DirectScanFailure::Overflow { .. },
+                ..
+            } = &snapshot
+            {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    reason.to_string(),
+                ));
+            }
+            let mut actual = snapshot.active_direct_addresses();
+            let mut selected = request
+                .ways
+                .iter()
+                .filter_map(|w| {
+                    if let Way::Direct(a) = w {
+                        Some(*a)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            selected.sort_unstable();
+            if actual != selected
+                || selected
+                    .iter()
+                    .any(|a| self.direct_address_policy.normalize_socket_addr(*a).ok() != Some(*a))
+            {
+                return Err(changed("Network addresses"));
+            }
+            let mut names = self
+                .configured_hostnames
+                .borrow()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            let mut selected_names = request.configured_hostnames.clone();
+            names.sort();
+            selected_names.sort();
+            if names != selected_names {
+                return Err(changed("Configured hostnames"));
+            }
+        }
+        Ok(())
+    }
+
     /// Issues an Invite as [`Self::issue_invite`] does, answering what it
     /// grants too.
     pub(crate) async fn issue_invite_granting(
@@ -2607,12 +2695,20 @@ impl ServingController {
                 }
             }
         }
-        let listening = self.listening.borrow().clone();
-        if matches!(listening, ListenerState::Open { .. }) {
+        if (request.ways.iter().any(|w| matches!(w, Way::Direct(_)))
+            || request
+                .reviewed_network
+                .as_ref()
+                .is_some_and(|r| r.automatic))
+            && matches!(*self.listening.borrow(), ListenerState::Open { .. })
+        {
             let _ = self.direct_addresses.refresh().await;
         }
+        let listening = self.listening.borrow().clone();
         let wsl_listening = self.wsl_listening.borrow().clone();
-
+        if request.reviewed_network.is_some() {
+            self.check_invite_sources(&request)?;
+        }
         let has_structured_extras = !request.configured_hostnames.is_empty()
             || !request.invite_only_hostnames.is_empty()
             || !request.manual_addresses.is_empty();
@@ -2708,7 +2804,9 @@ impl ServingController {
                 PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
             })?;
             let offer = filter_offer_udp_coverage(offer, advertised_udp);
-            return self.issue_invite_offer(&offer, grant, sharing).await;
+            return self
+                .issue_invite_offer(&offer, grant, sharing, &request)
+                .await;
         }
 
         let mut ways = Vec::with_capacity(request.ways.len());
@@ -2828,33 +2926,7 @@ impl ServingController {
             advertised_udp.is_some(),
             self.direct_address_policy,
         )?;
-        let expires_at = tokio::time::Instant::now() + self.invite_ttl;
-        let serial = {
-            let mut invites = self
-                .invites
-                .lock()
-                .expect("Invite ledger lock is not poisoned");
-            for issued in &mut invites.issued {
-                if matches!(issued.state, TokenState::Outstanding) && issued.bound_to.is_none() {
-                    issued.state = TokenState::Superseded;
-                }
-            }
-            invites.issued.push(IssuedToken {
-                token,
-                expires_at,
-                state: TokenState::Outstanding,
-                bound_to: None,
-                grant: grant.clone(),
-                sharing,
-            });
-            invites.issuing(expires_at)
-        };
-        let issued = IssuedInvite {
-            invite,
-            serial,
-            ways,
-        };
-        Ok((issued, grant))
+        self.commit_invite(&request, token, invite, ways, grant, sharing)
     }
 
     /// Issues an Invite encoding a validated Phase 1 [`shaman_pairing::StagedOffer`]
@@ -2865,6 +2937,7 @@ impl ServingController {
         offer: &shaman_pairing::StagedOffer,
         grant: PeerGrant,
         sharing: InviteSharingPolicy,
+        request: &IssueInviteRequest,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
         {
             let mut active = self.active.lock().await;
@@ -2896,12 +2969,25 @@ impl ServingController {
             self.direct_address_policy,
         )?;
         let ways = shaman_pairing::invite_v2::project_staged_ways(&offer.ways);
+        self.commit_invite(request, token, invite, ways, grant, sharing)
+    }
+
+    fn commit_invite(
+        &self,
+        request: &IssueInviteRequest,
+        token: InviteToken,
+        invite: crate::protocol::InviteText,
+        ways: Vec<Way>,
+        grant: PeerGrant,
+        sharing: InviteSharingPolicy,
+    ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
         let serial = {
             let mut invites = self
                 .invites
                 .lock()
                 .expect("Invite ledger lock is not poisoned");
+            self.check_invite_sources(request)?;
             for issued in &mut invites.issued {
                 if matches!(issued.state, TokenState::Outstanding) && issued.bound_to.is_none() {
                     issued.state = TokenState::Superseded;
@@ -12194,6 +12280,7 @@ mod tests {
         //    (type 9), explicit manual IP (type 7), and automatic IP (type 1).
         let (issued, _) = serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(active_ip, port))],
                 configured_hostnames: vec!["home.example".to_owned()],
                 invite_only_hostnames: vec!["edge.example:8443".to_owned()],
@@ -12206,6 +12293,46 @@ mod tests {
             })
             .await
             .unwrap_or_else(|e| panic!("structured invite issuance succeeds: {}", e.message));
+        let mut reviewed =
+            IssueInviteRequest::offering(vec![Way::Direct(SocketAddr::new(vanished_ip, port))]);
+        reviewed.reviewed_network = Some(crate::protocol::ReviewedNetwork {
+            listener: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+            udp: serving
+                .advertised_udp_listener()
+                .map(|u| (u.address, u.dual_stack)),
+            automatic: true,
+        });
+        assert!(
+            serving
+                .issue_invite_granting(reviewed.clone())
+                .await
+                .is_err()
+        );
+        reviewed.ways = vec![Way::Direct(SocketAddr::new(active_ip, port))];
+        reviewed.configured_hostnames.push("removed.example".into());
+        assert!(
+            serving
+                .issue_invite_granting(reviewed.clone())
+                .await
+                .is_err()
+        );
+        reviewed.configured_hostnames.clear();
+        assert!(serving.check_invite_sources(&reviewed).is_ok());
+        let mut stale_udp = reviewed.clone();
+        stale_udp.reviewed_network.as_mut().unwrap().udp =
+            Some(("0.0.0.0:0".parse().unwrap(), false));
+        assert!(serving.issue_invite_granting(stale_udp).await.is_err());
+        let mut stale_host = reviewed.clone();
+        stale_host.ways.push(Way::Wsl { port: 50100 });
+        assert!(serving.issue_invite_granting(stale_host).await.is_err());
+        reviewed
+            .reviewed_network
+            .as_mut()
+            .unwrap()
+            .listener
+            .set_port(0);
+        assert!(serving.issue_invite_granting(reviewed).await.is_err());
+        assert_eq!(serving.invite_standing().borrow().serial, issued.serial);
         let decoded = parse_staged_user_invite_v2(&issued.invite.0).expect("decode v2 invite");
         assert!(
             decoded.ways.iter().any(|way| matches!(
@@ -12261,6 +12388,7 @@ mod tests {
         //    and issue_invite MUST stay Automatic (never reclassified as Manual).
         let (vanished_issued, _) = serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(vanished_ip, port))],
                 configured_hostnames: Vec::new(),
                 invite_only_hostnames: Vec::new(),
@@ -12297,6 +12425,7 @@ mod tests {
             .collect();
         let overflow_err = match serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_network: None,
                 ways: ips_65,
                 configured_hostnames: vec!["home.example".to_owned()],
                 invite_only_hostnames: Vec::new(),
@@ -12391,6 +12520,7 @@ mod tests {
         };
         let (_invite, default_grant) = serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     port,

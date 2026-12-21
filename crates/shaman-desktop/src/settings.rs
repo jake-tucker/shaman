@@ -1508,6 +1508,7 @@ impl Window {
     }
 
     pub(crate) fn dismiss_settings(&mut self) {
+        self.model.invite_choices = None;
         self.model.identity_step = Default::default();
         self.settings.close();
     }

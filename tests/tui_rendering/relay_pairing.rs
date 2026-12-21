@@ -449,6 +449,36 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
 }
 
 #[test]
+fn selected_relay_lapse_stops_issuance_without_substituting_another_way() {
+    let mut app = serving_application(true);
+    push(&mut app, 1, vec![serving_through(logged_in(COMPANY))]);
+    open_serve(&mut app, vec![direct()]);
+    push(
+        &mut app,
+        2,
+        vec![
+            serving_through(relay(COMPANY)),
+            serving_through(logged_in(OTHER)),
+        ],
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&app).contains("Restore login"));
+    push(
+        &mut app,
+        3,
+        vec![
+            serving_through(logged_in(COMPANY)),
+            serving_through(logged_in(OTHER)),
+        ],
+    );
+    let (_, asked) = issuance(press(&mut app, KeyCode::Enter));
+    assert_eq!(asked.ways, vec![direct(), Way::Relay(COMPANY.to_owned())]);
+}
+
+#[test]
 fn serve_follows_the_relays_as_the_server_pushes_them_while_the_ways_are_chosen() {
     let mut application = serving_application(true);
     push(&mut application, 1, vec![logged_in(COMPANY)]);
@@ -524,9 +554,14 @@ fn serve_offers_no_address_while_the_listener_is_off_and_follows_it_as_it_turns(
     );
     assert!(!ways.contains(LISTENER_OFF), "{ways}");
 
-    // Closed again before the Invite is issued, it offers it no more.
+    // Losing a selected group must not silently turn this into a relay-only invite.
     deliver_settings(&mut application, listening(false));
     deliver_listener(&mut application, ListenerState::Off);
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    press(&mut application, KeyCode::Char(' '));
     let (_, issuance) = issuance(press(&mut application, KeyCode::Enter));
     assert_eq!(issuance.ways, vec![Way::Relay(COMPANY.to_owned())]);
 }
@@ -1775,6 +1810,14 @@ fn a_relay_a_push_removes_above_the_keys_leaves_them_on_the_way_they_were_on() {
     // Another Client removes the Relay above the one the keys are on.
     push(&mut application, 2, vec![offered(b), offered(c)]);
     press(&mut application, KeyCode::Char(' '));
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    // The withdrawn selection remains at the end until cleared.
+    press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Char(' '));
     let (_, asked) = issuance(press(&mut application, KeyCode::Enter));
     assert_eq!(
         asked.ways,
@@ -1782,7 +1825,7 @@ fn a_relay_a_push_removes_above_the_keys_leaves_them_on_the_way_they_were_on() {
         "Space left out the way the keys were on, not the one that moved under them"
     );
 
-    // Where the way the keys are on goes itself, they move to its neighbour.
+    // Where the selected way itself goes, focus follows it to its recovery row.
     let mut application = serving_application(true);
     push(
         &mut application,
@@ -1795,7 +1838,10 @@ fn a_relay_a_push_removes_above_the_keys_leaves_them_on_the_way_they_were_on() {
     push(&mut application, 2, vec![offered(a), offered(c)]);
     press(&mut application, KeyCode::Char(' '));
     let (_, asked) = issuance(press(&mut application, KeyCode::Enter));
-    assert_eq!(asked.ways, vec![direct(), Way::Relay(a.to_owned())]);
+    assert_eq!(
+        asked.ways,
+        vec![direct(), Way::Relay(a.to_owned()), Way::Relay(c.to_owned())]
+    );
 }
 
 // Answers the reader has moved past.

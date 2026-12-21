@@ -61,9 +61,9 @@
 //! taken down as the Invite ends: redeemed, the view closes on the overlay
 //! saying which Peer paired; ended any other way, the view says so instead.
 
+use shaman_client_model::invite_ways::{self, Choices, Source};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
     net::SocketAddr,
     ops::Range,
 };
@@ -146,14 +146,26 @@ pub(super) const TOO_SMALL: &str = "This terminal is too small to show what serv
 pub(super) struct ServeWays<'a> {
     pub(super) listener: &'a ListenerState,
     pub(super) relays: &'a RelayOverlay,
+    selected: &'a Choices,
+    sources: Option<&'a crate::protocol::InviteSources>,
     pub(super) configured_hostnames: &'a [String],
 }
 
 impl<'a> ServeWays<'a> {
+    pub(super) fn selecting(mut self, selected: &'a Choices) -> Self {
+        self.selected = selected;
+        self
+    }
+    pub(super) fn observed(mut self, sources: &'a crate::protocol::InviteSources) -> Self {
+        self.sources = Some(sources);
+        self
+    }
     #[cfg(test)]
     pub(super) fn of(listener: &'a ListenerState, relays: &'a RelayOverlay) -> Self {
         Self {
             listener,
+            selected: Choices::empty(),
+            sources: None,
             relays,
             configured_hostnames: &[],
         }
@@ -166,6 +178,8 @@ impl<'a> ServeWays<'a> {
     ) -> Self {
         Self {
             listener,
+            selected: Choices::empty(),
+            sources: None,
             relays,
             configured_hostnames,
         }
@@ -470,6 +484,7 @@ pub(super) enum CandidateFocus {
     AutomaticDirect,
     /// An explicit staged invite-only hostname or manual IP endpoint.
     StagedExtra(String),
+    Host,
     /// A WSL or Relay row.
     Way(Way),
 }
@@ -489,6 +504,7 @@ pub(super) enum CandidateKind {
         kind: DirectExtraKind,
         label: String,
     },
+    Unavailable(Source),
     /// A single WSL or Relay way.
     Way(Way),
 }
@@ -502,10 +518,8 @@ struct Choice {
     /// The machine's own addresses, as found when the picker opened, listed
     /// while the Serving listener listens.
     addresses: Vec<Way>,
-    /// When `true`, omits all automatic direct ways (listener IPs and
-    /// configured hostnames) from this invite alone (UI equivalent of
-    /// `--no-addresses`).
-    omit_automatic_direct: bool,
+    drawn: RefCell<Option<DrawnSources>>,
+
     /// Explicit invite-only direct hostnames (`HOST` or `HOST:PORT`) added to
     /// this invite in staged mode.
     invite_only_hostnames: Vec<crate::protocol::HostnameSpec>,
@@ -514,11 +528,6 @@ struct Choice {
     manual_ips: Vec<crate::protocol::ManualIpEndpoint>,
     /// The host-only WSL way, where WSL serving is listening.
     wsl: Option<Way>,
-    /// Explicit user toggle for the WSL way (`None` follows the default rule:
-    /// pre-selected only when WSL serving is the only enabled way, opt-in
-    /// when LAN or Relay ways are also enabled).
-    wsl_choice: Option<bool>,
-    left_out: HashSet<Way>,
     /// The row the keys are on, once they have moved.
     focus: Option<CandidateFocus>,
     /// Where among the ways the keys last stood, for them to stand by its
@@ -549,12 +558,12 @@ impl Default for Choice {
     fn default() -> Self {
         Self {
             addresses: Vec::new(),
-            omit_automatic_direct: false,
+            drawn: RefCell::default(),
+
             invite_only_hostnames: Vec::new(),
             manual_ips: Vec::new(),
             wsl: None,
-            wsl_choice: None,
-            left_out: HashSet::new(),
+
             focus: None,
             at: Cell::default(),
             error: None,
@@ -582,7 +591,31 @@ struct RelayNote {
     awaits_row_past: Option<u64>,
 }
 
+/// Facts in the last picker frame. A push and Enter may arrive in one batch.
+#[derive(Clone, Debug, PartialEq)]
+struct DrawnSources {
+    listener: ListenerState,
+    udp: Option<(SocketAddr, bool)>,
+    addresses: Vec<SocketAddr>,
+    names: Vec<String>,
+    host: Option<Way>,
+}
+
 impl Choice {
+    fn observed(&self, ways: ServeWays<'_>, staged: bool) -> DrawnSources {
+        DrawnSources {
+            listener: ways.listener.clone(),
+            udp: ways.sources.and_then(|s| s.udp),
+            addresses: self.live_addresses(ways),
+            names: if staged {
+                ways.configured_hostnames.to_vec()
+            } else {
+                vec![]
+            },
+            host: self.wsl.clone(),
+        }
+    }
+
     /// Where among `candidates` the keys stand: on the row they are on,
     /// wherever that has moved, or — where it has gone — where it stood.
     fn focused(&self, candidates: &[CandidateWay]) -> usize {
@@ -608,32 +641,16 @@ impl Choice {
     /// Live eligible automatic listener addresses stamped with the current open
     /// listener port, deduplicated and sorted.
     fn live_addresses(&self, ways: ServeWays<'_>) -> Vec<SocketAddr> {
-        let listening = match ways.listener {
-            ListenerState::Open { address } if ways.listener.reachable_by_others() => {
-                Some(address.port())
-            }
-            _ => None,
-        };
-        let Some(port) = listening else {
-            return Vec::new();
-        };
-        let mut out = self
-            .addresses
-            .iter()
-            .filter_map(|way| match way {
-                Way::Direct(address) => {
-                    let mut stamped = *address;
-                    stamped.set_port(port);
-                    DirectAddressPolicy::STANDARD
-                        .normalize_socket_addr(stamped)
-                        .ok()
+        invite_ways::addresses(
+            ways.listener,
+            self.addresses.iter().filter_map(|w| {
+                if let Way::Direct(a) = w {
+                    Some(*a)
+                } else {
+                    None
                 }
-                Way::Hostname { .. } | Way::Relay(_) | Way::Wsl { .. } | Way::Unknown => None,
-            })
-            .collect::<Vec<_>>();
-        out.sort_unstable();
-        out.dedup();
-        out
+            }),
+        )
     }
 
     /// The rows the picker lists: one automatic direct-ways toggle (replacing
@@ -650,7 +667,7 @@ impl Choice {
         let mut automatic = Vec::new();
         if !live_addresses.is_empty() || !configured_hostnames.is_empty() {
             let mut notes = Vec::new();
-            if self.omit_automatic_direct {
+            if !ways.selected.network {
                 notes.push(ListNote {
                     text: OMIT_AUTOMATIC_DIRECT_NOTE.to_owned(),
                     failed: false,
@@ -660,17 +677,11 @@ impl Choice {
                 // terminals keep following relay rows in view.
             } else {
                 if !live_addresses.is_empty() {
-                    const MAX_PREVIEW_IPS: usize = 3;
-                    let mut preview = live_addresses
+                    let preview = live_addresses
                         .iter()
-                        .take(MAX_PREVIEW_IPS)
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    if live_addresses.len() > MAX_PREVIEW_IPS {
-                        let extra = live_addresses.len() - MAX_PREVIEW_IPS;
-                        preview.push_str(&format!(" (+{extra} more)"));
-                    }
                     notes.push(ListNote {
                         text: format!("direct TCP: {preview}"),
                         failed: false,
@@ -683,18 +694,34 @@ impl Choice {
                     });
                 }
             }
+            if let Some((udp, _)) = ways.sources.and_then(|s| s.udp) {
+                notes.push(ListNote {
+                    text: format!("UDP listener · {udp}"),
+                    failed: false,
+                })
+            }
             automatic.push(CandidateWay {
                 kind: CandidateKind::AutomaticDirect {
                     addresses: live_addresses,
                     configured_hostnames,
                 },
-                chosen: !self.omit_automatic_direct,
+                chosen: ways.selected.network,
                 withheld: None,
                 action: Some(WayAction::ToggleOffered),
                 notes,
             });
         }
-        if staged_direct_ways && ways.listener.reachable_by_others() {
+        let missing = |source| CandidateWay {
+            kind: CandidateKind::Unavailable(source),
+            chosen: true,
+            withheld: None,
+            action: Some(WayAction::ToggleOffered),
+            notes: vec![],
+        };
+        if automatic.is_empty() && ways.selected.network {
+            automatic.push(missing(Source::Network))
+        }
+        if staged_direct_ways {
             for manual in &self.manual_ips {
                 automatic.push(CandidateWay {
                     kind: CandidateKind::StagedExtra {
@@ -734,31 +761,61 @@ impl Choice {
                 let way = Way::Relay(relay.address.clone());
                 let withheld = RelayWithheld::of(relay);
                 CandidateWay {
-                    chosen: withheld.is_none() && !self.left_out.contains(&way),
+                    chosen: withheld.is_none() && ways.selected.relays.contains(&relay.address),
                     withheld,
                     action: WayAction::of(
                         withheld,
                         ways.relays.under_way(&relay.address).is_some(),
                     ),
-                    notes: self.notes_on(&relay.address, withheld, ways.relays),
+                    notes: {
+                        let mut notes = self.notes_on(&relay.address, withheld, ways.relays);
+                        if relay.state == crate::protocol::RelayState::Unreachable {
+                            notes.push(ListNote {
+                                text: "Unreachable".into(),
+                                failed: true,
+                            })
+                        }
+                        notes
+                    },
                     kind: CandidateKind::Way(way),
                 }
             })
             .collect();
-        let has_staged_extras = staged_direct_ways
-            && ways.listener.reachable_by_others()
-            && (!self.invite_only_hostnames.is_empty() || !self.manual_ips.is_empty());
-        let has_other_offerable = !automatic.is_empty()
-            || has_staged_extras
-            || relays.iter().any(|relay| relay.withheld.is_none());
         let wsl = self.wsl.as_ref().map(|way| CandidateWay {
-            chosen: self.wsl_choice.unwrap_or(!has_other_offerable),
+            chosen: ways.selected.wsl,
             kind: CandidateKind::Way(way.clone()),
             withheld: None,
             action: Some(WayAction::ToggleOffered),
-            notes: Vec::new(),
+            notes: vec![ListNote {
+                text: invite_ways::HOST_ONLY.into(),
+                failed: false,
+            }],
         });
-        automatic.into_iter().chain(wsl).chain(relays).collect()
+        let mut rows: Vec<_> = automatic.into_iter().chain(wsl).chain(relays).collect();
+        if ways.selected.wsl && self.wsl.is_none() {
+            rows.push(missing(Source::Wsl))
+        }
+        for a in &ways.selected.relays {
+            if !ways
+                .relays
+                .held_relays()
+                .iter()
+                .any(|r| r.address == *a && invite_ways::eligible(r))
+            {
+                rows.push(missing(Source::Relay(a.clone())));
+            }
+        }
+        if let Some(warning) = ways.selected.warning(
+            ways.relays.held_relays(),
+            !self.manual_ips.is_empty() || !self.invite_only_hostnames.is_empty(),
+        ) && let Some(row) = rows.iter_mut().find(|r| r.chosen)
+        {
+            row.notes.push(ListNote {
+                text: warning.into(),
+                failed: true,
+            });
+        }
+        rows
     }
 
     /// Builds the shared [`StagedInviteDraft`] snapshot for staged Phase 1
@@ -773,11 +830,10 @@ impl Choice {
             .relays
             .held_relays()
             .iter()
-            .filter_map(|relay| {
-                let way = Way::Relay(relay.address.clone());
-                (RelayWithheld::of(relay).is_none() && !self.left_out.contains(&way))
-                    .then(|| relay.address.clone())
+            .filter(|relay| {
+                invite_ways::eligible(relay) && ways.selected.relays.contains(&relay.address)
             })
+            .map(|relay| relay.address.clone())
             .collect();
         let wsl_port = self.wsl.as_ref().and_then(|way| match way {
             Way::Wsl { port } => Some(*port),
@@ -787,12 +843,12 @@ impl Choice {
             listener: ways.listener.clone(),
             automatic_ips: self.live_addresses(ways),
             configured_hostnames,
-            omit_automatic_direct: self.omit_automatic_direct,
+            omit_automatic_direct: !ways.selected.network,
             invite_only_hostnames: self.invite_only_hostnames.clone(),
             manual_ips: self.manual_ips.clone(),
             relays,
             wsl_port,
-            wsl_choice: self.wsl_choice,
+            wsl_choice: Some(ways.selected.wsl),
         }
     }
 
@@ -854,6 +910,13 @@ impl CandidateWay {
         match &self.kind {
             CandidateKind::AutomaticDirect { .. } => CandidateFocus::AutomaticDirect,
             CandidateKind::StagedExtra { label, .. } => CandidateFocus::StagedExtra(label.clone()),
+            CandidateKind::Unavailable(Source::Network) => CandidateFocus::AutomaticDirect,
+            CandidateKind::Unavailable(Source::Relay(a)) => {
+                CandidateFocus::Way(Way::Relay(a.clone()))
+            }
+            CandidateKind::Way(Way::Wsl { .. }) | CandidateKind::Unavailable(Source::Wsl) => {
+                CandidateFocus::Host
+            }
             CandidateKind::Way(way) => CandidateFocus::Way(way.clone()),
         }
     }
@@ -862,7 +925,9 @@ impl CandidateWay {
     /// automatic direct-ways toggle or staged extras).
     pub(super) fn single_way(&self) -> Option<&Way> {
         match &self.kind {
-            CandidateKind::AutomaticDirect { .. } | CandidateKind::StagedExtra { .. } => None,
+            CandidateKind::AutomaticDirect { .. }
+            | CandidateKind::StagedExtra { .. }
+            | CandidateKind::Unavailable(_) => None,
             CandidateKind::Way(way) => Some(way),
         }
     }
@@ -898,6 +963,14 @@ impl CandidateWay {
                 format!("Automatic direct ways ({})", parts.join(", "))
             }
             CandidateKind::StagedExtra { label, .. } => label.clone(),
+            CandidateKind::Unavailable(source) => format!(
+                "{} unavailable · clear selection",
+                match source {
+                    Source::Network => "Network addresses",
+                    Source::Wsl => "Windows and WSL",
+                    Source::Relay(a) => a,
+                }
+            ),
             CandidateKind::Way(way) => way.to_string(),
         }
     }
@@ -1333,6 +1406,15 @@ impl ServeOverlay {
     /// Updates the overlay's live direct-address snapshot (for stale-invite
     /// detection without mutating an already-issued fixed invite string) and
     /// keeps an open picker's automatic direct addresses in sync.
+    pub(super) fn refresh_sources(&mut self, sources: crate::protocol::InviteSources) {
+        self.update_live_direct_addresses(sources.addresses);
+        if let ServeOverlayState::Choosing(c) | ServeOverlayState::Issuing { choice: c, .. } =
+            &mut self.state
+        {
+            c.wsl = sources.wsl_port.map(|port| Way::Wsl { port });
+            c.error = sources.scan_error;
+        }
+    }
     pub(super) fn update_live_direct_addresses(&mut self, addresses: Vec<SocketAddr>) {
         let mut clean: Vec<SocketAddr> = addresses
             .into_iter()
@@ -1345,7 +1427,9 @@ impl ServeOverlay {
         clean.sort_unstable();
         clean.dedup();
         self.live_direct_addresses = clean.clone();
-        if let ServeOverlayState::Choosing(choice) = &mut self.state {
+        if let ServeOverlayState::Choosing(choice) | ServeOverlayState::Issuing { choice, .. } =
+            &mut self.state
+        {
             choice.addresses = clean.into_iter().map(Way::Direct).collect();
         }
     }
@@ -1613,9 +1697,10 @@ impl ServeOverlay {
         request: ServeRequest,
         mut candidates: Vec<Way>,
         addresses_unavailable: Option<String>,
-    ) {
+        ways: ServeWays<'_>,
+    ) -> Option<Choices> {
         if !self.awaits_preparation(request) {
-            return;
+            return None;
         }
         candidates.sort_unstable();
         candidates.dedup();
@@ -1635,6 +1720,12 @@ impl ServeOverlay {
             }
         }
         self.update_live_direct_addresses(live_direct);
+        // Preparation may precede the listener event when activation just finished.
+        let network = !addresses.is_empty()
+            || (self.staged_direct_ways && !ways.configured_hostnames.is_empty());
+        let open = ways.listener.reachable_by_others();
+        let selected = Choices::enter(network && open, wsl.is_some(), ways.relays.held_relays())
+            .awaiting_listener(network && !open);
         self.state = ServeOverlayState::Choosing(Choice {
             addresses,
             wsl,
@@ -1643,6 +1734,7 @@ impl ServeOverlay {
             ..Choice::default()
         });
         self.window.open();
+        Some(selected)
     }
 
     pub(super) fn fail_preparation(&mut self, request: ServeRequest, error: String) {
@@ -1660,7 +1752,12 @@ impl ServeOverlay {
     /// The ways the picker lists, as `ways` stand now.
     pub(super) fn candidates(&self, ways: ServeWays<'_>) -> Vec<CandidateWay> {
         match &self.state {
-            ServeOverlayState::Choosing(choice) => choice.candidates(ways, self.staged_direct_ways),
+            ServeOverlayState::Choosing(choice) => {
+                choice
+                    .drawn
+                    .replace(Some(choice.observed(ways, self.staged_direct_ways)));
+                choice.candidates(ways, self.staged_direct_ways)
+            }
             _ => Vec::new(),
         }
     }
@@ -1680,7 +1777,9 @@ impl ServeOverlay {
             return None;
         }
         match ways.listener {
-            ListenerState::Open { .. } if ways.listener.reachable_by_others() => None,
+            ListenerState::Open { .. } if ways.listener.reachable_by_others() => {
+                Some(invite_ways::NO_WAYS)
+            }
             ListenerState::Open { .. } => Some(NO_WAY_FROM_LOOPBACK),
             ListenerState::Off => Some(NO_WAY),
             ListenerState::Failed { .. } => Some(NO_WAY_UNTIL_LISTENING),
@@ -1729,25 +1828,6 @@ impl ServeOverlay {
         candidates.into_iter().nth(index)
     }
 
-    pub(super) fn eligible_relays(&self, relays: &RelayOverlay) -> Option<HashSet<Way>> {
-        matches!(self.state, ServeOverlayState::Choosing(_)).then(|| {
-            relays
-                .held_relays()
-                .iter()
-                .filter(|r| RelayWithheld::of(r).is_none())
-                .map(|r| Way::Relay(r.address.clone()))
-                .collect()
-        })
-    }
-
-    pub(super) fn refresh_relay_choices(&mut self, before: HashSet<Way>, relays: &RelayOverlay) {
-        if let Some(after) = self.eligible_relays(relays)
-            && let ServeOverlayState::Choosing(choice) = &mut self.state
-        {
-            choice.left_out.extend(after.difference(&before).cloned());
-        }
-    }
-
     /// The address of the Relay the keys are on, where a login there is what
     /// its row offers. Only looking at one under way asks nothing more.
     pub(super) fn relay_to_log_in(&mut self, ways: ServeWays<'_>) -> Option<String> {
@@ -1757,11 +1837,7 @@ impl ServeOverlay {
         };
         let address = address.clone();
         match candidate.action {
-            Some(WayAction::BeginLogin | WayAction::ShowLogin) => {
-                if let ServeOverlayState::Choosing(choice) = &mut self.state {
-                    choice.left_out.insert(Way::Relay(address.clone()));
-                }
-            }
+            Some(WayAction::BeginLogin | WayAction::ShowLogin) => {}
             Some(WayAction::ToggleOffered | WayAction::ServeThrough | WayAction::RemoveExtra)
             | None => return None,
         }
@@ -1794,7 +1870,7 @@ impl ServeOverlay {
         };
         if outcome.added {
             let way = Way::Relay(outcome.address.clone());
-            choice.left_out.insert(way.clone());
+
             choice.focus = Some(CandidateFocus::Way(way));
             self.window.reveal();
         }
@@ -2097,45 +2173,40 @@ impl ServeOverlay {
     /// where it is offered. On the automatic direct-ways row, toggles omission
     /// of automatic direct ways from this invite alone (replaces per-IP
     /// checkboxes).
-    pub(super) fn toggle_selected(&mut self, ways: ServeWays<'_>) {
+    pub(super) fn toggle_selected(&mut self, ways: ServeWays<'_>) -> Option<Source> {
         let ServeOverlayState::Choosing(choice) = &mut self.state else {
-            return;
+            return None;
         };
         let candidates = choice.candidates(ways, self.staged_direct_ways);
         let index = choice.focused(&candidates);
         choice.focus_on(&candidates, index);
-        let Some(candidate) = candidates.get(index) else {
-            return;
-        };
+        let candidate = candidates.get(index)?;
         if candidate.withheld.is_some() {
-            return;
-        }
-        match &candidate.kind {
-            CandidateKind::AutomaticDirect { .. } => {
-                choice.omit_automatic_direct = !choice.omit_automatic_direct;
-            }
-            CandidateKind::StagedExtra { kind, label } => match kind {
-                DirectExtraKind::Hostname => {
-                    choice
-                        .invite_only_hostnames
-                        .retain(|spec| spec.to_string() != *label);
-                }
-                DirectExtraKind::ManualIp => {
-                    choice
-                        .manual_ips
-                        .retain(|manual| manual.to_string() != *label);
-                }
-            },
-            CandidateKind::Way(Way::Wsl { .. }) => {
-                choice.wsl_choice = Some(!candidate.chosen);
-            }
-            CandidateKind::Way(way) => {
-                if !choice.left_out.remove(way) {
-                    choice.left_out.insert(way.clone());
-                }
-            }
+            return None;
         }
         choice.error = None;
+        match &candidate.kind {
+            CandidateKind::AutomaticDirect { .. } => Some(Source::Network),
+            CandidateKind::StagedExtra { kind, label } => {
+                match kind {
+                    DirectExtraKind::Hostname => {
+                        choice
+                            .invite_only_hostnames
+                            .retain(|spec| spec.to_string() != *label);
+                    }
+                    DirectExtraKind::ManualIp => {
+                        choice
+                            .manual_ips
+                            .retain(|manual| manual.to_string() != *label);
+                    }
+                }
+                None
+            }
+            CandidateKind::Way(Way::Wsl { .. }) => Some(Source::Wsl),
+            CandidateKind::Unavailable(source) => Some(source.clone()),
+            CandidateKind::Way(Way::Relay(a)) => Some(Source::Relay(a.clone())),
+            CandidateKind::Way(_) => None,
+        }
     }
 
     /// Resets whether the network-sharing disclosure and local preview were
@@ -2183,57 +2254,56 @@ impl ServeOverlay {
         let ServeOverlayState::Choosing(choice) = &mut self.state else {
             return None;
         };
-        let mut chosen = Vec::new();
-        let mut configured_hostnames = Vec::new();
-        for candidate in choice.candidates(ways, self.staged_direct_ways) {
-            if !candidate.chosen {
-                continue;
-            }
-            match candidate.kind {
-                CandidateKind::AutomaticDirect {
-                    addresses,
-                    configured_hostnames: hostnames,
-                } => {
-                    chosen.extend(addresses.into_iter().map(Way::Direct));
-                    configured_hostnames.extend(hostnames);
-                }
-                CandidateKind::StagedExtra { .. } => {}
-                CandidateKind::Way(way) => chosen.push(way),
-            }
-        }
-        let invite_only_hostnames = if self.staged_direct_ways {
-            choice
-                .invite_only_hostnames
-                .iter()
-                .map(ToString::to_string)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let manual_addresses = if self.staged_direct_ways {
-            choice.manual_ips.iter().map(ToString::to_string).collect()
-        } else {
-            Vec::new()
-        };
-        if chosen.is_empty()
-            && configured_hostnames.is_empty()
-            && invite_only_hostnames.is_empty()
-            && manual_addresses.is_empty()
-        {
-            // Where nothing at all can be offered, the picker says so already.
-            if nothing_to_offer.is_none() {
-                choice.error = Some("Choose at least one way to offer".to_owned());
-            }
+        let observed = choice.observed(ways, self.staged_direct_ways);
+        if choice.drawn.borrow().as_ref().is_some_and(|last| {
+            (ways.selected.network
+                && (last.addresses != observed.addresses || last.names != observed.names))
+                || ((ways.selected.network
+                    || !choice.invite_only_hostnames.is_empty()
+                    || !choice.manual_ips.is_empty())
+                    && (last.listener != observed.listener || last.udp != observed.udp))
+                || (ways.selected.wsl && last.host != observed.host)
+        }) {
+            choice.error =
+                Some("The selected ways changed. Review them before creating the invite.".into());
             return None;
         }
+        let sources = crate::protocol::InviteSources {
+            addresses: observed.addresses,
+            wsl_port: match choice.wsl {
+                Some(Way::Wsl { port }) => Some(port),
+                _ => None,
+            },
+            udp: ways.sources.and_then(|s| s.udp),
+            ..Default::default()
+        };
+        let mut extras = invite_ways::Extras::default();
+        let names = if self.staged_direct_ways {
+            extras.names.clone_from(&choice.invite_only_hostnames);
+            extras.manual.clone_from(&choice.manual_ips);
+            ways.configured_hostnames
+        } else {
+            &[]
+        };
+        let offer = match ways.selected.request(
+            ways.listener,
+            &sources,
+            names,
+            ways.relays.held_relays(),
+            &extras,
+        ) {
+            Ok(request) => request,
+            Err(reason) => {
+                if nothing_to_offer.is_none() {
+                    choice.error = Some(reason);
+                }
+                return None;
+            }
+        };
         let choice = std::mem::take(choice);
         let reviewed = self.disclosure_drawn.get();
         let request = self.issue();
         let issuance = IssueInviteRequest {
-            ways: chosen,
-            configured_hostnames,
-            invite_only_hostnames,
-            manual_addresses,
             grant: if reviewed {
                 choice.grant.grant().into()
             } else {
@@ -2253,6 +2323,7 @@ impl ServeOverlay {
             network_sharing: reviewed.then_some(choice.network_sharing),
             network_sharing_explicit: reviewed && choice.network_sharing_explicit,
             network_read_explicit: reviewed && choice.network_read_explicit,
+            ..offer
         };
         self.state = ServeOverlayState::Issuing { request, choice };
         Some((request, issuance))
@@ -2298,11 +2369,8 @@ impl ServeOverlay {
         if *awaited != request {
             return;
         }
-        let fixed = FixedIssuedInvite::new(
-            invite.invite.0.clone(),
-            fingerprint,
-            !choice.omit_automatic_direct,
-        );
+        let fixed =
+            FixedIssuedInvite::new(invite.invite.0.clone(), fingerprint, ways.selected.network);
         self.invite = Some(ShownInvite {
             invite,
             grant: choice.grant.grant(),
@@ -2679,9 +2747,17 @@ mod tests {
         // When LAN is open alongside WSL, WSL is opt-in (unchecked by default) and toggleable.
         let mut overlay = ServeOverlay::default();
         let req = overlay.begin_invite(false);
-        overlay.load_candidates(req, vec![Way::Direct(lan_addr), wsl_way.clone()], None);
         let open_listener = ListenerState::Open { address: lan_addr };
         let ways_with_lan = ServeWays::of(&open_listener, &relays);
+        let selection = overlay
+            .load_candidates(
+                req,
+                vec![Way::Direct(lan_addr), wsl_way.clone()],
+                None,
+                ways_with_lan,
+            )
+            .unwrap();
+        let ways_with_lan = ways_with_lan.selecting(&selection);
         let candidates = overlay.candidates(ways_with_lan);
         assert_eq!(candidates.len(), 2);
         assert_eq!(
@@ -2700,7 +2776,9 @@ mod tests {
 
         // Selecting the WSL row and toggling opts it in.
         overlay.step(ways_with_lan, &[], 1);
-        overlay.toggle_selected(ways_with_lan);
+        let mut updated = selection.clone();
+        updated.toggle(overlay.toggle_selected(ways_with_lan).unwrap());
+        let ways_with_lan = ways_with_lan.selecting(&updated);
         let toggled = overlay.candidates(ways_with_lan);
         assert!(toggled[1].chosen, "Space toggles Way::Wsl on");
         let (_, issued) = overlay
@@ -2711,9 +2789,12 @@ mod tests {
         // When WSL is the only enabled way (LAN listener off, no relays), it is pre-selected.
         let mut wsl_only = ServeOverlay::default();
         let req = wsl_only.begin_invite(false);
-        wsl_only.load_candidates(req, vec![wsl_way.clone()], None);
         let off_listener = ListenerState::Off;
         let ways_wsl_only = ServeWays::of(&off_listener, &relays);
+        let selection = wsl_only
+            .load_candidates(req, vec![wsl_way.clone()], None, ways_wsl_only)
+            .unwrap();
+        let ways_wsl_only = ways_wsl_only.selecting(&selection);
         assert_eq!(wsl_only.nothing_to_offer(ways_wsl_only), None);
         let only_candidates = wsl_only.candidates(ways_wsl_only);
         assert_eq!(only_candidates.len(), 1);
@@ -2741,9 +2822,12 @@ mod tests {
 
         let mut overlay = ServeOverlay::default();
         let req = overlay.begin_invite(false);
-        overlay.load_candidates(req, vec![wsl_way.clone()], Some(reason.clone()));
 
         let ways = ServeWays::of(&open_listener, &relays);
+        let selection = overlay
+            .load_candidates(req, vec![wsl_way.clone()], Some(reason.clone()), ways)
+            .unwrap();
+        let ways = ways.selecting(&selection);
         assert_eq!(overlay.error(), Some(reason.as_str()));
         let candidates = overlay.candidates(ways);
         assert_eq!(candidates.len(), 1);
@@ -2770,9 +2854,17 @@ mod tests {
 
         let mut overlay = ServeOverlay::default();
         let req = overlay.begin_invite(false);
-        overlay.load_candidates(req, vec![Way::Direct(addr_a), Way::Direct(addr_b)], None);
 
         let ways = ServeWays::with_hostnames(&open_listener, &relays, &hostnames);
+        let selection = overlay
+            .load_candidates(
+                req,
+                vec![Way::Direct(addr_a), Way::Direct(addr_b)],
+                None,
+                ways,
+            )
+            .unwrap();
+        let ways = ways.selecting(&selection);
         // Disclosure is shown before issuance when the listener is open.
         assert_eq!(overlay.disclosure_notice(ways), Some(ALL_PEER_DISCLOSURE));
 
@@ -2807,7 +2899,10 @@ mod tests {
         assert!(offered.iter().any(|w| w.address == "198.51.100.10:8443"));
 
         // Toggling omits all automatic direct ways from this invite alone and explains why.
-        overlay.toggle_selected(ways);
+        let mut updated = selection.clone();
+        updated.toggle(overlay.toggle_selected(ways).unwrap());
+        let selection = updated;
+        let ways = ways.selecting(&selection);
         let omitted = overlay.candidates(ways);
         assert!(!omitted[0].chosen);
         assert!(
@@ -2823,7 +2918,10 @@ mod tests {
 
         // Toggling back on issues all live eligible addresses, configured hostnames,
         // invite-only hostnames, and manual addresses together.
-        overlay.toggle_selected(ways);
+        let mut updated = selection.clone();
+        updated.toggle(overlay.toggle_selected(ways).unwrap());
+        let selection = updated;
+        let ways = ways.selecting(&selection);
         let (issue_req, issuance) = overlay.issue_request(ways).unwrap();
         assert_eq!(
             issuance.ways,

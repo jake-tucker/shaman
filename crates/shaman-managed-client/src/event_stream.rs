@@ -98,7 +98,7 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
             Ok(ManagedEvent::ServingListener(listener, running))
         }
         SERVING_DIRECT_ADDRESSES_EVENT => {
-            let addresses: Vec<std::net::SocketAddr> = serde_json::from_str(&event.data)
+            let addresses = serde_json::from_str(&event.data)
                 .context("decode the Serving listener's direct addresses")?;
             Ok(ManagedEvent::ServingDirectAddresses(addresses))
         }

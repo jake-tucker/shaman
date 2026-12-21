@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 177;
+pub const PROTOCOL_VERSION: u32 = 178;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3340,11 +3340,31 @@ impl PartialEq<&str> for InviteText {
     }
 }
 
+/// Passive loopback observations. A failed scan retains the last good addresses.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InviteSources {
+    pub addresses: Vec<std::net::SocketAddr>,
+    pub scan_error: Option<String>,
+    pub udp: Option<(std::net::SocketAddr, bool)>,
+    pub wsl_port: Option<u32>,
+}
+
+/// Listener coverage reviewed for selected direct ways only.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviewedNetwork {
+    pub listener: std::net::SocketAddr,
+    pub udp: Option<(std::net::SocketAddr, bool)>,
+    pub automatic: bool,
+}
+
 /// The ways of reaching this Server its Serving user chose to offer in a
 /// freshly issued Invite.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueInviteRequest {
+    #[serde(default)]
+    pub reviewed_network: Option<ReviewedNetwork>,
     pub ways: Vec<Way>,
     /// Persistent configured hostnames (`HOST` or `HOST:PORT`) included from
     /// `serving.hostnames` (type `6`).
@@ -3389,6 +3409,7 @@ impl IssueInviteRequest {
     pub fn offering(ways: Vec<Way>) -> Self {
         Self {
             ways,
+            reviewed_network: None,
             configured_hostnames: Vec::new(),
             invite_only_hostnames: Vec::new(),
             manual_addresses: Vec::new(),
