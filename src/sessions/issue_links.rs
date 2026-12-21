@@ -67,7 +67,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&session_id)
-            .map(|record| record.summary.linked_issues.clone())
+            .map(|record| record.snapshot.linked_issues.clone())
             .unwrap_or_default()
     }
 
@@ -163,13 +163,13 @@ impl SessionStore {
                     .iter()
                     .filter_map(|(session_id, record)| {
                         let link = record
-                            .summary
+                            .snapshot
                             .linked_issues
                             .iter()
                             .find(|link| link.issue.same_issue(issue))?;
                         Some(IssueLinkedSession {
                             session_id: *session_id,
-                            title: record.summary.title.clone(),
+                            title: record.snapshot.title.clone(),
                             source: link.source,
                             linked_at: link.linked_at,
                         })

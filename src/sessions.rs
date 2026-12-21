@@ -233,7 +233,7 @@ pub(crate) enum CheckoutMove {
 
 struct SessionStoreState {
     supervision: inactivity::Supervision,
-    sessions: HashMap<SessionId, SessionRecord>,
+    sessions: HashMap<SessionId, Box<SessionRecord>>,
     unreadable_sessions: HashMap<SessionId, UnreadableStoredSession>,
     prompts: HashMap<PromptId, PromptOwner>,
     last_timestamp: Option<SessionTimestamp>,
@@ -461,7 +461,37 @@ impl SessionUpdates {
     }
 }
 
-struct SessionRecord {
+/// The fields of [`SessionSummary`] that [`SessionSnapshot`] does not already
+/// carry, kept beside the snapshot so a record never stores a second copy of
+/// [`Session`], [`Workspace`], title, or linked items.
+#[derive(Clone, Debug)]
+struct SummaryMetadata {
+    checkout_state: Option<Arc<crate::protocol::CheckoutSummary>>,
+    settled_at: Option<SessionTimestamp>,
+    standing_inputs: crate::protocol::SessionStandingInputs,
+    total_usage: Option<crate::protocol::UsageTotal>,
+    created_at: SessionTimestamp,
+    updated_at: SessionTimestamp,
+}
+
+impl SummaryMetadata {
+    fn from_summary(summary: SessionSummary) -> Self {
+        Self {
+            checkout_state: summary.checkout_state.map(Arc::new),
+            settled_at: summary.settled_at,
+            standing_inputs: summary.standing_inputs,
+            total_usage: summary.total_usage,
+            created_at: summary.created_at,
+            updated_at: summary.updated_at,
+        }
+    }
+}
+
+/// Live-only and hydrated runtime bookkeeping for a Session, kept behind an
+/// `Option<Box<...>>` on [`SessionRecord`] so deferred sessions allocate none
+/// of these maps, queues, or staging structs while waiting in storage.
+#[derive(Default)]
+struct SessionLiveState {
     context_fill_order: Option<(TurnId, u64)>,
     context_breakdown_order: Option<(TurnId, u64)>,
     context_breakdown: HeldContextBreakdown,
@@ -475,16 +505,12 @@ struct SessionRecord {
     /// The prices the Session's Lapse Penalty is forecast at. Never stored,
     /// nor is the penalty.
     lapse_rates: Option<prompt_cache::LapseRates>,
-    snapshot: SessionSnapshot,
     /// The diffs of the Session's File Changes held in memory, by their
     /// Activities, whose summaries say of them only what a closed row needs
     /// (ADR-0085): each from when it is recorded until its File Change has
     /// settled and a save that writes it has landed, and none once the
     /// Session is evicted. Storage answers for the rest.
     file_diffs: HashMap<ActivityId, crate::storage::HeldDiffs>,
-    summary: SessionSummary,
-    updates: SessionUpdates,
-    next_prompt_order: PromptOrder,
     steer_targets: HashMap<PromptId, TurnId>,
     /// The steers a Turn that completed left waiting, which begin and steer
     /// the next Turn (ADR 0087): the first is owed that Turn's start among
@@ -513,16 +539,6 @@ struct SessionRecord {
     /// The Provider's own identity for the Subagent this Session is, on a
     /// Subagent's child Session alone.
     subagent_identity: Option<StoredSubagentIdentity>,
-    /// Whether this is a brokered Subagent's Session: one Shaman spawned through
-    /// the Broker, on a Provider the delegating Agent chose, rather than one
-    /// the delegating Agent's own Provider spawned. A brokered Subagent's
-    /// conversation runs on a Provider actor of its own instead of riding the
-    /// actor of its nearest ancestor that owns one, as a native Subagent's
-    /// does (ADR 0035). Fixed at the spawn and stored with the Session, so the
-    /// next process routes its Provider work the way this one did. A
-    /// top-level Session owns its actor by having no parent, so this says
-    /// nothing of one: ask [`SessionRecord::owns_provider_actor`] instead.
-    brokered: bool,
     /// The Watches this Session's Agent left running, by the Provider's own
     /// identity for each. They are never stored: every Watch dies with the
     /// Provider process that runs it, so a Session read back from storage has
@@ -564,46 +580,10 @@ struct SessionRecord {
     /// Never stored: a restart loses what was held, and only the repair of a
     /// brokered Subagent's stretch the stop left open is reported afresh.
     held_reports: VecDeque<Report>,
-    /// What the Session's Agent is owed of the issues it was started from, at
-    /// the head of its first Turn alone; stored with the Session, so a
-    /// restart before that Turn begins still owes it.
-    issue_context: Option<crate::provider::IssueContext>,
-    /// Where this Session's Agent last worked, while the Session has Moved
-    /// since and its Agent is still owed the note saying so: the head of its
-    /// next Turn's input carries it (see [`SessionStore::take_turn_head`]).
-    /// Stored with the Session, so a restart before that Turn still owes it.
-    /// Two Moves before that Turn owe one note, from here to where the
-    /// Session stands then; a Move back here owes none.
-    moved_from: Option<ExecutionDirectory>,
-    /// The Peers whose words this Session has taken, by their fingerprints: a
-    /// Prompt, its place in the queue, an Answer or what a Compaction was to
-    /// keep. What was said stays in the conversation, so this is never taken
-    /// back and is stored with the Session. A Sidekick sends no Prompt past
-    /// the ceiling of any of them (see
-    /// [`SessionStoreState::refuse_work_past_ceiling`]).
-    heard_peers: std::collections::BTreeSet<String>,
-    /// What the Session's Agent is owed of the pull request it was begun on,
-    /// at the head of its first Turn alone; stored with the Session, so a
-    /// restart before that Turn begins still owes it.
-    pull_request_context: Option<crate::provider::PullRequestContext>,
-    /// The Watch of each pull request the Session links that has or had one
-    /// (ADR-0111): run by the Server, and stored with those links. Never
-    /// among [`Self::watches`], which are the Provider's and die with it.
-    server_watches: crate::storage::StoredServerWatches,
     /// The pull requests the Session's own Agent is merging or closing, or
     /// has just (see [`pull_request_watches::Closing`]). Never stored: a
     /// restart finds each ended, and wakes the Agent no worse than to say so.
     pull_request_closings: Vec<pull_request_watches::Closing>,
-    /// What this Session owes storage: which of its rows moved since its
-    /// last save, and the acts of Sidekicks on it that land in the same
-    /// transaction as the changes they follow. A save is encoded from this
-    /// record's own history, the one copy of it the Server holds.
-    unsaved: crate::storage::Unsaved,
-    /// When anything last used this Session: a commit to it, its history
-    /// being read in, an access entering the hydration boundary, or a sweep
-    /// finding something holding it. A tree is evicted only once every
-    /// Session of it has gone unused for the idle period.
-    used_at: std::time::Instant,
     /// The work Sidekicks set going in this Session that they are owed
     /// Sidekick Reports of, piece by piece, once a Turn has taken it up:
     /// each Turn that took a Prompt one sent or that an Answer one gave went
@@ -630,6 +610,166 @@ struct SessionRecord {
     /// Agents are yet to be told of (see [`queued_delegations`]). Never
     /// stored: a restart drops what was queued.
     queued_delegations: queued_delegations::DelegationQueue,
+}
+
+impl SessionLiveState {
+    fn is_empty(&self) -> bool {
+        let Self {
+            context_fill_order,
+            context_breakdown_order,
+            context_breakdown,
+            prompt_cache_write,
+            unstaged_declarations,
+            lapse_rates,
+            file_diffs,
+            steer_targets,
+            carried_steers,
+            steered_since,
+            turn_start_admissions,
+            selection_operations,
+            viewed_operations,
+            selection_retry_prompt,
+            resume_states,
+            subagent_identity,
+            watches,
+            subagent_waits,
+            visual_preview_progress,
+            work_interrupted_at,
+            stopped_by_ancestor,
+            held_reports,
+            pull_request_closings,
+            sidekick_work,
+            sidekick_prompts,
+            delegated_work,
+            queued_delegations,
+        } = self;
+        context_fill_order.is_none()
+            && context_breakdown_order.is_none()
+            && matches!(context_breakdown, HeldContextBreakdown::Unloaded)
+            && prompt_cache_write.is_none()
+            && unstaged_declarations.is_empty()
+            && lapse_rates.is_none()
+            && file_diffs.is_empty()
+            && steer_targets.is_empty()
+            && carried_steers.is_none()
+            && steered_since.is_empty()
+            && turn_start_admissions.is_empty()
+            && selection_operations.is_empty()
+            && viewed_operations.is_empty()
+            && selection_retry_prompt.is_none()
+            && resume_states.is_empty()
+            && subagent_identity.is_none()
+            && watches.is_empty()
+            && subagent_waits.is_empty()
+            && visual_preview_progress.is_empty()
+            && work_interrupted_at.is_none()
+            && stopped_by_ancestor.is_none()
+            && held_reports.is_empty()
+            && pull_request_closings.is_empty()
+            && sidekick_work.is_default()
+            && sidekick_prompts.is_empty()
+            && delegated_work.is_default()
+            && !queued_delegations.holds_anything()
+    }
+}
+
+struct SessionRecord {
+    snapshot: SessionSnapshot,
+    summary: SummaryMetadata,
+    updates: SessionUpdates,
+    live: Option<Box<SessionLiveState>>,
+    next_prompt_order: PromptOrder,
+    /// Whether this is a brokered Subagent's Session: one Shaman spawned through
+    /// the Broker, on a Provider the delegating Agent chose, rather than one
+    /// the delegating Agent's own Provider spawned. A brokered Subagent's
+    /// conversation runs on a Provider actor of its own instead of riding the
+    /// actor of its nearest ancestor that owns one, as a native Subagent's
+    /// does (ADR 0035). Fixed at the spawn and stored with the Session, so the
+    /// next process routes its Provider work the way this one did. A
+    /// top-level Session owns its actor by having no parent, so this says
+    /// nothing of one: ask [`SessionRecord::owns_provider_actor`] instead.
+    brokered: bool,
+    /// What the Session's Agent is owed of the issues it was started from, at
+    /// the head of its first Turn alone; stored with the Session, so a
+    /// restart before that Turn begins still owes it.
+    issue_context: Option<Box<crate::provider::IssueContext>>,
+    /// Where this Session's Agent last worked, while the Session has Moved
+    /// since and its Agent is still owed the note saying so: the head of its
+    /// next Turn's input carries it (see [`SessionStore::take_turn_head`]).
+    /// Stored with the Session, so a restart before that Turn still owes it.
+    /// Two Moves before that Turn owe one note, from here to where the
+    /// Session stands then; a Move back here owes none.
+    moved_from: Option<Box<ExecutionDirectory>>,
+    /// The Peers whose words this Session has taken, by their fingerprints: a
+    /// Prompt, its place in the queue, an Answer or what a Compaction was to
+    /// keep. What was said stays in the conversation, so this is never taken
+    /// back and is stored with the Session. A Sidekick sends no Prompt past
+    /// the ceiling of any of them (see
+    /// [`SessionStoreState::refuse_work_past_ceiling`]).
+    heard_peers: std::collections::BTreeSet<String>,
+    /// What the Session's Agent is owed of the pull request it was begun on,
+    /// at the head of its first Turn alone; stored with the Session, so a
+    /// restart before that Turn begins still owes it.
+    pull_request_context: Option<Box<crate::provider::PullRequestContext>>,
+    /// The Watch of each pull request the Session links that has or had one
+    /// (ADR-0111): run by the Server, and stored with those links. Never
+    /// among [`SessionLiveState::watches`], which are the Provider's and die
+    /// with it.
+    server_watches: crate::storage::StoredServerWatches,
+    /// What this Session owes storage: which of its rows moved since its
+    /// last save, and the acts of Sidekicks on it that land in the same
+    /// transaction as the changes they follow. A save is encoded from this
+    /// record's own history, the one copy of it the Server holds.
+    unsaved: crate::storage::Unsaved,
+    /// When anything last used this Session: a commit to it, its history
+    /// being read in, an access entering the hydration boundary, or a sweep
+    /// finding something holding it. A tree is evicted only once every
+    /// Session of it has gone unused for the idle period.
+    used_at: std::time::Instant,
+}
+
+impl SessionRecord {
+    fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            checkout_state: self.summary.checkout_state.as_deref().cloned(),
+            session: self.snapshot.session.clone(),
+            title: self.snapshot.title.clone(),
+            title_pending: self.snapshot.title_pending,
+            icon: self.snapshot.icon.clone(),
+            settled_at: self.summary.settled_at,
+            standing_inputs: self.summary.standing_inputs.clone(),
+            total_usage: self.summary.total_usage,
+            own_cost: self.snapshot.own_cost,
+            linked_pull_requests: self.snapshot.linked_pull_requests.clone(),
+            created_at: self.summary.created_at,
+            updated_at: self.summary.updated_at,
+            linked_issues: self.snapshot.linked_issues.clone(),
+        }
+    }
+
+    fn unreadable_summary(&self) -> crate::protocol::UnreadableSessionSummary {
+        crate::protocol::UnreadableSessionSummary {
+            id: self.snapshot.session.id,
+            title: self.snapshot.title.clone(),
+            created_at: self.summary.created_at,
+            updated_at: self.summary.updated_at,
+            workspace: Some(self.snapshot.session.workspace.clone()),
+        }
+    }
+
+    fn live(&self) -> Option<&SessionLiveState> {
+        self.live.as_deref()
+    }
+
+    fn live_mut(&mut self) -> &mut SessionLiveState {
+        self.live.get_or_insert_with(Default::default)
+    }
+
+    fn compact_live(&mut self) {
+        if self.live.as_deref().is_some_and(SessionLiveState::is_empty) {
+            self.live = None;
+        }
+    }
 }
 
 pub(crate) struct SessionFeed {
@@ -771,12 +911,11 @@ impl SessionStore {
         let mut prompts = HashMap::new();
         for mut persisted in persisted_sessions {
             dress_workspace(&workspaces, None, &mut persisted.snapshot.session.workspace);
-            dress_workspace(&workspaces, None, &mut persisted.summary.session.workspace);
             sessions.insert(
                 persisted.snapshot.session.id,
                 // Only hydration hands the writer a Session read back from
                 // storage, so only it notes what recovery moved.
-                hydration::restored_record(persisted, &mut prompts).0,
+                Box::new(hydration::restored_record(persisted, &mut prompts).0),
             );
         }
         let unreadable_sessions = unreadable
@@ -841,7 +980,7 @@ impl SessionStore {
         // A history still waiting in storage has nothing a save could be
         // encoded from; hydration says what storage holds once it is read.
         if let Some(deferred) = &state.deferred {
-            for session_id in deferred.summaries.keys() {
+            for session_id in &deferred.sessions {
                 if let Some(record) = state.sessions.get_mut(session_id) {
                     record.unsaved = crate::storage::Unsaved::unheld();
                 }
@@ -948,6 +1087,16 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .is_some_and(|record| record.updates.is_allocated())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_allocated_live_state(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .get(&session_id)
+            .is_some_and(|record| record.live.is_some())
     }
 
     /// Ensures `session_id` (and any unsaved ancestor Sessions) have landed in
@@ -1129,7 +1278,7 @@ impl SessionStore {
         state
             .sessions
             .get(&session_id)
-            .map(|record| (record.snapshot.clone(), record.summary.clone()))
+            .map(|record| (record.snapshot.clone(), record.summary()))
     }
 
     pub(crate) fn knows_prompt(&self, prompt_id: PromptId) -> bool {
@@ -1214,7 +1363,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&session_id)
-            .and_then(|record| record.resume_states.get(provider))
+            .and_then(|record| record.live()?.resume_states.get(provider))
             .cloned()
     }
 
@@ -1235,7 +1384,7 @@ impl SessionStore {
         let save = state
             .sessions
             .get_mut(&session_id)
-            .map(SessionRecord::take_save)
+            .map(|record| record.take_save())
             .transpose()?
             .flatten();
         self.storage.save_resume_state(
@@ -1250,6 +1399,7 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?
+            .live_mut()
             .resume_states
             .insert(provider, resume_state);
         Ok(())
@@ -1314,7 +1464,7 @@ impl SessionStore {
             .get(&session_id)
             .and_then(|record| {
                 record
-                    .summary
+                    .snapshot
                     .session
                     .workspace
                     .repository
@@ -1366,7 +1516,7 @@ impl SessionStore {
                 state
                     .sessions
                     .get(doomed_id)?
-                    .summary
+                    .snapshot
                     .session
                     .workspace
                     .repository
@@ -1383,7 +1533,7 @@ impl SessionStore {
                 state
                     .sessions
                     .get(doomed_id)
-                    .is_some_and(|record| record.summary.session.working_since.is_some())
+                    .is_some_and(|record| record.snapshot.session.working_since.is_some())
             })
         {
             return Err(DeleteSessionError::WorkingSession);
@@ -1391,7 +1541,7 @@ impl SessionStore {
         let abandoned = doomed
             .iter()
             .filter_map(|doomed_id| state.sessions.get(doomed_id))
-            .filter_map(|record| record.summary.session.pending_move.as_ref())
+            .filter_map(|record| record.snapshot.session.pending_move.as_ref())
             .map(|pending| pending.destination.clone())
             .collect();
         // Every Provider actor holding a conversation the deletion takes
@@ -1463,7 +1613,7 @@ impl SessionStore {
             state.running_postures.remove(doomed_id);
             state.unreadable_sessions.remove(doomed_id);
             if let Some(deferred) = &mut state.deferred {
-                deferred.summaries.remove(doomed_id);
+                deferred.sessions.remove(doomed_id);
                 deferred.parents.remove(doomed_id);
                 deferred.child_ids.remove(doomed_id);
             }
@@ -1506,13 +1656,12 @@ impl SessionStore {
             // A Subagent's child Session joins no listing: it is reachable
             // only through the row in its parent's Transcript.
             .filter(|record| !record.snapshot.session.is_subagent())
-            .map(|record| record.summary.clone())
-            .filter(|summary| {
+            .filter(|record| {
                 workspace
                     .as_ref()
-                    .is_none_or(|path| summary.session.workspace.id == **path)
+                    .is_none_or(|path| record.snapshot.session.workspace.id == **path)
             })
-            .map(|summary| SessionListItem::Readable(Box::new(summary)))
+            .map(|record| SessionListItem::Readable(Box::new(record.summary())))
             .chain(
                 state
                     .unreadable_sessions
@@ -1546,7 +1695,7 @@ impl SessionStoreState {
         self.sessions
             .values()
             .filter(|record| {
-                record.summary.session.working_since.is_some()
+                record.snapshot.session.working_since.is_some()
                     && record
                         .snapshot
                         .session
@@ -1604,7 +1753,7 @@ impl SessionStoreState {
             {
                 self.sessions
                     .get(session_id)
-                    .and_then(|record| record.summary.session.checkout.clone())
+                    .and_then(|record| record.snapshot.session.checkout.clone())
                     .map(CheckoutMove::TurnSettled)
             }
             _ => None,
@@ -1664,7 +1813,7 @@ impl SessionStoreState {
 
 /// The walk [`SessionStoreState::ancestors`] takes.
 struct Ancestors<'a> {
-    sessions: &'a HashMap<SessionId, SessionRecord>,
+    sessions: &'a HashMap<SessionId, Box<SessionRecord>>,
     next: Option<SessionId>,
     remaining: usize,
 }

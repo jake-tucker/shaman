@@ -1619,6 +1619,7 @@ fn ranked(report: &UsageMetricsReport) -> Vec<(SessionId, Option<Cost>, bool)> {
 /// A top-level Session in `workspace` titled `title` whose Turns are `turns`.
 fn titled(workspace: &Path, title: &str, turns: Vec<Turn>) -> PersistedSession {
     let mut session = persisted(workspace, None);
+    session.snapshot.title = title.to_owned();
     session.summary.title = title.to_owned();
     session.snapshot.turns = turns;
     session

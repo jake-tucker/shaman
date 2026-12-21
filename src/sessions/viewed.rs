@@ -28,8 +28,11 @@ impl SessionStore {
         if record.snapshot.session.is_subagent() {
             return Err(ViewSessionError::SubagentSession);
         }
-        if record.viewed_operations.contains(&request.operation_id) {
-            return Ok(record.summary.clone());
+        if record
+            .live()
+            .is_some_and(|live| live.viewed_operations.contains(&request.operation_id))
+        {
+            return Ok(record.summary());
         }
         let viewed_at = state.next_timestamp();
         let record = state
@@ -37,9 +40,12 @@ impl SessionStore {
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock");
         record.summary.standing_inputs.viewed_at = Some(viewed_at);
-        record.viewed_operations.insert(request.operation_id);
+        record
+            .live_mut()
+            .viewed_operations
+            .insert(request.operation_id);
         record.unsaved.note_summary();
-        let summary = record.summary.clone();
+        let summary = record.summary();
         state.publish_catalog_change(SessionCatalogChange::StandingInputsChanged {
             session_id,
             inputs: summary.standing_inputs.clone(),

@@ -524,7 +524,7 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         if let Some(record) = state.sessions.get_mut(&session_id) {
-            record.prompt_cache_write =
+            record.live_mut().prompt_cache_write =
                 Some(StagedWrite::opened(turn_id, lifetime, selection_routes));
         }
     }
@@ -548,7 +548,7 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return;
         };
-        let staged = match &mut record.prompt_cache_write {
+        let staged = match &mut record.live_mut().prompt_cache_write {
             Some(staged) if staged.turn_id == turn_id => staged,
             slot => slot.insert(StagedWrite::opened(turn_id, lifetime, false)),
         };
@@ -722,10 +722,10 @@ impl SessionStoreState {
             return;
         };
         let staged = record
-            .prompt_cache_write
-            .as_ref()
+            .live()
+            .and_then(|live| live.prompt_cache_write.as_ref())
             .map(|staged| staged.turn_id);
-        record.unstaged_declarations = settled_turns(changes)
+        let declarations: Vec<_> = settled_turns(changes)
             .into_iter()
             .filter(|turn_id| staged != Some(*turn_id))
             .map(|turn_id| {
@@ -748,6 +748,11 @@ impl SessionStoreState {
                 (turn_id, lifetime, routes)
             })
             .collect();
+        if !declarations.is_empty() {
+            record.live_mut().unstaged_declarations = declarations;
+        } else if let Some(live) = record.live.as_deref_mut() {
+            live.unstaged_declarations.clear();
+        }
     }
 
     /// Forecasts, in place, the Lapse Penalty of each of `sessions` whose
@@ -763,7 +768,7 @@ impl SessionStoreState {
             let Some(wanted) = self
                 .sessions
                 .get(session_id)
-                .and_then(SessionRecord::wanted_lapse_rates)
+                .and_then(|record| record.wanted_lapse_rates())
             else {
                 continue;
             };
@@ -773,8 +778,7 @@ impl SessionStoreState {
                 .get_mut(session_id)
                 .expect("the Session was just read");
             if let Some(Some(cache)) = record.reforecast_prompt_cache() {
-                record.snapshot.session.prompt_cache = Some(cache.clone());
-                record.summary.session.prompt_cache = Some(cache);
+                record.snapshot.session.prompt_cache = Some(cache);
             }
             self.ask_for_lapse_rates(*session_id);
         }
@@ -819,15 +823,15 @@ impl SessionStoreState {
             return;
         };
         if record
-            .lapse_rates
-            .as_ref()
+            .live()
+            .and_then(|live| live.lapse_rates.as_ref())
             .is_some_and(|rates| rates.wanted == *wanted)
         {
             return;
         }
         let answer = source.prices_now(wanted);
         if !matches!(answer, RatesAnswer::Awaited) {
-            record.lapse_rates = Some(LapseRates {
+            record.live_mut().lapse_rates = Some(LapseRates {
                 wanted: wanted.clone(),
                 answer,
                 owed: false,
@@ -844,7 +848,8 @@ impl SessionStoreState {
         let Some(rates) = self
             .sessions
             .get_mut(&session_id)
-            .and_then(|record| record.lapse_rates.as_mut())
+            .and_then(|record| record.live.as_deref_mut())
+            .and_then(|live| live.lapse_rates.as_mut())
             .filter(|rates| rates.owed)
         else {
             return;
@@ -895,7 +900,9 @@ impl SessionRecord {
         for turn_id in settled_turns(changes) {
             next = self.settled_prompt_cache(turn_id, next);
         }
-        self.unstaged_declarations.clear();
+        if let Some(live) = self.live.as_deref_mut() {
+            live.unstaged_declarations.clear();
+        }
         if let Some(cache) = next.as_mut() {
             cache.lapse_penalty = self.forecast_lapse_penalty(cache);
         }
@@ -910,16 +917,22 @@ impl SessionRecord {
         current: Option<PromptCache>,
     ) -> Option<PromptCache> {
         let staged = self
-            .prompt_cache_write
-            .take_if(|staged| staged.turn_id == turn_id)
+            .live
+            .as_deref_mut()
+            .and_then(|live| {
+                live.prompt_cache_write
+                    .take_if(|staged| staged.turn_id == turn_id)
+            })
             .unwrap_or_else(|| {
                 let (declared, routes) = self
-                    .unstaged_declarations
-                    .iter()
-                    .find(|(unstaged, _, _)| *unstaged == turn_id)
-                    .map_or((CacheLifetime::None, false), |(_, declared, routes)| {
-                        (*declared, *routes)
-                    });
+                    .live()
+                    .and_then(|live| {
+                        live.unstaged_declarations
+                            .iter()
+                            .find(|(unstaged, _, _)| *unstaged == turn_id)
+                            .map(|(_, declared, routes)| (*declared, *routes))
+                    })
+                    .unwrap_or((CacheLifetime::None, false));
                 StagedWrite::opened(turn_id, declared, routes)
             });
         let turn = self.snapshot.turns.iter().find(|turn| turn.id == turn_id)?;
@@ -954,8 +967,9 @@ impl SessionRecord {
     /// them meanwhile, where `occasion` calls for it; answers whether it did.
     fn ask_for_lapse_rates_again(&mut self, occasion: AskAgain) -> bool {
         let Some(rates) = self
-            .lapse_rates
-            .as_mut()
+            .live
+            .as_deref_mut()
+            .and_then(|live| live.lapse_rates.as_mut())
             .filter(|rates| rates.answer.wants_asking_again(occasion))
         else {
             return false;
@@ -976,8 +990,9 @@ impl SessionRecord {
     /// the prices the Session wants; answers whether it was held.
     fn take_lapse_rates(&mut self, rates_for: &RatesFor, found: RatesAnswer) -> bool {
         let Some(rates) = self
-            .lapse_rates
-            .as_mut()
+            .live
+            .as_deref_mut()
+            .and_then(|live| live.lapse_rates.as_mut())
             .filter(|rates| rates.wanted == *rates_for)
         else {
             return false;
@@ -994,7 +1009,7 @@ impl SessionRecord {
         let selection = self.snapshot.session.agent_selection.as_ref()?;
         let wanted = RatesFor::of(selection, &cache.written_by);
         let fill = self.snapshot.session.context_fill;
-        let rates = match &mut self.lapse_rates {
+        let rates = match &mut self.live_mut().lapse_rates {
             Some(rates) if rates.wanted == wanted => rates,
             slot => slot.insert(LapseRates {
                 wanted,

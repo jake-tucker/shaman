@@ -62,8 +62,8 @@ impl SessionStore {
             .as_ref()
             .is_some_and(|held| held.files == kept.summaries)
             && record
-                .file_diffs
-                .get(&activity_id)
+                .live()
+                .and_then(|live| live.file_diffs.get(&activity_id))
                 .is_some_and(|held| held.diffs().files == kept.diffs);
         if kept.is_empty() || unchanged {
             return state.publish_agent_output(&self.storage, session_id, changes);
@@ -90,6 +90,7 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
             .expect("Session was just updated")
+            .live_mut()
             .file_diffs
             .insert(
                 activity_id,
@@ -120,7 +121,10 @@ impl SessionStore {
             let Some(record) = state.sessions.get(&session_id) else {
                 return Ok(None);
             };
-            if let Some(held) = record.file_diffs.get(&activity_id) {
+            if let Some(held) = record
+                .live()
+                .and_then(|live| live.file_diffs.get(&activity_id))
+            {
                 return Ok(Some(held.diffs().clone()));
             }
             let keeps_some = record.snapshot.activities.iter().any(|activity| {
@@ -149,11 +153,14 @@ impl SessionRecord {
     /// Lets go of the diffs of each File Change that has settled and whose
     /// diffs a landed save wrote, which storage answers for from now on.
     pub(super) fn let_go_of_landed_diffs(&mut self) {
-        if self.file_diffs.is_empty() {
+        let Some(live) = self.live.as_deref_mut() else {
+            return;
+        };
+        if live.file_diffs.is_empty() {
             return;
         }
         let activities = &self.snapshot.activities;
-        self.file_diffs.retain(|activity_id, held| {
+        live.file_diffs.retain(|activity_id, held| {
             let open = activities.iter().any(|activity| {
                 matches!(activity, Activity::FileChange { id, status: ActivityStatus::Active, .. }
                     if id == activity_id)
@@ -165,8 +172,11 @@ impl SessionRecord {
     /// Notes that `save`, just taken from this Session, writes the diffs it
     /// names.
     pub(super) fn note_diffs_saved(&mut self, save: &SessionSave) {
+        let Some(live) = self.live.as_deref_mut() else {
+            return;
+        };
         for activity_id in save.file_change_diffs_written() {
-            if let Some(held) = self.file_diffs.get_mut(activity_id) {
+            if let Some(held) = live.file_diffs.get_mut(activity_id) {
                 held.saved_by(save.landed());
             }
         }

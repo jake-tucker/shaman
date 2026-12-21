@@ -575,8 +575,8 @@ impl SessionStoreState {
                         // it is Monitoring, and says so in its entry.
                         monitoring_since: own
                             .and_then(|record| record.snapshot.session.monitoring_since),
-                        needs_intervention: own.is_some_and(needs_intervention),
-                        waiting: own.map(waiting).unwrap_or_default(),
+                        needs_intervention: own.is_some_and(|record| needs_intervention(record)),
+                        waiting: own.map(|record| waiting(record)).unwrap_or_default(),
                         // Where it works, read from its own Session where it
                         // is held here, and its spawner's otherwise.
                         workspace_path: own.map_or_else(

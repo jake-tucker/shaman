@@ -494,7 +494,7 @@ pub(crate) struct UnreadableStoredSession {
 
 pub(crate) struct DeferredSessions {
     pub(crate) repository: StorageRepository,
-    pub(crate) summaries: HashMap<SessionId, UnreadableSessionSummary>,
+    pub(crate) sessions: HashSet<SessionId>,
     pub(crate) parents: HashMap<SessionId, Option<SessionId>>,
     pub(crate) child_ids: HashSet<SessionId>,
 }
@@ -1275,7 +1275,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
     };
     let mut deferred = DeferredSessions {
         repository,
-        summaries: HashMap::new(),
+        sessions: HashSet::new(),
         parents: HashMap::new(),
         child_ids: HashSet::new(),
     };
@@ -1350,9 +1350,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         })();
         match result {
             Ok(session) => {
-                deferred
-                    .summaries
-                    .insert(unreadable.summary.id, unreadable.summary);
+                deferred.sessions.insert(unreadable.summary.id);
                 restored.readable.push(session);
             }
             Err(error @ StorageError::InvalidSession { .. }) => {

@@ -111,7 +111,6 @@ impl SessionStoreState {
             }
             let reading = working.working_since();
             record.snapshot.session.working_since = reading;
-            record.summary.session.working_since = reading;
             // A Prompt admitted to begin a Turn is owed one only by the
             // process that admitted it: nothing survives a restart to start
             // it, so a restored Session is at work only where a durable Turn
@@ -122,19 +121,19 @@ impl SessionStoreState {
             // process that made them) and an open Turn is read as ended above,
             // so a history the derivation can read is Idle until hydration
             // settles that Turn for real (ADR 0029).
-            let status = if derived_session_status(&record.snapshot, &record.turn_start_admissions)
-                .is_ok()
-            {
+            let empty_admissions = HashMap::new();
+            let admissions = record
+                .live()
+                .map_or(&empty_admissions, |live| &live.turn_start_admissions);
+            let status = if derived_session_status(&record.snapshot, admissions).is_ok() {
                 SessionStatus::Idle
             } else {
                 record.snapshot.session.status
             };
             record.snapshot.session.status = status;
-            record.summary.session.status = status;
             record.snapshot.subagent_usage = delegated;
             record.snapshot.total_cost = total_cost;
             record.snapshot.own_cost = own_cost;
-            record.summary.own_cost = own_cost;
             // Reads only this Session's Turns; child totals already include
             // their descendants and preserve absent measurements versus zero.
             record_work(record.snapshot.turns.len());

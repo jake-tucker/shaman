@@ -735,8 +735,8 @@ async fn steers_a_turn_begun_ahead_leaves_wait_behind_those_carried_before() {
     assert_eq!(store.carried_steer_opener(session_id), Some(opener));
     let owed = |prompt| {
         store.state.lock().unwrap().sessions[&session_id]
-            .turn_start_admissions
-            .contains_key(&prompt)
+            .live()
+            .is_some_and(|live| live.turn_start_admissions.contains_key(&prompt))
     };
     assert!(
         owed(opener) && !owed(later),
@@ -901,13 +901,15 @@ impl Walk<'_> {
         let state = self.store.state.lock().unwrap();
         let record = &state.sessions[&self.session_id];
         let carried = record.carried_opener();
-        let owed = crate::sessions::projection::undelivered_turn_starts(
-            &record.snapshot,
-            &record.turn_start_admissions,
-        )
-        .map(|prompt| prompt.id)
-        .filter(|id| Some(*id) != carried)
-        .collect::<Vec<_>>();
+        let empty_admissions = std::collections::HashMap::new();
+        let admissions = record
+            .live()
+            .map_or(&empty_admissions, |live| &live.turn_start_admissions);
+        let owed =
+            crate::sessions::projection::undelivered_turn_starts(&record.snapshot, admissions)
+                .map(|prompt| prompt.id)
+                .filter(|id| Some(*id) != carried)
+                .collect::<Vec<_>>();
         if let Some(pick) = ahead
             && !owed.is_empty()
         {
@@ -965,7 +967,10 @@ impl Walk<'_> {
                 .collect::<Vec<_>>();
             let bound = waiting
                 .iter()
-                .filter(|id| record.steer_targets.get(id) == Some(&delivered.turn_id))
+                .filter(|id| {
+                    record.live().and_then(|live| live.steer_targets.get(id))
+                        == Some(&delivered.turn_id)
+                })
                 .count();
             assert_eq!(
                 (delivered.carried_steers_bound, bound),
@@ -1066,9 +1071,9 @@ impl Walk<'_> {
             let state = self.store.state.lock().unwrap();
             let record = &state.sessions[&self.session_id];
             assert!(
-                !record
+                !record.live().is_some_and(|live| live
                     .turn_start_admissions
-                    .contains_key(&admitted.prompt.id),
+                    .contains_key(&admitted.prompt.id)),
                 "seed {}: a steer that joins is owed no Turn of its own",
                 self.seed
             );
@@ -1367,13 +1372,17 @@ impl Walk<'_> {
             };
             if waiting(first) {
                 assert!(
-                    record.turn_start_admissions.contains_key(first),
+                    record
+                        .live()
+                        .is_some_and(|live| live.turn_start_admissions.contains_key(first)),
                     "seed {seed}: the carried first is owed the next Turn's start"
                 );
                 assert!(
-                    carried[1..]
-                        .iter()
-                        .all(|id| !record.turn_start_admissions.contains_key(id)),
+                    carried[1..].iter().all(|id| {
+                        !record
+                            .live()
+                            .is_some_and(|live| live.turn_start_admissions.contains_key(id))
+                    }),
                     "seed {seed}: the first alone of the carried steers is owed a Turn"
                 );
                 // In the order each became a steer: a queued Prompt
@@ -1409,9 +1418,14 @@ impl Walk<'_> {
                 .collect::<Vec<_>>();
             match prompt.status {
                 PromptStatus::Pending if prompt.delivery == PromptDelivery::Steer => {
-                    let owed = record.turn_start_admissions.contains_key(&prompt.id);
-                    let bound =
-                        active.is_some() && record.steer_targets.get(&prompt.id) == active.as_ref();
+                    let owed = record
+                        .live()
+                        .is_some_and(|live| live.turn_start_admissions.contains_key(&prompt.id));
+                    let bound = active.is_some()
+                        && record
+                            .live()
+                            .and_then(|live| live.steer_targets.get(&prompt.id))
+                            == active.as_ref();
                     assert!(
                         owed || bound || carried.contains(&prompt.id),
                         "seed {seed}: {} waits with nothing to deliver or withdraw it",

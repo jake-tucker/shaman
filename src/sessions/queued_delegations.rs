@@ -235,6 +235,7 @@ impl SessionStore {
             .get_mut(&subagent)
             .ok_or(BrokeredReadError::NoSuchSession)?;
         record
+            .live_mut()
             .queued_delegations
             .queued
             .push_back(QueuedDelegation {
@@ -258,6 +259,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&subagent)?
+            .live()?
             .queued_delegations
             .queued
             .front()
@@ -287,6 +289,7 @@ impl SessionStore {
             let caller = state
                 .sessions
                 .get(&subagent)?
+                .live()?
                 .queued_delegations
                 .queued
                 .front()?
@@ -296,6 +299,8 @@ impl SessionStore {
                     let queued = state
                         .sessions
                         .get_mut(&subagent)?
+                        .live
+                        .as_deref_mut()?
                         .queued_delegations
                         .queued
                         .pop_front()?;
@@ -327,6 +332,7 @@ impl SessionStore {
                             state
                                 .sessions
                                 .get_mut(&subagent)?
+                                .live_mut()
                                 .queued_delegations
                                 .queued
                                 .push_front(queued);
@@ -335,12 +341,9 @@ impl SessionStore {
                     }
                 }
                 Err(BrokeredResumeError::Unreachable(_)) => {
-                    state
-                        .sessions
-                        .get_mut(&subagent)?
-                        .queued_delegations
-                        .queued
-                        .pop_front();
+                    if let Some(live) = state.sessions.get_mut(&subagent)?.live.as_deref_mut() {
+                        live.queued_delegations.queued.pop_front();
+                    }
                     state.announce_queued_delegations(&self.storage, subagent);
                     continue;
                 }
@@ -375,7 +378,9 @@ impl SessionStore {
             .sessions
             .get_mut(&subagent)
         {
-            record.queued_delegations = Default::default();
+            if let Some(live) = record.live.as_deref_mut() {
+                live.queued_delegations = Default::default();
+            }
         }
     }
 
@@ -447,7 +452,10 @@ impl SessionStore {
                 // Settled since, and what was dropped told with it.
                 continue;
             }
-            let queue = &mut record.queued_delegations;
+            let Some(live) = record.live.as_deref_mut() else {
+                continue;
+            };
+            let queue = &mut live.queued_delegations;
             for caller in taken.told {
                 if let Some(index) = queue
                     .dropped
@@ -482,16 +490,16 @@ impl SessionStoreState {
         silenced: &impl Fn(SessionId) -> bool,
     ) -> Option<TakenQueue> {
         let record = self.sessions.get_mut(&session_id)?;
-        if record.queued_delegations.queued.is_empty() {
+        let turn = active_turn_id(&record.snapshot).ok().flatten();
+        let live = record.live.as_deref_mut()?;
+        if live.queued_delegations.queued.is_empty() {
             return None;
         }
-        let turn = active_turn_id(&record.snapshot).ok().flatten();
-        let queued = std::mem::take(&mut record.queued_delegations.queued);
+        let queued = std::mem::take(&mut live.queued_delegations.queued);
         let mut told = Vec::new();
         for delegation in &queued {
             if !silenced(delegation.caller) {
-                record
-                    .queued_delegations
+                live.queued_delegations
                     .owe_telling(delegation.caller, DropCause::Stopped);
                 told.push(delegation.caller);
             }
@@ -516,9 +524,10 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get_mut(&subagent) else {
             return;
         };
-        record
-            .queued_delegations
-            .drop_all(&DropCause::Unbegun(reason));
+        if let Some(live) = record.live.as_deref_mut() {
+            live.queued_delegations
+                .drop_all(&DropCause::Unbegun(reason));
+        }
         self.announce_queued_delegations(storage, subagent);
         self.tell_dropped_delegations(subagent);
     }
@@ -541,7 +550,10 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get_mut(&session_id) else {
             return;
         };
-        if record.queued_delegations.queued.is_empty() {
+        if record
+            .live()
+            .is_none_or(|live| live.queued_delegations.queued.is_empty())
+        {
             return;
         }
         let cause = record
@@ -557,7 +569,7 @@ impl SessionStoreState {
         let Some(cause) = cause else {
             return;
         };
-        record.queued_delegations.drop_all(&cause);
+        record.live_mut().queued_delegations.drop_all(&cause);
         self.announce_queued_delegations(storage, session_id);
     }
 
@@ -571,7 +583,10 @@ impl SessionStoreState {
         report: SubagentReport,
     ) -> SubagentReport {
         let dropped = self.sessions.get_mut(&subagent).map_or(0, |record| {
-            record.queued_delegations.take_dropped(delegating.0)
+            record
+                .live
+                .as_deref_mut()
+                .map_or(0, |live| live.queued_delegations.take_dropped(delegating.0))
         });
         if dropped == 0 {
             return report;
@@ -586,7 +601,10 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get_mut(&subagent) else {
             return;
         };
-        let dropped = std::mem::take(&mut record.queued_delegations.dropped);
+        let Some(live) = record.live.as_deref_mut() else {
+            return;
+        };
+        let dropped = std::mem::take(&mut live.queued_delegations.dropped);
         for dropped in dropped {
             let report = SubagentReport::queued_delegations_dropped(
                 subagent,
@@ -604,7 +622,9 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get(&session_id) else {
             return;
         };
-        let queued_delegations = record.queued_delegations.queued.len();
+        let queued_delegations = record
+            .live()
+            .map_or(0, |live| live.queued_delegations.queued.len());
         if record.snapshot.queued_delegations == queued_delegations {
             return;
         }
@@ -821,6 +841,7 @@ mod tests {
             .sessions
             .get_mut(&child)
             .unwrap()
+            .live_mut()
             .queued_delegations
             .queued
             .push_back(super::QueuedDelegation {
@@ -869,8 +890,8 @@ mod tests {
         );
         assert!(
             !store.state.lock().unwrap().sessions[&child]
-                .queued_delegations
-                .holds_anything(),
+                .live()
+                .is_some_and(|live| live.queued_delegations.holds_anything()),
             "nothing is left stranded to hold the tree"
         );
 

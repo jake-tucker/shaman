@@ -715,7 +715,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&session_id)
-            .map(|record| record.summary.title.clone())
+            .map(|record| record.snapshot.title.clone())
     }
 
     /// The Session's Title as it stands, and how many times it has been
@@ -726,7 +726,7 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         state.sessions.get(&session_id).map(|record| TitleStanding {
-            title: record.summary.title.clone(),
+            title: record.snapshot.title.clone(),
             renames: state.title_renames.get(&session_id).copied().unwrap_or(0),
         })
     }
@@ -769,11 +769,11 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(&session_id) else {
                 return false;
             };
-            if record.summary.title != derived_from.title || renames != derived_from.renames {
+            if record.snapshot.title != derived_from.title || renames != derived_from.renames {
                 return false;
             }
             // A derived Icon only ever fills an absence.
-            let icon = record.summary.icon.clone().or(icon);
+            let icon = record.snapshot.icon.clone().or(icon);
             if let Err(error) = record.commit_derived(
                 &self.storage,
                 session_id,
@@ -811,7 +811,7 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(&session_id) else {
                 return;
             };
-            if !record.summary.title_pending && !record.snapshot.title_pending {
+            if !record.snapshot.title_pending {
                 return;
             }
             if let Err(error) = record.commit_derived(
@@ -822,7 +822,6 @@ impl SessionStore {
                 }],
             ) {
                 tracing::warn!(%session_id, %error, "Could not clear pending Title state");
-                record.summary.title_pending = false;
                 record.snapshot.title_pending = false;
                 return;
             }
@@ -863,8 +862,8 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(&session_id) else {
                 return Err(SetIconError::SessionNotFound);
             };
-            let title = record.summary.title.clone();
-            let title_pending = record.summary.title_pending;
+            let title = record.snapshot.title.clone();
+            let title_pending = record.snapshot.title_pending;
             record
                 .commit_derived(
                     &self.storage,
@@ -876,7 +875,7 @@ impl SessionStore {
                     }],
                 )
                 .map_err(|_| SetIconError::Storage)?;
-            (title, title_pending, record.summary.clone())
+            (title, title_pending, record.summary())
         };
         state.publish_catalog_change(SessionCatalogChange::TitleChanged {
             session_id,
@@ -911,7 +910,7 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(&session_id) else {
                 return Err(SetTitleError::SessionNotFound);
             };
-            let icon = record.summary.icon.clone();
+            let icon = record.snapshot.icon.clone();
             record
                 .commit_derived(
                     &self.storage,
@@ -924,7 +923,7 @@ impl SessionStore {
                 )
                 .map_err(|_| SetTitleError::Storage)?;
             *state.title_renames.entry(session_id).or_default() += 1;
-            (icon, record.summary.clone())
+            (icon, record.summary())
         };
         state.publish_catalog_change(SessionCatalogChange::TitleChanged {
             session_id,
@@ -1782,7 +1781,7 @@ mod tests {
                 .sessions
                 .get(&session_id)
                 .expect("the created Session is held")
-                .summary
+                .snapshot
                 .icon
                 .as_deref(),
             Some("md-bug"),
@@ -1805,7 +1804,7 @@ mod tests {
                 .sessions
                 .get(&session_id)
                 .expect("the created Session is held")
-                .summary
+                .snapshot
                 .icon
                 .as_deref(),
             Some("md-bug"),

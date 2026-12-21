@@ -54,8 +54,13 @@ impl SessionRecord {
             .filter(|prompt| {
                 prompt.status == PromptStatus::Pending
                     && prompt.delivery == PromptDelivery::Steer
-                    && self.steer_targets.get(&prompt.id) == Some(&turn_id)
-                    && !self.turn_start_admissions.contains_key(&prompt.id)
+                    && self
+                        .live()
+                        .and_then(|live| live.steer_targets.get(&prompt.id))
+                        == Some(&turn_id)
+                    && !self
+                        .live()
+                        .is_some_and(|live| live.turn_start_admissions.contains_key(&prompt.id))
             })
             .collect::<Vec<_>>();
         waiting.sort_unstable_by_key(|prompt| self.steer_order(prompt));
@@ -88,8 +93,8 @@ impl SessionRecord {
         // this Turn leaves go behind them, in the order written, owed no
         // Turn of their own, and nothing carried is let go of unbegun.
         if let Some(earlier) = self
-            .carried_steers
-            .as_ref()
+            .live()
+            .and_then(|live| live.carried_steers.as_ref())
             .filter(|carried| self.is_waiting(carried.opener))
         {
             let mut carried = earlier.clone();
@@ -133,7 +138,7 @@ impl SessionRecord {
     /// settling the Turn it was read for has landed.
     pub(super) fn carry_steers(&mut self, settlement: WaitingSteerSettlement) {
         if let Some(carried) = settlement.carried {
-            self.carried_steers = Some(carried);
+            self.live_mut().carried_steers = Some(carried);
         }
     }
 
@@ -144,7 +149,7 @@ impl SessionRecord {
     /// by, through [`Self::next_owed_start`] and
     /// [`super::SessionStore::carried_steer_opener`].
     pub(super) fn carried_opener(&self) -> Option<PromptId> {
-        let opener = self.carried_steers.as_ref()?.opener;
+        let opener = self.live()?.carried_steers.as_ref()?.opener;
         self.is_waiting(opener).then_some(opener)
     }
 
@@ -159,9 +164,10 @@ impl SessionRecord {
                     .find(|prompt| prompt.id == opener)
             })
             .or_else(|| {
+                let live = self.live()?;
                 super::projection::undelivered_turn_starts(
                     &self.snapshot,
-                    &self.turn_start_admissions,
+                    &live.turn_start_admissions,
                 )
                 .next()
             })
@@ -170,7 +176,8 @@ impl SessionRecord {
     /// What a completed Turn carried, where `opener` is the steer it left
     /// owed the next Turn's start.
     fn carried_behind(&self, opener: PromptId) -> Option<&CarriedSteers> {
-        self.carried_steers
+        self.live()?
+            .carried_steers
             .as_ref()
             .filter(|carried| carried.opener == opener)
     }
@@ -214,7 +221,9 @@ impl SessionRecord {
 
     /// Lets go of every steer a completed Turn carried, all withdrawn.
     pub(super) fn forget_carried(&mut self) {
-        self.carried_steers = None;
+        if let Some(live) = self.live.as_mut() {
+            live.carried_steers = None;
+        }
     }
 
     /// Whether a steer admitted now with no Turn working that takes a steer
@@ -232,7 +241,10 @@ impl SessionRecord {
     /// Carries `prompt_id`, just admitted, behind the steers a completed
     /// Turn left waiting, as [`Self::joins_carried_steers`] judged it.
     pub(super) fn carry_behind(&mut self, prompt_id: PromptId) {
-        if let Some(carried) = self.carried_steers.as_mut()
+        if let Some(carried) = self
+            .live
+            .as_mut()
+            .and_then(|live| live.carried_steers.as_mut())
             && !carried.steers.contains(&prompt_id)
         {
             carried.steers.push(prompt_id);
@@ -245,16 +257,16 @@ impl SessionRecord {
     /// carried steer owed the next Turn's start; any other Prompt's Turn,
     /// one begun ahead of it, binds none, and they wait on for its own.
     pub(super) fn bind_carried_steers(&mut self, delivered: PromptId, turn_id: TurnId) -> usize {
-        let Some(carried) = self
-            .carried_steers
-            .take_if(|carried| carried.opener == delivered)
-        else {
+        let Some(carried) = self.live.as_mut().and_then(|live| {
+            live.carried_steers
+                .take_if(|carried| carried.opener == delivered)
+        }) else {
             return 0;
         };
         let mut bound = 0;
         for prompt_id in carried.steers {
             if self.is_waiting(prompt_id) {
-                self.steer_targets.insert(prompt_id, turn_id);
+                self.live_mut().steer_targets.insert(prompt_id, turn_id);
                 bound += 1;
             }
         }
@@ -278,8 +290,9 @@ impl SessionRecord {
     /// Every steer carried, the one owed the next Turn's start first.
     #[cfg(test)]
     pub(super) fn carried_ids(&self) -> Vec<PromptId> {
-        self.carried_steers
-            .iter()
+        self.live()
+            .and_then(|live| live.carried_steers.as_ref())
+            .into_iter()
             .flat_map(|carried| std::iter::once(carried.opener).chain(carried.steers.clone()))
             .collect()
     }
@@ -289,9 +302,8 @@ impl SessionRecord {
     /// otherwise. Every place steers are ordered asks this, the Turn's
     /// steers asked of its Provider and the steers carried among them.
     pub(super) fn steer_order(&self, prompt: &Prompt) -> PromptOrder {
-        self.steered_since
-            .get(&prompt.id)
-            .copied()
+        self.live()
+            .and_then(|live| live.steered_since.get(&prompt.id).copied())
             .unwrap_or(prompt.admission_order)
     }
 

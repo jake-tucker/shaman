@@ -55,7 +55,7 @@ pub(super) async fn deferred_store(
         restored
             .deferred
             .as_ref()
-            .map(|deferred| deferred.summaries.len()),
+            .map(|deferred| deferred.sessions.len()),
         Some(restored.readable.len()),
         "every history opens deferred"
     );

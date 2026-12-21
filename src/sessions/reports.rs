@@ -74,7 +74,8 @@ impl SessionStore {
         let mut reports = state
             .sessions
             .get_mut(&session_id)
-            .map(|record| record.held_reports.drain(..).collect::<Vec<_>>())
+            .and_then(|record| record.live.as_deref_mut())
+            .map(|live| live.held_reports.drain(..).collect::<Vec<_>>())
             .unwrap_or_default();
         reports.extend(state.take_notices(session_id, None));
         reports.extend(state.hand_over_watch_report(session_id));
@@ -124,7 +125,7 @@ impl SessionStore {
                 Report::PullRequestWatch(_) | Report::WorkflowWatch(_) => {
                     state.watch_report_refused(&self.storage, session_id);
                 }
-                report => record.held_reports.push_front(report),
+                report => record.live_mut().held_reports.push_front(report),
             }
         }
     }
@@ -191,7 +192,10 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
-        let nothing_waits = record.held_reports.is_empty() && !record.owes_watch_updates();
+        let nothing_waits = record
+            .live()
+            .is_none_or(|live| live.held_reports.is_empty())
+            && !record.owes_watch_updates();
         let note_owed = record.moved_from.is_some();
         if active_turn_id(&record.snapshot)?.is_some() {
             return Ok(ReportContinuation::TurnOpen);
@@ -252,30 +256,35 @@ impl SessionRecord {
         let note = self.moved_from.take().map(|from| {
             self.unsaved.note_summary();
             Report::from(MoveNote {
-                from,
+                from: *from,
                 to: self.snapshot.session.execution_directory.clone(),
                 continues: false,
             })
         });
         let issues = self.issue_context.take().map(|context| {
             self.unsaved.note_summary();
-            Report::from(context)
+            Report::from(*context)
         });
         let pull_request = self.pull_request_context.take().map(|context| {
             self.unsaved.note_summary();
-            Report::from(context)
+            Report::from(*context)
         });
+        let held = self
+            .live
+            .as_deref_mut()
+            .into_iter()
+            .flat_map(|live| live.held_reports.drain(..));
         note.into_iter()
             .chain(issues)
             .chain(pull_request)
-            .chain(self.held_reports.drain(..))
+            .chain(held)
             .collect()
     }
 
     /// Owes this Session's Agent `context` at the head of its first Turn, and
     /// storage too, with the Session's next save.
     pub(super) fn owe_issue_context(&mut self, context: crate::provider::IssueContext) {
-        self.issue_context = Some(context);
+        self.issue_context = Some(Box::new(context));
         self.unsaved.note_summary();
     }
 
@@ -285,7 +294,7 @@ impl SessionRecord {
         &mut self,
         context: crate::provider::PullRequestContext,
     ) {
-        self.pull_request_context = Some(context);
+        self.pull_request_context = Some(Box::new(context));
         self.unsaved.note_summary();
     }
 
@@ -293,7 +302,8 @@ impl SessionRecord {
     /// last worked — unless it stands there again — and storage too, with
     /// the Session's next save.
     fn owe_move_note(&mut self, from: crate::protocol::ExecutionDirectory) {
-        self.moved_from = (from != self.snapshot.session.execution_directory).then_some(from);
+        self.moved_from =
+            (from != self.snapshot.session.execution_directory).then(|| Box::new(from));
         self.unsaved.note_summary();
     }
 }
@@ -336,7 +346,7 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get_mut(&recipient) else {
             return;
         };
-        record.held_reports.push_back(report.into());
+        record.live_mut().held_reports.push_back(report.into());
         if let Some(notices) = &self.report_notices
             && notices.send(recipient).is_err()
         {
@@ -354,7 +364,7 @@ impl SessionStoreState {
         let mut reports = self
             .sessions
             .get_mut(&session_id)
-            .map(SessionRecord::take_turn_head)
+            .map(|record| record.take_turn_head())
             .unwrap_or_default();
         reports.extend(self.hand_over_watch_report(session_id));
         self.withhold_remote_words(session_id, reports)

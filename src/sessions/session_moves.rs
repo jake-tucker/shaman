@@ -284,7 +284,7 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        may_move(state.sessions.get(&session_id))
+        may_move(state.sessions.get(&session_id).map(Box::as_ref))
     }
 
     /// Moves a Session to work where `destination` was resolved from now on,
@@ -329,14 +329,14 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let record = state.sessions.get(&session_id);
+        let record = state.sessions.get(&session_id).map(Box::as_ref);
         may_move(record)?;
         let record = record.expect("a Session that may Move is held");
         let session = &record.snapshot.session;
         let pending = session.pending_move.clone();
         let stays = session.execution_directory == read.execution_directory;
         let owes_or_runs_a_turn = session.status != SessionStatus::Idle;
-        let session_summary = record.summary.clone();
+        let session_summary = record.summary();
         if stays {
             return match pending {
                 Some(_) => self
@@ -436,7 +436,7 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .is_some_and(|record| {
-                let session = &record.summary.session;
+                let session = &record.snapshot.session;
                 session
                     .checkout
                     .as_ref()
@@ -734,7 +734,7 @@ impl SessionStore {
             checkout: read.checkout.as_ref().map(|entered| entered.id.clone()),
         });
         let mut changes = Vec::with_capacity(2);
-        let mut landing = LocationLanding::keeping(record.moved_from.clone());
+        let mut landing = LocationLanding::keeping(record.moved_from.as_deref().cloned());
         if let Some(replaced) = settling_of_pending(
             record,
             ActivityStatus::Interrupted,
@@ -768,11 +768,11 @@ impl SessionStore {
             .get(&session_id)
             .ok_or_else(|| anyhow::anyhow!("Session does not exist on this server instance"))?;
         let Some(settling) = settling_of_pending(record, status, error)? else {
-            return Ok(record.summary.clone());
+            return Ok(record.summary());
         };
         let mut next = record.snapshot.session.clone();
         next.pending_move = None;
-        let mut landing = LocationLanding::keeping(record.moved_from.clone());
+        let mut landing = LocationLanding::keeping(record.moved_from.as_deref().cloned());
         landing.settled = Some(settling.row);
         let summary =
             self.land_location(state, session_id, next, vec![settling.change], landing)?;

@@ -67,6 +67,7 @@ impl SessionStore {
         let record = state.sessions.get_mut(&session_id)?;
         let id = NEXT_PROGRESS.fetch_add(1, Ordering::Relaxed);
         record
+            .live_mut()
             .visual_preview_progress
             .push(OpenPreviewProgress { id, progress: None });
         Some(VisualPreviewProgressGuard {
@@ -89,11 +90,11 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return;
         };
-        if let Some(entry) = record
-            .visual_preview_progress
-            .iter_mut()
-            .find(|entry| entry.id == id)
-        {
+        if let Some(entry) = record.live.as_deref_mut().and_then(|live| {
+            live.visual_preview_progress
+                .iter_mut()
+                .find(|entry| entry.id == id)
+        }) {
             if entry.progress == progress {
                 return;
             }
@@ -112,9 +113,9 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return;
         };
-        record
-            .visual_preview_progress
-            .retain(|entry| entry.id != id);
+        if let Some(live) = record.live.as_deref_mut() {
+            live.visual_preview_progress.retain(|entry| entry.id != id);
+        }
         record.announce_visual_preview_progress(&self.storage, session_id);
     }
 }
@@ -123,7 +124,8 @@ impl super::SessionRecord {
     /// Latest non-empty progress text held by any in-flight `preview_visual`
     /// call on this Session.
     pub(super) fn current_visual_preview_progress(&self) -> Option<String> {
-        self.visual_preview_progress
+        self.live()?
+            .visual_preview_progress
             .iter()
             .rev()
             .find_map(|entry| entry.progress.clone())

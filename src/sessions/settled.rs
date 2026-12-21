@@ -62,7 +62,7 @@ impl SessionStoreState {
     ) -> Option<SessionSummary> {
         let record = self.sessions.get(&session_id)?;
         if record.summary.settled_at.is_some() == settled {
-            return Some(record.summary.clone());
+            return Some(record.summary());
         }
         let stamp = self.next_timestamp();
         let settled_at = settled.then_some(stamp);
@@ -75,7 +75,7 @@ impl SessionStoreState {
             record.summary.updated_at = stamp;
         }
         record.unsaved.note_summary();
-        let summary = record.summary.clone();
+        let summary = record.summary();
         self.publish_catalog_change(SessionCatalogChange::SettlementChanged {
             session_id,
             settled_at,

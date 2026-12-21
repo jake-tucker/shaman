@@ -113,7 +113,12 @@ impl SessionStore {
             .actor_subtree(session_id)
             .into_iter()
             .filter_map(|current| state.sessions.get(&current))
-            .flat_map(|record| record.watches.keys().cloned())
+            .flat_map(|record| {
+                record
+                    .live()
+                    .into_iter()
+                    .flat_map(|live| live.watches.keys().cloned())
+            })
             .collect::<Vec<_>>();
         watches.sort_unstable();
         watches
@@ -153,11 +158,14 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
-        if !record.watches.contains_key(&watch_id) {
+        if !record
+            .live()
+            .is_some_and(|live| live.watches.contains_key(&watch_id))
+        {
             let active = active_turn_id(&record.snapshot)?;
             let watch = state.follow_started_watch(session_id, active, description, started_at);
             if let Some(record) = state.sessions.get_mut(&session_id) {
-                record.watches.insert(watch_id, watch);
+                record.live_mut().watches.insert(watch_id, watch);
             }
         }
         state.reconcile_liveness(&self.storage, session_id);
@@ -185,6 +193,8 @@ impl SessionStore {
         let settled = state
             .sessions
             .get_mut(&session_id)?
+            .live
+            .as_deref_mut()?
             .watches
             .remove(watch_id)?;
         state.reconcile_liveness(&self.storage, session_id);
@@ -216,15 +226,16 @@ impl SessionStore {
             .iter()
             .copied()
             .filter(|current| {
-                state
-                    .sessions
-                    .get(current)
-                    .is_some_and(|record| !record.watches.is_empty())
+                state.sessions.get(current).is_some_and(|record| {
+                    record.live().is_some_and(|live| !live.watches.is_empty())
+                })
             })
             .collect::<Vec<_>>();
         for current in watched {
-            if let Some(record) = state.sessions.get_mut(&current) {
-                record.watches.clear();
+            if let Some(record) = state.sessions.get_mut(&current)
+                && let Some(live) = record.live.as_deref_mut()
+            {
+                live.watches.clear();
             }
             state.reconcile_liveness(&self.storage, current);
         }
@@ -248,7 +259,10 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(&current) else {
                 continue;
             };
-            for watch in record.watches.values_mut() {
+            let Some(live) = record.live.as_deref_mut() else {
+                continue;
+            };
+            for watch in live.watches.values_mut() {
                 watch.sidekicks.stopping(sidekick);
             }
         }
@@ -271,7 +285,10 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(current) else {
                 continue;
             };
-            for watch in record.watches.values_mut() {
+            let Some(live) = record.live.as_deref_mut() else {
+                continue;
+            };
+            for watch in live.watches.values_mut() {
                 for delegating in watch.delegators.owners().to_vec() {
                     if stopped.contains(&delegating.0) || by == Some(delegating.0) {
                         watch.delegators.stopping(delegating);
@@ -293,7 +310,10 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(&current) else {
                 continue;
             };
-            for watch in record.watches.values_mut() {
+            let Some(live) = record.live.as_deref_mut() else {
+                continue;
+            };
+            for watch in live.watches.values_mut() {
                 for delegating in watch.delegators.owners().to_vec() {
                     watch.delegators.not_stopping(delegating);
                 }
@@ -313,7 +333,10 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(&current) else {
                 continue;
             };
-            for watch in record.watches.values_mut() {
+            let Some(live) = record.live.as_deref_mut() else {
+                continue;
+            };
+            for watch in live.watches.values_mut() {
                 watch.sidekicks.not_stopping(sidekick);
             }
         }
@@ -372,8 +395,9 @@ impl SessionStoreState {
         let mut watches = self
             .sessions
             .get(&session_id)
+            .and_then(|record| record.live())
             .into_iter()
-            .flat_map(|record| record.watches.values())
+            .flat_map(|live| live.watches.values())
             .map(|watch| WatchSummary {
                 description: watch.description.clone(),
                 started_at: watch.started_at,
@@ -400,7 +424,8 @@ impl SessionStoreState {
             .subtree(session_id)
             .into_iter()
             .filter_map(|current| self.sessions.get(&current))
-            .flat_map(|record| record.watches.values())
+            .filter_map(|record| record.live())
+            .flat_map(|live| live.watches.values())
             .filter(|watch| watch.sidekicks.follows(sidekick))
             .collect::<Vec<_>>();
         watches.sort_by_key(|watch| watch.started_at);
@@ -420,8 +445,9 @@ impl SessionStoreState {
             .filter_map(|current| self.sessions.get(&current))
             .flat_map(|record| {
                 record
-                    .watches
-                    .values()
+                    .live()
+                    .into_iter()
+                    .flat_map(|live| live.watches.values())
                     .map(|watch| WatchSummary {
                         description: watch.description.clone(),
                         started_at: watch.started_at,

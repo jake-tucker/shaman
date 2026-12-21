@@ -164,7 +164,7 @@ impl SessionStoreState {
             .sessions
             .get(&session_id)
             .ok_or(HoldsNoLinks::SessionNotFound)?
-            .summary
+            .snapshot
             .session;
         if session.is_subagent() {
             return Err(HoldsNoLinks::Subagent);

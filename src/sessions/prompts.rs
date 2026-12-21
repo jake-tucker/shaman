@@ -13,13 +13,14 @@ use crate::protocol::{
     CreateSessionRequest, Message, MessageId, MessageRole, MessageStatus, ModelAvailability,
     Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, Session, SessionApprovalPosture,
     SessionCatalogChange, SessionChange, SessionId, SessionRevision, SessionSnapshot,
-    SessionStatus, SessionSummary, SessionUpdate, SkillInvocation, Turn, TurnId, TurnStatus,
+    SessionStatus, SessionUpdate, SkillInvocation, Turn, TurnId, TurnStatus,
 };
 
 use crate::storage::StorageSink;
 
 use super::{
-    SessionRecord, SessionStore, SessionStoreState, StoreOutcome,
+    SessionLiveState, SessionRecord, SessionStore, SessionStoreState, StoreOutcome,
+    SummaryMetadata,
     compactions::{held_prompt_withdrawal, holding_turn},
     posture::{Asker, PastCeiling, PeerBeginning},
     projection::{active_turn_id, owes_a_turn},
@@ -491,7 +492,7 @@ impl SessionStore {
         self.storage.location_changed(
             save,
             record.snapshot.session.clone(),
-            crate::storage::LocationLanding::keeping(record.moved_from.clone()),
+            crate::storage::LocationLanding::keeping(record.moved_from.as_deref().cloned()),
             record.snapshot.revision,
         )?;
         Ok(())
@@ -679,21 +680,14 @@ impl SessionStore {
             attachments,
             queued_delegations: 0,
         };
-        let summary = SessionSummary {
-            linked_issues,
-            linked_pull_requests,
+        let summary = SummaryMetadata {
             checkout_state: None,
-            session: snapshot.session.clone(),
-            title,
-            title_pending,
-            icon: None,
             // And it begins active: a Session created by a Prompt is work
             // beginning, which is the opposite of work set aside.
             settled_at: None,
             standing_inputs: Default::default(),
             // And with nothing consumed: no Turn has run to report anything.
             total_usage: None,
-            own_cost: None,
             created_at: timestamp,
             updated_at: timestamp,
         };
@@ -716,35 +710,18 @@ impl SessionStore {
         );
         state.sessions.insert(
             session_id,
-            SessionRecord {
-                context_fill_order: None,
-                context_breakdown_order: None,
-                context_breakdown: super::HeldContextBreakdown::Absent,
-                prompt_cache_write: None,
-                unstaged_declarations: Vec::new(),
-                lapse_rates: None,
+            Box::new(SessionRecord {
                 snapshot: snapshot.clone(),
-                file_diffs: HashMap::new(),
                 summary,
                 updates: Default::default(),
+                live: Some(Box::new(SessionLiveState {
+                    context_breakdown: super::HeldContextBreakdown::Absent,
+                    turn_start_admissions: HashMap::from([(prompt_id, timestamp)]),
+                    ..Default::default()
+                })),
                 next_prompt_order: PromptOrder(2),
-                steer_targets: HashMap::new(),
-                carried_steers: None,
-                steered_since: HashMap::new(),
-                turn_start_admissions: HashMap::from([(prompt_id, timestamp)]),
-                selection_operations: HashMap::new(),
-                viewed_operations: Default::default(),
-                selection_retry_prompt: None,
-                resume_states: HashMap::new(),
-                subagent_identity: None,
                 // A top-level Session owns its actor by having no parent.
                 brokered: false,
-                watches: HashMap::new(),
-                subagent_waits: Vec::new(),
-                visual_preview_progress: Vec::new(),
-                work_interrupted_at: None,
-                stopped_by_ancestor: None,
-                held_reports: Default::default(),
                 issue_context: None,
                 moved_from: None,
                 heard_peers: beginning
@@ -753,19 +730,11 @@ impl SessionStore {
                     .collect(),
                 pull_request_context: None,
                 server_watches: Default::default(),
-                pull_request_closings: Vec::new(),
                 // Storage has never held it, so its first save writes it
                 // whole.
                 unsaved: crate::storage::Unsaved::created(),
                 used_at: std::time::Instant::now(),
-                // No Sidekick here begins a Session, so none is owed Reports
-                // of what its first Prompt sets going: a Peer's Sidekick is
-                // owed them by its own Server.
-                sidekick_work: Default::default(),
-                sidekick_prompts: Vec::new(),
-                delegated_work: Default::default(),
-                queued_delegations: Default::default(),
-            },
+            }),
         );
         state.publish_catalog_change(SessionCatalogChange::Created { session_id });
         drop(state);
@@ -918,6 +887,7 @@ impl SessionStore {
                 .sessions
                 .get_mut(&session_id)
                 .expect("Session existence was checked while holding the store lock")
+                .live_mut()
                 .sidekick_prompts
                 .push(SentPrompt::new(sidekick, prompt.id));
         }
@@ -933,7 +903,7 @@ impl SessionStore {
             .expect("Session existence was checked while holding the store lock");
         record.next_prompt_order = next_prompt_order;
         if let Some(turn_id) = steer_target {
-            record.steer_targets.insert(prompt.id, turn_id);
+            record.live_mut().steer_targets.insert(prompt.id, turn_id);
         }
         if carried {
             record.carry_behind(prompt.id);
@@ -1053,10 +1023,14 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock");
-        record.steer_targets.remove(&prompt_id);
+        if let Some(live) = record.live.as_deref_mut() {
+            live.steer_targets.remove(&prompt_id);
+        }
         delivered.carried_steers_bound = record.bind_carried_steers(prompt_id, delivered.turn_id);
-        if record.selection_retry_prompt == Some(prompt_id) {
-            record.selection_retry_prompt = None;
+        if let Some(live) = record.live.as_deref_mut()
+            && live.selection_retry_prompt == Some(prompt_id)
+        {
+            live.selection_retry_prompt = None;
         }
         Ok(Some(delivered))
     }
@@ -1085,10 +1059,13 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        state
-            .sessions
-            .get(&session_id)
-            .is_some_and(|record| owes_a_turn(&record.snapshot, &record.turn_start_admissions))
+        let empty_admissions = HashMap::new();
+        state.sessions.get(&session_id).is_some_and(|record| {
+            let admissions = record
+                .live()
+                .map_or(&empty_admissions, |live| &live.turn_start_admissions);
+            owes_a_turn(&record.snapshot, admissions)
+        })
     }
 
     pub(crate) fn next_pending_steer(
@@ -1146,7 +1123,9 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock");
-        record.steer_targets.remove(&prompt_id);
+        if let Some(live) = record.live.as_deref_mut() {
+            live.steer_targets.remove(&prompt_id);
+        }
         let mut delivered = prompt;
         delivered.status = PromptStatus::Delivered;
         Ok(Some(delivered))
@@ -1277,12 +1256,15 @@ impl SessionStore {
                 },
             ],
         )?;
-        state
+        if let Some(live) = state
             .sessions
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock")
-            .steer_targets
-            .remove(&prompt_id);
+            .live
+            .as_deref_mut()
+        {
+            live.steer_targets.remove(&prompt_id);
+        }
         Ok(Some(update))
     }
 
@@ -1310,7 +1292,9 @@ impl SessionStore {
                 .filter(|prompt| {
                     prompt.status == PromptStatus::Pending
                         && prompt.delivery == PromptDelivery::Steer
-                        && !record.turn_start_admissions.contains_key(&prompt.id)
+                        && !record
+                            .live()
+                            .is_some_and(|live| live.turn_start_admissions.contains_key(&prompt.id))
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -1447,12 +1431,17 @@ impl SessionStore {
         };
         let owed_since = match disposition {
             PromptAdmissionDisposition::SteerActive | PromptAdmissionDisposition::SteerNext => {
-                record.turn_start_admissions.remove(&prompt_id)
+                record
+                    .live
+                    .as_deref_mut()
+                    .and_then(|live| live.turn_start_admissions.remove(&prompt_id))
             }
             _ => None,
         };
         let turn_start = (disposition == PromptAdmissionDisposition::StartImmediately
-            && !record.turn_start_admissions.contains_key(&prompt_id))
+            && !record
+                .live()
+                .is_some_and(|live| live.turn_start_admissions.contains_key(&prompt_id)))
         .then_some(prompt_id);
         let reactivation = record.reactivate(session_id);
         state.note_heard(session_id, peer);
@@ -1469,7 +1458,10 @@ impl SessionStore {
             if let (Some(owed_since), Some(record)) =
                 (owed_since, state.sessions.get_mut(&session_id))
             {
-                record.turn_start_admissions.insert(prompt_id, owed_since);
+                record
+                    .live_mut()
+                    .turn_start_admissions
+                    .insert(prompt_id, owed_since);
             }
             return Err(PromptMutationError::Unrecorded(format!("{error:#}")));
         }
@@ -1478,7 +1470,7 @@ impl SessionStore {
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock");
         if let Some(turn_id) = steer_target {
-            record.steer_targets.insert(prompt_id, turn_id);
+            record.live_mut().steer_targets.insert(prompt_id, turn_id);
         }
         // It became a steer now, and stands among the steers so (#837).
         let steered_since = record.next_prompt_order;
@@ -1488,7 +1480,10 @@ impl SessionStore {
                 .checked_add(1)
                 .expect("Prompt admission order space is not exhausted"),
         );
-        record.steered_since.insert(prompt_id, steered_since);
+        record
+            .live_mut()
+            .steered_since
+            .insert(prompt_id, steered_since);
         if carried {
             record.carry_behind(prompt_id);
         }
@@ -1553,10 +1548,12 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
             .expect("Session existence was checked while holding the store lock");
-        if record.selection_retry_prompt == Some(prompt_id) {
-            record.selection_retry_prompt = None;
+        if let Some(live) = record.live.as_deref_mut() {
+            if live.selection_retry_prompt == Some(prompt_id) {
+                live.selection_retry_prompt = None;
+            }
+            live.steer_targets.remove(&prompt_id);
         }
-        record.steer_targets.remove(&prompt_id);
         prompt.status = PromptStatus::Cancelled;
         Ok(prompt)
     }
@@ -1619,7 +1616,10 @@ impl SessionRecord {
             .filter(|prompt| {
                 prompt.status == PromptStatus::Pending
                     && prompt.delivery == PromptDelivery::Steer
-                    && self.steer_targets.get(&prompt.id) == Some(&turn_id)
+                    && self
+                        .live()
+                        .and_then(|live| live.steer_targets.get(&prompt.id))
+                        == Some(&turn_id)
                     && prompt.refused_in != Some(turn_id)
             })
             .min_by_key(|prompt| self.steer_order(prompt))
@@ -1646,7 +1646,11 @@ impl SessionRecord {
         if prompt.delivery != PromptDelivery::Steer {
             return Err(anyhow!("Steering referenced a queued Prompt"));
         }
-        if self.steer_targets.get(&prompt_id) != Some(&turn_id) {
+        if self
+            .live()
+            .and_then(|live| live.steer_targets.get(&prompt_id))
+            != Some(&turn_id)
+        {
             return Err(anyhow!(
                 "Steering referenced a Prompt admitted outside the active Turn"
             ));
@@ -1929,15 +1933,15 @@ mod promotion_tests {
 
     fn stamp(store: &SessionStore, session_id: SessionId, prompt: PromptId) -> Option<u64> {
         store.state.lock().unwrap().sessions[&session_id]
-            .turn_start_admissions
-            .get(&prompt)
+            .live()
+            .and_then(|live| live.turn_start_admissions.get(&prompt))
             .map(|stamp| stamp.0)
     }
 
     fn bound(store: &SessionStore, session_id: SessionId, prompt: PromptId) -> bool {
         store.state.lock().unwrap().sessions[&session_id]
-            .steer_targets
-            .contains_key(&prompt)
+            .live()
+            .is_some_and(|live| live.steer_targets.contains_key(&prompt))
     }
 
     /// A Prompt owed a Turn of its own, promoted under a Continuation, which
@@ -1993,6 +1997,7 @@ mod promotion_tests {
             .sessions
             .get_mut(&session_id)
             .unwrap()
+            .live_mut()
             .turn_start_admissions
             .insert(queued, crate::protocol::SessionTimestamp(1));
 
@@ -2125,8 +2130,8 @@ mod promotion_tests {
         );
         let stamp = |store: &SessionStore| {
             store.state.lock().unwrap().sessions[&session_id]
-                .turn_start_admissions
-                .get(&queued.prompt.id)
+                .live()
+                .and_then(|live| live.turn_start_admissions.get(&queued.prompt.id))
                 .copied()
         };
         let first = stamp(&store).expect("B is owed a Turn");

@@ -54,7 +54,7 @@ impl SessionStore {
         };
         let state = self.state.lock().unwrap();
         state.sessions.values().any(|record| {
-            let session = &record.summary.session;
+            let session = &record.snapshot.session;
             asked(&session.execution_directory.path)
                 || session
                     .checkout
@@ -75,7 +75,7 @@ impl SessionStore {
             .sessions
             .iter()
             .filter(|(session_id, record)| {
-                let session = &record.summary.session;
+                let session = &record.snapshot.session;
                 session.working_since.is_some()
                     && session
                         .checkout
@@ -86,14 +86,14 @@ impl SessionStore {
             .collect::<Vec<_>>();
         let top_level = working
             .iter()
-            .any(|(_, record)| !record.summary.session.is_subagent());
+            .any(|(_, record)| !record.snapshot.session.is_subagent());
         working
             .into_iter()
-            .filter(|(_, record)| !top_level || !record.summary.session.is_subagent())
+            .filter(|(_, record)| !top_level || !record.snapshot.session.is_subagent())
             .map(
                 |(session_id, record)| crate::protocol::WorkingWorktreeSession {
                     session_id: *session_id,
-                    title: record.summary.title.clone(),
+                    title: record.snapshot.title.clone(),
                 },
             )
             .collect()
@@ -116,7 +116,7 @@ impl SessionStore {
         let mut pending_moves = 0;
         let mut latest_updated_at = None;
         for (session_id, record) in &state.sessions {
-            let session = &record.summary.session;
+            let session = &record.snapshot.session;
             let bound_for = session
                 .pending_move
                 .as_ref()
@@ -217,8 +217,8 @@ impl SessionStore {
                     state
                         .sessions
                         .values()
-                        .filter(|record| record.summary.session.parent.is_none())
-                        .filter_map(|record| record.summary.session.checkout.as_ref())
+                        .filter(|record| record.snapshot.session.parent.is_none())
+                        .filter_map(|record| record.snapshot.session.checkout.as_ref())
                         .map(|checkout| (checkout.id.clone(), checkout.clone()))
                         .collect::<HashMap<_, _>>()
                 };
@@ -312,7 +312,7 @@ impl SessionStore {
             state.observed_checkouts.remove(&checkout_id);
             for record in state.sessions.values_mut() {
                 if record
-                    .summary
+                    .snapshot
                     .session
                     .checkout
                     .as_ref()
@@ -390,8 +390,9 @@ impl SessionStore {
         };
         let observed = state.catalog.has_subscribers();
         let mut invalidated = Vec::new();
+        let mut shared_reading: Option<std::sync::Arc<CheckoutSummary>> = None;
         for record in state.sessions.values_mut() {
-            let Some(checkout) = record.summary.session.checkout.as_ref() else {
+            let Some(checkout) = record.snapshot.session.checkout.as_ref() else {
                 continue;
             };
             if checkout.id != reading.association.id {
@@ -408,8 +409,11 @@ impl SessionStore {
                     reason: reclaim.reason.clone(),
                 };
                 reading.association.reclaim = Some(reclaim.clone());
+                shared_reading = None;
             } else if reading.availability == SourceControlAvailability::Available {
-                reading.association.reclaim = None;
+                if reading.association.reclaim.take().is_some() {
+                    shared_reading = None;
+                }
             }
             let recovery_changed = reading.availability == SourceControlAvailability::Available
                 && (checkout.recovery_revision != reading.revision
@@ -423,9 +427,13 @@ impl SessionStore {
                 // recently resolved Workspace or checkout association.
                 persist_checkout_association(&self.storage, record, checkout)?;
             }
-            record.summary.checkout_state = observed.then(|| reading.clone());
-            if recovery_changed && !record.summary.session.is_subagent() {
-                invalidated.push(record.summary.session.id);
+            record.summary.checkout_state = observed.then(|| {
+                shared_reading
+                    .get_or_insert_with(|| std::sync::Arc::new(reading.clone()))
+                    .clone()
+            });
+            if recovery_changed && !record.snapshot.session.is_subagent() {
+                invalidated.push(record.snapshot.session.id);
             }
         }
         publish_invalidations(&mut state, invalidated);
@@ -451,9 +459,10 @@ impl SessionStore {
             .entry(recovery.association.id.clone())
             .or_default() += 1;
         let observed = state.catalog.has_subscribers();
+        let shared_recovery = observed.then(|| std::sync::Arc::new(recovery.clone()));
         let mut invalidated = Vec::new();
         for record in state.sessions.values_mut() {
-            let Some(current) = record.summary.session.checkout.as_ref() else {
+            let Some(current) = record.snapshot.session.checkout.as_ref() else {
                 continue;
             };
             if current.id != recovery.association.id {
@@ -463,9 +472,9 @@ impl SessionStore {
             checkout.recovery_revision = recovery.revision.clone();
             checkout.reclaim = recovery.association.reclaim.clone();
             persist_checkout_association(&self.storage, record, checkout)?;
-            record.summary.checkout_state = observed.then(|| recovery.clone());
-            if !record.summary.session.is_subagent() {
-                invalidated.push(record.summary.session.id);
+            record.summary.checkout_state = shared_recovery.clone();
+            if !record.snapshot.session.is_subagent() {
+                invalidated.push(record.snapshot.session.id);
             }
         }
         publish_invalidations(&mut state, invalidated);
@@ -485,7 +494,7 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get(&session_id) else {
             return false;
         };
-        let session = &record.summary.session;
+        let session = &record.snapshot.session;
         if record.owns_provider_actor()
             || session.working_since.is_some()
             || session.monitoring_since.is_some()
@@ -496,7 +505,7 @@ impl SessionStoreState {
             .and_then(|owner| self.sessions.get(&owner))
             .is_some_and(|owner| {
                 owner
-                    .summary
+                    .snapshot
                     .session
                     .checkout
                     .as_ref()
@@ -532,10 +541,10 @@ fn persist_checkout_association(
             .ok_or_else(|| anyhow::anyhow!("Session revision exhausted"))?,
     );
     let update = SessionUpdate {
-        session_id: record.summary.session.id,
+        session_id: record.snapshot.session.id,
         revision,
         changes: vec![SessionChange::WorkspaceChanged {
-            workspace: record.summary.session.workspace.clone(),
+            workspace: record.snapshot.session.workspace.clone(),
             checkout: Some(checkout.clone()),
         }],
     };
@@ -544,11 +553,10 @@ fn persist_checkout_association(
     storage.location_changed(
         record.take_save()?,
         next,
-        crate::storage::LocationLanding::keeping(record.moved_from.clone()),
+        crate::storage::LocationLanding::keeping(record.moved_from.as_deref().cloned()),
         revision,
     )?;
     crate::session_projection::apply_update(&mut record.snapshot, &update)?;
-    record.summary.session = record.snapshot.session.clone();
     record.updates.send(update);
     Ok(())
 }

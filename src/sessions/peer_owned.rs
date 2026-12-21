@@ -449,13 +449,7 @@ impl SessionStore {
                 continue;
             };
             let mut moved = false;
-            for parent in [
-                record.snapshot.session.remote_parent.as_mut(),
-                record.summary.session.remote_parent.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            if let Some(parent) = record.snapshot.session.remote_parent.as_mut() {
                 moved |= parent.origin_max_concurrent != max_concurrent;
                 parent.origin_max_concurrent = max_concurrent;
             }

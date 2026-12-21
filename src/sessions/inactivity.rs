@@ -269,7 +269,8 @@ impl SessionStoreState {
             .filter_map(move |child| {
                 let record = self.sessions.get(child)?;
                 let turn = record.snapshot.turns.last()?;
-                Some(record.delegated_work.owed().iter().filter_map(move |work| {
+                let live = record.live()?;
+                Some(live.delegated_work.owed().iter().filter_map(move |work| {
                     if work.working_turn() != Some(turn.id)
                         || !self.sessions.contains_key(&work.recipient.0)
                     {

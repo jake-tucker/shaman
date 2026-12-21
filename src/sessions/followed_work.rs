@@ -122,6 +122,11 @@ impl<R: Copy + PartialEq> HeldWork<R> {
         self.owed.is_empty()
     }
 
+    /// Whether neither owed work nor latest-stretch recipients are held.
+    pub(super) fn is_default(&self) -> bool {
+        self.owed.is_empty() && self.latest.is_empty()
+    }
+
     /// Holds `work` among what is owed there.
     pub(super) fn hold(&mut self, work: Work<R>) {
         hold_work(&mut self.owed, work);
@@ -1217,7 +1222,7 @@ impl SessionTree for SessionStoreState {
         Some(
             self.sessions
                 .get(&session_id)
-                .is_some_and(|record| record.summary.session.working_since.is_some()),
+                .is_some_and(|record| record.snapshot.session.working_since.is_some()),
         )
     }
 

@@ -73,8 +73,9 @@ impl SessionStoreState {
         if committed.is_err()
             && let Some(prompt_id) = turn_start
             && let Some(record) = self.sessions.get_mut(&session_id)
+            && let Some(live) = record.live.as_deref_mut()
         {
-            record.turn_start_admissions.remove(&prompt_id);
+            live.turn_start_admissions.remove(&prompt_id);
         }
         committed
     }
@@ -94,7 +95,10 @@ impl SessionStoreState {
         if let Some(prompt_id) = turn_start
             && let Some(record) = self.sessions.get_mut(&session_id)
         {
-            record.turn_start_admissions.insert(prompt_id, updated_at);
+            record
+                .live_mut()
+                .turn_start_admissions
+                .insert(prompt_id, updated_at);
         }
         // Working and Monitoring are server derivations, and a wait on
         // Subagents is the Broker's to say. Callers can describe the Turn
@@ -245,8 +249,11 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get_mut(&session_id) else {
             return;
         };
+        let Some(live) = record.live.as_deref_mut() else {
+            return;
+        };
         if working_since.is_none() {
-            record.turn_start_admissions.clear();
+            live.turn_start_admissions.clear();
             return;
         }
         let cancelled = record
@@ -257,7 +264,7 @@ impl SessionStoreState {
             .map(|prompt| prompt.id)
             .collect::<Vec<_>>();
         for prompt_id in cancelled {
-            record.turn_start_admissions.remove(&prompt_id);
+            live.turn_start_admissions.remove(&prompt_id);
         }
     }
 
@@ -445,6 +452,7 @@ impl SessionStoreState {
                     subagent_usage: delegated,
                 });
             }
+            let previous_own_cost = record.snapshot.own_cost;
             if record.snapshot.total_cost != total_cost || record.snapshot.own_cost != own_cost {
                 changes.push(SessionChange::TotalCostChanged {
                     total_cost,
@@ -457,11 +465,10 @@ impl SessionStoreState {
                 tracing::warn!(session_id = %current, "Session Usage did not roll up: {error}");
             }
             let reading = record.snapshot.total_usage();
-            if record.summary.total_usage == reading && record.summary.own_cost == own_cost {
+            if record.summary.total_usage == reading && previous_own_cost == own_cost {
                 continue;
             }
             record.summary.total_usage = reading;
-            record.summary.own_cost = own_cost;
             if ancestry.announces(*current) {
                 self.publish_catalog_change(SessionCatalogChange::UsageChanged {
                     session_id: *current,
@@ -584,9 +591,9 @@ impl SessionStoreState {
             .filter_map(|current| self.sessions.get(current))
             .flat_map(|record| {
                 record
-                    .watches
-                    .values()
-                    .map(|watch| watch.started_at)
+                    .live()
+                    .into_iter()
+                    .flat_map(|live| live.watches.values().map(|watch| watch.started_at))
                     .chain(record.server_watches_hold_since())
             })
             .chain(remote_monitoring)
@@ -620,7 +627,9 @@ impl SessionStoreState {
                 continue;
             };
             let snapshot = &record.snapshot;
-            intervals.extend(owed_turn_intervals(snapshot, &record.turn_start_admissions));
+            if let Some(live) = record.live() {
+                intervals.extend(owed_turn_intervals(snapshot, &live.turn_start_admissions));
+            }
             intervals.extend(snapshot.turns.iter().filter_map(|turn| {
                 let started_at = turn.started_at?;
                 let settled_at = if turn.status.is_terminal() {
@@ -910,9 +919,10 @@ impl SessionRecord {
     /// Clears any recorded Context Breakdown when a Turn moves the Session onto
     /// another Model, keeping memory and storage in step.
     fn clear_context_breakdown(&mut self, storage: &StorageSink, session_id: SessionId) {
-        self.context_breakdown_order = None;
-        if !matches!(self.context_breakdown, super::HeldContextBreakdown::Absent) {
-            self.context_breakdown = super::HeldContextBreakdown::Absent;
+        let live = self.live_mut();
+        live.context_breakdown_order = None;
+        if !matches!(live.context_breakdown, super::HeldContextBreakdown::Absent) {
+            live.context_breakdown = super::HeldContextBreakdown::Absent;
             storage.save_context_breakdown(None, session_id, None);
         }
     }
@@ -968,17 +978,25 @@ impl SessionRecord {
     /// history: `None` where it owes none. One that cannot be encoded keeps
     /// owing it, and says why.
     pub(super) fn take_save(&mut self) -> Result<Option<SessionSave>, StorageError> {
+        let empty_diffs = HashMap::new();
+        let (subagent_identity, file_diffs) = match self.live.as_deref() {
+            Some(live) => (live.subagent_identity.as_ref(), &live.file_diffs),
+            None => (None, &empty_diffs),
+        };
         let save = self.unsaved.take(SessionRows {
-            summary: &self.summary,
+            settled_at: self.summary.settled_at,
+            viewed_at: self.summary.standing_inputs.viewed_at,
+            created_at: self.summary.created_at,
+            updated_at: self.summary.updated_at,
             snapshot: &self.snapshot,
-            subagent_identity: self.subagent_identity.as_ref(),
+            subagent_identity,
             brokered: self.brokered,
-            moved_from: self.moved_from.as_ref(),
+            moved_from: self.moved_from.as_deref(),
             heard_peers: &self.heard_peers,
-            issue_context: self.issue_context.as_ref(),
-            pull_request_context: self.pull_request_context.as_ref(),
+            issue_context: self.issue_context.as_deref(),
+            pull_request_context: self.pull_request_context.as_deref(),
             server_watches: &self.server_watches,
-            file_diffs: &self.file_diffs,
+            file_diffs,
         })?;
         if let Some(save) = &save {
             self.note_diffs_saved(save);
@@ -1081,11 +1099,12 @@ impl SessionRecord {
     /// carries what the catalog reads of it to the summary, answering with
     /// the update that says so.
     fn close_revision(&mut self, mut revision: OpenRevision) -> SessionUpdate {
-        let status = session_status(
-            revision.turn_running,
-            &self.snapshot,
-            &self.turn_start_admissions,
-        );
+        let empty_admissions = HashMap::new();
+        let admissions = self
+            .live
+            .as_deref()
+            .map_or(&empty_admissions, |live| &live.turn_start_admissions);
+        let status = session_status(revision.turn_running, &self.snapshot, admissions);
         if self.snapshot.session.status != status {
             self.derive(
                 &mut revision,
@@ -1093,8 +1112,10 @@ impl SessionRecord {
             );
         }
         self.next_prompt_order = revision.next_prompt_order;
-        self.steer_targets
-            .retain(|_, turn_id| !revision.terminal_turns.contains(turn_id));
+        if let Some(live) = self.live.as_deref_mut() {
+            live.steer_targets
+                .retain(|_, turn_id| !revision.terminal_turns.contains(turn_id));
+        }
         // A wait on Subagents that reached the Broker before its Turn did is
         // spent in the Turn this revision begins, told in the same revision.
         if let Some(waiting_on_subagents) = self.attach_subagent_waits()
@@ -1127,16 +1148,6 @@ impl SessionRecord {
         close_revision(&mut self.snapshot, revision.revision);
         self.unsaved.note(&revision.changes, &revision.landed);
         self.used_at = std::time::Instant::now();
-        self.summary.session = self.snapshot.session.clone();
-        self.summary.title.clone_from(&self.snapshot.title);
-        self.summary.title_pending = self.snapshot.title_pending;
-        self.summary.icon.clone_from(&self.snapshot.icon);
-        self.summary
-            .linked_issues
-            .clone_from(&self.snapshot.linked_issues);
-        self.summary
-            .linked_pull_requests
-            .clone_from(&self.snapshot.linked_pull_requests);
         self.summary
             .standing_inputs
             .subagent_interventions
@@ -1864,8 +1875,8 @@ mod tests {
                 .lock()
                 .expect("Session store lock is not poisoned")
                 .sessions[&session_id]
-                .turn_start_admissions
-                .len()
+                .live()
+                .map_or(0, |live| live.turn_start_admissions.len())
         };
         let admitted_at = snapshot
             .session

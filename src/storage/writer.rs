@@ -831,7 +831,10 @@ impl StorageSink {
     pub(crate) fn created(&self, persisted: super::PersistedSession) {
         let save = super::Unsaved::created()
             .take(super::SessionRows {
-                summary: &persisted.summary,
+                settled_at: persisted.summary.settled_at,
+                viewed_at: persisted.summary.standing_inputs.viewed_at,
+                created_at: persisted.summary.created_at,
+                updated_at: persisted.summary.updated_at,
                 snapshot: &persisted.snapshot,
                 subagent_identity: persisted.subagent_identity.as_ref(),
                 brokered: persisted.brokered,
@@ -1172,7 +1175,10 @@ mod tests {
     fn take(persisted: &PersistedSession, unsaved: &mut Unsaved) -> Option<SessionSave> {
         unsaved
             .take(SessionRows {
-                summary: &persisted.summary,
+                settled_at: persisted.summary.settled_at,
+                viewed_at: persisted.summary.standing_inputs.viewed_at,
+                created_at: persisted.summary.created_at,
+                updated_at: persisted.summary.updated_at,
                 snapshot: &persisted.snapshot,
                 subagent_identity: persisted.subagent_identity.as_ref(),
                 brokered: persisted.brokered,

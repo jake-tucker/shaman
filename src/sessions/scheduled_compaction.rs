@@ -504,7 +504,7 @@ impl SessionStoreState {
         if as_of < stretch.due_at {
             return Err(Skip::NotDue);
         }
-        rule.admits(&record.summary, as_of)?;
+        rule.admits(&record.summary(), as_of)?;
         if self.actors_owing_work.contains(&session_id) {
             return Err(Skip::HoldsWork);
         }
@@ -579,7 +579,7 @@ impl SessionStoreState {
         let record = self.sessions.get(&session_id).ok_or(Skip::NotHeld)?;
         self.scheduled_compaction_rule(session_id)
             .ok_or(Skip::ProviderCannot)?
-            .admits(&record.summary, now)
+            .admits(&record.summary(), now)
     }
 }
 
@@ -950,10 +950,8 @@ impl SessionStoreState {
             let Some(record) = self.sessions.get_mut(session_id) else {
                 continue;
             };
-            for session in [&mut record.snapshot.session, &mut record.summary.session] {
-                if let Some(cache) = session.prompt_cache.as_mut() {
-                    cache.compaction_due_at = compaction_due_at;
-                }
+            if let Some(cache) = record.snapshot.session.prompt_cache.as_mut() {
+                cache.compaction_due_at = compaction_due_at;
             }
         }
     }

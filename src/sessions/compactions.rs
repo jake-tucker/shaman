@@ -260,7 +260,11 @@ impl SessionRecord {
         if !self.withdraws_held_prompts(holding, request, status, interventions) {
             return Vec::new();
         }
-        undelivered_turn_starts(&self.snapshot, &self.turn_start_admissions)
+        let empty_admissions = std::collections::HashMap::new();
+        let admissions = self
+            .live()
+            .map_or(&empty_admissions, |live| &live.turn_start_admissions);
+        undelivered_turn_starts(&self.snapshot, admissions)
             .map(|prompt| held_prompt_withdrawal(prompt.id, turn_id))
             .collect()
     }
@@ -295,7 +299,8 @@ impl SessionRecord {
                 status == TurnStatus::Interrupted
                     || interventions == OpenInterventions::Abandoned
                     || self
-                        .work_interrupted_at
+                        .live()
+                        .and_then(|live| live.work_interrupted_at)
                         .zip(holding.started_at)
                         .is_some_and(|(interrupted, started)| interrupted > started)
             }

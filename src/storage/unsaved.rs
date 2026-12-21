@@ -29,7 +29,7 @@ use std::{
 
 use crate::protocol::{
     Activity, ActivityId, FileChangeDiffs, SessionChange, SessionId, SessionSnapshot,
-    SessionSummary,
+    SessionTimestamp,
 };
 
 use super::{
@@ -40,7 +40,10 @@ use super::{
 /// One Session as a save reads it where its history is held, borrowed for
 /// as long as the save takes to encode what storage lacks of it.
 pub(crate) struct SessionRows<'a> {
-    pub(crate) summary: &'a SessionSummary,
+    pub(crate) settled_at: Option<SessionTimestamp>,
+    pub(crate) viewed_at: Option<SessionTimestamp>,
+    pub(crate) created_at: SessionTimestamp,
+    pub(crate) updated_at: SessionTimestamp,
     pub(crate) snapshot: &'a SessionSnapshot,
     /// The Provider's own identity for the Subagent the Session is, on a
     /// native Subagent's child Session alone.
@@ -117,12 +120,14 @@ impl HeldDiffs {
 /// What one Session owes storage: whether it owes a save at all, and which
 /// of its rows that save writes. Kept beside the Session by whoever holds
 /// its history, which is the one copy a save is encoded from.
+///
+/// Deferred sessions whose history waits in storage hold `None`, so they do not
+/// carry dirty-row tracking collections inline on every record.
 #[derive(Debug)]
-pub(crate) struct Unsaved {
-    /// Whether the Session's history is held beside this at all. One whose
-    /// history waits in storage to be read has nothing a save could be
-    /// encoded from, so it owes nothing, whatever moves about it.
-    held: bool,
+pub(crate) struct Unsaved(Option<Box<HeldUnsaved>>);
+
+#[derive(Debug)]
+struct HeldUnsaved {
     /// Whether the Session owes storage a save.
     owed: bool,
     /// What that save writes. Rows a reading of the Session moved may wait
@@ -133,38 +138,38 @@ pub(crate) struct Unsaved {
     moved_at: Option<Instant>,
 }
 
+impl HeldUnsaved {
+    fn owe(&mut self) {
+        self.owed = true;
+        self.moved_at = Some(Instant::now());
+    }
+}
+
 impl Unsaved {
     /// A Session whose history is not held, which owes storage nothing.
     pub(crate) fn unheld() -> Self {
-        Self {
-            held: false,
-            owed: false,
-            rows: UnsavedRows::whole(),
-            moved_at: None,
-        }
+        Self(None)
     }
 
     /// A Session just created, which storage has never held: its first save
     /// writes it whole.
     pub(crate) fn created() -> Self {
-        Self {
-            held: true,
+        Self(Some(Box::new(HeldUnsaved {
             owed: true,
             rows: UnsavedRows::whole(),
             moved_at: Some(Instant::now()),
-        }
+        })))
     }
 
     /// A Session handed over whole at the start, as a test fixture is, whose
     /// shape in storage is not this process's to know: it owes nothing until
     /// it moves, and its first save then writes it whole.
     pub(crate) fn handed_over() -> Self {
-        Self {
-            held: true,
+        Self(Some(Box::new(HeldUnsaved {
             owed: false,
             rows: UnsavedRows::whole(),
             moved_at: None,
-        }
+        })))
     }
 
     /// A Session just read back from storage as `snapshot` stands, save for
@@ -177,33 +182,34 @@ impl Unsaved {
     ) -> Self {
         let mut rows = UnsavedRows::stored(snapshot);
         rows.moved_activities(recovered_activities);
-        Self {
-            held: true,
+        Self(Some(Box::new(HeldUnsaved {
             owed: false,
             rows,
             moved_at: None,
-        }
+        })))
     }
 
     /// Whether the Session owes storage a save.
     pub(crate) fn owes_save(&self) -> bool {
-        self.owed
+        self.0.as_ref().is_some_and(|held| held.owed)
     }
 
     /// When the Session last came to owe more, while it owes a save.
     pub(crate) fn moved_at(&self) -> Option<Instant> {
-        self.moved_at.filter(|_| self.owed)
+        self.0
+            .as_ref()
+            .and_then(|held| held.moved_at.filter(|_| held.owed))
     }
 
     /// Notes a committed revision: the rows `changes` moved, given where each
     /// landed as [`crate::session_projection::ValidatedChanges::apply`]
     /// answers, and the Session's own row, which every revision moves.
     pub(crate) fn note(&mut self, changes: &[SessionChange], landed: &[Option<usize>]) {
-        if !self.held {
+        let Some(held) = self.0.as_deref_mut() else {
             return;
-        }
-        self.rows.note(changes, landed);
-        self.owe();
+        };
+        held.rows.note(changes, landed);
+        held.owe();
     }
 
     /// Notes that the Session's own row moved without a revision — whether it
@@ -211,20 +217,20 @@ impl Unsaved {
     /// drops it, as storage never held a Session it is told of after deleting
     /// it.
     pub(crate) fn note_summary(&mut self) {
-        if !self.held {
+        let Some(held) = self.0.as_deref_mut() else {
             return;
-        }
-        self.owe();
+        };
+        held.owe();
     }
 
     /// Notes that what is stored with the Session's links moved without a
     /// revision: what the Watch of one remembers.
     pub(crate) fn note_links(&mut self) {
-        if !self.held {
+        let Some(held) = self.0.as_deref_mut() else {
             return;
-        }
-        self.rows.links = true;
-        self.owe();
+        };
+        held.rows.links = true;
+        held.owe();
     }
 
     /// Has the Session's next save write it whole, because storage was found
@@ -232,23 +238,18 @@ impl Unsaved {
     /// the Session moved, so a save waiting for it to go quiet need not wait
     /// longer for this.
     pub(crate) fn rewrite_whole(&mut self) {
-        if !self.held {
+        let Some(held) = self.0.as_deref_mut() else {
             return;
-        }
-        self.rows = UnsavedRows::whole();
-        self.owed = true;
-    }
-
-    fn owe(&mut self) {
-        self.owed = true;
-        self.moved_at = Some(Instant::now());
+        };
+        held.rows = UnsavedRows::whole();
+        held.owed = true;
     }
 
     /// Whether a row added to the Session can stand in storage on its own:
     /// not where its next save writes it whole, as a Session handed over
     /// whose shape in storage is not this process's to know.
     pub(crate) fn takes_added_rows(&self) -> bool {
-        self.held && !self.rows.is_whole()
+        self.0.as_ref().is_some_and(|held| !held.rows.is_whole())
     }
 
     /// Notes that storage took the Session's next Activity with its location
@@ -256,14 +257,14 @@ impl Unsaved {
     /// [takes added rows](Self::takes_added_rows); otherwise the Session owes
     /// the save that writes it whole, with that Activity among it.
     pub(crate) fn activity_added_with_location(&mut self) {
-        if !self.held {
+        let Some(held) = self.0.as_deref_mut() else {
             return;
-        }
-        if self.rows.is_whole() {
-            self.owe();
+        };
+        if held.rows.is_whole() {
+            held.owe();
         } else {
-            self.rows.stored.activities += 1;
-            self.rows.stored.transcript += 1;
+            held.rows.stored.activities += 1;
+            held.rows.stored.transcript += 1;
         }
     }
 
@@ -272,8 +273,10 @@ impl Unsaved {
     /// rows](Self::takes_added_rows); otherwise the Session owes the save that
     /// writes it whole, with that settling among it.
     pub(crate) fn activity_settled_with_location(&mut self) {
-        if self.held && self.rows.is_whole() {
-            self.owe();
+        if let Some(held) = self.0.as_deref_mut()
+            && held.rows.is_whole()
+        {
+            held.owe();
         }
     }
 
@@ -286,13 +289,16 @@ impl Unsaved {
         &mut self,
         session: SessionRows<'_>,
     ) -> Result<Option<SessionSave>, StorageError> {
-        if !self.owed {
+        let Some(held) = self.0.as_deref_mut() else {
+            return Ok(None);
+        };
+        if !held.owed {
             return Ok(None);
         }
-        let rows = StoredRows::from_session(&session, &self.rows)?;
-        self.rows.saved(session.snapshot);
-        self.owed = false;
-        self.moved_at = None;
+        let rows = StoredRows::from_session(&session, &held.rows)?;
+        held.rows.saved(session.snapshot);
+        held.owed = false;
+        held.moved_at = None;
         Ok(Some(SessionSave {
             rows,
             landed: SaveLanded::default(),

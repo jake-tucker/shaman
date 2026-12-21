@@ -304,23 +304,25 @@ impl Recipient for SessionId {
 impl WorkTree<SessionId> for SessionStoreState {
     fn watches_live(&self, session_id: SessionId, sidekick: SessionId) -> Option<bool> {
         Some(self.sessions.get(&session_id).is_some_and(|record| {
-            record
-                .watches
-                .values()
-                .any(|watch| watch.sidekicks.follows(sidekick))
+            record.live().is_some_and(|live| {
+                live.watches
+                    .values()
+                    .any(|watch| watch.sidekicks.follows(sidekick))
+            })
         }))
     }
 
     fn held(&self, session_id: SessionId) -> Option<&HeldWork<SessionId>> {
         self.sessions
             .get(&session_id)
-            .map(|record| &record.sidekick_work)
+            .and_then(|record| record.live())
+            .map(|live| &live.sidekick_work)
     }
 
     fn held_mut(&mut self, session_id: SessionId) -> Option<&mut HeldWork<SessionId>> {
         self.sessions
             .get_mut(&session_id)
-            .map(|record| &mut record.sidekick_work)
+            .map(|record| &mut record.live_mut().sidekick_work)
     }
 
     fn recipient_held(&self, sidekick: SessionId) -> bool {
@@ -336,13 +338,14 @@ impl SidekickTree for SessionStoreState {
     fn sent(&self, session_id: SessionId) -> &[SentPrompt] {
         self.sessions
             .get(&session_id)
-            .map_or(&[], |record| &record.sidekick_prompts)
+            .and_then(|record| record.live())
+            .map_or(&[], |live| &live.sidekick_prompts)
     }
 
     fn sent_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<SentPrompt>> {
         self.sessions
             .get_mut(&session_id)
-            .map(|record| &mut record.sidekick_prompts)
+            .map(|record| &mut record.live_mut().sidekick_prompts)
     }
 }
 
@@ -472,15 +475,18 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get_mut(&session_id) else {
             return;
         };
+        let Some(live) = record.live.as_deref_mut() else {
+            return;
+        };
         let mut adopted = Vec::new();
-        for work in record.sidekick_work.owed() {
+        for work in live.sidekick_work.owed() {
             let Some(turn) = work
                 .working_turn()
                 .and_then(|turn_id| record.snapshot.turns.iter().find(|turn| turn.id == turn_id))
             else {
                 continue;
             };
-            for watch in record.watches.values_mut() {
+            for watch in live.watches.values_mut() {
                 if started_within(turn, watch.started_at)
                     && !watch.sidekicks.follows(work.recipient)
                 {
@@ -516,11 +522,13 @@ impl SessionStoreState {
     /// `deleted`, here and at Remotes: there is no Agent left to tell.
     pub(super) fn forget_sidekicks(&mut self, deleted: &[SessionId]) {
         for record in self.sessions.values_mut() {
+            let Some(live) = record.live.as_deref_mut() else {
+                continue;
+            };
             for sidekick in deleted {
-                record.sidekick_work.forget(*sidekick);
+                live.sidekick_work.forget(*sidekick);
             }
-            record
-                .sidekick_prompts
+            live.sidekick_prompts
                 .retain(|sent| !deleted.contains(&sent.sidekick));
         }
         self.forget_remote_sidekicks(deleted);
@@ -911,12 +919,14 @@ mod tests {
     fn work_in(store: &SessionStore, session_id: SessionId) -> Vec<Owing> {
         let state = store.state.lock().unwrap();
         let record = &state.sessions[&session_id];
-        record
-            .sidekick_prompts
+        let Some(live) = record.live() else {
+            return Vec::new();
+        };
+        live.sidekick_prompts
             .iter()
             .copied()
             .map(Owing::Sent)
-            .chain(record.sidekick_work.owed().iter().copied().map(Owing::Work))
+            .chain(live.sidekick_work.owed().iter().copied().map(Owing::Work))
             .collect()
     }
 

@@ -223,7 +223,7 @@ impl SessionStore {
             .iter()
             .filter(|(_, record)| {
                 record
-                    .summary
+                    .snapshot
                     .linked_pull_requests
                     .iter()
                     .any(|link| link.pull_request.same_as(pull_request))
@@ -246,7 +246,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&session_id)
-            .map(|record| record.summary.clone())
+            .map(|record| record.summary())
     }
 
     /// Owes `session_id`'s Agent `context` at the head of its first Turn.

@@ -417,13 +417,7 @@ impl SessionStore {
             return;
         };
         let mut moved = false;
-        for parent in [
-            record.snapshot.session.remote_parent.as_mut(),
-            record.summary.session.remote_parent.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(parent) = record.snapshot.session.remote_parent.as_mut() {
             moved |= *parent.forge != forge;
             *parent.forge = forge.clone();
         }

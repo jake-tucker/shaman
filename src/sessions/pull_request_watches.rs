@@ -498,10 +498,8 @@ impl SessionStore {
                 record.watches_pull_requests()
                     && record.server_watches_hold_since().is_none()
                     && !record.owes_watch_wake()
-                    && auto_settle.settles(
-                        &SessionListItem::Readable(Box::new(record.summary.clone())),
-                        now,
-                    )
+                    && auto_settle
+                        .settles(&SessionListItem::Readable(Box::new(record.summary())), now)
             })
             .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>();
@@ -621,9 +619,11 @@ impl SessionStore {
         let mut owes = false;
         for finding in findings {
             // The Agent needs no telling of what it did itself.
-            let update = finding
-                .update
-                .filter(|update| !tells_of_its_own_act(&record.pull_request_closings, update));
+            let update = finding.update.filter(|update| {
+                !record
+                    .live()
+                    .is_some_and(|live| tells_of_its_own_act(&live.pull_request_closings, update))
+            });
             let Some(held) = record.watch_of(&finding.pull_request) else {
                 continue;
             };
@@ -697,7 +697,7 @@ impl SessionStore {
         let mut pushed = Vec::new();
         for (session_id, record) in &mut state.sessions {
             let here = record
-                .summary
+                .snapshot
                 .session
                 .checkout
                 .as_ref()
@@ -764,15 +764,15 @@ impl SessionStore {
     /// by `seen`, now that each was read past it: whatever ends from here, a
     /// merge it left to land by itself among them, is news.
     pub(crate) fn forget_agent_closings(&self, session_id: SessionId, seen: &[ClosingBy]) {
-        if let Some(record) = self
+        if let Some(live) = self
             .state
             .lock()
             .expect("Session store lock is not poisoned")
             .sessions
             .get_mut(&session_id)
+            .and_then(|record| record.live.as_mut())
         {
-            record
-                .pull_request_closings
+            live.pull_request_closings
                 .retain(|closing| !seen.contains(&closing.by));
         }
     }
@@ -799,7 +799,7 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
         {
-            record.pull_request_closings.push(Closing {
+            record.live_mut().pull_request_closings.push(Closing {
                 by,
                 closes: ClosedPullRequests::This(pull_request.clone()),
                 finished: false,
@@ -821,8 +821,9 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&session_id)
+            .and_then(|record| record.live())
             .into_iter()
-            .flat_map(|record| &record.pull_request_closings)
+            .flat_map(|live| &live.pull_request_closings)
             .filter(|closing| closing.finished)
             .map(|closing| closing.by)
             .collect()
@@ -836,7 +837,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned")
             .sessions
             .get(&session_id)
-            .is_some_and(SessionRecord::owes_watch_wake)
+            .is_some_and(|record| record.owes_watch_wake())
     }
 
     /// Every Session whose Agent is to be woken to be told what a Watch
@@ -937,14 +938,12 @@ impl SessionStoreState {
             };
             let mut links = record.snapshot.linked_pull_requests.clone();
             record.dress_links(&mut links, now);
-            record.summary.linked_pull_requests.clone_from(&links);
             record.snapshot.linked_pull_requests = links;
             let monitoring_since = record
                 .server_watches_hold_since()
                 .filter(|_| record.snapshot.session.working_since.is_none())
                 .map(|since| worked_until.map_or(since, |until| until.max(since)));
             record.snapshot.session.monitoring_since = monitoring_since;
-            record.summary.session.monitoring_since = monitoring_since;
             let mut watches = record.holding_server_watches().collect::<Vec<_>>();
             watches.sort_by_key(|watch| watch.started_at);
             record.snapshot.watches = watches;
@@ -1000,7 +999,9 @@ impl SessionStoreState {
         for held in &mut record.server_watches.pull_requests {
             ended |= held.stop();
         }
-        record.pull_request_closings.clear();
+        if let Some(live) = record.live.as_mut() {
+            live.pull_request_closings.clear();
+        }
         if ended {
             self.sync_server_watches(storage, session_id);
         }
@@ -1102,7 +1103,7 @@ impl SessionStoreState {
                     let Some(closes) = closed_by(command) else {
                         continue;
                     };
-                    record.pull_request_closings.push(Closing {
+                    record.live_mut().pull_request_closings.push(Closing {
                         by: ClosingBy::Command(*id),
                         closes,
                         finished: false,
@@ -1116,9 +1117,11 @@ impl SessionStoreState {
                 } => Some((*activity_id, *status, *exit_status)),
                 // Nothing a settled Turn left running will say it finished.
                 SessionChange::TurnStatusChanged { status, .. } if status.is_terminal() => {
-                    record.pull_request_closings.retain(|closing| {
-                        closing.finished || matches!(closing.by, ClosingBy::Tool(_))
-                    });
+                    if let Some(live) = record.live.as_mut() {
+                        live.pull_request_closings.retain(|closing| {
+                            closing.finished || matches!(closing.by, ClosingBy::Tool(_))
+                        });
+                    }
                     None
                 }
                 _ => None,
@@ -1129,7 +1132,10 @@ impl SessionStoreState {
             if status == ActivityStatus::Active {
                 continue;
             }
-            let Some(at) = record
+            let Some(live) = record.live.as_mut() else {
+                continue;
+            };
+            let Some(at) = live
                 .pull_request_closings
                 .iter()
                 .position(|closing| closing.by == ClosingBy::Command(activity))
@@ -1140,9 +1146,9 @@ impl SessionStoreState {
             // A Provider may say one that failed completed, and leave its
             // exit status to say otherwise.
             if status == ActivityStatus::Completed && exit_status.is_none_or(|code| code == 0) {
-                record.pull_request_closings[at].finished = true;
+                live.pull_request_closings[at].finished = true;
             } else {
-                record.pull_request_closings.remove(at);
+                live.pull_request_closings.remove(at);
             }
         }
         if ran {
@@ -1157,7 +1163,7 @@ impl SessionStoreState {
             .sessions
             .get(&session_id)
             .filter(|record| record.watches_pull_requests())
-            .and_then(|record| record.summary.session.checkout.clone());
+            .and_then(|record| record.snapshot.session.checkout.clone());
         if let Some(checkout) = checkout {
             self.tell_server_watcher(ServerWatchNotice::TurnSettled {
                 session_id,
@@ -2020,7 +2026,7 @@ mod tests {
         {
             let mut state = store.state.lock().unwrap();
             let record = state.sessions.get_mut(&session_id).unwrap();
-            record.summary.session.checkout = Some(CheckoutAssociation {
+            record.snapshot.session.checkout = Some(CheckoutAssociation {
                 recovery_revision: None,
                 reclaim: None,
                 id: crate::protocol::CheckoutId::from_root(&repository, origin.path()),
@@ -2028,7 +2034,6 @@ mod tests {
                 root: origin.path().to_owned(),
                 kind: crate::protocol::CheckoutKind::Linked,
             });
-            record.snapshot.session.checkout = record.summary.session.checkout.clone();
         }
         store.branch_pushed(&repository, "other");
         store.branch_pushed(&RepositoryId("elsewhere".into()), "fix");

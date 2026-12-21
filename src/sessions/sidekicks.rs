@@ -23,9 +23,11 @@ impl SessionStore {
             let state = &mut *state;
             let sidekick = state.sidekick_workspace.as_ref();
             for record in state.sessions.values_mut() {
-                for session in [&mut record.snapshot.session, &mut record.summary.session] {
-                    super::dress_workspace(&state.workspaces, sidekick, &mut session.workspace);
-                }
+                super::dress_workspace(
+                    &state.workspaces,
+                    sidekick,
+                    &mut record.snapshot.session.workspace,
+                );
             }
             for unreadable in state.unreadable_sessions.values_mut() {
                 if let Some(workspace) = &mut unreadable.summary.workspace {

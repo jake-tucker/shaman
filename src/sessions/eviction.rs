@@ -30,9 +30,7 @@ use std::{
 use tokio::sync::watch;
 
 use crate::{
-    protocol::{
-        Activity, ActivityStatus, PromptStatus, SessionId, SessionStatus, UnreadableSessionSummary,
-    },
+    protocol::{Activity, ActivityStatus, PromptStatus, SessionId, SessionStatus},
     storage::Unsaved,
 };
 
@@ -351,15 +349,16 @@ impl SessionStoreState {
     fn owes_reports_to_sidekicks_of(&self, members: &[SessionId]) -> bool {
         let members = members.iter().copied().collect::<HashSet<_>>();
         self.sessions.values().any(|record| {
-            record
-                .sidekick_work
-                .owed()
-                .iter()
-                .any(|work| members.contains(&work.recipient))
-                || record
-                    .sidekick_prompts
+            record.live().is_some_and(|live| {
+                live.sidekick_work
+                    .owed()
                     .iter()
-                    .any(|sent| members.contains(&sent.sidekick))
+                    .any(|work| members.contains(&work.recipient))
+                    || live
+                        .sidekick_prompts
+                        .iter()
+                        .any(|sent| members.contains(&sent.sidekick))
+            })
         }) || members
             .iter()
             .any(|session_id| self.remote_reports.owes_sidekick(*session_id))
@@ -372,7 +371,7 @@ impl SessionStoreState {
         subtree
             .iter()
             .filter_map(|current| self.sessions.get(current))
-            .any(|record| !record.watches.is_empty())
+            .any(|record| record.live().is_some_and(|live| !live.watches.is_empty()))
             || self.remote_liveness(&subtree).1.is_some()
     }
 
@@ -385,6 +384,20 @@ impl SessionStoreState {
     fn holds_work(&self, session_id: SessionId, record: &super::SessionRecord) -> bool {
         let snapshot = &record.snapshot;
         let session = &snapshot.session;
+        let live_holds_work = record.live().is_some_and(|live| {
+            !live.watches.is_empty()
+                || !live.subagent_waits.is_empty()
+                || !live.visual_preview_progress.is_empty()
+                || !live.held_reports.is_empty()
+                || !live.sidekick_work.is_empty()
+                || !live.sidekick_prompts.is_empty()
+                || !live.delegated_work.is_empty()
+                || live.queued_delegations.holds_anything()
+                || !live.steer_targets.is_empty()
+                || live.carried_steers.is_some()
+                || !live.turn_start_admissions.is_empty()
+                || live.selection_retry_prompt.is_some()
+        });
         // Work runs in it, or is owed there.
         session.working_since.is_some()
             || (session.monitoring_since.is_some() && self.provider_watches_run(session_id))
@@ -404,20 +417,9 @@ impl SessionStoreState {
                     }
                 ) || recovery_moves(activity)
             })
-            || !record.watches.is_empty()
             || snapshot.waiting_on_subagents.is_some()
-            || !record.subagent_waits.is_empty()
-            || !record.visual_preview_progress.is_empty()
-            || !record.held_reports.is_empty()
             || record.owes_watch_wake()
-            || !record.sidekick_work.is_empty()
-            || !record.sidekick_prompts.is_empty()
-            || !record.delegated_work.is_empty()
-            || record.queued_delegations.holds_anything()
-            || !record.steer_targets.is_empty()
-            || record.carried_steers.is_some()
-            || !record.turn_start_admissions.is_empty()
-            || record.selection_retry_prompt.is_some()
+            || live_holds_work
             || self.resumable_preparations.contains(&session_id)
             // Interventions stand open, here or reported from below.
             || !snapshot.pending_approvals.is_empty()
@@ -451,24 +453,18 @@ impl SessionStoreState {
             snapshot.transcript = Vec::new();
             snapshot.attachments = Vec::new();
             // Saved by now, and read from storage once asked for.
-            record.file_diffs = Default::default();
+            if let Some(live) = record.live.as_deref_mut() {
+                live.file_diffs.clear();
+            }
+            record.compact_live();
             record.unsaved = Unsaved::unheld();
             // A deferred Session publishes nothing pending; it is judged
             // again once read back in.
-            for session in [&mut snapshot.session, &mut record.summary.session] {
-                if let Some(cache) = session.prompt_cache.as_mut() {
-                    cache.compaction_due_at = None;
-                }
+            if let Some(cache) = record.snapshot.session.prompt_cache.as_mut() {
+                cache.compaction_due_at = None;
             }
-            let parent = snapshot.session.parent;
-            let child = snapshot.session.is_subagent();
-            let summary = UnreadableSessionSummary {
-                id: session_id,
-                title: record.summary.title.clone(),
-                created_at: record.summary.created_at,
-                updated_at: record.summary.updated_at,
-                workspace: Some(record.summary.session.workspace.clone()),
-            };
+            let parent = record.snapshot.session.parent;
+            let child = record.snapshot.session.is_subagent();
             // Its Prompts' owners stay indexed as this process admitted them:
             // a retry of the request that created the Session or admitted one
             // of them is answered as it would have been before the eviction,
@@ -477,7 +473,7 @@ impl SessionStoreState {
                 .deferred
                 .as_mut()
                 .expect("a tree is evicted only where storage can read it back");
-            deferred.summaries.insert(session_id, summary);
+            deferred.sessions.insert(session_id);
             deferred.parents.insert(session_id, parent);
             if child {
                 deferred.child_ids.insert(session_id);

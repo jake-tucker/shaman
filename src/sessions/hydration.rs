@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    SessionRecord, SessionStore, SessionStoreState,
+    SessionLiveState, SessionRecord, SessionStore, SessionStoreState, SummaryMetadata,
     prompts::{PromptOrigin, PromptOwner},
 };
 use crate::{
@@ -152,7 +152,7 @@ impl SessionStore {
             }
             let pending = tree
                 .into_iter()
-                .filter(|id| deferred.summaries.contains_key(id))
+                .filter(|id| deferred.sessions.contains(id))
                 .collect::<Vec<_>>();
             (deferred.repository.clone(), root, pending)
         };
@@ -184,13 +184,13 @@ impl SessionStore {
             state.stored_subagent_rows.remove(&id);
             match loaded {
                 Ok(Some(mut persisted)) => {
-                    let held = state.sessions.remove(&id).expect("existence checked");
+                    let held = *state.sessions.remove(&id).expect("existence checked");
                     // Preserve grouping learned without opening this history.
                     persisted.snapshot.session.workspace = held.snapshot.session.workspace.clone();
                     persisted.snapshot.session.checkout = held.snapshot.session.checkout.clone();
                     persisted.snapshot.revision = held.snapshot.revision;
                     // Preserve the derived subtree reading and startup summary.
-                    persisted.summary = held.summary.clone();
+                    persisted.summary = held.summary();
                     persisted.snapshot.session.working_since = held.snapshot.session.working_since;
                     persisted.snapshot.session.monitoring_since =
                         held.snapshot.session.monitoring_since;
@@ -216,13 +216,13 @@ impl SessionStore {
                     record.unsaved =
                         Unsaved::hydrated(&record.snapshot, recovered_activities.iter().copied());
                     record.keep_runtime_of(held);
-                    state.sessions.insert(id, record);
+                    state.sessions.insert(id, Box::new(record));
                     hydrated.push(id);
                     state
                         .deferred
                         .as_mut()
                         .expect("deferred repository exists")
-                        .summaries
+                        .sessions
                         .remove(&id);
                 }
                 Ok(None) | Err(StorageError::InvalidSession { .. }) => {
@@ -231,25 +231,24 @@ impl SessionStore {
                         .err()
                         .map_or_else(|| "missing from storage".to_owned(), ToString::to_string);
                     tracing::warn!(session_id = %id, %reason, "invalidating unreadable persisted Session");
-                    let mut unreadable = state
+                    state
                         .deferred
                         .as_mut()
                         .expect("deferred repository exists")
-                        .summaries
-                        .remove(&id)
-                        .expect("deferred Session exists");
+                        .sessions
+                        .remove(&id);
                     let record = state.sessions.remove(&id).expect("deferred record exists");
-                    unreadable.workspace = Some(record.summary.session.workspace.clone());
+                    let unreadable = record.unreadable_summary();
                     state.unreadable_sessions.insert(
                         id,
                         UnreadableStoredSession {
                             summary: unreadable,
-                            checkout: record.summary.session.checkout.clone(),
+                            checkout: record.snapshot.session.checkout.clone(),
                             execution_directory: Some(
-                                record.summary.session.execution_directory.clone(),
+                                record.snapshot.session.execution_directory.clone(),
                             ),
                             peer_fingerprint: record
-                                .summary
+                                .snapshot
                                 .session
                                 .remote_parent
                                 .as_ref()
@@ -356,7 +355,7 @@ impl SessionStoreState {
     pub(super) fn is_deferred(&self, id: SessionId) -> bool {
         self.deferred
             .as_ref()
-            .is_some_and(|deferred| deferred.summaries.contains_key(&id))
+            .is_some_and(|deferred| deferred.sessions.contains(&id))
     }
 
     pub(super) fn is_stored_child(&self, id: SessionId) -> bool {
@@ -579,49 +578,30 @@ pub(super) fn restored_record(
             origin: PromptOrigin::Admission(prompt.delivery),
         });
     }
+    let live =
+        (!persisted.resume_states.is_empty() || persisted.subagent_identity.is_some()).then(|| {
+            Box::new(SessionLiveState {
+                resume_states: persisted.resume_states,
+                subagent_identity: persisted.subagent_identity,
+                ..Default::default()
+            })
+        });
     let record = SessionRecord {
-        context_fill_order: None,
-        context_breakdown_order: None,
-        context_breakdown: super::HeldContextBreakdown::Unloaded,
-        prompt_cache_write: None,
-        unstaged_declarations: Vec::new(),
-        lapse_rates: None,
         snapshot: persisted.snapshot,
-        // A File Change recorded before reads its diffs from storage.
-        file_diffs: Default::default(),
-        summary: persisted.summary,
-        resume_states: persisted.resume_states,
-        subagent_identity: persisted.subagent_identity,
+        summary: SummaryMetadata::from_summary(persisted.summary),
+        updates: Default::default(),
+        live,
         // A brokered Subagent's Session keeps the actor of its own it was
         // spawned with, so a restart routes its Provider work as before.
         brokered: persisted.brokered,
-        updates: Default::default(),
         next_prompt_order,
-        steer_targets: Default::default(),
-        carried_steers: None,
-        steered_since: Default::default(),
-        turn_start_admissions: Default::default(),
-        selection_operations: Default::default(),
-        viewed_operations: Default::default(),
-        selection_retry_prompt: None,
-        watches: Default::default(),
-        subagent_waits: Vec::new(),
-        visual_preview_progress: Vec::new(),
-        work_interrupted_at: None,
-        stopped_by_ancestor: None,
-        held_reports: Default::default(),
-        issue_context: persisted.issue_context,
-        moved_from: persisted.moved_from,
+        issue_context: persisted.issue_context.map(Box::new),
+        moved_from: persisted.moved_from.map(Box::new),
         heard_peers: persisted.heard_peers,
-        pull_request_context: persisted.pull_request_context,
+        pull_request_context: persisted.pull_request_context.map(Box::new),
         server_watches: persisted.server_watches,
-        pull_request_closings: Vec::new(),
         unsaved: Unsaved::handed_over(),
         used_at: std::time::Instant::now(),
-        sidekick_work: Default::default(),
-        sidekick_prompts: Vec::new(),
-        delegated_work: Default::default(),
-        queued_delegations: Default::default(),
     };
     (record, recovered_activities)
 }
@@ -638,74 +618,41 @@ impl SessionRecord {
     /// be evicted holding is carried here; what it cannot is empty in both.
     fn keep_runtime_of(&mut self, held: SessionRecord) {
         let SessionRecord {
-            context_fill_order,
-            context_breakdown_order,
-            context_breakdown,
-            prompt_cache_write,
-            // Read for one commit alone, and cleared by it.
-            unstaged_declarations: _,
-            lapse_rates,
             snapshot: _,
-            file_diffs: _,
             summary: _,
             updates,
+            mut live,
             next_prompt_order,
-            steer_targets,
-            carried_steers,
-            steered_since,
-            turn_start_admissions,
-            selection_operations,
-            viewed_operations,
-            selection_retry_prompt,
-            resume_states: _,
-            subagent_identity: _,
             brokered: _,
-            watches,
-            subagent_waits,
-            visual_preview_progress,
-            work_interrupted_at,
-            stopped_by_ancestor,
-            held_reports,
             issue_context: _,
             moved_from: _,
             heard_peers: _,
             pull_request_context: _,
             server_watches,
-            pull_request_closings,
             unsaved: _,
             used_at: _,
-            sidekick_work,
-            sidekick_prompts,
-            delegated_work,
-            queued_delegations,
         } = held;
-        self.context_fill_order = context_fill_order;
-        self.context_breakdown_order = context_breakdown_order;
-        self.context_breakdown = context_breakdown;
-        self.prompt_cache_write = prompt_cache_write;
-        self.lapse_rates = lapse_rates;
+        let hydrated = self.live.take();
+        if let Some(held_live) = live.as_deref_mut() {
+            // Read for one commit alone, and cleared by it.
+            held_live.unstaged_declarations.clear();
+            held_live.file_diffs.clear();
+            held_live.resume_states.clear();
+            held_live.subagent_identity = None;
+        }
+        self.live = live;
+        if let Some(hydrated) = hydrated
+            && (!hydrated.resume_states.is_empty() || hydrated.subagent_identity.is_some())
+        {
+            let target = self.live_mut();
+            target.resume_states = hydrated.resume_states;
+            target.subagent_identity = hydrated.subagent_identity;
+        }
+        self.compact_live();
         self.updates = updates;
         self.next_prompt_order = self.next_prompt_order.max(next_prompt_order);
-        self.steer_targets = steer_targets;
-        self.carried_steers = carried_steers;
-        self.steered_since = steered_since;
-        self.turn_start_admissions = turn_start_admissions;
-        self.selection_operations = selection_operations;
-        self.viewed_operations = viewed_operations;
-        self.selection_retry_prompt = selection_retry_prompt;
-        self.watches = watches;
         // Moved, as the links are, however long ago storage was last told.
         self.server_watches = server_watches;
-        self.pull_request_closings = pull_request_closings;
-        self.subagent_waits = subagent_waits;
-        self.visual_preview_progress = visual_preview_progress;
-        self.work_interrupted_at = work_interrupted_at;
-        self.stopped_by_ancestor = stopped_by_ancestor;
-        self.held_reports = held_reports;
-        self.sidekick_work = sidekick_work;
-        self.sidekick_prompts = sidekick_prompts;
-        self.delegated_work = delegated_work;
-        self.queued_delegations = queued_delegations;
     }
 }
 

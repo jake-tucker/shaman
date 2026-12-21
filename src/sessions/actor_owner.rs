@@ -74,7 +74,7 @@ impl SessionStore {
         state
             .sessions
             .get(&subagent)
-            .is_some_and(SessionRecord::is_brokered_subagent)
+            .is_some_and(|record| record.is_brokered_subagent())
             && state.actor_owners_beneath(session_id).contains(&subagent)
     }
 
@@ -173,7 +173,7 @@ impl SessionStoreState {
             .filter(|beneath| {
                 self.sessions
                     .get(beneath)
-                    .is_some_and(SessionRecord::owns_provider_actor)
+                    .is_some_and(|record| record.owns_provider_actor())
             })
             .collect()
     }

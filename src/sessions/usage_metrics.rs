@@ -375,7 +375,7 @@ impl SessionStoreState {
             .map(|(session_id, record)| {
                 record_work(1 + record.snapshot.turns.len());
                 let copied = CopiedSession {
-                    title: record.summary.title.clone(),
+                    title: record.snapshot.title.clone(),
                     parent: record.snapshot.session.parent,
                     workspace: record.snapshot.session.workspace.id.clone(),
                     is_brokered_subagent: record.is_brokered_subagent(),

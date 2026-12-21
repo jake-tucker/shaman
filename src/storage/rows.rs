@@ -24,9 +24,10 @@ use crate::{
         Message, MessageId, MessageRole, MessageStatus, ModelDescriptor, ModelId,
         ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, Prompt,
         PromptCache, PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal,
-        ProviderId, Session, SessionId, SessionRevision, SessionStandingInputs, SessionSummary,
-        SessionTimestamp, SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId,
-        TurnStatus, UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription, WorkspaceId,
+        ProviderId, Session, SessionId, SessionRevision, SessionSnapshot, SessionStandingInputs,
+        SessionSummary, SessionTimestamp, SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn,
+        TurnId, TurnStatus, UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription,
+        WorkspaceId,
     },
     provider::{ProviderResumeState, ProviderSubagentId},
 };
@@ -528,7 +529,10 @@ impl StoredRows {
         unsaved: &UnsavedRows,
     ) -> Result<Self, StorageError> {
         let SessionRows {
-            summary,
+            settled_at,
+            viewed_at,
+            created_at,
+            updated_at,
             snapshot,
             subagent_identity,
             brokered,
@@ -544,8 +548,11 @@ impl StoredRows {
         let session_id = snapshot.session.id;
         let id = session_id.to_string();
         let mut session = SessionRow::from_parts(
-            summary,
-            snapshot.revision,
+            snapshot,
+            settled_at,
+            viewed_at,
+            created_at,
+            updated_at,
             brokered,
             moved_from,
             heard_peers,
@@ -785,32 +792,33 @@ fn moved_payloads<T>(
 }
 
 impl SessionRow {
+    #[allow(clippy::too_many_arguments)]
     fn from_parts(
-        summary: &SessionSummary,
-        revision: SessionRevision,
+        snapshot: &SessionSnapshot,
+        settled_at: Option<SessionTimestamp>,
+        viewed_at: Option<SessionTimestamp>,
+        created_at: SessionTimestamp,
+        updated_at: SessionTimestamp,
         brokered: bool,
         moved_from: Option<&crate::protocol::ExecutionDirectory>,
         heard_peers: &std::collections::BTreeSet<String>,
     ) -> Result<Self, StorageError> {
-        let session_id = summary.session.id;
+        let session = &snapshot.session;
+        let session_id = session.id;
         Ok(Self {
             id: session_id.to_string(),
-            title: summary.title.clone(),
-            icon: summary.icon.clone(),
-            settled_at: summary
-                .settled_at
+            title: snapshot.title.clone(),
+            icon: snapshot.icon.clone(),
+            settled_at: settled_at
                 .map(|settled_at| u64_to_i64(session_id, "settled_at", settled_at.0))
                 .transpose()?,
-            viewed_at: summary
-                .standing_inputs
-                .viewed_at
+            viewed_at: viewed_at
                 .map(|viewed_at| u64_to_i64(session_id, "viewed_at", viewed_at.0))
                 .transpose()?,
-            created_at: u64_to_i64(session_id, "created_at", summary.created_at.0)?,
-            updated_at: u64_to_i64(session_id, "updated_at", summary.updated_at.0)?,
-            workspace: Self::session_metadata_payload(&summary.session, moved_from)?,
-            agent_selection: summary
-                .session
+            created_at: u64_to_i64(session_id, "created_at", created_at.0)?,
+            updated_at: u64_to_i64(session_id, "updated_at", updated_at.0)?,
+            workspace: Self::session_metadata_payload(session, moved_from)?,
+            agent_selection: session
                 .agent_selection
                 .clone()
                 .map(StoredAgentSelection::from)
@@ -820,27 +828,24 @@ impl SessionRow {
             agent_selection_availability: encode(
                 session_id,
                 "Agent Selection availability",
-                &summary.session.agent_selection_availability,
+                &session.agent_selection_availability,
             )?,
-            status: encode(session_id, "Session status", &summary.session.status)?,
-            revision: u64_to_i64(session_id, "revision", revision.0)?,
-            parent_session_id: summary.session.parent.map(|parent| parent.to_string()),
-            context_fill: summary
-                .session
+            status: encode(session_id, "Session status", &session.status)?,
+            revision: u64_to_i64(session_id, "revision", snapshot.revision.0)?,
+            parent_session_id: session.parent.map(|parent| parent.to_string()),
+            context_fill: session
                 .context_fill
                 .as_ref()
                 .map(|fill| encode(session_id, "Context Fill", fill))
                 .transpose()?,
             brokered,
-            remote_parent: summary
-                .session
+            remote_parent: session
                 .remote_parent
                 .as_ref()
                 .map(|parent| encode(session_id, "remote parent", parent))
                 .transpose()?,
             issue_context: None,
-            prompt_cache: summary
-                .session
+            prompt_cache: session
                 .prompt_cache
                 .as_ref()
                 .map(|cache| encode(session_id, "Prompt Cache", &StoredPromptCache::from(cache)))

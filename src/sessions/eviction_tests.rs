@@ -1018,7 +1018,10 @@ fn made(store: &SessionStore, session_id: SessionId, activity_id: ActivityId) ->
             }],
         )
         .unwrap();
-    store.state.lock().unwrap().sessions[&session_id].file_diffs[&activity_id]
+    store.state.lock().unwrap().sessions[&session_id]
+        .live()
+        .expect("file diffs held")
+        .file_diffs[&activity_id]
         .diffs()
         .clone()
 }
@@ -1026,8 +1029,8 @@ fn made(store: &SessionStore, session_id: SessionId, activity_id: ActivityId) ->
 /// How many File Changes' diffs `session_id` holds in memory.
 fn held(store: &SessionStore, session_id: SessionId) -> usize {
     store.state.lock().unwrap().sessions[&session_id]
-        .file_diffs
-        .len()
+        .live()
+        .map_or(0, |live| live.file_diffs.len())
 }
 
 /// Takes what every Session owes storage, as the writer's idle tick does,
@@ -1097,8 +1100,8 @@ async fn a_file_changes_diffs_are_held_until_it_settles_and_their_save_lands() {
     );
     assert!(
         store.state.lock().unwrap().sessions[&session_id]
-            .file_diffs
-            .contains_key(&open)
+            .live()
+            .is_some_and(|live| live.file_diffs.contains_key(&open))
     );
     assert_eq!(
         answered(&store, session_id, settled).await,
@@ -1376,5 +1379,86 @@ async fn session_update_channel_is_allocated_lazily_and_released_when_unsubscrib
     assert!(restarted.has_session(child_id));
     assert!(!restarted.has_allocated_update_channel(root_id));
     assert!(!restarted.has_allocated_update_channel(child_id));
+    writer.shutdown().await.unwrap();
+}
+
+/// Deferred session records stay compact (no duplicate `SessionSummary` and no
+/// eagerly allocated live-only runtime maps) while preserving exact summary
+/// projections and unreadable-session fallback metadata across restart.
+#[tokio::test]
+async fn deferred_session_records_stay_compact_and_preserve_summary_metadata() {
+    let record_size = std::mem::size_of::<super::SessionRecord>();
+    assert!(
+        record_size <= 2048,
+        "SessionRecord should stay compact (<= 2048 bytes), got {record_size} bytes"
+    );
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (repository, writer, store) = store(data_dir.path()).await;
+    let (root_id, _child_id) = settled_tree(&store, workspace.path());
+    store
+        .set_title(root_id, "Compact summary check")
+        .expect("rename succeeds");
+    let listed_summary = |store: &SessionStore, id: SessionId| {
+        store
+            .list(None)
+            .into_iter()
+            .find_map(|item| match item {
+                SessionListItem::Readable(summary) if summary.session.id == id => Some(*summary),
+                _ => None,
+            })
+            .expect("summary listed")
+    };
+    let before = listed_summary(&store, root_id);
+    assert_eq!(before.title, "Compact summary check");
+    writer.shutdown().await.unwrap();
+
+    // Restart into deferred mode: summary metadata must match before restart
+    // without hydrating the history or allocating live-only runtime state.
+    let (_repository, writer, restarted) = store_over(repository).await;
+    assert!(restarted.snapshot(root_id).is_none());
+    assert!(!restarted.has_allocated_live_state(root_id));
+    assert!(!restarted.has_allocated_live_state(_child_id));
+    let after = listed_summary(&restarted, root_id);
+    assert_eq!(after.session.id, before.session.id);
+    assert_eq!(after.title, before.title);
+    assert_eq!(after.session.workspace, before.session.workspace);
+    assert_eq!(after.created_at, before.created_at);
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(after.total_usage, before.total_usage);
+    assert_eq!(after.own_cost, before.own_cost);
+    assert_eq!(after.settled_at, before.settled_at);
+
+    // Hydrate and then evict an idle tree: records without retained runtime
+    // state compact `live` back to None when evicted.
+    drop(restarted.hydrate(root_id).await.unwrap());
+    assert!(restarted.snapshot(root_id).is_some());
+    assert_eq!(
+        restarted.evict_idle_trees(Duration::ZERO, &NoActors).await,
+        vec![root_id]
+    );
+    assert!(restarted.snapshot(root_id).is_none());
+    assert!(!restarted.has_allocated_live_state(root_id));
+
+    // If a deferred session disappears or becomes unreadable in storage before
+    // hydration, invalidation still builds its UnreadableSessionSummary from
+    // the deferred record without a separate deferred summary copy.
+    database(data_dir.path())
+        .batch_execute(&format!("DELETE FROM sessions WHERE id = '{root_id}';"))
+        .unwrap();
+    drop(restarted.hydrate(root_id).await.unwrap());
+    let unreadable = restarted
+        .list(None)
+        .into_iter()
+        .find_map(|item| match item {
+            SessionListItem::Unreadable(summary) if summary.id == root_id => Some(summary),
+            _ => None,
+        })
+        .expect("invalidated deferred session is listed as unreadable");
+    assert_eq!(unreadable.title, before.title);
+    assert_eq!(unreadable.created_at, before.created_at);
+    assert_eq!(unreadable.updated_at, before.updated_at);
+    assert_eq!(unreadable.workspace, Some(before.session.workspace));
     writer.shutdown().await.unwrap();
 }

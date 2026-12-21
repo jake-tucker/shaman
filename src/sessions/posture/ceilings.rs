@@ -20,7 +20,7 @@ use crate::protocol::{
     SessionError, SessionId, SettingsSnapshot,
 };
 use crate::provider::Report;
-use crate::sessions::{SessionRecord, SessionStore, SessionStoreState};
+use crate::sessions::{SessionStore, SessionStoreState};
 use crate::storage::StorageSink;
 
 /// How far each Peer's work may run on its own here, as it stands at the
@@ -545,7 +545,7 @@ impl SessionStoreState {
                     || self
                         .sessions
                         .get(&session_id)
-                        .is_some_and(SessionRecord::is_at_work_itself)
+                        .is_some_and(|record| record.is_at_work_itself())
             })
     }
 

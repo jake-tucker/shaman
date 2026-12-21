@@ -382,14 +382,15 @@ impl SessionStore {
             let Some(record) = state.sessions.get_mut(session_id) else {
                 continue;
             };
-            record.work_interrupted_at = Some(interrupted_at);
+            let live = record.live_mut();
+            live.work_interrupted_at = Some(interrupted_at);
             if let Some(turn) = record
                 .snapshot
                 .turns
                 .iter()
                 .find(|turn| turn.status == TurnStatus::Active)
             {
-                record.stopped_by_ancestor = Some(turn.id);
+                record.live_mut().stopped_by_ancestor = Some(turn.id);
             }
         }
     }
@@ -579,7 +580,7 @@ impl SessionStoreState {
     /// or failed on its own, or one still working, reads false.
     pub(super) fn stopped_by_ancestor(&self, session_id: SessionId, turn_id: TurnId) -> bool {
         self.sessions.get(&session_id).is_some_and(|record| {
-            record.stopped_by_ancestor == Some(turn_id)
+            record.live().and_then(|live| live.stopped_by_ancestor) == Some(turn_id)
                 && record
                     .snapshot
                     .turns

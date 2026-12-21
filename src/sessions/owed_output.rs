@@ -55,7 +55,7 @@ impl SessionStoreState {
         let owed_since = stretches_of_work(&record.snapshot)
             .last()
             .and_then(|turn| turn.started_at)
-            .max(record.work_interrupted_at);
+            .max(record.live().and_then(|live| live.work_interrupted_at));
         // A Delegation reaches only a brokered Subagent beneath the Agent
         // that sent it, so every stretch an Agent on this actor delegated
         // belongs to one of the actors owned beneath `owner`.
@@ -83,7 +83,7 @@ impl SessionStoreState {
     pub(super) fn record_work_interrupted(&mut self, owner: SessionId) {
         let interrupted_at = self.next_timestamp();
         if let Some(record) = self.sessions.get_mut(&owner) {
-            record.work_interrupted_at = Some(interrupted_at);
+            record.live_mut().work_interrupted_at = Some(interrupted_at);
         }
         self.forget_agent_move(owner);
     }
@@ -95,7 +95,8 @@ impl SessionRecord {
     /// unless an interrupt from above stopped it. With no `since` to measure
     /// against, only a stretch still working owes any.
     fn stretch_owes_output(&self, turn: &Turn, since: Option<SessionTimestamp>) -> bool {
-        let stopped_from_above = self.stopped_by_ancestor == Some(turn.id)
+        let stopped_from_above = self.live().and_then(|live| live.stopped_by_ancestor)
+            == Some(turn.id)
             && matches!(turn.status, TurnStatus::Active | TurnStatus::Interrupted);
         if stopped_from_above {
             return false;

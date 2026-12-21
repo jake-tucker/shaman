@@ -152,7 +152,7 @@ impl SessionStoreState {
             .map(|record| {
                 (
                     record.summary.updated_at,
-                    Some(&record.summary.session.workspace.id),
+                    Some(&record.snapshot.session.workspace.id),
                 )
             })
             .chain(
@@ -219,8 +219,8 @@ impl SessionStore {
             .unwrap()
             .sessions
             .values()
-            .find(|record| &record.summary.session.workspace.id == id)
-            .map(|record| record.summary.session.workspace.clone())
+            .find(|record| &record.snapshot.session.workspace.id == id)
+            .map(|record| record.snapshot.session.workspace.clone())
     }
     /// Counts every change of what [`Self::listed_workspaces`] lists: an
     /// entry made, presented anew, or dropped, its Icon or Description
@@ -892,7 +892,7 @@ impl SessionStore {
         let mut next = session.clone();
         next.workspace.clone_from(&workspace);
         next.checkout.clone_from(&checkout);
-        let mut landing = LocationLanding::keeping(record.moved_from.clone());
+        let mut landing = LocationLanding::keeping(record.moved_from.as_deref().cloned());
         let changes = match moved {
             Some(moved) => {
                 let record_of_it = match moved.settles {
@@ -1010,9 +1010,8 @@ impl SessionStore {
         if settling {
             record.unsaved.activity_settled_with_location();
         }
-        record.moved_from = moved_from;
-        record.summary.session = record.snapshot.session.clone();
-        let summary = record.summary.clone();
+        record.moved_from = moved_from.map(Box::new);
+        let summary = record.summary();
         record.updates.send(update);
         if !summary.session.is_subagent() {
             state.publish_catalog_change(crate::protocol::SessionCatalogChange::Invalidated {

@@ -53,7 +53,12 @@ impl SubagentWait {
         if let Some(wait) = state
             .sessions
             .get_mut(&self.session_id)
-            .and_then(|r| r.subagent_waits.iter_mut().find(|wait| wait.id == self.id))
+            .and_then(|r| r.live.as_deref_mut())
+            .and_then(|live| {
+                live.subagent_waits
+                    .iter_mut()
+                    .find(|wait| wait.id == self.id)
+            })
         {
             wait.notices = Some((targets.to_vec(), tx));
         }
@@ -84,7 +89,7 @@ impl SessionStore {
         let record = state.sessions.get_mut(&session_id)?;
         let turn_id = active_turn_id(&record.snapshot).ok().flatten();
         let id = NEXT_WAIT.fetch_add(1, Ordering::Relaxed);
-        record.subagent_waits.push(OpenWait {
+        record.live_mut().subagent_waits.push(OpenWait {
             id,
             turn_id,
             notices: None,
@@ -114,7 +119,9 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return;
         };
-        record.subagent_waits.retain(|wait| wait.id != id);
+        if let Some(live) = record.live.as_deref_mut() {
+            live.subagent_waits.retain(|wait| wait.id != id);
+        }
         record.announce_subagent_waits(&self.storage, session_id);
         state.reroute_notices(session_id);
         state.reconcile_pending_compactions(&self.storage, session_id);
@@ -123,10 +130,12 @@ impl SessionStore {
 
 impl super::SessionRecord {
     pub(super) fn notify_wait(&self, child: SessionId) -> bool {
-        self.subagent_waits.iter().any(|wait| {
-            wait.notices
-                .as_ref()
-                .is_some_and(|(ids, tx)| ids.contains(&child) && tx.send(()).is_ok())
+        self.live().is_some_and(|live| {
+            live.subagent_waits.iter().any(|wait| {
+                wait.notices
+                    .as_ref()
+                    .is_some_and(|(ids, tx)| ids.contains(&child) && tx.send(()).is_ok())
+            })
         })
     }
 
@@ -135,7 +144,8 @@ impl super::SessionRecord {
     /// settled lingers until the Server learns its client has gone, so the
     /// latest wait — spent in the latest Turn — is the one a reader needs.
     fn subagent_wait_turn(&self) -> Option<TurnId> {
-        self.subagent_waits
+        self.live()?
+            .subagent_waits
             .iter()
             .rev()
             .find_map(|wait| wait.turn_id)
@@ -147,16 +157,18 @@ impl super::SessionRecord {
     /// without a Turn only where none was working as it began, so any Turn
     /// working now began while it was open.
     pub(super) fn attach_subagent_waits(&mut self) -> Option<Option<TurnId>> {
-        if self
-            .subagent_waits
-            .iter()
-            .all(|wait| wait.turn_id.is_some())
-        {
+        if self.live.as_deref().is_none_or(|live| {
+            live.subagent_waits
+                .iter()
+                .all(|wait| wait.turn_id.is_some())
+        }) {
             return None;
         }
         let working = active_turn_id(&self.snapshot).ok().flatten()?;
-        for wait in &mut self.subagent_waits {
-            wait.turn_id.get_or_insert(working);
+        if let Some(live) = self.live.as_deref_mut() {
+            for wait in &mut live.subagent_waits {
+                wait.turn_id.get_or_insert(working);
+            }
         }
         Some(self.subagent_wait_turn())
     }

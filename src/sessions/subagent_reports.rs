@@ -100,23 +100,25 @@ impl Recipient for DelegatingSession {
 impl WorkTree<DelegatingSession> for SessionStoreState {
     fn watches_live(&self, session_id: SessionId, delegating: DelegatingSession) -> Option<bool> {
         Some(self.sessions.get(&session_id).is_some_and(|record| {
-            record
-                .watches
-                .values()
-                .any(|watch| watch.delegators.follows(delegating))
+            record.live().is_some_and(|live| {
+                live.watches
+                    .values()
+                    .any(|watch| watch.delegators.follows(delegating))
+            })
         }))
     }
 
     fn held(&self, session_id: SessionId) -> Option<&HeldWork<DelegatingSession>> {
         self.sessions
             .get(&session_id)
-            .map(|record| &record.delegated_work)
+            .and_then(|record| record.live())
+            .map(|live| &live.delegated_work)
     }
 
     fn held_mut(&mut self, session_id: SessionId) -> Option<&mut HeldWork<DelegatingSession>> {
         self.sessions
             .get_mut(&session_id)
-            .map(|record| &mut record.delegated_work)
+            .map(|record| &mut record.live_mut().delegated_work)
     }
 
     /// A Peer's delegating Agent is held as long as this Server has been
@@ -172,7 +174,7 @@ impl SessionStoreState {
             })
             .collect::<Vec<_>>();
         for work in delegated {
-            record.delegated_work.hold(work);
+            record.live_mut().delegated_work.hold(work);
         }
     }
 
@@ -275,12 +277,16 @@ impl SessionStoreState {
             .filter_map(|turn| self.opened_by(subagent, turn))
             .chain(
                 record
-                    .delegated_work
-                    .owed()
-                    .iter()
-                    .map(|work| work.recipient),
+                    .live()
+                    .into_iter()
+                    .flat_map(|live| live.delegated_work.owed().iter().map(|work| work.recipient)),
             )
-            .chain(record.queued_delegations.callers().map(DelegatingSession))
+            .chain(
+                record
+                    .live()
+                    .into_iter()
+                    .flat_map(|live| live.queued_delegations.callers().map(DelegatingSession)),
+            )
             .collect::<Vec<_>>();
         let reader = DelegatingSession(reader);
         if delegators.contains(&reader) {
@@ -302,10 +308,11 @@ impl SessionStoreState {
         delegators: &[DelegatingSession],
     ) -> bool {
         owes_more(self, session_id, delegators)
-            || self
-                .sessions
-                .get(&session_id)
-                .is_some_and(|record| record.queued_delegations.queued_by(delegators) > 0)
+            || self.sessions.get(&session_id).is_some_and(|record| {
+                record
+                    .live()
+                    .is_some_and(|live| live.queued_delegations.queued_by(delegators) > 0)
+            })
     }
 
     /// What of the work `delegators` set going in the brokered Subagent
@@ -320,7 +327,10 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get(&subagent) else {
             return running;
         };
-        let mut watches = record
+        let Some(live) = record.live() else {
+            return running;
+        };
+        let mut watches = live
             .watches
             .values()
             .filter(|watch| {
@@ -331,7 +341,7 @@ impl SessionStoreState {
                     .any(|owner| delegators.contains(owner))
             })
             .collect::<Vec<_>>();
-        running.queued_delegations = record.queued_delegations.queued_by(delegators);
+        running.queued_delegations = live.queued_delegations.queued_by(delegators);
         watches.sort_by_key(|watch| watch.started_at);
         running.watches = watches
             .into_iter()
@@ -372,13 +382,16 @@ impl SessionStoreState {
                             .turns
                             .last()
                             .is_some_and(|t| t.id == turn_id && t.status == TurnStatus::Completed)
-                            && record.held_reports.iter().any(|r| {
-                                matches!(r, Report::Subagent(_) | Report::SubagentWorkEnded(_))
+                            && record.live().is_some_and(|live| {
+                                live.held_reports.iter().any(|r| {
+                                    matches!(r, Report::Subagent(_) | Report::SubagentWorkEnded(_))
+                                })
                             })
                     }) =>
                 {
                     if let Some(record) = self.sessions.get_mut(&session_id) {
                         record
+                            .live_mut()
                             .delegated_work
                             .hold(Work::awaiting_subagent_report(recipient));
                     }

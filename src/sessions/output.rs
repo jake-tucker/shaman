@@ -31,7 +31,7 @@ impl SessionStore {
         };
         if !accepts_ordered_report(
             &record.snapshot,
-            record.context_fill_order,
+            record.live().and_then(|live| live.context_fill_order),
             turn_id,
             report.turn_id,
             report.sequence,
@@ -51,6 +51,7 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
             .expect("Session was just updated")
+            .live_mut()
             .context_fill_order = Some((turn_id, report.sequence));
         Ok(())
     }
@@ -73,7 +74,7 @@ impl SessionStore {
         };
         if !accepts_ordered_report(
             &record.snapshot,
-            record.context_breakdown_order,
+            record.live().and_then(|live| live.context_breakdown_order),
             turn_id,
             report.turn_id,
             report.sequence,
@@ -81,8 +82,9 @@ impl SessionStore {
             return;
         }
         let breakdown = normalize_breakdown(report.breakdown);
-        record.context_breakdown_order = Some((turn_id, report.sequence));
-        record.context_breakdown = HeldContextBreakdown::Recorded(breakdown.clone());
+        let live = record.live_mut();
+        live.context_breakdown_order = Some((turn_id, report.sequence));
+        live.context_breakdown = HeldContextBreakdown::Recorded(breakdown.clone());
         let save = record.take_save().ok().flatten();
         self.storage
             .save_context_breakdown(save, session_id, Some(breakdown));
@@ -118,7 +120,7 @@ impl SessionStore {
             return;
         }
         let breakdown = normalize_breakdown(breakdown);
-        record.context_breakdown = HeldContextBreakdown::Recorded(breakdown.clone());
+        record.live_mut().context_breakdown = HeldContextBreakdown::Recorded(breakdown.clone());
         let save = record.take_save().ok().flatten();
         self.storage
             .save_context_breakdown(save, session_id, Some(breakdown));
@@ -139,7 +141,11 @@ impl SessionStore {
             let Some(record) = state.sessions.get(&session_id) else {
                 return Ok(None);
             };
-            match &record.context_breakdown {
+            match record
+                .live()
+                .map_or(&HeldContextBreakdown::Unloaded, |live| {
+                    &live.context_breakdown
+                }) {
                 HeldContextBreakdown::Recorded(breakdown) => return Ok(Some(breakdown.clone())),
                 HeldContextBreakdown::Absent => return Ok(None),
                 HeldContextBreakdown::Unloaded => match state.deferred.as_ref() {
@@ -154,9 +160,13 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         if let Some(record) = state.sessions.get_mut(&session_id) {
-            match &record.context_breakdown {
+            match record
+                .live()
+                .map_or(&HeldContextBreakdown::Unloaded, |live| {
+                    &live.context_breakdown
+                }) {
                 HeldContextBreakdown::Unloaded => {
-                    record.context_breakdown = match &loaded {
+                    record.live_mut().context_breakdown = match &loaded {
                         Some(breakdown) => HeldContextBreakdown::Recorded(breakdown.clone()),
                         None => HeldContextBreakdown::Absent,
                     };

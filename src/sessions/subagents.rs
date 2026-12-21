@@ -14,13 +14,13 @@ use crate::protocol::{
     Activity, ActivityId, ActivityStatus, AgentSelection, Delegator, Message, MessageId,
     MessageRole, MessageStatus, ModelAvailability, PromptOrder, ProviderId, RemoteParent, Session,
     SessionApprovalPosture, SessionChange, SessionId, SessionRevision, SessionSnapshot,
-    SessionStandingInputs, SessionStatus, SessionSummary, TranscriptItem, Turn, TurnId, TurnStatus,
+    SessionStandingInputs, SessionStatus, TranscriptItem, Turn, TurnId, TurnStatus,
 };
 use crate::provider::ProviderSubagentId;
 use crate::storage::{StorageSink, StoredSubagentIdentity};
 
 use super::{
-    SessionRecord, SessionStore, SessionStoreState,
+    SessionLiveState, SessionRecord, SessionStore, SessionStoreState, SummaryMetadata,
     projection::active_turn_id,
     settlement::{OpenInterventions, TrailingCommandOutput, settle_in_flight_changes},
 };
@@ -290,8 +290,8 @@ impl SessionStoreState {
             for (child_id, record) in children {
                 tree.push(child_id);
                 if let Some(identity) = record
-                    .subagent_identity
-                    .as_ref()
+                    .live()
+                    .and_then(|live| live.subagent_identity.as_ref())
                     .filter(|identity| identity.provider == *provider)
                 {
                     identified.push(IdentifiedSubagent {
@@ -644,20 +644,11 @@ impl SessionStoreState {
             attachments: Vec::new(),
             queued_delegations: 0,
         };
-        let summary = SessionSummary {
-            linked_issues: Vec::new(),
-            linked_pull_requests: Vec::new(),
+        let summary = SummaryMetadata {
             checkout_state: None,
-            session: snapshot.session.clone(),
-            title: child.title,
-            title_pending: false,
-            // A child is titled from its spawn alone: no Errand derives it a
-            // Title, so no Icon ever arrives beside one.
-            icon: None,
             settled_at: None,
             standing_inputs: SessionStandingInputs::from_turns(&snapshot.turns),
             total_usage: snapshot.total_usage(),
-            own_cost: snapshot.own_cost,
             created_at: timestamp,
             updated_at: timestamp,
         };
@@ -667,49 +658,27 @@ impl SessionStoreState {
         };
         self.sessions.insert(
             session_id,
-            SessionRecord {
-                context_fill_order: None,
-                context_breakdown_order: None,
-                context_breakdown: super::HeldContextBreakdown::Absent,
-                prompt_cache_write: None,
-                unstaged_declarations: Vec::new(),
-                lapse_rates: None,
+            Box::new(SessionRecord {
                 snapshot,
-                file_diffs: HashMap::new(),
                 summary,
                 updates: Default::default(),
+                live: Some(Box::new(SessionLiveState {
+                    context_breakdown: super::HeldContextBreakdown::Absent,
+                    subagent_identity,
+                    ..Default::default()
+                })),
                 next_prompt_order: PromptOrder(1),
-                steer_targets: HashMap::new(),
-                carried_steers: None,
-                steered_since: HashMap::new(),
-                turn_start_admissions: Default::default(),
-                selection_operations: HashMap::new(),
-                viewed_operations: Default::default(),
-                selection_retry_prompt: None,
-                resume_states: HashMap::new(),
-                subagent_identity,
                 brokered,
-                watches: HashMap::new(),
-                subagent_waits: Vec::new(),
-                visual_preview_progress: Vec::new(),
-                work_interrupted_at: None,
-                stopped_by_ancestor: None,
-                held_reports: Default::default(),
                 issue_context: None,
                 moved_from: None,
                 heard_peers: Default::default(),
                 pull_request_context: None,
                 server_watches: Default::default(),
-                pull_request_closings: Vec::new(),
                 // Storage has never held it, so its first save writes it
                 // whole, with what its spawn fixed about it.
                 unsaved: crate::storage::Unsaved::created(),
                 used_at: std::time::Instant::now(),
-                sidekick_work: Default::default(),
-                sidekick_prompts: Vec::new(),
-                delegated_work: Default::default(),
-                queued_delegations: Default::default(),
-            },
+            }),
         );
         // A spawn constructs its first turn directly. Supervise even a
         // provider that produces no events at all after startup.
@@ -734,7 +703,7 @@ impl SessionStoreState {
 /// its Session, and — when that is a Subagent's — by the name the Subagent's
 /// rows carry in its spawner's Transcript.
 pub(super) fn delegator(
-    sessions: &HashMap<SessionId, SessionRecord>,
+    sessions: &HashMap<SessionId, Box<SessionRecord>>,
     session_id: SessionId,
 ) -> Delegator {
     let name = sessions
@@ -949,7 +918,6 @@ mod tests {
         previous.status = TurnStatus::Completed;
         child.snapshot.turns.push(previous);
         child.snapshot.session.context_fill = Some(fill);
-        child.summary.session.context_fill = Some(fill);
 
         let (store, writer) = restored(workspace, vec![parent, child]).await;
         let breakdown = ContextBreakdown {

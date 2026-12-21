@@ -1514,7 +1514,7 @@ fn lend_repository(
         (Some(repository), Some(rest)) => Some(DeferredSessions { repository, ..rest }),
         (Some(repository), None) => Some(DeferredSessions {
             repository,
-            summaries: Default::default(),
+            sessions: Default::default(),
             parents: Default::default(),
             child_ids: Default::default(),
         }),
