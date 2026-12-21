@@ -1043,6 +1043,22 @@ fn changing_the_login_retires_the_selected_report() {
 }
 
 #[test]
+fn ctrl_n_and_ctrl_p_walk_machines_without_starting_a_targeted_paste() {
+    let (mut app, _) = showing_the_three();
+    assert!(shown_text(&app).contains("Ctrl+G Paste invite"));
+    for (key, pin) in [('n', BUILD_BOX), ('p', WORKSTATION)] {
+        assert_eq!(
+            press_with(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL),
+            ApplicationTransition::Continue
+        );
+        assert_eq!(
+            app.client_model().discovery.selected_fingerprint(),
+            Some(pin)
+        );
+    }
+}
+
+#[test]
 fn choosing_a_machine_requires_retargeting_and_back_keeps_discovery() {
     for down in 0..3 {
         let (mut app, _) = showing_the_three();
@@ -1050,11 +1066,7 @@ fn choosing_a_machine_requires_retargeting_and_back_keeps_discovery() {
             press(&mut app, KeyCode::Down);
         }
         if down == 1 {
-            app.take_terminal_event(InputEvent::Key(KeyEvent::new(
-                KeyCode::Char('p'),
-                KeyModifiers::CONTROL,
-            )))
-            .unwrap();
+            press_with(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
         } else {
             press(&mut app, KeyCode::Enter);
         }

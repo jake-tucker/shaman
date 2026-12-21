@@ -1958,8 +1958,8 @@ fn invite_entry_lines(
     }
     let walking = match (on_the_field, machines.any_relays()) {
         (false, _) if machines.missing().is_some() => "Tab invite · ",
-        (false, _) if manage => "Enter Manage remote · Ctrl+P Pair again · Tab invite · ",
-        (false, _) => "↑↓ choose · Enter choose · Ctrl+P Paste invite · Tab invite · ",
+        (false, _) if manage => "Enter Manage remote · Ctrl+G Pair again · Tab invite · ",
+        (false, _) => "↑↓ choose · Enter choose · Ctrl+G Paste invite · Tab invite · ",
         (true, true) => "↑↓ machines · Enter inspect · ",
         (true, false) => "Enter inspect · ",
     };
