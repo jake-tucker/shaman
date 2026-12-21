@@ -174,6 +174,8 @@ fn the_smoke_pictures_every_settings_parity_scene() {
 fn the_smoke_pictures_every_surface_of_wsl() {
     let scenes = scenes();
     for scene in [
+        "invite-review",
+        "invite-error",
         "wsl-look-into-setup",
         "wsl-look-into-distros",
         "wsl-onboarding-escape",

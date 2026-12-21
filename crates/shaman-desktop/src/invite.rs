@@ -1,0 +1,245 @@
+//! The private, offline review. Rune owns only the focused field and selection.
+use crate::window::Window;
+use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune_kit::{Button, Kit, TextInput};
+use shaman_client_model::{commands::SemanticCommandId as Command, invite::Review};
+
+impl Window {
+    pub(crate) fn present_invite(&mut self) {
+        self.composer_completion.dismiss_active();
+        self.show_draft();
+        self.invite_field = TextEdit::new(match &self.model.invite_review {
+            Some(Review::Ready { name, .. }) => name.as_str(),
+            _ => "",
+        });
+    }
+    fn invite_action(&mut self, command: Command, index: usize, tx: &mut Tx) {
+        let Some(review) = &mut self.model.invite_review else {
+            return;
+        };
+        match command {
+            Command::ConnectClose => {
+                self.model.invite_review = None;
+                self.invite_field = TextEdit::new("");
+            }
+            Command::ConnectCopyFingerprint => {
+                if let Review::Ready { preview, .. } = review {
+                    self.services
+                        .clipboard
+                        .copy(tx, preview.fingerprint.clone());
+                }
+            }
+            Command::ConnectRestoreOrder => review.restore_order(),
+            Command::ConnectMoveAddressUp => review.move_way(index, -1),
+            Command::ConnectMoveAddressDown => review.move_way(index, 1),
+            _ => {}
+        }
+    }
+}
+
+fn action(kit: &Kit, label: &'static str, command: Command, index: usize) -> El {
+    Button::new(label)
+        .on_press(move |w: &mut Window, tx: &mut Tx| w.invite_action(command, index, tx))
+        .build(kit)
+        .key(format!("invite-{}-{index}", command.as_str()))
+        .label(label)
+}
+
+pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
+    let Some(review) = &w.model.invite_review else {
+        return;
+    };
+    let c = &kit.c;
+    let line = |key: String, value: String| {
+        text(value.clone())
+            .key(key)
+            .role("text")
+            .label(value)
+            .w_full()
+            .wrap()
+            .font(kit.ty.ui)
+            .color(c.text_base)
+    };
+    let mut body = col()
+        .key("invite-body")
+        .w_full()
+        .gap(6.)
+        .shrink()
+        .min_h(0.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    match review {
+        Review::Error(message) => {
+            body = body
+                .child(line("invite-error".into(), (*message).into()))
+                .child(
+                    rune::text_input(&w.invite_field, kit.ty.ui_medium)
+                        .key("invite-retry")
+                        .role("textbox")
+                        .label("Paste again")
+                        .placeholder("Paste again", c.text_muted)
+                        .secure()
+                        .w_full()
+                        .padding(10.)
+                        .radius(kit.radius.md)
+                        .fill(c.layer_02)
+                        .on_edit(|w: &mut Window| &mut w.invite_field)
+                        .on_input_change(|w: &mut Window, _| w.invite_field = TextEdit::new(""))
+                        .on_input_paste(|w: &mut Window, content, _| {
+                            if !w.model.review_input(content.text()) {
+                                w.model.review_raw(content.text());
+                            }
+                            w.present_invite();
+                            true
+                        }),
+                );
+        }
+        Review::Ready { preview, .. } => {
+            body = body
+                .child(
+                    text("Fingerprint")
+                        .key("invite-pin-label")
+                        .role("heading")
+                        .label("Fingerprint")
+                        .font(kit.ty.small_medium)
+                        .color(c.text_muted),
+                )
+                .child(line("invite-pin".into(), preview.fingerprint.clone()).font(kit.ty.mono))
+                .child(action(
+                    kit,
+                    "Copy fingerprint",
+                    Command::ConnectCopyFingerprint,
+                    0,
+                ));
+            for (i, value) in w.model.review_lines().into_iter().enumerate() {
+                body = body.child(line(format!("invite-detail-{i}"), value));
+            }
+            body = body
+                .child(
+                    text("Local name")
+                        .key("invite-name-label")
+                        .role("text")
+                        .label("Local name")
+                        .font(kit.ty.small_medium)
+                        .color(c.text_muted),
+                )
+                .child(
+                    TextInput::new(&w.invite_field)
+                        .label("Local name")
+                        .width(None)
+                        .on_edit(|w: &mut Window| &mut w.invite_field)
+                        .on_change(|w: &mut Window, _| {
+                            if let Some(Review::Ready { name, .. }) = &mut w.model.invite_review {
+                                name.clone_from(&w.invite_field.text)
+                            }
+                        })
+                        .build(kit)
+                        .key("invite-name"),
+                )
+                .child(
+                    text("Ways to connect in preference order")
+                        .key("invite-order")
+                        .role("heading")
+                        .label("Ways to connect in preference order")
+                        .font(kit.ty.ui_medium)
+                        .color(c.text_base),
+                );
+            body = body.child(action(
+                kit,
+                "Restore original order",
+                Command::ConnectRestoreOrder,
+                0,
+            ));
+            for (i, way) in preview.ways.iter().enumerate() {
+                let mut controls = row()
+                    .key(format!("invite-controls-{i}"))
+                    .gap(8.)
+                    .role("group")
+                    .label(format!("Preference {}", i + 1));
+                if i > 0 {
+                    controls =
+                        controls.child(action(kit, "Move up", Command::ConnectMoveAddressUp, i));
+                }
+                if i + 1 < preview.ways.len() {
+                    controls = controls.child(action(
+                        kit,
+                        "Move down",
+                        Command::ConnectMoveAddressDown,
+                        i,
+                    ));
+                }
+                body = body
+                    .child(line(
+                        format!("invite-way-{i}"),
+                        format!("{}. {}", i + 1, w.model.invite_way(way)),
+                    ))
+                    .child(controls);
+            }
+        }
+    }
+    let panel = col()
+        .key("invite-dialog")
+        .role("dialog")
+        .label("Review invite")
+        .w_full()
+        .max_w(640.)
+        .max_h(680.)
+        .shrink()
+        .min_h(0.)
+        .padding(20.)
+        .gap(12.)
+        .radius(kit.radius.xl)
+        .fill(c.layer_01)
+        .border(1., c.border_base)
+        .child(
+            text("Review invite offline")
+                .key("invite-title")
+                .role("heading")
+                .label("Review invite offline")
+                .font(kit.ty.body_medium)
+                .color(c.text_base),
+        )
+        .child(body)
+        .child(action(kit, "Close", Command::ConnectClose, 0))
+        .modal_tx(true, |w: &mut Window, tx: &mut Tx| {
+            w.invite_action(Command::ConnectClose, 0, tx)
+        })
+        .modal_click_outside(true);
+    let panel = kit.elevate(panel, &kit.elevation.overlay);
+    layer.push(
+        el().key("invite-scrim")
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .fill(c.scrim)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("invite-layer")
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .padding(20.)
+            .center()
+            .child(panel),
+    );
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn example() -> String {
+    use shaman_pairing::invite_v2::{IdentityPin, InviteToken, InviteV2, encode_invite_v2};
+    use shaman_protocol::Way;
+    encode_invite_v2(&InviteV2 {
+        serving_pin: IdentityPin::from_bytes([0x42; 32]),
+        token: InviteToken::from_bytes([17; 32]),
+        hostname: "studio".into(),
+        ways: vec![
+            Way::Direct("10.1.2.3:7777".parse().unwrap()),
+            Way::Relay("https://relay.example.org".into()),
+        ],
+    })
+    .unwrap()
+    .0
+}

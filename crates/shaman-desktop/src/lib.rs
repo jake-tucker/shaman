@@ -40,6 +40,7 @@ mod forge_media;
 #[cfg(test)]
 mod frame_cost;
 mod icons;
+mod invite;
 mod issues;
 mod landing;
 mod lasting;

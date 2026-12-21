@@ -2846,6 +2846,16 @@ pub(crate) const SCENES: &[Scene] = &[
             },
         );
     }),
+    ("invite-review", |w| {
+        working(w, Platform::Windows);
+        w.model.review_raw(&crate::invite::example());
+        w.present_invite();
+    }),
+    ("invite-error", |w| {
+        working(w, Platform::Windows);
+        w.model.review_raw("");
+        w.present_invite();
+    }),
     // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above dimmed PAIR_HINT.
     ("wsl-look-into-setup", |w| {
         pose_wsl_look_into(w, false);

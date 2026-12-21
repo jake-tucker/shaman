@@ -641,3 +641,46 @@ async fn lose_apply_reply(
     assert!(seen.try_recv().is_err());
     answer
 }
+
+#[test]
+fn attached_clients_review_pastes_independently_without_contacting_the_issuer() {
+    use shaman::tui::{Application, ApplicationEvent, ApplicationTransition, CommandId};
+    use shaman_client_model::invite::Review;
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("private-invite-review"));
+    let mut stream = tokio
+        .block_on(ManagedClient::connect(local.client_config()))
+        .unwrap();
+    let mut terminal = Application::default();
+    let (mut window, _holder) = on_its_landing(&local);
+    tokio.block_on(async {
+        tokio::time::timeout(PROGRESS_DEADLINE, async {
+            while !terminal.client_model().access_reading().ready {
+                terminal
+                    .handle_event(ApplicationEvent::Managed(stream.next().await.unwrap()))
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    });
+    let memory = rune::clipboard::memory();
+    window.rt.use_clipboard(&memory);
+    press(&mut window.rt, "composer");
+    window.rt.paste(crate::invite::example());
+    window.until("private preview", |rt| find(rt, "invite-pin"));
+    assert!(terminal.client_model().invite_review.is_none());
+    let transition = terminal
+        .handle_event(ApplicationEvent::Command(CommandId::PasteText(
+            "/pair private-invalid".into(),
+        )))
+        .unwrap();
+    assert_eq!(transition, ApplicationTransition::Continue);
+    window.pump();
+    assert!(
+        matches!(&window.rt.state.model.invite_review,Some(Review::Ready{preview,..}) if preview.fingerprint=="42".repeat(32))
+    );
+    assert!(terminal.client_model().remotes().listed().is_empty());
+    assert!(window.rt.state.model.remotes().listed().is_empty());
+    window.close();
+}
