@@ -537,7 +537,7 @@ impl ClientModel {
             Some(Status::Revoked) => {
                 return details(
                     "Pairing ended",
-                    "Pair again with a fresh invite in the terminal.",
+                    "Pair again with a fresh invite using /pair.",
                 );
             }
             Some(Status::Behind) => {

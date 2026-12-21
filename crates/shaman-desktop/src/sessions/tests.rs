@@ -1058,8 +1058,8 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
             .nodes
             .iter()
             .find(|(_, node)| node.author_id() == Some("outlook-pair-hint"))
-            .is_some_and(|(_, node)| node.is_disabled()),
-        "the pairing hint is dimmed and disabled"
+            .is_some_and(|(_, node)| !node.is_disabled()),
+        "pairing is available from Look into"
     );
 }
 

@@ -6923,6 +6923,50 @@ fn remote_edit_keeps_reserved_input_focused() {
 }
 
 #[test]
+fn serving_and_invite_commands_start_at_explicit_activation_on_a_fresh_machine() {
+    for platform in Platform::ALL {
+        for command in [
+            SemanticCommandId::ServeOpen,
+            SemanticCommandId::InviteComputer,
+            SemanticCommandId::InvitePhone,
+        ] {
+            let (mut rt, mut replies) = attached_window(platform);
+            crate::testing::access_snapshot(&mut rt);
+            rt.update(move |w, tx| {
+                assert!(w.run_command(command, tx));
+            });
+            settled(&mut rt);
+            assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
+            assert!(rt.state.model.invite_ways().is_none());
+            assert!(setting_mutations(&mut replies).is_empty());
+        }
+    }
+}
+
+#[test]
+fn both_devices_open_the_same_unspent_review() {
+    for command in [
+        SemanticCommandId::InviteComputer,
+        SemanticCommandId::InvitePhone,
+    ] {
+        let mut rt = Opening::new().open().rt;
+        let mut replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-ways");
+        settled(&mut rt);
+        press(&mut rt, "invite-ways");
+        assert!(rt.state.model.invite_ways().is_none());
+        rt.update(move |w, tx| {
+            assert!(w.run_command(command, tx));
+        });
+        settled(&mut rt);
+        assert!(rt.state.model.invite_ways().is_some());
+        assert!(!rt.state.model.issuance().pending());
+        assert!(setting_mutations(&mut replies).is_empty());
+    }
+}
+
+#[test]
 fn serving_review_and_stop_are_keyboard_actions() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);

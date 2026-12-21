@@ -231,7 +231,7 @@ impl RemoteLeftReason {
         match self {
             Self::RemovedFromThisMachine => format!("{name} was removed from this machine."),
             Self::RemovedByRemote => format!(
-                "{name} removed this machine. Pair with it again from `shaman` in a terminal."
+                "{name} removed this machine. Pair again with a fresh invite using `/pair`."
             ),
             Self::RemoteOlder => {
                 format!("{name} runs an older Shaman. Update it there to reach it.")
@@ -642,7 +642,7 @@ mod tests {
         let cases = [
             (
                 RemoteLeftReason::RemovedByRemote,
-                "studio removed this machine. Pair with it again from `shaman` in a terminal.",
+                "studio removed this machine. Pair again with a fresh invite using `/pair`.",
             ),
             (
                 RemoteLeftReason::RemovedFromThisMachine,

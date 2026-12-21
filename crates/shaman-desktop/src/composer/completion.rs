@@ -413,7 +413,7 @@ impl ComposerCompletion {
         };
 
         // Never pop up unrelated fuzzy matches when the reader has spelled a
-        // TUI-only command in full (e.g. `/pair` or `/serve`), so Return
+        // TUI-only command in full (e.g. `/themes`), so Return
         // answers it cleanly on the composer line with the draft kept.
         if slash_command_invocation_on(text, platform)
             .and_then(tui_command_unavailable_message)

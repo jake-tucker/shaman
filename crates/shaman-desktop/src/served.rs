@@ -2863,11 +2863,11 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
     );
     assert_eq!(
         served.rt.state.notices.current().map(|n| n.text.as_str()),
-        Some("studio removed this machine. Pair with it again from `shaman` in a terminal.")
+        Some("studio removed this machine. Pair again with a fresh invite using `/pair`.")
     );
     assert_eq!(
         text_of(&served.rt, "notice-strip-text"),
-        "studio removed this machine. Pair with it again from shaman in a terminal."
+        "studio removed this machine. Pair again with a fresh invite using /pair."
     );
     assert_eq!(
         served.rt.state.model.composer_line(),

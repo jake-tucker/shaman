@@ -164,7 +164,16 @@ fn each_peer_says_how_it_stands_and_what_it_may_do_as_the_server_tells_it() {
 #[test]
 fn with_nobody_paired_there_is_nobody_to_remove_and_it_says_how_to_pair() {
     let (Opened { mut rt, .. }, _) = on_paired_peers(&[]);
-    assert!(text_of(&rt, EMPTY_KEY).contains("shaman serve invite"));
+    assert!(text_of(&rt, EMPTY_KEY).contains("one-use invite"));
+    for (key, label) in [
+        ("access-pair.open", "Pair with a machine"),
+        ("access-serve.invite.computer", "Invite a computer"),
+        ("access-serve.invite.phone", "Invite a phone"),
+    ] {
+        let action = find(&rt, key).unwrap();
+        assert_eq!(action.role, "button");
+        assert_eq!(action.label.as_deref(), Some(label));
+    }
     let tree = rt.accessibility_json();
     assert!(a11y_states(a11y_node(&tree, REMOVE_ALL_KEY).unwrap()).contains(&"disabled"));
     press(&mut rt, REMOVE_ALL_KEY);

@@ -125,7 +125,7 @@ fn pairing_removed_from_this_machine_under_open_session_leaves_for_landing_moves
 }
 
 #[test]
-fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_shaman_and_history() {
+fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pair_and_history() {
     for via_session_stream in [false, true] {
         let Opened { mut rt, .. } = Opening::new().open();
         let mut replies = running(&mut rt);
@@ -188,18 +188,21 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_sha
         assert!(find(&rt, "landing").is_some());
 
         let expected_raw =
-            "studio removed this machine. Pair with it again from `shaman` in a terminal.";
+            "studio removed this machine. Pair again with a fresh invite using `/pair`.";
         let (expected_rendered, spans) = prose(expected_raw);
         assert_eq!(
             rt.state.notices.current().map(|n| n.text.as_str()),
             Some(expected_raw)
         );
         assert_eq!(text_of(&rt, "notice-strip-text"), expected_rendered);
+        let repair = find(&rt, "notice-strip-action").unwrap();
+        assert_eq!(repair.role, "button");
+        assert_eq!(repair.label.as_deref(), Some("Pair again"));
         assert_eq!(spans.len(), 1);
         assert!(spans[0].mono);
         assert_eq!(
             &expected_rendered[spans[0].start as usize..spans[0].end as usize],
-            "shaman"
+            "/pair"
         );
         assert!(rt.state.model.composer_line().is_none());
         assert!(find(&rt, "composer-line").is_none());
@@ -582,7 +585,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
     );
     assert_eq!(
         text_of(&rt, "notice-strip-text"),
-        "studio removed this machine. Pair with it again from shaman in a terminal."
+        "studio removed this machine. Pair again with a fresh invite using /pair."
     );
 
     // Pass 2: Command Palette open on a Remote that is removed from this machine.
@@ -663,7 +666,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
     assert_eq!(rt.state.composer.text, "Studio draft before status push");
     assert_eq!(
         text_of(&rt, "notice-strip-text"),
-        "studio removed this machine. Pair with it again from shaman in a terminal."
+        "studio removed this machine. Pair again with a fresh invite using /pair."
     );
 
     // Trailing Catalog(RemoteFailed) arrives after we already left: does not overwrite draft or re-raise.

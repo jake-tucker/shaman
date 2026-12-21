@@ -203,10 +203,7 @@ fn matches_title_slash_name_and_aliases_including_mv_and_model_aliases() {
 fn desktop_shows_terminal_commands_only_on_a_match_last_and_dimmed() {
     let model = desktop_model();
 
-    let expected = [
-        ("serve", SemanticCommandId::ServeOpen),
-        ("themes", SemanticCommandId::ThemeList),
-    ];
+    let expected = [("themes", SemanticCommandId::ThemeList)];
 
     // MetricsShow is now a first-class enabled desktop command.
     let metrics_rows = model.palette_rows("metrics", &desktop_ctx(), panes_open());
@@ -290,12 +287,12 @@ fn selection_passes_over_headers_and_reaches_dimmed_rows() {
         Some(SemanticCommandId::SubagentBrowse)
     );
 
-    // Wrapping up from the first command lands on the last command (PairOpen).
+    // Wrapping up from the first command lands on the last command (InvitePhone).
     model.command_palette_mut().open();
     model.move_palette_selection(&rows, -1);
     assert_eq!(
         model.active_palette_command(&rows),
-        Some(SemanticCommandId::PairOpen)
+        Some(SemanticCommandId::InvitePhone)
     );
 
     // Paging clamps at the ends without wrapping.
@@ -307,7 +304,7 @@ fn selection_passes_over_headers_and_reaches_dimmed_rows() {
     model.page_palette_selection(&rows, 100);
     assert_eq!(
         model.active_palette_command(&rows),
-        Some(SemanticCommandId::PairOpen)
+        Some(SemanticCommandId::InvitePhone)
     );
 }
 

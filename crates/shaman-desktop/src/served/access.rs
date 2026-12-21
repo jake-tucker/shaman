@@ -768,6 +768,101 @@ fn serving_requires_confirmation_and_can_be_stopped_from_the_keyboard() {
 }
 
 #[test]
+fn two_windows_pair_by_ordinary_invites_remove_independently_and_pair_again() {
+    use shaman_protocol::{IssueInviteRequest, Way};
+    let tokio = runtime();
+    let desk = tokio.block_on(TestServer::start("ordinary-desk"));
+    let studio = tokio.block_on(TestServer::start("ordinary-studio"));
+    let desk_way = Way::Direct(tokio.block_on(desk.enable_serving()));
+    let studio_way = Way::Direct(tokio.block_on(studio.enable_serving()));
+    let (mut first, _first_holder) = on_its_landing(&desk);
+    let (mut second, _second_holder) = on_its_landing(&studio);
+    let clipboard = rune::clipboard::memory();
+    let pair = |window: &mut Served, issuer: &TestServer, way: Way, preset: PeerGrantPreset| {
+        window.until("access ready", |rt| {
+            rt.state.model.access_reading().ready.then_some(())
+        });
+        let invite = tokio
+            .block_on(issuer.user.issue_invite(
+                IssueInviteRequest::offering(vec![way]).granting(preset.unreviewed_grant()),
+            ))
+            .unwrap();
+        window.rt.use_clipboard(&clipboard);
+        press(&mut window.rt, "composer");
+        window.rt.paste(invite.invite.0);
+        window.until("offline preview", |rt| find(rt, "invite-connect.confirm-0"));
+        press(&mut window.rt, "invite-connect.confirm-0");
+        window.until("verified terms", |rt| find(rt, "invite-access-3"));
+        assert!(tokio.block_on(issuer.user.list_peers()).unwrap().is_empty());
+        press(&mut window.rt, "invite-connect.confirm-0");
+        window.until("confirmed", |rt| find(rt, "invite-reverse-help"));
+        let name = window.rt.state.model.paired_remote().unwrap().name.clone();
+        press(&mut window.rt, "invite-connect.close-0");
+        window.until("done", |rt| {
+            rt.state.model.invite_review().is_none().then_some(())
+        });
+        assert_eq!(
+            window.rt.state.model.outlook(),
+            &shaman_protocol::Outlook::Local
+        );
+        assert_eq!(
+            peer_of(&tokio, issuer).grant.grant(),
+            Some(preset.unreviewed_grant())
+        );
+        assert!(
+            tokio
+                .block_on(issuer.user.list_offers())
+                .unwrap()
+                .held
+                .is_empty()
+        );
+        name
+    };
+    let remote = pair(
+        &mut first,
+        &studio,
+        studio_way.clone(),
+        PeerGrantPreset::Observe,
+    );
+    pair(&mut second, &desk, desk_way, PeerGrantPreset::Full);
+    let remove = |issuer: &TestServer| {
+        tokio
+            .block_on(issuer.user.remove_peer(&peer_of(&tokio, issuer).id))
+            .unwrap();
+        assert!(tokio.block_on(issuer.user.list_peers()).unwrap().is_empty());
+    };
+    remove(&studio);
+    assert_eq!(
+        peer_of(&tokio, &desk).grant.grant(),
+        Some(PeerGrantPreset::Full.unreviewed_grant())
+    );
+    if tokio
+        .block_on(desk.user.list_remotes())
+        .unwrap()
+        .iter()
+        .any(|r| r.name == remote)
+    {
+        tokio.block_on(desk.user.remove_remote(&remote)).unwrap();
+    }
+    first.until("removed", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .named(&remote)
+            .is_none()
+            .then_some(())
+    });
+    pair(&mut first, &studio, studio_way, PeerGrantPreset::Observe);
+    remove(&desk);
+    assert_eq!(
+        peer_of(&tokio, &studio).grant.grant(),
+        Some(PeerGrantPreset::Observe.grant())
+    );
+    first.close();
+    second.close();
+}
+
+#[test]
 fn window_verifies_a_real_invite_without_spending_it() {
     review_real_invite(ReviewAction::Cancel)
 }

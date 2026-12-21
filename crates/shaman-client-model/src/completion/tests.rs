@@ -103,15 +103,10 @@ fn desktop_slash_completions_omit_terminal_only_commands_and_include_metrics_and
             .into_iter()
             .map(|id| descriptor(id).slash.expect("slash").name)
             .collect();
-        if matches!(query, "relay" | "connect" | "pair") {
+        if matches!(query, "relay" | "connect" | "pair" | "serve") {
             assert!(names.contains(&query));
         }
-        for tui_only in ["serve", "themes"] {
-            assert!(
-                !names.contains(&tui_only),
-                "desktop slash completion for {query:?} must omit /{tui_only}: {names:?}"
-            );
-        }
+        assert!(!names.contains(&"themes"));
     }
     let metrics_names: Vec<_> = command_matches_for(ClientKind::Desktop, "metrics")
         .into_iter()

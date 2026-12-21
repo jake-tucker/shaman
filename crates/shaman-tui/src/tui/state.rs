@@ -12218,6 +12218,8 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             command @ (SemanticCommandId::LinkAdd
+            | SemanticCommandId::InviteComputer
+            | SemanticCommandId::InvitePhone
             | SemanticCommandId::SidebarScopeChoose
             | SemanticCommandId::ServerRestart
             | SemanticCommandId::TranscriptFocus

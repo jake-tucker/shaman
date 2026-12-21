@@ -449,10 +449,7 @@ fn query_matches_aliases_omits_headers_and_shows_the_tuis_commands_last_and_dimm
 
     // Close and re-open to test each of the TUI's own commands on a match.
     send_key(&mut rt, RuneKey::Escape, BARE);
-    let tui_queries = [
-        ("serve", SemanticCommandId::ServeOpen),
-        ("themes", SemanticCommandId::ThemeList),
-    ];
+    let tui_queries = [("themes", SemanticCommandId::ThemeList)];
     assert_eq!(tui_queries.len(), tui_slash_commands().count());
 
     for (query, expected_id) in tui_queries {

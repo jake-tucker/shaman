@@ -56,6 +56,7 @@ pub(crate) enum StripNoticeId {
 /// The at-most-one action a Notice in the strip may offer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum NoticeAction {
+    PairAgain,
     Offer(uuid::Uuid),
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
@@ -82,6 +83,7 @@ pub(crate) enum NoticeAction {
 impl NoticeAction {
     fn label(&self) -> &'static str {
         match self {
+            NoticeAction::PairAgain => "Pair again",
             NoticeAction::Offer(_) => "Review offer",
             NoticeAction::Identity => "Remote access",
             NoticeAction::Login(_) => "Log in",
@@ -209,6 +211,17 @@ impl NoticeStrip {
                     | NoticeKind::IdentityRuntimeFailed
                     | NoticeKind::IdentitySoftwareKeyHardwareAvailable,
                 ) => Some(NoticeAction::Identity),
+                (None, NoticeKind::RemoteEnded)
+                    if matches!(
+                        notice.identity,
+                        NoticeIdentity::RemoteEnded(
+                            _,
+                            shaman_client_model::remotes::RemoteLeftReason::RemovedByRemote
+                        )
+                    ) =>
+                {
+                    Some(NoticeAction::PairAgain)
+                }
                 (None, NoticeKind::SettingsDiagnostics) if has_log => Some(NoticeAction::ShowLog),
                 (None, _) => None,
             };
@@ -336,6 +349,12 @@ impl Window {
             return;
         };
         match action {
+            NoticeAction::PairAgain => {
+                self.run_command(
+                    shaman_client_model::commands::SemanticCommandId::PairOpen,
+                    tx,
+                );
+            }
             NoticeAction::Offer(id) => {
                 use shaman_client_model::commands::SemanticCommandId as Id;
                 if self.run_command(Id::RemoteAccessOpen, tx) {
@@ -447,7 +466,9 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                 .control_size(ControlSize::Small)
                 .on_press(Window::trigger_notice_action)
                 .build(kit)
-                .key("notice-strip-action"),
+                .key("notice-strip-action")
+                .label(action.label())
+                .press_on_return(),
         );
     }
 
