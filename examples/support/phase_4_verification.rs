@@ -1,99 +1,17 @@
 //! Mixed load on the phase 3 TLS proxy and release relay.
 use super::*;
 use shaman_pairing::relay::PacketPort;
-use shaman_quic::packet::shared::{Port, RelayPort};
-use std::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    task::{Context as TaskContext, Poll},
-};
+use shaman_quic::packet::shared::Port;
+use std::sync::atomic::Ordering;
+
+#[path = "phase_4_rotation.rs"]
+mod rotation;
+use rotation::RotatingPort;
+pub(super) use rotation::Rotation;
 
 // The last caller-only pair keeps its association, tunnel and socket. Hold
 // back a previously unseen one-byte marker until the next full validation.
 pub(super) const ROTATING: usize = 253;
-
-#[derive(Default)]
-pub(super) struct Rotation {
-    serial: AtomicU64,
-    held: std::sync::Mutex<Option<(SocketAddr, Vec<u8>)>>,
-    validated: tokio::sync::Notify,
-    fresh_send: AtomicBool,
-    fresh_receive: AtomicBool,
-}
-
-struct RotatingPort {
-    port: RelayPort,
-    rotation: Arc<Rotation>,
-}
-
-impl PacketPort for RotatingPort {
-    fn bind_route(&mut self, route: [u8; 11]) -> bool {
-        self.port.bind_route(route)
-    }
-
-    fn poll_before_expiry(&self, serial: u64) -> bool {
-        self.rotation.serial.store(serial, Ordering::Relaxed);
-        serial == 1 && self.rotation.held.lock().unwrap().is_some()
-    }
-
-    fn checked_echo(&self, relay: SocketAddr, observed: SocketAddr, full_size: bool) {
-        self.port.checked_echo(relay, observed, full_size);
-        if full_size && self.rotation.serial.load(Ordering::Relaxed) == 2 {
-            self.rotation.validated.notify_one();
-        }
-    }
-
-    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
-        if wire[0] == 0x10 && wire.len() == 33 {
-            *self.rotation.held.lock().unwrap() = Some((to, wire.to_vec()));
-            return true;
-        }
-        let sent = self.port.send(to, wire);
-        if sent && wire[0] == 0x10 && self.rotation.serial.load(Ordering::Relaxed) == 2 {
-            self.rotation.fresh_send.store(true, Ordering::Relaxed);
-        }
-        sent
-    }
-
-    fn poll_recv(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
-        let packet = self.port.poll_recv(cx);
-        if matches!(&packet, Poll::Ready(Some((_, wire))) if wire[0] == 0x10)
-            && self.rotation.serial.load(Ordering::Relaxed) == 2
-        {
-            self.rotation.fresh_receive.store(true, Ordering::Relaxed);
-        }
-        packet
-    }
-}
-
-#[tokio::test]
-async fn rotation_waits_for_a_full_size_echo_under_the_new_grant() {
-    use futures_util::FutureExt;
-    let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
-    let (_endpoint, _routes, port) = sockets
-        .open(
-            std::net::UdpSocket::bind(LOCAL).unwrap(),
-            None,
-            None,
-            |_, _| false,
-        )
-        .unwrap();
-    let rotation = Arc::new(Rotation::default());
-    let rotating = RotatingPort {
-        port: port.relay_port().unwrap(),
-        rotation: rotation.clone(),
-    };
-    let validated = || rotation.validated.notified().now_or_never().is_some();
-    let relay = "127.0.0.1:4000".parse().unwrap();
-    let observed = "127.0.0.1:6000".parse().unwrap();
-    rotating.poll_before_expiry(1);
-    rotating.checked_echo(relay, observed, true);
-    assert!(!validated());
-    rotating.poll_before_expiry(2);
-    rotating.checked_echo(relay, observed, false);
-    assert!(!validated());
-    rotating.checked_echo(relay, observed, true);
-    assert!(validated());
-}
 
 impl Rotation {
     pub(super) async fn rotate(&self, leg: &PacketLeg, socket: &std::net::UdpSocket) -> Result<()> {
