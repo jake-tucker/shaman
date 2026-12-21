@@ -1009,17 +1009,16 @@ impl Connection {
         let path = self
             .path_mut(path_id)
             .ok_or(SetPathStatusError::ClosedPath)?;
-        let prev = path.status.announce(status);
+        let prev = path.status.announce(status, path.validated);
         // A previously selected path can be polled first even after its
         // return direction fails. Keep the validation reply out of that
         // shared queue. Demotions must still be able to use another path.
-        path.status.confirm_on_path =
-            path.validated && prev == PathStatus::Backup && status == PathStatus::Backup;
-        if !path.status.confirm_on_path {
-            self.spaces[SpaceId::Data]
-                .pending
-                .path_status
-                .insert(path_id);
+        let on_path = path.status.confirm_on_path();
+        let pending = &mut self.spaces[SpaceId::Data].pending.path_status;
+        if on_path {
+            pending.remove(&path_id);
+        } else {
+            pending.insert(path_id);
         }
         Ok(prev)
     }
@@ -7163,11 +7162,11 @@ impl Connection {
             && !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && frame::PathStatusAvailable::SIZE_BOUND <= builder.frame_space_remaining()
-            && (path.status.confirm_on_path
+            && (path.status.confirm_on_path()
                 || (!scheduling_info.status_allows_data
                     && space.pending.path_status.contains(&path_id)))
         {
-            path.status.confirm_on_path = false;
+            path.status.confirmation_sent();
             space.pending.path_status.remove(&path_id);
             let seq = path.status.seq();
             match path.local_status() {
@@ -7200,6 +7199,11 @@ impl Connection {
                 trace!(%path_id, "discarding queued path status for unknown path");
                 continue;
             };
+            // Loss of an earlier announcement can requeue this ID after
+            // a new confirmation was reserved for the backup itself.
+            if path.status.confirm_on_path() {
+                continue;
+            }
 
             let seq = path.status.seq();
             match path.local_status() {
@@ -7799,15 +7803,13 @@ impl Connection {
         let has_own_path_status = self.is_multipath_negotiated()
             && !self.abandoned_paths.contains(&path_id)
             && path.validated
-            && (path.status.confirm_on_path
+            && (path.status.confirm_on_path()
                 || self.spaces[SpaceId::Data]
                     .pending
                     .path_status
                     .contains(&path_id));
-        let probing_frames = self
-            .paths
-            .get(&path_id)
-            .is_some_and(|path| path.data.pending_challenge || !path.data.pending.is_empty())
+        let probing_frames = path.pending_challenge
+            || !path.pending.is_empty()
             || self.spaces[SpaceKind::Data]
                 .number_spaces
                 .get(&path_id)

@@ -679,6 +679,85 @@ async fn a_new_backup_carries_its_own_validation_confirmation() {
     );
 }
 
+// Keep the pending updates in one turn so noq cannot flush an intermediate status.
+#[tokio::test]
+async fn queued_status_cannot_take_a_new_confirmation_from_its_path() {
+    let relay = RouteOwner::Relay {
+        association_id: 136,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    let (_, backup) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    let sent = |path| {
+        rig.server_conn
+            .path_stats(path)
+            .unwrap()
+            .frame_tx
+            .path_status_backup
+    };
+    let primary_before = sent(PathId::ZERO);
+    let backup_before = sent(backup);
+    let path = rig.server_conn.path(backup).unwrap();
+    path.set_status(PathStatus::Available).unwrap();
+    path.set_status(PathStatus::Backup).unwrap();
+    path.announce_status(PathStatus::Backup).unwrap();
+
+    wait_until(Duration::from_millis(200), || sent(backup) > backup_before).await;
+    assert_eq!(
+        sent(PathId::ZERO),
+        primary_before,
+        "confirmation escaped via the shared status queue"
+    );
+    assert_eq!(rig.server_stream_frames(backup), 0);
+}
+
+#[tokio::test]
+async fn lost_backup_confirmation_can_retry_on_the_live_primary() {
+    let relay = RouteOwner::Relay {
+        association_id: 137,
+        generation: 1,
+    };
+    let rig = LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+    let (_, backup) = rig
+        .client_coord
+        .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+        .await
+        .unwrap();
+    let sent = || {
+        rig.server_conn
+            .path_stats(backup)
+            .unwrap()
+            .frame_tx
+            .path_status_backup
+    };
+    let received = || {
+        rig.client_conn
+            .path_stats(PathId::ZERO)
+            .unwrap()
+            .frame_rx
+            .path_status_backup
+    };
+    let sent_before = sent();
+    let received_before = received();
+    rig.router.set_gates(1, Gate::Open, Gate::Drop);
+    rig.server_conn
+        .path(backup)
+        .unwrap()
+        .announce_status(PathStatus::Backup)
+        .unwrap();
+    wait_until(Duration::from_millis(200), || sent() > sent_before).await;
+    wait_until(Duration::from_millis(500), || received() > received_before).await;
+    assert_eq!(rig.server_stream_frames(backup), 0);
+    assert_eq!(
+        rig.client_coord.snapshot().await.unwrap().active_primary,
+        Some(PathId::ZERO)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_loss_switches_only_after_a_fresh_relay_reply_without_replacing_paths() {
     let relay = RouteOwner::Relay {
