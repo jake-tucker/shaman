@@ -7,7 +7,7 @@
 use crate::protocol::UnreachableReason;
 
 /// What the offer to try again says where a login is what is in the way.
-pub(super) const LOG_IN_TO_TRY_AGAIN: &str = "Log in to try again";
+pub(super) use shaman_client_model::relays::LOGIN_TO_RECONNECT;
 
 /// What the offer to try again a Remote out of reach for `reason` says: where
 /// a login is what is in the way, that it is needed, since that offer leads
@@ -17,7 +17,7 @@ pub(super) fn offer(reason: Option<&UnreachableReason>) -> &'static str {
         .and_then(UnreachableReason::relay_login_needed)
         .is_some()
     {
-        LOG_IN_TO_TRY_AGAIN
+        LOGIN_TO_RECONNECT
     } else {
         "Try again"
     }

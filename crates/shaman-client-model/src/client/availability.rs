@@ -737,12 +737,14 @@ impl ClientModel {
         }
     }
 
-    /// The Unreachable Remote retrying reaches: the Outlook's, or else the
-    /// open Session's where that lives on another Remote that does not
-    /// answer. `None` where neither is Unreachable.
+    /// The Unreachable Remote retrying reaches: the open session's first,
+    /// then the outlook's. `None` where neither is Unreachable.
     pub fn remote_retry_origin(&self) -> Option<Outlook> {
-        std::iter::once(&self.outlook)
-            .chain(self.open.route().map(|route| &route.origin))
+        self.open
+            .route()
+            .map(|route| &route.origin)
+            .into_iter()
+            .chain(std::iter::once(&self.outlook))
             .find(|origin| origin.remote_name().is_some() && self.connection.is_unreachable(origin))
             .cloned()
     }

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use rune::{El, LiveRegion, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::{
-    connection::{relay_login_command, unreachable_reason_actionable_in_full},
+    connection::unreachable_reason_actionable_in_full,
     connectivity::{
         BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL, COPY_REDACTED_HISTORY_LABEL,
         ExplicitCheckOutcome, ExplicitCheckStanding, PAUSED_ACCESS_REMEDY, PassiveRemoteDetails,
@@ -1064,6 +1064,17 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         None => (remote.status, None, None, false),
     };
 
+    let (effective_status, unreachable_reason) =
+        if shaman_client_model::relays::definitive(remote.status) {
+            (remote.status, None)
+        } else if effective_status == RemoteStatus::Unavailable {
+            (
+                effective_status,
+                unreachable_reason.filter(|r| window.model.current_transport_reason(r).is_some()),
+            )
+        } else {
+            (effective_status, None)
+        };
     let mut effective_remote = remote.clone();
     effective_remote.status = effective_status;
     let presented_ways = remote
@@ -1079,7 +1090,19 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
             };
             let standing = if checking {
                 PresentedWayStanding::Checking
-            } else if wrong_pin {
+            } else if let Way::Relay(address) = way {
+                match unreachable_reason.as_ref() {
+                    Some(UnreachableReason::RelayLoginNeeded { relay }) if relay == address => {
+                        PresentedWayStanding::LoginNeeded
+                    }
+                    Some(UnreachableReason::RelayDifferentAccounts { relay, .. })
+                        if relay == address =>
+                    {
+                        PresentedWayStanding::OtherAccount
+                    }
+                    _ => PresentedWayStanding::NotChecked,
+                }
+            } else if wrong_pin && remote.ways.len() == 1 {
                 PresentedWayStanding::WrongPin
             } else {
                 PresentedWayStanding::NotChecked
@@ -1299,13 +1322,13 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
                 .wrap(),
         );
         if let UnreachableReason::RelayLoginNeeded { relay } = reason {
-            let command = relay_login_command(relay);
+            let relay = relay.clone();
             card = card.child(
-                Button::new("Copy login command")
+                Button::new(window.model.relay_remedy(&relay).label())
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
-                        window.services.clipboard.copy(tx, command.clone());
+                        window.recover_at_relay(tx, &relay);
                     })
                     .build(kit)
                     .key(remote_part_key(&remote.name, "login-remedy")),

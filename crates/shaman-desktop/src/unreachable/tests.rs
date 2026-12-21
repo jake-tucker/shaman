@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::commands::SemanticCommandId;
-use shaman_client_model::connection::{relay_login_command, unreachable_reason_actionable_in_full};
+use shaman_client_model::connection::unreachable_reason_actionable_in_full;
 use shaman_client_model::entrance::{ClientEvent, ClientTransition};
 use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_client_runtime::{Ask, RuntimeRequest};
@@ -1124,9 +1124,15 @@ fn provisional_session_caught_on_its_way_keeps_row_and_asks_again_once() {
 }
 
 #[test]
-fn relay_login_needed_offers_copy_login_command_on_line_and_sidebar_row_second_line() {
+fn relay_login_needed_opens_local_settings_on_line_and_sidebar_row_second_line() {
     let (mut rt, recorded, _, remote, _) = open_remote_working_session();
-    let relay = "relay.example";
+    use shaman_client_model::relays::LOGIN_TO_RECONNECT;
+    let listing = fixtures::lapsed_relay(&rt.state, None);
+    crate::testing::land(
+        &mut rt,
+        crate::testing::server(ManagedEvent::Relays(listing)),
+    );
+    let relay = "https://relay.example";
     mark_recovering(
         &mut rt,
         &remote,
@@ -1136,43 +1142,32 @@ fn relay_login_needed_offers_copy_login_command_on_line_and_sidebar_row_second_l
         true,
     );
 
-    // Standing line offers "Copy login command" and wraps the full login-needed sentence.
+    // Standing line offers "Log in to reconnect" and wraps the full login-needed sentence.
     assert_eq!(
         text_of(&rt, UNREACHABLE_LINE_TEXT_KEY),
-        "studio is unreachable · login needed at relay.example"
+        "studio is unreachable · login needed at https://relay.example"
     );
-    assert_eq!(text_of(&rt, UNREACHABLE_ACTION_KEY), COPY_LOGIN_COMMAND);
+    assert_eq!(text_of(&rt, UNREACHABLE_ACTION_KEY), LOGIN_TO_RECONNECT);
     assert!(
-        text_of(&rt, UNREACHABLE_DETAIL_KEY).contains("Login needed at the relay at relay.example")
+        text_of(&rt, UNREACHABLE_DETAIL_KEY)
+            .contains("Login needed at the relay at https://relay.example")
     );
 
-    // Sidebar's `[unreachable]` row gains a second line "login needed" with "Copy login command".
+    // Sidebar's `[unreachable]` row gains a second line "login needed" with "Log in to reconnect".
     assert_eq!(
         text_of(&rt, "unreachable-studio-login-needed"),
         LOGIN_NEEDED
     );
-    assert_eq!(
-        text_of(&rt, "unreachable-studio-copy-login"),
-        COPY_LOGIN_COMMAND
-    );
+    assert_eq!(text_of(&rt, "unreachable-studio-login"), LOGIN_TO_RECONNECT);
 
-    // Pressing "Copy login command" on the composer line copies `shaman relay login relay.example`.
     press(&mut rt, UNREACHABLE_ACTION_KEY);
     settle(&mut rt);
-    assert_eq!(
-        recorded.copied.borrow().as_slice(),
-        &[relay_login_command(relay)]
-    );
-
-    // Pressing the Sidebar row's copy button also copies the login command.
-    press(&mut rt, "unreachable-studio-copy-login");
+    assert!(rt.state.settings.is_open());
+    assert!(recorded.copied.borrow().is_empty());
+    rt.update(|w, tx| w.close_settings(tx));
     settle(&mut rt);
-    assert_eq!(
-        recorded.copied.borrow().as_slice(),
-        &[relay_login_command(relay), relay_login_command(relay)]
-    );
 
-    // The Sidebar row's context menu also offers "Copy login command".
+    // The Sidebar row's context menu also offers "Log in to reconnect".
     rt.update({
         let remote = remote.clone();
         move |w, _| {
@@ -1183,25 +1178,88 @@ fn relay_login_needed_offers_copy_login_command_on_line_and_sidebar_row_second_l
         }
     });
     settle(&mut rt);
-    assert_eq!(
-        text_of(&rt, "unreachable-menu-copy-login"),
-        COPY_LOGIN_COMMAND
+    assert_eq!(text_of(&rt, "unreachable-menu-login"), LOGIN_TO_RECONNECT);
+    press(&mut rt, "unreachable-menu-login");
+    settle(&mut rt);
+    assert!(rt.state.settings.is_open());
+    assert!(recorded.copied.borrow().is_empty());
+}
+
+#[test]
+fn settlement_retries_only_the_blocked_origin_once_and_keeps_the_selected_draft() {
+    use crate::testing::{land, server};
+    let (mut rt, _, mut replies, origin, _) = open_remote_working_session();
+    let mut listing = fixtures::lapsed_relay(&rt.state, None);
+    land(&mut rt, server(ManagedEvent::Relays(listing.clone())));
+    mark_recovering(
+        &mut rt,
+        &origin,
+        Some(UnreachableReason::RelayLoginNeeded {
+            relay: listing.relays[0].address.clone(),
+        }),
+        true,
     );
-    press(&mut rt, "unreachable-menu-copy-login");
+    rt.update(|w, _| {
+        w.composer.text = "unsent draft".into();
+        w.composed();
+        w.composer.set_selection(7, 12);
+    });
+    settle(&mut rt);
+    let _ = asked(&mut replies);
+    listing.relays[0].state = shaman_protocol::RelayState::LoggedIn;
+    for revision in [2, 3] {
+        listing.revision = revision;
+        land(&mut rt, server(ManagedEvent::Relays(listing.clone())));
+    }
+    settle(&mut rt);
+    let asks = asked(&mut replies);
+    assert_eq!(asks.iter().filter(|a| matches!(a,Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(r)) if r.outlook()==&origin)).count(),1);
+    assert_eq!(text_of(&rt, UNREACHABLE_ACTION_KEY), TRY_AGAIN);
+    mark_recovered(&mut rt, &origin);
+    assert!(find(&rt, UNREACHABLE_LINE_KEY).is_none());
+    assert_eq!(rt.state.composer.text, "unsent draft");
+    assert_eq!(rt.state.composer.selected(), "draft");
+}
+
+#[test]
+fn direct_work_stays_connected_while_one_claimed_lapse_offers_login() {
+    use crate::run::{OwnAnswer, OwnRequest};
+    use crate::testing::{hand_own, land, server};
+    use shaman_protocol::RelayState;
+    let (mut rt, _, mut replies, _, _) = open_remote_working_session();
+    let address = "https://relay.example";
+    let lapse = uuid::Uuid::from_u128(42);
+    let mut listing = fixtures::lapsed_relay(&rt.state, Some(lapse));
+    land(&mut rt, server(ManagedEvent::Relays(listing.clone())));
     settle(&mut rt);
     assert_eq!(
-        recorded.copied.borrow().as_slice(),
-        &[
-            relay_login_command(relay),
-            relay_login_command(relay),
-            relay_login_command(relay),
-        ]
+        asked(&mut replies)
+            .iter()
+            .filter(|a| matches!(a,Ask::Own(OwnRequest::ClaimLogin(_,id)) if *id==lapse))
+            .count(),
+        1
+    );
+    hand_own(&mut rt, OwnAnswer::LoginClaim(address.into(), lapse, true));
+    settle(&mut rt);
+    assert!(text_of(&rt, "notice-strip-text").contains("Login needed"));
+    assert!(find(&rt, UNREACHABLE_LINE_KEY).is_none());
+    listing.revision += 1;
+    listing.relays[0].login_needed_notice = None;
+    listing.relays[0].state = RelayState::LoggedIn;
+    land(&mut rt, server(ManagedEvent::Relays(listing)));
+    settle(&mut rt);
+    assert!(find(&rt, "notice-strip-text").is_none());
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|a| matches!(a, Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(_))))
     );
 }
 
 #[test]
 fn unreachable_debug_scenes_render_without_error() {
     for name in [
+        "notice-strip-relay",
         "unreachable-open",
         "unreachable-login-needed",
         "unreachable-waiting-open",

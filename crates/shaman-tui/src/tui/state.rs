@@ -580,15 +580,6 @@ pub struct TuiState {
     /// found. It is a Notice, not state the run depends on: the reader's next
     /// interaction takes it away for good.
     pub(super) application_notice: ApplicationNotice,
-    /// The lapses of a Relay's Login this Client has heard the Server ask a
-    /// Notice of, by the Relay and the lapse, so each is claimed once however
-    /// often it is pushed before the Server has given it.
-    relay_notices_heard: HashSet<(String, uuid::Uuid)>,
-    /// The lapses whose Notice this Client is yet to claim of the Server,
-    /// which gives it the first Client to claim it alone: claimed once a
-    /// frame that could show it is drawn, so a Client that cannot show it
-    /// leaves it to one that can.
-    relay_notice_claims: Vec<(String, uuid::Uuid)>,
     /// The offers to pair back whose Notice this Client has heard asked of a
     /// Client, so each is claimed once however often it is told.
     offer_notices_heard: HashSet<uuid::Uuid>,
@@ -596,12 +587,6 @@ pub struct TuiState {
     offer_notice_claims: Vec<uuid::Uuid>,
     /// Those claimed, whose answer is awaited.
     offer_notices_claiming: HashSet<uuid::Uuid>,
-    /// The lapses whose Notice this Client has claimed, and has yet to hear
-    /// whether it was given.
-    relay_notices_claiming: HashSet<(String, uuid::Uuid)>,
-    /// The Remotes out of reach for want of a login at a Relay now logged in
-    /// at again, to be tried again at once.
-    relay_retries: Vec<Outlook>,
     pub(super) transcript_cache: TranscriptCache,
     /// Thumbnails of the open Session's Attachments, and what each frame
     /// wanted, reserved, and drew of them (ADR 0038).
@@ -862,13 +847,9 @@ impl TuiState {
             questionnaires: super::questionnaire::QuestionnairePanels::default(),
             session_interactions: HashMap::new(),
             application_notice: ApplicationNotice::default(),
-            relay_notices_heard: HashSet::new(),
-            relay_notice_claims: Vec::new(),
             offer_notices_heard: HashSet::new(),
             offer_notice_claims: Vec::new(),
             offer_notices_claiming: HashSet::new(),
-            relay_notices_claiming: HashSet::new(),
-            relay_retries: Vec::new(),
 
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
@@ -2156,7 +2137,6 @@ impl TuiState {
             .retain(|reference, _| reference.origin != *outlook);
         self.dismissed_interventions
             .retain(|reference, _| reference.origin != *outlook);
-        self.relay_retries.retain(|origin| origin != outlook);
     }
 
     /// Everything this Client's TUI half remembered for renamed Remotes, kept
@@ -2174,9 +2154,6 @@ impl TuiState {
         renames.rekey_reference_map(&mut self.session_interactions);
         renames.rekey_reference_map(&mut self.rail_origins.borrow_mut());
         renames.rekey_reference_map(&mut self.dismissed_interventions);
-        for outlook in &mut self.relay_retries {
-            renames.apply_origin(outlook);
-        }
         if let Some(opening) = &mut self.opening_led {
             renames.apply_reference(&mut opening.session);
         }
@@ -2232,14 +2209,7 @@ impl TuiState {
     /// why: the Remote is tried again, and reads as plainly Unreachable until
     /// it answers or says otherwise.
     pub(super) fn unreachable_reason(&self, outlook: &Outlook) -> Option<&UnreachableReason> {
-        match self.model.connection().unreachable_reason(outlook)? {
-            UnreachableReason::RelayLoginNeeded { relay }
-                if self.relay_overlay.held_state(relay) == Some(RelayState::LoggedIn) =>
-            {
-                None
-            }
-            reason => Some(reason),
-        }
+        self.model.recovery_reason(outlook)
     }
 
     /// The Relay a login is needed at for the Origin to be reached, where
@@ -2307,20 +2277,6 @@ impl TuiState {
         {
             return;
         }
-        if self.relay_overlay.takes_pushed(&listing) {
-            for relay in &listing.relays {
-                if let Some(lapse) = relay.login_needed_notice
-                    && self
-                        .relay_notices_heard
-                        .insert((relay.address.clone(), lapse))
-                {
-                    self.relay_notice_claims
-                        .push((relay.address.clone(), lapse));
-                    // Claimed once a frame drawn from here on could show it.
-                    self.notice_presentable.set(false);
-                }
-            }
-        }
         self.picture_relays(|overlay| overlay.receive_pushed(listing));
     }
 
@@ -2331,16 +2287,12 @@ impl TuiState {
     /// logged in at again, gone, or come to another lapse.
     fn forget_ended_lapses(&mut self) {
         let relays = self.relay_overlay.held_relays();
-        self.relay_notice_claims.retain(|(address, lapse)| {
-            relays
-                .iter()
-                .any(|relay| relay.address == *address && relay.login_needed_notice == Some(*lapse))
-        });
-        self.relay_notices_claiming
-            .retain(|(address, lapse)| lapse_lasts(relays, address, *lapse));
+        if self.model.observe_relay_recovery(relays) {
+            self.notice_presentable.set(false);
+        }
         self.application_notice
             .withdraw_unshown_relay_login_needed(|address, lapse| {
-                !lapse_lasts(relays, address, lapse)
+                !shaman_client_model::relays::lapse_lasts(relays, address, lapse)
             });
     }
 
@@ -2613,19 +2565,6 @@ impl TuiState {
     /// the offer led to, done, or one from any Server of the Account. A
     /// redemption waiting on a login moves on as the picture shows it.
     pub(super) fn picture_relays<T>(&mut self, take: impl FnOnce(&mut RelayOverlay) -> T) -> T {
-        let before = self
-            .model
-            .connection()
-            .recoveries()
-            .filter_map(|(_, status)| match &status.unreachable {
-                Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
-                _ => None,
-            })
-            .map(|relay| {
-                let state = self.relay_overlay.held_state(&relay);
-                (relay, state)
-            })
-            .collect::<Vec<_>>();
         let reviewed = self.relay_overlay.serving_review();
         let eligible = self.serve_overlay.eligible_relays(&self.relay_overlay);
         let taken = take(&mut self.relay_overlay);
@@ -2636,13 +2575,6 @@ impl TuiState {
         if let Some(before) = eligible {
             self.serve_overlay
                 .refresh_relay_choices(before, &self.relay_overlay);
-        }
-        for (relay, state) in before {
-            if state != Some(RelayState::LoggedIn)
-                && self.relay_overlay.held_state(&relay) == Some(RelayState::LoggedIn)
-            {
-                self.retry_remotes_waiting_on(&relay);
-            }
         }
         self.forget_ended_lapses();
         self.reconcile_redemption();
@@ -2678,20 +2610,6 @@ impl TuiState {
             self.connect_overlay.relay_logged_in(&relay);
         } else if let Some(login) = &pictured.login {
             self.connect_overlay.login_ended(&relay, login);
-        }
-    }
-
-    /// Queues every Remote out of reach for want of a login at the Relay at
-    /// `relay` to be tried again at once.
-    fn retry_remotes_waiting_on(&mut self, relay: &str) {
-        for (outlook, status) in self.model.connection().recoveries() {
-            let waits = matches!(
-                &status.unreachable,
-                Some(UnreachableReason::RelayLoginNeeded { relay: waited }) if waited == relay
-            );
-            if waits && !self.relay_retries.contains(outlook) {
-                self.relay_retries.push(outlook.clone());
-            }
         }
     }
 
@@ -2834,9 +2752,7 @@ impl TuiState {
                 self.offer_notice_claims.clear();
                 self.offer_notices_claiming.clear();
                 self.offer_notices_heard.clear();
-                self.relay_notice_claims.clear();
-                self.relay_notices_claiming.clear();
-                self.relay_notices_heard.clear();
+                self.model.reset_login_recovery();
             }
             ManagedEvent::RemoteRecovered | ManagedEvent::RemoteForbidden(_) => {}
             // The local Server is never newer than this Client, whose wire to
@@ -7218,13 +7134,10 @@ impl Application {
                 // Raised only where this Client still awaits the answer, and
                 // the lapse still lasts as it pictures its Relays: an answer
                 // coming after the lapse ended raises nothing.
-                let awaited = self
+                if self
                     .state
-                    .relay_notices_claiming
-                    .remove(&(address.clone(), lapse));
-                if claimed
-                    && awaited
-                    && lapse_lasts(self.state.relay_overlay.held_relays(), &address, lapse)
+                    .model
+                    .accept_login_claim(&address, lapse, claimed)
                 {
                     self.state
                         .application_notice
@@ -15461,11 +15374,7 @@ impl Application {
         if !self.state.notice_presentable.get() {
             return Vec::new();
         }
-        let claims = std::mem::take(&mut self.state.relay_notice_claims);
-        self.state
-            .relay_notices_claiming
-            .extend(claims.iter().cloned());
-        claims
+        self.state.model.take_login_claims()
     }
 
     /// What the Client's own Server answering asked again of what its loss
@@ -15487,10 +15396,7 @@ impl Application {
     /// has since heard is logged in at again, tried again at once — each
     /// once, and only while it still is out of reach.
     pub fn take_relay_retries(&mut self) -> Vec<ApplicationTransition> {
-        let waiting = std::mem::take(&mut self.state.relay_retries)
-            .into_iter()
-            .filter(|outlook| self.state.is_unreachable(outlook))
-            .collect::<Vec<_>>();
+        let waiting = self.state.model.take_login_retries();
         waiting
             .into_iter()
             .map(|outlook| {
@@ -16523,14 +16429,6 @@ fn relay_login_transition(act: Option<RelayLoginAct>) -> ApplicationTransition {
 /// lapse `lapse` of its Login: held, its Login not standing again, and come
 /// to no later lapse. The Server no longer asking a Notice of it — given to
 /// a Client, this one perhaps — does not end it.
-fn lapse_lasts(relays: &[crate::protocol::Relay], address: &str, lapse: uuid::Uuid) -> bool {
-    relays.iter().any(|relay| {
-        relay.address == address
-            && relay.state != RelayState::LoggedIn
-            && relay.login_needed_notice.is_none_or(|asked| asked == lapse)
-    })
-}
-
 /// What choosing whether a Relay is Served through asks of the Client's own
 /// Server, where it asks anything.
 fn serve_through_transition(

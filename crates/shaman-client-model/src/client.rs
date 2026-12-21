@@ -172,6 +172,7 @@ pub struct ClientModel {
     /// The Peers the Client's own Server last said it has enrolled.
     peers: Vec<shaman_protocol::Peer>,
     peers_heard: bool,
+    pub(crate) login_recovery: crate::relays::Recovery,
     pub(crate) access_reading: AccessFlow,
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
@@ -333,6 +334,7 @@ impl ClientModel {
             access: KnownAccess::default(),
             peers: Vec::new(),
             peers_heard: false,
+            login_recovery: Default::default(),
             access_reading: AccessFlow::default(),
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),
@@ -1170,6 +1172,7 @@ impl ClientModel {
     /// Purges every model store entry belonging to a removed or revoked Remote,
     /// returning any Notification withdrawals owed for that Remote's Sessions.
     pub(crate) fn purge_removed_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+        self.login_recovery.retries.retain(|(o, _)| o != origin);
         self.sidebar.end_origin(origin);
         self.landing.forget(origin);
         self.forget_checkouts_and_paths(origin);
@@ -1220,6 +1223,7 @@ impl ClientModel {
         &mut self,
         origin: &Outlook,
     ) -> Vec<NotificationChange> {
+        self.login_recovery.retries.retain(|(o, _)| o != origin);
         self.sidebar.end_origin(origin);
         self.landing.clear_approval_posture(origin);
         self.end_recovery(origin);
@@ -1252,6 +1256,9 @@ impl ClientModel {
     fn rename_origins(&mut self, renames: &RemoteRenames) -> Vec<NotificationChange> {
         renames.apply_origin(&mut self.outlook);
         self.connection.rename_origins(renames);
+        for (origin, _) in &mut self.login_recovery.retries {
+            renames.apply_origin(origin);
+        }
         self.open.rename_origins(renames);
         renames.rekey_reference_set(&mut self.departed);
         renames.rekey_reference_map(&mut self.views);
@@ -1781,6 +1788,7 @@ impl ClientModel {
 
     /// An Origin answers again, or is past recovering.
     pub(crate) fn end_recovery(&mut self, origin: &Outlook) {
+        self.login_recovery.retries.retain(|(o, _)| o != origin);
         self.connection.end_recovery(origin);
     }
 

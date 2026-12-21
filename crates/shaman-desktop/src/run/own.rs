@@ -24,6 +24,7 @@ pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
 /// One of the window's own requests.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnRequest {
+    ClaimLogin(String, uuid::Uuid),
     Providers(ProvidersRequest),
     Peers(PeersRequest),
     /// `PUT /v1/onboarded`: marks this machine's own Server onboarded after finishing or skipping Onboarding.
@@ -89,6 +90,7 @@ pub enum PassiveStandingUpdate {
 /// What one of the window's own requests answered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnAnswer {
+    LoginClaim(String, uuid::Uuid, bool),
     Providers(ProvidersAnswer),
     Peers(PeersAnswer),
     MarkedOnboarded {
@@ -284,6 +286,10 @@ pub(crate) fn carry_out(
     request: OwnRequest,
     context: shaman_client_runtime::OwnRequestContext<'_, OwnAnswer>,
 ) {
+    if let OwnRequest::ClaimLogin(address, lapse) = request {
+        context.claim_login_notice(address, lapse, OwnAnswer::LoginClaim);
+        return;
+    }
     let administration = context.access_commands();
     let commands = context.managed.session_commands();
     let answers = context.access_answers();
@@ -292,6 +298,7 @@ pub(crate) fn carry_out(
     tokio::spawn(async move {
         let failure = |error: anyhow::Error| ProviderFailure::of(&error);
         match request {
+            OwnRequest::ClaimLogin(..) => unreachable!(),
             OwnRequest::MarkOnboarded { request_id } => {
                 let result = general.mark_onboarded().await.map_err(failure);
                 let _ = other.send(OwnAnswer::MarkedOnboarded { request_id, result });

@@ -8,9 +8,7 @@
 //! out here with what the runtime reaches, and comes back as an own answer.
 
 use shaman_client_model::access::PeerAnswer;
-use shaman_client_runtime::access::{
-    answer_peer, spawn_offer_notice_claim, spawn_relay_notice_claim,
-};
+use shaman_client_runtime::access::{answer_peer, spawn_offer_notice_claim};
 use std::{collections::HashMap, future::Future};
 
 use anyhow::Result;
@@ -207,20 +205,15 @@ impl Client for TuiClient {
                     TuiAnswer::Relay(ApplicationEvent::OfferNoticeClaimed { id, claimed })
                 },
             ),
-            TuiRequest::ClaimRelayNotice { address, lapse } => spawn_relay_notice_claim(
-                context.access_commands(),
-                address,
-                lapse,
-                self.notice_claimant,
-                context.access_answers(),
-                |address, lapse, claimed| {
+            TuiRequest::ClaimRelayNotice { address, lapse } => {
+                context.claim_login_notice(address, lapse, |address, lapse, claimed| {
                     TuiAnswer::Relay(ApplicationEvent::RelayLoginNeededNoticeClaimed {
                         address,
                         lapse,
                         claimed,
                     })
-                },
-            ),
+                })
+            }
             TuiRequest::KeepTitleProposal(awaited) => {
                 if let Some((_, task)) = self
                     .title_proposal

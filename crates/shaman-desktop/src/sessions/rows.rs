@@ -40,14 +40,14 @@ use shaman_protocol::{
 
 use super::SidebarItem;
 use super::{
-    Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title,
-    unreachable_copy_login_key, unreachable_key, unreachable_login_needed_key,
-    unreachable_reason_key, unreachable_retry_key, withheld_key,
+    Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title, unreachable_key,
+    unreachable_login_key, unreachable_login_needed_key, unreachable_reason_key,
+    unreachable_retry_key, withheld_key,
 };
 use crate::icons;
 use crate::pr::parts as pr;
 use crate::theme::{self, PullRequestInks};
-use crate::unreachable::{COPY_LOGIN_COMMAND, LOGIN_NEEDED, TRYING};
+use crate::unreachable::{LOGIN_NEEDED, TRYING};
 use crate::window::Window;
 
 /// The marker drawn on an Unreachable Remote's slim row.
@@ -785,17 +785,13 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) ->
 ///
 /// Pressing the row (or its action) retries immediately (reading `"Trying…"` while in flight). Where a Relay needs a
 /// login, the row gains a second line, `"login needed"`, and its press, its action, and its context menu offer
-/// `"Copy login command"`.
+/// `"Log in to reconnect"`.
 pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
     let remote = outlook
         .remote_name()
         .expect("an Unreachable entry is always a Remote");
     let key = unreachable_key(remote);
-    let login_relay = window
-        .model
-        .connection()
-        .relay_login_needed(outlook)
-        .map(str::to_owned);
+    let login_relay = window.model.recovery_login(outlook).map(str::to_owned);
     let retrying = window.model.is_origin_retrying(outlook);
     let menu_origin = outlook.clone();
 
@@ -821,27 +817,29 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
         );
 
     if let Some(relay) = login_relay {
-        let copy_btn_relay = relay.clone();
-        let copy_row_relay = relay;
-        let copy_btn = kit
+        let label = window.model.relay_remedy(&relay).label();
+        let login_btn_relay = relay.clone();
+        let login_row_relay = relay;
+        let login_btn = kit
             .interactive(
                 row()
-                    .key(unreachable_copy_login_key(remote))
+                    .key(unreachable_login_key(remote))
                     .px(6.0)
                     .py(2.0)
                     .radius(kit.radius.sm)
                     .center_y()
                     .child(
-                        text(COPY_LOGIN_COMMAND)
+                        text(label)
+                            .key(format!("unreachable-{remote}-login-label"))
                             .font(kit.ty.small_medium)
                             .color(kit.c.text_muted),
                     ),
             )
             .role("button")
-            .label(format!("{COPY_LOGIN_COMMAND} for {remote}"))
+            .label(format!("{label} for {remote}"))
             .preserve_focus_on_press(true)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.copy_relay_login_command(tx, &copy_btn_relay);
+                window.recover_at_relay(tx, &login_btn_relay);
             });
         let content = col().grow(1.0).min_w(0.0).gap(2.0).child(name_line).child(
             text(LOGIN_NEEDED)
@@ -867,7 +865,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
                 kit.c.icon_faint,
             ))
             .child(content)
-            .child(copy_btn);
+            .child(login_btn);
         return kit
             .interactive(built)
             .key(key)
@@ -875,7 +873,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
             .label(format!("{remote}, unreachable, {LOGIN_NEEDED}"))
             .preserve_focus_on_press(true)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.copy_relay_login_command(tx, &copy_row_relay);
+                window.recover_at_relay(tx, &login_row_relay);
             })
             .on_secondary_press(
                 move |window: &mut Window, press: PointerPress, _: &mut Tx| {

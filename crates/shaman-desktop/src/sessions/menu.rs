@@ -4,7 +4,7 @@
 //! the waiting view), and Delete is dimmed with its reason on a Working Session (or Subagent). No entry opens a second
 //! window.
 //!
-//! A secondary press on an `[unreachable]` Remote row opens its own menu offering `"Copy login command"` when a Relay
+//! A secondary press on an `[unreachable]` Remote row opens its own menu offering `"Log in to reconnect"` when a Relay
 //! needs a login, or `"Try again"` otherwise.
 
 use rune::{El, PointerPress, Tx};
@@ -12,7 +12,7 @@ use rune_kit::{Kit, MenuItem, context_menu};
 use shaman_client_model::sidebar::words;
 
 use super::is_origin_unreachable;
-use crate::unreachable::{COPY_LOGIN_COMMAND, TRY_AGAIN, TRYING};
+use crate::unreachable::{TRY_AGAIN, TRYING};
 use crate::window::Window;
 
 /// The list of rows, as the trigger of the menu a secondary press on a row opens over it.
@@ -112,18 +112,13 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
         .min_width(200.0)
         .on_close_tx(|window: &mut Window, _| window.sidebar.unreachable_menu = None);
     if let Some(menu) = unreachable_menu {
-        if let Some(relay) = window
-            .model
-            .connection()
-            .relay_login_needed(&menu.origin)
-            .map(str::to_owned)
-        {
+        if let Some(relay) = window.model.recovery_login(&menu.origin).map(str::to_owned) {
             unreachable_built = unreachable_built.item(
-                MenuItem::new(COPY_LOGIN_COMMAND)
-                    .key("unreachable-menu-copy-login")
+                MenuItem::new(window.model.relay_remedy(&relay).label())
+                    .key("unreachable-menu-login")
                     .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
                         window.sidebar.unreachable_menu = None;
-                        window.copy_relay_login_command(tx, &relay);
+                        window.recover_at_relay(tx, &relay);
                     }),
             );
         } else {

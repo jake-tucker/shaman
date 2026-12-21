@@ -415,6 +415,198 @@ impl AccessFlow {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Recovery {
+    observed: Option<(Uuid, u64)>,
+    heard: std::collections::HashSet<(String, Uuid)>,
+    pending: Vec<(String, Uuid)>,
+    claiming: Vec<(String, Uuid)>,
+    logged_in: std::collections::HashSet<String>,
+    pub(crate) retries: Vec<(shaman_protocol::Outlook, String)>,
+}
+
+pub fn lapse_lasts(relays: &[Relay], address: &str, lapse: Uuid) -> bool {
+    relays.iter().any(|r| {
+        r.address == address
+            && r.state != RelayState::LoggedIn
+            && r.login_needed_notice.is_none_or(|id| id == lapse)
+    })
+}
+
+pub const LOGIN_TO_RECONNECT: &str = "Log in to reconnect";
+/// The action supported by local evidence. A transport failure does not
+/// authorise creating an entry or replacing an existing account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayRemedy {
+    Login,
+    Add,
+    Review,
+    Refresh,
+}
+
+impl RelayRemedy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Login => LOGIN_TO_RECONNECT,
+            Self::Add => "Review and add relay",
+            Self::Review => "Review relay",
+            Self::Refresh => "Open relays",
+        }
+    }
+}
+
+pub fn definitive(status: shaman_protocol::RemoteStatus) -> bool {
+    use shaman_protocol::RemoteStatus::*;
+    matches!(status, Revoked | Behind | Ahead)
+}
+
+pub fn login_notice(address: &str) -> String {
+    format!("Login needed at {address}")
+}
+
+impl ClientModel {
+    pub fn relay_remedy(&self, address: &str) -> RelayRemedy {
+        let Some(list) = &self.access_reading.relays else {
+            return RelayRemedy::Refresh;
+        };
+        match list.relays.iter().find(|r| r.address == address) {
+            None => RelayRemedy::Add,
+            Some(row) if row.state == RelayState::LoginNeeded && usable(row) => RelayRemedy::Login,
+            Some(_) => RelayRemedy::Review,
+        }
+    }
+
+    pub fn recovery_reason(
+        &self,
+        origin: &shaman_protocol::Outlook,
+    ) -> Option<&shaman_protocol::UnreachableReason> {
+        let reason = self.connection().unreachable_reason(origin)?;
+        if origin
+            .remote_name()
+            .and_then(|name| self.remotes().named(name))
+            .is_some_and(|r| definitive(r.status))
+        {
+            return None;
+        }
+        self.current_transport_reason(reason)
+    }
+
+    pub fn current_transport_reason<'a>(
+        &self,
+        reason: &'a shaman_protocol::UnreachableReason,
+    ) -> Option<&'a shaman_protocol::UnreachableReason> {
+        if reason
+            .relay_login_needed()
+            .is_some_and(|a| self.login_recovery.logged_in.contains(a))
+        {
+            None
+        } else {
+            Some(reason)
+        }
+    }
+
+    pub fn recovery_login(&self, origin: &shaman_protocol::Outlook) -> Option<&str> {
+        self.recovery_reason(origin)?.relay_login_needed()
+    }
+
+    pub fn observe_local_relays(&mut self) {
+        let Some(list) = self.access_reading.relays.take() else {
+            self.reset_login_recovery();
+            return;
+        };
+        if self.login_recovery.observed != Some((list.instance, list.revision)) {
+            self.observe_relay_recovery(&list.relays);
+            self.login_recovery.observed = Some((list.instance, list.revision));
+        }
+        self.access_reading.relays = Some(list);
+    }
+
+    pub fn reset_login_recovery(&mut self) {
+        self.login_recovery = Recovery::default();
+    }
+
+    /// Observe only accepted listings. A grant may remove the notice request
+    /// before the claim reply arrives, without ending the lapse.
+    pub fn observe_relay_recovery(&mut self, rows: &[Relay]) -> bool {
+        let mut newly_logged_in = Vec::new();
+        let state = &mut self.login_recovery;
+        state.pending.retain(|(address, id)| {
+            rows.iter()
+                .any(|r| r.address == *address && r.login_needed_notice == Some(*id))
+        });
+        state.claiming.retain(|(a, id)| lapse_lasts(rows, a, *id));
+        state.heard.retain(|(a, id)| lapse_lasts(rows, a, *id));
+        let mut fresh = false;
+        for row in rows {
+            if let Some(id) = row.login_needed_notice
+                && state.heard.insert((row.address.clone(), id))
+            {
+                state.pending.push((row.address.clone(), id));
+                fresh = true;
+            }
+            if row.state == RelayState::LoggedIn && !state.logged_in.contains(&row.address) {
+                newly_logged_in.push(&row.address);
+            }
+        }
+        state.logged_in = rows
+            .iter()
+            .filter(|r| r.state == RelayState::LoggedIn)
+            .map(|r| r.address.clone())
+            .collect();
+        let next = self
+            .connection()
+            .recoveries()
+            .filter_map(|(origin, status)| {
+                let relay = status.unreachable.as_ref()?.relay_login_needed()?;
+                newly_logged_in
+                    .iter()
+                    .any(|a| a.as_str() == relay)
+                    .then(|| (origin.clone(), relay.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        for pair in next {
+            if !self.login_recovery.retries.contains(&pair) {
+                self.login_recovery.retries.push(pair);
+            }
+        }
+        fresh
+    }
+
+    pub fn pending_login_claim(&self) -> Option<Uuid> {
+        self.login_recovery.pending.first().map(|(_, id)| *id)
+    }
+
+    pub fn take_login_claims(&mut self) -> Vec<(String, Uuid)> {
+        let pending = std::mem::take(&mut self.login_recovery.pending);
+        self.login_recovery.claiming.extend(pending.iter().cloned());
+        pending
+    }
+
+    pub fn accept_login_claim(&mut self, address: &str, id: Uuid, claimed: bool) -> bool {
+        let waiting = &mut self.login_recovery.claiming;
+        let Some(i) = waiting.iter().position(|(a, l)| a == address && *l == id) else {
+            return false;
+        };
+        waiting.remove(i);
+        claimed
+    }
+
+    pub fn take_login_retries(&mut self) -> Vec<shaman_protocol::Outlook> {
+        std::mem::take(&mut self.login_recovery.retries)
+            .into_iter()
+            .filter_map(|(origin, address)| {
+                (self.login_recovery.logged_in.contains(&address)
+                    && self.connection().relay_login_needed(&origin) == Some(address.as_str())
+                    && !origin
+                        .remote_name()
+                        .and_then(|name| self.remotes().named(name))
+                        .is_some_and(|r| definitive(r.status))
+                    && !self.is_origin_retrying(&origin))
+                .then_some(origin)
+            })
+            .collect()
+    }
+}
 impl ClientModel {
     pub fn relay_listing(&mut self, listing: &RelayListing) {
         if self
@@ -912,6 +1104,41 @@ mod tests {
             row.serve_through = false;
             assert_eq!(availability(row, serving), "Off");
         }
+    }
+
+    #[test]
+    fn missing_entries_and_unreachable_relays_do_not_request_credentials() {
+        let (mut list, _) = example();
+        let mut client = crate::fixtures::model();
+        let address = list.relays[0].address.clone();
+        client.relay_listing(&list);
+        assert_eq!(client.relay_remedy(&address), RelayRemedy::Login);
+        list.revision += 1;
+        list.relays[0].state = RelayState::Unreachable;
+        client.relay_listing(&list);
+        assert_eq!(client.relay_remedy(&address), RelayRemedy::Review);
+        list.revision += 1;
+        list.relays.clear();
+        client.relay_listing(&list);
+        assert_eq!(client.relay_remedy(&address), RelayRemedy::Add);
+        assert!(client.take_relay_request().is_none());
+    }
+
+    #[test]
+    fn a_late_claim_cannot_interrupt_recovered_work() {
+        let (mut list, _) = example();
+        let mut client = crate::fixtures::model();
+        let lapse = Uuid::from_u128(42);
+        list.relays[0].login_needed_notice = Some(lapse);
+        client.observe_relay_recovery(&list.relays);
+        let claims = client.take_login_claims();
+        assert_eq!(claims.len(), 1);
+        client.observe_relay_recovery(&list.relays);
+        assert!(client.take_login_claims().is_empty());
+        list.relays[0].state = RelayState::LoggedIn;
+        list.relays[0].login_needed_notice = None;
+        client.observe_relay_recovery(&list.relays);
+        assert!(!client.accept_login_claim(&claims[0].0, lapse, true));
     }
 
     #[test]

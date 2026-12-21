@@ -1861,3 +1861,28 @@ pub(crate) mod update {
         window.sync_notices();
     }
 }
+
+pub(crate) fn lapsed_relay(
+    window: &Window,
+    lapse: Option<uuid::Uuid>,
+) -> shaman_protocol::RelayListing {
+    use shaman_protocol::{Relay, RelayListing, RelayState};
+    RelayListing {
+        instance: window
+            .model
+            .connection()
+            .identity()
+            .map_or(uuid::Uuid::nil(), |i| i.instance_id),
+        revision: 1,
+        relays: vec![Relay {
+            address: "https://relay.example".into(),
+            state: RelayState::LoginNeeded,
+            login_needed_notice: lapse,
+            login: None,
+            account: None,
+            serve_through: false,
+            pinned_in: None,
+            unreachable: None,
+        }],
+    }
+}

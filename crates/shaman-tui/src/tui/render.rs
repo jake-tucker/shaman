@@ -7735,7 +7735,7 @@ fn sidebar_unreachable_lines(
     )];
     if remote.login_needed {
         lines.push(sidebar_plain_line(
-            &format!("  {}", unreachable_reason::LOG_IN_TO_TRY_AGAIN),
+            &format!("  {}", unreachable_reason::LOGIN_TO_RECONNECT),
             width,
             style,
             theme.text.subdued,

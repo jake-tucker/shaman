@@ -75,6 +75,7 @@ pub struct OwnRequestContext<'a, A> {
     answers: &'a UnboundedSender<A>,
     access_answers: &'a UnboundedSender<A>,
     server_run: Option<uuid::Uuid>,
+    claimant: uuid::Uuid,
 }
 
 impl<'a, A> OwnRequestContext<'a, A> {
@@ -85,6 +86,7 @@ impl<'a, A> OwnRequestContext<'a, A> {
         answers: &'a UnboundedSender<A>,
         access_answers: &'a UnboundedSender<A>,
         server_run: Option<uuid::Uuid>,
+        claimant: uuid::Uuid,
     ) -> Self {
         Self {
             managed,
@@ -93,12 +95,32 @@ impl<'a, A> OwnRequestContext<'a, A> {
             answers,
             access_answers,
             server_run,
+            claimant,
         }
     }
 
     /// How what a Remote refuses of the request is said, whenever it answers.
     pub fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    /// Retry a lost claim reply as this same client, on this attachment only.
+    pub fn claim_login_notice(
+        &self,
+        address: String,
+        lapse: uuid::Uuid,
+        answer: fn(String, uuid::Uuid, bool) -> A,
+    ) where
+        A: Send + 'static,
+    {
+        crate::access::spawn_relay_notice_claim(
+            self.access_commands(),
+            address,
+            lapse,
+            self.claimant,
+            self.access_answers(),
+            answer,
+        );
     }
 
     /// Commands cannot cross to a newer run while the lifecycle stream catches up.

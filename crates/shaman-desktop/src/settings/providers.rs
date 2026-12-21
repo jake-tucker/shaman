@@ -750,6 +750,12 @@ impl Window {
     /// again, and what the ACP Registry browser and the manual form asked is theirs to take.
     pub(crate) fn take_own(&mut self, tx: &mut Tx, answer: OwnAnswer) -> Vec<Ask> {
         let answer = match answer {
+            OwnAnswer::LoginClaim(address, lapse, claimed) => {
+                if self.model.accept_login_claim(&address, lapse, claimed) {
+                    self.raise_login_notice(address, lapse);
+                }
+                return Vec::new();
+            }
             OwnAnswer::Providers(answer) => answer,
             OwnAnswer::Peers(answer) => {
                 self.take_peers_answer(answer, tx);

@@ -690,7 +690,7 @@ impl Window {
             }
             SemanticCommandId::ComposerPasteExpand => self.expand_paste_command(),
             SemanticCommandId::RemoteRetry => {
-                self.retry_unreachable_outlook();
+                self.retry_unreachable_outlook(tx);
                 true
             }
             SemanticCommandId::ConnectOpen => {
