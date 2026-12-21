@@ -11,21 +11,15 @@
 use std::cell::Cell;
 
 use crate::{
-    protocol::{
-        HeldOffer, ListenerState, MadeOffer, OfferHeldUp, PairBackOffers, RedemptionFailure,
-        Remote, SessionTimestamp,
-    },
+    protocol::{HeldOffer, ListenerState, MadeOffer, PairBackOffers, Remote, SessionTimestamp},
     relay_said::RelayWithheld,
-    shown_text::{short_fingerprint, shown},
+    shown_text::short_fingerprint,
 };
 
 use super::{
     relay_overlay::{ListNote, RelayOutcome},
     serve_overlay::{NO_RELAY, NO_WAY, NO_WAY_UNTIL_LISTENING, ServeWays, WayAction},
 };
-
-/// How long a name is in anything said here.
-const MOST_OF_A_NAME: usize = 40;
 
 /// What a reader can do where this machine cannot be offered yet. Each opens
 /// the machine a little, so each stays a choice made on its own, and said first.
@@ -426,17 +420,8 @@ impl Accepting {
     }
 }
 
-/// `name` as a machine's name is said here.
-pub(super) fn said_name(name: &str) -> String {
-    let name = shown(name, MOST_OF_A_NAME);
-    if name.is_empty() {
-        "that machine".to_owned()
-    } else {
-        name
-    }
-}
-
 use shaman_client_model::access::offer_age as since;
+pub(super) use shaman_client_model::access::said_name;
 /// The row of an offer this Server holds: which machine it is, told apart from
 /// any other using its name, and how long it has stood.
 pub(super) fn held_row(offer: &HeldOffer, now: SessionTimestamp) -> String {
@@ -446,112 +431,4 @@ pub(super) fn held_row(offer: &HeldOffer, now: SessionTimestamp) -> String {
         short_fingerprint(&offer.fingerprint),
         since(offer.made_at, now),
     )
-}
-
-/// Why a redemption failed, in this machine's own words: `peer` is the one name
-/// in them that came from elsewhere, and that as can be shown.
-fn failure_said(why: RedemptionFailure, peer: &str) -> Option<String> {
-    Some(match why {
-        RedemptionFailure::NotReached => format!("no way {peer} offers answered"),
-        RedemptionFailure::RelayLoginNeeded => {
-            format!("{peer} offers only a relay this machine is not logged in at; see /relay")
-        }
-        RedemptionFailure::RelayAccountsDiffer => {
-            format!("a relay {peer} offers holds the two machines under different accounts")
-        }
-        RedemptionFailure::RelayFull => {
-            format!("a relay {peer} offers carries no more for this account just now")
-        }
-        RedemptionFailure::WrongKey => return None,
-        RedemptionFailure::NameTaken => {
-            "a remote goes by that name now; press Enter to give it another".to_owned()
-        }
-        RedemptionFailure::Malformed => format!("{peer} sent nothing this machine could read"),
-        RedemptionFailure::TooManyWays => {
-            format!("{peer} offered more ways than this machine tries")
-        }
-        RedemptionFailure::TimedOut | RedemptionFailure::OutcomeUnknown => return None,
-        RedemptionFailure::Refused => format!("{peer} refused it"),
-    })
-}
-
-/// What is said of an offer this Server holds, its row selected.
-pub(super) fn held_detail(offer: &HeldOffer) -> Vec<String> {
-    let peer = said_name(&offer.peer);
-    let Some(answer) = &offer.answer else {
-        return vec![format!(
-            "Accepting lets this machine reach {peer} as a remote. It gives {peer} nothing here \
-             it does not already have"
-        )];
-    };
-    if answer.redeeming {
-        return vec![format!(
-            "Pairing as {}. The name is locked.",
-            said_name(&answer.name)
-        )];
-    }
-    let paused = || {
-        let reason = answer
-            .pause_reason()
-            .expect("paused offer has recovery guidance");
-        vec![format!(
-            "Paused. {reason} Cancel acceptance to end this offer. Original access stays."
-        )]
-    };
-    let waiting = format!(
-        "Accepted as {}. Waiting on {peer}: it pairs once someone on that machine opens /connect \
-         or looks at this one",
-        said_name(&answer.name)
-    );
-    let Some(why) = &answer.held_up else {
-        return vec![waiting];
-    };
-    let detail = match why {
-        OfferHeldUp::TermsChanged => return paused(),
-        OfferHeldUp::ServingOff => format!("{peer} is not serving, so it has no way to offer yet"),
-        OfferHeldUp::NoWay => format!("{peer} serves, and has no way to offer yet"),
-        OfferHeldUp::RedemptionFailed { why } => {
-            let Some(message) = failure_said(*why, &peer) else {
-                return paused();
-            };
-            format!("The last try failed, and is tried again by itself: {message}")
-        }
-        OfferHeldUp::NotRedeemed => "The last try failed; it is tried again by itself".to_owned(),
-        OfferHeldUp::CannotAssemble { reason } => {
-            format!("Could not assemble an invite for this offer: {reason}")
-        }
-    };
-    vec![waiting, detail]
-}
-
-/// What is said of an offer this Server made, the Remote's row selected.
-pub(super) fn made_detail(offer: &MadeOffer, now: SessionTimestamp) -> Vec<String> {
-    let remote = said_name(&offer.remote);
-    let made = since(offer.made_at, now);
-    if offer.withdrawn {
-        return vec![format!(
-            "Offer withdrawn, so nothing is issued for it. {remote} hears when this machine next \
-             connects there"
-        )];
-    }
-    let standing =
-        format!("Offered {made} to let {remote} reach this machine; it stands until answered");
-    let held_up = offer.held_up.as_ref().map(|why| match why {
-        OfferHeldUp::TermsChanged => "Review a fresh ordinary invite.".to_owned(),
-        OfferHeldUp::ServingOff => format!(
-            "{remote} accepted. This machine is not serving, so nothing is issued; issuing an \
-             invite from /serve turns it on, and it then pairs by itself"
-        ),
-        OfferHeldUp::NoWay => format!(
-            "{remote} accepted. This machine has no way to offer, so nothing is issued; once \
-             /serve has one, it pairs by itself"
-        ),
-        OfferHeldUp::RedemptionFailed { .. } | OfferHeldUp::NotRedeemed => {
-            format!("{remote} accepted, and could not redeem what this machine offered; it is tried again by itself")
-        }
-        OfferHeldUp::CannotAssemble { reason } => {
-            format!("{remote} accepted, and this machine could not assemble an invite: {reason}")
-        }
-    });
-    std::iter::once(standing).chain(held_up).collect()
 }

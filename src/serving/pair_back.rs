@@ -1132,7 +1132,13 @@ impl PairBack {
             Err(error) => {
                 if !error.said_by_the_other && error.code == SessionErrorCode::PairBackNotOfferable
                 {
-                    self.note_held_up(redeemer, id, OfferHeldUp::TermsChanged);
+                    self.note_held_up(
+                        redeemer,
+                        id,
+                        error
+                            .reverse_terms
+                            .map_or(OfferHeldUp::TermsChanged, |r| *r),
+                    );
                     return Settled::Done;
                 }
                 tracing::warn!("could not issue an Invite for an offer: {}", error.message);
@@ -1158,7 +1164,10 @@ impl PairBack {
                 Self::finish_delivery(redeemer, pin, id);
                 Settled::Done
             }
-            Ok(Spoken::Refused) => Settled::Done,
+            Ok(
+                Spoken::Refused
+                | Spoken::Answered(OfferAnswer::WrongKey | OfferAnswer::NotAccepted),
+            ) => Settled::Done,
             Ok(_) | Err(_) => {
                 self.came_to_nothing(id);
                 self.note_held_up(redeemer, id, OfferHeldUp::NotRedeemed);
@@ -1204,7 +1213,16 @@ impl PairBack {
                 if grant != crate::protocol::pair_back_terms(false)
                     && (!made_offer.reviewed || grant != crate::protocol::pair_back_terms(true))
                 {
-                    return Err(invalid());
+                    let mut error = invalid();
+                    let network_read = made_offer.reviewed
+                        && grant
+                            .capabilities()
+                            .contains(&crate::protocol::PeerCapability::NetworkRead);
+                    error.reverse_terms = Some(Box::new(OfferHeldUp::changed_terms(
+                        &crate::protocol::pair_back_terms(network_read).into(),
+                        terms,
+                    )));
+                    return Err(error);
                 }
                 grant
             }
@@ -1445,15 +1463,7 @@ impl PairBack {
                 let (pin, offer) = self
                     .held_offer(|_, offer| offer.id == id)
                     .ok_or_else(offer_not_found)?;
-                if !matches!(
-                    offer.standing,
-                    Standing::Paused {
-                        reason: OfferHeldUp::RedemptionFailed {
-                            why: RedemptionFailure::OutcomeUnknown | RedemptionFailure::TimedOut
-                        },
-                        ..
-                    }
-                ) {
+                if !matches!(&offer.standing, Standing::Paused{reason,..} if reason.uncertain()) {
                     return Err(stale());
                 }
                 if !redeemer.holds_remote_of(pin) {
@@ -1463,8 +1473,14 @@ impl PairBack {
                     ));
                 }
                 return self
-                    .change_held(redeemer, id, |slot| *slot = None)?
-                    .ok_or_else(stale);
+                    .change_held(redeemer, id, |slot| {
+                        if slot.as_ref() != Some(&offer) {
+                            return Err(stale());
+                        }
+                        *slot = None;
+                        Ok(())
+                    })?
+                    .ok_or_else(stale)?;
             }
             AnswerOfferRequest::Decline | AnswerOfferRequest::Cancel { .. } => {
                 return self
@@ -1654,7 +1670,7 @@ impl PairBack {
             Err(err) => {
                 let (answer, failure) = err.as_offer_failure();
                 if failure == RedemptionFailure::WrongKey {
-                    let paused = self.change_held(redeemer, id, |slot| {
+                    let paused = self.settle_held_with(redeemer, id, |slot| {
                         let Some(offer) = slot else { return false };
                         let Standing::Accepted { name, .. } = &offer.standing else {
                             return false;
@@ -1665,7 +1681,7 @@ impl PairBack {
                         };
                         true
                     });
-                    if !matches!(paused, Ok(Some(true))) {
+                    if !paused {
                         return OfferAnswer::Failed;
                     }
                 }
@@ -1751,7 +1767,9 @@ impl PairBack {
                     id,
                     Some(&Standing::Paused {
                         name,
-                        reason: OfferHeldUp::TermsChanged,
+                        reason: error
+                            .reverse_terms
+                            .map_or(OfferHeldUp::TermsChanged, |r| *r),
                     }),
                 );
                 return OfferAnswer::NotFormed;
@@ -1788,8 +1806,20 @@ impl PairBack {
             (Some(_), None) => {}
             (None, _) => *offer = None,
         };
-        match self.change_held(redeemer, id, settle) {
-            Ok(stood) => stood.is_some(),
+        self.settle_held_with(redeemer, id, |slot| {
+            settle(slot);
+            true
+        })
+    }
+
+    fn settle_held_with(
+        &self,
+        redeemer: &Redeemer,
+        id: Uuid,
+        settle: impl Fn(&mut Option<StoredHeldOffer>) -> bool,
+    ) -> bool {
+        match self.change_held(redeemer, id, &settle) {
+            Ok(stood) => stood.unwrap_or(false),
             Err(failure) => {
                 tracing::warn!(
                     "could not store how a redemption ended: {}",
@@ -1801,8 +1831,7 @@ impl PairBack {
                     .write()
                     .iter_mut()
                     .find(|peer| peer.offer.as_ref().is_some_and(|offer| offer.id == id))
-                    .map(|peer| settle(&mut peer.offer))
-                    .is_some();
+                    .is_some_and(|peer| settle(&mut peer.offer));
                 self.offers_changed(redeemer);
                 stood
             }
@@ -3317,6 +3346,30 @@ mod tests {
             .unwrap_err();
         assert!(error.message.contains("No completed pairing"));
         assert!(!restarted.pair_back.told_offer(pin_a).unwrap().accepted);
+        let paused = restarted
+            .pair_back
+            .held_offer(|_, o| o.id == offer_id)
+            .unwrap()
+            .1
+            .standing;
+        offered_to(&restarted, pin_a);
+        restarted
+            .pair_back
+            .settle_held(restarted.redeemer(), offer_id, Some(&Standing::Waiting));
+        assert!(
+            restarted
+                .answer_offer(offer_id, AnswerOfferRequest::Check)
+                .is_err()
+        );
+        assert!(restarted.pair_back.told_offer(pin_a).is_some());
+        restarted
+            .pair_back
+            .settle_held(restarted.redeemer(), offer_id, Some(&paused));
+        restarted
+            .answer_offer(offer_id, AnswerOfferRequest::Check)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(restarted.pair_back.told_offer(pin_a).is_none());
+        assert!(restarted.redeemer().holds_remote_of(pin_a));
         assert_eq!(peer_a.commits(), 1);
         restarted.shutdown().await;
     }
@@ -4292,6 +4345,60 @@ mod tests {
         assert_eq!(expired.code, SessionErrorCode::InviteExpired);
 
         a_expiring.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pair_back_meet_stops_before_issuing_when_reviewed_terms_changed() {
+        let data = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let a = server(&data).offering_loopback(true);
+        let b = server(&other).offering_loopback(true);
+        serving(&a).await;
+        let way = serving(&b).await;
+        let invite = b
+            .issue_invite(IssueInviteRequest::offering(vec![way]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        let mut request = redeeming(&invite);
+        request.pair_back = true;
+        a.redeemer()
+            .redeem_invite(request)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let id = a.offers().borrow().made[0].id;
+        a.redeemer()
+            .probe_remote("a")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let client = a.redeemer().client_of("a").unwrap();
+        let remote = a
+            .redeemer()
+            .stored_remote("a")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let pin = remote.server_pin;
+        let told = LastHeard {
+            remote,
+            client: Arc::downgrade(&client),
+            offer: Some(ToldOffer { id, accepted: true }),
+        };
+        a.redeemer()
+            .change_remotes(|r| {
+                r[0].offer.as_mut().unwrap().grant =
+                    Some(crate::protocol::PeerGrantPreset::Full.grant().into());
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(matches!(
+            a.pair_back
+                .meet(a.redeemer(), pin, &told, &client, id)
+                .await,
+            Settled::Done
+        ));
+        assert_eq!(a.pair_back.held_up(id), Some(OfferHeldUp::BothTermsChanged));
+        assert!(a.list_peers().is_empty());
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     #[tokio::test]

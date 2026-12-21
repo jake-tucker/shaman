@@ -334,6 +334,7 @@ fn assert_holds_no_token(log: &[u8], token: &str) {
 /// accepted the offer it is told of, and keeps every word said of it.
 #[derive(Clone)]
 struct AcceptingStandIn {
+    reply: &'static str,
     id: uuid::Uuid,
     words: Arc<Mutex<Vec<String>>>,
     protocol_version: u32,
@@ -363,7 +364,50 @@ async fn stand_in_hears(
     body: String,
 ) -> Json<&'static str> {
     stand_in.words.lock().unwrap().push(body);
-    Json("formed")
+    Json(stand_in.reply)
+}
+
+#[tokio::test]
+async fn meet_stops_after_wrong_key_or_not_accepted() {
+    for reply in ["wrong_key", "not_accepted"] {
+        let (workstation, laptop) = serving_directly(reply).await;
+        let route = ObservedTcpProxy::start(workstation.serving_address()).await;
+        let invite = workstation.invite(vec![Way::Direct(route.address)]).await;
+        laptop
+            .redeem_offering(invite)
+            .await
+            .expect("pair, offering to pair back");
+        let stand_in = AcceptingStandIn {
+            reply,
+            id: laptop.made_offer().await.id,
+            words: Arc::default(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let at = standing_in(
+            &workstation.identity(),
+            Router::new()
+                .route("/health", get(stand_in_health))
+                .route("/v1/pairing/updates", get(stand_in_tells))
+                .route("/v1/pairing/offer", post(stand_in_hears))
+                .with_state(stand_in.clone()),
+        )
+        .await;
+        route.retarget(at);
+        laptop.looks_at_remote().await;
+
+        timeout(PROGRESS_DEADLINE, async {
+            while stand_in.words.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(125)).await;
+        assert_eq!(stand_in.words.lock().unwrap().len(), 1);
+        assert!(laptop.made_offer().await.held_up.is_none());
+        workstation.shutdown().await;
+        laptop.shutdown().await;
+    }
 }
 
 /// However a real pair go through it, and whatever a token is issued for it, no
@@ -390,6 +434,7 @@ async fn no_invite_or_token_of_an_offer_reaches_a_log() {
         .await
         .expect("pair, offering to pair back");
     let stand_in = AcceptingStandIn {
+        reply: "formed",
         id: laptop.made_offer().await.id,
         words: Arc::default(),
         protocol_version: PROTOCOL_VERSION,
@@ -840,7 +885,14 @@ async fn a_different_grant_pauses_before_commit() {
                 .unwrap(),
             "not_formed"
         );
-        assert_eq!(held_up(&workstation).await, Some(OfferHeldUp::TermsChanged));
+        assert_eq!(
+            held_up(&workstation).await,
+            Some(if channel == "different-grant" {
+                OfferHeldUp::CapabilitiesChanged
+            } else {
+                OfferHeldUp::CeilingChanged
+            })
+        );
         assert_eq!(laptop.peer_count().await, 0);
         assert_eq!(workstation.peer_count().await, 1);
         workstation.shutdown().await;
@@ -1259,6 +1311,35 @@ fn peers_cannot_be_stored(server: &TestServer) -> impl FnOnce() {
         std::fs::remove_dir(&records).expect("take the directory away");
         std::fs::rename(&aside, &records).expect("put the records back");
     }
+}
+
+#[tokio::test]
+async fn wrong_key_pauses_in_memory_even_when_peers_cannot_be_stored() {
+    let (workstation, laptop) = offered_directly("wrong-key-storage").await;
+    workstation.accept_offer().await;
+    let id = workstation.held_offer().await.id;
+    let restore = peers_cannot_be_stored(&workstation);
+    let wrong = invite_offering(&workstation.identity(), vec![workstation.way()]);
+    assert_eq!(
+        saying(&laptop, &workstation, wrong, id)
+            .await
+            .await
+            .unwrap(),
+        "wrong_key"
+    );
+    restore();
+    assert!(workstation.held_offer().await.is_paused());
+    let fresh = reverse_invite(&laptop, laptop.serving_address()).await;
+    assert_eq!(
+        saying(&laptop, &workstation, fresh, id)
+            .await
+            .await
+            .unwrap(),
+        "not_accepted"
+    );
+    assert_eq!(laptop.peer_count().await, 0);
+    workstation.shutdown().await;
+    laptop.shutdown().await;
 }
 
 /// A failed redemption whose standing cannot be stored leaves the offer accepted

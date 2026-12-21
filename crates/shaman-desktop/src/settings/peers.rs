@@ -360,7 +360,7 @@ impl Window {
             view.opened_here.push(pin.to_owned());
             return;
         }
-        view.withdrawing = None;
+        view.withdrawing.take_if(|(_, p)| p == pin);
         view.opened_here.retain(|opened| opened != pin);
         view.offer
             .take_if(|form| form.offer.fingerprint == pin && !form.busy);
@@ -1172,9 +1172,18 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
                 .peer
                 .map_or_else(|| machine.name(), |peer| peer.name.as_str());
             body = body.child(title("to-here", format!("Inbound · {name} → {here}")));
-            if let Some(offer) = inbound {
-                body = body.child(pending("pending-inbound", offer));
-                if let Some(made) = machine.made_offer().filter(|o| !o.withdrawn) {
+            if let (Some(offer), Some(made)) = (inbound, machine.made_offer()) {
+                let detail =
+                    shaman_client_model::access::made_detail(made, window.session_clock.now())
+                        .join(". ");
+                body = body.child(
+                    text(format!("{}. {detail}", offer.summary()))
+                        .key(key("pending-inbound"))
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .wrap(),
+                );
+                if !made.withdrawn {
                     body = body.child(offers::withdraw(window, pin, made, kit));
                 }
             }

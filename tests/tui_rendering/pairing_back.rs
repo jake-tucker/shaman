@@ -472,7 +472,7 @@ fn an_offer_held_stands_in_connect_until_answered_and_accepting_names_the_remote
     assert!(
         shown.contains(
             "Accepted as lapto2. Waiting on laptop: it pairs once someone on that machine opens \
-             /connect or looks at this one"
+             remote management or /connect or looks at this one"
         ),
         "{shown}"
     );

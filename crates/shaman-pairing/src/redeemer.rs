@@ -4510,14 +4510,16 @@ impl Redeemer {
             made_offer.reviewed = false;
         }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
-        if expected
-            .as_ref()
-            .is_some_and(|terms| terms != &enrolled.grant)
-        {
-            return Err(PairingFailure::new(
+        if let Some(terms) = expected.as_ref().filter(|terms| *terms != &enrolled.grant) {
+            let mut failure = PairingFailure::new(
                 SessionErrorCode::PairBackNotOfferable,
                 "Reverse permissions changed. Review a fresh invite.",
-            ));
+            );
+            failure.reverse_terms = Some(Box::new(shaman_protocol::OfferHeldUp::changed_terms(
+                terms,
+                &enrolled.grant,
+            )));
+            return Err(failure);
         }
         if let Some(review) = &review {
             let terms = &review.verified.terms;
@@ -8046,6 +8048,7 @@ fn remote_unreached_failure(failures: &AttemptFailures) -> PairingFailure {
                     unreachable: refusal.unreachable,
                     said_by_the_other: false,
                     identity_problem: None,
+                    reverse_terms: None,
                 }
             } else {
                 PairingFailure::new(

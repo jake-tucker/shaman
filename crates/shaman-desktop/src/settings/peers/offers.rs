@@ -59,10 +59,22 @@ impl PeersView {
 }
 impl Window {
     pub(crate) fn offer_withdrawn(&mut self, id: Uuid, error: Option<String>, tx: &mut Tx) {
-        let view = &mut self.settings.peers;
-        if let Some((_, pin)) = view.withdrawal_pending.take_if(|(sent, _)| *sent == id) {
-            tx.focus_when_shown(super::part_key(&pin, "manage"), true);
-            view.offer_message = Some((pin,error.unwrap_or_else(|| "Offer withdrawn. The other machine may learn later. Completed access stays until removed.".into())));
+        if let Some((_, pin)) = self
+            .settings
+            .peers
+            .withdrawal_pending
+            .take_if(|(sent, _)| *sent == id)
+        {
+            if self.settings.is_open()
+                && self.settings.group == shaman_protocol::settings::SettingGroup::RemoteAccess
+                && self.settings.peers.managing.contains(&pin)
+            {
+                tx.focus_when_shown(super::part_key(&pin, "manage"), true);
+            }
+            self.settings.peers.offer_message = Some((
+                pin,
+                error.unwrap_or_else(|| shaman_client_model::access::WITHDRAWN.into()),
+            ));
         }
     }
     fn close_offer(&mut self, removed: bool, message: Option<String>, tx: &mut Tx) {
@@ -85,6 +97,11 @@ impl Window {
         }
     }
     pub(crate) fn follow_offer(&mut self, tx: &mut Tx) {
+        let made = &self.model.access_reading().offers.made;
+        self.settings
+            .peers
+            .withdrawing
+            .take_if(|(id, _)| !made.iter().any(|o| o.id == *id && !o.withdrawn));
         let Some(f) = self.settings.peers.offer.as_ref().filter(|f| !f.busy) else {
             return;
         };
@@ -115,7 +132,7 @@ impl Window {
         else {
             return;
         };
-        let ending = f.armed;
+        let ending = f.armed || shaman_client_model::access::check_pairing(&f.offer).is_some();
         if let Some(error) = error {
             let current = self
                 .model
@@ -151,6 +168,7 @@ impl Window {
                 return;
             }
             let pin = o.fingerprint.clone();
+            view.withdrawing = None;
             view.offer_message = None;
             view.offer = Some(Review::new(o));
             view.manage(pin);
@@ -187,6 +205,7 @@ impl Window {
                 return;
             }
             Id::ConnectDeclineOffer if !form.armed => {
+                view.withdrawing = None;
                 form.armed = true;
                 tx.focus_when_shown("settings-peer-offer-disarm", true);
                 tx.scroll_into_view_in(
@@ -196,7 +215,7 @@ impl Window {
                 return;
             }
             Id::ConnectDeclineOffer => decline_offer(o),
-            Id::ConnectCheckConnectivity if !form.armed => {
+            Id::ConnectCheckOffer if !form.armed => {
                 let Some(check) = shaman_client_model::access::check_pairing(o) else {
                     return;
                 };
@@ -223,6 +242,36 @@ impl Window {
         form.busy = true;
         self.reply(vec![Ask::Own(OwnRequest::AnswerOffer(id, answer))]);
     }
+    fn withdraw_action(&mut self, id: Uuid, pin: &str, action: Id, armed: bool, tx: &mut Tx) {
+        let flow = self.model.access_reading();
+        if !flow.ready || !flow.offers.made.iter().any(|o| o.id == id && !o.withdrawn) {
+            return;
+        }
+        let view = &mut self.settings.peers;
+        match action {
+            Id::ConnectReviewBack => {
+                view.disarm_offer(tx);
+            }
+            Id::ConnectWithdrawOffer if !armed => {
+                if let Some(f) = view.offer.as_mut() {
+                    f.armed = false;
+                }
+                view.withdrawing = Some((id, pin.to_owned()));
+                tx.focus_when_shown(super::part_key(pin, "withdraw-cancel"), true);
+            }
+            Id::ConnectWithdrawOffer
+                if view
+                    .withdrawing
+                    .as_ref()
+                    .is_some_and(|(target, _)| *target == id)
+                    && view.withdrawal_pending.is_none() =>
+            {
+                view.withdrawal_pending = view.withdrawing.take();
+                self.reply(vec![Ask::Own(OwnRequest::WithdrawOffer(id))]);
+            }
+            _ => {}
+        }
+    }
 }
 pub(super) fn withdraw(w: &Window, pin: &str, o: &shaman_protocol::MadeOffer, kit: &Kit) -> El {
     let id = o.id;
@@ -238,31 +287,7 @@ pub(super) fn withdraw(w: &Window, pin: &str, o: &shaman_protocol::MadeOffer, ki
             Button::new(label.to_owned())
                 .disabled(!w.model.access_reading().ready || view.withdrawal_pending.is_some())
                 .on_press(move |w: &mut Window, tx: &mut Tx| {
-                    let flow = w.model.access_reading();
-                    if !flow.ready || !flow.offers.made.iter().any(|o| o.id == id && !o.withdrawn) {
-                        return;
-                    }
-                    let view = &mut w.settings.peers;
-                    match action {
-                        Id::ConnectReviewBack => {
-                            view.disarm_offer(tx);
-                        }
-                        Id::ConnectWithdrawOffer if !armed => {
-                            view.withdrawing = Some((id, pin.clone()));
-                            tx.focus_when_shown(super::part_key(&pin, "withdraw-cancel"), true);
-                        }
-                        Id::ConnectWithdrawOffer
-                            if view
-                                .withdrawing
-                                .as_ref()
-                                .is_some_and(|(target, _)| *target == id)
-                                && view.withdrawal_pending.is_none() =>
-                        {
-                            view.withdrawal_pending = view.withdrawing.take();
-                            w.reply(vec![Ask::Own(OwnRequest::WithdrawOffer(id))]);
-                        }
-                        _ => {}
-                    }
+                    w.withdraw_action(id, &pin, action, armed, tx);
                 })
                 .build(kit)
                 .key(key)
@@ -276,7 +301,8 @@ pub(super) fn withdraw(w: &Window, pin: &str, o: &shaman_protocol::MadeOffer, ki
         .key(super::part_key(pin, "withdraw-review"))
         .gap(6.)
         .child(
-            text(shaman_client_model::access::WITHDRAW_EFFECTS)
+            text(shaman_client_model::access::withdraw_effects(&o.remote))
+                .key(super::part_key(pin, "withdraw-effects"))
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
@@ -317,18 +343,11 @@ pub(super) fn view(w: &Window, o: &HeldOffer, kit: &Kit) -> El {
             "Offered {}",
             shaman_client_model::access::offer_age(o.made_at, w.session_clock.now())
         )));
-    if let Some(a) = &o.answer {
-        body = body.child(line(format!(
-            "Local name: {}. {}",
-            a.name,
-            if a.redeeming {
-                "Pairing now. The name is locked."
-            } else if o.is_paused() {
-                "Pairing paused."
-            } else {
-                "Waiting for the other machine. No access yet."
-            }
-        )));
+    if o.answer.is_some() {
+        body = body.child(
+            line(shaman_client_model::access::held_detail(o).join(". "))
+                .key(super::part_key(&o.fingerprint, "offer-detail")),
+        );
     }
     let Some(form) = form else {
         return body.child(button(
@@ -428,7 +447,7 @@ pub(super) fn view(w: &Window, o: &HeldOffer, kit: &Kit) -> El {
         body = body.child(button(
             "Check pairing",
             "settings-peer-offer-check".into(),
-            Id::ConnectCheckConnectivity,
+            Id::ConnectCheckOffer,
         ));
     }
     let label = match (o.answer.is_some(), form.armed) {
@@ -461,6 +480,8 @@ pub(crate) enum Pose {
     Waiting,
     Redeeming,
     Paused,
+    Check,
+    Withdraw,
     Decline,
     Cancel,
     Error,
@@ -470,6 +491,40 @@ pub(crate) enum Pose {
 impl Window {
     pub(crate) fn pose_offer(&mut self, pose: Pose) {
         use shaman_protocol::{OfferAcceptance, OfferHeldUp, PairBackOffers};
+        if matches!(pose, Pose::Withdraw) {
+            let pin = "a12bc123".repeat(8);
+            let id = Uuid::from_u128(56);
+            crate::fixtures::peers(self, vec![]);
+            crate::fixtures::remotes(
+                self,
+                vec![crate::fixtures::remote(
+                    "studio",
+                    &pin,
+                    shaman_protocol::RemoteStatus::Unavailable,
+                )],
+            );
+            let made = shaman_protocol::MadeOffer {
+                id,
+                remote: "studio".into(),
+                made_at: self.session_clock.now(),
+                withdrawn: false,
+                held_up: None,
+                grant: None,
+                network_sharing: None,
+            };
+            let _ = self.apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
+                event: Box::new(shaman_client_model::events::ManagedEvent::PairBack(
+                    PairBackOffers {
+                        made: vec![made],
+                        ..Default::default()
+                    },
+                )),
+                moment: std::time::Instant::now(),
+            });
+            self.settings.peers.manage(pin.clone());
+            self.settings.peers.withdrawing = Some((id, pin));
+            return;
+        }
         let peer = &self.model.peers()[0];
         let o = HeldOffer {
             id: Uuid::from_u128(55),
@@ -480,13 +535,19 @@ impl Window {
             notice: matches!(pose, Pose::Notice),
             answer: matches!(
                 pose,
-                Pose::Waiting | Pose::Redeeming | Pose::Paused | Pose::Cancel
+                Pose::Waiting | Pose::Redeeming | Pose::Paused | Pose::Check | Pose::Cancel
             )
             .then(|| OfferAcceptance {
                 name: "studio".into(),
                 network_sharing: Some(true),
                 redeeming: matches!(pose, Pose::Redeeming),
-                held_up: matches!(pose, Pose::Paused).then_some(OfferHeldUp::TermsChanged),
+                held_up: match pose {
+                    Pose::Paused => Some(OfferHeldUp::TermsChanged),
+                    Pose::Check => Some(OfferHeldUp::RedemptionFailed {
+                        why: shaman_protocol::RedemptionFailure::OutcomeUnknown,
+                    }),
+                    _ => None,
+                },
             }),
             proposed_network_read: Some(true),
             peer_network_sharing: Some(true),

@@ -1103,13 +1103,12 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Picker, KeyCode::Char('v'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectToggleRemoteDetails),
         ),
-        (
-            ConnectInputMode::Picker | ConnectInputMode::PickerOnOffer,
-            KeyCode::Char('c'),
-            KeyModifiers::NONE,
-        ) => Some(CommandId::InvokeSemantic(
-            SemanticCommandId::ConnectCheckConnectivity,
-        )),
+        (ConnectInputMode::PickerOnOffer, KeyCode::Char('c'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectCheckOffer),
+        ),
+        (ConnectInputMode::Picker, KeyCode::Char('c'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectCheckConnectivity),
+        ),
         (
             ConnectInputMode::Picker | ConnectInputMode::Ways | ConnectInputMode::PairBack,
             KeyCode::Char('y'),

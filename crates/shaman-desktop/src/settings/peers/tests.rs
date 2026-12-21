@@ -1243,6 +1243,10 @@ fn uncertain_pairing_can_be_checked_without_accepting_again() {
             a,
             Ask::Own(OwnRequest::AnswerOffer(_, AnswerOfferRequest::Check))
         )));
+        land(&mut rt, server(ManagedEvent::PairBack(Default::default())));
+        hand_own(&mut rt, OwnAnswer::OfferAnswered(uuid::Uuid::nil(), None));
+        settled(&mut rt);
+        assert!(element(&rt, &part_key(&peer.fingerprint, "manage")).focused);
     }
 }
 
@@ -1429,7 +1433,7 @@ fn manage_shows_a_made_offer_without_peer_controls() {
             grant: None,
             network_sharing: None,
         });
-        land(&mut rt, server(ManagedEvent::PairBack(offers)));
+        land(&mut rt, server(ManagedEvent::PairBack(offers.clone())));
         settled(&mut rt);
         let _ = asked(&mut replies);
         open_machine(&mut rt, &pin);
@@ -1438,21 +1442,39 @@ fn manage_shows_a_made_offer_without_peer_controls() {
         assert_eq!(text_of(&rt, &key("to-here")), "Inbound · studio → Desk");
         assert_eq!(
             text_of(&rt, &key("pending-inbound")),
-            "Offer sent · no access. Withdraw in Manage."
+            "Offer sent · no access. Offered just now to let studio reach this machine; it stands until answered"
         );
         assert!(find(&rt, &key("edit")).is_none());
         assert!(find(&rt, &key("remove")).is_none());
         assert!(asked(&mut replies).is_empty());
         click(&mut rt, &key("withdraw"), "Withdraw offer");
+        assert_eq!(
+            text_of(&rt, &key("withdraw-effects")),
+            shaman_client_model::access::withdraw_effects("studio")
+        );
         assert!(element(&rt, &key("withdraw-cancel")).focused);
         click(&mut rt, &key("withdraw-cancel"), "Cancel");
         assert!(asked(&mut replies).is_empty());
+        click(&mut rt, &key("withdraw"), "Withdraw offer");
+        offers.made[0].withdrawn = true;
+        land(&mut rt, server(ManagedEvent::PairBack(offers.clone())));
+        settled(&mut rt);
+        assert!(rt.state.settings.peers.withdrawing.is_none());
+        assert!(
+            text_of(&rt, &key("pending-inbound"))
+                .contains("studio hears when this machine next connects there")
+        );
+        offers.made[0].withdrawn = false;
+        offers.made[0].held_up = Some(shaman_protocol::OfferHeldUp::ServingOff);
+        land(&mut rt, server(ManagedEvent::PairBack(offers)));
+        settled(&mut rt);
+        assert!(text_of(&rt, &key("pending-inbound")).contains("not serving"));
         click(&mut rt, &key("withdraw"), "Withdraw offer");
         click(&mut rt, &key("withdraw-confirm"), "Confirm withdrawal");
         assert!(
             asked(&mut replies)
                 .iter()
-                .any(|a| matches!(a,Ask::Own(OwnRequest::WithdrawOffer(id)) if id.is_nil()))
+                .any(|a| matches!(a, Ask::Own(OwnRequest::WithdrawOffer(id)) if id.is_nil()))
         );
     }
 }
@@ -2278,11 +2300,27 @@ fn dismissing_the_notice_keeps_an_offer_in_look_into_and_manage() {
 
 #[test]
 fn offer_scenes_show_the_expected_controls() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-peer-offer-withdraw");
+    let key = |part| part_key(&"a12bc123".repeat(8), part);
+    assert_eq!(
+        text_of(&rt, &key("withdraw-effects")),
+        shaman_client_model::access::withdraw_effects("studio")
+    );
+    for (part, label) in [
+        ("withdraw-cancel", "Cancel"),
+        ("withdraw-confirm", "Confirm withdrawal"),
+    ] {
+        let e = element(&rt, &key(part));
+        assert_eq!(e.role, "button");
+        assert_eq!(e.label.as_deref(), Some(label));
+    }
     for (scene, key) in [
         ("notice-strip-offer", "notice-strip-action"),
         ("settings-peer-offer-review", "settings-peer-offer-sharing"),
         ("settings-peer-offer-waiting", "settings-peer-offer-name"),
         ("settings-peer-offer-redeeming", "settings-peer-offer-later"),
+        ("settings-peer-offer-check", "settings-peer-offer-check"),
         ("settings-peer-offer-paused", "settings-peer-offer-later"),
         ("settings-peer-offer-decline", "settings-peer-offer-disarm"),
         ("settings-peer-offer-cancel", "settings-peer-offer-disarm"),

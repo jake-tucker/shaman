@@ -1087,6 +1087,21 @@ async fn a_server_paired_back_may_operate_whatever_the_first_pairing_granted() {
         servers.peer().await.grant.grant(),
         Some(PeerGrantPreset::Full.unreviewed_grant())
     );
+    let mut forward = hostile(&servers.laptop, &servers.workstation).await;
+    let mut reverse = hostile(&servers.workstation, &servers.laptop).await;
+    let autonomous = "POST /v1/brokered-subagents";
+    assert!(!refused_for_any(
+        &forward.ask(asking(autonomous)).await.unwrap()
+    ));
+    refused_for(
+        autonomous,
+        reverse.ask(asking(autonomous)).await.unwrap(),
+        AGENTS,
+    );
+    let operate = "POST /v1/sessions/{session_id}/interrupt";
+    assert!(!refused_for_any(
+        &reverse.ask(asking(operate)).await.unwrap()
+    ));
     servers.shutdown().await;
 }
 
