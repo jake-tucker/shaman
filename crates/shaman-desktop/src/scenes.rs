@@ -1614,7 +1614,11 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.clear_composer_line();
         w.show_draft();
     }),
-    // This machine's Server keeps its identity key in software where hardware could keep it instead.
+    ("notice-strip-relay", |w| {
+        working(w, Platform::current());
+        w.raise_login_notice("https://relay.example".into(), uuid::Uuid::from_u128(42));
+    }),
+    // This machine keeps its identity key in software where hardware could keep it instead.
     ("notice-strip-identity", |w| {
         working(w, Platform::current());
         let _ = w.apply(ClientEvent::Lifecycle {
@@ -1830,15 +1834,17 @@ pub(crate) const SCENES: &[Scene] = &[
     ("unreachable-open", |w| {
         pose_unreachable_remote_open(w, None);
     }),
-    // An open Remote Session whose Relay needs a login: standing composer line with "Copy login command" and the
+    // An open Remote Session whose Relay needs a login: standing composer line with "Log in to reconnect" and the
     // TUI's full sentence wrapped beneath, plus the Sidebar's `[unreachable]` row with "login needed".
     ("unreachable-login-needed", |w| {
         pose_unreachable_remote_open(
             w,
             Some(shaman_protocol::UnreachableReason::RelayLoginNeeded {
-                relay: "relay.example".to_owned(),
+                relay: "https://relay.example".to_owned(),
             }),
         );
+        let listing = fixtures::lapsed_relay(w, None);
+        fixtures::relay_listing(w, listing);
     }),
     // An unheld Remote Session waiting to open while its Remote is Unreachable.
     ("unreachable-waiting-open", |w| {

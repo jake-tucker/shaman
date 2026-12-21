@@ -171,9 +171,9 @@ pub(crate) fn unreachable_login_needed_key(remote: &str) -> String {
     format!("unreachable-{remote}-login-needed")
 }
 
-/// The key of the `"Copy login command"` control on the `[unreachable]` row when a Relay needs a login.
-pub(crate) fn unreachable_copy_login_key(remote: &str) -> String {
-    format!("unreachable-{remote}-copy-login")
+/// The key of the `"Log in to reconnect"` control on the `[unreachable]` row when a Relay needs a login.
+pub(crate) fn unreachable_login_key(remote: &str) -> String {
+    format!("unreachable-{remote}-login")
 }
 
 /// The key of the second line naming a WSL unreachable reason on the `[unreachable]` row.

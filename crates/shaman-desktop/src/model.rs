@@ -289,6 +289,10 @@ impl Window {
         self.sync_diffs();
         self.sync_questionnaire_input();
         self.sync_notices();
+        for origin in self.model.take_login_retries() {
+            let request = self.model.sidebar_mut().retry_origin(origin);
+            asks.push(Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(request)));
+        }
         self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
         self.collect_visible_visual_asks(&mut asks);

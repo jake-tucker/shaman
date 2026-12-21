@@ -626,12 +626,6 @@ pub fn unreachable_reason_in_full(reason: &UnreachableReason) -> String {
     })
 }
 
-/// The CLI command a user runs in a terminal to log into `relay`, copied by
-/// `"Copy login command"`.
-pub fn relay_login_command(relay: &str) -> String {
-    format!("shaman relay login {relay}")
-}
-
 #[cfg(test)]
 mod phase2_threshold_tests {
     use super::*;

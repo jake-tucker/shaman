@@ -380,7 +380,7 @@ fn a_remote_out_of_reach_for_want_of_a_login_says_so_and_its_offer_leads_to_the_
     let rows = rendered_application_rows_at(&application, 100, 15);
     assert!(
         rows.iter().any(|row| row
-            .contains("studio is unreachable · retrying in 4s (attempt 3) · Log in to try again")),
+            .contains("studio is unreachable · retrying in 4s (attempt 3) · Log in to reconnect")),
         "{rows:?}"
     );
 
@@ -413,7 +413,7 @@ fn a_remote_out_of_reach_for_want_of_a_login_says_so_and_its_offer_leads_to_the_
     crate::tui_rendering::support::key(&mut application, KeyCode::Esc);
     let buffer = crate::tui_rendering::support::rendered_application_buffer(&application, 100, 15);
     let (column, row) =
-        crate::tui_rendering::support::text_position(&buffer, "Log in to try again");
+        crate::tui_rendering::support::text_position(&buffer, "Log in to reconnect");
     let pressed = crate::tui_rendering::support::click_mouse(
         &mut application,
         crossterm::event::MouseEvent {
@@ -574,7 +574,7 @@ fn once_its_relay_is_logged_in_at_again_the_remote_offers_to_try_again() {
     assert!(
         rendered_application_rows_at(&application, 100, 15)
             .iter()
-            .any(|row| row.contains("Log in to try again"))
+            .any(|row| row.contains("Log in to reconnect"))
     );
 
     // Logged in at again — from this Client or any Server of the Account —

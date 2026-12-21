@@ -398,8 +398,8 @@ fn retry_state_presents_recovery_resets_on_failed_attempt_and_clears_on_recovery
 }
 
 #[test]
-fn the_three_actionable_reasons_match_the_tuis_exact_sentences_and_login_command() {
-    use super::{relay_login_command, unreachable_reason_actionable_in_full};
+fn the_three_actionable_reasons_match_the_tuis_exact_sentences() {
+    use super::unreachable_reason_actionable_in_full;
     use shaman_protocol::RelayAccount;
 
     let login = UnreachableReason::RelayLoginNeeded {
@@ -412,11 +412,6 @@ fn the_three_actionable_reasons_match_the_tuis_exact_sentences_and_login_command
              this server logs in there, so log in to try again"
         )
     );
-    assert_eq!(
-        relay_login_command("relay.example"),
-        "shaman relay login relay.example"
-    );
-
     let cap_one = UnreachableReason::RelayCapReached {
         relay: "relay.example".to_owned(),
         limit: 1,

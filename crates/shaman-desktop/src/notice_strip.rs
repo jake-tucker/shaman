@@ -30,6 +30,7 @@ pub(crate) const DISMISS_NOTICE: &str = "Dismiss notice";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StripNoticeKind {
     Model(NoticeKind),
+    Login(String, uuid::Uuid),
     ShellEnvironment,
     VisualCaptureFailure,
     RemoteRemoval,
@@ -42,6 +43,7 @@ pub(crate) enum StripNoticeKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StripNoticeId {
     Model(NoticeIdentity),
+    Login(uuid::Uuid),
     ShellEnvironment(u64),
     VisualCaptureFailure(u64),
     RemoteRemoval(u64),
@@ -54,6 +56,7 @@ pub(crate) enum StripNoticeId {
 pub(crate) enum NoticeAction {
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
+    Login(String),
     /// Reveals the log the Notice points at, an apply helper's, in the platform's file manager.
     ShowNoticeLog(std::path::PathBuf),
     /// Opens the "Restart server" confirmation dialog (offered on the
@@ -75,6 +78,7 @@ pub(crate) enum NoticeAction {
 impl NoticeAction {
     fn label(&self) -> &'static str {
         match self {
+            NoticeAction::Login(_) => "Log in",
             NoticeAction::ShowLog | NoticeAction::ShowNoticeLog(_) => "Show log",
             NoticeAction::RestartServer => crate::restart::TITLE,
             NoticeAction::SaveVisualHtml { .. } => "Save as HTML",
@@ -179,6 +183,11 @@ impl NoticeStrip {
         let active_model = model.notices().active();
         // Withdraw any model-backed Notice that the model itself has withdrawn.
         self.stack.retain(|entry| match &entry.kind {
+            StripNoticeKind::Login(a, id) => model
+                .access_reading()
+                .relays
+                .as_ref()
+                .is_some_and(|l| shaman_client_model::relays::lapse_lasts(&l.relays, a, *id)),
             StripNoticeKind::Model(kind) => active_model.iter().any(|notice| &notice.kind == kind),
             _ => true,
         });
@@ -209,8 +218,19 @@ impl NoticeStrip {
 }
 
 impl Window {
-    /// Synchronises the notice strip with the model's Notices.
+    pub(crate) fn raise_login_notice(&mut self, address: String, lapse: uuid::Uuid) {
+        self.notices.raise(StripNotice {
+            kind: StripNoticeKind::Login(address.clone(), lapse),
+            id: StripNoticeId::Login(lapse),
+            text: shaman_client_model::relays::login_notice(&address),
+            severity: NoticeSeverity::Warning,
+            action: Some(NoticeAction::Login(address)),
+        });
+    }
+
+    /// Synchronises the notice strip with the model.
     pub(crate) fn sync_notices(&mut self) {
+        self.model.observe_local_relays();
         let has_log = self.server_log.is_some();
         self.notices.sync_from_model(&self.model, has_log);
     }
@@ -266,6 +286,7 @@ impl Window {
             return;
         };
         match action {
+            NoticeAction::Login(address) => self.recover_at_relay(tx, &address),
             NoticeAction::ShowLog => self.reveal_server_log(tx),
             NoticeAction::ShowNoticeLog(log) => self.services.files.reveal(tx, &log),
             NoticeAction::RestartServer => self.open_restart_dialog(),

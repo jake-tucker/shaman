@@ -901,6 +901,34 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 crate::update::applying_view(window, kit, &mut layer);
                 return rune_kit::root(root.child(canvas), layer);
             }
+            // A new marker gets a layout callback even if the viewport did not change.
+            let root = if !window.overlay_open()
+                && let Some(id) = window.model.pending_login_claim()
+            {
+                root.child(
+                    rune::el()
+                        .key(format!("login-claim-{id}"))
+                        .a11y_hidden()
+                        .h(0.0)
+                        .on_layout(|w: &mut Window, _| {
+                            let claims = w.model.take_login_claims();
+                            if !claims.is_empty() {
+                                w.reply(
+                                    claims
+                                        .into_iter()
+                                        .map(|(a, id)| {
+                                            crate::run::Ask::Own(
+                                                crate::run::OwnRequest::ClaimLogin(a, id),
+                                            )
+                                        })
+                                        .collect(),
+                                );
+                            }
+                        }),
+                )
+            } else {
+                root
+            };
             let version = styles_version(window.theme, form, window.copies_markdown_selection());
             // What stands over the panes: the Sidebar's card and menus, any open sheet or picker dialog, and — last,
             // above everything else — the reconnect overlay when this machine's own Server is lost past its 1-second

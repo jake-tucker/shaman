@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::client::{AvailabilityContext, CommandAvailability};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::connection::{
-    relay_login_command, unreachable_reason_actionable_in_full, unreachable_reason_brief,
+    unreachable_reason_actionable_in_full, unreachable_reason_brief,
 };
 use shaman_protocol::{InterruptionPhase, UnreachableReason};
 
@@ -27,9 +27,6 @@ pub(crate) const TRY_AGAIN: &str = "Try again";
 
 /// Action button label while an explicit retry attempt is in flight.
 pub(crate) const TRYING: &str = "Trying…";
-
-/// Action button label when a Relay requires a login before the Remote can be reached.
-pub(crate) const COPY_LOGIN_COMMAND: &str = "Copy login command";
 
 /// Second line drawn on the Sidebar's `[unreachable]` row when a Relay needs a login.
 pub(crate) const LOGIN_NEEDED: &str = "login needed";
@@ -66,7 +63,7 @@ struct BannerReading {
     origin: shaman_protocol::Outlook,
     summary: String,
     detail: Option<String>,
-    login_relay: Option<String>,
+    login_relay: Option<(String, &'static str)>,
     retrying: bool,
 }
 
@@ -113,13 +110,19 @@ fn banner_reading_for_origin(
             retrying: window.model.is_origin_retrying(origin),
         }),
         InterruptionPhase::Unreachable => {
-            let recovery = window.model.connection().presented_recovery(origin)?;
-            let reason = recovery.unreachable.as_ref();
+            window.model.connection().presented_recovery(origin)?;
+            let reason = window.model.recovery_reason(origin);
             let retrying = window.model.is_origin_retrying(origin);
             let summary = summary_text(name, reason);
             let detail = reason.and_then(unreachable_reason_actionable_in_full);
             let login_relay = match reason {
-                Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
+                Some(UnreachableReason::RelayLoginNeeded { relay }) => {
+                    Some((relay.clone(), window.model.relay_remedy(relay).label()))
+                }
+                Some(UnreachableReason::RelayDifferentAccounts { relay, .. }) => Some((
+                    relay.clone(),
+                    shaman_client_model::relays::RelayRemedy::Review.label(),
+                )),
                 _ => None,
             };
             Some(BannerReading {
@@ -135,19 +138,19 @@ fn banner_reading_for_origin(
 
 /// The standing unreachable line over the composer or the Subagent bar (when the Remote the open Session lives on, else
 /// the Outlook's, is Unreachable past its 1-second grace, or revealed immediately by a refused act inside the grace): `studio is unreachable · Try again` (or with the brief
-/// reason in between, or `"Copy login command"` when a Relay needs a login), plus the TUI's full sentence wrapped
+/// reason in between, or `"Log in to reconnect"` when a Relay needs a login), plus the TUI's full sentence wrapped
 /// beneath for the three actionable reasons. No attempt count and no countdown.
 pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
     let reading = banner_reading(window)?;
     let action = action_button(
         UNREACHABLE_ACTION_KEY,
-        reading.origin,
+        reading.origin.clone(),
         reading.login_relay,
         reading.retrying,
         kit,
     );
 
-    let mut head = row()
+    let head = row()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
@@ -169,6 +172,12 @@ pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
                 .a11y_hidden(),
         )
         .child(action);
+    let mut head = head;
+    if let Some(name) = reading.origin.remote_name().map(str::to_owned)
+        && window.model.remotes().named(&name).is_some()
+    {
+        head = head.child(details_button(name, "composer", kit));
+    }
 
     let Some(detail) = reading.detail else {
         head = head
@@ -214,7 +223,7 @@ pub(crate) fn dialog_banner_for_origin(
     let reading = banner_reading_for_origin(window, origin)?;
     let action = action_button(
         format!("{dialog_prefix}-unreachable-action"),
-        reading.origin,
+        reading.origin.clone(),
         reading.login_relay,
         reading.retrying,
         kit,
@@ -238,6 +247,12 @@ pub(crate) fn dialog_banner_for_origin(
                 .wrap(),
         )
         .child(action);
+    let mut head = head;
+    if let Some(name) = reading.origin.remote_name().map(str::to_owned)
+        && window.model.remotes().named(&name).is_some()
+    {
+        head = head.child(details_button(name, dialog_prefix, kit));
+    }
 
     let mut banner = col()
         .key(format!("{dialog_prefix}-unreachable"))
@@ -262,22 +277,22 @@ pub(crate) fn dialog_banner_for_origin(
     Some(banner)
 }
 
-/// The action button on the unreachable line or dialog banner: `"Copy login command"` when a Relay needs a login,
+/// The action button on the unreachable line or dialog banner: `"Log in to reconnect"` when a Relay needs a login,
 /// `"Trying…"` (disabled) while an explicit retry is in flight, or `"Try again"`.
 fn action_button(
     key: impl Into<String>,
     origin: shaman_protocol::Outlook,
-    login_relay: Option<String>,
+    login_relay: Option<(String, &'static str)>,
     retrying: bool,
     kit: &Kit,
 ) -> El {
     let key = key.into();
-    if let Some(relay) = login_relay {
-        Button::new(COPY_LOGIN_COMMAND)
+    if let Some((relay, label)) = login_relay {
+        Button::new(label)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.copy_relay_login_command(tx, &relay);
+                window.recover_at_relay(tx, &relay);
             })
             .build(kit)
             .key(key)
@@ -294,9 +309,9 @@ fn action_button(
         Button::new(TRY_AGAIN)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press(move |window: &mut Window| {
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
                 if origin == *window.model.outlook() {
-                    window.retry_unreachable_outlook();
+                    window.retry_unreachable_outlook(tx);
                 } else {
                     window.retry_unreachable_origin(origin.clone());
                 }
@@ -310,7 +325,7 @@ fn action_button(
 impl Window {
     /// Retries the current Outlook's Unreachable Remote immediately (`"Try again"` or `⌘R` / `Ctrl+R`), or says why
     /// the command is unavailable on the composer line.
-    pub(crate) fn retry_unreachable_outlook(&mut self) {
+    pub(crate) fn retry_unreachable_outlook(&mut self, tx: &mut Tx) {
         if let CommandAvailability::Unavailable(reason) = self.model.command_availability(
             SemanticCommandId::RemoteRetry,
             &AvailabilityContext::for_desktop(),
@@ -324,12 +339,11 @@ impl Window {
         if self.model.is_origin_retrying(&origin) {
             return;
         }
-        self.retry_unreachable_origin(origin);
-    }
-
-    /// Copies `shaman relay login <relay>` to the system clipboard, as `"Copy login command"` asks.
-    pub(crate) fn copy_relay_login_command(&mut self, tx: &mut Tx, relay: &str) {
-        self.services.clipboard.copy(tx, relay_login_command(relay));
+        if let Some(address) = self.model.recovery_login(&origin).map(str::to_owned) {
+            self.recover_at_relay(tx, &address);
+        } else {
+            self.retry_unreachable_origin(origin);
+        }
     }
 
     /// Refuses an act on a Session or Workspace of `origin` when `origin` is an Unreachable Remote, or one that does not
@@ -379,4 +393,25 @@ impl Window {
     pub(crate) fn refuse_picture_if_unreachable(&mut self) -> Option<String> {
         self.model.refuse_picture_if_unreachable()
     }
+}
+
+fn details_button(name: String, prefix: &str, kit: &Kit) -> El {
+    let key = format!("{prefix}-recovery-details-{name}");
+    Button::new("Connection details")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            if window.has_picker_open() {
+                window.close_pickers_and_focus_composer();
+            }
+            if window.run_command(SemanticCommandId::RemoteAccessOpen, tx)
+                && window.settings.is_open()
+            {
+                window.toggle_remote_details(&name);
+                let row = crate::settings::serving::remote_row_key(&name);
+                tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, row);
+            }
+        })
+        .build(kit)
+        .key(key)
 }

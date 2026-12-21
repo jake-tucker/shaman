@@ -14,6 +14,40 @@ fn action_key(address: &str) -> String {
     format!("relay-entry-action-{address}")
 }
 impl Window {
+    pub(crate) fn recover_at_relay(&mut self, tx: &mut Tx, address: &str) {
+        use shaman_client_model::commands::SemanticCommandId;
+        use shaman_client_model::relays::RelayRemedy;
+        self.sidebar.unreachable_menu = None;
+        if self.has_picker_open() {
+            self.close_pickers_and_focus_composer();
+        }
+        if !self.settings.is_open() && !self.run_command(SemanticCommandId::RemoteAccessOpen, tx) {
+            return;
+        }
+        if !self.settings.is_open() {
+            return;
+        }
+        let target = match self.model.relay_remedy(address) {
+            RelayRemedy::Refresh => {
+                self.open_relays(tx);
+                return;
+            }
+            RelayRemedy::Add => {
+                if self.settings.relay_input.text.is_empty() {
+                    self.settings.relay_input = TextEdit::new(address);
+                }
+                INPUT.to_owned()
+            }
+            RelayRemedy::Login => {
+                self.start_relay_login(address, false);
+                format!("relay-login-{address}")
+            }
+            RelayRemedy::Review => action_key(address),
+        };
+        tx.scroll_into_view_in(SETTINGS_LIST_KEY, target.clone());
+        tx.focus_when_shown(target, true);
+    }
+
     pub(crate) fn open_relays(&mut self, tx: &mut Tx) {
         if !self.settings.is_open() {
             self.open_settings(tx);

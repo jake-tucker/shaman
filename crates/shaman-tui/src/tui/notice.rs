@@ -169,7 +169,7 @@ impl ApplicationNotice {
                 lapse,
             },
             SettingsDiagnosticSeverity::Warning,
-            format!("Login needed at {address}"),
+            shaman_client_model::relays::login_notice(address),
         );
     }
 
