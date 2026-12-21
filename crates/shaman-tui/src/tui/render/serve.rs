@@ -515,18 +515,27 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
     let keys = [
         (peers.len() > 1, "↑↓ choose peer"),
         (!peers.is_empty(), "Enter edit access"),
-        (serving, "i issue invite"),
+        (
+            !peers.is_empty(),
+            if state.serve_peer_details_open {
+                "v hide details"
+            } else {
+                "v details"
+            },
+        ),
         (true, "m invite a phone"),
-        (serving, "o turn off serving"),
+        (serving, "i issue invite"),
         (!serving, "i review serving and invite"),
+        (live, "Ctrl+C copy invite"),
+        (live && state.model.issuance().revealed, "t hide invite"),
+        (live, "q QR code"),
         (stale, "r regenerate invite"),
         (
             !stale && state.model.live_serial(state.invite_now()).is_some(),
             "r review replacement",
         ),
-        (live, "Ctrl+C copy invite"),
-        (live && state.model.issuance().revealed, "t hide invite"),
-        (live, "q QR code"),
+        (!peers.is_empty(), "x remove"),
+        (!state.model.inbound_review().is_empty(), "X remove all"),
         (
             state.model.live_serial(state.invite_now()).is_some(),
             "d end invite",
@@ -547,16 +556,7 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
                 "f fingerprint"
             },
         ),
-        (
-            !peers.is_empty(),
-            if state.serve_peer_details_open {
-                "v hide details"
-            } else {
-                "v details"
-            },
-        ),
-        (!peers.is_empty(), "x remove"),
-        (!state.model.inbound_review().is_empty(), "X remove all"),
+        (serving, "o turn off serving"),
         (true, "Esc close"),
     ]
     .into_iter()
