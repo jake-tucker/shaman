@@ -166,7 +166,7 @@ enum Phase {
         deadline: Instant,
         delay: Duration,
         wrote: bool,
-        fallback: Option<Arc<()>>,
+        fallback_round: Option<Arc<()>>,
     },
     Cooling,
     Idle,
@@ -371,12 +371,30 @@ impl Path {
         matches!(self.phase, Phase::Verified { .. })
     }
 
+    fn framed_fallback(&self) -> Option<FramedFallback> {
+        let Phase::Rechecking {
+            fallback_round: Some(round),
+            ..
+        } = &self.phase
+        else {
+            return None;
+        };
+        Some(FramedFallback {
+            round: Arc::downgrade(round),
+            expires: self.grant_expires,
+        })
+    }
+
+    pub(super) fn source_live(&self) -> bool {
+        self.port.as_ref().is_some_and(|port| !port.source_lost())
+    }
+
     fn begin_round(&mut self, interval: Duration) {
         self.echo_network = self.echo_network.wrapping_add(1);
         self.phase = Phase::Rechecking {
             // Rotation and cooling can also start a round. Only a missed
             // check on a verified leg changed the transport under QUIC.
-            fallback: self.verified().then(|| Arc::new(())),
+            fallback_round: self.verified().then(|| Arc::new(())),
             deadline: Instant::now() + 8 * interval,
             delay: interval,
             wrote: false,
@@ -664,12 +682,25 @@ impl Path {
 /// while waiting, but never let a hint's pong acknowledge a withdrawal.
 #[derive(Default)]
 pub(super) struct ReturnPath {
-    pending: bool,
+    pending: Option<ReturnRequest>,
     framed: bool,
-    fallback: Option<FramedFallback>,
 }
 
-const WITHDRAWN: u64 = 1;
+pub(super) enum ReturnRequest {
+    Withdraw,
+    PreferFramed(Option<FramedFallback>),
+    AllowUdp,
+}
+
+impl ReturnRequest {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Withdraw => 1,
+            Self::PreferFramed(_) => PING_PREFER_FRAMED,
+            Self::AllowUdp => PING_ALLOW_UDP,
+        }
+    }
+}
 
 impl ReturnPath {
     pub(super) fn update(
@@ -678,33 +709,23 @@ impl ReturnPath {
         control: &mut Control,
         queue: &mpsc::Sender<S>,
     ) -> Result<()> {
-        if self.pending {
+        if self.pending.is_some() {
             return Ok(());
         }
-        let id = if path.port.is_none() && path.ready.is_some() {
-            WITHDRAWN
+        let request = if path.port.is_none() && path.ready.is_some() {
+            ReturnRequest::Withdraw
         } else if path.verified_destination.is_some() && !path.verified() && !self.framed {
             self.framed = true;
-            PING_PREFER_FRAMED
+            ReturnRequest::PreferFramed(path.framed_fallback())
         } else if path.verified() && self.framed {
             self.framed = false;
-            PING_ALLOW_UDP
+            ReturnRequest::AllowUdp
         } else {
             return Ok(());
         };
+        let id = request.id();
         queue_control(control, queue, S::Ping { id })?;
-        self.pending = true;
-        if id == PING_PREFER_FRAMED
-            && let Phase::Rechecking {
-                fallback: Some(round),
-                ..
-            } = &path.phase
-        {
-            self.fallback = Some(FramedFallback {
-                round: Arc::downgrade(round),
-                expires: path.grant_expires,
-            });
-        }
+        self.pending = Some(request);
         #[cfg(feature = "test-support")]
         if let Some(port) = path.framed_return_port(id) {
             port.framed_return_requested();
@@ -712,16 +733,7 @@ impl ReturnPath {
         Ok(())
     }
 
-    pub(super) fn pong(&mut self, id: u64, path: &Path, notify: &FallbackHandler) -> bool {
-        self.pending = false;
-        if let Some(fallback) = self.fallback.take()
-            && id == PING_PREFER_FRAMED
-            && fallback.is_current()
-            && path.port.as_ref().is_some_and(|port| !port.source_lost())
-            && let Some(on_fallback) = notify.get()
-        {
-            on_fallback(fallback);
-        }
-        id == WITHDRAWN
+    pub(super) fn pong(&mut self, id: u64) -> Option<ReturnRequest> {
+        self.pending.take_if(|request| request.id() == id)
     }
 }

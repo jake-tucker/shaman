@@ -677,9 +677,19 @@ impl Driver {
                                 if let Some(port) = udp.framed_return_port(id) {
                                     port.framed_return_confirmed();
                                 }
-                                if return_path.pong(id, &udp, &self.on_fallback) {
-                                    negotiating = false;
-                                    udp.acknowledge();
+                                match return_path.pong(id) {
+                                    Some(udp::ReturnRequest::Withdraw) => {
+                                        negotiating = false;
+                                        udp.acknowledge();
+                                    }
+                                    Some(udp::ReturnRequest::PreferFramed(Some(fallback)))
+                                        if fallback.is_current() && udp.source_live() =>
+                                    {
+                                        if let Some(notify) = self.on_fallback.get() {
+                                            notify(fallback);
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                             R::Ping { id } => {
