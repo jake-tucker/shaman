@@ -1124,6 +1124,48 @@ fn provisional_session_caught_on_its_way_keeps_row_and_asks_again_once() {
 }
 
 #[test]
+fn revoked_access_targets_the_same_machine_from_the_banner_and_sidebar() {
+    for menu in [false, true] {
+        let (mut rt, _, _replies, remote, _) = open_remote_working_session();
+        mark_recovering(&mut rt, &remote, None, true);
+        rt.update(move |w, _| {
+            w.land_remote_connectivity_checked(
+                "studio".into(),
+                Ok(shaman_protocol::RemoteHealth {
+                    protocol_version: None,
+                    status: RemoteStatus::Revoked,
+                    unreachable: None,
+                    host: None,
+                    wrong_pin: false,
+                }),
+            );
+            if menu {
+                w.sidebar.unreachable_menu = Some(crate::sessions::UnreachableRowMenu {
+                    origin: remote,
+                    at: (100., 120.),
+                });
+            }
+        });
+        settle(&mut rt);
+        let (key, role) = if menu {
+            ("unreachable-menu-pair-again", "menuitem")
+        } else {
+            (UNREACHABLE_ACTION_KEY, "button")
+        };
+        let control = find(&rt, key).unwrap();
+        assert_eq!(control.role, role);
+        assert_eq!(control.label.as_deref(), Some("Pair again"));
+        rt.use_clipboard(&rune::clipboard::memory());
+        press(&mut rt, key);
+        settle(&mut rt);
+        assert!(find(&rt, "invite-retry").is_some());
+        rt.paste(crate::invite::example());
+        settle(&mut rt);
+        assert!(rt.state.model.has_retarget_warning());
+    }
+}
+
+#[test]
 fn relay_login_needed_opens_local_settings_on_line_and_sidebar_row_second_line() {
     let (mut rt, recorded, _, remote, _) = open_remote_working_session();
     use shaman_client_model::relays::LOGIN_TO_RECONNECT;

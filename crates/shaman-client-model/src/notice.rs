@@ -113,7 +113,7 @@ pub enum NoticeIdentity {
     AttachmentsDemoted(u64),
     /// One return to this machine's Landing from an ended or incompatible
     /// Remote, numbered monotonically.
-    RemoteEnded(u64, RemoteLeftReason),
+    RemoteEnded(u64, Option<String>),
     /// Serving could not start for want of hardware to keep the identity
     /// key, or of a hardware-backed key lost for good, for this cause.
     IdentityStartupBlocked(String),
@@ -353,11 +353,19 @@ impl ModelNotices {
 
     /// Records that the Remote the Outlook was turned toward left for this
     /// machine's Landing because its Pairing ended or one side must update.
-    pub(crate) fn receive_remote_ended(&mut self, remote: &str, reason: RemoteLeftReason) {
+    pub(crate) fn receive_remote_ended(
+        &mut self,
+        remote: &str,
+        reason: RemoteLeftReason,
+        fingerprint: Option<String>,
+    ) {
         self.remote_endings += 1;
         self.raise(ModelNotice {
             kind: NoticeKind::RemoteEnded,
-            identity: NoticeIdentity::RemoteEnded(self.remote_endings, reason),
+            identity: NoticeIdentity::RemoteEnded(
+                self.remote_endings,
+                fingerprint.filter(|_| reason == RemoteLeftReason::RemovedByRemote),
+            ),
             severity: NoticeSeverity::Warning,
             text: reason.notice_text(remote),
             log: None,
@@ -731,7 +739,7 @@ mod tests {
     #[test]
     fn remote_ended_notices_replace_prior_kind_and_reraise_after_dismissal() {
         let mut notices = ModelNotices::default();
-        notices.receive_remote_ended("studio", RemoteLeftReason::RemoteOlder);
+        notices.receive_remote_ended("studio", RemoteLeftReason::RemoteOlder, None);
         assert_eq!(
             notices.showing().unwrap().text,
             "studio runs an older Shaman. Update it there to reach it."
@@ -739,7 +747,7 @@ mod tests {
         assert_eq!(notices.showing().unwrap().kind, NoticeKind::RemoteEnded);
 
         // A newer RemoteEnded replaces an active older one rather than stacking.
-        notices.receive_remote_ended("studio", RemoteLeftReason::RemovedByRemote);
+        notices.receive_remote_ended("studio", RemoteLeftReason::RemovedByRemote, None);
         assert_eq!(notices.active().len(), 1);
         assert_eq!(
             notices.showing().unwrap().text,
@@ -749,7 +757,7 @@ mod tests {
         // Dismissing clears it, and a later return still shows with a fresh identity.
         assert!(notices.dismiss_current());
         assert!(notices.showing().is_none());
-        notices.receive_remote_ended("studio", RemoteLeftReason::LocalOlder);
+        notices.receive_remote_ended("studio", RemoteLeftReason::LocalOlder, None);
         assert_eq!(
             notices.showing().unwrap().text,
             "Update Shaman on this machine to reach studio."

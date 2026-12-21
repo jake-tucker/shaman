@@ -229,6 +229,13 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pai
             !rt.state.catalog_origins().contains(&studio),
             "revoked Remote leaves catalog origins"
         );
+        rt.use_clipboard(&rune::clipboard::memory());
+        crate::testing::press(&mut rt, "notice-strip-action");
+        settle(&mut rt);
+        assert!(find(&rt, "invite-retry").is_some());
+        rt.paste(crate::invite::example());
+        settle(&mut rt);
+        assert!(rt.state.model.has_retarget_warning());
     }
 }
 

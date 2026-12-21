@@ -990,6 +990,14 @@ impl Window {
         {
             return false;
         }
+        if self.settings.group != super::SettingGroup::RemoteAccess {
+            self.show_settings_group(super::SettingGroup::RemoteAccess, false, tx);
+        }
+        if command != Id::ServeOpen
+            && self.guard_access_switch(super::switch::Destination::Invite(command), tx)
+        {
+            return true;
+        }
         let key = if self.model.settings().serving.enabled {
             if self.model.serving_needs_retry() {
                 RETRY_KEY.to_owned()
@@ -2499,6 +2507,7 @@ fn invite_addresses(mut card: El, window: &Window, kit: &Kit) -> El {
                 .on_edit(|w: &mut Window| w.settings.list_input_mut(ADDRESS))
                 .build(kit)
                 .key(ADDRESS)
+                .tab_index(super::MAIN_TAB_INDEX)
                 .role("textbox")
                 .label("Address for this invite"),
         )

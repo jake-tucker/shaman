@@ -7535,7 +7535,8 @@ fn render_sidebar_menu(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
     };
     // Preserve "Try again now" unless the banner offers a local remedy.
     if let Some(origin) = &menu.unreachable
-        && let action @ (shaman_client_model::relays::RecoveryAction::Details { .. }
+        && let action @ (shaman_client_model::relays::RecoveryAction::PairAgain
+        | shaman_client_model::relays::RecoveryAction::Details { .. }
         | shaman_client_model::relays::RecoveryAction::Relay { .. }) =
             state.recovery_action(origin)
     {

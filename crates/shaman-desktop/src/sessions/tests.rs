@@ -1013,7 +1013,7 @@ fn settling_the_open_session_from_its_rows_menu_leaves_it_for_the_landing_once_s
 
 #[test]
 fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_the_pair_hint() {
-    let rt = posed("sidebar-outlook-menu");
+    let mut rt = posed("sidebar-outlook-menu");
     let look_into = rt
         .elements()
         .into_iter()
@@ -1052,6 +1052,7 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
         .is_some_and(|text| text.contains(head::UNREACHABLE_BADGE)),
         "an Unreachable Remote carries its badge"
     );
+    assert_eq!(hint.role, "menuitem");
     assert_eq!(hint.label.as_deref(), Some(head::PAIR_HINT));
     assert!(
         rt.accessibility_tree()
@@ -1061,6 +1062,10 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
             .is_some_and(|(_, node)| !node.is_disabled()),
         "pairing is available from Look into"
     );
+    press(&mut rt, "outlook-pair-hint");
+    settle(&mut rt);
+    assert!(!rt.state.sidebar.choosing_scope);
+    assert!(find(&rt, "invite-retry").is_some());
 }
 
 #[test]

@@ -212,6 +212,10 @@ impl ClientModel {
         }
     }
 
+    pub fn expect_machine(&mut self, fingerprint: String) {
+        self.discovery.expected = Some(fingerprint);
+        self.discovery.focus_invite();
+    }
     pub fn expect_selected_machine(&mut self) {
         self.discovery.expected = self.discovery.selected_fingerprint().map(str::to_owned);
         self.discovery.focus_invite();

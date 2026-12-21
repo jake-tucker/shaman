@@ -471,6 +471,7 @@ impl RelayRemedy {
 /// Reviewing a different account must never renew credentials automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryAction {
+    PairAgain,
     Retry,
     Relay {
         address: String,
@@ -485,6 +486,7 @@ pub enum RecoveryAction {
 impl RecoveryAction {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::PairAgain => "Pair again",
             Self::Retry => "Try again",
             Self::Relay { remedy, .. } => remedy.label(),
             Self::Details { .. } => "Review connection details",
@@ -534,12 +536,7 @@ impl ClientModel {
             explanation,
         };
         match status {
-            Some(Status::Revoked) => {
-                return details(
-                    "Pairing ended",
-                    "Pair again with a fresh invite using /pair.",
-                );
-            }
+            Some(Status::Revoked) => return RecoveryAction::PairAgain,
             Some(Status::Behind) => {
                 return details(
                     "Update Shaman there",
@@ -1295,9 +1292,12 @@ mod tests {
             action(RemoteStatus::Unavailable, Some(&reason)).label(),
             "Log in to reconnect"
         );
+        assert_eq!(
+            action(RemoteStatus::Revoked, Some(&reason)),
+            RecoveryAction::PairAgain
+        );
         for (status, expected) in [
             (RemoteStatus::Unavailable, "Wrong server identity"),
-            (RemoteStatus::Revoked, "Pairing ended"),
             (RemoteStatus::Behind, "Update Shaman there"),
             (RemoteStatus::Ahead, "Update Shaman here"),
         ] {

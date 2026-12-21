@@ -6944,6 +6944,30 @@ fn serving_and_invite_commands_start_at_explicit_activation_on_a_fresh_machine()
 }
 
 #[test]
+fn serving_commands_switch_an_open_settings_sheet_to_remote_access() {
+    for command in [
+        SemanticCommandId::ServeOpen,
+        SemanticCommandId::InviteComputer,
+        SemanticCommandId::InvitePhone,
+    ] {
+        let mut rt = Opening::new().open().rt;
+        let _replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        rt.update(|w, tx| {
+            w.open_settings(tx);
+            w.show_settings_group(SettingGroup::General, false, tx);
+        });
+        settled(&mut rt);
+        rt.update(move |w, tx| {
+            assert!(w.run_command(command, tx));
+        });
+        settled(&mut rt);
+        assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
+        assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
+    }
+}
+
+#[test]
 fn both_devices_open_the_same_unspent_review() {
     for command in [
         SemanticCommandId::InviteComputer,
