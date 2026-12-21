@@ -577,6 +577,12 @@ impl ManagedClient {
         Self::fed_reaching("http://127.0.0.1:9", capacity)
     }
 
+    /// The server run to attach to in a fixture-fed client.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fed_instance_id(&self) -> uuid::Uuid {
+        self.descriptor.borrow().identity.instance_id
+    }
+
     /// [`Self::fed_by`], its requests going to whatever answers at
     /// `base_url`.
     #[cfg(any(test, feature = "test-support"))]

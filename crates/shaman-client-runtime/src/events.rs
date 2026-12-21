@@ -288,6 +288,7 @@ pub enum RuntimeEvent {
     /// routes came to.
     Wsl(shaman_client_model::wsl::WslAnswer),
     RemoteEdit(shaman_client_model::remote_edit::Answer),
+    Interactive(uuid::Uuid, shaman_client_model::interactive::Update),
     Discovery(
         shaman_client_model::discovery::ConnectRequest,
         shaman_client_model::discovery::Answer,

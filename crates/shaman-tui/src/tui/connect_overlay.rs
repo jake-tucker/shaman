@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::protocol::{
     InvitePreview, InviteText, Outlook, PairBackOffers, RedeemInviteRequest, Remote, RemoteHealth,
-    RemoteStatus, UnreachableReason, Way, interactive_pairing::StartInteractiveLaptopRequest,
+    RemoteStatus, UnreachableReason, Way,
 };
 
 use super::{
@@ -300,20 +300,6 @@ pub(super) enum ConnectInputMode {
     Login,
 }
 
-/// Result of choosing the highlighted machine row at Invite entry when
-/// `interactive_pairing` is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum InteractiveMachineChoice {
-    /// No machine was highlighted or the overlay is not at Invite entry.
-    Nothing,
-    /// A non-serving or already-paired machine was highlighted and its status
-    /// note is now shown; do not fall through to Invite preview.
-    Told,
-    /// A `Serving` peer was chosen; `Some(req)` starts immediately on a single
-    /// shared relay, while `None` waits for the user to pick among relays.
-    Started(Option<StartInteractiveLaptopRequest>),
-}
-
 impl ConnectOverlay {
     pub(super) fn open_for(&mut self, machines: &mut FoundMachines, origin: Outlook) {
         self.open(machines);
@@ -356,54 +342,35 @@ impl ConnectOverlay {
             MachineChoice::Told => true,
             MachineChoice::AsksForItsCode(_) => {
                 model.expect_selected_machine();
-                *error = Some(
-                    "Paste an invite from /serve on that machine, or turn on interactive pairing \
-                     in Experimental settings"
-                        .to_owned(),
-                );
+                *error = Some("Paste an invite from /serve on that machine.".to_owned());
                 true
             }
         }
     }
 
-    /// Chooses the machine Row Focus stands on at Invite entry when
-    /// `interactive_pairing` is enabled: begins experimental two-code
-    /// interactive pairing through the selected peer's shared relay(s).
-    ///
-    /// Returns [`InteractiveMachineChoice::Started`] when a `Serving` peer was
-    /// chosen, [`InteractiveMachineChoice::Told`] when a non-serving or
-    /// already-paired peer reported its status note, and
-    /// [`InteractiveMachineChoice::Nothing`] when no machine was chosen.
-    pub(super) fn choose_machine_interactive(
-        &mut self,
-        machines: &mut FoundMachines,
-    ) -> InteractiveMachineChoice {
+    /// Freeze the offered choices before identity setup. Recheck the selected
+    /// address against current reports when the attempt actually starts.
+    pub(super) fn choose_machine_interactive(&mut self, machines: &FoundMachines) -> bool {
         let ConnectOverlayState::InviteEntry {
             invite, oversize, ..
         } = &self.state
         else {
-            return InteractiveMachineChoice::Nothing;
+            return false;
         };
-        let invite = invite.clone();
-        let invite_oversize = *oversize;
-        match machines.choose() {
-            MachineChoice::Nothing => InteractiveMachineChoice::Nothing,
-            MachineChoice::Told => InteractiveMachineChoice::Told,
-            MachineChoice::AsksForItsCode(machine) => {
-                let owner_id = Uuid::new_v4();
-                let (session, start_req) = LaptopInteractiveSession::begin(
-                    owner_id,
-                    machine.fingerprint,
-                    machine.waiting_at,
-                );
-                self.state = ConnectOverlayState::Interactive(InteractiveEntry {
-                    session,
-                    invite,
-                    invite_oversize,
-                });
-                InteractiveMachineChoice::Started(start_req)
-            }
+        let Some(pin) = machines.selected_fingerprint() else {
+            return false;
+        };
+        let relays = machines.waiting_relays(pin);
+        if relays.is_empty() {
+            return false;
         }
+        let single = relays.len() == 1;
+        self.state = ConnectOverlayState::Interactive(InteractiveEntry {
+            session: LaptopInteractiveSession::begin(pin.to_owned(), relays),
+            invite: invite.clone(),
+            invite_oversize: *oversize,
+        });
+        single
     }
 
     pub(super) fn interactive(&self) -> Option<&LaptopInteractiveSession> {

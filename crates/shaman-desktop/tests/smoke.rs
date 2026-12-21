@@ -201,6 +201,11 @@ fn the_smoke_pictures_the_private_invite_review_and_retry() {
     for name in [
         "invite-entry",
         "invite-discovery",
+        "interactive-send-ready",
+        "interactive-sending",
+        "interactive-receive-ready",
+        "interactive-receiving",
+        "interactive-busy",
         "invite-mismatch",
         "invite-login",
         "invite-missing",

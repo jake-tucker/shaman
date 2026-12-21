@@ -561,7 +561,7 @@ impl DesktopInteractiveSession {
     ) -> Vec<Line<'static>> {
         let bold = theme.text.primary.add_modifier(Modifier::BOLD);
         let mut lines = vec![
-            Line::styled("Interactive pairing", bold),
+            Line::styled("Sending invite", bold),
             Line::styled(
                 format!("Role: {}", InteractivePairingRole::DesktopServer.label()),
                 theme.text.subdued,
@@ -579,7 +579,11 @@ impl DesktopInteractiveSession {
                     width,
                     theme.text.primary,
                 ));
-                lines.extend(key_lines(&["Esc cancel"], width, theme.text.subdued));
+                lines.extend(key_lines(
+                    &["Esc Cancel attempt"],
+                    width,
+                    theme.text.subdued,
+                ));
             }
             DesktopInteractivePhase::AwaitingPeer {
                 offered_relays,
@@ -608,7 +612,11 @@ impl DesktopInteractiveSession {
                     width,
                     theme.text.subdued,
                 ));
-                lines.extend(key_lines(&["Esc cancel"], width, theme.text.subdued));
+                lines.extend(key_lines(
+                    &["Esc Cancel attempt"],
+                    width,
+                    theme.text.subdued,
+                ));
             }
             DesktopInteractivePhase::Handshaking {
                 selected_relay,
@@ -626,7 +634,11 @@ impl DesktopInteractiveSession {
                     width,
                     theme.text.primary,
                 ));
-                lines.extend(key_lines(&["Esc cancel"], width, theme.text.subdued));
+                lines.extend(key_lines(
+                    &["Esc Cancel attempt"],
+                    width,
+                    theme.text.subdued,
+                ));
             }
             DesktopInteractivePhase::ShowingFirstCode {
                 selected_relay,
@@ -671,7 +683,7 @@ impl DesktopInteractiveSession {
                     lines.extend(wrapped_lines(error, width, theme.feedback.error));
                 }
                 lines.extend(key_lines(
-                    &["Enter verify code", "Esc cancel"],
+                    &["Enter verify code", "Esc Cancel attempt"],
                     width,
                     theme.text.subdued,
                 ));
@@ -797,48 +809,13 @@ impl fmt::Debug for LaptopInteractivePhase {
 }
 
 impl LaptopInteractiveSession {
-    /// Begins interactive pairing for a peer chosen in `/pair`.
-    ///
-    /// When the peer waits at exactly one shared relay, locks immediately to
-    /// that relay and returns `Some(StartInteractiveLaptopRequest)`. When the
-    /// peer waits at multiple shared relays, lets the user choose which relay
-    /// to use before starting.
-    pub(super) fn begin(
-        owner_id: Uuid,
-        expected_serving_pin: String,
-        available_relays: Vec<String>,
-    ) -> (Self, Option<StartInteractiveLaptopRequest>) {
-        if available_relays.len() == 1 {
-            let selected_relay = available_relays[0].clone();
-            let request = StartInteractiveLaptopRequest {
-                owner_id,
-                expected_serving_pin: expected_serving_pin.clone(),
-                selected_relay: selected_relay.clone(),
-            };
-            (
-                Self {
-                    owner_id,
-                    expected_serving_pin,
-                    available_relays,
-                    selected_relay_index: 0,
-                    phase: LaptopInteractivePhase::Handshaking {
-                        role: InteractivePairingRole::LaptopClient,
-                        selected_relay,
-                    },
-                },
-                Some(request),
-            )
-        } else {
-            (
-                Self {
-                    owner_id,
-                    expected_serving_pin,
-                    available_relays,
-                    selected_relay_index: 0,
-                    phase: LaptopInteractivePhase::ChoosingRelay,
-                },
-                None,
-            )
+    pub(super) fn begin(expected_serving_pin: String, available_relays: Vec<String>) -> Self {
+        Self {
+            owner_id: Uuid::new_v4(),
+            expected_serving_pin,
+            available_relays,
+            selected_relay_index: 0,
+            phase: LaptopInteractivePhase::ChoosingRelay,
         }
     }
 
@@ -853,6 +830,19 @@ impl LaptopInteractiveSession {
                 | LaptopInteractivePhase::AwaitingFirstCode { .. }
                 | LaptopInteractivePhase::ShowingSecondCode { .. }
         )
+    }
+
+    fn can_choose_another_relay(&self) -> bool {
+        self.available_relays.len() > 1
+            && matches!(self.phase,LaptopInteractivePhase::Closed{reason,..} if reason!=InteractiveLaptopCloseReason::Delivered)
+    }
+    pub(super) fn choose_another_relay(&mut self) -> bool {
+        if !self.can_choose_another_relay() {
+            return false;
+        }
+        self.owner_id = Uuid::new_v4();
+        self.phase = LaptopInteractivePhase::ChoosingRelay;
+        true
     }
 
     pub(super) fn is_choosing_relay(&self) -> bool {
@@ -893,23 +883,28 @@ impl LaptopInteractiveSession {
         }
     }
 
-    pub(super) fn confirm_relay(&mut self) -> Option<StartInteractiveLaptopRequest> {
+    pub(super) fn confirm_relay(
+        &mut self,
+        model: &shaman_client_model::client::ClientModel,
+    ) -> Option<StartInteractiveLaptopRequest> {
         if !self.is_choosing_relay() {
             return None;
         }
-        let selected_relay = self
-            .available_relays
-            .get(self.selected_relay_index)?
-            .clone();
-        self.phase = LaptopInteractivePhase::Handshaking {
-            role: InteractivePairingRole::LaptopClient,
-            selected_relay: selected_relay.clone(),
-        };
-        Some(StartInteractiveLaptopRequest {
-            owner_id: self.owner_id,
-            expected_serving_pin: self.expected_serving_pin.clone(),
-            selected_relay,
-        })
+        let relay = self.available_relays.get(self.selected_relay_index)?;
+        match model.receive_interactively(&self.expected_serving_pin, relay) {
+            Ok(request) => {
+                self.owner_id = request.owner_id;
+                self.phase = LaptopInteractivePhase::Handshaking {
+                    role: InteractivePairingRole::LaptopClient,
+                    selected_relay: request.selected_relay.clone(),
+                };
+                Some(request)
+            }
+            Err(note) => {
+                self.apply_start_failed(note.to_owned());
+                None
+            }
+        }
     }
 
     pub(super) fn insert_text(&mut self, text: &str) {
@@ -1023,6 +1018,9 @@ impl LaptopInteractiveSession {
                     notice: InteractiveLaptopCloseReason::Delivered.summary().to_owned(),
                 };
             }
+            InteractiveLaptopState::Closed {
+                reason: InteractiveLaptopCloseReason::HandshakeFailed,
+            } => self.apply_start_failed(shaman_client_model::interactive::CHECK.into()),
             InteractiveLaptopState::Closed { reason } => {
                 self.phase = LaptopInteractivePhase::Closed {
                     reason,
@@ -1097,7 +1095,7 @@ impl LaptopInteractiveSession {
     ) -> Vec<Line<'static>> {
         let bold = theme.text.primary.add_modifier(Modifier::BOLD);
         let mut lines = vec![
-            Line::styled("Interactive pairing", bold),
+            Line::styled("Receiving invite", bold),
             Line::styled(
                 format!("Role: {}", InteractivePairingRole::LaptopClient.label()),
                 theme.text.subdued,
@@ -1147,7 +1145,11 @@ impl LaptopInteractiveSession {
                     width,
                     theme.text.subdued,
                 ));
-                lines.extend(key_lines(&["Esc cancel"], width, theme.text.subdued));
+                lines.extend(key_lines(
+                    &["Esc Cancel attempt"],
+                    width,
+                    theme.text.subdued,
+                ));
             }
             LaptopInteractivePhase::AwaitingFirstCode {
                 selected_relay,
@@ -1186,7 +1188,7 @@ impl LaptopInteractiveSession {
                     lines.extend(wrapped_lines(error, width, theme.feedback.error));
                 }
                 lines.extend(key_lines(
-                    &["Enter verify code", "Esc cancel"],
+                    &["Enter verify code", "Esc Cancel attempt"],
                     width,
                     theme.text.subdued,
                 ));
@@ -1215,7 +1217,11 @@ impl LaptopInteractiveSession {
                     theme.text.primary,
                 ));
                 lines.push(Line::styled(l_to_d_code.as_str().to_owned(), bold));
-                lines.extend(key_lines(&["Esc cancel"], width, theme.text.subdued));
+                lines.extend(key_lines(
+                    &["Esc Cancel attempt"],
+                    width,
+                    theme.text.subdued,
+                ));
             }
             LaptopInteractivePhase::Closed { reason, notice } => {
                 let style = if *reason == InteractiveLaptopCloseReason::Delivered {
@@ -1224,7 +1230,14 @@ impl LaptopInteractiveSession {
                     theme.feedback.error
                 };
                 lines.extend(wrapped_lines(notice, width, style));
-                lines.extend(key_lines(&["Esc back"], width, theme.text.subdued));
+                if self.can_choose_another_relay() {
+                    lines.extend(key_lines(
+                        &["Ctrl+Y Choose another relay"],
+                        width,
+                        theme.text.subdued,
+                    ));
+                }
+                lines.extend(key_lines(&["Esc Paste invite"], width, theme.text.subdued));
             }
         }
         lines
@@ -1365,12 +1378,10 @@ mod tests {
     {
         let now = Instant::now();
         let theme = Theme::system();
-        let (mut session, start_req) = LaptopInteractiveSession::begin(
-            Uuid::new_v4(),
+        let mut session = LaptopInteractiveSession::begin(
             "ab".repeat(32),
             vec!["https://relay.example.com".to_owned()],
         );
-        assert!(start_req.is_some());
 
         session.apply_state(
             InteractiveLaptopState::AwaitingFirstCode {

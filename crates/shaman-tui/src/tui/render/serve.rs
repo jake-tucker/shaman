@@ -212,6 +212,23 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
             lines: invite_lines(state, width, theme),
         },
         Part {
+            // Keep the selected peer and ordinary invite controls in short terminals.
+            gives_way: 5,
+            lines: state
+                .model
+                .private_invite(state.invite_now())
+                .filter(|_| overlay.showing_invite())
+                .and_then(|i| {
+                    state
+                        .model
+                        .interactive_offers(i.serial, state.invite_now())
+                        .err()
+                })
+                .map_or_else(Vec::new, |reason| {
+                    wrapped_lines(reason, width, theme.text.subdued)
+                }),
+        },
+        Part {
             gives_way: 1,
             lines: heading,
         },

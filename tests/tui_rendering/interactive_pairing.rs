@@ -269,6 +269,9 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
         panic!("Esc during live attempt cancels");
     };
     assert_eq!(cancelled, owner_id);
+    let mut disabled = EffectiveSettings::default();
+    disabled.serving.enabled = true;
+    deliver_settings(&mut app, disabled.clone());
     app.handle_event(ApplicationEvent::InteractiveDesktopCancelAnswered {
         owner_id,
         answer: InteractiveDesktopCancelAnswer::Ok {
@@ -277,6 +280,7 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
     })
     .unwrap();
 
+    deliver_settings(&mut app, disabled);
     let uncertain = shown(&app);
     assert!(
         !uncertain.contains("K7QF-2MXP"),
@@ -749,4 +753,109 @@ fn bulk_removal_in_another_client_clears_interactive_codes_even_after_replacemen
             ApplicationTransition::Continue
         );
     }
+}
+
+#[test]
+fn busy_clients_keep_paste_and_copy_and_a_relay_choice_is_rechecked() {
+    let mut sender = super::support::access_application();
+    open_serve_with_relay_invite(&mut sender, true);
+    sender
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::InteractiveBusy(
+            true,
+        )))
+        .unwrap();
+    assert!(shown(&sender).contains("Ctrl+C copy invite"));
+    assert!(!matches!(
+        press(&mut sender, KeyCode::Char('p')),
+        ApplicationTransition::OpenInteractiveDesktop(_)
+    ));
+    let mut app = super::support::access_application();
+    deliver_settings(
+        &mut app,
+        EffectiveSettings {
+            interactive_pairing: true,
+            ..Default::default()
+        },
+    );
+    type_terminal_text(&mut app, "/pair");
+    let ApplicationTransition::BeginPairing(req) = press(&mut app, KeyCode::Enter) else {
+        panic!()
+    };
+    use shaman_client_model::discovery::{Answer, LoginSnapshot};
+    app.handle_event(ApplicationEvent::Discovery(
+        req,
+        Answer::Listing(LoginSnapshot::logged_in(vec![
+            RELAY_A.into(),
+            RELAY_B.into(),
+        ])),
+    ))
+    .unwrap();
+    for address in [RELAY_A, RELAY_B] {
+        app.handle_event(ApplicationEvent::Discovery(
+            req,
+            Answer::Report(RelayMachines {
+                address: address.into(),
+                answer: RelayMachinesAnswer::Listed {
+                    machines: vec![RelayMachine {
+                        fingerprint: DESKTOP_PIN.into(),
+                        hostname: "home".into(),
+                        waiting: true,
+                        remote: None,
+                    }],
+                    cut_short: false,
+                },
+            }),
+        ))
+        .unwrap();
+    }
+    let choose = |app: &mut Application| {
+        app.take_terminal_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        )))
+        .unwrap()
+        .transition
+    };
+    let busy = |app: &mut Application, value| {
+        app.handle_event(ApplicationEvent::Managed(ManagedEvent::InteractiveBusy(
+            value,
+        )))
+        .unwrap()
+    };
+    busy(&mut app, true);
+    let screen = shown(&app);
+    assert!(
+        screen.contains("Paste invite") && screen.contains("in progress"),
+        "{screen}"
+    );
+    press(&mut app, KeyCode::Down);
+    assert_eq!(choose(&mut app), ApplicationTransition::Continue);
+    assert!(shown(&app).contains("Paste invite"));
+    busy(&mut app, false);
+    choose(&mut app);
+    busy(&mut app, true);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert!(shown(&app).contains("Choose another relay"));
+    busy(&mut app, false);
+    choose(&mut app);
+    app.handle_event(ApplicationEvent::Managed(ManagedEvent::Relays(
+        RelayListing {
+            instance: Uuid::nil(),
+            revision: 2,
+            relays: vec![],
+        },
+    )))
+    .unwrap();
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        shown(&app).contains("No current waiting relay"),
+        "{}",
+        shown(&app)
+    );
 }

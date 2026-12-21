@@ -2010,6 +2010,7 @@ impl Window {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(self.session_clock.now().0)
     }
     pub(crate) fn poll_invite(&mut self, tx: &mut Tx) -> bool {
+        self.reconcile_interactive();
         let now = self.invite_now();
         let second = if self.settings.open
             && self.settings.group == shaman_protocol::settings::SettingGroup::RemoteAccess
@@ -2257,9 +2258,17 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
         }
     }
     if let Some(invite) = model.private_invite(now) {
+        card = card.child(invite_note("invite-time", lifetime(invite, now), kit));
+        card = crate::interactive::controls(window, kit, card, Some(invite.serial));
+        if window
+            .interactive
+            .as_ref()
+            .is_some_and(|a| a.serial == Some(invite.serial))
+        {
+            return card;
+        }
         let shown = model.issuance().revealed;
         card = card
-            .child(invite_note("invite-time", lifetime(invite, now), kit))
             .child(invite_button(
                 kit,
                 "invite-copy",
@@ -2331,6 +2340,13 @@ fn handoff(mut card: El, window: &Window, kit: &Kit) -> El {
             );
         }
     } else if standing_live.is_some() {
+        if model.access_reading().interactive_busy {
+            card = card.child(invite_note(
+                "interactive-send-status",
+                shaman_client_model::interactive::BUSY,
+                kit,
+            ));
+        }
         if let Some(live) = &standing.live {
             card = card.child(invite_note(
                 "invite-time",

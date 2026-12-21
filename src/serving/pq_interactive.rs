@@ -385,23 +385,22 @@ impl InteractiveOpenFailure {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::FeatureDisabled => {
-                "interactive pairing is turned off in Experimental settings on this server"
+                "Interactive pairing is turned off in Experimental settings on this server."
                     .to_owned()
             }
             Self::NotAvailable => {
-                "interactive pairing is not active on this server until post-quantum serving is \
-                 enabled"
+                "Interactive pairing is unavailable on this server. Check its identity and relay setup."
                     .to_owned()
             }
             Self::AttemptAlreadyOpen => {
-                "an interactive pairing attempt is already open; cancel or finish it first"
+                "An interactive pairing attempt is already open. Finish it or cancel it first."
                     .to_owned()
             }
             Self::InvalidInput(msg) => msg.clone(),
             Self::SelfPairingNotAllowed => {
-                "a server cannot interactively pair with itself".to_owned()
+                "A server cannot interactively pair with itself.".to_owned()
             }
-            Self::InviteNotLive => "invite is no longer live".to_owned(),
+            Self::InviteNotLive => "This invite is no longer live.".to_owned(),
         }
     }
 }
@@ -1585,6 +1584,17 @@ mod tests {
             .mutate_setting(SettingMutation::InteractivePairing { value: Some(true) })
             .await
             .unwrap();
+        // The other machine still refuses even with a current destination.
+        assert!(
+            l_admin
+                .start_interactive_laptop(StartInteractiveLaptopRequest {
+                    owner_id: Uuid::new_v4(),
+                    expected_serving_pin: desktop_core.fingerprint().to_hex(),
+                    selected_relay: relay_addr.to_string(),
+                })
+                .await
+                .is_err()
+        );
         l_admin
             .mutate_setting(SettingMutation::InteractivePairing { value: Some(true) })
             .await
@@ -1606,6 +1616,41 @@ mod tests {
             )
         );
 
+        async fn observer(server: &crate::server::RunningServer) -> reqwest::Response {
+            let descriptor = server.descriptor();
+            crate::runtime::loopback_http_client()
+                .get(format!("{}/v1/events", descriptor.base_url))
+                .bearer_auth(&descriptor.token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+        }
+        async fn assert_busy(response: &mut reqwest::Response, expected: bool) {
+            let expected_event = format!(
+                "event: {}\ndata: {expected}\n",
+                shaman_protocol::interactive_pairing::INTERACTIVE_BUSY_EVENT
+            );
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut data = String::new();
+                while !data.contains(&expected_event) {
+                    let bytes = response
+                        .chunk()
+                        .await
+                        .unwrap()
+                        .expect("observer remains attached");
+                    data.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            })
+            .await
+            .expect("busy standing reaches observer");
+        }
+        let mut observers = [observer(&d_server).await, observer(&d_server).await];
+        for response in &mut observers {
+            assert_busy(response, false).await;
+        }
+
         // 4. Explicit open on D, locked start on L!
         let d_owner = Uuid::new_v4();
         let l_owner = Uuid::new_v4();
@@ -1625,6 +1670,51 @@ mod tests {
             first_d,
             InteractiveDesktopState::AwaitingPeer { .. }
         ));
+
+        for response in &mut observers {
+            assert_busy(response, true).await;
+        }
+        let competing = StartInteractiveLaptopRequest {
+            owner_id: intruder_owner,
+            expected_serving_pin: desktop_core.fingerprint().to_hex(),
+            selected_relay: relay_addr.to_string(),
+        };
+        let assert_competing = |error: anyhow::Error| {
+            let refusal = error
+                .downcast_ref::<shaman_protocol::SessionError>()
+                .unwrap();
+            assert_eq!(
+                refusal.message,
+                InteractiveOpenFailure::AttemptAlreadyOpen.message()
+            );
+        };
+        assert_competing(
+            d_admin
+                .start_interactive_laptop(competing.clone())
+                .await
+                .err()
+                .unwrap(),
+        );
+
+        // A relay that was listed as waiting but is absent from the invite
+        // cannot claim the sender. Neither endpoint tries another address.
+        let mut unmatched = l_admin
+            .start_interactive_laptop(StartInteractiveLaptopRequest {
+                selected_relay: "https://other.example.com".into(),
+                ..competing.clone()
+            })
+            .await
+            .unwrap();
+        loop {
+            match unmatched.next().await.unwrap().unwrap() {
+                InteractiveLaptopState::Handshaking { selected_relay, .. } => {
+                    assert_eq!(selected_relay, "https://other.example.com")
+                }
+                InteractiveLaptopState::Closed { .. } => break,
+                _ => panic!("unoffered relay entered verification"),
+            }
+        }
+        assert!(d_pq.coordinator().has_live_attempt());
 
         // Another attached client cannot open a competing attempt!
         assert!(
@@ -1647,6 +1737,13 @@ mod tests {
             .await
             .expect("start laptop SSE");
 
+        assert_competing(
+            l_admin
+                .start_interactive_laptop(competing)
+                .await
+                .err()
+                .unwrap(),
+        );
         // Advance D to ShowingFirstCode and L to AwaitingFirstCode.
         let d_to_l = loop {
             match d_stream.next().await.unwrap().unwrap() {
@@ -1779,6 +1876,10 @@ mod tests {
             desktop_core.fingerprint().to_hex()
         );
 
+        for response in &mut observers {
+            assert_busy(response, false).await;
+        }
+        drop(observers);
         // 8. Delivery alone grants NOTHING: zero peers enrolled, invite still Outstanding!
         assert!(desktop_core.list_peers().is_empty());
         assert!(laptop_core.remotes().list().is_empty());

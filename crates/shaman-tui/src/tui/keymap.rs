@@ -1083,6 +1083,13 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Invite, KeyCode::Tab, KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectFocusNext),
         ),
+        (
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveWaiting,
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        ) => Some(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectInteractivePair,
+        )),
         (ConnectInputMode::Invite, KeyCode::Char('g'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectPasteSelected),
         ),

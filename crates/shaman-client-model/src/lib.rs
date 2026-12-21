@@ -83,6 +83,7 @@ pub mod icon_picker;
 pub mod identity_copy;
 pub mod identity_step;
 pub mod integrations;
+pub mod interactive;
 pub mod invite;
 pub use client::invite_ways;
 pub mod issues;

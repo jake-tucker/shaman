@@ -1513,6 +1513,13 @@ impl Window {
     }
 
     pub(crate) fn dismiss_settings(&mut self) {
+        if self
+            .interactive
+            .as_ref()
+            .is_some_and(|a| a.serial.is_some())
+        {
+            self.end_interactive();
+        }
         self.offer_setup = false;
         self.model.cancel_invite_ways();
         self.model.identity_step = Default::default();
@@ -2599,7 +2606,10 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 );
             } else if window.model.hide_relay_login() {
                 tx.focus_when_shown("relay-entry-address", true);
-            } else if !window.back_in_access(tx) && !window.step_back_in_settings(tx) {
+            } else if !window.end_visible_attempt(true, tx)
+                && !window.back_in_access(tx)
+                && !window.step_back_in_settings(tx)
+            {
                 window.close_settings(tx);
             }
         }
