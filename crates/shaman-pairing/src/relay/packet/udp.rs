@@ -37,13 +37,12 @@ pub trait PacketPort: Send + Sync {
     fn application_active(&self) -> bool {
         true
     }
-    /// Only called after the authenticated round trip on this specific port.
-    fn reflected(&self, _observed: SocketAddr) {}
     /// A verified echo from a granted destination. A short echo proves
     /// reachability but cannot establish that a QUIC datagram fits.
-    fn checked_echo(&self, _relay: SocketAddr, observed: SocketAddr, _full_size: bool) {
-        self.reflected(observed);
-    }
+    fn checked_echo(&self, _relay: SocketAddr, _observed: SocketAddr, _full_size: bool) {}
+    /// A full-size request left the port, but the discovery round
+    /// finished without a reply. A failed local send gives no evidence.
+    fn unanswered(&self, _relay: SocketAddr) {}
     /// True when this port can also send and receive UDP on another IP family
     /// (for example a dual-stack `[::]` socket) for secondary-family reflection.
     fn supports_family(&self, _addr: SocketAddr) -> bool {
@@ -133,6 +132,7 @@ enum Phase {
     Unbound,
     Discovering {
         sent: u8,
+        wrote: bool,
     },
     Verified {
         sized: Instant,
@@ -270,7 +270,10 @@ impl Path {
             return false;
         }
         self.relay = Some(addr);
-        self.phase = Phase::Discovering { sent: 0 };
+        self.phase = Phase::Discovering {
+            sent: 0,
+            wrote: false,
+        };
         true
     }
 
@@ -438,7 +441,11 @@ impl Path {
             }
             Phase::Discovering {
                 sent: INITIAL_CHECKS,
+                wrote,
             } => {
+                if wrote && let (Some(port), Some(relay)) = (&self.port, self.relay) {
+                    port.unanswered(relay);
+                }
                 if self.verified_destination.is_none() {
                     if !self.next_destination() {
                         return self.retire(control, queue);
@@ -458,7 +465,7 @@ impl Path {
         };
         let now = now();
         match &mut self.phase {
-            Phase::Discovering { sent } => {
+            Phase::Discovering { sent, .. } => {
                 if *sent > 0 {
                     port.retry_source();
                 }
@@ -475,7 +482,11 @@ impl Path {
             Phase::Rechecking { delay, .. } => *delay = (*delay * 2).min(Duration::from_secs(4)),
             Phase::Unbound | Phase::Cooling | Phase::Idle => return Ok(()),
         }
-        control.begin_size_check(addr, self.echo_network, now, |wire| port.send(addr, wire));
+        let sent =
+            control.begin_size_check(addr, self.echo_network, now, |wire| port.send(addr, wire));
+        if let Phase::Discovering { wrote, .. } = &mut self.phase {
+            *wrote |= sent == Some(true);
+        }
         if self.verified() {
             self.begin_secondary_reflect(control, now);
         }

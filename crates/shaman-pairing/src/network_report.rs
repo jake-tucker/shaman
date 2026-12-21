@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     hash::{BuildHasher, RandomState},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -24,6 +24,18 @@ pub struct UdpSource {
 #[derive(Default, Clone)]
 pub struct NetworkObservations(Arc<Mutex<Network>>);
 
+// Process-local equality tags let a port redact its first echo even
+// before a pairing claims the leg. They never leave this module.
+static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Source(u64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Destination(u64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MappedAddress(u64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Peer(u64);
+
 const LIMIT: usize = 32;
 const COMPARISON_WINDOW: Duration = Duration::from_secs(5);
 const PROBE_WINDOW: Duration = Duration::from_secs(60);
@@ -31,35 +43,35 @@ const PROBE_WINDOW: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Network {
     generation: u64,
-    keys: RandomState,
     ipv4: Family,
     ipv6: Family,
 }
 
 #[derive(Default)]
 struct Family {
-    latest: Option<Instant>,
+    last_reflection: Option<Instant>,
+    last_miss: Option<Instant>,
     full_size: Option<Instant>,
     mappings: VecDeque<Mapping>,
     peers: VecDeque<PeerProbe>,
 }
 
 struct PeerProbe {
-    peer: u64,
+    peer: Peer,
     outcome: DirectProbe,
     at: Instant,
 }
 
 // Only compare equality within this process and network generation.
 struct Mapping {
-    source: u64,
-    destination: u64,
-    observed: u64,
+    source: Source,
+    destination: Destination,
+    observed: MappedAddress,
     at: Instant,
 }
 
 impl Family {
-    fn snapshot(&self, now: Instant, peer: u64) -> UdpFamilyReport {
+    fn snapshot(&self, now: Instant, peer: Peer) -> UdpFamilyReport {
         let fresh = |t| now.saturating_duration_since(t) < COMPARISON_WINDOW;
         let mut varies = None;
         for (i, a) in self
@@ -74,9 +86,11 @@ impl Family {
                 }
             }
         }
+        let recent = |t| now.saturating_duration_since(t) < PROBE_WINDOW;
         UdpFamilyReport {
-            reflected: self.latest.is_some_and(fresh),
-            full_size: self.full_size.is_some_and(fresh),
+            no_echo: self.last_miss.is_some_and(recent) && self.last_miss > self.last_reflection,
+            reflected: self.last_reflection.is_some_and(recent),
+            full_size: self.full_size.is_some_and(recent),
             mapping_varies: varies,
             direct: self
                 .peers
@@ -98,66 +112,88 @@ impl NetworkObservations {
         }
     }
 
-    /// Called only for an authenticated echo on an approved destination.
-    /// Unknown or wildcard sources still give evidence of UDP reachability.
-    pub fn reflected(
-        &self,
-        generation: u64,
-        source: Option<UdpSource>,
-        relay: SocketAddr,
-        observed: SocketAddr,
-        full_size: bool,
-    ) {
+    pub fn recorder(&self, generation: u64) -> NetworkRecorder {
+        NetworkRecorder {
+            observations: self.clone(),
+            generation,
+        }
+    }
+
+    pub(crate) fn forget(&self, peer: Fingerprint) {
         let mut network = self.0.lock().unwrap();
-        if generation != network.generation || relay.is_ipv4() != observed.is_ipv4() {
+        let key = Peer(KEYS.hash_one(peer));
+        network.ipv4.peers.retain(|p| p.peer != key);
+        network.ipv6.peers.retain(|p| p.peer != key);
+    }
+
+    pub fn snapshot(&self, peer: Fingerprint) -> NetworkReport {
+        let network = self.0.lock().unwrap();
+        let now = Instant::now();
+        let peer = Peer(KEYS.hash_one(peer));
+        NetworkReport {
+            ipv4: network.ipv4.snapshot(now, peer),
+            ipv6: network.ipv6.snapshot(now, peer),
+        }
+    }
+}
+
+/// Bound once to an attempt. Delayed results cannot follow a network change.
+#[derive(Clone)]
+pub struct NetworkRecorder {
+    observations: NetworkObservations,
+    generation: u64,
+}
+
+impl NetworkRecorder {
+    fn relay_check(&self, check: RelayCheck) {
+        let mut network = self.observations.0.lock().unwrap();
+        let now = Instant::now();
+        if self.generation != network.generation
+            || now.saturating_duration_since(check.at) >= PROBE_WINDOW
+        {
             return;
         }
-        let now = Instant::now();
-        let Network {
-            keys, ipv4, ipv6, ..
-        } = &mut *network;
-        let family = if relay.is_ipv4() { ipv4 } else { ipv6 };
-        family.latest = Some(now);
-        if full_size {
-            family.full_size = Some(now);
-        }
-        let Some(source) =
-            source.filter(|s| !s.local.is_unspecified() && s.local.is_ipv4() == relay.is_ipv4())
-        else {
+        let family = if check.ipv4 {
+            &mut network.ipv4
+        } else {
+            &mut network.ipv6
+        };
+        let RelayOutcome::Echo { full_size, mapping } = check.outcome else {
+            family.last_miss = family.last_miss.max(Some(check.at));
             return;
         };
-        let source = keys.hash_one(source);
-        let destination = keys.hash_one(relay);
-        family.mappings.retain(|m| {
-            (m.source != source || m.destination != destination)
-                && now.saturating_duration_since(m.at) < COMPARISON_WINDOW
-        });
+        family.last_reflection = family.last_reflection.max(Some(check.at));
+        if full_size {
+            family.full_size = family.full_size.max(Some(check.at));
+        }
+        let Some(mapping) = mapping else {
+            return;
+        };
+        if now.saturating_duration_since(check.at) >= COMPARISON_WINDOW {
+            return;
+        }
+        let same = |m: &Mapping| m.source == mapping.source && m.destination == mapping.destination;
+        if family.mappings.iter().any(|m| same(m) && m.at > check.at) {
+            return;
+        }
+        family
+            .mappings
+            .retain(|m| !same(m) && now.saturating_duration_since(m.at) < COMPARISON_WINDOW);
         if family.mappings.len() == LIMIT {
             family.mappings.pop_front();
         }
-        family.mappings.push_back(Mapping {
-            source,
-            destination,
-            observed: keys.hash_one(observed),
-            at: now,
-        });
+        family.mappings.push_back(mapping);
     }
 
     /// Only the family of the destination survives this call. Return
     /// whether a subscriber needs to refresh its displayed details.
-    pub fn probe_result(
-        &self,
-        generation: u64,
-        peer: Fingerprint,
-        target: IpAddr,
-        outcome: DirectProbe,
-    ) -> bool {
-        let mut network = self.0.lock().unwrap();
-        if generation != network.generation {
+    pub fn probe_result(&self, peer: Fingerprint, target: IpAddr, outcome: DirectProbe) -> bool {
+        let mut network = self.observations.0.lock().unwrap();
+        if self.generation != network.generation {
             return false;
         }
         let now = Instant::now();
-        let peer = network.keys.hash_one(peer);
+        let peer = Peer(KEYS.hash_one(peer));
         let family = if target.is_ipv4() {
             &mut network.ipv4
         } else {
@@ -184,21 +220,168 @@ impl NetworkObservations {
         });
         changed
     }
+}
 
-    pub(crate) fn forget(&self, peer: Fingerprint) {
-        let mut network = self.0.lock().unwrap();
-        let key = network.keys.hash_one(peer);
-        network.ipv4.peers.retain(|p| p.peer != key);
-        network.ipv6.peers.retain(|p| p.peer != key);
+/// A port can finish its initial size check before its connection has
+/// authenticated. Keep just a few redacted results until the first demand.
+#[derive(Default)]
+pub struct RelayChecks {
+    recorder: Option<NetworkRecorder>,
+    pending: VecDeque<RelayCheck>,
+}
+
+struct RelayCheck {
+    ipv4: bool,
+    at: Instant,
+    outcome: RelayOutcome,
+}
+
+enum RelayOutcome {
+    Unanswered,
+    Echo {
+        full_size: bool,
+        mapping: Option<Mapping>,
+    },
+}
+
+impl RelayChecks {
+    pub fn attach(&mut self, recorder: NetworkRecorder) {
+        if self.recorder.is_none() {
+            for check in self.pending.drain(..) {
+                recorder.relay_check(check);
+            }
+            self.recorder = Some(recorder);
+        }
     }
 
-    pub fn snapshot(&self, peer: Fingerprint) -> NetworkReport {
-        let network = self.0.lock().unwrap();
-        let now = Instant::now();
-        let peer = network.keys.hash_one(peer);
-        NetworkReport {
-            ipv4: network.ipv4.snapshot(now, peer),
-            ipv6: network.ipv6.snapshot(now, peer),
+    /// A new grant on the same network inherits only the reporting target.
+    pub fn restarted(&self) -> Self {
+        Self {
+            recorder: self.recorder.clone(),
+            pending: VecDeque::new(),
         }
+    }
+
+    fn record(&mut self, check: RelayCheck) {
+        if let Some(recorder) = &self.recorder {
+            recorder.relay_check(check);
+        } else {
+            if self.pending.len() == 8 {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(check);
+        }
+    }
+
+    pub fn unanswered(&mut self, relay: SocketAddr) {
+        self.record(RelayCheck {
+            ipv4: relay.is_ipv4(),
+            at: Instant::now(),
+            outcome: RelayOutcome::Unanswered,
+        });
+    }
+
+    /// Only authenticated replies from approved destinations reach here.
+    /// When the kernel cannot identify a source, record reachability alone.
+    pub fn reflected(
+        &mut self,
+        source: Option<UdpSource>,
+        relay: SocketAddr,
+        observed: SocketAddr,
+        full_size: bool,
+    ) {
+        if relay.is_ipv4() != observed.is_ipv4() {
+            return;
+        }
+        let at = Instant::now();
+        let mapping = source
+            .filter(|s| !s.local.is_unspecified() && s.local.is_ipv4() == relay.is_ipv4())
+            .map(|source| Mapping {
+                source: Source(KEYS.hash_one(source)),
+                destination: Destination(KEYS.hash_one(relay)),
+                observed: MappedAddress(KEYS.hash_one(observed)),
+                at,
+            });
+        self.record(RelayCheck {
+            ipv4: relay.is_ipv4(),
+            at,
+            outcome: RelayOutcome::Echo { full_size, mapping },
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn mapping_comparisons_expire_before_the_recent_attempt() {
+        let reports = NetworkObservations::default();
+        let mut checks = RelayChecks::default();
+        checks.attach(reports.recorder(0));
+        let peer = Fingerprint::compute(b"one");
+        let local = "192.0.2.1".parse().unwrap();
+        let source = UdpSource {
+            socket: 1,
+            local,
+            interface: Some(1),
+        };
+        for port in [4000, 4001] {
+            checks.reflected(
+                Some(source),
+                SocketAddr::new(local, port),
+                "198.51.100.1:9000".parse().unwrap(),
+                true,
+            );
+        }
+        reports
+            .recorder(0)
+            .probe_result(peer, local, DirectProbe::NoReply);
+        assert_eq!(reports.snapshot(peer).ipv4.mapping_varies, Some(false));
+        tokio::time::advance(COMPARISON_WINDOW).await;
+        let current = reports.snapshot(peer).ipv4;
+        assert_eq!(current.mapping_varies, None);
+        assert!(current.reflected && current.full_size);
+        assert_eq!(current.direct, Some(DirectProbe::NoReply));
+        tokio::time::advance(PROBE_WINDOW - COMPARISON_WINDOW).await;
+        assert_eq!(reports.snapshot(peer), NetworkReport::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_echo_and_restarted_leg_keep_the_original_generation() {
+        let observations = NetworkObservations::default();
+        let peer = Fingerprint::compute(b"client");
+        let relay = "192.0.2.2:443".parse().unwrap();
+        let mut checks = RelayChecks::default();
+        checks.reflected(None, relay, "192.0.2.3:456".parse().unwrap(), true);
+        assert!(!observations.snapshot(peer).ipv4.reflected);
+        checks.attach(observations.recorder(0));
+        assert!(observations.snapshot(peer).ipv4.full_size);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut next = checks.restarted();
+        next.unanswered(relay);
+        assert!(observations.snapshot(peer).ipv4.no_echo);
+        observations.network_changed(1);
+        next.attach(observations.recorder(1));
+        next.unanswered(relay);
+        assert_eq!(observations.snapshot(peer), NetworkReport::default());
+    }
+
+    #[test]
+    fn reports_evict_the_oldest_peer_and_forget_a_removed_peer() {
+        let reports = NetworkObservations::default();
+        let recorder = reports.recorder(0);
+        let target = "192.0.2.1".parse().unwrap();
+        let peer = |i: usize| Fingerprint::compute(&i.to_ne_bytes());
+        for i in 0..=LIMIT {
+            recorder.probe_result(peer(i), target, DirectProbe::NoReply);
+        }
+        assert_eq!(reports.snapshot(peer(0)), NetworkReport::default());
+        assert_eq!(
+            reports.snapshot(peer(1)).ipv4.direct,
+            Some(DirectProbe::NoReply)
+        );
+        reports.forget(peer(1));
+        assert_eq!(reports.snapshot(peer(1)), NetworkReport::default());
     }
 }

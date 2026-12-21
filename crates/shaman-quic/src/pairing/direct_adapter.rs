@@ -329,7 +329,7 @@ impl CustomCarrier for DirectH3Carrier {
                 self.conn.quic_connection().reset_all_path_measurements();
             }
             if changed || current.as_ref().is_none_or(|old| old.foreground) != demand.foreground {
-                paths.refresh_ports(demand.foreground, changed);
+                paths.refresh_ports(&demand, changed);
             }
             shaman_pairing::traversal_event!("client demand server={} network={} foreground={} upgrades={} standby={:?} relay={} changed_network={changed}",
                 demand.server.short_hex(),demand.network,demand.foreground,demand.upgrades,demand.standby,demand.relay.is_some());

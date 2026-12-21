@@ -78,6 +78,7 @@ pub(in crate::packet) struct PinnedSource {
     #[cfg(feature = "test-support")]
     pub(in crate::packet) fail_send: Arc<AtomicBool>,
     pub(super) ip: IpAddr,
+    pub(super) interface: Option<u32>,
     lost: Arc<AtomicBool>,
     address: Weak<()>,
     preferred: Weak<Mutex<Option<IpAddr>>>,
@@ -123,6 +124,7 @@ impl RelayPort {
         cache: &mut SourceCache,
         sources: Sources,
     ) {
+        let interface = sources.interface.as_ref().and_then(|(_, index)| *index);
         let network = cache.0.entry(sources.interface).or_default();
         let mut addresses: Vec<_> = std::iter::once(sources.default)
             .chain(sources.alternatives)
@@ -162,6 +164,7 @@ impl RelayPort {
                 fail_send: Arc::default(),
                 lost: Arc::default(),
                 ip,
+                interface,
                 address: Arc::downgrade(&network.addresses[&ip]),
                 preferred: Arc::downgrade(&network.preferred),
             })

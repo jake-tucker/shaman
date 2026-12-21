@@ -90,6 +90,12 @@ The coordinator now clears evidence when the network changes, even while paused.
 
 Run `cargo nextest run --locked --test multipath_coordination --test h3_pairing_application --stress-count 20 --success-output immediate -E 'test(source_loss_switches) | test(network_change_preserves) | test(lan_only_handoff) | test(changing_network_cancels) | test(phone_viewing_batches)'`.
 
+## Local results for relay diagnostics
+
+Connection details now distinguish a relay check that got no reply, a short or full-size reply, an unanswered direct probe, an authenticated answer and a QUIC-validated path. The last direct result belongs to the selected peer. Relay observations are shared locally within a network generation. Both expire after 60 seconds. The snapshot contains no addresses, and the note shared with peers omits these observations.
+
+The [Linux namespace fixture](validation/phase-4-udp-traversal.md#4-reproducible-commands-placeholders) sent full-size checks from one socket to two lab destinations. With only one reply the comparison stayed unknown. The second reply showed the same mapping under independent translation and a different mapping under destination-dependent translation. Blocking outgoing UDP produced two unanswered checks. The comparison expires after five seconds and requires the same local socket, address, interface when known, and address family. Separate HTTP/3 tests cover IPv6-only success and refreshing a relay leg. These diagnostics add no discovery traffic and do not change retry timing.
+
 ## Local results for silent loss
 
 Twenty runs of `udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replacement` on the unchanged `18b60dfd5` build measured p95 of 26 ms to output and 920 ms to control during active one-way loss. The 500 ms investigation threshold still warrants attention for control. The loss did not trigger a network notification.

@@ -1021,6 +1021,9 @@ pub enum DirectProbe {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UdpFamilyReport {
+    /// At least one full-size request left the port and the round
+    /// completed without an authenticated echo.
+    pub no_echo: bool,
     pub reflected: bool,
     pub full_size: bool,
     pub mapping_varies: Option<bool>,
@@ -1036,35 +1039,41 @@ pub struct NetworkReport {
 
 impl NetworkReport {
     fn relay_note(&self) -> Option<String> {
-        let families = [("IPv6", self.ipv6), ("IPv4", self.ipv4)];
-        if families
-            .iter()
-            .any(|(_, f)| f.direct == Some(DirectProbe::Validated))
-        {
-            return None;
-        }
-        let (name, family) = families
+        // Describe the furthest failed step. A success on the other
+        // family is independent. Prefer concrete mapping evidence on ties.
+        let (name, family) = [("IPv4", self.ipv4), ("IPv6", self.ipv6)]
             .into_iter()
-            .filter(|(_, f)| f.direct.is_some())
+            .filter(|(_, f)| {
+                f.direct != Some(DirectProbe::Validated)
+                    && (f.direct.is_some() || f.reflected || f.no_echo)
+            })
             .max_by_key(|(_, f)| {
                 (
                     f.direct == Some(DirectProbe::Answered),
+                    f.direct == Some(DirectProbe::NoReply),
+                    f.mapping_varies == Some(true),
                     f.full_size,
                     f.reflected,
                 )
             })?;
-        let mut note = String::from("Using relay. ");
-        if family.reflected {
-            note.push_str(&format!("{name} reached a relay. "));
+        let mut note = String::from("Using relay.");
+        if family.no_echo {
+            note.push_str(&format!(
+                " Recent {name} UDP checks to a relay went unanswered."
+            ));
+        } else if family.full_size {
+            note.push_str(&format!(" A relay returned a full-size {name} UDP packet."));
+        } else if family.reflected {
+            note.push_str(&format!(" A relay answered a short {name} UDP check."));
         }
-        match family.direct? {
-            DirectProbe::NoReply => note.push_str(&format!(
-                "The other machine didn’t answer direct {name} probes."
+        match family.direct {
+            Some(DirectProbe::NoReply) => note.push_str(&format!(
+                " The other machine didn’t answer direct {name} probes."
             )),
-            DirectProbe::Answered => note.push_str(&format!(
-                "The other machine answered {name} probes. QUIC hasn’t validated a direct path."
+            Some(DirectProbe::Answered) => note.push_str(&format!(
+                " The other machine answered direct {name} probes. QUIC hasn’t validated that path."
             )),
-            DirectProbe::Validated => return None,
+            Some(DirectProbe::Validated) | None => {}
         }
         if family.mapping_varies == Some(true) {
             note.push_str(" UDP mappings differed across relay destinations.");

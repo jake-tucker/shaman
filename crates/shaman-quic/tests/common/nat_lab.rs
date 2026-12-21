@@ -21,11 +21,7 @@ pub(super) struct Observations {
     pub dropped_size: AtomicUsize,
 }
 
-pub(super) async fn start(
-    case: &str,
-    endpoints: [SocketAddr; 2],
-    tasks: &mut JoinSet<()>,
-) -> ([SocketAddr; 2], Arc<Observations>) {
+fn lab(mode: &str, case: &str) -> Command {
     let mut command = if cfg!(windows) {
         let mut wsl = Command::new("wsl.exe");
         wsl.args(["--", "unshare"]);
@@ -33,19 +29,76 @@ pub(super) async fn start(
     } else {
         Command::new("unshare")
     };
-    let mut child = command
+    command
         .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .args([
             "-Urn",
             "python3",
             "-u",
             "scripts/phase-4-nat.py",
-            "--bridge",
+            mode,
             case,
         ])
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+#[ignore = "requires Linux user namespaces and nftables (WSL on Windows)"]
+async fn linux_nat_local_report() {
+    use shaman_pairing::network_report::{NetworkObservations, RelayChecks, UdpSource};
+    let peer = shaman_identity::Fingerprint::compute(b"lab");
+    for (case, expected) in [
+        ("independent", Some(false)),
+        ("mapping", Some(true)),
+        ("blocked", None),
+    ] {
+        let data = lab("--report", case).output().await.unwrap();
+        assert!(data.status.success(), "lab case {case} failed");
+        let observations = NetworkObservations::default();
+        let mut checks = RelayChecks::default();
+        checks.attach(observations.recorder(0));
+        let mut count = 0;
+        for line in std::str::from_utf8(&data.stdout).unwrap().lines() {
+            let (relay, mapped) = line.split_once(' ').unwrap();
+            if mapped == "-" {
+                checks.unanswered(relay.parse().unwrap());
+                continue;
+            }
+            let source = UdpSource {
+                local: "10.0.1.2".parse().unwrap(),
+                interface: Some(1),
+                socket: 1,
+            };
+            checks.reflected(
+                Some(source),
+                relay.parse().unwrap(),
+                mapped.parse().unwrap(),
+                true,
+            );
+            count += 1;
+            if count == 1 {
+                assert_eq!(observations.snapshot(peer).ipv4.mapping_varies, None);
+            }
+        }
+        let report = observations.snapshot(peer);
+        assert_eq!(count, if expected.is_some() { 2 } else { 0 });
+        assert_eq!(report.ipv4.mapping_varies, expected);
+        assert_eq!(report.ipv4.no_echo, expected.is_none());
+        assert_eq!(report.ipv4.full_size, expected.is_some());
+        assert_eq!(report.ipv4.reflected, expected.is_some());
+        assert!(report.ipv4.direct.is_none());
+    }
+}
+
+pub(super) async fn start(
+    case: &str,
+    endpoints: [SocketAddr; 2],
+    tasks: &mut JoinSet<()>,
+) -> ([SocketAddr; 2], Arc<Observations>) {
+    let mut child = lab("--bridge", case)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();

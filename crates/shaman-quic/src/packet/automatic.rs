@@ -150,10 +150,18 @@ pub(super) struct Observation {
     udp: tokio::sync::watch::Sender<bool>,
     reflections: Mutex<Reflections>,
     ready: watch::Sender<bool>,
-    report: OnceLock<(u64, shaman_pairing::network_report::NetworkObservations)>,
+    checks: Mutex<shaman_pairing::network_report::RelayChecks>,
 }
 
 impl Observation {
+    fn restart(&self) -> Arc<Self> {
+        self.invalidate();
+        Arc::new(Self {
+            checks: Mutex::new(self.checks.lock().unwrap().restarted()),
+            ..Self::default()
+        })
+    }
+
     pub(super) fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
         self.clear();
@@ -278,21 +286,78 @@ impl PacketPort for Negotiated {
                 Scheduler::Server(handle) => *handle.primary().borrow() == owner,
             }
     }
-    fn checked_echo(&self, relay: SocketAddr, observed: SocketAddr, full_size: bool) {
+    fn unanswered(&self, relay: SocketAddr) {
         if !self.observation.invalidated.load(Ordering::Acquire)
             && !self.source_lost()
-            && let Some((generation, report)) = self.observation.report.get()
+            && self.routes.upgrade().is_some_and(|routes| !routes.serving)
         {
+            self.observation.checks.lock().unwrap().unanswered(relay);
+        }
+    }
+
+    fn checked_echo(&self, relay: SocketAddr, observed: SocketAddr, full_size: bool) {
+        if self.observation.invalidated.load(Ordering::Acquire) || self.source_lost() {
+            return;
+        }
+        if self.routes.upgrade().is_some_and(|routes| !routes.serving) {
             let source = match &self.transport {
                 Some(Transport::Shared(port)) => Some(port.udp_source(relay)),
                 _ => None,
             };
-            report.reflected(*generation, source, relay, observed, full_size);
+            self.observation
+                .checks
+                .lock()
+                .unwrap()
+                .reflected(source, relay, observed, full_size);
         }
-        self.reflected(observed);
+        self.record_reflection(observed);
     }
 
-    fn reflected(&self, observed: SocketAddr) {
+    fn supports_family(&self, addr: SocketAddr) -> bool {
+        matches!(&self.transport, Some(Transport::Shared(port)) if port.supports(addr))
+    }
+
+    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+        if self.observation.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        match &self.transport {
+            Some(Transport::Shared(port)) => {
+                let sent = port.send(to, wire);
+                if !sent && self.source_lost() {
+                    self.observation.clear();
+                }
+                sent
+            }
+            Some(Transport::RelayOnly(socket)) => {
+                socket.try_send(wire).is_ok_and(|n| n == wire.len())
+            }
+            None => false,
+        }
+    }
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
+        if self.observation.invalidated.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
+        match &mut self.transport {
+            Some(Transport::Shared(port)) => port.poll_recv(cx),
+            Some(Transport::RelayOnly(socket)) => {
+                let mut buf = [0; MAX_PACKET_LEN + 33];
+                let mut data = tokio::io::ReadBuf::new(&mut buf);
+                let result = std::task::ready!(socket.poll_recv(cx, &mut data));
+                Poll::Ready(
+                    result
+                        .ok()
+                        .and_then(|_| Some((socket.peer_addr().ok()?, data.filled().to_vec()))),
+                )
+            }
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+impl Negotiated {
+    fn record_reflection(&self, observed: SocketAddr) {
         if self.observation.invalidated.load(Ordering::Acquire) {
             return;
         }
@@ -343,47 +408,6 @@ impl PacketPort for Negotiated {
                     shared.local
                 );
             }
-        }
-    }
-    fn supports_family(&self, addr: SocketAddr) -> bool {
-        matches!(&self.transport, Some(Transport::Shared(port)) if port.supports(addr))
-    }
-
-    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
-        if self.observation.invalidated.load(Ordering::Acquire) {
-            return false;
-        }
-        match &self.transport {
-            Some(Transport::Shared(port)) => {
-                let sent = port.send(to, wire);
-                if !sent && self.source_lost() {
-                    self.observation.clear();
-                }
-                sent
-            }
-            Some(Transport::RelayOnly(socket)) => {
-                socket.try_send(wire).is_ok_and(|n| n == wire.len())
-            }
-            None => false,
-        }
-    }
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
-        if self.observation.invalidated.load(Ordering::Acquire) {
-            return Poll::Ready(None);
-        }
-        match &mut self.transport {
-            Some(Transport::Shared(port)) => port.poll_recv(cx),
-            Some(Transport::RelayOnly(socket)) => {
-                let mut buf = [0; MAX_PACKET_LEN + 33];
-                let mut data = tokio::io::ReadBuf::new(&mut buf);
-                let result = std::task::ready!(socket.poll_recv(cx, &mut data));
-                Poll::Ready(
-                    result
-                        .ok()
-                        .and_then(|_| Some((socket.peer_addr().ok()?, data.filled().to_vec()))),
-                )
-            }
-            None => Poll::Ready(None),
         }
     }
 }
@@ -563,7 +587,7 @@ impl PacketRoutes {
 impl ClientPaths {
     /// A generation belongs to the leg, including when multiple pairings
     /// share an endpoint. A delayed echo cannot adopt a newer generation.
-    pub(super) fn observe_network(&self, demand: &shaman_pairing::PacketDemand) {
+    pub(super) fn attach_report(&self, demand: &shaman_pairing::PacketDemand) {
         let table = self.routes.0.table.lock().unwrap();
         for entry in table.entries.values() {
             if entry
@@ -573,15 +597,21 @@ impl ClientPaths {
             {
                 entry
                     .observation
-                    .report
-                    .get_or_init(|| (demand.network, demand.observations.clone()));
+                    .checks
+                    .lock()
+                    .unwrap()
+                    .attach(demand.recorder());
             }
         }
     }
 
     /// Fence every old echo before publishing new device facts to the
     /// traversal driver. A foreground return needs fresh validation too.
-    pub(crate) fn refresh_ports(&self, foreground: bool, network_changed: bool) {
+    pub(crate) fn refresh_ports(
+        &self,
+        demand: &shaman_pairing::PacketDemand,
+        network_changed: bool,
+    ) {
         if self.routes.0.shared.is_some() {
             return;
         }
@@ -608,7 +638,13 @@ impl ClientPaths {
             };
             entry.observation.invalidate();
             entry.observation = Arc::default();
-            if foreground {
+            if demand.foreground {
+                entry
+                    .observation
+                    .checks
+                    .lock()
+                    .unwrap()
+                    .attach(demand.recorder());
                 self.routes.activate(leg, entry.observation.clone());
             } else {
                 let _ = leg.carrier().request(None);
@@ -713,8 +749,7 @@ impl ClientPaths {
                     entry.owner == owner && Arc::ptr_eq(&entry.observation, &observation)
                 })?;
                 let leg = entry.leg.as_ref().filter(|leg| !leg.is_closed())?;
-                observation.invalidate();
-                observation = Arc::default();
+                observation = observation.restart();
                 entry.observation = observation.clone();
                 ready = observation.ready.subscribe();
                 traversal_event!(
@@ -852,13 +887,13 @@ async fn missed_echo_withdraws_unused_reflection_until_the_same_port_answers() {
         transport: None,
     };
     let observed = "192.0.2.5:63929".parse().unwrap();
-    relay.reflected(observed);
+    relay.record_reflection(observed);
     assert!(*observation.ready.borrow());
     relay.suspend_reflection();
     assert!(!*observation.ready.borrow(), "view opened during recheck");
     assert!(observation.reflections.lock().unwrap().is_empty());
     assert!(!observation.retired.load(Ordering::Acquire));
-    relay.reflected(observed);
+    relay.record_reflection(observed);
     assert!(*observation.ready.borrow());
     assert!(!observation.reflections.lock().unwrap().is_empty());
 }
@@ -892,8 +927,8 @@ async fn dual_stack_socket_reflects_both_families_and_probes_ipv4_peer() {
 
     let v6_obs: SocketAddr = "[2001:db8::10]:7777".parse().unwrap();
     let v4_obs: SocketAddr = "198.51.100.10:7777".parse().unwrap();
-    server_relay.reflected(v6_obs);
-    server_relay.reflected(v4_obs);
+    server_relay.record_reflection(v6_obs);
+    server_relay.record_reflection(v4_obs);
     assert!(*server_obs.ready.borrow());
 
     let v4_only_offer = ProbeOffer {

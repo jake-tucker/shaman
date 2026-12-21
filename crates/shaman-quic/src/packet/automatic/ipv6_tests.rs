@@ -34,7 +34,7 @@ async fn ipv6_shared_reflection_retries_another_source_without_rebinding() {
     .unwrap();
     assert_eq!(from, SocketAddr::from((local, port)));
     // A translated public address is not a local source.
-    leg.reflected("[2001:db8::ffff]:31220".parse().unwrap());
+    leg.record_reflection("[2001:db8::ffff]:31220".parse().unwrap());
     // macOS may change its first choice without changing any address.
     routes.set_test_sources(other, vec![default, local]);
     assert!(leg.bind_relay(relay, [1; 11]));
@@ -51,7 +51,7 @@ async fn ipv6_shared_reflection_retries_another_source_without_rebinding() {
         !leg.send(relay, &[2; 72]),
         "new address set starts with the OS choice"
     );
-    old.reflected("[2001:db8::ffff]:31220".parse().unwrap());
+    old.record_reflection("[2001:db8::ffff]:31220".parse().unwrap());
     assert!(
         old.send(relay, &wire),
         "another leg discovering a new privacy address must not kill a working source"
@@ -117,7 +117,7 @@ async fn ipv6_shared_server_claim_requires_the_verified_local_destination() {
             transport: None,
         };
         assert!(leg.bind_relay(relay, [1; 11]));
-        leg.reflected(local);
+        leg.record_reflection(local);
         let mut probes = routes
             .0
             .listener

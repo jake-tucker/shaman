@@ -2164,6 +2164,8 @@ impl H3PairingBinder for NoopBinder {
 fn local_network_report_compares_only_matching_sources_and_expires_on_roam() {
     use shaman_pairing::network_report::{NetworkObservations, UdpSource};
     let observations = NetworkObservations::default();
+    let mut checks = shaman_pairing::network_report::RelayChecks::default();
+    checks.attach(observations.recorder(0));
     let peer = shaman_identity::Fingerprint::compute(b"desk");
     let source = UdpSource {
         socket: 1,
@@ -2176,11 +2178,10 @@ fn local_network_report_compares_only_matching_sources_and_expires_on_roam() {
     let other = "203.0.113.1:9001".parse().unwrap();
     let report = || observations.snapshot(peer);
     assert!(!report().ipv4.reflected);
-    observations.reflected(0, Some(source), a, first, false);
+    checks.reflected(Some(source), a, first, false);
     assert!(report().ipv4.reflected);
     assert!(!report().ipv4.full_size);
-    observations.reflected(
-        0,
+    checks.reflected(
         Some(UdpSource {
             socket: 2,
             ..source
@@ -2189,8 +2190,7 @@ fn local_network_report_compares_only_matching_sources_and_expires_on_roam() {
         other,
         true,
     );
-    observations.reflected(
-        0,
+    checks.reflected(
         Some(UdpSource {
             interface: Some(7),
             ..source
@@ -2200,9 +2200,9 @@ fn local_network_report_compares_only_matching_sources_and_expires_on_roam() {
         true,
     );
     assert_eq!(report().ipv4.mapping_varies, None);
-    observations.reflected(0, Some(source), b, first, true);
+    checks.reflected(Some(source), b, first, true);
     assert_eq!(report().ipv4.mapping_varies, Some(false));
-    observations.reflected(0, Some(source), b, other, true);
+    checks.reflected(Some(source), b, other, true);
     assert_eq!(report().ipv4.mapping_varies, Some(true));
     assert!(report().ipv4.full_size);
     assert!(!report().ipv6.reflected);
@@ -2218,7 +2218,7 @@ fn local_network_report_compares_only_matching_sources_and_expires_on_roam() {
         assert!(!rendered.contains(secret));
     }
     observations.network_changed(1);
-    observations.reflected(0, Some(source), b, other, true);
+    checks.reflected(Some(source), b, other, true);
     assert_eq!(report(), Default::default());
 }
 
@@ -2231,11 +2231,12 @@ fn local_network_report_tracks_peer_progress_without_disclosing_it_to_other_mach
         connectivity::DirectProbe,
     };
     let observations = NetworkObservations::default();
+    let mut checks = shaman_pairing::network_report::RelayChecks::default();
+    checks.attach(observations.recorder(0));
     let peer = Fingerprint::compute(b"desk");
     let other = Fingerprint::compute(b"laptop");
     let address = "2001:db8::3".parse().unwrap();
-    observations.reflected(
-        0,
+    checks.reflected(
         None,
         "[2001:db8::1]:443".parse().unwrap(),
         "[2001:db8::2]:9000".parse().unwrap(),
@@ -2246,8 +2247,17 @@ fn local_network_report_tracks_peer_progress_without_disclosing_it_to_other_mach
         network_report: Some(observations.snapshot(id)),
         ..Default::default()
     };
-    assert!(details(peer).diagnostic_note().is_none());
-    observations.probe_result(0, peer, address, DirectProbe::NoReply);
+    let note = details(peer)
+        .diagnostic_note()
+        .expect("reflection alone is evidence");
+    assert!(
+        note.contains("full-size") && note.contains("IPv6"),
+        "{note}"
+    );
+    assert!(!note.contains("direct"));
+    observations
+        .recorder(0)
+        .probe_result(peer, address, DirectProbe::NoReply);
     let mut failed = details(peer);
     let note = failed.diagnostic_note().unwrap();
     assert!(
@@ -2255,20 +2265,65 @@ fn local_network_report_tracks_peer_progress_without_disclosing_it_to_other_mach
         "{note}"
     );
     assert!(failed.shared_diagnostic_note().is_none());
-    assert!(details(other).diagnostic_note().is_none());
+    assert!(!details(other).diagnostic_note().unwrap().contains("direct"));
     assert!(observations.snapshot(other).ipv6.full_size);
     assert!(observations.snapshot(peer).ipv4.direct.is_none());
     failed.diagnostic_reason = Some(RemoteDiagnosticReason::ListenerClosed);
     assert_eq!(failed.diagnostic_note(), failed.shared_diagnostic_note());
-    observations.probe_result(0, peer, address, DirectProbe::Answered);
+    observations
+        .recorder(0)
+        .probe_result(peer, address, DirectProbe::Answered);
     assert!(details(peer).diagnostic_note().unwrap().contains("QUIC"));
-    observations.probe_result(0, peer, address, DirectProbe::Validated);
+    observations
+        .recorder(0)
+        .probe_result(peer, address, DirectProbe::Validated);
     assert!(details(peer).diagnostic_note().is_none());
     assert_eq!(
         observations.snapshot(peer).ipv6.direct,
         Some(DirectProbe::Validated)
     );
+    // An earlier IPv6 success cannot mask a later failed IPv4 attempt.
+    observations
+        .recorder(0)
+        .probe_result(peer, "192.0.2.2".parse().unwrap(), DirectProbe::NoReply);
+    let later = details(peer).diagnostic_note().unwrap();
+    assert!(
+        later.contains("direct IPv4") && later.contains("didn’t answer"),
+        "{later}"
+    );
     observations.network_changed(1);
-    observations.probe_result(0, peer, address, DirectProbe::NoReply);
+    observations
+        .recorder(0)
+        .probe_result(peer, address, DirectProbe::NoReply);
     assert_eq!(observations.snapshot(peer), Default::default());
+}
+
+#[test]
+fn local_network_report_prefers_mapping_evidence_when_both_families_time_out() {
+    use shaman_protocol::connectivity::{DirectProbe, NetworkReport, UdpFamilyReport};
+    use shaman_protocol::{RemoteConnectivitySnapshot, ServingPathKind};
+
+    let unanswered = UdpFamilyReport {
+        reflected: true,
+        direct: Some(DirectProbe::NoReply),
+        ..Default::default()
+    };
+    let snapshot = RemoteConnectivitySnapshot {
+        selected_work_path: Some(ServingPathKind::RelayQuic),
+        network_report: Some(NetworkReport {
+            ipv4: unanswered,
+            ipv6: UdpFamilyReport {
+                mapping_varies: Some(true),
+                ..unanswered
+            },
+        }),
+        ..Default::default()
+    };
+    let message = snapshot.diagnostic_note().unwrap();
+    assert!(
+        message.contains("IPv6") && message.contains("mappings differed"),
+        "{message}"
+    );
+    assert!(!message.contains("full-size"));
+    assert!(snapshot.shared_diagnostic_note().is_none());
 }

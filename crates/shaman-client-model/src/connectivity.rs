@@ -2104,6 +2104,7 @@ mod tests {
             }],
             last_check_age_ms: Some(15_000),
             udp_suppressed: true,
+            network_report: None,
             diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
             history: vec![RedactedHistoryEntry {
                 elapsed_ms: 4_000,

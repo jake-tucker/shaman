@@ -38,10 +38,11 @@ async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_sh
 #[cfg(feature = "test-support")]
 use super::nat_lab;
 
-#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires unprivileged Linux user namespaces, nftables and netem (WSL on Windows)"]
 async fn linux_nat_stream_handoffs() {
+    shaman_pairing::traversal::enable_history();
     for (case, expected) in [
         ("independent", true),
         ("filter", true),
@@ -61,7 +62,12 @@ async fn linux_nat_stream_handoffs() {
             packet_application(PacketCase::Handoff, Some((case, expected))),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "NAT case {case} timed out\n{}",
+                shaman_pairing::traversal::history()
+            )
+        });
     }
     eprintln!("network relay-mtu");
     timeout(Duration::from_secs(30), super::packet_udp::exercise(true))
@@ -1140,6 +1146,9 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         }
         checkpoint("relay-before-punch", now).await;
         let started = std::time::Instant::now();
+        demand.observations.network_changed(demand.network);
+        let direct = || demand.observations.snapshot(harness.server_pin).ipv4.direct;
+        use shaman_protocol::connectivity::DirectProbe;
         assert!(carrier.start_traversal(timing, move |_| std::future::ready(prepared.take())));
         if matches!(_network, Some((_, false))) {
             timeout(Duration::from_secs(2), async {
@@ -1154,6 +1163,12 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
                 .await
                 .expect("probe consumer exits at expiry");
             assert!(tasks.try_join_next().is_none(), "network lab exited");
+            let expected = if matches!(_network, Some(("mtu", _))) {
+                DirectProbe::Answered
+            } else {
+                DirectProbe::NoReply
+            };
+            assert_eq!(direct(), Some(expected), "{_network:?}");
             if matches!(_network, Some(("mtu", _))) {
                 assert_eq!(
                     lab.dropped_size.load(Ordering::Relaxed),
@@ -1192,6 +1207,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
             sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
+        assert_eq!(direct(), Some(DirectProbe::Validated));
         checkpoint("punched-direct", started).await;
         let descriptor = harness.server.descriptor();
         let response = harness

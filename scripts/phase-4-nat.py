@@ -112,7 +112,7 @@ def bridge(a, b, left, right, mtu):
                     sys.stdout.buffer.flush()
 
 
-def scenario(name, tunnel=False):
+def scenario(name, tunnel=False, report=False):
     router = namespace()
     a, control = host(router, 1)
     b, _ = host(router, 2)
@@ -169,6 +169,24 @@ table ip lab {{
     channel, _ = listener.accept()
     channel.settimeout(1)
     marker = bytes(1232)
+    if report:
+        # Use one socket for both approved lab destinations. Output only
+        # verified pairs or an explicit timeout for the local report.
+        if name == "blocked":
+            run("nft insert rule ip lab ingress ip saddr 10.0.1.2 udp sport 4000 drop")
+        for reflector in (relay, alternate):
+            destination = reflector.getsockname()
+            a.sendto(marker, destination)
+            data, observed = receive(reflector)
+            if name == "blocked":
+                check(data is None, "outbound UDP block")
+                print(f"{destination[0]}:{destination[1]} -")
+                continue
+            check(data == marker, "full-size request")
+            reflector.sendto(data, observed)
+            check(receive(a) == (marker, destination), "full-size echo")
+            print(f"{destination[0]}:{destination[1]} {observed[0]}:{observed[1]}")
+        return
     for sock, expected in [(a, (public, 6001)), (b, (other, 6002))]:
         sock.sendto(marker, relay.getsockname())
         data, observed = receive(relay)
@@ -241,6 +259,9 @@ table ip lab {{
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--report":
+        scenario(sys.argv[2], report=True)
+        sys.exit()
     if len(sys.argv) == 3 and sys.argv[1] == "--bridge":
         scenario(sys.argv[2], tunnel=True)
         sys.exit()

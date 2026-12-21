@@ -96,7 +96,7 @@ impl PacketPort for Observed {
     fn suspend_reflection(&self) {
         self.1.rechecking.notify_one();
     }
-    fn reflected(&self, _: SocketAddr) {
+    fn checked_echo(&self, _: SocketAddr, _: SocketAddr, _: bool) {
         self.1.reflected.notify_one();
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
@@ -158,8 +158,8 @@ impl PacketPort for DualStack {
         self.selected = relay;
         self.bind_route(route)
     }
-    fn reflected(&self, addr: SocketAddr) {
-        self.observed.reflected(addr);
+    fn checked_echo(&self, relay: SocketAddr, addr: SocketAddr, full_size: bool) {
+        self.observed.checked_echo(relay, addr, full_size);
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
         assert_eq!(to, self.selected);
@@ -745,8 +745,7 @@ async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(Automa
         let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
             // The relay allows eight echo inputs per second, two per round
             // trip. Include the initial validation even on a busy runner.
-            .with_udp_check_interval(Duration::from_millis(350))
-            .with_udp_size_recheck(Duration::from_millis(300));
+            .with_udp_check_interval(Duration::from_millis(350));
         let mut wait = packets.wait(&signer).await.unwrap();
         let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
             packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -932,6 +931,8 @@ async fn check_resume(pair: AutomaticPair<'_>) {
         ..
     } = pair;
     let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
+    let observations = shaman_pairing::network_report::NetworkObservations::default();
+    observations.network_changed(1);
     let mut demand = shaman_pairing::PacketDemand {
         relay: Some(fixture.address.clone()),
         ways: super::packet_application::test_joins(peer),
@@ -940,7 +941,7 @@ async fn check_resume(pair: AutomaticPair<'_>) {
         standby: RelayStandby::Disabled,
         foreground: true,
         network: 1,
-        observations: Default::default(),
+        observations: observations.clone(),
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
     };
     carrier.set_packet_demand(demand.clone());
@@ -961,6 +962,7 @@ async fn check_resume(pair: AutomaticPair<'_>) {
     timeout(Duration::from_secs(2), verified())
         .await
         .expect("app demand must restart retired UDP");
+    assert!(observations.snapshot(harness.server_pin).ipv4.full_size);
     assert!(matches!(
         conn.check_health().await.unwrap(),
         H3HealthCheckOutcome::Compatible(_)

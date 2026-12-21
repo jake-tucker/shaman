@@ -34,7 +34,7 @@ use crate::multipath::{
     shared::{PathLiveness, RouteMeta, build_multipath_snapshot, observe_credit_replenished},
 };
 
-struct PunchGuard {
+struct PendingPunch {
     live: Box<dyn Fn() -> bool + Send + Sync>,
     validated: Box<dyn FnOnce() + Send + Sync>,
 }
@@ -75,7 +75,7 @@ enum ClientCommand {
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
-        punch: Option<PunchGuard>,
+        punch: Option<PendingPunch>,
         reply: oneshot::Sender<Result<(RouteId, PathId), MultipathError>>,
     },
     WaitValidatedBothEnds {
@@ -189,7 +189,7 @@ impl ClientMultipathHandle {
         validated: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<PathId, MultipathError> {
         let route = RouteDescriptor::new(RouteOwner::PunchedDirect, tuple);
-        let guard = PunchGuard {
+        let guard = PendingPunch {
             live: Box::new(live),
             validated: Box::new(validated),
         };
@@ -207,7 +207,7 @@ impl ClientMultipathHandle {
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
-        punch: Option<PunchGuard>,
+        punch: Option<PendingPunch>,
     ) -> Result<(RouteId, PathId), MultipathError> {
         // Wait outside the driver so it can process the resume or a
         // policy cut. A queued request belongs only to this generation.
@@ -468,7 +468,7 @@ struct PendingRevalidation {
 struct ClientPathEntry {
     meta: RouteMeta,
     promote_on_ready: bool,
-    punch: Option<PunchGuard>,
+    punch: Option<PendingPunch>,
     opened_at: Instant,
     standby_response: Option<Instant>,
     /// A demotion or network change invalidates old on-path evidence.
@@ -1029,7 +1029,7 @@ impl ClientMultipathDriver {
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
-        punch: Option<PunchGuard>,
+        punch: Option<PendingPunch>,
     ) -> Result<(RouteId, PathId), MultipathError> {
         if let Some(ref need) = self.fresh_recovery {
             return Err(MultipathError::ConnectionFenced(need.clone()));

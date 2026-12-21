@@ -123,6 +123,12 @@ pub struct PacketDemand {
     pub changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
+impl PacketDemand {
+    pub fn recorder(&self) -> crate::network_report::NetworkRecorder {
+        self.observations.recorder(self.network)
+    }
+}
+
 /// One validated, permitted, ready standby backup path reported atomically
 /// alongside the primary path of a [`CustomCarrier`] (`#1279`).
 #[derive(Clone, Debug, PartialEq, Eq)]

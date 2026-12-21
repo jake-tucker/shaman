@@ -81,13 +81,7 @@ pub(crate) async fn follow_viewing(
 ) {
     let mut observed = paths.handle.observed.clone();
     loop {
-        let current = {
-            let report = demand.borrow_and_update();
-            if let Some(active) = report.as_ref().filter(|r| r.foreground) {
-                paths.observe_network(active);
-            }
-            report.clone()
-        };
+        let current = demand.borrow_and_update().clone();
         let promoted = observed.borrow_and_update().relay_primary;
         if lease
             .as_ref()
@@ -109,6 +103,11 @@ pub(crate) async fn follow_viewing(
                 changed = demand.changed() => if changed.is_err() { return; } else { continue; },
                 result = prepare(&paths, report, addr) => lease = result,
             }
+        }
+        // Newly installed legs may already have received a size check.
+        // Bind while holding the current demand so a roam cannot reassign it.
+        if let Some(active) = demand.borrow().as_ref().filter(|d| d.foreground) {
+            paths.attach_report(active);
         }
         let loss = async {
             match &mut lease {
@@ -135,9 +134,13 @@ pub(crate) async fn follow_viewing(
                 let mut path = lease.take().unwrap();
                 let addr = path.relay.clone();
                 if current.as_ref().is_none_or(|d| d.foreground) {
+                    let recovery_demand = demand.clone();
                     let recover = async {
                         let leg = lost.reprove().await.ok()?;
                         path.replace(leg).ok()?;
+                        if let Some(active) = recovery_demand.borrow().as_ref().filter(|d| d.foreground) {
+                            paths.attach_report(active);
+                        }
                         if paths.handle.observed.borrow().relay_primary {
                             let (id,_) = paths.open_replacement(&path, true).await.ok()?;
                             paths.handle.wait_validated_both_ends(id).await.ok()?;

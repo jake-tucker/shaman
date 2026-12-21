@@ -50,6 +50,7 @@ pub struct SharedSockets {
 }
 
 pub struct Received {
+    interface: Option<u32>,
     destination: Option<IpAddr>,
     epoch: u64,
     pub kind: Kind,
@@ -266,6 +267,7 @@ impl Binding {
         let access = self.access.lock().unwrap();
         let source = SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port());
         let destination = meta.dst_ip.map(|ip| ip.to_canonical());
+        let interface = meta.interface_index;
         if (!self.local.is_unspecified() && meta.dst_ip.is_some_and(|ip| ip != self.local))
             || self
                 .interface
@@ -292,6 +294,7 @@ impl Binding {
                         && let Ok(slot) = tx.try_reserve()
                     {
                         slot.send(Received {
+                            interface,
                             destination,
                             epoch: self.epoch,
                             kind,
@@ -311,6 +314,7 @@ impl Binding {
             };
             if let Ok(slot) = inbox.try_reserve() {
                 slot.send(Received {
+                    interface,
                     destination,
                     epoch: self.epoch,
                     kind,
@@ -444,6 +448,9 @@ pub struct RelayPort {
     inbox: mpsc::Receiver<Received>,
     route: Option<[u8; 11]>,
     sources: Vec<PinnedSource>,
+    // The driver authenticates a received echo before asking for its
+    // source. Never infer the source from the public reflected address.
+    received_on: Option<(IpAddr, Option<u32>)>,
     pub(super) observation: Option<Weak<automatic::Observation>>,
 }
 
@@ -452,14 +459,16 @@ impl RelayPort {
         &self,
         relay: SocketAddr,
     ) -> shaman_pairing::network_report::UdpSource {
-        let local = self
-            .source()
-            .filter(|s| s.is_ipv4() == relay.is_ipv4())
-            .map_or(self.binding.local, |s| s.ip);
+        let pinned = self.source().filter(|s| s.is_ipv4() == relay.is_ipv4());
+        let (destination, index) = self.received_on.unwrap_or((self.binding.local, None));
+        let local = pinned.map_or(destination, |source| source.ip);
         shaman_pairing::network_report::UdpSource {
             socket: self.binding.epoch,
             local,
-            interface: self.binding.interface,
+            interface: pinned
+                .and_then(|s| s.interface)
+                .or(self.binding.interface)
+                .or(index),
         }
     }
 }
@@ -487,6 +496,7 @@ impl Port {
             inbox: mpsc::channel(1).1,
             route: None,
             sources: Default::default(),
+            received_on: None,
             observation: None,
         })
     }
@@ -548,6 +558,10 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
                     .as_ref()
                     .is_some_and(|a| self.binding.permitted(a, packet.kind, packet.source))
             {
+                self.received_on = Some((
+                    packet.destination.unwrap_or(self.binding.local),
+                    packet.interface,
+                ));
                 return Poll::Ready(Some((packet.source, packet.bytes)));
             }
         }
@@ -652,6 +666,45 @@ mod tests {
             open(Some(7)).err().unwrap().kind(),
             io::ErrorKind::AddrInUse
         );
+    }
+
+    #[tokio::test]
+    async fn wildcard_relay_uses_the_local_destination_and_interface_of_each_reply() {
+        use shaman_pairing::relay::PacketPort;
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let owner = SharedSockets::default()
+            .port(socket, None, true, |_, _| true)
+            .unwrap();
+        let mut port = owner.relay_port().unwrap();
+        assert!(port.bind_route([0; 11]));
+        let relay = "192.0.2.1:443".parse().unwrap();
+        for (local, interface) in [
+            ("192.0.2.5", Some(3)),
+            ("192.0.2.6", Some(7)),
+            ("192.0.2.6", None),
+        ] {
+            let mut packet = [0; 72];
+            packet[0] = 0x11;
+            packet[15] = 1;
+            let mut meta = udp::RecvMeta::default();
+            meta.len = packet.len();
+            meta.stride = packet.len();
+            meta.addr = relay;
+            meta.dst_ip = Some(local.parse().unwrap());
+            meta.interface_index = interface;
+            owner.binding.receive(&mut packet, &mut meta);
+            let (addr, _) = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                std::future::poll_fn(|cx| port.poll_recv(cx)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let source = port.udp_source(addr);
+            assert_eq!(Some(source.local), meta.dst_ip);
+            assert_eq!(source.interface, interface);
+            assert_eq!(source.socket, owner.binding.epoch);
+        }
     }
 
     #[test]

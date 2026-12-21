@@ -42,8 +42,11 @@ cargo nextest run --locked --test strategy_suite_matrix --stress-count 100 -E 't
 cargo nextest run --locked --test h3_pairing_application --stress-count 100 --success-output immediate -E 'test(packet_pairing_enrolment_health_and_stream_handoff) | test(udp_and_framed)'
 # Standalone packet checks from a Linux shell
 unshare -Urn python3 scripts/phase-4-nat.py
+for case in independent mapping blocked; do
+  unshare -Urn python3 scripts/phase-4-nat.py --report "$case"
+done
 # From the checkout on Linux or Windows
-cargo nextest run --locked --test h3_pairing_application --run-ignored only --success-output immediate -E 'test(linux_nat_stream_handoffs)'
+cargo nextest run --locked --test h3_pairing_application --run-ignored only --success-output immediate -j 1 -E 'test(linux_nat)'
 cargo build --locked --release --bin shaman --bin shaman-relay \
   --example pairing_floor_harness --example release_baselines \
   --example phase_1_verification --example phase_2_verification

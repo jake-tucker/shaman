@@ -159,15 +159,12 @@ async fn attempt(
         return Err(Failure::Superseded);
     }
     conn.exchange_probes(&mut probes).await?;
-    let PacketDemand {
-        observations,
-        network,
-        server,
-        changes,
-        ..
-    } = demand.borrow().clone().ok_or(Failure::Superseded)?;
+    let current = demand.borrow().clone().ok_or(Failure::Superseded)?;
+    let recorder = current.recorder();
+    let server = current.server;
+    let changes = current.changes;
     let record = move |ip, outcome| {
-        if observations.probe_result(network, server, ip, outcome) {
+        if recorder.probe_result(server, ip, outcome) {
             changes.send_modify(|n| *n = n.wrapping_add(1));
         }
     };
@@ -206,7 +203,7 @@ async fn attempt(
                     let result = paths.handle.punch(tuple, live, move || record(target, DirectProbe::Validated)).await;
                     traversal_event!("client bilateral QUIC validation tuple={tuple} result={result:?}");
                     return result.map(|_| ()).map_err(|error| match error {
-                        MultipathError::Superseded { .. } => Failure::Superseded,
+                        MultipathError::Superseded { .. } | MultipathError::NetworkChanged => Failure::Superseded,
                         MultipathError::PolicyDenied(_) | MultipathError::MultipathNotNegotiated => Failure::Denied,
                         _ => Failure::Punch,
                     });
