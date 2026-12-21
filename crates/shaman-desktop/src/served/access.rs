@@ -766,3 +766,44 @@ fn serving_requires_confirmation_and_can_be_stopped_from_the_keyboard() {
             .enabled
     );
 }
+
+#[test]
+fn window_verifies_a_real_invite_without_spending_it() {
+    use shaman_protocol::{IssueInviteRequest, Way};
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("review-desk"));
+    let studio = tokio.block_on(TestServer::start("review-studio"));
+    tokio.block_on(local.enable_serving());
+    let address = tokio.block_on(studio.enable_serving());
+    let issued = tokio
+        .block_on(
+            studio.user.issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct(address)])
+                    .granting(PeerGrantPreset::Observe.grant()),
+            ),
+        )
+        .unwrap();
+    let (mut window, _holder) = on_its_landing(&local);
+    window.until("local snapshot", |rt| {
+        rt.state.model.access_reading().ready.then_some(())
+    });
+    let memory = rune::clipboard::memory();
+    window.rt.use_clipboard(&memory);
+    press(&mut window.rt, "composer");
+    window.rt.paste(issued.invite.0);
+    window.until("verify machine", |rt| find(rt, "invite-connect.confirm-0"));
+    assert_eq!(local.server.invite_requests(), 0);
+    press(&mut window.rt, "invite-connect.confirm-0");
+    window.until("offered access", |rt| find(rt, "invite-access-3"));
+    assert_eq!(local.server.invite_requests(), 1);
+    assert!(tokio.block_on(studio.user.list_peers()).unwrap().is_empty());
+    press(&mut window.rt, "invite-connect.close-0");
+    assert!(window.rt.state.model.invite_review().is_none());
+    assert!(
+        tokio
+            .block_on(local.user.list_remotes())
+            .unwrap()
+            .is_empty()
+    );
+    window.close();
+}

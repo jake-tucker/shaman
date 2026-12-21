@@ -593,6 +593,13 @@ impl RunLoop {
         let runtime = |request| Ask::Runtime(request);
         match transition {
             Transition::Continue => {}
+            Transition::PrepareInvite { prepare, .. } => {
+                let state = &mut self.application.state;
+                if let Some((_, pin)) = state.connect_overlay.preparing() {
+                    let ask = state.model.verify_request(prepare, pin);
+                    asks.push(runtime(RuntimeRequest::VerifyInvite(ask)));
+                }
+            }
             Transition::BeginRelayLogin {
                 request,
                 address,
@@ -1023,6 +1030,22 @@ impl RunLoop {
             Transition::DismissIdentityUpgradeNotice(dismissal) => {
                 asks.push(runtime(RuntimeRequest::DismissIdentitySoftwareNotice(
                     dismissal,
+                )));
+            }
+            Transition::RedeemInvite {
+                request,
+                redemption,
+            } => {
+                let state = &mut self.application.state;
+                let Some(review) = state.model.verified_invite().cloned() else {
+                    if let Some((request, prepare)) = state.connect_overlay.retry_prepare() {
+                        self.asks_for(Transition::PrepareInvite { request, prepare }, asks)
+                    }
+                    return;
+                };
+                state.model.leave_verification();
+                asks.push(Ask::Own(TuiRequest::ConfirmInvite(
+                    request, redemption, review,
                 )));
             }
             own => asks.push(Ask::Own(TuiRequest::Transition(own))),
@@ -1796,6 +1819,26 @@ impl RunLoop {
                     self.retries_waiting_on_relays(asks);
                 }
             }
+            RuntimeEvent::InviteVerification(answer) => {
+                let state = &mut self.application.state;
+                if let Some(result) = state.model.receive_verification(answer) {
+                    self.needs_redraw = true;
+                    if let Some((request, _)) = state.connect_overlay.preparing() {
+                        match result {
+                            Ok(prepared) => self.apply(
+                                ApplicationEvent::InvitePrepared { request, prepared },
+                                asks,
+                            )?,
+                            Err(error) => self.apply(
+                                ApplicationEvent::InvitePrepareFailed { request, error },
+                                asks,
+                            )?,
+                        }
+                    } else if let Err(error) = result {
+                        state.connect_overlay.expire_review(error)
+                    }
+                }
+            }
             RuntimeEvent::Identity(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::IdentityAnswer(answer), asks)?;
@@ -2231,12 +2274,6 @@ impl RunLoop {
                 invite,
                 error,
             },
-            PairingResult::InvitePrepared { request, prepared } => {
-                ApplicationEvent::InvitePrepared { request, prepared }
-            }
-            PairingResult::InvitePrepareFailed { request, error } => {
-                ApplicationEvent::InvitePrepareFailed { request, error }
-            }
             PairingResult::RemoteRedeemed { request, remote } => {
                 ApplicationEvent::RemoteRedeemed { request, remote }
             }

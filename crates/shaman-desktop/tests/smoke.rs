@@ -175,7 +175,15 @@ fn the_smoke_pictures_every_settings_parity_scene() {
 #[test]
 fn the_smoke_pictures_the_private_invite_review_and_retry() {
     let scenes = scenes();
-    for name in ["invite-entry", "invite-review", "invite-error"] {
+    for name in [
+        "invite-entry",
+        "invite-review",
+        "invite-verifying",
+        "invite-verified",
+        "invite-replacement",
+        "invite-refused",
+        "invite-error",
+    ] {
         assert!(
             scenes.iter().any(|scene| scene == name),
             "{name} is not among the scenes"

@@ -2197,6 +2197,24 @@ async fn pairing_review_prepare_cancel_and_commit_with_mutual_sharing() {
         "ordinary fresh reviewed pairing proposes network:read"
     );
 
+    let admin = laptop.client.administration();
+    let request = shaman::protocol::PrepareInviteRequest {
+        invite: issued.invite.clone(),
+        ways: preview.ways.clone(),
+    };
+    let first = admin.verify_invite(request.clone()).await.unwrap();
+    let second = laptop
+        .client
+        .administration()
+        .verify_invite(request)
+        .await
+        .unwrap();
+    assert_eq!(first.terms, prepared);
+    assert_ne!(first.reference, second.reference);
+    assert!(admin.release_invite(first.reference).await.unwrap());
+    assert!(!admin.release_invite(first.reference).await.unwrap());
+    assert!(admin.release_invite(second.reference).await.unwrap());
+
     // 4. Cancelling after Prepare leaves the invite unspent and zero peers/remotes.
     assert!(workstation.client.list_peers().await.unwrap().is_empty());
     assert!(laptop.client.list_remotes().await.unwrap().is_empty());
@@ -2213,22 +2231,39 @@ async fn pairing_review_prepare_cancel_and_commit_with_mutual_sharing() {
     assert_eq!(prepared_again.serving_share, Some(true));
 
     // 5. Commit with reviewed sharing ON -> both sides immediately confirm Shared.
-    let remote = laptop
-        .client
-        .redeem_invite(RedeemInviteRequest {
-            invite: issued.invite,
-            name: Some("studio".to_owned()),
-            ways: Vec::new(),
-            pair_back: false,
-            network_sharing: Some(true),
-            network_sharing_reviewed: true,
-            acked_serving_share: prepared_again.serving_share,
-            pair_back_grant: None,
-            pair_back_network_sharing: None,
-            pair_back_reviewed: false,
+    let fresh = admin
+        .verify_invite(shaman::protocol::PrepareInviteRequest {
+            invite: issued.invite.clone(),
+            ways: vec![],
         })
         .await
+        .unwrap();
+    let confirmation = RedeemInviteRequest {
+        invite: issued.invite,
+        name: Some("studio".to_owned()),
+        ways: vec![],
+        pair_back: false,
+        network_sharing: Some(true),
+        network_sharing_reviewed: true,
+        acked_serving_share: prepared_again.serving_share,
+        pair_back_grant: None,
+        pair_back_network_sharing: None,
+        pair_back_reviewed: false,
+    };
+    let mut abandoned = confirmation.clone();
+    abandoned.ways = preview.ways;
+    assert!(
+        admin
+            .redeem_review(first.reference, abandoned)
+            .await
+            .is_err()
+    );
+    assert!(workstation.client.list_peers().await.unwrap().is_empty());
+    let remote = admin
+        .redeem_review(fresh.reference, confirmation)
+        .await
         .expect("commit reviewed pairing");
+    assert!(!admin.release_invite(fresh.reference).await.unwrap());
     assert!(remote.grant().unwrap().reads_network());
     assert!(remote.network_sharing.is_confirmed_shared(false));
 

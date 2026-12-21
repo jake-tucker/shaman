@@ -589,6 +589,10 @@ impl Window {
                 self.relay_answer(answer, tx);
                 return Vec::new();
             }
+            RuntimeEvent::InviteVerification(answer) => {
+                self.model.receive_verification(answer);
+                return Vec::new();
+            }
             RuntimeEvent::Identity(answer) => {
                 let action = self.model.identity_step.receive(answer);
                 if matches!(

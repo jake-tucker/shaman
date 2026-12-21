@@ -1679,6 +1679,31 @@ fn offline_invite_scenes_copy_only_the_pin_and_dismiss() {
     assert!(rt.state.model.invite_review().is_none());
 }
 #[test]
+fn verifying_an_invite_only_reviews_access() {
+    let (mut rt, _, _) = open_session(&session("Studio", 1, false), Platform::Windows);
+    for (scene, words) in [
+        ("invite-verifying", "Verifying"),
+        ("invite-refused", "does not match"),
+        ("invite-replacement", "Verified against this invite"),
+        ("invite-verified", "Verified against this invite"),
+    ] {
+        crate::testing::pose(&mut rt, scene);
+        assert!(text_of(&rt, "invite-access-0").contains(words));
+        if scene == "invite-replacement" {
+            assert!(text_of(&rt, "invite-access-2").contains("Paused"));
+            assert!(text_of(&rt, "invite-access-4").contains("replaces all access"));
+            assert!(text_of(&rt, "invite-access-6").contains("Removed"));
+        }
+        if scene == "invite-verified" {
+            assert!(text_of(&rt, "invite-access-3").contains("Automation limit"));
+            assert!(text_of(&rt, "invite-way-0").contains("10.1.2.3"));
+        }
+        press(&mut rt, "invite-connect.confirm-0");
+        assert!(rt.state.model.invite_review().is_some());
+        assert!(!rt.state.model.verification_open());
+    }
+}
+#[test]
 fn invite_pastes_preserve_work_and_make_no_requests() {
     for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
         let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);

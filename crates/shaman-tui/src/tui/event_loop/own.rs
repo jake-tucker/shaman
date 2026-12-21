@@ -96,6 +96,11 @@ impl TuiClient {
 pub(super) enum TuiRequest {
     /// A transition of a surface whose requests are still the TUI's.
     Transition(ApplicationTransition),
+    ConfirmInvite(
+        crate::tui::ConnectRequest,
+        crate::protocol::RedeemInviteRequest,
+        shaman_client_model::invite::Verified,
+    ),
     /// Claim of the Server the Notice of the offer to pair back `id`, once a
     /// frame that could show it is drawn.
     ClaimOfferNotice(uuid::Uuid),
@@ -195,6 +200,13 @@ impl Client for TuiClient {
 
     fn carry_out(&mut self, request: TuiRequest, context: OwnRequestContext<'_, TuiAnswer>) {
         match request {
+            TuiRequest::ConfirmInvite(request, redemption, review) => spawn_invite_redemption(
+                context.access_commands(),
+                request,
+                redemption,
+                review,
+                Answers::access(&context, TuiAnswer::Pairing),
+            ),
             TuiRequest::Transition(transition) => self.transition(transition, &context),
             TuiRequest::ClaimOfferNotice(id) => spawn_offer_notice_claim(
                 context.access_commands(),
@@ -704,15 +716,6 @@ impl TuiClient {
             ApplicationTransition::PreviewInvite { request, invite } => {
                 spawn_invite_preview(request, invite, pairing());
             }
-            ApplicationTransition::PrepareInvite { request, prepare } => {
-                spawn_invite_prepare(context.access_commands(), request, prepare, pairing());
-            }
-            ApplicationTransition::RedeemInvite {
-                request,
-                redemption,
-            } => {
-                spawn_invite_redemption(context.access_commands(), request, redemption, pairing());
-            }
             // The loop's `asks_for` hands every other transition to the
             // runtime as its own or the model's, so none reaches here.
             other => unreachable!("{other:?} is the runtime's to carry out, not the TUI's own"),
@@ -850,14 +853,6 @@ pub(super) enum PairingResult {
         invite: crate::protocol::InviteText,
         error: String,
     },
-    InvitePrepared {
-        request: crate::tui::ConnectRequest,
-        prepared: crate::protocol::PreparedInvite,
-    },
-    InvitePrepareFailed {
-        request: crate::tui::ConnectRequest,
-        error: String,
-    },
     RemoteRedeemed {
         request: crate::tui::ConnectRequest,
         remote: crate::protocol::Remote,
@@ -881,10 +876,14 @@ fn spawn_invite_redemption(
     commands: Administration,
     request: crate::tui::ConnectRequest,
     redemption: crate::protocol::RedeemInviteRequest,
+    review: shaman_client_model::invite::Verified,
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let result = match commands.redeem_invite(redemption).await {
+        let result = match commands
+            .redeem_review(review.review.reference, redemption)
+            .await
+        {
             Ok(remote) => PairingResult::RemoteRedeemed { request, remote },
             Err(error) => PairingResult::InviteRedemptionFailed {
                 request,
@@ -1085,24 +1084,6 @@ fn spawn_interactive_laptop_code(
             }
         };
         let _ = results.send(PairingResult::InteractiveLaptopCodeAnswered { owner_id, answer });
-    });
-}
-
-fn spawn_invite_prepare(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    prepare: crate::protocol::PrepareInviteRequest,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.prepare_invite(prepare).await {
-            Ok(prepared) => PairingResult::InvitePrepared { request, prepared },
-            Err(error) => PairingResult::InvitePrepareFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
     });
 }
 
