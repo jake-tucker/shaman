@@ -1931,3 +1931,57 @@ fn bulk_removal_with_no_peers_rechecks_a_replaced_outgoing_offer() {
     assert!(review.peers.is_empty());
     assert_eq!(review.offers, offers);
 }
+
+#[test]
+fn invite_permissions_edit_only_the_draft() {
+    use crate::settings::tests::scroll_list_to;
+    for platform in crate::platform::Platform::ALL {
+        let mut rt = Opening::new().open().rt;
+        let mut replies = running(&mut rt);
+        crate::testing::access_snapshot(&mut rt);
+        crate::testing::pose(&mut rt, "settings-invite-permissions");
+        rt.update(|w, _| w.platform = platform);
+        settled(&mut rt);
+        let peers = rt.state.model.peers().to_vec();
+        let presets = "invite-presets-control";
+        for (key, label) in [(presets, PRESET), ("invite-ceilings", POSTURE_LIMIT)] {
+            let group = element(&rt, key);
+            assert_eq!(group.role, "radiogroup");
+            assert_eq!(group.label.as_deref(), Some(label));
+        }
+        for cap in PeerCapability::ALL {
+            let item = element(&rt, &format!("invite-allow-{}", cap.wire_name()));
+            assert_eq!(item.role, "checkbox");
+            assert_eq!(item.label.as_deref(), Some(capability_words(cap).label));
+        }
+        scroll_list_to(&mut rt, presets);
+        pick(&mut rt, presets, "Paused");
+        assert!(rt.state.model.issuance.grant.grant().is_paused());
+        pick(&mut rt, presets, "Observe");
+        assert_eq!(
+            rt.state.model.issuance.grant.grant(),
+            PeerGrantPreset::Observe.grant()
+        );
+        let usage = format!("invite-allow-{}", PeerCapability::UsageRead.wire_name());
+        scroll_list_to(&mut rt, &usage);
+        press(&mut rt, &usage);
+        assert!(
+            rt.state
+                .model
+                .issuance
+                .grant
+                .allows(PeerCapability::UsageRead)
+        );
+        scroll_list_to(&mut rt, "invite-ceilings");
+        pick(&mut rt, "invite-ceilings", "Contained");
+        assert_eq!(
+            rt.state.model.issuance.grant.posture_ceiling(),
+            PostureCeiling::Contained
+        );
+        assert_eq!(peers, rt.state.model.peers());
+        assert!(asked(&mut replies).into_iter().all(|a| !matches!(
+            a,
+            crate::run::Ask::Own(crate::run::own::OwnRequest::Peers(_))
+        )));
+    }
+}

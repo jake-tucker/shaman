@@ -2668,6 +2668,12 @@ impl ServingController {
         &self,
         request: IssueInviteRequest,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
+        if request.reviewed_invite.is_some() && !self.is_serving() {
+            return Err(PairingFailure::new(
+                SessionErrorCode::ServingListenerFailed,
+                "Turn on serving before creating an invite",
+            ));
+        }
         let default_grant = if request.network_sharing_reviewed {
             PeerGrantPreset::Operate.grant()
         } else {
@@ -2684,7 +2690,7 @@ impl ServingController {
         };
         {
             let mut active = self.active.lock().await;
-            if active.is_none() {
+            if active.is_none() && request.reviewed_invite.is_none() {
                 // Serving its Settings ask for that could not start as they
                 // were adopted is started at this use of it instead.
                 let Some(settings) = self.unstarted().clone() else {
@@ -2946,7 +2952,7 @@ impl ServingController {
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
         {
             let mut active = self.active.lock().await;
-            if active.is_none() {
+            if active.is_none() && request.reviewed_invite.is_none() {
                 let Some(settings) = self.unstarted().clone() else {
                     return Err(PairingFailure::new(
                         SessionErrorCode::ServingListenerFailed,
@@ -2986,6 +2992,24 @@ impl ServingController {
         grant: PeerGrant,
         sharing: InviteSharingPolicy,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
+        // Hold activation through the ledger write. A concurrent stop or restart
+        // requires review again and must never restart serving implicitly.
+        let _active = if request.reviewed_invite.is_some() {
+            let guard = self
+                .active
+                .try_lock()
+                .ok()
+                .filter(|active| active.is_some())
+                .ok_or_else(|| {
+                    PairingFailure::new(
+                        SessionErrorCode::ServingListenerFailed,
+                        "Serving changed. Review the invite again.",
+                    )
+                })?;
+            Some(guard)
+        } else {
+            None
+        };
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
         let serial = {
             let mut invites = self
@@ -2993,6 +3017,20 @@ impl ServingController {
                 .lock()
                 .expect("Invite ledger lock is not poisoned");
             self.check_invite_sources(request)?;
+            if let Some(expected) = request.reviewed_invite {
+                let standing = invites.standing.borrow();
+                let live = if standing.is_standing() {
+                    standing.serial
+                } else {
+                    0
+                };
+                if !self.is_serving() || live != expected {
+                    return Err(PairingFailure::new(
+                        SessionErrorCode::InvalidInviteWays,
+                        "Serving or the current invite changed. Review before creating an invite.",
+                    ));
+                }
+            }
             for issued in &mut invites.issued {
                 if matches!(issued.state, TokenState::Outstanding) && issued.bound_to.is_none() {
                     issued.state = TokenState::Superseded;
@@ -3010,6 +3048,8 @@ impl ServingController {
         };
         Ok((
             IssuedInvite {
+                expires_at: std::time::SystemTime::now()
+                    + expires_at.saturating_duration_since(tokio::time::Instant::now()),
                 invite,
                 serial,
                 ways,
@@ -12361,10 +12401,20 @@ mod tests {
         let relay = IssueInviteRequest::offering(vec![Way::Relay("https://relay.example".into())]);
         assert!(serving.check_invite_sources(&relay).is_ok());
         login.0.store(false, Ordering::SeqCst);
+        direct.reviewed_invite = Some(0);
         let live = serving
             .issue_invite(direct.clone())
             .await
             .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(serving.issue_invite(direct.clone()).await.is_err());
+        assert_eq!(serving.invite_standing().borrow().serial, live.serial);
+        assert!(!format!("{live:?}").contains(&live.invite.0));
+        assert!(
+            !serde_json::to_string(&*serving.invite_standing().borrow())
+                .unwrap()
+                .contains(&live.invite.0)
+        );
+        direct.reviewed_invite = Some(live.serial);
         assert!(serving.issue_invite(relay.clone()).await.is_err());
         network.0.store(255, Ordering::SeqCst);
         assert!(matches!(
@@ -12455,6 +12505,7 @@ mod tests {
         //    (type 9), explicit manual IP (type 7), and automatic IP (type 1).
         let (issued, _) = serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_invite: None,
                 reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(active_ip, port))],
                 configured_hostnames: vec!["home.example".to_owned()],
@@ -12568,6 +12619,7 @@ mod tests {
         //    and issue_invite MUST stay Automatic (never reclassified as Manual).
         let (vanished_issued, _) = serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_invite: None,
                 reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(vanished_ip, port))],
                 configured_hostnames: Vec::new(),
@@ -12605,6 +12657,7 @@ mod tests {
             .collect();
         let overflow_err = match serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_invite: None,
                 reviewed_network: None,
                 ways: ips_65,
                 configured_hostnames: vec!["home.example".to_owned()],
@@ -12700,6 +12753,7 @@ mod tests {
         };
         let (_invite, default_grant) = serving
             .issue_invite_granting(IssueInviteRequest {
+                reviewed_invite: None,
                 reviewed_network: None,
                 ways: vec![Way::Direct(SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::LOCALHOST),

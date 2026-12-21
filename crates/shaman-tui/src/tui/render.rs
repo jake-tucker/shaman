@@ -3288,7 +3288,18 @@ fn serve_picker_lines(
         lines.extend(no_relay);
     }
     if layout.grant {
+        let spare = layout
+            .ways
+            .saturating_sub(entries.iter().map(|e| e.rows).sum());
+        let terms = wrapped_lines(
+            shaman_client_model::invite_ways::TERMS,
+            content_width,
+            theme.text.subdued,
+        );
         lines.extend(access);
+        if terms.len() <= spare {
+            lines.extend(terms);
+        }
     }
     if layout.sharing_disclosure {
         lines.extend(sharing_disclosure);

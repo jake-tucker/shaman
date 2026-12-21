@@ -323,6 +323,9 @@ impl Window {
             part_key(&id, "details")
         } else if let Some(key) = self.settings.serving.back_in_remote() {
             key
+        } else if self.model.issuance.revealed {
+            self.model.issuance.revealed = false;
+            "invite-reveal".to_owned()
         } else if self.model.invite_choices().is_some() {
             self.model.cancel_invite_ways();
             "invite-ways".to_owned()
@@ -1557,27 +1560,62 @@ fn fingerprint(window: &Window, peer: &Peer, short: &str, kit: &Kit) -> El {
     )
 }
 
-/// The editor of what a Peer may do: a choice of the whole, each Capability on its own, how far its work may run by
-/// itself, what saving does at once, and "Save" beside "Cancel".
-fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
+#[derive(Clone, Copy)]
+enum GrantChange {
+    Choose(GrantChoice),
+    Toggle(PeerCapability),
+    Ceiling(PostureCeiling),
+}
+impl GrantChange {
+    fn apply(self, draft: &mut GrantDraft) {
+        match self {
+            Self::Choose(c) => draft.choose(c),
+            Self::Toggle(c) => draft.toggle(c),
+            Self::Ceiling(c) => draft.set_posture_ceiling(c),
+        }
+    }
+}
+pub(super) fn invite_controls(window: &Window, kit: &Kit) -> El {
+    let issuance = &window.model.issuance;
+    grant_controls(&issuance.grant, issuance.pending(), true, true, kit)
+}
+fn grant_controls(draft: &GrantDraft, saving: bool, stacked: bool, invite: bool, kit: &Kit) -> El {
     let c = &kit.c;
-    let draft = edit.draft();
-    let saving = edit.is_saving();
-
+    let change = move |window: &mut Window, change: GrantChange| {
+        if invite {
+            window.edit_invite_grant(super::SemanticCommandId::ServeInviteGrant, |issuer| {
+                issuer.read_explicit |= matches!(
+                    change,
+                    GrantChange::Choose(_) | GrantChange::Toggle(PeerCapability::NetworkRead)
+                );
+                change.apply(&mut issuer.grant)
+            });
+        } else {
+            window.change_peer_grant(|draft| change.apply(draft));
+        }
+    };
     let chosen = draft.choice();
     let presets = choices(
-        PRESETS_KEY,
+        if invite {
+            "invite-presets-control"
+        } else {
+            PRESETS_KEY
+        },
         PRESET,
         &GrantChoice::ALL.map(GrantChoice::words),
         GrantChoice::ALL
             .iter()
             .position(|choice| Some(*choice) == chosen),
         CUSTOM_GRANT_ABOUT,
-        |window, index| window.change_peer_grant(|draft| draft.choose(GrantChoice::ALL[index])),
+        move |window, index| change(window, GrantChange::Choose(GrantChoice::ALL[index])),
         kit,
     );
     let mut allowed = col()
-        .key("settings-peer-capabilities")
+        .key(if invite {
+            "invite-capabilities"
+        } else {
+            "settings-peer-capabilities"
+        })
         .role("group")
         .label(ALLOWED)
         .w_full()
@@ -1596,10 +1634,14 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
                 .hide_label()
                 .disabled(saving || !can_toggle)
                 .on_toggle(move |window: &mut Window| {
-                    window.change_peer_grant(|draft| draft.toggle(capability));
+                    change(window, GrantChange::Toggle(capability));
                 })
                 .build(kit)
-                .key(capability_key(capability))
+                .key(if invite {
+                    format!("invite-allow-{}", capability.wire_name())
+                } else {
+                    capability_key(capability)
+                })
                 .description(about)
                 .child(
                     col()
@@ -1615,16 +1657,18 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         );
     }
     let ceilings = choices(
-        CEILINGS_KEY,
+        if invite {
+            "invite-ceilings"
+        } else {
+            CEILINGS_KEY
+        },
         POSTURE_LIMIT,
         &PostureCeiling::ALL.map(ceiling_words),
         PostureCeiling::ALL
             .iter()
             .position(|ceiling| *ceiling == draft.posture_ceiling()),
         ceiling_words(PostureCeiling::Unknown).about,
-        |window, index| {
-            window.change_peer_grant(|draft| draft.set_posture_ceiling(PostureCeiling::ALL[index]))
-        },
+        move |window, index| change(window, GrantChange::Ceiling(PostureCeiling::ALL[index])),
         kit,
     );
 
@@ -1643,8 +1687,12 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
                 .child(col().grow(1.0).min_w(0.0).child(body))
         }
     };
-    let mut panel = col()
-        .key("settings-peer-editor")
+    col()
+        .key(if invite {
+            "invite-grant-editor"
+        } else {
+            "settings-peer-editor"
+        })
         .role("group")
         .label(EDIT_ACCESS)
         .w_full()
@@ -1654,7 +1702,16 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
         .child(labelled(PRESET, presets))
         .child(labelled(ALLOWED, allowed))
-        .child(labelled(POSTURE_LIMIT, ceilings));
+        .child(labelled(POSTURE_LIMIT, ceilings))
+}
+/// The editor of what a Peer may do: a choice of the whole, each Capability on its own, how far its work may run by
+/// itself, what saving does at once, and "Save" beside "Cancel".
+fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let draft = edit.draft();
+    let saving = edit.is_saving();
+
+    let mut panel = grant_controls(draft, saving, stacked, false, kit);
     if let Some(review) = draft.network_read_review() {
         let disclosable = shaman_client_model::network_sharing::locally_disclosable_relationships(
             window.model.peers(),

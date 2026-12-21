@@ -1944,33 +1944,42 @@ async fn a_client_is_told_of_an_invite_spent_or_discarded() {
     workstation.serve().await;
     let at = Way::Direct(workstation.listening_at().expect("the listener is open"));
 
+    let mut review = IssueInviteRequest::offering(vec![at.clone()])
+        .granting(shaman::protocol::PeerGrantPreset::Observe.grant());
+    review.reviewed_invite = Some(0);
     let issued = workstation
         .client
-        .issue_invite(IssueInviteRequest::offering(vec![at.clone()]))
+        .issue_invite(review.clone())
         .await
         .unwrap();
-    laptop
-        .client
-        .redeem_invite(RedeemInviteRequest {
-            invite: issued.invite.clone(),
-            name: Some("workstation".to_owned()),
-            ways: Vec::new(),
-            pair_back: false,
-            network_sharing: None,
-            network_sharing_reviewed: false,
-            acked_serving_share: None,
-            pair_back_grant: None,
-            pair_back_network_sharing: None,
-            pair_back_reviewed: false,
-        })
-        .await
-        .expect("redeem the Invite");
+    assert!(workstation.client.issue_invite(review).await.is_err());
+    assert!(workstation.client.list_peers().await.unwrap().is_empty());
+    let redeem = || RedeemInviteRequest {
+        invite: issued.invite.clone(),
+        name: Some("workstation".to_owned()),
+        ways: Vec::new(),
+        pair_back: false,
+        network_sharing: None,
+        network_sharing_reviewed: false,
+        acked_serving_share: None,
+        pair_back_grant: None,
+        pair_back_network_sharing: None,
+        pair_back_reviewed: false,
+    };
+    laptop.client.redeem_invite(redeem()).await.unwrap();
+    let other = TestServer::start("invite-second-reader").await;
+    assert!(other.client.redeem_invite(redeem()).await.is_err());
+    other.shutdown().await;
     let told = told_invite(&mut workstation, |told| told.state != InviteState::Standing).await;
     let paired = workstation.client.list_peers().await.unwrap();
     assert_eq!(paired.len(), 1, "{paired:?}");
     assert_eq!(
         (told.serial, told.state),
         (issued.serial, InviteState::Spent)
+    );
+    assert_eq!(
+        paired[0].grant.grant(),
+        Some(shaman::protocol::PeerGrantPreset::Observe.grant())
     );
     let redeemed_by = told.redeemed_by.expect("it says which Peer paired");
     assert_eq!(redeemed_by.id, paired[0].id);

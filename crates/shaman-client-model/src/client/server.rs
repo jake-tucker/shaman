@@ -107,7 +107,11 @@ impl ClientModel {
             self.replacement_request = None;
             self.invite_sources = Default::default();
             self.invite_choices = None;
+            self.issuance = Default::default();
             self.serving_listener = Default::default();
+        }
+        if let ManagedEvent::InviteStanding(standing) = event {
+            self.issuance.observe(standing);
         }
         // The Remotes are the Client's own Server's to say, whichever
         // Outlook is turned to, and what they changed is the Client's to
@@ -483,6 +487,7 @@ impl ClientModel {
             ManagedEvent::ServingListener(state, running) => {
                 if !running {
                     self.invite_choices = None;
+                    self.issuance = Default::default();
                 }
                 self.access_reading.running = Some(*running);
                 self.hear_serving_listener(state.clone());

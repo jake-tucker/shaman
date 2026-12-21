@@ -411,6 +411,7 @@ pub(crate) trait SaveFile {
 
 /// Writing text or images to the system's clipboard, as "Copy details" and "Copy image" do.
 pub(crate) trait Clipboard {
+    fn copy_invite(&mut self, tx: &mut Tx, text: String, serial: u64);
     fn copy(&mut self, tx: &mut Tx, text: String);
     fn copy_image(&mut self, tx: &mut Tx, png: Vec<u8>);
 }
@@ -758,6 +759,11 @@ impl SaveFile for RuneSaveFile {
 struct RuneClipboard;
 
 impl Clipboard for RuneClipboard {
+    fn copy_invite(&mut self, tx: &mut Tx, text: String, serial: u64) {
+        tx.copy_then(text, move |w: &mut crate::window::Window, result, _| {
+            w.model.issuance.copy_result(serial, result.is_ok())
+        });
+    }
     fn copy(&mut self, tx: &mut Tx, text: String) {
         tx.copy(text);
     }
@@ -949,6 +955,10 @@ struct RecordingClipboard {
 
 #[cfg(any(debug_assertions, test))]
 impl Clipboard for RecordingClipboard {
+    fn copy_invite(&mut self, tx: &mut Tx, text: String, _serial: u64) {
+        self.copy(tx, text);
+    }
+
     fn copy(&mut self, _: &mut Tx, text: String) {
         self.copied.borrow_mut().push(text);
     }

@@ -8212,8 +8212,10 @@ impl Application {
         } else if self.state.needs_first_use_identity() {
             self.setup_identity(RequestingOverlay::Serve, action)
         } else if action == IdentityUse::IssueInvite {
+            let standing = &self.state.model.access_reading().invite;
+            let live = standing.is_standing().then_some(standing.serial);
             self.state
-                .with_serve_ways(ServeOverlay::issue_request)
+                .with_serve_ways(|overlay, ways| overlay.reviewed_request(ways, live))
                 .map_or(ApplicationTransition::Continue, |(request, issuance)| {
                     ApplicationTransition::IssueInvite { request, issuance }
                 })
@@ -12942,6 +12944,15 @@ impl Application {
                     ));
                 }
                 Ok(self.start_serve_action(IdentityUse::IssueInvite))
+            }
+            SemanticCommandId::ServeRevealInvite => {
+                if self.state.serve_overlay.invite().is_some()
+                    && self.state.serve_overlay.invite_ended().is_none()
+                {
+                    self.state.serve_overlay.secret_row = 0;
+                    self.state.serve_overlay.revealed ^= true;
+                }
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeCopyInvite => {
                 Ok(self.state.serve_overlay.copy_text().map(Into::into).map_or(

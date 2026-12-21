@@ -413,6 +413,7 @@ pub fn offering(ways: Vec<shaman::protocol::Way>) -> shaman::protocol::IssueInvi
         _ => None,
     });
     let mut request = shaman::protocol::IssueInviteRequest::offering(ways);
+    request.reviewed_invite = Some(0);
     request.reviewed_network = network;
     request
         .granting(shaman::protocol::PeerGrantPreset::Operate.grant())

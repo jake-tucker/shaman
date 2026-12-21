@@ -872,7 +872,7 @@ impl DirectOfferFingerprint {
 /// after issuance so the user can explicitly regenerate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FixedIssuedInvite {
-    invite: String,
+    invite: shaman_protocol::InviteText,
     issued_against: DirectOfferFingerprint,
     included_automatic_direct: bool,
 }
@@ -884,7 +884,7 @@ impl FixedIssuedInvite {
         included_automatic_direct: bool,
     ) -> Self {
         Self {
-            invite,
+            invite: invite.into(),
             issued_against,
             included_automatic_direct,
         }
@@ -893,7 +893,7 @@ impl FixedIssuedInvite {
     /// Exact fixed invite string shared verbatim across copy, QR, and
     /// interactive delivery until explicitly regenerated.
     pub fn invite(&self) -> &str {
-        &self.invite
+        &self.invite.0
     }
 
     /// Whether live addresses or listener state have drifted since issuance.

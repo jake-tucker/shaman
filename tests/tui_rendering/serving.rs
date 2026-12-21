@@ -69,6 +69,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: invite.clone().into(),
                 serial: 1,
                 ways: vec![Way::Direct(SocketAddr::from((
@@ -82,7 +83,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
 
     let management = rendered_application_rows(&application).join("\n");
     assert!(management.contains("Fresh invite"));
-    assert!(management.contains(&invite));
+    assert!(!management.contains(&invite));
     assert!(management.contains("Paired peers (1)"), "{management}");
     let laptop = management
         .lines()
@@ -358,6 +359,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: long_invite.clone().into(),
                 serial: 1,
                 ways: vec![Way::Direct(SocketAddr::from((
@@ -371,12 +373,12 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
     for _ in 1..10 {
         press(&mut application, KeyCode::Down);
     }
+    press(&mut application, KeyCode::Char('t'));
     let rows = rendered_application_rows_at(&application, 60, 24);
     let invite_start = rows
         .iter()
-        .position(|row| row.contains("Fresh invite"))
-        .expect("Invite heading is visible")
-        + 1;
+        .position(|row| row.contains("shaman-v2-"))
+        .expect("Invite text is visible");
     let invite_end = rows
         .iter()
         .position(|row| row.contains("Paired peers (10)"))
@@ -426,6 +428,7 @@ fn showing_an_invite_beside(invite: &str, peers: Vec<Peer>) -> Application {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: invite.into(),
                 serial: 1,
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -463,6 +466,7 @@ fn showing_a_direct_invite(serial: u64) -> Application {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v2-direct-string".into(),
                 serial,
                 ways: vec![way],
@@ -502,7 +506,13 @@ fn an_invite_that_ended_is_said_to_and_can_be_neither_read_nor_copied() {
         let mut application = showing_a_direct_invite(7);
         let shown = rendered_application_rows(&application).join("\n");
         assert!(shown.contains("Fresh invite"), "{shown}");
-        assert!(shown.contains("shaman-v2-direct-string"), "{shown}");
+        assert!(!shown.contains("shaman-v2-direct-string"), "{shown}");
+        press(&mut application, KeyCode::Char('t'));
+        assert!(
+            rendered_application_rows(&application)
+                .join("")
+                .contains("shaman-v2-direct-string")
+        );
         assert!(shown.contains("Ctrl+C copy invite"), "{shown}");
 
         told_invite(&mut application, serial, state);
@@ -529,6 +539,7 @@ fn an_invite_that_ended_is_said_to_and_can_be_neither_read_nor_copied() {
 #[test]
 fn an_invite_is_ended_only_by_what_is_said_of_it_or_of_a_later_one() {
     let mut application = showing_a_direct_invite(7);
+    press(&mut application, KeyCode::Char('t'));
     told_invite(&mut application, 6, InviteState::Expired);
     told_invite(&mut application, 7, InviteState::Standing);
     let shown = rendered_application_rows(&application).join("\n");
@@ -558,15 +569,26 @@ fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
             addresses_unavailable: None,
         })
         .expect("load serving candidates");
-    let ApplicationTransition::IssueInvite { request, .. } =
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    ));
+    assert!(
+        rendered_application_rows(&application)
+            .join(" ")
+            .contains("previous copy")
+    );
+    let ApplicationTransition::IssueInvite { request, issuance } =
         press(&mut application, KeyCode::Enter)
     else {
-        panic!("Enter issues an invite");
+        panic!("Confirm replacement")
     };
+    assert_eq!(issuance.reviewed_invite, Some(9));
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: "shaman-v2-direct-string".into(),
                 serial: 8,
                 ways: vec![way],
@@ -701,6 +723,7 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: invite_text.into(),
                 serial: 7,
                 ways: vec![way],
@@ -1444,6 +1467,7 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: SYNTHETIC_V2_LAN_RELAY.to_owned().into(),
                 serial: 1,
                 ways: issuance.ways,
@@ -1546,6 +1570,7 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
                 invite: SYNTHETIC_V2_LAN_RELAY.to_owned().into(),
                 serial: 1,
                 ways: vec![Way::Direct(old_addr)],
@@ -1750,6 +1775,7 @@ fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_i
 #[test]
 fn disconnect_hides_an_invite_even_if_the_next_server_reuses_its_serial() {
     let mut application = showing_a_direct_invite(7);
+    press(&mut application, KeyCode::Char('t'));
     assert!(
         rendered_application_rows(&application)
             .join(" ")

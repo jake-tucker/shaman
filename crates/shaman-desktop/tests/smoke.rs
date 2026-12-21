@@ -153,6 +153,7 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-serving-starting",
         "settings-serving-partial",
         "settings-serving-running",
+        "settings-invite-permissions",
         "settings-invite-ways",
         "settings-invite-empty",
         "settings-invite-wsl",

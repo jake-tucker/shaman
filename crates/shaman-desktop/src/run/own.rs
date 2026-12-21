@@ -24,6 +24,7 @@ pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
 /// One of the window's own requests.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnRequest {
+    IssueInvite(uuid::Uuid, Box<shaman_protocol::IssueInviteRequest>),
     ClaimLogin(String, uuid::Uuid),
     Providers(ProvidersRequest),
     Peers(PeersRequest),
@@ -91,6 +92,7 @@ pub enum PassiveStandingUpdate {
 /// What one of the window's own requests answered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnAnswer {
+    InviteIssued(uuid::Uuid, Option<shaman_protocol::IssuedInvite>),
     LoginClaim(String, uuid::Uuid, bool),
     Providers(ProvidersAnswer),
     Peers(PeersAnswer),
@@ -300,6 +302,12 @@ pub(crate) fn carry_out(
         let failure = |error: anyhow::Error| ProviderFailure::of(&error);
         match request {
             OwnRequest::ClaimLogin(..) => unreachable!(),
+            OwnRequest::IssueInvite(id, request) => {
+                let result = shaman_client_runtime::access::issue_invite(&administration, *request)
+                    .await
+                    .ok();
+                let _ = answers.send(OwnAnswer::InviteIssued(id, result));
+            }
             OwnRequest::MarkOnboarded { request_id } => {
                 let result = general.mark_onboarded().await.map_err(failure);
                 let _ = other.send(OwnAnswer::MarkedOnboarded { request_id, result });

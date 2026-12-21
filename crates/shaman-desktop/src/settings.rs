@@ -1646,6 +1646,7 @@ impl Window {
         }
         let was = self.settings.group;
         if was != group {
+            self.model.cancel_invite_ways();
             self.model.remote_editor().close();
             self.model.hide_relay_login();
             self.model.cancel_relay_review();
@@ -2645,6 +2646,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     || key.starts_with("remote-edit-")
                     || key.starts_with(peers::KEY_PREFIX)
                     || key.starts_with(identity::KEY_PREFIX)
+                    || key.starts_with("invite-")
                     || key == serving::STOP_KEY
                     || key == serving::RETRY_KEY
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)

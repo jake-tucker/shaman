@@ -3277,6 +3277,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeRevealInvite,
+        over_issues: OverIssues::Leaves,
+        title: "Reveal invite",
+        reach: SemanticReach::Client,
+        description: "Reveal the fresh invite through the terminal",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeCopyInvite,
         over_issues: OverIssues::Leaves,
         title: "Copy invite",
