@@ -2,13 +2,9 @@
 //!
 //! An Invite's preview and its redemption each name themselves with a
 //! [`ConnectRequest`], and only the answer to the one awaited is taken. A
-//! redemption the Server refuses for want of a login at a Relay waits on that
-//! login instead — begun there, or shown again where one is under way — and
-//! carries on with the same redemption, asked afresh, once the Server holds a
-//! Login there however it came to: that login done, or another Server of the
-//! Account restoring it. It is carried on so once: refused for want of a
-//! login again, it stops there, saying why, as one whose login ended without
-//! a Login does, and the reader tries again.
+//! refusal during verification can offer relay login. The shared model
+//! decides whether to repeat verification once. Pairing always requires
+//! explicit confirmation of the resulting review.
 //!
 //! Every way an Invite offers is the reader's to read whole before trusting
 //! it, so the preview and a refusal too long for the box scroll rather than
@@ -35,9 +31,8 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::protocol::{
-    InvitePreview, InviteText, Outlook, PairBackOffers, RedeemInviteRequest, RelayLogin,
-    RelayLoginOutcome, Remote, RemoteHealth, RemoteStatus, UnreachableReason, Way,
-    interactive_pairing::StartInteractiveLaptopRequest,
+    InvitePreview, InviteText, Outlook, PairBackOffers, RedeemInviteRequest, Remote, RemoteHealth,
+    RemoteStatus, UnreachableReason, Way, interactive_pairing::StartInteractiveLaptopRequest,
 };
 
 use super::{
@@ -46,7 +41,7 @@ use super::{
     list_window::ListWindow,
     pair_back::{Accepting, OfferBook, PairBackChoice, PickerRow, PickerRows},
     pointer_targets::PointerTargets,
-    relay_overlay::{RelayOutcome, RelayRequest},
+    relay_overlay::RelayOutcome,
     unreachable_reason,
 };
 
@@ -73,12 +68,6 @@ pub(super) struct ConnectOverlay {
     /// The window over why a redemption was refused, Row by Row, where it
     /// says more than the Remote's details leave room for.
     refusal_window: ListWindow,
-    /// The login a redemption waited on that the reader left while it was
-    /// under way, at the Relay its first names, by its code.
-    left_login: Option<(String, uuid::Uuid)>,
-    /// The Relay a login the reader left came to stand at since, for Invite
-    /// entry and the Remote's details to say the Invite now pairs.
-    logged_in_at: Option<String>,
     /// The machines found at the Server's Relays, beside Invite entry.
     pub(super) machines_window: ListWindow,
     last_request: u64,
@@ -117,17 +106,6 @@ enum ConnectOverlayState {
     Redeeming {
         draft: ConnectDraft,
         request: ConnectRequest,
-        /// Whether it was carried on of itself once the Server held a Login
-        /// at a Relay it was refused for want of one at.
-        resumed: bool,
-    },
-    /// The redemption of `draft` waits on a login at the Relay at `relay`,
-    /// which the Server refused it for want of, saying so as `refusal`.
-    LoggingIn {
-        draft: ConnectDraft,
-        relay: String,
-        refusal: String,
-        step: LoginStep,
     },
     RemotePicker {
         selected: usize,
@@ -205,21 +183,6 @@ impl RemoteProbeStatus {
     }
 }
 
-/// Where the login a redemption waits on stands.
-#[derive(Clone, Debug)]
-pub(super) enum LoginStep {
-    ConfirmAdd(RelayRequest),
-    /// Adding the Relay, which the Server holds no entry for, under this
-    /// request, to log in there once it is added.
-    Adding(RelayRequest),
-    /// Beginning a login there under this request.
-    Beginning(RelayRequest),
-    /// Waiting for the reader to finish `login` where it says.
-    Waiting(RelayLogin),
-    /// The login ended, or could not be had, without a Login: why.
-    Stopped(String),
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConnectFocus {
     Name,
@@ -229,6 +192,7 @@ enum ConnectFocus {
 
 #[derive(Clone, Debug)]
 struct ConnectDraft {
+    fingerprint: String,
     invite: InviteText,
     name: String,
     ways: Vec<Way>,
@@ -310,9 +274,6 @@ pub(super) struct ConnectDetails<'a> {
     pub(super) pair_back_network_read: bool,
     pub(super) pair_back_network_sharing: bool,
     pub(super) error: Option<&'a str>,
-    /// What has changed since the reader left a login the redemption waited
-    /// on, where anything has.
-    pub(super) note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -334,7 +295,7 @@ pub(super) enum ConnectInputMode {
     Picker,
     /// The picker, on an offer held, which takes keys of its own.
     PickerOnOffer,
-    /// The login a redemption waits on, shown or stopped.
+    /// Relay login during verification.
     Login,
 }
 
@@ -360,14 +321,12 @@ impl ConnectOverlay {
 
     pub(super) fn open(&mut self, machines: &mut FoundMachines) {
         self.recovery_target = None;
-        self.leave_login();
         machines.end();
         self.state = ConnectOverlayState::Loading;
     }
 
     /// The field can also open for an offline paste error, without a search.
     pub(super) fn open_invite_entry(&mut self) {
-        self.leave_login();
         self.state = ConnectOverlayState::InviteEntry {
             invite: InviteText::default(),
             oversize: false,
@@ -377,7 +336,6 @@ impl ConnectOverlay {
     }
 
     pub(super) fn close(&mut self, machines: &mut FoundMachines) {
-        self.leave_login();
         machines.end();
         self.state = ConnectOverlayState::Closed;
     }
@@ -493,14 +451,6 @@ impl ConnectOverlay {
             error: None,
         };
         Some(live_owner)
-    }
-
-    /// Remembers the login on display as one the reader left while it was
-    /// under way, which goes on at the Server all the same.
-    fn leave_login(&mut self) {
-        if let Some((relay, login)) = self.awaited_login() {
-            self.left_login = Some((relay.to_owned(), login.attempt));
-        }
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -702,16 +652,11 @@ impl ConnectOverlay {
                     ConnectInputMode::Picker
                 }
             }
-            ConnectOverlayState::LoggingIn {
-                step: LoginStep::ConfirmAdd(_) | LoginStep::Waiting(_) | LoginStep::Stopped(_),
-                ..
-            } => ConnectInputMode::Login,
             ConnectOverlayState::Closed
             | ConnectOverlayState::Loading
             | ConnectOverlayState::Inspecting { .. }
             | ConnectOverlayState::Preparing { .. }
             | ConnectOverlayState::Redeeming { .. }
-            | ConnectOverlayState::LoggingIn { .. }
             | ConnectOverlayState::Accepting(_)
             | ConnectOverlayState::Removing { .. } => ConnectInputMode::Waiting,
         }
@@ -905,9 +850,12 @@ impl ConnectOverlay {
             ConnectOverlayState::Redeeming { draft, .. } => draft,
             _ => return None,
         };
-        let mut preview = shaman_client_model::invite::decode(&draft.invite.0).ok()?;
-        preview.ways = draft.ways.clone();
-        preview.reaches_here = draft.pair_back.reaches_here();
+        let preview = InvitePreview {
+            hostname: draft.name.clone(),
+            fingerprint: draft.fingerprint.clone(),
+            ways: draft.ways.clone(),
+            reaches_here: draft.pair_back.reaches_here(),
+        };
         self.begin_prepare(Some((draft.invite.clone(), preview, draft.name.clone())))
     }
 
@@ -948,6 +896,7 @@ impl ConnectOverlay {
         let initial_share = prepared.initial_local_share;
         let name = preview.hostname.clone();
         self.state = ConnectOverlayState::Details(ConnectDraft {
+            fingerprint: preview.fingerprint.clone(),
             invite: invite.clone(),
             name,
             ways: preview.ways.clone(),
@@ -977,6 +926,7 @@ impl ConnectOverlay {
             return;
         }
         self.state = ConnectOverlayState::Details(ConnectDraft {
+            fingerprint: preview.fingerprint.clone(),
             invite: invite.clone(),
             name: preview.hostname.clone(),
             ways: preview.ways.clone(),
@@ -1131,32 +1081,10 @@ impl ConnectOverlay {
             return None;
         }
         let draft = draft.clone();
-        Some(self.redeem(draft, self.logged_in_at.is_some()))
+        Some(self.redeem(draft))
     }
 
-    /// Asks afresh for the redemption a login stopped, answering the request
-    /// that asks: the Server says again what it needs, if anything.
-    pub(super) fn redeem_again(&mut self) -> Option<(ConnectRequest, RedeemInviteRequest)> {
-        let ConnectOverlayState::LoggingIn {
-            step: LoginStep::Stopped(_),
-            ..
-        } = &self.state
-        else {
-            return None;
-        };
-        let ConnectOverlayState::LoggingIn { draft, .. } = std::mem::take(&mut self.state) else {
-            return None;
-        };
-        Some(self.redeem(draft, false))
-    }
-
-    /// Redeems the Invite as `draft` says, under a request of its own —
-    /// `resumed` where it is carried on of itself.
-    fn redeem(
-        &mut self,
-        draft: ConnectDraft,
-        resumed: bool,
-    ) -> (ConnectRequest, RedeemInviteRequest) {
+    fn redeem(&mut self, draft: ConnectDraft) -> (ConnectRequest, RedeemInviteRequest) {
         let request = self.issue();
         let redemption = draft.pair_back.offer.redemption(
             draft.invite.clone(),
@@ -1165,13 +1093,7 @@ impl ConnectOverlay {
             draft.prepared.as_ref(),
             draft.network_sharing,
         );
-        self.logged_in_at = None;
-        self.left_login = None;
-        self.state = ConnectOverlayState::Redeeming {
-            draft,
-            request,
-            resumed,
-        };
+        self.state = ConnectOverlayState::Redeeming { draft, request };
         (request, redemption)
     }
 
@@ -1204,291 +1126,8 @@ impl ConnectOverlay {
         self.state = ConnectOverlayState::Details(draft);
     }
 
-    /// Takes the awaited redemption's refusal, as `refusal`, for want of a
-    /// login at the Relay at `relay` where it was carried on of itself
-    /// already: it stops there rather than log in again, and the reader
-    /// tries again. Answers whether it was one.
-    pub(super) fn refused_again(
-        &mut self,
-        request: ConnectRequest,
-        relay: &str,
-        refusal: &str,
-    ) -> bool {
-        if !matches!(
-            self.state,
-            ConnectOverlayState::Redeeming { request: awaited, resumed: true, .. } if awaited == request
-        ) {
-            return false;
-        }
-        let why = format!("Pairing was refused again: {refusal}");
-        self.await_login(
-            relay.to_owned(),
-            refusal.to_owned(),
-            LoginStep::Stopped(why),
-        );
-        true
-    }
-
-    /// Has the redemption awaited, refused as `refusal` for want of a login at
-    /// the Relay at `relay`, wait on that login, which stands as `step`.
-    pub(super) fn await_login(&mut self, relay: String, refusal: String, step: LoginStep) {
-        let ConnectOverlayState::Redeeming { draft, .. } = std::mem::take(&mut self.state) else {
-            return;
-        };
-        self.state = ConnectOverlayState::LoggingIn {
-            draft,
-            relay,
-            refusal,
-            step,
-        };
-    }
-
-    /// The Relay whose addition `request` asked for, where a redemption waits
-    /// on it.
-    pub(super) fn awaited_addition(&self, request: RelayRequest) -> Option<&str> {
-        match &self.state {
-            ConnectOverlayState::LoggingIn {
-                relay,
-                step: LoginStep::Adding(awaited),
-                ..
-            } if *awaited == request => Some(relay),
-            _ => None,
-        }
-    }
-
-    /// The Relay a redemption waits on a login at was added: the login
-    /// begins there under `request`.
-    pub(super) fn confirm_add(&mut self) -> Option<(RelayRequest, String)> {
-        let ConnectOverlayState::LoggingIn { step, relay, .. } = &mut self.state else {
-            return None;
-        };
-        let LoginStep::ConfirmAdd(request) = *step else {
-            return None;
-        };
-        *step = LoginStep::Adding(request);
-        Some((request, relay.clone()))
-    }
-
-    pub(super) fn begin_login(&mut self, request: RelayRequest) {
-        if let ConnectOverlayState::LoggingIn { step, .. } = &mut self.state {
-            *step = LoginStep::Beginning(request);
-        }
-    }
-
-    pub(super) fn addition_failed(&mut self, request: RelayRequest, error: &str) {
-        self.stop_where(
-            |step| matches!(step, LoginStep::Adding(awaited) if *awaited == request),
-            |relay| format!("Could not add the relay at {relay}: {error}"),
-        );
-    }
-
-    /// The Relay whose login `request` asked to begin, where a redemption
-    /// waits on it.
-    pub(super) fn awaited_beginning(&self, request: RelayRequest) -> Option<&str> {
-        match &self.state {
-            ConnectOverlayState::LoggingIn {
-                relay,
-                step: LoginStep::Beginning(awaited),
-                ..
-            } if *awaited == request => Some(relay),
-            _ => None,
-        }
-    }
-
-    /// Takes the login the Server began for the beginning awaited, answering
-    /// the Relay it is at, for it to be followed.
-    pub(super) fn login_begun(
-        &mut self,
-        request: RelayRequest,
-        login: &RelayLogin,
-    ) -> Option<String> {
-        let ConnectOverlayState::LoggingIn { relay, step, .. } = &mut self.state else {
-            return None;
-        };
-        if !matches!(step, LoginStep::Beginning(awaited) if *awaited == request) {
-            return None;
-        }
-        *step = LoginStep::Waiting(login.clone());
-        Some(relay.clone())
-    }
-
-    pub(super) fn login_not_begun(&mut self, request: RelayRequest, error: &str) {
-        self.stop_where(
-            |step| matches!(step, LoginStep::Beginning(awaited) if *awaited == request),
-            |relay| format!("Could not begin a login at {relay}: {error}"),
-        );
-    }
-
-    /// A replacement ends the wait even if the new login succeeds.
-    pub(super) fn login_ended(&mut self, address: &str, login: &RelayLogin) {
-        if self.left(address, login) {
-            return;
-        }
-        let Some((_, shown)) = self.awaited_login().filter(|(relay, _)| *relay == address) else {
-            return;
-        };
-        let replaced = shown.attempt != login.attempt;
-        if !replaced && matches!(login.outcome, RelayLoginOutcome::Done { .. }) {
-            self.review_after_login();
-        } else if replaced || login.outcome.is_settled() {
-            let mut why = if replaced {
-                format!("Another login begun at {address} replaced this one. ")
-            } else {
-                String::new()
-            };
-            if let Some(reason) = super::relay_overlay::login_refused(address, &login.outcome) {
-                why.push_str(&reason);
-            }
-            self.stop_where(|_| true, |_| why);
-        }
-    }
-
-    /// Takes a login at the Relay at `address` that ended as `login`, where it
-    /// is the one the reader left: once it formed a Login, the Invite pairs
-    /// through the Relay, and the overlay says so. Answers whether it was.
-    fn left(&mut self, address: &str, login: &RelayLogin) -> bool {
-        let left = self
-            .left_login
-            .as_ref()
-            .is_some_and(|(relay, code)| relay == address && *code == login.attempt);
-        if !left {
-            return false;
-        }
-        if matches!(login.outcome, RelayLoginOutcome::Done { .. }) {
-            self.logged_in(address);
-        } else if login.outcome.is_settled() {
-            self.left_login = None;
-        }
-        true
-    }
-
-    /// An account restored elsewhere can also return an open draft to review.
-    pub(super) fn relay_logged_in(&mut self, address: &str) {
-        if self
-            .left_login
-            .as_ref()
-            .is_some_and(|(relay, _)| relay == address)
-        {
-            self.logged_in(address);
-        } else if self.pending_login() == Some(address) {
-            self.review_after_login();
-        }
-    }
-
-    /// Says the Invite now pairs through the Relay at `address`, at whose
-    /// login the reader left it: the refusal the Remote's details showed for
-    /// want of it no longer stands.
-    fn logged_in(&mut self, address: &str) {
-        self.left_login = None;
-        self.logged_in_at = Some(address.to_owned());
-        if let ConnectOverlayState::Details(draft) = &mut self.state {
-            draft.error = None;
-        }
-    }
-
-    /// The Relay a redemption waits on a login at, where that login is yet
-    /// to be had: the Relay being added, the login being begun, or the login
-    /// shown — not one stopped, which waits on the reader.
-    pub(super) fn pending_login(&self) -> Option<&str> {
-        match &self.state {
-            ConnectOverlayState::LoggingIn {
-                relay,
-                step: LoginStep::Adding(_) | LoginStep::Beginning(_) | LoginStep::Waiting(_),
-                ..
-            } => Some(relay),
-            _ => None,
-        }
-    }
-
-    /// The Relay whose Login, coming to stand, moves anything here: the one a
-    /// redemption waits on a login at, or the one whose login the reader
-    /// left.
-    pub(super) fn watched_relay(&self) -> Option<&str> {
-        self.pending_login()
-            .or_else(|| self.left_login.as_ref().map(|(relay, _)| relay.as_str()))
-    }
-
-    /// The Relay a login the reader left came to stand at since.
-    pub(super) fn logged_in_at(&self) -> Option<&str> {
-        self.logged_in_at.as_deref()
-    }
-
-    /// Following the login the redemption waits on at the Relay at `address`
-    /// ended before the login did: the redemption stops there, and trying
-    /// again follows it afresh.
-    pub(super) fn login_lost(&mut self, address: &str, error: &str) {
-        if self
-            .awaited_login()
-            .is_some_and(|(relay, _)| relay == address)
-        {
-            self.stop_where(
-                |_| true,
-                |relay| format!("Stopped following the login at {relay}: {error}"),
-            );
-        }
-    }
-
-    /// The Relay a redemption waits on its reader to log in at, and the login
-    /// on display there.
-    pub(super) fn awaited_login(&self) -> Option<(&str, &RelayLogin)> {
-        match &self.state {
-            ConnectOverlayState::LoggingIn {
-                relay,
-                step: LoginStep::Waiting(login),
-                ..
-            } => Some((relay, login)),
-            _ => None,
-        }
-    }
-
-    /// The Relay a redemption waits on a login at, and where that login
-    /// stands.
-    pub(super) fn login_step(&self) -> Option<(&str, &LoginStep)> {
-        match &self.state {
-            ConnectOverlayState::LoggingIn { relay, step, .. } => Some((relay, step)),
-            _ => None,
-        }
-    }
-
-    /// Return the private draft to review. Only explicit confirmation can redeem.
-    pub(super) fn review_after_login(&mut self) {
-        if !matches!(self.state, ConnectOverlayState::LoggingIn { .. }) {
-            return;
-        }
-        if let ConnectOverlayState::LoggingIn { draft, relay, .. } = std::mem::take(&mut self.state)
-        {
-            self.state = ConnectOverlayState::Details(draft);
-            self.logged_in(&relay);
-        }
-    }
-
-    /// Stops the login a redemption waits on where its step is as `stopping`
-    /// says, saying why as `why` has it of the Relay.
-    fn stop_where(
-        &mut self,
-        stopping: impl FnOnce(&LoginStep) -> bool,
-        why: impl FnOnce(&str) -> String,
-    ) {
-        if let ConnectOverlayState::LoggingIn { relay, step, .. } = &mut self.state
-            && stopping(step)
-        {
-            *step = LoginStep::Stopped(why(relay));
-        }
-    }
-
-    /// Steps back from the login a redemption waits on to the Remote's
-    /// details, which say why it was refused — the login goes on at the
-    /// Server all the same — and closes the overlay from anywhere else.
     pub(super) fn back(&mut self) {
-        self.leave_login();
         self.state = match std::mem::take(&mut self.state) {
-            ConnectOverlayState::LoggingIn {
-                mut draft, refusal, ..
-            } => {
-                draft.error = Some(refusal);
-                self.refusal_window.scroll_to(0);
-                ConnectOverlayState::Details(draft)
-            }
             ConnectOverlayState::Accepting(accepting) if accepting.asked() => {
                 ConnectOverlayState::Accepting(accepting)
             }
@@ -1678,10 +1317,6 @@ impl ConnectOverlay {
                 pair_back_network_read: draft.pair_back.offer.network_read,
                 pair_back_network_sharing: draft.pair_back.offer.network_sharing,
                 error: draft.error.as_deref(),
-                note: self
-                    .logged_in_at
-                    .as_ref()
-                    .map(|relay| format!("Logged in at {relay}; Enter pairs through it now")),
             }),
             _ => None,
         }

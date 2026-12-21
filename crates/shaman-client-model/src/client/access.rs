@@ -514,6 +514,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectMoveAddressDown
         | Id::ConnectPairAnother
         | Id::ConnectLookAgain
+        | Id::ConnectPasteSelected
         | Id::ConnectEditRemote
         | Id::RemoteEditInsert
         | Id::RemoteEditDelete

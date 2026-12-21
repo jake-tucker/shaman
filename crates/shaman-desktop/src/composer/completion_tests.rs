@@ -2225,13 +2225,13 @@ fn selected_machine_paste_needs_retargeting_and_login_needs_consent() {
         crate::testing::pose(&mut rt, "invite-discovery");
         let _ = asked(&mut replies);
         press(&mut rt, &format!("candidate-select-{}", "ab".repeat(32)));
-        let paste = find(&rt, "invite-pair.open-1").unwrap();
+        let paste = find(&rt, "invite-connect.paste-selected-0").unwrap();
         assert_eq!(paste.role, "button");
         assert_eq!(
             paste.label.as_deref(),
             Some("Paste invite from this machine")
         );
-        press(&mut rt, "invite-pair.open-1");
+        press(&mut rt, "invite-connect.paste-selected-0");
         rt.paste(crate::invite::example());
         settle(&mut rt);
         assert!(text_of(&rt, "invite-mismatch").contains(&"ab".repeat(32)));
@@ -2361,5 +2361,273 @@ fn another_window_finishing_login_can_only_repeat_verification_once() {
         assert!(asked(&mut replies).is_empty());
         assert!(rt.state.model.verification_error().is_none());
         assert!(!rt.state.model.pairing().busy());
+    }
+}
+
+#[test]
+fn invite_continuation_scenes_offer_back_and_accessible_login_actions() {
+    use shaman_client_model::relays::{BROWSER_FAILED, LOGIN_CAUTION};
+    for platform in Platform::ALL {
+        let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+        crate::testing::pose(&mut rt, "invite-mismatch");
+        let back = "invite-connect.review.back-0";
+        let button = find(&rt, back).unwrap();
+        assert_eq!(button.role, "button");
+        assert_eq!(button.label.as_deref(), Some("Back"));
+        press(&mut rt, back);
+        assert!(find(&rt, "invite-retry").is_some());
+        assert!(rt.state.model.discovery.any());
+        assert!(!rt.state.model.has_retarget_warning());
+        crate::testing::pose(&mut rt, "invite-login");
+        let _ = asked(&mut replies);
+        let message = text_of(&rt, "invite-login");
+        assert!(
+            message.contains(LOGIN_CAUTION) && message.contains("https://relay.example.org"),
+            "{message}"
+        );
+        for (key, label) in [
+            ("relay-login-browser", "Open browser"),
+            ("relay-copy-website", "Copy website"),
+            ("relay-copy-code", "Copy code"),
+        ] {
+            let button = find(&rt, key).unwrap();
+            assert_eq!(button.role, "button");
+            assert_eq!(button.label.as_deref(), Some(label));
+        }
+        rt.update(|w, _| {
+            let attempt = w.model.invite_login_display().unwrap().login.attempt;
+            w.model.relay_browser_failed(attempt);
+        });
+        settle(&mut rt);
+        let alert = find(&rt, "relay-login-browser-error").unwrap();
+        assert_eq!(alert.role, "alert");
+        assert_eq!(alert.label.as_deref(), Some(BROWSER_FAILED));
+        press(&mut rt, back);
+        assert!(!rt.state.model.verification_open());
+        assert!(asked(&mut replies).is_empty());
+    }
+}
+
+#[test]
+fn invite_login_buttons_reveal_only_the_requested_login() {
+    use shaman_client_model::{
+        invite::VerificationAnswer,
+        relays::{Answer, LoginAnswer, Operation, Outcome},
+    };
+    use shaman_protocol::RelayLoginStanding;
+    for platform in Platform::ALL {
+        for action in ["Add and log in", "Log in", "Show login"] {
+            let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+            let (mut list, login) = crate::invite::login_fixture(&rt.state);
+            let address = list.relays[0].address.clone();
+            if action == "Show login" {
+                list.relays[0].login = Some(login.clone())
+            }
+            let mut initial = list.public_progress();
+            if action == "Add and log in" {
+                initial.relays.clear();
+            }
+            rt.update(|w, _| {
+                w.model.relay_listing(&initial);
+                w.model.review_raw(&crate::invite::example());
+                w.present_invite();
+                let ask = w.model.verify_draft().unwrap();
+                w.model
+                    .receive_verification(VerificationAnswer::LoginNeeded(ask.id, address.clone()));
+            });
+            settle(&mut rt);
+            let _ = asked(&mut replies);
+            let confirm = "invite-connect.confirm-0";
+            let button = find(&rt, confirm).unwrap();
+            assert_eq!(button.role, "button");
+            assert_eq!(button.label.as_deref(), Some(action));
+            press(&mut rt, confirm);
+            let mut next = || {
+                let calls = asked(&mut replies);
+                let [Ask::Runtime(RuntimeRequest::RelayEntries(request))] = calls.as_slice() else {
+                    panic!("expected only relay request")
+                };
+                request.clone()
+            };
+            if action == "Add and log in" {
+                let add = next();
+                assert_eq!(add.operation, Operation::Add(address.clone()));
+                list.revision += 1;
+                hand(
+                    &mut rt,
+                    RuntimeEvent::RelayEntries(Answer {
+                        ticket: add.ticket,
+                        outcome: Outcome::Added(
+                            Ok(Box::new(list.relays[0].clone())),
+                            Some(list.clone()),
+                        ),
+                    }),
+                );
+                settle(&mut rt);
+            }
+            let begin = next();
+            assert!(matches!(
+                begin.operation,
+                Operation::Login { afresh: false, .. }
+            ));
+            let result = if action == "Show login" {
+                RelayLoginStanding::UnderWay {
+                    login: login.clone(),
+                }
+            } else {
+                RelayLoginStanding::Begun {
+                    login: login.clone(),
+                }
+            };
+            hand(
+                &mut rt,
+                RuntimeEvent::RelayEntries(Answer {
+                    ticket: begin.ticket,
+                    outcome: Outcome::Login(Box::new(LoginAnswer {
+                        address: address.clone(),
+                        problem: None,
+                        refreshed: None,
+                        result: Ok(result),
+                    })),
+                }),
+            );
+            settle(&mut rt);
+            assert_eq!(next().operation, Operation::Follow(address, login.attempt));
+            assert!(text_of(&rt, "invite-login").contains("SAMP-LE42"));
+            assert!(find(&rt, "relay-login-browser").is_some());
+            assert!(asked(&mut replies).is_empty());
+        }
+    }
+}
+
+#[test]
+fn invite_login_progress_cannot_override_changed_or_expired_reviews_or_repeat_a_retry() {
+    use shaman_client_model::invite::VerificationAnswer;
+    use shaman_managed_client::ManagedEvent;
+    use shaman_protocol::{RelayAccount, RelayLoginOutcome, RelayState, RemoteStatus};
+    for platform in Platform::ALL {
+        for change in ["expired", "records", "superseded", "same", "another"] {
+            let (mut rt, mut replies, _) = open_session(&session("Studio", 1, false), platform);
+            let (mut list, login) = crate::invite::login_fixture(&rt.state);
+            list.relays[0].login = Some(login.clone());
+            let first = list.relays[0].address.clone();
+            let mut other = list.relays[0].clone();
+            other.address = "https://another.example.org".into();
+            let second = if change == "another" {
+                other.address.clone()
+            } else {
+                first.clone()
+            };
+            list.relays.push(other);
+            let raw = crate::invite::example_with_ways(
+                list.relays
+                    .iter()
+                    .map(|r| shaman_protocol::Way::Relay(r.address.clone()))
+                    .collect(),
+            );
+            let mut id = None;
+            rt.update(|w, _| {
+                w.model.relay_listing(&list.public_progress());
+                w.model.review_raw(&raw);
+                w.present_invite();
+                id = Some(w.model.verify_draft().unwrap().id);
+            });
+            let _ = asked(&mut replies);
+            let id = id.unwrap();
+            hand(
+                &mut rt,
+                RuntimeEvent::InviteVerification(VerificationAnswer::LoginNeeded(id, first)),
+            );
+            match change {
+                "expired" => hand(
+                    &mut rt,
+                    RuntimeEvent::InviteVerification(VerificationAnswer::Expired(id)),
+                ),
+                "records" => hand(
+                    &mut rt,
+                    RuntimeEvent::Lifecycle(ManagedEvent::Remotes(vec![fixtures::remote(
+                        "changed",
+                        &"42".repeat(32),
+                        RemoteStatus::Available,
+                    )])),
+                ),
+                "superseded" => {
+                    list.relays[0].login.as_mut().unwrap().attempt = uuid::Uuid::new_v4()
+                }
+                _ => {}
+            }
+            if change == "records" {
+                assert_eq!(
+                    rt.state.model.verification_error(),
+                    Some(shaman_client_model::invite::REVIEW_CHANGED)
+                );
+                // Process the remote's catalog and session listing independently
+                // so the assertion below checks the late login push in isolation.
+                assert!(!asked(&mut replies).iter().any(|call| matches!(
+                    call,
+                    Ask::Runtime(
+                        RuntimeRequest::Pair(_)
+                            | RuntimeRequest::VerifyInvite(_)
+                            | RuntimeRequest::RelayEntries(_)
+                            | RuntimeRequest::MutateSetting { .. }
+                    )
+                )));
+            }
+            let complete = |row: &mut shaman_protocol::Relay| {
+                let account = RelayAccount {
+                    provider: "github".into(),
+                    username: "alex".into(),
+                };
+                row.state = RelayState::LoggedIn;
+                row.account = Some(account.clone());
+                row.login.as_mut().unwrap().outcome = RelayLoginOutcome::Done { account };
+            };
+            list.revision += 1;
+            complete(&mut list.relays[0]);
+            hand(
+                &mut rt,
+                RuntimeEvent::Lifecycle(ManagedEvent::Relays(list.public_progress())),
+            );
+            settle(&mut rt);
+            let calls = asked(&mut replies);
+            if matches!(change, "same" | "another") {
+                let [Ask::Runtime(RuntimeRequest::VerifyInvite(retry))] = calls.as_slice() else {
+                    panic!("expected a single verification")
+                };
+                assert_eq!(retry.prepare.invite.0, raw);
+                let index = usize::from(change == "another");
+                list.relays[index].login = Some(login);
+                list.relays[index].state = RelayState::LoginNeeded;
+                list.relays[index].account = None;
+                list.revision += 1;
+                hand(
+                    &mut rt,
+                    RuntimeEvent::Lifecycle(ManagedEvent::Relays(list.public_progress())),
+                );
+                hand(
+                    &mut rt,
+                    RuntimeEvent::InviteVerification(VerificationAnswer::LoginNeeded(
+                        retry.id, second,
+                    )),
+                );
+                complete(&mut list.relays[index]);
+                list.revision += 1;
+                hand(
+                    &mut rt,
+                    RuntimeEvent::Lifecycle(ManagedEvent::Relays(list.public_progress())),
+                );
+                settle(&mut rt);
+                assert_eq!(
+                    rt.state.model.verification_error(),
+                    Some("Logged in. Verify the machine again.")
+                );
+                assert!(asked(&mut replies).is_empty());
+            } else {
+                assert!(calls.is_empty(), "{change}");
+                assert!(rt.state.model.verification_error().is_some());
+            }
+            assert!(!rt.state.model.invite_login_open());
+            assert!(!rt.state.model.pairing().busy());
+        }
     }
 }

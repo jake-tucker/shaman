@@ -30,10 +30,6 @@
 //! chosen here: the choice waits on the Server's answer, and the row says it
 //! only as the Server pictures it.
 //!
-//! A redemption refused for want of a login at a Relay logs in there through
-//! the same followers, so a login is begun and followed once whichever
-//! surface asks for it, and the list shows it as under way.
-//!
 //! Another surface — [`RelaySurface`] — puts a Relay right through the same
 //! list, so what shows a login, takes an address or waits on the Server is one
 //! thing wherever it was asked for. Asked for by a surface, it stands over that
@@ -230,14 +226,6 @@ fn login_ended(address: &str, outcome: &RelayLoginOutcome) -> Option<ListNote> {
     })
 }
 
-/// Why a login at `address` that ended in `outcome` formed no Login, as the
-/// step that waited on it says it; nothing of one done or still under way.
-pub(super) fn login_refused(address: &str, outcome: &RelayLoginOutcome) -> Option<String> {
-    login_ended(address, outcome)
-        .filter(|note| note.failed)
-        .map(|note| note.text)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RelayInputMode {
     Waiting,
@@ -266,23 +254,6 @@ pub(super) enum RelayLoginLead {
     Now(Option<RelayLoginAct>),
     /// List the Relays under this request, logging in there once it lands.
     Listing(RelayRequest),
-}
-
-/// What logging in at a Relay a redemption waits on asks of the Client's own
-/// Server, leaving the list as it stands.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum RedemptionLoginLead {
-    /// A login is under way there already, whose code still stands: show it,
-    /// following it where nothing follows it yet.
-    UnderWay {
-        login: RelayLogin,
-        follow: Option<RelayLoginFollow>,
-    },
-    /// The Server holds no entry for the Relay: add it under this request,
-    /// then begin a login there.
-    Add(RelayRequest),
-    /// Begin a login there under this request.
-    Begin(RelayRequest),
 }
 
 /// What logging in at the selected Relay asks of the Client's own Server.
@@ -992,40 +963,6 @@ impl RelayOverlay {
             self.returned(&address, Some(note));
         }
         Some(address)
-    }
-
-    /// Logs in at the Relay at `address` for a redemption refused for want of
-    /// a Login there, leaving the list as it stands: a login already under
-    /// way there is shown again rather than begun anew, since its code still
-    /// stands, and one is begun otherwise — once the Relay is added, where
-    /// the Server holds no entry for it.
-    pub(super) fn log_in_for_redemption(&mut self, address: &str) -> RedemptionLoginLead {
-        if let Some(login) = self.under_way(address) {
-            let follow = self.follow(address, &login);
-            return RedemptionLoginLead::UnderWay { login, follow };
-        }
-        let request = self.issue();
-        if self.held(address).is_some() {
-            RedemptionLoginLead::Begin(request)
-        } else {
-            RedemptionLoginLead::Add(request)
-        }
-    }
-
-    /// Follows `login`, begun at the Relay at `address` for some other
-    /// surface than the list, unless it is followed already.
-    pub(super) fn follow_login(
-        &mut self,
-        address: &str,
-        login: &RelayLogin,
-    ) -> Option<RelayLoginFollow> {
-        self.follow(address, login)
-    }
-
-    /// Names a request some other surface sends about a Relay, told apart
-    /// from every request the list sends.
-    pub(super) fn issue_request(&mut self) -> RelayRequest {
-        self.issue()
     }
 
     /// Follows `login`, at the Relay at `address`, unless it has ended or is

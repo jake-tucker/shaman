@@ -1041,3 +1041,57 @@ fn changing_the_login_retires_the_selected_report() {
     );
     assert!(app.client_model().discovery.is_looking());
 }
+
+#[test]
+fn choosing_a_machine_requires_retargeting_and_back_keeps_discovery() {
+    for down in 0..3 {
+        let (mut app, _) = showing_the_three();
+        for _ in 0..down {
+            press(&mut app, KeyCode::Down);
+        }
+        if down == 1 {
+            app.take_terminal_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Char('p'),
+                KeyModifiers::CONTROL,
+            )))
+            .unwrap();
+        } else {
+            press(&mut app, KeyCode::Enter);
+        }
+        paste(&mut app, INVITE);
+        let ApplicationTransition::PreviewInvite { request, .. } = press(&mut app, KeyCode::Enter)
+        else {
+            panic!("{}", shown_text(&app))
+        };
+        app.handle_event(ApplicationEvent::InvitePreviewed {
+            request,
+            invite: INVITE.into(),
+            preview: InvitePreview {
+                hostname: "another".into(),
+                fingerprint: "45".repeat(32),
+                ways: vec![Way::Relay(RELAY.into())],
+                reaches_here: false,
+            },
+        })
+        .unwrap();
+        let shown = shown_text(&app);
+        assert!(
+            shown.contains("different machine") && shown.contains("Esc back"),
+            "{down} {shown}"
+        );
+        if down == 0 {
+            assert_eq!(
+                press(&mut app, KeyCode::Enter),
+                ApplicationTransition::Continue
+            );
+            assert!(shown_text(&app).contains("Confirm serving server"));
+        } else {
+            press(&mut app, KeyCode::Esc);
+            let back = shown_text(&app);
+            assert!(
+                back.contains("workstation") && back.contains("Paste invite"),
+                "{back}"
+            );
+        }
+    }
+}

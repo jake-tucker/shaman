@@ -7,10 +7,19 @@ use shaman_protocol::{RelayListing, RelayLoginOutcome, RelayState};
 pub(super) struct InviteLogin {
     address: String,
     instance: Uuid,
-    revision: u64,
-    missing: bool,
+    reviewed: Option<Box<shaman_protocol::Relay>>,
+    progress: Progress,
     ticket: Option<Ticket>,
     attempt: Option<Uuid>,
+}
+
+/// A private administration reply can precede the corresponding public listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Progress {
+    Listing,
+    ReadingAddition,
+    AwaitingPush,
+    Standing,
 }
 impl InviteLogin {
     pub(super) fn new(address: String, list: &RelayListing) -> Self {
@@ -22,8 +31,8 @@ impl InviteLogin {
         Self {
             address,
             instance: list.instance,
-            revision: list.revision,
-            missing: row.is_none(),
+            reviewed: row.cloned().map(Box::new),
+            progress: Progress::Listing,
             ticket: None,
             attempt,
         }
@@ -33,9 +42,17 @@ impl ClientModel {
     fn invite_login(&self) -> Option<&InviteLogin> {
         self.verification.as_ref()?.login.as_ref()
     }
+    pub fn invite_login_open(&self) -> bool {
+        self.invite_login().is_some()
+    }
+    pub fn take_invite_login_problem(
+        &mut self,
+    ) -> Option<Box<shaman_protocol::IdentityKeyProblem>> {
+        self.verification.as_mut()?.login_problem.take()
+    }
     pub fn invite_login_action(&self) -> Option<&'static str> {
         let l = self.invite_login()?;
-        l.ticket.is_none().then_some(if l.missing {
+        l.ticket.is_none().then_some(if l.reviewed.is_none() {
             "Add and log in"
         } else if l.attempt.is_some() {
             "Show login"
@@ -53,7 +70,7 @@ impl ClientModel {
         let l = self.invite_login()?;
         let address = &l.address;
         if l.ticket.is_none() {
-            return Some(if l.missing {
+            return Some(if l.reviewed.is_none() {
                 format!(
                     "This invite needs {address}. Adding it saves the address here, even if you cancel pairing. Serving stays off."
                 )
@@ -70,14 +87,19 @@ impl ClientModel {
                     .map(|row| crate::relays::login_warning(row, self.settings().serving.enabled))
                     .unwrap_or_default();
                 format!("This invite needs a login at {address}. {warning}")
+                    .trim_end()
+                    .to_owned()
             });
         }
         if let Some(d) = self.invite_login_display()
             && let Some(i) = &d.login.instructions
         {
             return Some(format!(
-                "Log in at {} with code {}. Back leaves login running.",
-                i.verification_uri, i.user_code
+                "Relay · {}\nLog in at {} with code {}. {} Back leaves login running.",
+                d.address,
+                i.verification_uri,
+                i.user_code,
+                crate::relays::LOGIN_CAUTION
             ));
         }
         Some(format!("Waiting for login at {address}…"))
@@ -102,16 +124,14 @@ impl ClientModel {
         if l.ticket.is_some() || self.access_reading.entries.busy() {
             return;
         }
-        if !self
-            .access_reading
-            .relays
-            .as_ref()
-            .is_some_and(|list| list.instance == l.instance && list.revision == l.revision)
-        {
+        if !self.access_reading.relays.as_ref().is_some_and(|list| {
+            list.instance == l.instance
+                && list.relays.iter().find(|r| r.address == l.address) == l.reviewed.as_deref()
+        }) {
             self.stop_invite_login(CHANGED.into());
             return;
         }
-        let op = if l.missing {
+        let op = if l.reviewed.is_none() {
             self.relay_addition(&l.address)
         } else {
             self.relay_login_operation(&l.address, false)
@@ -150,15 +170,37 @@ impl ClientModel {
                 .and_then(|row| row.login.as_ref())
                 .is_some_and(|login| Some(login.attempt) == attempt && login.outcome.is_settled())
         };
+        // Another client may have restored this account without a local
+        // device-code attempt. Recheck the draft against that public standing.
+        if current.is_some_and(|r| r.state == RelayState::LoggedIn && r.login.is_none()) {
+            return;
+        }
         let error = match outcome {
-            Outcome::Added(Ok(row), Some(_))
-                if row.address == address && current == Some(row.as_ref()) =>
-            {
+            Outcome::Added(Ok(row), refreshed) if row.address == address => {
+                let needs_read = refreshed.is_none() && current.is_none();
+                let matches = current == Some(row.as_ref());
+                step.reviewed = Some(row);
+                if needs_read {
+                    step.progress = Progress::ReadingAddition;
+                    self.ask_invite_relay(Operation::List);
+                    return;
+                }
+                if matches && let Some(op) = self.relay_login_operation(&address, false) {
+                    self.ask_invite_relay(op);
+                    return;
+                }
+                CHANGED.into()
+            }
+            Outcome::List(Ok(_)) if current == step.reviewed.as_deref() => {
+                step.progress = Progress::Listing;
                 if let Some(op) = self.relay_login_operation(&address, false) {
                     self.ask_invite_relay(op);
                     return;
                 }
                 CHANGED.into()
+            }
+            Outcome::List(Err(error)) => {
+                format!("Relay saved. Refresh relays before logging in. {error}")
             }
             Outcome::Login(reply) => {
                 if settled(step.attempt) {
@@ -169,6 +211,9 @@ impl ClientModel {
                         RelayLoginStanding::Begun { login }
                         | RelayLoginStanding::UnderWay { login },
                     ) if step.attempt.is_none_or(|a| a == login.attempt) => {
+                        if reply.refreshed.is_none() && current == step.reviewed.as_deref() {
+                            step.progress = Progress::AwaitingPush;
+                        }
                         step.attempt = Some(login.attempt);
                         if settled(step.attempt) {
                             return;
@@ -179,11 +224,41 @@ impl ClientModel {
                         }
                         CHANGED.into()
                     }
-                    Err(error) => error,
+                    Ok(RelayLoginStanding::Standing { relay })
+                        if relay.address == address
+                            && relay.state == RelayState::LoggedIn
+                            && current.is_some_and(|r| {
+                                r == relay.as_ref()
+                                    || (reply.refreshed.is_none()
+                                        && Some(r) == step.reviewed.as_deref())
+                            }) =>
+                    {
+                        step.progress = Progress::Standing;
+                        return;
+                    }
+                    Err(error) => {
+                        if let Some(v) = &mut self.verification {
+                            v.login_problem = reply.problem;
+                        }
+                        error
+                    }
                     _ => CHANGED.into(),
                 }
             }
             Outcome::Followed { .. } if settled(step.attempt) => return,
+            Outcome::Followed {
+                result: Ok(login),
+                refreshed: None,
+            } if Some(login.attempt) == step.attempt => {
+                if let Some(end) = crate::relays::login_ended(&address, &login.outcome)
+                    && end.failed
+                {
+                    end.text
+                } else {
+                    // A successful follower can also beat the public push.
+                    return;
+                }
+            }
             Outcome::Added(Err(error), _)
             | Outcome::Followed {
                 result: Err(error), ..
@@ -210,51 +285,78 @@ impl ClientModel {
         let Some(l) = self.invite_login() else {
             return false;
         };
-        let Some(attempt) = l.attempt else {
-            return false;
-        };
         let row = self
             .access_reading
             .relays
             .as_ref()
             .filter(|list| list.instance == l.instance)
             .and_then(|list| list.relays.iter().find(|r| r.address == l.address));
-        let login = row
-            .and_then(|r| r.login.as_ref())
-            .filter(|x| x.attempt == attempt);
-        match login.map(|x| &x.outcome) {
-            Some(RelayLoginOutcome::Pending) => return false,
-            Some(RelayLoginOutcome::Done { account })
-                if row.is_some_and(|r| {
-                    r.state == RelayState::LoggedIn && r.account.as_ref() == Some(account)
-                }) =>
+        let Some(row) = row else {
+            if (l.reviewed.is_none() || l.progress == Progress::ReadingAddition)
+                && self
+                    .access_reading
+                    .relays
+                    .as_ref()
+                    .is_some_and(|list| list.instance == l.instance)
             {
-                let unchanged = self.verification.as_ref().is_some_and(|v| {
-                    v.name == name
-                        && v.ways == ways
-                        && validate_remote_name(name).is_ok()
-                        && !self
-                            .remotes()
-                            .listed()
-                            .iter()
-                            .any(|r| r.name == name && r.fingerprint != v.fingerprint)
-                });
-                if !unchanged || self.invite_name_error().is_some() {
-                    self.stop_invite_login(REVIEW_CHANGED.into());
+                return false;
+            }
+            self.stop_invite_login(CHANGED.into());
+            return false;
+        };
+        let standing = row.state == RelayState::LoggedIn;
+        let login = row.login.as_ref();
+        let complete = if l.progress == Progress::Standing {
+            true
+        } else if let Some(attempt) = l.attempt {
+            match login {
+                Some(login) if login.attempt == attempt => match &login.outcome {
+                    RelayLoginOutcome::Pending => return false,
+                    RelayLoginOutcome::Done { account } => {
+                        standing && row.account.as_ref() == Some(account)
+                    }
+                    RelayLoginOutcome::Refused { .. } => {
+                        if let Some(end) = crate::relays::login_ended(&l.address, &login.outcome) {
+                            self.stop_invite_login(end.text);
+                        }
+                        return false;
+                    }
+                },
+                None if standing => true,
+                _ if l.progress == Progress::AwaitingPush && Some(row) == l.reviewed.as_deref() => {
                     return false;
                 }
-                if !self.pairing.resumed {
-                    self.pairing.resumed = true;
-                    self.leave_verification();
-                    return true;
-                }
-                self.stop_invite_login("Logged in. Verify the machine again.".into());
+                _ => false,
             }
-            Some(RelayLoginOutcome::Refused { message, .. }) => {
-                self.stop_invite_login(message.clone())
-            }
-            _ => self.stop_invite_login(CHANGED.into()),
+        } else if standing && login.is_none() {
+            true
+        } else {
+            return false;
+        };
+        if !complete {
+            self.stop_invite_login(CHANGED.into());
+            return false;
         }
+        let unchanged = self.verification.as_ref().is_some_and(|v| {
+            v.name == name
+                && v.ways == ways
+                && validate_remote_name(name).is_ok()
+                && !self
+                    .remotes()
+                    .listed()
+                    .iter()
+                    .any(|r| r.name == name && r.fingerprint != v.fingerprint)
+        });
+        if !unchanged || self.invite_name_error().is_some() {
+            self.stop_invite_login(REVIEW_CHANGED.into());
+            return false;
+        }
+        if !self.pairing.resumed {
+            self.pairing.resumed = true;
+            self.leave_verification();
+            return true;
+        }
+        self.stop_invite_login("Logged in. Verify the machine again.".into());
         false
     }
 }

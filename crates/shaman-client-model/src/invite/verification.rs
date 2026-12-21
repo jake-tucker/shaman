@@ -42,6 +42,7 @@ pub struct Verification {
     ways: Vec<shaman_protocol::Way>,
     previous: Vec<shaman_protocol::Remote>,
     login: Option<InviteLogin>,
+    login_problem: Option<Box<shaman_protocol::IdentityKeyProblem>>,
     result: Option<Box<Result<Verified, String>>>,
 }
 /// Shared disclosure for the fixed reverse grant and the ways rebuilt at delivery.
@@ -150,7 +151,7 @@ impl ClientModel {
         ))
     }
     pub fn verify_draft(&mut self) -> Option<Verify> {
-        if self.retarget_warning().is_some()
+        if self.has_retarget_warning()
             || self.invite_name_error().is_some()
             || self.verification.is_some()
         {
@@ -197,6 +198,7 @@ impl ClientModel {
             name,
             ways: prepare.ways.clone(),
             login: None,
+            login_problem: None,
             result: None,
         });
         Verify { id, prepare }
@@ -442,7 +444,6 @@ pub struct PairingProgress {
     draft: Option<Box<Review>>,
     dismissed: bool,
     pub(super) resumed: bool,
-    pub(super) expected: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairCommand {

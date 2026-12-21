@@ -30,6 +30,7 @@ pub struct FoundMachines {
     /// The machine Row Focus stands on, by its fingerprint; on the Invite field
     /// where there is none.
     selected: Option<String>,
+    pub(crate) expected: Option<String>,
 
     /// What choosing the selected machine said, until the next key.
     note: Option<String>,
@@ -176,6 +177,7 @@ impl FoundMachines {
 
     pub fn select(&mut self, pin: &str) {
         if self.machines().any(|m| m.fingerprint == pin) {
+            self.expected = None;
             self.selected = Some(pin.into());
             self.note = None;
         }
@@ -275,6 +277,7 @@ impl FoundMachines {
     /// Row Focus moves one place back or on along the machines and the Invite
     /// field, which is the one place between the last machine and the first.
     pub fn walk(&mut self, forward: bool) {
+        self.expected = None;
         self.note = None;
         let rows: Vec<&str> = self
             .machines()
@@ -326,6 +329,7 @@ impl FoundMachines {
                 format!("Possible match · Already a remote ({remote})")
             }
         });
+        self.expected = self.selected.clone();
         MachineChoice::Told
     }
 }

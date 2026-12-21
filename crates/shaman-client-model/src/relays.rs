@@ -1703,4 +1703,95 @@ mod tests {
             assert_eq!(client.access_reading().relays, Some(list.public_progress()));
         }
     }
+
+    #[test]
+    fn invite_login_uses_current_revision_for_unchanged_target_and_accepts_standing_or_restored_accounts()
+     {
+        for standing in [true, false] {
+            let (mut list, login) = example();
+            let mut client = crate::fixtures::model();
+            let address = list.relays[0].address.clone();
+            client.relay_listing(&list);
+            refuse_invite(&mut client, &address);
+            let mut other = list.relays[0].clone();
+            other.address = "https://other.example.org".into();
+            list.relays.push(other);
+            list.revision += 1;
+            client.relay_listing(&list);
+            client.begin_invite_login();
+            let request = client.take_relay_request().unwrap();
+            assert!(matches!(
+                request.operation,
+                Operation::Login { revision: 2, .. }
+            ));
+            list.relays[0].login = Some(login);
+            complete_login(&mut list);
+            list.relays[0].login = None;
+            if standing {
+                client.take_relay_answer(Answer {
+                    ticket: request.ticket,
+                    outcome: Outcome::Login(Box::new(LoginAnswer {
+                        address,
+                        problem: None,
+                        refreshed: None,
+                        result: Ok(RelayLoginStanding::Standing {
+                            relay: Box::new(list.relays[0].clone()),
+                        }),
+                    })),
+                });
+            } else {
+                client.relay_listing(&list);
+            }
+            assert!(resume(&mut client, &list));
+            assert!(!resume(&mut client, &list));
+            assert!(client.take_relay_request().is_none());
+        }
+    }
+
+    #[test]
+    fn invite_login_keeps_identity_recovery_and_refusal_guidance() {
+        let (mut list, mut login) = example();
+        let address = list.relays[0].address.clone();
+        let mut client = crate::fixtures::model();
+        client.relay_listing(&list);
+        refuse_invite(&mut client, &address);
+        client.begin_invite_login();
+        let problem = Box::new(IdentityKeyProblem {
+            disposition: shaman_protocol::IdentityProblemDisposition::FixableUnlock,
+            hardware_backend: None,
+            cause: "Locked".into(),
+            remediation: "Unlock".into(),
+            blast_radius: None,
+        });
+        let ticket = client.take_relay_request().unwrap().ticket;
+        client.take_relay_answer(Answer {
+            ticket,
+            outcome: Outcome::Login(Box::new(LoginAnswer {
+                address: address.clone(),
+                problem: Some(problem.clone()),
+                refreshed: None,
+                result: Err("Locked".into()),
+            })),
+        });
+        assert_eq!(client.take_invite_login_problem(), Some(problem));
+        assert!(client.take_invite_login_problem().is_none());
+        list.revision += 1;
+        list.relays[0].login = Some(login.clone());
+        client.relay_listing(&list.public_progress());
+        refuse_invite(&mut client, &address);
+        login.outcome = RelayLoginOutcome::Refused {
+            reason: RelayLoginRefusal::Denied,
+            message: "Refused".into(),
+        };
+        list.revision += 1;
+        list.relays[0].login = Some(login);
+        client.relay_listing(&list.public_progress());
+        assert!(!resume(&mut client, &list));
+        assert!(
+            client
+                .verification_error()
+                .unwrap()
+                .contains("Login denied.")
+        );
+    }
 }

@@ -429,6 +429,8 @@ pub enum SemanticCommandId {
     ConnectPairAnother,
     /// Asks the Server's Relays again which machines are logged in there.
     ConnectLookAgain,
+    /// Paste an invite for the selected discovery fingerprint.
+    ConnectPasteSelected,
     /// Arms the selected Remote's removal, and removes it when it is already
     /// armed: ending a Pairing is asked for twice.
     ConnectEditRemote,
@@ -1188,6 +1190,7 @@ impl SemanticCommandId {
             Self::ConnectMoveAddressDown => "connect.address.move-down",
             Self::ConnectPairAnother => "connect.pair-another",
             Self::ConnectLookAgain => "connect.look-again",
+            Self::ConnectPasteSelected => "connect.paste-selected",
             Self::ConnectEditRemote => "connect.edit",
             Self::RemoteEditInsert => "remote.edit.insert",
             Self::RemoteEditDelete => "remote.edit.delete",

@@ -40,7 +40,7 @@ impl Window {
     }
     pub(crate) fn invite_action(&mut self, command: Command, index: usize, tx: &mut Tx) {
         match command {
-            Command::PairOpen if index == 1 => {
+            Command::ConnectPasteSelected => {
                 self.model.expect_selected_machine();
                 tx.focus_when_shown("invite-retry", true);
             }
@@ -110,6 +110,11 @@ impl Window {
                 self.run_command(Command::RelayOpen, tx);
             }
             Command::ConnectClose => self.close_invite(),
+            Command::ConnectReviewBack if self.model.has_retarget_warning() => {
+                self.model.back_to_discovery();
+                self.present_invite();
+                tx.focus_when_shown("invite-retry", true);
+            }
             Command::ConnectReviewBack => self.model.leave_verification(),
             Command::OutlookSelect => {
                 if let Some(saved) = self.model.paired_remote()
@@ -128,10 +133,10 @@ impl Window {
                     self.turn_outlook(outlook);
                 }
             }
-            Command::ConnectConfirm if self.model.retarget_warning().is_some() => {
+            Command::ConnectConfirm if self.model.has_retarget_warning() => {
                 self.model.accept_invite_target()
             }
-            Command::ConnectConfirm if self.model.invite_login_text().is_some() => {
+            Command::ConnectConfirm if self.model.invite_login_open() => {
                 self.model.begin_invite_login();
                 self.reply(Vec::new());
             }
@@ -228,8 +233,8 @@ fn discovery_body(w: &Window, kit: &Kit, mut body: El, line: impl Fn(String, Str
             body = body.child(action(
                 kit,
                 "Paste invite from this machine",
-                Command::PairOpen,
-                1,
+                Command::ConnectPasteSelected,
+                0,
             ));
         }
         if found.missing().is_none() && machine.saved_remote(&saved).is_some() {
@@ -389,6 +394,8 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
         && w.model.discovery.request().is_some()
     {
         "Pair with a machine"
+    } else if w.model.invite_login_open() {
+        "Relay login"
     } else if refused {
         "Could not verify machine"
     } else if verified {
@@ -530,7 +537,8 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         "Continue with the invite’s machine",
                         Command::ConnectConfirm,
                         0,
-                    ));
+                    ))
+                    .child(action(kit, "Back", Command::ConnectReviewBack, 0));
             } else if w.model.invite_name_error().is_none() {
                 body = body.child(action(kit, "Verify machine", Command::ConnectConfirm, 0));
             }
@@ -653,6 +661,20 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             let panel = panel.child(line("invite-login".into(), message));
             if let Some(label) = w.model.invite_login_action() {
                 panel.child(action(kit, label, Command::ConnectConfirm, 0))
+            } else if let Some(display) = w
+                .model
+                .invite_login_display()
+                .filter(|d| d.login.instructions.is_some())
+            {
+                crate::settings::relays::login_actions(
+                    panel,
+                    display.login.attempt,
+                    w.model
+                        .access_reading()
+                        .entries
+                        .browser_failed(display.login.attempt),
+                    kit,
+                )
             } else {
                 panel
             }
@@ -687,7 +709,12 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
             0,
         ))
         .modal_tx(true, |w: &mut Window, tx: &mut Tx| {
-            w.invite_action(Command::ConnectClose, 0, tx)
+            let command = if w.model.has_retarget_warning() || w.model.invite_login_open() {
+                Command::ConnectReviewBack
+            } else {
+                Command::ConnectClose
+            };
+            w.invite_action(command, 0, tx)
         })
         .modal_click_outside(true);
     let panel = kit.elevate(panel, &kit.elevation.overlay);
@@ -782,5 +809,72 @@ pub(crate) fn pose_discovery(w: &mut Window, missing: bool) {
             found.select(&pin);
         }
     }
+    w.present_invite();
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn login_fixture(
+    w: &Window,
+) -> (shaman_protocol::RelayListing, shaman_protocol::RelayLogin) {
+    use shaman_protocol::*;
+    let mut list = w
+        .model
+        .access_reading()
+        .relays
+        .clone()
+        .unwrap_or(RelayListing {
+            instance: Default::default(),
+            revision: 0,
+            relays: vec![],
+        });
+    list.revision += 1;
+    list.relays = vec![Relay {
+        address: "https://relay.example.org".into(),
+        state: RelayState::LoginNeeded,
+        account: None,
+        serve_through: false,
+        unreachable: None,
+        pinned_in: None,
+        login_needed_notice: None,
+        login: None,
+    }];
+    let login = RelayLogin {
+        attempt: uuid::Uuid::from_u128(1337),
+        outcome: RelayLoginOutcome::Pending,
+        instructions: Some(RelayLoginInstructions {
+            verification_uri: "https://example.org/device".into(),
+            user_code: "SAMP-LE42".into(),
+        }),
+    };
+    (list, login)
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn pose_login(w: &mut Window) {
+    use shaman_client_model::{
+        invite::VerificationAnswer,
+        relays::{Answer, LoginAnswer, Outcome},
+    };
+    let (mut list, login) = login_fixture(w);
+    let address = list.relays[0].address.clone();
+    w.model.relay_listing(&list);
+    w.model.review_raw(&example());
+    let ask = w.model.verify_draft().unwrap();
+    w.model
+        .receive_verification(VerificationAnswer::LoginNeeded(ask.id, address.clone()));
+    w.model.begin_invite_login();
+    let ticket = w.model.take_relay_request().unwrap().ticket;
+    list.revision += 1;
+    list.relays[0].login = Some(login.clone());
+    w.model.take_relay_answer(Answer {
+        ticket,
+        outcome: Outcome::Login(Box::new(LoginAnswer {
+            address,
+            problem: None,
+            refreshed: Some(list.public_progress()),
+            result: Ok(shaman_protocol::RelayLoginStanding::Begun { login }),
+        })),
+    });
+    let _ = w.model.take_relay_request();
     w.present_invite();
 }

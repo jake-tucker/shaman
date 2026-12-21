@@ -3637,3 +3637,115 @@ async fn requests_waiting_on_a_joined_stream_that_drops_fail_at_once() {
 
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn invite_login_completed_by_another_client_survives_abandoning_review() {
+    use shaman::managed_client::{ManagedClient, ManagedClientConfig};
+    use shaman_client_model::{
+        client::ClientModel,
+        invite::{ReviewLease, VerificationAnswer, Verified},
+    };
+    use shaman_protocol::{RelayLoginStanding, Workspace};
+    struct Lease;
+    impl ReviewLease for Lease {}
+    let mut relay = TestRelay::start().await;
+    let address = relay.address();
+    let workstation = TestServer::start("invite-login-workstation").await;
+    let mut laptop = TestServer::start("invite-login-laptop").await;
+    workstation.serve().await;
+    workstation.log_in(&relay, "583231", "octocat").await;
+    workstation.serve_through(&relay, true).await;
+    let invite = workstation.invite(vec![Way::Relay(address.clone())]).await;
+    let mut model = ClientModel::new(Workspace::directory(laptop.state.path().into()));
+    model.relay_listing(&laptop.client.list_relays().await.unwrap());
+    model.review_raw(&invite);
+    model.set_invite_name(REMOTE);
+    let first = model.verify_draft().unwrap();
+    let admin = laptop.client.administration();
+    let error = admin
+        .verify_invite(first.prepare.clone())
+        .await
+        .err()
+        .expect("login needed");
+    let refusal = error.downcast_ref::<SessionError>().unwrap();
+    assert_eq!(refusal.code, SessionErrorCode::RelayLoginNeeded, "{error}");
+    assert_eq!(
+        refusal.unreachable.as_ref().unwrap().relay_login_needed(),
+        Some(address.as_str())
+    );
+    model
+        .receive_verification(VerificationAnswer::LoginNeeded(first.id, address.clone()))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(model.invite_login_action(), Some("Add and log in"));
+    assert!(laptop.relay(&address).await.is_none());
+    model.begin_invite_login();
+    for _ in 0..2 {
+        let request = model.take_relay_request().unwrap();
+        model.take_relay_answer(
+            shaman_client_runtime::relays::run(laptop.client.administration(), request).await,
+        );
+        assert!(model.resume_invite_draft().is_none());
+    }
+    let follow = model.take_relay_request().unwrap();
+    let mut peer = ManagedClient::connect(
+        ManagedClientConfig::new(laptop.state.path(), &laptop.channel).unwrap(),
+    )
+    .await
+    .unwrap();
+    super::receive_initial_state(&mut peer).await;
+    let other = peer.administration();
+    let review = other.list_relays().await.unwrap().login_review();
+    let RelayLoginStanding::UnderWay { login } = other
+        .reviewed_relay_login(&address, false, Some(review))
+        .await
+        .unwrap()
+        .standing
+    else {
+        panic!("expected the same login")
+    };
+    assert_eq!(
+        model.invite_login_display().unwrap().login.attempt,
+        login.attempt
+    );
+    relay.approve(&login.instructions.unwrap().user_code, "583231", "octocat");
+    other.follow_relay_login(&address).await.unwrap();
+    let pushed = laptop
+        .told(&address, |r| r.state == RelayState::LoggedIn)
+        .await;
+    model.relay_listing(&pushed);
+    let retry = model.resume_invite_draft().unwrap();
+    assert_eq!(first.prepare, retry.prepare);
+    model.take_relay_answer(
+        shaman_client_runtime::relays::run(laptop.client.administration(), follow).await,
+    );
+    assert!(model.resume_invite_draft().is_none());
+    workstation.waiting_at(&relay, &laptop).await;
+    let review = admin.verify_invite(retry.prepare).await.unwrap();
+    let reference = review.reference;
+    model
+        .receive_verification(VerificationAnswer::Prepared(
+            retry.id,
+            Box::new(Ok(Verified {
+                review,
+                lease: Arc::new(Lease),
+            })),
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(model.pair_label().is_some());
+    assert!(laptop.client.list_remotes().await.unwrap().is_empty());
+    model.close_invite();
+    assert!(admin.release_invite(reference).await.unwrap());
+    drop(other);
+    drop(peer);
+    drop(admin);
+    laptop.restart().await;
+    let saved = laptop.relay(&address).await.unwrap();
+    assert_eq!(saved.state, RelayState::LoggedIn);
+    assert!(!saved.serve_through);
+    assert!(laptop.client.list_remotes().await.unwrap().is_empty());
+    laptop.shutdown().await;
+    workstation.shutdown().await;
+    relay.stop().await;
+}

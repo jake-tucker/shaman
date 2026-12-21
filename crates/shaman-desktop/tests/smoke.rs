@@ -194,6 +194,8 @@ fn the_smoke_pictures_the_private_invite_review_and_retry() {
     for name in [
         "invite-entry",
         "invite-discovery",
+        "invite-mismatch",
+        "invite-login",
         "invite-missing",
         "invite-review",
         "invite-verifying",
