@@ -12189,6 +12189,7 @@ mod tests {
             ref other => panic!("expected open listener, got {other:?}"),
         };
 
+        let udp_port = serving.advertised_udp_listener().unwrap().address.port();
         // 1. Structured extras: configured hostname (type 6), invite-only hostname
         //    (type 9), explicit manual IP (type 7), and automatic IP (type 1).
         let (issued, _) = serving
@@ -12213,9 +12214,9 @@ mod tests {
                     if ep.ip == active_ip
                         && ep.ports.tcp.get() == port
                         && ep.provenance == IpProvenance::Automatic
-                        && ep.ports.udp.map(std::num::NonZeroU16::get) == Some(port)
+                        && ep.ports.udp.map(std::num::NonZeroU16::get) == Some(udp_port)
             )),
-            "expected automatic IP with matching UDP port in {:?}",
+            "expected automatic IP with the bound UDP port in {:?}",
             decoded.ways
         );
         assert!(
@@ -12236,10 +12237,10 @@ mod tests {
                 StagedWay::Direct(StagedDirectWay::Hostname(ep))
                     if ep.host.display() == "home.example"
                         && ep.ports.tcp.get() == port
-                        && ep.ports.udp.map(std::num::NonZeroU16::get) == Some(port)
+                        && ep.ports.udp.map(std::num::NonZeroU16::get) == Some(udp_port)
                         && ep.provenance == HostnameProvenance::Persistent
             )),
-            "expected persistent hostname with matching UDP port in {:?}",
+            "expected persistent hostname with the bound UDP port in {:?}",
             decoded.ways
         );
         assert!(
