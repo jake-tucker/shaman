@@ -739,17 +739,7 @@ impl ClientMultipathDriver {
                             reply,
                         }) => {
                             if reply.is_closed() { continue; }
-                            let superseded = {
-                                let request = network.borrow();
-                                request.has_changed() || request.paused || request.change != self.resumed
-                            };
-                            let res = if let Some(need) = &self.fresh_recovery {
-                                Err(MultipathError::ConnectionFenced(need.clone()))
-                            } else if superseded {
-                                Err(MultipathError::NetworkChanged)
-                            } else {
-                                self.handle_open_route(route, promote_on_ready, allow_consuming_spare, punch)
-                            };
+                            let res = self.handle_open_route(&network, route, promote_on_ready, allow_consuming_spare, punch);
                             if let Err(Ok((id, _))) = reply.send(res) {
                                 let _ = self.handle_cancel_validation(id);
                             }
@@ -1067,11 +1057,16 @@ impl ClientMultipathDriver {
 
     fn handle_open_route(
         &mut self,
+        network: &watch::Receiver<NetworkState>,
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
         punch: Option<PendingPunch>,
     ) -> Result<(RouteId, PathId), MultipathError> {
+        // A network retry cannot revive a policy cut or an old relay lease.
+        if let Some(need) = &self.fresh_recovery {
+            return Err(MultipathError::ConnectionFenced(need.clone()));
+        }
         if let Some(StaleRelayGeneration {
             association_id,
             offered,
@@ -1084,10 +1079,18 @@ impl ClientMultipathDriver {
                 minimum,
             });
         }
+        if !self.policy.is_permitted(route.owner) {
+            return Err(MultipathError::PolicyDenied(route.owner));
+        }
+        {
+            let request = network.borrow();
+            if request.has_changed() || request.paused || request.change != self.resumed {
+                return Err(MultipathError::NetworkChanged);
+            }
+        }
         if punch
             .as_ref()
             .is_some_and(|guard| !(guard.live)() || !self.has_any_validated_permitted_survivor())
-            || !self.policy.is_permitted(route.owner)
         {
             return Err(MultipathError::PolicyDenied(route.owner));
         }

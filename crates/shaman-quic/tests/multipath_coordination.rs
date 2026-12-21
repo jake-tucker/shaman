@@ -1129,6 +1129,32 @@ async fn fresh_path_proof_does_not_renew_the_old_primary_choice() {
 
 #[tokio::test]
 async fn peer_removal_fences_a_route_waiting_for_network_resume() {
+    let error = interrupted_open(PolicyCut::PeerRemoved).await;
+    assert!(
+        matches!(&error, MultipathError::ConnectionFenced(need) if !need.retry_fresh_connection_permitted),
+        "expected terminal peer-removal outcome, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_route_cut_precedes_a_superseding_network_report() {
+    let error = interrupted_open(PolicyCut::RevokeRelayAssociation { association_id: 89 }).await;
+    assert!(
+        matches!(error, MultipathError::PolicyDenied(_)),
+        "{error:?}"
+    );
+    let error = interrupted_open(PolicyCut::SupersedeRelayGeneration {
+        association_id: 89,
+        min_generation: 2,
+    })
+    .await;
+    assert!(
+        matches!(error, MultipathError::StaleRelayGeneration { .. }),
+        "{error:?}"
+    );
+}
+
+async fn interrupted_open(policy: PolicyCut) -> MultipathError {
     let relay = RouteOwner::Relay {
         association_id: 89,
         generation: 1,
@@ -1148,17 +1174,14 @@ async fn peer_removal_fences_a_route_waiting_for_network_resume() {
     // before the driver gets to publish its terminal status.
     let (cut, result) = tokio::join!(
         biased;
-        rig.client_coord.apply_policy_cut(PolicyCut::PeerRemoved),
+        rig.client_coord.apply_policy_cut(policy),
         async {
             rig.client_coord.update_network(false, Some(2));
             timeout(Duration::from_millis(250), pending).await.unwrap()
         },
     );
     cut.unwrap();
-    assert!(
-        matches!(&result, Err(MultipathError::ConnectionFenced(need)) if !need.retry_fresh_connection_permitted),
-        "expected terminal peer-removal outcome, got {result:?}"
-    );
+    result.unwrap_err()
 }
 
 #[tokio::test]
