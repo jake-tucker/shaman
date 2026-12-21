@@ -4159,3 +4159,118 @@ fn done(login: RelayLogin) -> RelayLogin {
         ..login
     }
 }
+
+#[test]
+fn selected_relay_has_one_keyboard_row_after_lapse_and_clear_exposes_recovery() {
+    for lapsed in [serving_through(relay(COMPANY)), logged_in(COMPANY)] {
+        let mut app = serve_on(vec![serving_through(logged_in(COMPANY))]);
+        push(&mut app, 2, vec![lapsed]);
+        let shown = prose(&app);
+        assert_eq!(shown.matches(COMPANY).count(), 1, "{shown}");
+        assert!(shown.contains("Space clears"), "{shown}");
+        assert_eq!(
+            press(&mut app, KeyCode::Char(' ')),
+            ApplicationTransition::Continue
+        );
+        assert!(prose(&app).contains("[-] Relay"));
+        assert_eq!(issuance(press(&mut app, KeyCode::Enter)).1.ways, [direct()]);
+    }
+}
+
+#[test]
+fn sole_relay_becoming_unreachable_requires_a_frame_but_allows_creation() {
+    let mut app = listening_application(ListenerState::Off);
+    push(&mut app, 1, vec![serving_through(logged_in(COMPANY))]);
+    open_serve(&mut app, vec![]);
+    assert!(prose(&app).contains("[x] Relay"));
+    let unreachable = serving_through(Relay {
+        state: RelayState::Unreachable,
+        ..logged_in(COMPANY)
+    });
+    push(&mut app, 2, vec![unreachable.clone()]);
+    assert_eq!(
+        press_with_no_frame(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let shown = prose(&app);
+    assert!(
+        shown.contains("only selected relay is unreachable"),
+        "{shown}"
+    );
+    push(
+        &mut app,
+        3,
+        vec![unreachable, serving_through(logged_in(OTHER))],
+    );
+    let (_, offer) = issuance(press_with_no_frame(&mut app, KeyCode::Enter));
+    assert_eq!(offer.ways, [Way::Relay(COMPANY.into())]);
+}
+
+#[test]
+fn serving_refresh_retains_issuance_refusal_and_distinguishes_failed_from_empty_scans() {
+    let mut app = serving_application(true);
+    open_serve(&mut app, vec![direct()]);
+    let (request, _) = issuance(press(&mut app, KeyCode::Enter));
+    let error = "Network addresses changed. Review the ways and create the invite again.";
+    app.handle_event(ApplicationEvent::InviteIssuanceFailed {
+        request,
+        error: error.into(),
+        identity_problem: None,
+    })
+    .unwrap();
+    let refresh = |app: &mut Application, addresses, scan_error| {
+        assert_eq!(
+            app.handle_event(ApplicationEvent::Managed(
+                ManagedEvent::ServingDirectAddresses(shaman::protocol::InviteSources {
+                    addresses,
+                    scan_error,
+                    ..Default::default()
+                })
+            ))
+            .unwrap(),
+            ApplicationTransition::Continue
+        );
+    };
+    let Way::Direct(address) = direct() else {
+        unreachable!()
+    };
+    refresh(&mut app, vec![address], None);
+    assert!(prose(&app).contains(error));
+    refresh(
+        &mut app,
+        vec![address],
+        Some("Interface scan failed".into()),
+    );
+    assert!(prose(&app).contains("10.0.0.8"));
+    refresh(&mut app, vec![], None);
+    let shown = prose(&app);
+    assert!(
+        shown.contains("No usable network addresses") && !shown.contains("10.0.0.8"),
+        "{shown}"
+    );
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+}
+
+#[test]
+fn failed_serving_preparation_keeps_available_relay_selectable() {
+    let mut app = listening_application(ListenerState::Off);
+    push(&mut app, 1, vec![serving_through(logged_in(COMPANY))]);
+    let request = begin_serving(&mut app);
+    app.handle_event(ApplicationEvent::ServingPreparationFailed {
+        request,
+        error: "Listener failed".into(),
+        identity_problem: None,
+    })
+    .unwrap();
+    assert!(prose(&app).contains("[x] Relay"));
+    press(&mut app, KeyCode::Char(' '));
+    assert!(prose(&app).contains("[ ] Relay"));
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(
+        issuance(press(&mut app, KeyCode::Enter)).1.ways,
+        [Way::Relay(COMPANY.into())]
+    );
+}

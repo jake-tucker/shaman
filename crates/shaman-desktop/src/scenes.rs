@@ -2058,16 +2058,15 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("settings-serving-confirm", |w| pose_serving(w, None, false)),
     ("settings-serving-starting", |w| pose_serving(w, None, true)),
-    ("settings-invite-ways", |w| {
-        let address = "192.168.1.5:8443".parse().unwrap();
-        pose_serving(
-            w,
-            Some(shaman_protocol::ListenerState::Open { address }),
-            false,
-        );
-        w.model.invite_sources.addresses = vec![address];
-        w.model.invite_sources.wsl_port = Some(50100);
-        w.model.begin_invite_ways();
+    ("settings-invite-ways", |w| pose_invite_ways(w, "ways")),
+    ("settings-invite-empty", |w| pose_invite_ways(w, "empty")),
+    ("settings-invite-wsl", |w| pose_invite_ways(w, "wsl")),
+    ("settings-invite-unreachable", |w| {
+        pose_invite_ways(w, "unreachable")
+    }),
+    ("settings-invite-lapsed", |w| pose_invite_ways(w, "lapsed")),
+    ("settings-invite-expanded", |w| {
+        pose_invite_ways(w, "expanded")
     }),
     ("settings-serving-running", |w| {
         pose_serving(
@@ -8919,5 +8918,47 @@ fn invite_verification(w: &mut Window, result: InvitePose) {
         };
         w.model
             .receive_verification(VerificationAnswer::Prepared(ask.id, Box::new(answer)));
+    }
+}
+
+fn pose_invite_ways(w: &mut Window, scene: &str) {
+    use shaman_client_model::{
+        commands::SemanticCommandId, events::ManagedEvent, invite_ways::Source,
+    };
+    use shaman_protocol::{InviteSources, ListenerState, RelayState};
+    let address = "192.168.1.5:8443".parse().unwrap();
+    pose_serving(w, Some(ListenerState::Open { address }), false);
+    w.settings.preview_scroll_bottom = false;
+    w.settings.preview_serving = true;
+    let mut listing = w.model.access_reading().relays.clone().unwrap();
+    listing.revision += 1;
+    match scene {
+        "empty" | "wsl" => listing.relays.clear(),
+        "unreachable" => {
+            listing.relays.truncate(1);
+            listing.relays[0].state = RelayState::Unreachable;
+        }
+        _ => {}
+    }
+    fixtures::relay_listing(w, listing.clone());
+    let network = matches!(scene, "ways" | "expanded" | "lapsed");
+    let sources = InviteSources {
+        addresses: if network { vec![address] } else { vec![] },
+        wsl_port: (network || scene == "wsl").then_some(50100),
+        ..Default::default()
+    };
+    let _ = w.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(ManagedEvent::ServingDirectAddresses(sources)),
+        moment: std::time::Instant::now(),
+    });
+    w.model.begin_invite_ways();
+    if scene == "lapsed" {
+        listing.revision += 1;
+        listing.relays[0].state = RelayState::LoginNeeded;
+        fixtures::relay_listing(w, listing);
+    }
+    if scene == "expanded" {
+        w.model
+            .invite_way_command(SemanticCommandId::SettingsRowOpen, Some(Source::Network));
     }
 }

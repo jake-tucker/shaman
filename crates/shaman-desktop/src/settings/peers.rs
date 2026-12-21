@@ -323,6 +323,9 @@ impl Window {
             part_key(&id, "details")
         } else if let Some(key) = self.settings.serving.back_in_remote() {
             key
+        } else if self.model.invite_choices().is_some() {
+            self.model.cancel_invite_ways();
+            "invite-ways".to_owned()
         } else if let Some(pin) = peers.opened_here.pop() {
             self.toggle_machine(&pin);
             part_key(&pin, "manage")

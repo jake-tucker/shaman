@@ -2320,13 +2320,12 @@ impl TuiState {
             model.serving_listener(),
             relays,
             &model.settings().serving.hostnames,
+            model.invite_sources(),
         )
-        .observed(&model.invite_sources)
         .selecting(
             model
-                .invite_choices
-                .as_ref()
-                .unwrap_or(shaman_client_model::invite_ways::Choices::empty()),
+                .invite_choices()
+                .unwrap_or_else(|| shaman_client_model::invite_ways::Choices::empty()),
         )
     }
 
@@ -2353,7 +2352,7 @@ impl TuiState {
     /// asks for, which turns Serving on where it is off.
     fn begin_invite(&mut self) -> ServeRequest {
         let turns_serving_on = !self.settings().serving.enabled;
-        self.model.invite_choices = None;
+        self.model.cancel_invite_ways();
         self.serve_overlay.begin_invite(turns_serving_on)
     }
 
@@ -2822,10 +2821,7 @@ impl TuiState {
             // on screen; a Remote's is taken in `apply_origin_catalog`.
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
-            ManagedEvent::ServingListener(..) => {}
-            ManagedEvent::ServingDirectAddresses(addresses) => {
-                self.serve_overlay.refresh_sources(addresses);
-            }
+            ManagedEvent::ServingListener(..) | ManagedEvent::ServingDirectAddresses(_) => {}
             // How the identity key stands is the model's to hold, and the
             // Notices it raised of it are said here.
             ManagedEvent::IdentityStanding(_) => self
@@ -6749,9 +6745,12 @@ impl Application {
                 }
                 // Settings come only from the ordered local stream. A late
                 // preparation reply can predate another client's stop.
-                self.state.model.invite_choices = self.state.with_serve_ways(|overlay, ways| {
-                    overlay.load_candidates(request, candidates, addresses_unavailable, ways)
-                });
+                self.state.model.prepare_invite_ways(
+                    candidates,
+                    addresses_unavailable,
+                    self.state.relay_overlay.held_relays(),
+                );
+                self.state.serve_overlay.choose(request, None);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ServingPreparationFailed {
@@ -6760,8 +6759,11 @@ impl Application {
                 identity_problem,
             } => {
                 let awaited = self.state.serve_overlay.awaits_preparation(request);
-                self.state.serve_overlay.fail_preparation(request, error);
+                self.state.serve_overlay.choose(request, Some(error));
                 if awaited {
+                    self.state
+                        .model
+                        .begin_with_relays(self.state.relay_overlay.held_relays());
                     self.state
                         .open_identity_problem(identity_problem, IdentityUse::Serve);
                 }
@@ -12861,10 +12863,10 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeToggleAddress => {
-                if let Some(source) = self.state.with_serve_ways(ServeOverlay::toggle_selected)
-                    && let Some(c) = &mut self.state.model.invite_choices
-                {
-                    c.toggle(source);
+                if let Some(source) = self.state.with_serve_ways(ServeOverlay::toggle_selected) {
+                    self.state
+                        .model
+                        .invite_way_command(SemanticCommandId::ServeToggleAddress, Some(source));
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -12999,7 +13001,7 @@ impl Application {
                     let _ = self.state.serve_overlay.dismiss_interactive();
                     return Ok(ApplicationTransition::Continue);
                 }
-                self.state.model.invite_choices = None;
+                self.state.model.cancel_invite_ways();
                 self.state.serve_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }

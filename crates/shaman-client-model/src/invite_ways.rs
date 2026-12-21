@@ -10,6 +10,7 @@ pub const HOST_ONLY: &str =
 pub const UNREACHABLE: &str =
     "The only selected relay is unreachable. Pairing may have to wait until it reconnects.";
 pub const NO_WAYS: &str = "Open a network listener and configure a hostname, or log in and enable serving through a relay.";
+pub const OPEN_EMPTY: &str = "No usable network addresses. Add an address or configure a hostname, or serve through a relay.";
 pub const CHOOSE: &str = "Choose at least one way to offer";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -23,6 +24,7 @@ pub enum Source {
 pub struct Choices {
     pub network: bool,
     pending_listener: bool,
+    pub expanded: bool,
     pub wsl: bool,
     pub relays: BTreeSet<String>,
 }
@@ -59,6 +61,7 @@ impl Choices {
         static EMPTY: Choices = Choices {
             network: false,
             pending_listener: false,
+            expanded: false,
             wsl: false,
             relays: BTreeSet::new(),
         };
@@ -74,6 +77,7 @@ impl Choices {
         Self {
             network,
             pending_listener: false,
+            expanded: false,
             wsl: host && !network && relays.is_empty(),
             relays,
         }
@@ -81,14 +85,19 @@ impl Choices {
     /// Preparation can arrive before the activation's listener event.
     pub fn awaiting_listener(mut self, pending: bool) -> Self {
         self.pending_listener = pending;
+        // Only a prepared network candidate can be waiting on the listener.
+        if pending {
+            self.wsl = false;
+        }
         self
     }
-    pub(crate) fn listener_opened(&mut self) {
-        if std::mem::take(&mut self.pending_listener) {
+    pub(crate) fn listener_observed(&mut self, open: bool) {
+        if std::mem::take(&mut self.pending_listener) && open {
             self.network = true;
         }
     }
     pub fn toggle(&mut self, source: Source) {
+        self.pending_listener = false;
         match source {
             Source::Network => self.network = !self.network,
             Source::Wsl => self.wsl = !self.wsl,
@@ -104,9 +113,11 @@ impl Choices {
             && !self.network
             && !self.wsl
             && self.relays.len() == 1
-            && held
-                .iter()
-                .any(|r| self.relays.contains(&r.address) && r.state == RelayState::Unreachable))
+            && held.iter().any(|r| {
+                eligible(r)
+                    && self.relays.contains(&r.address)
+                    && r.state == RelayState::Unreachable
+            }))
         .then_some(UNREACHABLE)
     }
     pub fn unavailable(&self, network: bool, host: bool, held: &[Relay]) -> Option<String> {
@@ -131,6 +142,11 @@ impl Choices {
         held: &[Relay],
         extras: &Extras,
     ) -> Result<shaman_protocol::IssueInviteRequest, String> {
+        if self.network && sources.scan_overflow {
+            return Err(sources.scan_error.clone().unwrap_or_else(|| {
+                "Too many addresses. Omit network addresses or bind a specific address.".into()
+            }));
+        }
         let ips = addresses(listener, sources.addresses.iter().copied());
         let network = listener.reachable_by_others() && (!ips.is_empty() || !names.is_empty());
         if let Some(problem) = self.unavailable(network, sources.wsl_port.is_some(), held) {
@@ -161,7 +177,11 @@ impl Choices {
         if request.ways.is_empty() && request.configured_hostnames.is_empty() && !extra {
             return Err(
                 if !network && sources.wsl_port.is_none() && !held.iter().any(eligible) {
-                    NO_WAYS
+                    if listener.reachable_by_others() {
+                        OPEN_EMPTY
+                    } else {
+                        NO_WAYS
+                    }
                 } else {
                     CHOOSE
                 }
@@ -187,7 +207,7 @@ impl Choices {
         Ok(request)
     }
 
-    pub fn review(
+    fn review(
         &self,
         listener: &ListenerState,
         sources: &InviteSources,
@@ -210,13 +230,88 @@ pub struct Extras {
     pub manual: Vec<shaman_protocol::ManualIpEndpoint>,
 }
 
+pub struct Row {
+    pub source: Source,
+    pub selected: bool,
+    pub name: String,
+    pub recovery: Option<Recovery>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    Listener,
+    Hostname,
+    AddRelay,
+    Login(String),
+    Serve(String),
+    Restore(String),
+}
+impl Recovery {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Listener => "Review listener settings",
+            Self::Hostname => "Configure a hostname",
+            Self::AddRelay => "Add a relay",
+            Self::Login(_) => "Log in",
+            Self::Serve(_) => "Enable serving through this relay",
+            Self::Restore(_) => "Add this relay again",
+        }
+    }
+}
+pub struct Notice {
+    pub key: &'static str,
+    pub text: String,
+}
 pub struct Review {
-    pub rows: Vec<(Source, bool, String)>,
-    pub notices: Vec<(&'static str, String)>,
+    pub rows: Vec<Row>,
+    pub notices: Vec<Notice>,
+    pub remedies: Vec<Recovery>,
+    pub network_details: Option<&'static str>,
     pub request: Option<shaman_protocol::IssueInviteRequest>,
 }
 
 impl ClientModel {
+    pub fn invite_sources(&self) -> &InviteSources {
+        &self.invite_sources
+    }
+    pub fn invite_choices(&self) -> Option<&Choices> {
+        self.invite_choices.as_ref()
+    }
+    pub fn cancel_invite_ways(&mut self) {
+        self.invite_choices = None;
+    }
+    pub fn prepare_invite_ways(
+        &mut self,
+        ways: Vec<Way>,
+        scan_error: Option<String>,
+        held: &[Relay],
+    ) {
+        let mut sources = InviteSources {
+            udp: self.invite_sources.udp,
+            scan_error,
+            ..Default::default()
+        };
+        for way in ways {
+            match way {
+                Way::Direct(a) => {
+                    if let Ok(ip) = DirectAddressPolicy::STANDARD.normalize_socket_addr(a) {
+                        sources.addresses.push(ip)
+                    }
+                }
+                Way::Wsl { port } => sources.wsl_port = Some(port),
+                _ => {}
+            }
+        }
+        sources.addresses.sort_unstable();
+        sources.addresses.dedup();
+        sources.scan_overflow = self.invite_sources.scan_overflow;
+        self.hear_serving_direct_addresses(sources);
+        let pending = !self.invite_sources.addresses.is_empty()
+            && !matches!(self.serving_listener(), ListenerState::Open { .. });
+        self.invite_choices = Some(self.initial_choices(held).awaiting_listener(pending));
+    }
+    pub fn begin_with_relays(&mut self, held: &[Relay]) {
+        self.invite_choices = Some(self.initial_choices(held));
+    }
     fn invite_relays(&self) -> &[Relay] {
         self.access_reading()
             .relays
@@ -247,7 +342,12 @@ impl ClientModel {
             {
                 self.begin_invite_ways()
             }
-            Id::ServeToggleAddress if self.access_reading().ready => {
+            Id::SettingsRowOpen if source == Some(Source::Network) => {
+                if let Some(c) = &mut self.invite_choices {
+                    c.expanded = !c.expanded
+                }
+            }
+            Id::ServeToggleAddress => {
                 if let (Some(c), Some(s)) = (&mut self.invite_choices, source) {
                     c.toggle(s)
                 }
@@ -255,13 +355,16 @@ impl ClientModel {
             _ => {}
         }
     }
-    pub fn begin_invite_ways(&mut self) {
+    fn initial_choices(&self, held: &[Relay]) -> Choices {
         let (ips, names) = self.network_group();
-        self.invite_choices = Some(Choices::enter(
+        Choices::enter(
             !ips.is_empty() || !names.is_empty(),
             self.invite_sources.wsl_port.is_some(),
-            self.invite_relays(),
-        ));
+            held,
+        )
+    }
+    pub fn begin_invite_ways(&mut self) {
+        self.invite_choices = Some(self.initial_choices(self.invite_relays()));
     }
     pub fn invite_ways(&self) -> Option<Review> {
         let c = self.invite_choices.as_ref()?;
@@ -271,56 +374,90 @@ impl ClientModel {
         let host = self.invite_sources.wsl_port;
         let mut rows = vec![];
         let mut notices = vec![];
+        let mut remedies = vec![];
+        let mut notice = |key, text| notices.push(Notice { key, text });
         if network || c.network {
-            rows.push((
-                Source::Network,
-                c.network,
-                "Include network addresses".into(),
-            ));
-            if network {
-                let details = ips
-                    .iter()
-                    .map(ToString::to_string)
-                    .chain(names.iter().cloned())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                notices.push(("addresses", details));
-                if let Some((udp, _)) = self.invite_sources.udp {
-                    notices.push(("udp", format!("UDP listener · {udp}")));
+            rows.push(Row {
+                source: Source::Network,
+                selected: c.network,
+                name: if network {
+                    "Network addresses"
+                } else {
+                    "Network addresses unavailable"
+                }
+                .into(),
+                recovery: None,
+            });
+            if !c.network {
+                notice(
+                    "omitted",
+                    crate::connectivity::OMIT_AUTOMATIC_DIRECT_NOTE.into(),
+                );
+            } else if network && c.expanded {
+                notice(
+                    "addresses",
+                    ips.iter()
+                        .map(ToString::to_string)
+                        .chain(names.iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                if let Some(udp) = self.invite_sources.udp {
+                    notice("udp", format!("UDP listener · {}", udp.address));
                 }
             }
         }
         if let Some(e) = &self.invite_sources.scan_error {
-            notices.push(("scan", format!("Address scan failed. {e}")))
+            notice("scan", format!("Address scan failed. {e}"))
         }
         if host.is_some() || c.wsl {
-            rows.push((
-                Source::Wsl,
-                c.wsl,
-                "Windows and WSL on this computer".into(),
-            ));
-            notices.push(("host", HOST_ONLY.into()));
+            rows.push(Row {
+                source: Source::Wsl,
+                selected: c.wsl,
+                name: "Windows and WSL on this computer".into(),
+                recovery: None,
+            });
+            notice("host", HOST_ONLY.into());
+        }
+        let none = !network && host.is_none() && !held.iter().any(eligible);
+        if none || (c.network && !network) {
+            remedies.push(if self.serving_listener().reachable_by_others() {
+                Recovery::Hostname
+            } else {
+                Recovery::Listener
+            });
+            remedies.push(Recovery::AddRelay);
         }
         for a in held
             .iter()
-            .filter(|r| eligible(r))
+            .filter(|r| eligible(r) || none)
             .map(|r| &r.address)
             .chain(&c.relays)
             .collect::<BTreeSet<_>>()
         {
             let selected = c.relays.contains(a);
-            let status = if held
-                .iter()
-                .any(|r| r.address == *a && r.state == RelayState::Unreachable)
-            {
-                " · Unreachable"
-            } else {
-                ""
+            let (status, recovery) = match held.iter().find(|r| r.address == *a) {
+                None => (" · Removed", Some(Recovery::Restore(a.clone()))),
+                Some(r) if r.state == RelayState::LoginNeeded => {
+                    (" · Login needed", Some(Recovery::Login(a.clone())))
+                }
+                Some(r) if !r.serve_through => (
+                    " · Serving through this relay is off",
+                    Some(Recovery::Serve(a.clone())),
+                ),
+                Some(r) if !eligible(r) => (" · Unusable address", Some(Recovery::AddRelay)),
+                Some(r) if r.state == RelayState::Unreachable => (" · Unreachable", None),
+                Some(_) => ("", None),
             };
-            rows.push((Source::Relay(a.clone()), selected, format!("{a}{status}")));
+            rows.push(Row {
+                source: Source::Relay(a.clone()),
+                selected,
+                name: format!("{a}{status}"),
+                recovery,
+            });
         }
         if let Some(w) = c.warning(held, false) {
-            notices.push(("relay", w.into()))
+            notice("relay", w.into())
         }
         let request = match c.request(
             self.serving_listener(),
@@ -334,13 +471,19 @@ impl ClientModel {
             }
             Ok(_) => None,
             Err(reason) => {
-                notices.push(("problem", reason));
+                notice("problem", reason);
                 None
             }
         };
         Some(Review {
             rows,
             notices,
+            remedies,
+            network_details: (network && c.network).then_some(if c.expanded {
+                "Hide network addresses"
+            } else {
+                "Show network addresses"
+            }),
             request,
         })
     }
@@ -349,6 +492,141 @@ impl ClientModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn model() -> ClientModel {
+        let mut model =
+            ClientModel::new(shaman_protocol::Workspace::directory(std::env::temp_dir()));
+        model.access_reading.ready = true;
+        model.access_reading.running = Some(true);
+        model
+    }
+    fn event(m: &mut ClientModel, event: crate::events::ManagedEvent) {
+        let _ = m.take_lifecycle_event(&event, std::time::Instant::now());
+    }
+    #[test]
+    fn preparation_before_listener_never_adds_host_only_to_a_network_invite() {
+        use crate::commands::SemanticCommandId as Id;
+        let mut m = model();
+        let address = "10.1.1.2:7443".parse().unwrap();
+        let open = ListenerState::Open { address };
+        let mixed = vec![Way::Direct(address), Way::Wsl { port: 1234 }];
+        m.prepare_invite_ways(mixed.clone(), None, &[]);
+        assert!(!m.invite_choices().unwrap().wsl);
+        m.hear_serving_listener(open.clone());
+        assert_eq!(
+            m.invite_ways().unwrap().request.unwrap().ways,
+            [Way::Direct(address)]
+        );
+        m.hear_serving_listener(ListenerState::Off);
+        m.prepare_invite_ways(mixed, None, &[]);
+        m.invite_way_command(Id::ServeToggleAddress, Some(Source::Wsl));
+        m.hear_serving_listener(open.clone());
+        assert_eq!(
+            m.invite_ways().unwrap().request.unwrap().ways,
+            [Way::Wsl { port: 1234 }]
+        );
+        m.hear_serving_listener(ListenerState::Open {
+            address: "127.0.0.1:7443".parse().unwrap(),
+        });
+        m.settings.serving.hostnames = vec!["home.example".into()];
+        m.prepare_invite_ways(vec![Way::Wsl { port: 1234 }], None, &[]);
+        m.hear_serving_listener(open);
+        assert!(!m.invite_choices().unwrap().network);
+        assert!(m.invite_choices().unwrap().wsl);
+    }
+
+    #[test]
+    fn review_distinguishes_empty_failed_and_oversized_scans_and_resets_on_shutdown() {
+        use crate::{commands::SemanticCommandId as Id, events::ManagedEvent as Event};
+        let mut m = model();
+        m.invite_way_command(Id::ServeIssueInvite, None);
+        assert!(
+            m.invite_ways()
+                .unwrap()
+                .notices
+                .iter()
+                .any(|n| n.text == NO_WAYS)
+        );
+        let address = "10.1.1.2:7443".parse().unwrap();
+        let open = ListenerState::Open { address };
+        event(&mut m, Event::ServingListener(open.clone(), true));
+        m.begin_invite_ways();
+        assert!(
+            m.invite_ways()
+                .unwrap()
+                .notices
+                .iter()
+                .any(|n| n.text == OPEN_EMPTY)
+        );
+        m.settings.serving.hostnames = vec!["home.example".into()];
+        let mut sources = InviteSources {
+            addresses: vec![address],
+            wsl_port: Some(1234),
+            ..Default::default()
+        };
+        event(&mut m, Event::ServingDirectAddresses(sources.clone()));
+        m.begin_invite_ways();
+        let request = m.invite_ways().unwrap().request.unwrap();
+        assert!(request.reviewed_network.unwrap().automatic);
+        assert_eq!(request.configured_hostnames, ["home.example"]);
+        sources.scan_error = Some("Scan failed".into());
+        event(&mut m, Event::ServingDirectAddresses(sources.clone()));
+        let review = m.invite_ways().unwrap();
+        assert!(review.notices.iter().any(|n| n.key == "scan"));
+        assert_eq!(review.request.unwrap().ways, [Way::Direct(address)]);
+        sources.scan_overflow = true;
+        event(&mut m, Event::ServingDirectAddresses(sources.clone()));
+        assert!(m.invite_ways().unwrap().request.is_none());
+        m.invite_way_command(Id::ServeToggleAddress, Some(Source::Network));
+        assert!(
+            m.invite_ways()
+                .unwrap()
+                .notices
+                .iter()
+                .any(|n| n.text == CHOOSE)
+        );
+        m.invite_way_command(Id::ServeToggleAddress, Some(Source::Wsl));
+        assert!(
+            m.invite_ways()
+                .unwrap()
+                .request
+                .unwrap()
+                .reviewed_network
+                .is_none()
+        );
+        event(&mut m, Event::ServingDirectAddresses(Default::default()));
+        m.begin_invite_ways();
+        let request = m.invite_ways().unwrap().request.unwrap();
+        assert!(request.ways.is_empty());
+        assert_eq!(request.configured_hostnames, ["home.example"]);
+        event(&mut m, Event::ServingListener(ListenerState::Off, false));
+        assert!(m.invite_choices().is_none());
+        event(&mut m, Event::ServingListener(open, true));
+        m.begin_invite_ways();
+        event(&mut m, Event::Connecting);
+        assert!(m.invite_ways().is_none());
+    }
+    #[test]
+    fn excess_ips_never_produce_a_partial_request() {
+        let sources = InviteSources {
+            addresses: (1..=65)
+                .map(|i| SocketAddr::from(([10, 1, 1, i], 7443)))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(
+            Choices::enter(true, false, &[])
+                .request(
+                    &ListenerState::Open {
+                        address: "0.0.0.0:7443".parse().unwrap()
+                    },
+                    &sources,
+                    &[],
+                    &[],
+                    &Extras::default()
+                )
+                .is_err()
+        );
+    }
     #[test]
     fn relay_lapse_blocks_only_a_selected_relay_and_recovery_preserves_choices() {
         let mut relay = Relay {

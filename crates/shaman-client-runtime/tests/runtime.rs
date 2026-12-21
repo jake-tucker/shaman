@@ -1491,3 +1491,42 @@ async fn invite_verification_expires_and_releases_on_drop() {
     assert!(user.list_peers().await.unwrap().is_empty());
     client.stop().await;
 }
+
+#[tokio::test]
+async fn issuing_an_invite_returns_the_exact_ways_without_verifying_or_redeeming() {
+    let server = TestServer::start("runtime-issue-invite").await;
+    let address = server.serve().await;
+    let local = server.connect().await;
+    let way = shaman_protocol::Way::Direct(address);
+    let request = shaman_protocol::IssueInviteRequest::offering(vec![way.clone()]);
+    let before = server.invite_requests();
+    let issued = shaman_client_runtime::access::issue_invite(&local.administration(), request)
+        .await
+        .unwrap();
+    assert_eq!(issued.ways, [way]);
+    assert_eq!(server.invite_requests(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_invite_sources_arrive_on_the_loopback_event_stream() {
+    use shaman_client_model::events::ManagedEvent;
+    let server = TestServer::start("runtime-invite-sources").await;
+    let address = server.serve().await;
+    let mut user = server.connect().await;
+    let sources = tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        loop {
+            if let ManagedEvent::ServingDirectAddresses(sources) = user.next().await.unwrap() {
+                break sources;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // The harness accepts an explicit loopback way for pairing tests, but the
+    // passive monitor must never suggest it to a client.
+    assert!(address.ip().is_loopback());
+    assert!(sources.addresses.is_empty());
+    assert_eq!(sources.wsl_port, None);
+    assert!(!sources.scan_overflow && sources.scan_error.is_none());
+    assert_eq!(server.invite_requests(), 0);
+}

@@ -83,7 +83,7 @@ pub mod identity_copy;
 pub mod identity_step;
 pub mod integrations;
 pub mod invite;
-pub mod invite_ways;
+pub use client::invite_ways;
 pub mod issues;
 pub mod keys;
 pub mod landing;

@@ -1062,9 +1062,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .label(TURN_OFF)
                 .press_on_return(),
         );
-    }
-    if serving.enabled {
-        use shaman_client_model::invite_ways::Source;
+        use shaman_client_model::invite_ways::{Notice, Row, Source};
         let review = window.model.invite_ways();
         let (label, command) = if review.is_some() {
             ("Cancel invite draft", SemanticCommandId::ServeClose)
@@ -1087,13 +1085,48 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .press_on_return(),
         );
         if let Some(review) = review {
-            for (source, checked, name) in review.rows {
+            for Row {
+                source,
+                selected: checked,
+                name,
+                recovery,
+            } in review.rows
+            {
                 let key = match &source {
                     Source::Network => "invite-network".into(),
                     Source::Wsl => "invite-wsl".into(),
                     Source::Relay(a) => format!("invite-relay-{a}"),
                 };
-                let label = format!("{} · {name}", if checked { "Included" } else { "Omitted" });
+                let clear = recovery.is_some();
+                let network = source == Source::Network;
+                if let Some(action) = recovery {
+                    card = card.child(invite_recovery(
+                        window,
+                        kit,
+                        format!("invite-recover-{key}"),
+                        action,
+                    ));
+                    if !checked {
+                        card = card.child(
+                            text(name.clone())
+                                .key(key)
+                                .role("status")
+                                .label(name)
+                                .wrap(),
+                        );
+                        continue;
+                    }
+                }
+                let label = format!(
+                    "{} · {name}",
+                    if clear {
+                        "Clear"
+                    } else if checked {
+                        "Included"
+                    } else {
+                        "Omitted"
+                    }
+                );
                 card = card.child(
                     Button::new(label.clone())
                         .variant(ButtonVariant::Outline)
@@ -1110,8 +1143,34 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                         .label(label)
                         .press_on_return(),
                 );
+                if network && let Some(label) = review.network_details {
+                    card = card.child(
+                        Button::new(label)
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|w: &mut Window, _: &mut Tx| {
+                                w.model.invite_way_command(
+                                    SemanticCommandId::SettingsRowOpen,
+                                    Some(Source::Network),
+                                )
+                            })
+                            .build(kit)
+                            .key("invite-network-details")
+                            .tab_index(super::MAIN_TAB_INDEX)
+                            .label(label)
+                            .press_on_return(),
+                    );
+                }
             }
-            for (i, note) in review.notices {
+            for action in review.remedies {
+                use shaman_client_model::invite_ways::Recovery;
+                let key = match action {
+                    Recovery::Listener => "invite-configure-listener",
+                    Recovery::Hostname => "invite-configure-hostname",
+                    _ => "invite-add-relay",
+                };
+                card = card.child(invite_recovery(window, kit, key.into(), action));
+            }
+            for Notice { key: i, text: note } in review.notices {
                 card = card.child(
                     text(note.clone())
                         .key(format!("invite-way-note-{i}"))
@@ -1785,4 +1844,41 @@ fn remote_details_drawer(
                     .key(remote_part_key(&remote.name, "copy-fingerprint")),
             ),
     )
+}
+
+fn invite_recovery(
+    window: &Window,
+    kit: &Kit,
+    key: String,
+    action: shaman_client_model::invite_ways::Recovery,
+) -> El {
+    use shaman_client_model::{
+        commands::SemanticCommandId as Id, invite_ways::Recovery, relays::RelayRemedy,
+    };
+    let label = action.label();
+    let (command, target) = match action {
+        Recovery::Listener => (Id::SettingsRowOpen, super::row_key("serving.listener")),
+        Recovery::Hostname => (Id::SettingsRowOpen, super::row_key("serving.hostnames")),
+        Recovery::Login(a) => (Id::ServeRelayLogin, a),
+        Recovery::Serve(a) => (Id::ServeRelayServeThrough, format!("relay-serve-{a}")),
+        Recovery::Restore(a) => (Id::ServeRelayAdd, a),
+        Recovery::AddRelay => (Id::ServeRelayAdd, String::new()),
+    };
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .disabled(!window.model.access_reading().ready)
+        .on_press(move |w: &mut Window, tx: &mut Tx| match command {
+            Id::ServeRelayLogin => w.open_relay_remedy(tx, &target, RelayRemedy::Login),
+            Id::ServeRelayAdd => w.open_relay_remedy(tx, &target, RelayRemedy::Add),
+            Id::SettingsRowOpen | Id::ServeRelayServeThrough => {
+                tx.focus_when_shown(target.clone(), true);
+                tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, target.clone());
+            }
+            _ => unreachable!(),
+        })
+        .build(kit)
+        .key(key)
+        .tab_index(super::MAIN_TAB_INDEX)
+        .label(label)
+        .press_on_return()
 }

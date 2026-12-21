@@ -3887,7 +3887,6 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
-/// What the event stream tells a Client of how Serving stands.
 struct InviteListeners {
     udp: watch::Receiver<crate::serving::UdpListenerState>,
     advertise: watch::Receiver<bool>,
@@ -3901,6 +3900,16 @@ impl InviteListeners {
         use crate::serving::direct_addresses::DirectAddressSnapshot as Scan;
         crate::protocol::InviteSources {
             addresses: direct.active_direct_addresses(),
+            scan_overflow: matches!(
+                direct,
+                Scan::OpenUnavailable {
+                    reason: crate::serving::DirectScanFailure::Overflow { .. },
+                    ..
+                } | Scan::Open {
+                    last_error: Some(crate::serving::DirectScanFailure::Overflow { .. }),
+                    ..
+                }
+            ),
             scan_error: match direct {
                 Scan::OpenUnavailable { reason, .. }
                 | Scan::Open {
@@ -3914,7 +3923,10 @@ impl InviteListeners {
                 .borrow()
                 .open()
                 .filter(|_| *self.advertise.borrow())
-                .map(|u| (u.address, u.dual_stack)),
+                .map(|u| crate::protocol::InviteUdp {
+                    address: u.address,
+                    dual_stack: u.dual_stack,
+                }),
             wsl_port: match self.host.borrow().open_way() {
                 Some(crate::protocol::Way::Wsl { port }) => Some(port),
                 _ => None,
@@ -3925,9 +3937,15 @@ impl InviteListeners {
         &mut self,
         direct: &mut watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
     ) -> Result<(), watch::error::RecvError> {
-        tokio::select! {r=self.udp.changed()=>r,r=self.advertise.changed()=>r,r=self.host.changed()=>r,r=direct.changed()=>r}
+        tokio::select! {
+            r = self.udp.changed() => r,
+            r = self.advertise.changed() => r,
+            r = self.host.changed() => r,
+            r = direct.changed() => r,
+        }
     }
 }
+/// What the event stream tells a Client of how Serving stands.
 struct ServingEvents {
     stretch: watch::Receiver<crate::serving::ServingStretch>,
     listener: watch::Receiver<ListenerState>,
@@ -4344,7 +4362,7 @@ fn event_stream(
                     if changed.is_err() {
                         return None;
                     }
-                    let addresses=state.invite_listeners.snapshot(&state.direct_addresses.borrow_and_update());
+                    let addresses = state.invite_listeners.snapshot(&state.direct_addresses.borrow_and_update());
                     if addresses == state.pushed_direct_addresses {
                         continue;
                     }
