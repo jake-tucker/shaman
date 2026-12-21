@@ -149,7 +149,7 @@ pub(crate) struct PacketStatus {
 }
 
 impl PacketStatus {
-    pub(crate) fn relay_replaces_primary(&self, owner: RouteOwner) -> bool {
+    pub(crate) fn owns_recovery_reserve(&self, owner: RouteOwner) -> bool {
         self.recovery_association
             .is_some_and(|id| owner.relay_association_id() == Some(id))
     }
@@ -388,7 +388,7 @@ impl ClientMultipathHandle {
     pub(crate) async fn replenish_relay_credit(&self, owner: RouteOwner) -> Option<()> {
         let mut observed = self.observed.clone();
         let ready =
-            |s: &PacketStatus| s.closed || s.relay_replaces_primary(owner) || s.standby_credit;
+            |s: &PacketStatus| s.closed || s.owns_recovery_reserve(owner) || s.standby_credit;
         if !ready(&observed.borrow()) {
             self.cmd_tx
                 .send(ClientCommand::ReleaseLostStandby { owner })
@@ -509,6 +509,14 @@ impl ClientPathEntry {
 
     fn is_validated_permitted_survivor(&self) -> bool {
         self.meta.is_validated_permitted_survivor(true)
+    }
+
+    fn is_pending_relay_replacement(&self) -> bool {
+        self.promote_on_ready
+            && self.meta.owner.is_relay()
+            && self.meta.role == PathRole::Validating
+            && !self.meta.dead
+            && !self.meta.is_stale_or_blocked_for_late_event()
     }
 
     fn is_healthy_survivor(&self) -> bool {
@@ -789,7 +797,7 @@ impl ClientMultipathDriver {
                         Some(ClientCommand::ReleaseLostStandby { owner }) => {
                             // Check the exact lease and role here: a promotion
                             // can race the packet pump observing EOF.
-                            if self.recovery_association() == owner.relay_association_id() {
+                            if self.observed.borrow().owns_recovery_reserve(owner) {
                                 continue;
                             }
                             if let Some(id) = self.routes.values().find_map(|e| {
@@ -1053,12 +1061,16 @@ impl ClientMultipathDriver {
         if let Some(owner) = self.active_owner() {
             return owner.relay_association_id();
         }
-        let mut survivors = self
+        // The old generation may retire before its proven successor
+        // finishes QUIC validation. They share one association. Keeping
+        // that lease alive confers neither validation nor promotion.
+        let mut owners = self
             .routes
             .values()
-            .filter(|e| e.is_validated_permitted_survivor());
-        let relay = survivors.next()?.meta.owner.relay_association_id()?;
-        survivors.next().is_none().then_some(relay)
+            .filter(|e| e.is_validated_permitted_survivor() || e.is_pending_relay_replacement())
+            .map(|e| e.meta.owner.relay_association_id());
+        let relay = owners.next()??;
+        owners.all(|owner| owner == Some(relay)).then_some(relay)
     }
 
     fn can_still_make_progress(&self) -> bool {
