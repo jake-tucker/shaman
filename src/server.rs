@@ -3060,6 +3060,7 @@ async fn started(
         model_catalog.clone(),
         attachment_store.clone(),
         landing_agent_selection.clone(),
+        landing_memory.clone(),
         derivation,
         settings.subscribe(),
         registry.clone(),
@@ -5771,8 +5772,9 @@ async fn confirm_landing_agent_selection(
         Ok(selection) => selection,
         Err(response) => return *response,
     };
-    // The user here begins their next Session under it, so a Peer leaves no
-    // Mode there that it could not have chosen itself (ADR-0107).
+    // A Session naming no Agent begins under it where the user here has chosen
+    // none this Server offers, so a Peer leaves no Mode there that it could
+    // not have chosen itself (ADR-0107).
     if let Some(peer) = &peer
         && let Err(past) = state.sessions.refuse_mode_past_ceiling(PeerSelection {
             peer,

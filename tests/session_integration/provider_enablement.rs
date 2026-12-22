@@ -22,8 +22,9 @@ use crate::session_integration::{
 use shaman::{
     protocol::{
         Activity, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, CreateSessionRequest,
-        Health, InitialPrompt, ModelCatalog, PromptDelivery, PromptId, ProviderCatalogStatus,
-        ProviderId, RuntimeDescriptor, SessionId, SettingMutation, SettingsSnapshot, TurnStatus,
+        Health, InitialPrompt, LandingChoice, ModelCatalog, ModelOptionId, ModelOptionSelection,
+        ModelOptionValue, PromptDelivery, PromptId, ProviderCatalogStatus, ProviderId,
+        RuntimeDescriptor, SessionId, SettingMutation, SettingsSnapshot, TurnStatus,
     },
     provider::ProviderEvent,
     server::{self, RunningServer, ServerConfig},
@@ -805,6 +806,94 @@ async fn health_says_a_stored_selection_that_holds_is_what_a_new_session_gets() 
         workspace.path(),
         Some(stored),
         "the stored selection, its Provider hosted and on, over the first Provider's default",
+    )
+    .await;
+
+    server.shutdown().await.expect("shut down server");
+}
+
+/// Has the Server remember `selection` as what its own user last chose on the
+/// Landing.
+async fn choose_on_landing(descriptor: &RuntimeDescriptor, selection: &AgentSelection) {
+    crate::support::loopback_client()
+        .put(format!(
+            "{}{}",
+            descriptor.base_url,
+            shaman::protocol::LANDING_MEMORY_PATH
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&LandingChoice::AgentSelection(selection.clone()))
+        .send()
+        .await
+        .expect("remember the choice")
+        .error_for_status()
+        .expect("the choice is remembered");
+}
+
+/// What this Server's own user last chose comes before what a Peer confirmed,
+/// whichever came last, wherever this Server offers it.
+#[tokio::test]
+async fn a_new_session_gets_what_the_user_here_last_chose_before_what_a_peer_confirmed() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let workspace = tempfile::tempdir().expect("create valid Workspace");
+    let config_dir = tempfile::tempdir().expect("create isolated config directory");
+    let (codex_runtime, _codex) = provider("codex");
+    let (copilot_runtime, _copilot) = provider("copilot");
+    let server = spawn(
+        state_dir.path(),
+        Some(config_dir.path()),
+        "new-session-users-own",
+        vec![codex_runtime, copilot_runtime],
+    )
+    .await;
+    let descriptor = server.descriptor().clone();
+    refresh_catalog(&descriptor).await;
+    let chosen = hosted_selection("codex", "codex-default");
+    let confirmed = hosted_selection("copilot", "copilot-default");
+    choose_on_landing(
+        &descriptor,
+        &AgentSelection {
+            options: vec![ModelOptionSelection {
+                id: ModelOptionId::new("only-elsewhere"),
+                value: ModelOptionValue::Toggle { enabled: true },
+            }],
+            ..chosen.clone()
+        },
+    )
+    .await;
+    confirm_landing(&descriptor, &confirmed).await;
+    a_new_session_gets(
+        &descriptor,
+        workspace.path(),
+        Some(chosen.clone()),
+        "the user's own, without the option its Model takes on another machine alone",
+    )
+    .await;
+
+    mutate_setting(
+        &descriptor,
+        SettingMutation::ProviderCodexEnabled { value: Some(false) },
+    )
+    .await;
+    a_new_session_gets(
+        &descriptor,
+        workspace.path(),
+        Some(confirmed.clone()),
+        "the one confirmed, the Provider of the user's own being off",
+    )
+    .await;
+    mutate_setting(
+        &descriptor,
+        SettingMutation::ProviderCodexEnabled { value: Some(true) },
+    )
+    .await;
+
+    choose_on_landing(&descriptor, &hosted_selection("codex", "only-elsewhere")).await;
+    a_new_session_gets(
+        &descriptor,
+        workspace.path(),
+        Some(confirmed),
+        "the one confirmed, no catalog here listing the user's own",
     )
     .await;
 

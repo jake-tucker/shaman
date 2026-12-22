@@ -608,6 +608,24 @@ impl ModelCatalogService {
         Ok(normalized)
     }
 
+    /// `selection`, chosen on whichever machine, as this Server offers it:
+    /// without the options its Model does not take here, and `None` where its
+    /// Provider's catalog lists no such Model.
+    pub(crate) fn offered(&self, mut selection: AgentSelection) -> Option<AgentSelection> {
+        self.cached_models(&selection.provider)?
+            .iter()
+            .find(|model| model.id == selection.model)?;
+        let chosen = std::mem::take(&mut selection.options);
+        for option in chosen {
+            let mut with = selection.clone();
+            with.options.push(option);
+            if self.normalize_selection(&with).is_ok() {
+                selection = with;
+            }
+        }
+        self.normalize_selection(&selection).ok()
+    }
+
     /// `selection` naming no Mode, an ACP Provider's option some of whose
     /// values relax what it asks permission for (ADR-0093). Where the catalog
     /// does not list the Model of an ACP Provider's, none of its options can

@@ -10543,12 +10543,14 @@ pub struct ServerIdentity {
 pub struct Health {
     pub workspace_paths: WorkspacePaths,
     pub lifecycle: LifecycleState,
-    /// The Agent Selection this Server's Landing has stored, as a Client
-    /// last confirmed it, whatever has become of its Provider since.
+    /// The Agent Selection last confirmed here for a Session naming none, as
+    /// a Peer confirms one, whatever has become of its Provider since. What
+    /// this Server's own user chose on the Landing is no part of Health.
     pub landing_agent_selection: Option<AgentSelection>,
     /// What beginning a Session with no Agent Selection would get right now:
-    /// the stored one where its Provider is still hosted and enabled, and
-    /// otherwise the first enabled, available Provider's default. None where
+    /// what this Server's own user last chose, where this Server offers it;
+    /// or the one last confirmed here, where its Provider is still hosted and
+    /// enabled; or the first enabled, available Provider's default. None where
     /// that is none, as where no Provider can serve or the Model Catalog is
     /// not known yet — and where the Server is one too old to say, which
     /// [`Health::new_session_agent`] tells apart.

@@ -41,6 +41,7 @@ use std::{
 use tokio::sync::watch;
 
 use super::LandingAgentSelectionStore;
+use super::landing_memory::LandingMemoryStore;
 use super::registry_standing::RegistryStanding;
 use super::root_discovery::RootDiscovery;
 use crate::attachments::{AttachmentStore, BindingRefusal, PromptAttachmentError};
@@ -418,7 +419,9 @@ pub(crate) struct SessionOperations {
     skill_catalog: SkillCatalogService,
     model_catalog: ModelCatalogService,
     attachments: AttachmentStore,
+    /// What a Peer last chose for a Session it begins here.
     landing_agent_selection: LandingAgentSelectionStore,
+    landing_memory: LandingMemoryStore,
     /// Derives a Session's Title, its Workspace's Icon where it has none, and
     /// a better name for the branch of a Managed Worktree just prepared for
     /// it, from its first Prompt, in the background and beside the first Turn
@@ -497,6 +500,7 @@ impl SessionOperations {
         model_catalog: ModelCatalogService,
         attachments: AttachmentStore,
         landing_agent_selection: LandingAgentSelectionStore,
+        landing_memory: LandingMemoryStore,
         derivation: Derivation,
         settings: watch::Receiver<SettingsSnapshot>,
         registry: ProviderRegistry,
@@ -524,6 +528,7 @@ impl SessionOperations {
             model_catalog,
             attachments,
             landing_agent_selection,
+            landing_memory,
             derivation,
             settings,
             provider_removals,
@@ -1774,21 +1779,30 @@ impl SessionOperations {
         Ok(Some(snapshot))
     }
 
-    /// The Agent Selection a Session begun without one begins with, as the
-    /// Landing would begin it: the Landing's own, or the built-in default.
+    /// The Agent Selection a Session begun without one begins with: the one
+    /// this Server's own user last chose on the Landing, whichever machine
+    /// they chose it on; or the one last confirmed here, as a Peer does; or
+    /// the built-in default.
     ///
-    /// A persisted Landing selection can predate this server's hosted set or
-    /// the user's own choice of Providers, so one naming a Provider this
-    /// server does not host — or one the user has since turned off — yields
-    /// to the built-in default rather than stranding them on it.
+    /// Either choice can name what this Server does not offer: the user's is
+    /// remembered as it was made, and both can predate the Providers now
+    /// hosted and turned on. One this Server does not offer gives way to the
+    /// next rather than stranding a Session on it.
     ///
     /// `GET /health` says what this answers as the Agent a new Session would
     /// get, so a Client shows it before beginning one; it is this rule a
     /// Client reads, and none repeats it.
     pub(crate) fn landing_selection(&self) -> Option<AgentSelection> {
-        self.landing_agent_selection
+        self.landing_memory
             .current()
+            .agent_selection
             .filter(|selection| self.is_selectable_provider(&selection.provider))
+            .and_then(|selection| self.model_catalog.offered(selection))
+            .or_else(|| {
+                self.landing_agent_selection
+                    .current()
+                    .filter(|selection| self.is_selectable_provider(&selection.provider))
+            })
             .or_else(|| self.model_catalog.default_selection())
     }
 
