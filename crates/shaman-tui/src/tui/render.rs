@@ -1735,12 +1735,14 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         let access = RemoteAccess::of(known.unwrap_or(remote))
             .summary()
             .map_or_else(String::new, |summary| format!(" · {summary}"));
+        // Whatever is cut where the row runs out of room, that the Landing
+        // stands there is not.
         Line::styled(
             format!(
-                "{prefix}{}  {}{access}{offered}{}",
+                "{prefix}{}{}  {}{access}{offered}",
                 remote.name,
+                current(&Origin::Remote(remote.name.clone())),
                 overlay.status_label(&remote.name),
-                current(&Origin::Remote(remote.name.clone()))
             ),
             if row_index == overlay.selected() {
                 theme.selection.focused
