@@ -1406,6 +1406,7 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
         })
     };
     let shed_inc = server_ep.accept().await.expect("65th QUIC incoming");
+    let shed_client = shed_inc.orig_dst_cid();
     let shed_quic_res = accept_quic_incoming(
         &admission,
         ArrivalKind::Quic,
@@ -1467,7 +1468,15 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
     // Fresh QUIC handshake succeeds cleanly after overload clears.
     let (recovered_srv, recovered_cli) = tokio::join!(
         async {
-            let inc = server_ep.accept().await.unwrap();
+            // The rest of the shed client's hello may arrive only now, and is
+            // not the fresh handshake. The pairing server refuses it itself.
+            let inc = loop {
+                let inc = server_ep.accept().await.unwrap();
+                if inc.orig_dst_cid() != shed_client {
+                    break inc;
+                }
+                inc.refuse();
+            };
             accept_quic_incoming(
                 &admission,
                 ArrivalKind::Quic,

@@ -29,7 +29,7 @@ use tower_service::Service;
 use crate::{
     admission::{
         QuicAcceptOptions, QuicAddressValidationPolicy, QuicIncomingScreen,
-        QuicServingHandshakeError, accept_quic_with_slot, screen_quic_incoming,
+        QuicServingHandshakeError, RefusedArrivals, accept_quic_with_slot, screen_quic_incoming,
     },
     facts::CompletedQuicPeerFacts,
     http3::{
@@ -553,6 +553,7 @@ async fn run_server_supervisor<B>(
     <B::ResBody as http_body::Body>::Error: Send + 'static,
 {
     let mut tasks = JoinSet::new();
+    let mut refused = RefusedArrivals::default();
 
     let shutdown_cmd = loop {
         tokio::select! {
@@ -594,10 +595,13 @@ async fn run_server_supervisor<B>(
                     Some(crate::RouteOwner::Relay { .. }) => ArrivalKind::Relay,
                     Some(_) => ctx.config.arrival_kind,
                 };
+                let Some(incoming) = refused.screen(incoming) else {
+                    continue;
+                };
                 let slot = match ctx.admission.try_acquire_slot(arrival, None) {
                     Ok(slot) => slot,
                     Err(_shed) => {
-                        incoming.refuse();
+                        refused.refuse(incoming);
                         ctx.counters.total_shed.fetch_add(1, Ordering::AcqRel);
                         continue;
                     }

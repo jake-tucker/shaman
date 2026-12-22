@@ -4,6 +4,7 @@
 //! (ADR-0116, ADR-0121; #1182).
 
 use std::{
+    collections::VecDeque,
     fmt,
     future::Future,
     net::SocketAddr,
@@ -13,7 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use noq::{ConnectError, Connection, ConnectionError, Endpoint, Incoming, TransportConfig};
+use noq::{
+    ConnectError, Connection, ConnectionError, ConnectionId, Endpoint, Incoming, TransportConfig,
+};
 use shaman_identity::{
     CancelRegistration, DeadlineRegistration, SignCancelToken, SignContext, SigningClock,
     SystemSigningClock,
@@ -118,6 +121,48 @@ pub fn screen_quic_incoming(
                 incoming.ignore();
                 QuicIncomingScreen::UnvalidatedIgnored
             }
+        }
+    }
+}
+
+/// How many refused clients [`RefusedArrivals`] remembers.
+const REFUSED_ARRIVALS_REMEMBERED: usize = 256;
+
+/// The clients a server lately refused, so that the rest of a refused hello is
+/// refused with it.
+///
+/// A post-quantum hello fills more than one datagram, and `noq` forgets a client
+/// as it refuses it. What is left of the hello, or a retransmission of it, then
+/// arrives as if someone new had dialled. Admitted, it would hold a
+/// [`HandshakeSlot`] until its deadline for a client that has gone, just when
+/// slots are scarce.
+///
+/// Every attempt picks its own destination connection ID at random, so a client
+/// that dials again is not mistaken for the attempt that was refused.
+#[derive(Debug, Default)]
+pub(crate) struct RefusedArrivals {
+    recent: VecDeque<ConnectionId>,
+}
+
+impl RefusedArrivals {
+    /// Refuses `incoming`, and remembers it.
+    pub(crate) fn refuse(&mut self, incoming: Incoming) {
+        if self.recent.len() == REFUSED_ARRIVALS_REMEMBERED {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(incoming.orig_dst_cid());
+        incoming.refuse();
+    }
+
+    /// Refuses `incoming` again where it belongs to a client already refused,
+    /// and otherwise hands it back. It answers rather than ignores, as the first
+    /// refusal may have been lost.
+    pub(crate) fn screen(&self, incoming: Incoming) -> Option<Incoming> {
+        if self.recent.contains(&incoming.orig_dst_cid()) {
+            incoming.refuse();
+            None
+        } else {
+            Some(incoming)
         }
     }
 }

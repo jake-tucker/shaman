@@ -65,7 +65,7 @@ use shaman_pairing::{
     compression::{Compressing, GZIP, asks_for_gzip, compressed, decoded},
     invite_v2::{InviteToken, parse_invite_v2},
     pq::{
-        admission::{ServingAdmissionConfig, ServingHandshakeAdmission},
+        admission::{ArrivalKind, ServingAdmissionConfig, ServingHandshakeAdmission},
         enrolment::ENROLL_PATH,
         tls::{ClientEligibility, pq_client_config},
     },
@@ -79,7 +79,7 @@ use shaman_quic::{
 };
 use tempfile::TempDir;
 use tokio::{
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
     sync::{Notify, mpsc},
     time::{Instant, sleep, timeout},
 };
@@ -2678,6 +2678,110 @@ impl SoftwareSigningJob for CountingSignJob {
             .map(|sig| sig.to_vec())
             .map_err(JobFailure::from)
     }
+}
+
+/// A post-quantum hello fills more than one datagram. When the server refuses a
+/// client on the first, what is left of that hello arrives as if someone new had
+/// dialled, and must not take a slot that no one is left to finish with.
+#[tokio::test]
+async fn the_rest_of_a_refused_hello_does_not_take_a_slot_once_one_frees() {
+    let harness = RealPairingHarness::start("h3-refused-hello").await;
+    let client_ep = Endpoint::client(loopback_v4()).expect("bind client endpoint");
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x64; 32]);
+    harness
+        .enroll_peer_over_h3(
+            &client_ep,
+            &peer,
+            PeerGrantPreset::Full.grant(),
+            "refused-hello",
+        )
+        .await;
+
+    let slots: Vec<_> = std::iter::from_fn(|| {
+        harness
+            .admission
+            .try_acquire_slot(ArrivalKind::Direct, None)
+            .ok()
+    })
+    .collect();
+    assert_eq!(harness.admission.available_slots(), 0);
+    let admitted = harness.admission.metrics_snapshot().quic.admitted;
+
+    // The client dials a socket of ours, so its hello reaches the server one
+    // datagram at a time.
+    let carrier = UdpSocket::bind(loopback_v4()).await.expect("bind carrier");
+    let carrier_addr = carrier.local_addr().expect("read carrier address");
+    let refused_ep = Endpoint::client(loopback_v4()).expect("bind refused client endpoint");
+    let refused = tokio::spawn({
+        let refused_ep = refused_ep.clone();
+        let peer = peer.clone();
+        let server_pin = harness.server_pin;
+        async move {
+            let target = H3PairingDialTarget::new(&refused_ep, server_pin, &peer, carrier_addr);
+            H3PairingClient::connect_authenticated(&target)
+                .await
+                .is_ok()
+        }
+    });
+    let mut hello = Vec::new();
+    for _ in 0..2 {
+        let mut datagram = vec![0; 2048];
+        let (len, _) = timeout(TEST_TIMEOUT, carrier.recv_from(&mut datagram))
+            .await
+            .expect("the hello fills two datagrams")
+            .expect("receive the hello");
+        datagram.truncate(len);
+        hello.push(datagram);
+    }
+
+    carrier
+        .send_to(&hello[0], harness.h3_addr)
+        .await
+        .expect("carry the start of the hello");
+    wait_until(
+        || harness.h3_handle.snapshot().total_shed == 1,
+        "the client is refused while every slot is taken",
+    )
+    .await;
+    drop(slots);
+    carrier
+        .send_to(&hello[1], harness.h3_addr)
+        .await
+        .expect("carry the rest of the hello");
+
+    // The server refuses the rest of the hello as well. The client is still
+    // sending to this socket too, so only the server's datagrams count.
+    let mut refusals = 0;
+    let mut answer = [0; 2048];
+    while refusals < 2 {
+        let (_, from) = timeout(TEST_TIMEOUT, carrier.recv_from(&mut answer))
+            .await
+            .expect("each part of the hello is refused")
+            .expect("receive a refusal");
+        refusals += usize::from(from == harness.h3_addr);
+    }
+    let metrics = harness.admission.metrics_snapshot();
+    assert_eq!(metrics.quic.admitted, admitted);
+    assert_eq!(metrics.active_handshakes, 0);
+    assert_eq!(
+        harness.h3_handle.snapshot().total_shed,
+        1,
+        "one client was turned away, however many datagrams it sent"
+    );
+
+    // Someone who really is new gets a slot at once.
+    let target = H3PairingDialTarget::new(&client_ep, harness.server_pin, &peer, harness.h3_addr);
+    let (_connection, _) = timeout(
+        TEST_TIMEOUT,
+        H3PairingClient::connect_authenticated(&target),
+    )
+    .await
+    .expect("a new client is answered")
+    .expect("a new client connects");
+
+    refused.abort();
+    refused_ep.close(0u32.into(), b"done");
+    harness.shutdown().await;
 }
 
 #[tokio::test]
