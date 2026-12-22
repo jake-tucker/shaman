@@ -5649,8 +5649,8 @@ mod ready_event_tests {
     /// the Session the main view is on for a new one even while it is still
     /// on its way open; a Session settled elsewhere leaves the reader where
     /// they are.
-    #[test]
-    fn a_settle_is_asked_of_the_runtime_and_its_answer_leaves_a_session_on_its_way() {
+    #[tokio::test]
+    async fn a_settle_is_asked_of_the_runtime_and_its_answer_leaves_a_session_on_its_way() {
         use shaman_client_model::entrance::{ClientEvent, ClientTransition, ReaderAct};
         use shaman_client_runtime::{Ask, RuntimeRequest};
 
