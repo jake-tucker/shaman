@@ -3870,7 +3870,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 peers: state.serving.peer_listing(),
                 identity: state.identity.standing(),
             },
-            state.landing_memory.current().await,
+            state.landing_memory.current(),
             OnboardingAndUpdates {
                 onboarded: state.onboarded.subscribe(),
                 updates: state.updates.subscribe(),

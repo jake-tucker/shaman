@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use super::{AppState, decode_session_command, session_error_response};
 use crate::{
@@ -29,7 +29,10 @@ enum NotRemembered {
 /// machine is paired with.
 #[derive(Clone)]
 pub(super) struct LandingMemoryStore {
-    memory: Arc<Mutex<LandingMemory>>,
+    memory: Arc<watch::Sender<LandingMemory>>,
+    /// Held across each change, from reading what it changes until it is
+    /// stored, so storage takes them in the order they were made.
+    changing: Arc<Mutex<()>>,
     repository: StorageRepository,
     redeemer: Redeemer,
 }
@@ -40,7 +43,8 @@ impl LandingMemoryStore {
         redeemer: Redeemer,
     ) -> Result<Self, StorageError> {
         let store = Self {
-            memory: Arc::new(Mutex::new(repository.landing_memory().await?)),
+            memory: Arc::new(watch::Sender::new(repository.landing_memory().await?)),
+            changing: Arc::default(),
             repository,
             redeemer,
         };
@@ -48,40 +52,51 @@ impl LandingMemoryStore {
         Ok(store)
     }
 
-    pub(super) async fn current(&self) -> LandingMemory {
-        self.memory.lock().await.clone()
+    /// What is remembered, as storage has it.
+    pub(super) fn current(&self) -> LandingMemory {
+        self.memory.borrow().clone()
     }
 
     /// Remembers `choice`, answering once it is stored. One that could not be
     /// stored is not held either, so what is told of the memory is what a
-    /// restart would find.
+    /// restart would find. It runs to its end whatever becomes of who asked:
+    /// a Client may quit with it on its way.
     async fn remember(&self, choice: LandingChoice) -> Result<(), NotRemembered> {
-        let mut memory = self.memory.lock().await;
-        let remotes = self.redeemer.committed_remotes();
-        if let Some(LandingMachine::Remote { fingerprint }) = choice.machine()
+        let store = self.clone();
+        tokio::spawn(async move { store.change(Some(choice)).await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(NotRemembered::Storage(StorageError::WriteLandingMemory(
+                    error.to_string(),
+                )))
+            })
+    }
+
+    /// Brings the memory in step with the Remotes, and with `choice` where one
+    /// was made.
+    async fn change(&self, choice: Option<LandingChoice>) -> Result<(), NotRemembered> {
+        let _changing = self.changing.lock().await;
+        let remotes: Vec<Remote> = self.redeemer.committed_remotes();
+        if let Some(LandingMachine::Remote { fingerprint }) =
+            choice.as_ref().and_then(LandingChoice::machine)
             && !remotes
                 .iter()
                 .any(|remote| &remote.fingerprint == fingerprint)
         {
             return Err(NotRemembered::NotPaired);
         }
-        let mut next = memory.clone();
-        next.remember(choice);
+        let held = self.current();
+        let mut next = held.clone();
+        if let Some(choice) = choice {
+            next.remember(choice);
+        }
         next.follow_remotes(&remotes);
-        self.replace(&mut memory, next)
-            .await
-            .map_err(NotRemembered::Storage)
-    }
-
-    /// Stores `next` over `memory`, where it differs.
-    async fn replace(
-        &self,
-        memory: &mut LandingMemory,
-        next: LandingMemory,
-    ) -> Result<(), StorageError> {
-        if *memory != next {
-            self.repository.save_landing_memory(&next).await?;
-            *memory = next;
+        if next != held {
+            self.repository
+                .save_landing_memory(&next)
+                .await
+                .map_err(NotRemembered::Storage)?;
+            self.memory.send_replace(next);
         }
         Ok(())
     }
@@ -98,11 +113,7 @@ impl LandingMemoryStore {
     }
 
     async fn follow_remotes_now(&self) {
-        let mut memory = self.memory.lock().await;
-        let remotes: Vec<Remote> = self.redeemer.committed_remotes();
-        let mut next = memory.clone();
-        next.follow_remotes(&remotes);
-        if let Err(error) = self.replace(&mut memory, next).await {
+        if let Err(NotRemembered::Storage(error)) = self.change(None).await {
             tracing::warn!("could not bring what the landing remembers up to date: {error}");
         }
     }
@@ -131,5 +142,58 @@ pub(super) async fn remember_landing_choice(
             tracing::warn!("{error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures_util::FutureExt;
+
+    use super::*;
+    use crate::{
+        pairing::{PairingProtocol, RedeemerTimings},
+        protocol::{LandingWorkspace, WorkspaceId},
+    };
+
+    fn chosen(name: &str) -> LandingChoice {
+        LandingChoice::Workspace(LandingWorkspace {
+            machine: LandingMachine::ThisMachine,
+            workspace_id: WorkspaceId(name.to_owned()),
+            path: name.into(),
+        })
+    }
+
+    /// A Client quits with its choice on its way, and what is told of the
+    /// memory still comes to what storage holds.
+    #[tokio::test]
+    async fn a_choice_whose_client_quits_is_remembered_all_the_same() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(directory.path()).await.unwrap();
+        let redeemer = Redeemer::new(
+            directory.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(crate::pairing::GivenIdentity(
+                crate::pairing::IdentityMaterial::fresh(),
+            )),
+            RedeemerTimings::default(),
+        )
+        .unwrap();
+        let store = LandingMemoryStore::load(repository.clone(), redeemer)
+            .await
+            .unwrap();
+
+        // Asked, then dropped before it could be answered.
+        assert!(store.remember(chosen("quit")).now_or_never().is_none());
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while store.current().workspaces.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("it is remembered though nobody waits on it");
+        assert_eq!(repository.landing_memory().await.unwrap(), store.current());
     }
 }
