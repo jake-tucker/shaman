@@ -931,7 +931,6 @@ impl RunLoop {
                 catalog_origins,
             } => {
                 asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
-                self.pending_listing_after_turn(asks);
                 // None is begun on a Server that does not let its directories
                 // be read.
                 if let Some(request_id) = self
@@ -953,7 +952,6 @@ impl RunLoop {
                 request,
             } => {
                 asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
-                self.pending_listing_after_turn(asks);
                 asks.push(runtime(RuntimeRequest::ResolveWorkspace {
                     outlook,
                     surface: WorkspaceResolutionSurface::WorkspacePicker,
@@ -966,7 +964,6 @@ impl RunLoop {
                 catalog_origins,
             } => {
                 asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
-                self.pending_listing_after_turn(asks);
                 asks.push(runtime(RuntimeRequest::ViewAndAttach(session)));
             }
             Transition::FollowRenamedSession {
@@ -1088,18 +1085,6 @@ impl RunLoop {
         }
         if let Some(request) = self.application.take_relay_request() {
             asks.push(runtime(RuntimeRequest::RelayEntries(request)));
-        }
-    }
-
-    /// The listing a Sidebar left pending across an Outlook turn.
-    fn pending_listing_after_turn(&mut self, asks: &mut Vec<TuiAsk>) {
-        match self.application.take_session_listing_transition() {
-            listing @ (ApplicationTransition::ListSessions(_)
-            | ApplicationTransition::ReconcileCatalogOrigins { .. }
-            | ApplicationTransition::Continue) => self.asks_for(listing, asks),
-            other => unreachable!(
-                "a sidebar pending after an outlook turn only lists sessions: {other:?}"
-            ),
         }
     }
 

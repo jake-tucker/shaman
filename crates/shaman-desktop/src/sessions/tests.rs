@@ -1083,6 +1083,40 @@ fn choosing_a_machine_in_the_selector_filters_the_sidebar_and_nothing_more() {
     );
 }
 
+/// This machine's Server starting again asks every Server afresh, and takes no row off the Sidebar until each answers.
+#[test]
+fn a_run_beginning_again_keeps_every_row_until_its_server_answers() {
+    use shaman_client_runtime::RuntimeRequest;
+
+    let (mut rt, _) = running_posed("sidebar-machines");
+    let listed = active(&rt);
+    assert!(
+        listed
+            .iter()
+            .any(|row| row.origin.remote_name() == Some("studio"))
+    );
+
+    let (replier, mut replies) = shaman_client_runtime::replies();
+    rt.update(move |window, _| {
+        window.end_run();
+        window.begin_run(replier);
+    });
+    settle(&mut rt);
+
+    assert_eq!(active(&rt), listed);
+    let relisted = asked(&mut replies)
+        .iter()
+        .filter(|ask| {
+            matches!(
+                ask,
+                Ask::Runtime(RuntimeRequest::ListSessions(request))
+                    if request.surface() == shaman_client_model::listing::SessionListSurface::Sidebar
+            )
+        })
+        .count();
+    assert_eq!(relisted, rt.state.model.sidebar().origins().len());
+}
+
 #[test]
 fn looking_into_a_remote_leaves_what_the_sidebar_is_narrowed_to() {
     use shaman_client_runtime::RuntimeRequest;

@@ -11196,7 +11196,6 @@ impl Application {
             });
         }
         let mut requests = self.state.model.sidebar_mut().take_remotes(&remotes);
-        self.leave_a_hidden_sidebar_unasked(&mut requests);
         let mut asks = self.state.session_picker.take_remotes(&remotes);
         asks.extend(self.state.session_picker.take_listing_requests());
         requests.extend(self.picker_asks_allowed(asks));
@@ -11233,7 +11232,7 @@ impl Application {
         }
         ApplicationTransition::ReconcileCatalogOrigins {
             catalog_origins: self.state.catalog_origins(),
-            requests: Vec::new(),
+            requests: self.take_session_listing_requests(),
         }
     }
 
@@ -11278,7 +11277,7 @@ impl Application {
             if !is_current {
                 return Ok(ApplicationTransition::ReconcileCatalogOrigins {
                     catalog_origins: self.state.catalog_origins(),
-                    requests: Vec::new(),
+                    requests: self.take_session_listing_requests(),
                 });
             }
             self.leave_current_remote(&outlook, message);
@@ -15753,19 +15752,15 @@ impl Application {
     /// queued per-Origin request dispatched together without collapsing either
     /// surface's scope.
     pub fn take_session_listing_transition(&mut self) -> ApplicationTransition {
-        let mut requests = self.state.model.sidebar_mut().take_listing_requests();
-        self.leave_a_hidden_sidebar_unasked(&mut requests);
-        let asks = self.state.session_picker.take_listing_requests();
-        requests.extend(self.picker_asks_allowed(asks));
+        let requests = self.take_session_listing_requests();
         self.listing_transition(requests)
     }
 
-    /// Lets go of a Sidebar's `requests` while the reader has it closed:
-    /// nobody is looking at it, and revealing it asks every Server afresh.
-    fn leave_a_hidden_sidebar_unasked(&self, requests: &mut Vec<SessionListRequest>) {
-        if !self.state.sidebar.is_revealed() {
-            requests.clear();
-        }
+    fn take_session_listing_requests(&mut self) -> Vec<SessionListRequest> {
+        let mut requests = self.state.model.sidebar_mut().take_listing_requests();
+        let asks = self.state.session_picker.take_listing_requests();
+        requests.extend(self.picker_asks_allowed(asks));
+        requests
     }
 
     /// Whether a listing the server answered with would move anything on

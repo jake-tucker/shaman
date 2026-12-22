@@ -7056,17 +7056,20 @@ fn reopening_the_sidebar_asks_every_origin_again() {
         press_toggle(&mut application),
         ApplicationTransition::Continue
     );
+    let ApplicationTransition::ListSessions(hidden_refresh) = application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: Origin::Remote("studio".to_owned()),
+            event: ManagedEvent::SessionCreated(SessionCreated {
+                session_id: SessionId::new(),
+            }),
+        })
+        .expect("keep the hidden listing live")
+    else {
+        panic!("hiding the sidebar must not release or stop its catalog interests");
+    };
     assert_eq!(
-        application
-            .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Origin::Remote("studio".to_owned()),
-                event: ManagedEvent::SessionCreated(SessionCreated {
-                    session_id: SessionId::new(),
-                }),
-            })
-            .expect("hear of a change while the sidebar is closed"),
-        ApplicationTransition::Continue,
-        "a sidebar nobody is looking at asks no server for a listing"
+        hidden_refresh.outlook(),
+        &Origin::Remote("studio".to_owned())
     );
     let ApplicationTransition::ReconcileCatalogOrigins {
         catalog_origins,
@@ -7084,6 +7087,55 @@ fn reopening_the_sidebar_asks_every_origin_again() {
         request.surface() == SessionListSurface::Sidebar
             && request.scope() == &SessionListScope::AllWorkspaces
     }));
+}
+
+/// Revealing the Sidebar asks every Server again and takes nothing off it
+/// meanwhile, least of all what a Remote out of reach last said.
+#[test]
+fn revealing_the_sidebar_keeps_every_row_until_its_server_answers() {
+    let workspace = workspace_dir();
+    let (mut application, _) = listing_with_studio(
+        workspace.path(),
+        vec![listed("Local work", workspace.path(), 1, now())],
+        vec![listed("Studio work", workspace.path(), 2, now())],
+    );
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: Origin::Remote("studio".to_owned()),
+            event: ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_secs(5),
+                unreachable: None,
+            }),
+        })
+        .expect("lose studio");
+    assert_eq!(
+        press_toggle(&mut application),
+        ApplicationTransition::Continue
+    );
+    let ApplicationTransition::ReconcileCatalogOrigins { requests, .. } =
+        press_toggle(&mut application)
+    else {
+        panic!("revealing the sidebar asks each server again");
+    };
+
+    let rows = rendered_application_rows_at(&application, WIDE, 20);
+    assert!(drawn_in_sidebar(&rows, "Local work"), "{rows:#?}");
+    assert!(drawn_in_sidebar(&rows, "Studio work"), "{rows:#?}");
+    assert!(drawn_in_sidebar(&rows, "studio [unreachable]"), "{rows:#?}");
+
+    let studio = requests
+        .into_iter()
+        .find(|request| request.outlook() == &Origin::Remote("studio".to_owned()))
+        .expect("studio is asked too");
+    application
+        .handle_event(ApplicationEvent::SessionListingFailed {
+            request: studio,
+            error: "studio is out of reach".to_owned(),
+        })
+        .expect("studio does not answer");
+    let rows = rendered_application_rows_at(&application, WIDE, 20);
+    assert!(drawn_in_sidebar(&rows, "Studio work"), "{rows:#?}");
 }
 
 #[test]
@@ -8444,10 +8496,10 @@ fn a_catch_up_leaves_a_menu_the_reader_opened_standing() {
     );
 }
 
-/// A Sidebar the reader closed asks the server for nothing, however much the
-/// catalog moves. Opening it asks anyway, so nothing is missed by not asking.
+/// A Sidebar the reader closed goes on following the catalog, so it opens on
+/// the work made while it was closed.
 #[test]
-fn a_sidebar_the_reader_closed_asks_for_nothing() {
+fn a_sidebar_the_reader_closed_stays_current() {
     let workspace = workspace_dir();
     let mut application = sidebar_showing(
         workspace.path(),
@@ -8461,26 +8513,21 @@ fn a_sidebar_the_reader_closed_asks_for_nothing() {
     hide_the_revealed_sidebar(&mut application);
 
     let made = SessionId::new();
-    assert_eq!(
-        create_elsewhere(&mut application, made),
-        ApplicationTransition::Continue,
-        "a sidebar nobody is looking at asks for no listing"
-    );
-
-    let request = expect_sidebar_listing(press_toggle(&mut application));
+    let request = expect_sidebar_listing(create_elsewhere(&mut application, made));
     application
         .handle_event(ApplicationEvent::SessionsListed {
             request,
             sessions: vec![listed_as(made, "Work made elsewhere", workspace.path(), 2)],
         })
-        .expect("hydrate the sidebar the reader opened");
+        .expect("catch up while closed");
 
+    expect_sidebar_listing(press_toggle(&mut application));
     assert!(
         drawn_in_sidebar(
             &rendered_application_rows_at(&application, WIDE, 20),
             "Work made elsewhere"
         ),
-        "and opening it again brings the work made while it was closed"
+        "the work made while it was closed is there before any answer to opening it"
     );
 }
 

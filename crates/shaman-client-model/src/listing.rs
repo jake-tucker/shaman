@@ -372,6 +372,23 @@ impl SessionListing {
             .collect()
     }
 
+    /// Asks each of `origins` afresh as the reader looks again. The rows held
+    /// of one stand until its answer replaces them, however long it takes to
+    /// answer or never does; one with none says it is loading.
+    pub fn revisit_origins(&mut self, origins: &[Origin]) -> Vec<SessionListRequest> {
+        origins
+            .iter()
+            .cloned()
+            .map(|origin| {
+                if self.origin_mut(origin.clone()).sessions.is_empty() {
+                    return self.refresh_origin(origin);
+                }
+                self.origin_mut(origin.clone()).error = None;
+                self.catch_up_origin(origin)
+            })
+            .collect()
+    }
+
     /// Has the listings asked for from here on ask for `scope`.
     pub fn adopt_scope(&mut self, scope: SessionListScope) {
         self.scope = scope;

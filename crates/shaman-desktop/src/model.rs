@@ -1419,7 +1419,6 @@ impl Window {
         );
         let mut asks = vec![owed::turning(self.catalog_origins())];
         asks.extend(owed::owed(turned));
-        asks.extend(self.listing_asks());
         if self.resolves_places_on(&outlook) {
             asks.push(self.resolve_outlook_landing(outlook));
         } else {
@@ -1520,7 +1519,6 @@ impl Window {
                 asks.push(owed::opening(session));
             }
         }
-        asks.extend(self.listing_asks());
         self.sync_diffs();
         self.reply(asks);
         self.show_draft();

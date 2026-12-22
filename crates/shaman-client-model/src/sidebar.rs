@@ -260,7 +260,8 @@ impl SidebarListing {
     }
 
     /// Asks every reachable Server for its Sessions and leaves the requests for
-    /// whoever can dispatch them.
+    /// whoever can dispatch them, the rows already held standing until each
+    /// answers.
     ///
     /// The scope is not part of the ask: the Sidebar always asks for the whole
     /// body of work, because the selector's entries are read off what comes
@@ -269,7 +270,7 @@ impl SidebarListing {
     pub fn ask_for_sessions(&mut self) {
         self.asked_afresh = true;
         self.origins.rejoin();
-        self.awaiting_dispatch = self.listing.refresh_origins(self.origins.as_slice());
+        self.awaiting_dispatch = self.listing.revisit_origins(self.origins.as_slice());
     }
 
     /// The Sessions of every Server taking part, before the scope narrows

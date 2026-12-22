@@ -1233,7 +1233,8 @@ fn an_action_drawn_in_part_or_changed_since_it_was_drawn_is_not_begun_by_a_press
             }),
         ))
         .unwrap();
-    assert_eq!(transition, ApplicationTransition::Continue);
+    // Nothing but the Sidebar catching up with it.
+    assert!(matches!(transition, ApplicationTransition::ListSessions(_)));
     desk.gather();
     desk.changes(&["bar.rs", "menu.rs"]);
     desk.look();

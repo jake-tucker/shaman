@@ -1318,9 +1318,8 @@ impl Sidebar {
 
     /// A Sidebar the reader can see wants Sessions to show, so every reveal —
     /// the initial-visibility Setting's and the toggle's alike — asks for them
-    /// afresh.
-    /// Hiding keeps what it holds: nothing is looking at it, and revealing
-    /// again asks anyway.
+    /// afresh, the rows it holds standing until they are answered. Hiding
+    /// keeps what it holds, and keeps it current.
     fn reveal(&mut self, listed: &mut SidebarListing, revealed: bool) {
         self.column.set_revealed(revealed);
         if revealed {

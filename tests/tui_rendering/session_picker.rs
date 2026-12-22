@@ -608,6 +608,46 @@ fn a_picker_narrowed_to_a_remote_unpaired_falls_back_to_all_workspaces() {
     );
 }
 
+/// The same where the Remote fails for good on its own catalog stream.
+#[test]
+fn a_picker_narrowed_to_a_remote_that_fails_asks_every_workspace_afresh() {
+    for status in [RemoteStatus::Behind, RemoteStatus::Revoked] {
+        let workspace = workspace_dir();
+        let mut application = Application::new(workspace.path(), Default::default());
+        crate::tui_rendering::support::deliver_remotes(
+            &mut application,
+            vec![remote("studio", RemoteStatus::Available)],
+        );
+        open_picker(&mut application);
+        for _ in 0..3 {
+            step_picker_scope(&mut application);
+        }
+        assert_picker_scope(&application, "studio");
+
+        let asked = picker_requests(
+            application
+                .handle_event(ApplicationEvent::OriginCatalog {
+                    outlook: Origin::Remote("studio".to_owned()),
+                    event: ManagedEvent::RemoteFailed {
+                        status,
+                        message: "studio is gone".to_owned(),
+                    },
+                })
+                .expect("lose studio for good"),
+        );
+
+        assert_picker_scope(&application, "All workspaces");
+        assert_eq!(
+            asked
+                .iter()
+                .map(|request| request.outlook().clone())
+                .collect::<Vec<_>>(),
+            [Origin::Local],
+            "{status:?}"
+        );
+    }
+}
+
 fn open_picker(application: &mut Application) -> ApplicationTransition {
     application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -952,8 +992,8 @@ fn an_open_picker_catches_up_only_the_origin_whose_catalog_moved() {
         .expect("close the picker");
 
     assert_eq!(
-        change_on_studio(&mut application),
-        ApplicationTransition::Continue,
+        picker_requests(change_on_studio(&mut application)),
+        [],
         "a closed picker asks nothing: it asks afresh when next opened"
     );
 }

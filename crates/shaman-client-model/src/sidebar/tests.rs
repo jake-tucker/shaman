@@ -648,6 +648,35 @@ mod shelves {
 }
 
 #[test]
+fn asking_afresh_keeps_the_rows_held_until_each_server_answers() {
+    let mut listed = paired_with(&["studio", "attic"]);
+    listed.ask_for_sessions();
+    let requests = listed.take_listing_requests();
+    for request in &requests[..2] {
+        let name = request.outlook().remote_name().unwrap_or("local");
+        listed.load(request, vec![summary(SessionId::new(), name, name)]);
+    }
+    listed.fail_listing(&requests[2], "attic failed".to_owned());
+    listed.mark_origin_recovering(studio());
+
+    listed.ask_for_sessions();
+    let requests = listed.take_listing_requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(titles(&listed), ["local", "studio"], "no row is let go of");
+    assert_eq!(listed.error(), None, "each is being asked again");
+    assert!(listed.is_loading(), "attic has no rows to stand meanwhile");
+
+    listed.load(
+        &requests[0],
+        vec![summary(SessionId::new(), "new", "local")],
+    );
+    listed.fail_listing(&requests[1], "studio is out of reach".to_owned());
+    listed.load(&requests[2], Vec::new());
+    assert_eq!(titles(&listed), ["new", "studio"]);
+    assert!(listed.is_recovering(&studio()));
+}
+
+#[test]
 fn a_remote_the_server_says_it_gained_joins_and_is_the_only_one_asked() {
     let mut listed = paired_with(&["studio"]);
     let laptop = Origin::Remote("laptop".to_owned());
