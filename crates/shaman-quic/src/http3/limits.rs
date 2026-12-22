@@ -22,6 +22,10 @@ pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default deadline for draining in-flight streams after initiating graceful `GOAWAY` shutdown.
 pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default bound on waiting for peers to hear that their connections were closed. A peer that
+/// answers takes one round trip; one that has gone, such as a sleeping phone, takes all of it.
+pub const DEFAULT_CLOSE_HEARD_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// Validation failure returned by [`H3Limits::validate`] or [`H3Limits::apply_to_transport_config`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum H3ConfigError {
@@ -103,6 +107,9 @@ pub struct H3Limits {
     pub header_read_timeout: Option<Duration>,
     /// Injectable deadline for draining in-flight requests after graceful `GOAWAY` shutdown.
     pub graceful_shutdown_timeout: Duration,
+    /// Injectable bound on waiting, as a server stops, for its peers to hear that their
+    /// connections were closed.
+    pub close_heard_timeout: Duration,
 }
 
 impl Default for H3Limits {
@@ -120,6 +127,7 @@ impl Default for H3Limits {
             send_grease: true,
             header_read_timeout: Some(DEFAULT_HEADER_READ_TIMEOUT),
             graceful_shutdown_timeout: DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+            close_heard_timeout: DEFAULT_CLOSE_HEARD_TIMEOUT,
         }
     }
 }
@@ -194,6 +202,12 @@ impl H3Limits {
     /// Sets the injectable graceful shutdown drain deadline.
     pub const fn with_graceful_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.graceful_shutdown_timeout = timeout;
+        self
+    }
+
+    /// Sets the injectable bound on waiting for peers to hear a close.
+    pub const fn with_close_heard_timeout(mut self, timeout: Duration) -> Self {
+        self.close_heard_timeout = timeout;
         self
     }
 

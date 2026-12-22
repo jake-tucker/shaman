@@ -5410,11 +5410,13 @@ async fn stop_active(
     external_connections: &Arc<RevocableConnections>,
 ) {
     if let Some(mut running) = active.take() {
-        stop_listening(&mut running.listener).await;
-        stop_wsl_listening(&mut running.wsl_listener).await;
-        if let Some(h3) = running.h3 {
+        // Before the listener lets its UDP socket go, which is what carries
+        // word to each Peer that its QUIC connection has closed.
+        if let Some(h3) = running.h3.take() {
             h3.shutdown_abrupt().await;
         }
+        stop_listening(&mut running.listener).await;
+        stop_wsl_listening(&mut running.wsl_listener).await;
         running.task.abort();
         let _ = running.task.await;
         running.connections.revoke_all();

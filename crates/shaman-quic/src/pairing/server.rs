@@ -355,7 +355,9 @@ impl H3PairingServerHandle {
     }
 
     /// Stops accepting new arrivals, cancels in-flight handshakes, immediately
-    /// closes all active QUIC connections, and waits for all server tasks to exit.
+    /// closes all active QUIC connections, and waits for all server tasks to exit and, within
+    /// `limits.close_heard_timeout`, for each peer to hear its connection closed. Call it while
+    /// the endpoint's UDP socket is still attached, since nothing else tells a peer.
     pub async fn shutdown_abrupt(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self
@@ -657,6 +659,14 @@ async fn run_server_supervisor<B>(
     );
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    // Closing only queues the CONNECTION_CLOSE frames. Whoever stops the server lets its UDP
+    // socket go next, and unlike TCP the OS tells a peer nothing then: one that never heard the
+    // close would await its answers until its own idle timeout.
+    let _ = tokio::time::timeout(
+        ctx.config.limits.close_heard_timeout,
+        ctx.endpoint.wait_all_draining(),
+    )
+    .await;
     if let Some(tracked) = tracked_runtime {
         // Abort and join `noq`'s `EndpointDriver` and `ConnectionDriver` tasks
         // so RFC 9000 draining does not keep the bound OS UDP socket open

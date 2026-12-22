@@ -240,6 +240,16 @@ struct RealServerHarness {
 
 impl RealServerHarness {
     async fn start(channel: &str) -> Self {
+        let harness = Self::start_as_shipped(channel).await;
+        harness
+            .server
+            .serving_transport_seam()
+            .set_direct_quic_hook(Some(harness.quic_hook.clone()));
+        harness
+    }
+
+    /// Serves QUIC through the Server's own hook, as a release does.
+    async fn start_as_shipped(channel: &str) -> Self {
         let state_dir = tempfile::tempdir().expect("create state dir");
         let config_dir = tempfile::tempdir().expect("create config dir");
         let data_dir = tempfile::tempdir().expect("create data dir");
@@ -263,9 +273,6 @@ impl RealServerHarness {
         .expect("start real Shaman server");
 
         let quic_hook = RealDirectQuicServerHook::new();
-        server
-            .serving_transport_seam()
-            .set_direct_quic_hook(Some(quic_hook.clone()));
 
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -2326,4 +2333,80 @@ fn local_network_report_prefers_mapping_evidence_when_both_families_time_out() {
     );
     assert!(!message.contains("full-size"));
     assert!(snapshot.shared_diagnostic_note().is_none());
+}
+
+/// A Server that stops tells each QUIC peer so. The OS says nothing for a UDP
+/// socket let go, so a peer left untold goes on awaiting answers from a Server
+/// that may already have started again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_stopping_tells_its_quic_peers_their_connections_closed() {
+    timeout(TEST_TIMEOUT, async {
+        let serving = RealServerHarness::start_as_shipped("quic-stop-serve").await;
+        let (tcp_addr, _) = serving.enable_loopback_serving().await;
+        let invite = serving.issue_invite(vec![Way::Direct(tcp_addr)]).await;
+
+        let peer = RealServerHarness::start("quic-stop-peer").await;
+        let redeemed = peer
+            .http
+            .post(format!(
+                "{}/v1/pairing/remotes",
+                peer.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer.server.descriptor().token)
+            .json(&shaman::protocol::RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some("stopping".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(redeemed.status().is_success());
+        // Asking it something leaves the connection standing.
+        let listed = peer
+            .http
+            .get(format!(
+                "{}/v1/remotes/stopping/v1/sessions",
+                peer.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer.server.descriptor().token)
+            .send()
+            .await
+            .unwrap();
+        assert!(listed.status().is_success());
+
+        let redeemer = peer.server.serving_transport_seam().redeemer();
+        let stored = redeemer
+            .records()
+            .into_iter()
+            .find(|stored| stored.remote.name == "stopping")
+            .expect("stored remote present");
+        let client = redeemer
+            .staged_pairing_client(&stored)
+            .await
+            .unwrap_or_else(|failure| panic!("hold a direct client: {}", failure.message));
+        let carrier = client.any_standing_carrier().expect("a standing carrier");
+        assert_eq!(carrier.kind(), CarrierKind::Http3DirectQuic);
+        assert!(!carrier.is_closed());
+
+        serving.shutdown().await;
+        let stopped = Instant::now();
+        while !carrier.is_closed() {
+            assert!(
+                stopped.elapsed() < Duration::from_secs(2),
+                "the peer was never told that its connection closed"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+        peer.shutdown().await;
+    })
+    .await
+    .expect("within the test's time");
 }
