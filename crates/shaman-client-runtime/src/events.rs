@@ -2,6 +2,7 @@
 //! each thing asked of a Server came to.
 
 use shaman_client_model::{
+    agent_selection::NewSessionAgentRequest,
     attachments::{AttachmentCheckId, ClipboardRead, PasteId, ThumbnailRequest},
     context::ContextBreakdownRefusal,
     directory_browser::DirectoryListingId,
@@ -24,10 +25,10 @@ use shaman_client_model::{
 use shaman_protocol::{
     ActivityId, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentDescriptor,
     AttachmentId, ContextBreakdown, DirectoryListing, FileChangeDiffs, InsightsReport,
-    ModelCatalog, MoveOutcome, Origin, PrepareCheckoutResult, PromptId, QuestionnaireId,
-    RemoveCheckoutResult, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
-    SessionSnapshot, SettingsSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport,
-    WorkspaceId, WorkspaceListing,
+    ModelCatalog, MoveOutcome, NewSessionAgent, Origin, PrepareCheckoutResult, PromptId,
+    QuestionnaireId, RemoveCheckoutResult, ResolvedWorkspace, SessionErrorCode, SessionListItem,
+    SessionReference, SessionSnapshot, SettingsSnapshot, SkillCatalog, SkillCatalogRequest,
+    UsageMetricsReport, WorkspaceId, WorkspaceListing,
 };
 
 use crate::Client;
@@ -209,6 +210,12 @@ pub enum RuntimeEvent {
     /// The Client's own Server could not remember what was chosen on the
     /// Landing, and why.
     LandingChoiceNotRemembered(String),
+    /// What the Landing's Server gives a Session naming no Agent, as it
+    /// answered `request`, or `None` where it could not be read.
+    NewSessionAgentRead {
+        request: NewSessionAgentRequest,
+        said: Option<NewSessionAgent>,
+    },
     AgentSelectionUpdated {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,

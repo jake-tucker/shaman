@@ -105,6 +105,7 @@ impl Window {
                 // No composer stands to complete them in.
                 .filter(|_| self.model.why_no_composer().is_none())
                 .filter(|request| !self.has_skill_catalog_for(request)),
+            new_session_agent: self.model.new_session_agent_wanted(),
             thumbnails: self.pictures.awaited_requests(),
             forge_media: self.forge_media.awaited(),
             visual_stills: self.visuals.awaited(),

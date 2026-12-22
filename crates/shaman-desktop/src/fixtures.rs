@@ -920,6 +920,45 @@ pub(crate) fn landing_in_repository(window: &mut Window) {
     landing_in(window, &workspace(), "main");
 }
 
+/// The window's Server offers one Model, `provider`'s, and gives it to a Session naming no Agent.
+#[cfg(test)]
+pub(crate) fn gives_a_new_session(window: &mut Window, provider: shaman_protocol::ProviderId) {
+    let gpt = shaman_protocol::ModelDescriptor {
+        provider: provider.clone(),
+        id: shaman_protocol::ModelId::new("gpt"),
+        display_name: "GPT".to_owned(),
+        description: String::new(),
+        is_default: true,
+        availability: shaman_protocol::ModelAvailability::Available,
+        options: Vec::new(),
+        details: shaman_protocol::ModelDetails::default(),
+    };
+    let selection = gpt.default_agent_selection();
+    let catalog = shaman_protocol::ModelCatalog {
+        providers: vec![shaman_protocol::ProviderModelCatalog {
+            display_name: provider.to_string(),
+            provider,
+            models: vec![gpt],
+            status: shaman_protocol::ProviderCatalogStatus::Fresh,
+            approval_posture: None,
+            kind: None,
+            capabilities: None,
+        }],
+    };
+    let _ = window.apply(ClientEvent::Lifecycle {
+        event: Box::new(ManagedEvent::ModelCatalog(catalog)),
+        moment: std::time::Instant::now(),
+    });
+    let request = window
+        .model
+        .new_session_agent_wanted()
+        .expect("the window wants to know");
+    let _ = window.apply(ClientEvent::NewSessionAgentRead {
+        request,
+        said: Some(shaman_protocol::NewSessionAgent::Agent(selection)),
+    });
+}
+
 /// The window's Landing stands in the Worktree at `root`, on `branch`, as its Server resolved it.
 pub(crate) fn landing_in(window: &mut Window, root: &std::path::Path, branch: &str) {
     window

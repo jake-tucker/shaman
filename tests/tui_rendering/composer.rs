@@ -1093,7 +1093,11 @@ fn rejected_admission_restores_the_complete_skill_bearing_draft() {
         &initial.prompt.text,
         workspace.path(),
     );
-    snapshot.session.agent_selection = initial.agent_selection;
+    snapshot.session.agent_selection = Some(AgentSelection {
+        provider: ProviderId::new("codex"),
+        model: ModelId::new("test-model"),
+        options: Vec::new(),
+    });
     application
         .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
         .expect("enter the created session");

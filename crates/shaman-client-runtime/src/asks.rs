@@ -8,6 +8,7 @@ use std::{
 };
 
 use shaman_client_model::{
+    agent_selection::NewSessionAgentRequest,
     attachments::{AttachmentCheckId, PasteId, ThumbnailRequest},
     directory_browser::DirectoryListingId,
     entrance::ClientTransition,
@@ -585,6 +586,11 @@ pub struct Wants {
     /// A Skill Catalog the Client wants of the Server of what is in view and
     /// does not hold, listed unless that very listing is in flight; none asks nothing.
     pub skills: Option<SkillCatalogRequest>,
+    /// What the Client wants to know of the Agent the Landing's Server gives a
+    /// Session naming none, asked unless that very ask is in flight and
+    /// answered with [`crate::RuntimeEvent::NewSessionAgentRead`]; none asks
+    /// nothing.
+    pub new_session_agent: Option<NewSessionAgentRequest>,
     /// The thumbnail fetches whose answers the Client still waits on; any
     /// other in flight is stopped.
     pub thumbnails: HashSet<ThumbnailRequest>,

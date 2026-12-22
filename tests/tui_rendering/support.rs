@@ -475,6 +475,27 @@ pub fn deliver_remotes(
         .expect("receive the remotes paired")
 }
 
+/// The Client has nothing remembered from its last run, and the Landing's
+/// Server says it gives a Session naming no Agent `selection`.
+#[track_caller]
+pub fn begins_with(application: &mut Application, selection: shaman::protocol::AgentSelection) {
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::LandingMemory(
+            Box::default(),
+        )))
+        .expect("hear that nothing is remembered");
+    let request = application
+        .client_model()
+        .new_session_agent_wanted()
+        .expect("the Client wants to know");
+    application
+        .handle_event(ApplicationEvent::NewSessionAgentRead {
+            request,
+            said: Some(shaman::protocol::NewSessionAgent::Agent(selection)),
+        })
+        .expect("hear what the Server gives");
+}
+
 /// Reveals a Sidebar the reader has closed, `origin` answering what it is
 /// asked for with `sessions` and every other Server with none.
 #[track_caller]

@@ -5,6 +5,7 @@ use std::{future::Future, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 use shaman_client_model::{
+    agent_selection::NewSessionAgentRequest,
     attachments::{AttachmentCheckId, PasteId, ThumbnailRequest},
     compaction::compaction_refusal_text,
     context::ContextBreakdownRefusal,
@@ -35,8 +36,8 @@ use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
     ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
     CreateSessionRequest, Decision, InsightsQuery, LandingChoice, ListDirectoryRequest,
-    ManualCompactionRefusal, ModelCatalog, MoveOutcome, MoveSessionRequest, Origin,
-    PrepareCheckoutResult, PromptId, QuestionnaireId, QuestionnaireOutcome,
+    ManualCompactionRefusal, ModelCatalog, MoveOutcome, MoveSessionRequest, NewSessionAgent,
+    Origin, PrepareCheckoutResult, PromptId, QuestionnaireId, QuestionnaireOutcome,
     QuestionnaireSubmission, RemoveCheckoutRequest, RemoveCheckoutResult, ResolvedWorkspace,
     SessionError, SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
     SettingMutation, SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
@@ -56,6 +57,10 @@ pub(crate) enum Arrival {
     Submission(SubmissionResult),
     Picker(ListingOrAttach),
     Skills(SkillCatalogResult),
+    NewSessionAgent {
+        request: NewSessionAgentRequest,
+        said: Option<NewSessionAgent>,
+    },
     Workspace(WorkspaceResolutionResult),
     Catalog {
         origin: Origin,
@@ -758,6 +763,22 @@ pub(crate) fn spawn_skill_catalog_operation(
             },
         };
         let _ = arrivals.send(Arrival::Skills(result));
+    })
+}
+
+/// Asks the Server `request` names what it gives a Session naming no Agent.
+pub(crate) fn spawn_new_session_agent_reading(
+    commands: SessionCommands,
+    request: NewSessionAgentRequest,
+    arrivals: Arrivals,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let said = commands
+            .health()
+            .await
+            .ok()
+            .map(|health| health.new_session_agent());
+        let _ = arrivals.send(Arrival::NewSessionAgent { request, said });
     })
 }
 

@@ -388,7 +388,10 @@ fn opening_a_session_before_the_window_knows_where_it_opens_leaves_the_landing_t
 /// A window standing on the Landing of the tests' Repository, on `main`.
 fn on_the_landing() -> (Runtime<Window>, Replies) {
     let root = repository_root();
-    landed_in(fixtures::in_a_repository(&root, &root, "main"))
+    let (mut rt, replies) = landed_in(fixtures::in_a_repository(&root, &root, "main"));
+    // A new Worktree is made for the Agent the Session begins with.
+    rt.update(|window, _| fixtures::gives_a_new_session(window, intent().provider));
+    (rt, replies)
 }
 
 fn typed(rt: &mut Runtime<Window>, said: &str) {

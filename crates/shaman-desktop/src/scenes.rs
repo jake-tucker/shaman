@@ -3994,6 +3994,13 @@ fn attached(window: &mut Window, platform: Platform) {
     window
         .model
         .adopt_landing(shaman_protocol::ResolvedWorkspace::directory(home));
+    // And that nothing was chosen on the Landing before.
+    let _ = window.apply(ClientEvent::Lifecycle {
+        event: Box::new(shaman_client_model::events::ManagedEvent::LandingMemory(
+            Box::default(),
+        )),
+        moment: std::time::Instant::now(),
+    });
 }
 
 /// Attached to its Server, laid out for `platform`, with this machine's Sessions listed and the first open, working in

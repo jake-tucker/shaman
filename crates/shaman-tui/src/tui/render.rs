@@ -11545,10 +11545,19 @@ mod tests {
             TestContribution::landing_footer(Placement::Append, Ok("append one")),
             TestContribution::landing_footer(Placement::Append, Ok("append two")),
         ]);
-        let application = Application {
+        let mut application = Application {
             slots,
             ..Application::default()
         };
+        application.state.apply(ManagedEvent::Connected(Health::new(
+            ServerIdentity {
+                instance_id: uuid::Uuid::nil(),
+                pid: 42_424,
+                protocol_version: 1,
+                build_identity: "shaman@test".to_owned(),
+            },
+            LifecycleState::Ready,
+        )));
 
         let rows = rendered_rows(&application);
         let prepend = rows.iter().position(|row| row.contains("prepend")).unwrap();

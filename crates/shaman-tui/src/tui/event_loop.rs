@@ -564,6 +564,7 @@ impl RunLoop {
             skills: application
                 .skill_catalog_request()
                 .filter(|request| !application.has_skill_catalog_for(request)),
+            new_session_agent: application.state.model.new_session_agent_wanted(),
             thumbnails: application.awaited_thumbnails(),
             // A terminal links a Forge's images rather than drawing them.
             forge_media: Default::default(),
@@ -1604,6 +1605,11 @@ impl RunLoop {
                 let result = result.map(|outcome| *outcome);
                 self.application
                     .handle_event(ApplicationEvent::CheckoutRemoval { request_id, result })?;
+            }
+            RuntimeEvent::NewSessionAgentRead { request, said } => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::NewSessionAgentRead { request, said })?;
             }
             RuntimeEvent::LandingChoiceNotRemembered(error) => {
                 self.needs_redraw = true;

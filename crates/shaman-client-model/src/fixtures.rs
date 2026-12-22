@@ -504,6 +504,36 @@ pub(crate) fn hear_catalog(
     }
 }
 
+/// The model hears that `origin`'s Server offers `selection`'s Model and no
+/// other.
+pub(crate) fn hear_offered(
+    model: &mut crate::client::ClientModel,
+    origin: &shaman_protocol::Origin,
+    selection: &shaman_protocol::AgentSelection,
+) {
+    let provider = selection.provider.as_str();
+    let entry = shaman_protocol::ProviderModelCatalog {
+        models: vec![model_of(provider, selection.model.as_str())],
+        ..listed(provider, provider, None, None)
+    };
+    hear_catalog(model, origin, vec![entry]);
+}
+
+/// The Landing's Server answers what it gives a Session naming no Agent, as the
+/// model wants to know.
+pub(crate) fn answer_new_session_agent(
+    model: &mut crate::client::ClientModel,
+    said: Option<shaman_protocol::NewSessionAgent>,
+) {
+    let request = model
+        .new_session_agent_wanted()
+        .expect("the model wants to know");
+    apply(
+        model,
+        crate::entrance::ClientEvent::NewSessionAgentRead { request, said },
+    );
+}
+
 /// What a Serving Server keeps of the Peer named `peer_name` that spawned a
 /// peer-owned remote Subagent from its Session `parent`.
 pub(crate) fn remote_parent(

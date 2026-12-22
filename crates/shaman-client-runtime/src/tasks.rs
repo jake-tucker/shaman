@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::Result;
 use shaman_client_model::{
+    agent_selection::NewSessionAgentRequest,
     attachments::ThumbnailRequest,
     forge_media::ForgeMediaRequest,
     listing::SessionListRequest,
@@ -30,10 +31,10 @@ use crate::{
     attach::{AttachOperationId, AttachOutcome, SessionAttach},
     spawn::{
         Arrival, Arrivals, SkillCatalogOperation, finish_listing, replace_listing,
-        spawn_model_listing, spawn_origin_catalog_forwarder, spawn_origin_catalog_retry_forwarder,
-        spawn_session_attach, spawn_session_listing, spawn_session_listing_after,
-        spawn_session_subscription, spawn_skill_catalog_operation, spawn_workspace_listing,
-        spawn_workspace_resolution,
+        spawn_model_listing, spawn_new_session_agent_reading, spawn_origin_catalog_forwarder,
+        spawn_origin_catalog_retry_forwarder, spawn_session_attach, spawn_session_listing,
+        spawn_session_listing_after, spawn_session_subscription, spawn_skill_catalog_operation,
+        spawn_workspace_listing, spawn_workspace_resolution,
     },
 };
 
@@ -79,6 +80,7 @@ pub(crate) struct SessionTasks {
     /// opening or retry.
     listing_models: Option<(ModelListRequest, JoinHandle<()>)>,
     listing_skills: Option<((Origin, SkillCatalogRequest), JoinHandle<()>)>,
+    reading_new_session_agent: Option<(NewSessionAgentRequest, JoinHandle<()>)>,
     catalog_sequence: u64,
     catalog_origins: HashMap<Origin, (u64, JoinHandle<()>)>,
     /// The per-tree subscription a Client follows, named by the Session it
@@ -640,6 +642,29 @@ impl SessionTasks {
         self.listing_sessions.insert(key, (request, task));
     }
 
+    pub(crate) fn finish_reading_new_session_agent(&mut self, request: &NewSessionAgentRequest) {
+        finish_listing(&mut self.reading_new_session_agent, request);
+    }
+
+    pub(crate) fn read_new_session_agent_if_needed(
+        &mut self,
+        commands: SessionCommands,
+        request: NewSessionAgentRequest,
+        arrivals: &Arrivals,
+    ) {
+        if self
+            .reading_new_session_agent
+            .as_ref()
+            .is_some_and(|(active, _)| *active == request)
+        {
+            return;
+        }
+        let arrivals = arrivals.clone();
+        replace_listing(&mut self.reading_new_session_agent, request, |request| {
+            spawn_new_session_agent_reading(commands, request, arrivals)
+        });
+    }
+
     pub(crate) fn list_skills_if_needed(
         &mut self,
         commands: SessionCommands,
@@ -708,6 +733,9 @@ impl Drop for SessionTasks {
             task.abort();
         }
         if let Some((_, task)) = self.listing_skills.take() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.reading_new_session_agent.take() {
             task.abort();
         }
         for (_, (_, task)) in self.catalog_origins.drain() {

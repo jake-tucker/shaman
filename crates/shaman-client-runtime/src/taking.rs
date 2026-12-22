@@ -70,6 +70,9 @@ pub fn model_event(event: RuntimeEvent, moment: Instant) -> Result<ClientEvent, 
             prompt_id,
             error,
         },
+        RuntimeEvent::NewSessionAgentRead { request, said } => {
+            ClientEvent::NewSessionAgentRead { request, said }
+        }
         RuntimeEvent::LandingChoiceNotRemembered(error) => {
             ClientEvent::LandingChoiceNotRemembered(error)
         }

@@ -682,6 +682,13 @@ impl<C: Client> Runtime<C> {
                 &self.arrivals,
             );
         }
+        if let Some(request) = &wants.new_session_agent {
+            self.tasks.read_new_session_agent_if_needed(
+                self.commands_for(request.origin().clone()),
+                request.clone(),
+                &self.arrivals,
+            );
+        }
         self.tasks
             .follow_subagent_tree(&self.managed, wants.subagent_tree.clone(), &self.arrivals);
         self.tasks.abort_unawaited_thumbnails(&wants.thumbnails);
@@ -924,6 +931,14 @@ impl<C: Client> Runtime<C> {
                 let origin = self.known_remotes.resolve_origin(&origin);
                 self.judge(Judgment::InView(origin))?;
                 RuntimeEvent::SkillListingFailed { request, error }
+            }
+            Arrival::NewSessionAgent { request, said } => {
+                self.tasks.finish_reading_new_session_agent(&request);
+                let origin = self.known_remotes.resolve_origin(request.origin());
+                RuntimeEvent::NewSessionAgentRead {
+                    request: request.asked_of(origin),
+                    said,
+                }
             }
             Arrival::Workspace(result) => {
                 self.tasks

@@ -3434,6 +3434,8 @@ fn each_provider_row_ends_on_its_condition_in_the_value_column() {
     let left = panel_left(&rows);
     let listed = rows
         .iter()
+        // The status line stands below the panel.
+        .take(rows.len() - 1)
         .map(|row| inside(row, left))
         .filter(|row| row.starts_with("› ") || row.starts_with("  "))
         .filter(|row| !row.trim().is_empty())

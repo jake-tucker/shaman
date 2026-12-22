@@ -416,6 +416,13 @@ impl Landing {
         self.new_worktree.take()
     }
 
+    /// Whether a Session begun here begins in a new Worktree, one still to be
+    /// intended for the issue it begins from included.
+    pub(crate) fn wants_new_worktree(&self) -> bool {
+        self.new_worktree.is_some()
+            || (self.worktree_for_issue && self.workspace.repository.is_some())
+    }
+
     /// The one-Session Approval Posture override chosen on `origin`'s Landing,
     /// or `None` when the next Session follows its Provider's Setting.
     pub fn approval_posture(&self, origin: &Origin) -> Option<ApprovalPosture> {
@@ -852,7 +859,8 @@ impl ClientModel {
 
     /// What a Prompt submitted from the Landing would wait for, as its reader
     /// is told it: a Workspace its Server has yet to resolve, by the name they
-    /// know it by, or one still being found.
+    /// know it by, or one still being found; or its Agent
+    /// ([`Self::why_the_agent_waits`]).
     fn why_the_landing_waits(&self) -> Option<String> {
         if let Some(workspace) = self.resolving_workspace() {
             return Some(still_resolving(
@@ -861,10 +869,13 @@ impl ClientModel {
                     .workspace_name(self.landing_origin(), &workspace.path),
             ));
         }
-        self.landing_is_being_found().then(|| {
-            self.why_it_cannot_be_found()
-                .unwrap_or_else(|| still_resolving(UNKNOWN_WORKSPACE))
-        })
+        if self.landing_is_being_found() {
+            return Some(
+                self.why_it_cannot_be_found()
+                    .unwrap_or_else(|| still_resolving(UNKNOWN_WORKSPACE)),
+            );
+        }
+        self.why_the_agent_waits()
     }
 
     /// Keeps what the composer line says of the Landing's waiting true: gone

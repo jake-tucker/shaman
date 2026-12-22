@@ -1,12 +1,13 @@
 //! Model option resolution and atomic option updates.
 
 use crate::tui_rendering::support::{
-    deliver_settings, left_click_at, model_descriptor, point_at, rendered_application_buffer,
-    rendered_application_rows, rendered_application_rows_at, selected_session_snapshot,
-    text_position, type_terminal_text, workspace_dir,
+    deliver_settings, fixture_instance_id, left_click_at, model_descriptor, point_at, ready_health,
+    rendered_application_buffer, rendered_application_rows, rendered_application_rows_at,
+    selected_session_snapshot, text_position, type_terminal_text, workspace_dir,
 };
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
+    managed_client::ManagedEvent,
     protocol::{
         AgentSelection, LandingChoice, ModelAvailability, ModelCatalog, ModelId, ModelOptionChoice,
         ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
@@ -115,14 +116,8 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
         panic!("landing prompt should create a session");
     };
     assert_eq!(
-        request.agent_selection.map(|begun| begun.options),
-        Some(vec![ModelOptionSelection {
-            id: ModelOptionId::new("reasoning_effort"),
-            value: ModelOptionValue::Select {
-                choice: ModelOptionChoiceId::new("medium"),
-            },
-        }]),
-        "the session begins with the default the landing shows"
+        request.agent_selection, None,
+        "nothing was chosen, so the server begins it with its own default"
     );
 
     let mut unavailable = Application::default();
@@ -221,6 +216,17 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
     assert!(status.contains("/models"));
 
     let mut several = Application::default();
+    several
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
+            ready_health(fixture_instance_id(), 42_424).with_new_session_agent_selection(Some(
+                AgentSelection {
+                    provider: ProviderId::new("copilot"),
+                    model: ModelId::new("default"),
+                    options: Vec::new(),
+                },
+            )),
+        )))
+        .expect("hear which agent the server gives");
     let ApplicationTransition::ListModels(request) = several
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             shaman::tui::SemanticCommandId::ModelOptions,
@@ -264,8 +270,8 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
         .expect("finish resolution among several providers");
     let options = rendered_application_rows(&several).join("\n");
     assert!(
-        options.contains("codex default") && options.contains("Fast"),
-        "the first provider the server lists is the one it begins with: {options}"
+        options.contains("copilot default") && options.contains("Fast"),
+        "the one the server says it gives, whichever it lists first: {options}"
     );
 }
 

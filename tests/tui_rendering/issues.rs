@@ -32,8 +32,8 @@ use shaman_client_model::{
 };
 
 use crate::tui_rendering::support::{
-    WorkspaceDir, buffer_rows, connected_application, fixture_instance_id, invoke, key,
-    left_click_at, ready_health, rendered_application_buffer, rendered_application_rows,
+    WorkspaceDir, begins_with, buffer_rows, connected_application, fixture_instance_id, invoke,
+    key, left_click_at, ready_health, rendered_application_buffer, rendered_application_rows,
     text_position, workspace_dir, workspace_resolution,
 };
 
@@ -1502,20 +1502,14 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
     );
     // Which agent the Remote begins on is the Remote's to say, and the new
     // worktree waits to know whom it is made for.
-    desk.app
-        .handle_event(ApplicationEvent::OriginCatalog {
-            origin: studio,
-            event: ManagedEvent::Connected(
-                ready_health(uuid::Uuid::new_v4(), 7).with_new_session_agent_selection(Some(
-                    AgentSelection {
-                        provider: ProviderId::new("claude"),
-                        model: ModelId::new("opus"),
-                        options: Vec::new(),
-                    },
-                )),
-            ),
-        })
-        .expect("the Remote answers");
+    begins_with(
+        &mut desk.app,
+        AgentSelection {
+            provider: ProviderId::new("claude"),
+            model: ModelId::new("opus"),
+            options: Vec::new(),
+        },
+    );
     assert_shows(
         &desk.frame((200, 40)),
         &["#3 Gears grind [×]", "studio", "New worktree on submit"],

@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::tui_rendering::support::{
     SIZES, add_activity, application_looking_at_studio, approval_activity, assert_says,
-    assert_says_nothing_of, buffer_rows, deliver_remotes, deliver_settings, invoke, key,
-    landing_is_resolved, last_chosen, left_click_at, model_descriptor, named_workspace_path,
+    assert_says_nothing_of, begins_with, buffer_rows, deliver_remotes, deliver_settings, invoke,
+    key, landing_is_resolved, last_chosen, left_click_at, model_descriptor, named_workspace_path,
     navigable_session_snapshot, nothing_is_there, remote_granting, rendered_application_buffer,
     rendered_application_rows_at, said, text_position, type_terminal_text, workspace_listing,
 };
@@ -972,6 +972,14 @@ fn the_landing_says_the_posture_a_limit_leaves_of_the_setting() {
     studio_lists(
         &mut application,
         claude(ClaudePermissionMode::BypassPermissions),
+    );
+    begins_with(
+        &mut application,
+        AgentSelection {
+            provider: ProviderId::new("claude"),
+            model: ModelId::new("test-model"),
+            options: Vec::new(),
+        },
     );
     let landing = said(&application, (140, 40));
     assert!(landing.contains("Accept edits (capped)"), "{landing}");

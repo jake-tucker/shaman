@@ -114,6 +114,8 @@ pub struct ClientModel {
     /// The Landing's Origin, the Server a Session begun from it lives on: the
     /// Client's own, or a Remote it is paired with.
     landing_origin: Origin,
+    /// How often the Landing has come to stand on a machine.
+    landings: u64,
     connection: Connection,
     open: OpenSession,
     /// The Sessions this Client has heard were deleted. A Sidekick whose
@@ -338,6 +340,7 @@ impl ClientModel {
             posture_in_flight: None,
             posture_failed: None,
             landing_origin: Origin::default(),
+            landings: 0,
             connection: Connection::default(),
             open: OpenSession::default(),
             departed: HashSet::new(),
@@ -513,9 +516,12 @@ impl ClientModel {
     }
 
     /// The concrete `ModelDescriptor` for the current Agent Selection (or the
-    /// unique default Model when none is chosen yet), from the catalog cached
-    /// for the Origin the open Session lives on, else the Landing's.
+    /// unique default Model where an open Session names none), from the catalog
+    /// cached for the Origin the open Session lives on, else the Landing's.
     pub fn current_model_descriptor(&self) -> Option<&ModelDescriptor> {
+        if self.open.route().is_none() && self.worktree_provider().is_none() {
+            return None;
+        }
         self.model_picker
             .current_model_descriptor_on(self.open_origin(), self.agent_selection().as_ref())
     }
@@ -533,19 +539,10 @@ impl ClientModel {
     }
 
     /// The Provider whose Approval Posture applies on the Landing: that of
-    /// the Agent a Session begun there begins with, else the unique default
-    /// Model's in the cached catalog. None while it is not known which.
+    /// the Agent a Session begun there begins with. None while it is not known
+    /// which.
     pub fn landing_posture_provider(&self) -> Option<ProviderId> {
-        if !self.landing_agent_is_known() {
-            return None;
-        }
-        self.landing_agent_selection()
-            .map(|selection| selection.provider)
-            .or_else(|| {
-                self.model_picker
-                    .current_model_descriptor_on(&self.landing_origin, None)
-                    .map(|model| model.provider.clone())
-            })
+        self.worktree_provider()
     }
 
     /// The Approval Posture that the Landing's Server's Setting gives for
@@ -913,7 +910,7 @@ impl ClientModel {
                 }
             }
             ManagedEvent::Connected(health) => {
-                self.selections.note_server_health(origin, health);
+                self.note_server_health(origin, health);
                 self.clear_mismatched_landing_posture();
                 if origin == &self.landing_origin {
                     self.workspace_picker

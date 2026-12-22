@@ -363,6 +363,7 @@ fn a_machine_out_of_reach_settles_once_it_answers_whatever_it_said_before() {
 #[test]
 fn nothing_is_begun_until_it_is_found_and_a_choice_meanwhile_wins() {
     let mut model = standing_in(cloned("widget", WIDGET));
+    own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::default()));
     choose_machine(&mut model, studio());
     assert!(model.landing_place().held.is_some());
     let there = cloned("there", WIDGET);

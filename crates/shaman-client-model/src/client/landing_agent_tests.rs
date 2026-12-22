@@ -6,7 +6,8 @@ use shaman_protocol::{
     AgentSelection, ApprovalPosture, ClaudePermissionMode, LandingChoice, LandingMemory,
     ModelAvailability, ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId,
     ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionSelection,
-    ModelOptionValue, Origin, ProviderCatalogStatus, ProviderId, ProviderModelCatalog, SessionId,
+    ModelOptionValue, NewSessionAgent, Origin, PromptDelivery, ProviderCatalogStatus, ProviderId,
+    ProviderModelCatalog, ResolvedWorkspace,
 };
 
 use super::{AgentInView, ClientModel};
@@ -14,8 +15,8 @@ use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::ManagedEvent,
     fixtures::{
-        act, apply, catalog, health, hear_catalog, listed, model, model_of, open_landing, open_on,
-        own_lifecycle, snapshot, studio,
+        act, answer_new_session_agent, apply, hear_catalog, hear_offered, listed, model, model_of,
+        open_landing, open_on, own_lifecycle, paired, root, snapshot, studio, write,
     },
 };
 
@@ -98,6 +99,34 @@ fn remembered(model: &mut ClientModel, chosen: AgentSelection) {
             ..LandingMemory::default()
         })),
     );
+}
+
+const LOADING: &str = "The models are still loading; this waits until their server answers";
+
+/// Submits a Prompt from the Landing, standing in a directory of its own.
+fn send(model: &mut ClientModel) -> ClientTransition {
+    model.adopt_landing(ResolvedWorkspace::directory(root().to_path_buf()));
+    write(model, "mend the gate");
+    let landing = model.landing_place();
+    let delivery = PromptDelivery::Steer;
+    act(model, ReaderAct::Submit { delivery, landing }).transition
+}
+
+/// The Agent Selection a Session begun from the Landing now is asked for with.
+fn created(model: &mut ClientModel) -> Option<AgentSelection> {
+    match send(&mut model.clone()) {
+        ClientTransition::CreateSession { request, .. } => request.agent_selection,
+        other => panic!("expected a session to be asked for, got {other:?}"),
+    }
+}
+
+/// Moves the Landing to studio, whose Server answers.
+fn to_studio(model: &mut ClientModel) {
+    own_lifecycle(
+        model,
+        ManagedEvent::Remotes(vec![paired("studio", "studio-fp")]),
+    );
+    act(model, ReaderAct::MoveLanding(studio()));
 }
 
 #[test]
@@ -187,21 +216,15 @@ fn a_machine_without_the_model_begins_with_its_own_default_and_the_choice_comes_
     hear_catalog(&mut model, &studio(), claude_only());
     act(&mut model, ReaderAct::MoveLanding(studio()));
     assert_eq!(
-        model.landing_agent_selection(),
-        Some(AgentSelection {
-            options: vec![effort("low")],
-            ..selection("claude", "opus")
-        }),
-        "its catalog says its default where its health has not"
+        model.agent_in_view(),
+        AgentInView::NotKnown,
+        "its catalog's default is not claimed for it"
     );
-
-    let mut answered = health(SessionId::new());
-    answered.new_session_agent_selection = Some(selection("claude", "sonnet"));
-    catalog(&mut model, &studio(), ManagedEvent::Connected(answered));
-    assert_eq!(
-        model.landing_agent_selection(),
-        Some(selection("claude", "sonnet"))
-    );
+    let opus = selection("claude", "opus");
+    answer_new_session_agent(&mut model, Some(NewSessionAgent::Agent(opus.clone())));
+    assert_eq!(model.agent_in_view(), AgentInView::Selected(opus));
+    assert_eq!(model.new_session_agent_wanted(), None, "it is asked once");
+    assert_eq!(created(&mut model), None, "that server chooses");
 
     act(&mut model, ReaderAct::MoveLanding(Origin::Local));
     assert_eq!(model.landing_agent_selection(), Some(fast));
@@ -222,10 +245,15 @@ fn a_provider_turned_off_or_listing_no_such_model_does_not_offer_it() {
         let mut providers = claude_only();
         providers.insert(0, theirs);
         hear_catalog(&mut model, &Origin::Local, providers);
-        assert_eq!(
-            model.landing_agent_selection().map(|chosen| chosen.model),
-            Some(ModelId::new("opus"))
+        answer_new_session_agent(
+            &mut model,
+            Some(NewSessionAgent::Agent(selection("claude", "opus"))),
         );
+        assert_eq!(
+            model.landing_agent_selection(),
+            Some(selection("claude", "opus"))
+        );
+        assert_eq!(created(&mut model), None, "that server chooses");
     }
 }
 
@@ -279,6 +307,8 @@ fn nothing_is_said_of_the_agent_until_the_machines_models_are_known() {
     assert_eq!(reading.posture_words, None);
 
     hear_catalog(&mut model, &studio(), Vec::new());
+    assert_eq!(model.agent_in_view(), AgentInView::NotKnown);
+    answer_new_session_agent(&mut model, Some(NewSessionAgent::NoAgent));
     assert_eq!(model.agent_in_view(), AgentInView::Unavailable);
 }
 
@@ -298,6 +328,12 @@ fn a_posture_chosen_for_a_provider_the_machine_turns_out_not_to_host_is_let_go_o
             vec![descriptor("codex", "fast", true, &[])],
         )],
     );
+    assert!(matches!(send(&mut model), ClientTransition::Continue));
+    assert_eq!(model.composer_line(), Some(LOADING));
+    answer_new_session_agent(
+        &mut model,
+        Some(NewSessionAgent::Agent(selection("codex", "fast"))),
+    );
     assert_eq!(model.landing_approval_posture(), None);
 }
 
@@ -316,5 +352,127 @@ fn changing_the_model_of_an_open_session_leaves_the_landings_alone() {
     assert_eq!(
         model.landing_agent_selection(),
         Some(selection("codex", "fast"))
+    );
+}
+
+#[test]
+fn a_machine_offering_the_model_remembered_is_asked_for_it() {
+    let mut model = model();
+    let fast = selection("codex", "fast");
+    choose(&mut model, fast.clone());
+    hear_offered(&mut model, &studio(), &fast);
+    to_studio(&mut model);
+    assert_eq!(model.agent_in_view(), AgentInView::Selected(fast.clone()));
+    assert_eq!(created(&mut model), Some(fast));
+}
+
+#[test]
+fn what_a_server_gives_is_read_as_the_landing_comes_and_as_its_catalog_changes() {
+    let mut model = model();
+    own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::default()));
+    to_studio(&mut model);
+    let request = model.new_session_agent_wanted().expect("as it comes there");
+    assert_eq!(request.origin(), &studio());
+    let opus = selection("claude", "opus");
+    hear_catalog(&mut model, &studio(), claude_only());
+    apply(
+        &mut model,
+        ClientEvent::NewSessionAgentRead {
+            request,
+            said: Some(NewSessionAgent::NoAgent),
+        },
+    );
+    assert_eq!(
+        model.agent_in_view(),
+        AgentInView::NotKnown,
+        "it was asked before the catalog changed"
+    );
+    answer_new_session_agent(&mut model, Some(NewSessionAgent::Agent(opus.clone())));
+    assert_eq!(model.agent_in_view(), AgentInView::Selected(opus.clone()));
+
+    // Turned off: what it said is claimed no longer, and it is asked again.
+    let off = listing("claude", ProviderCatalogStatus::Disabled, Vec::new());
+    hear_catalog(&mut model, &studio(), vec![off]);
+    assert_eq!(model.agent_in_view(), AgentInView::NotKnown);
+    answer_new_session_agent(&mut model, Some(NewSessionAgent::NoAgent));
+    assert_eq!(model.agent_in_view(), AgentInView::Unavailable);
+
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    assert!(model.new_session_agent_wanted().is_some(), "at each coming");
+}
+
+#[test]
+fn a_late_answer_for_a_machine_the_landing_has_left_changes_nothing() {
+    let mut model = model();
+    own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::default()));
+    to_studio(&mut model);
+    let request = model.new_session_agent_wanted().expect("as it comes there");
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
+    let before = model.agent_in_view();
+    let said = Some(NewSessionAgent::Agent(selection("claude", "opus")));
+    apply(
+        &mut model,
+        ClientEvent::NewSessionAgentRead { request, said },
+    );
+    assert_eq!(model.agent_in_view(), before);
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    assert_eq!(model.agent_in_view(), AgentInView::NotKnown);
+}
+
+#[test]
+fn a_server_whose_default_cannot_be_read_has_nothing_claimed_of_it() {
+    let mut model = model();
+    own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::default()));
+    to_studio(&mut model);
+    answer_new_session_agent(&mut model, None);
+    assert_eq!(model.agent_in_view(), AgentInView::NotKnown);
+    assert_eq!(model.worktree_provider(), None);
+    assert_eq!(model.landing_posture_provider(), None);
+    assert_eq!(created(&mut model), None, "a session may still be begun");
+}
+
+#[test]
+fn a_prompt_waits_while_it_is_not_known_whether_the_model_is_offered() {
+    let mut model = model();
+    let fast = selection("codex", "fast");
+    choose(&mut model, fast.clone());
+    to_studio(&mut model);
+    assert!(matches!(send(&mut model), ClientTransition::Continue));
+    assert_eq!(model.composer_line(), Some(LOADING));
+    assert!(model.provisional().is_none());
+
+    let failed = ProviderCatalogStatus::Failed {
+        message: "codex is not signed in".to_owned(),
+    };
+    hear_catalog(
+        &mut model,
+        &studio(),
+        vec![listing("codex", failed, Vec::new())],
+    );
+    assert_eq!(
+        model.composer_line(),
+        Some(
+            "Could not load the models here: codex is not signed in; choose another to start a session"
+        )
+    );
+
+    hear_offered(&mut model, &studio(), &fast);
+    assert_eq!(model.composer_line(), None, "it waits no longer");
+    assert_eq!(created(&mut model), Some(fast));
+}
+
+#[test]
+fn a_catalog_that_cannot_be_read_is_said_rather_than_waited_on() {
+    let mut model = model();
+    choose(&mut model, selection("codex", "fast"));
+    to_studio(&mut model);
+    model
+        .model_picker_mut()
+        .note_unread(studio(), "timed out".to_owned());
+    assert!(matches!(send(&mut model), ClientTransition::Continue));
+    assert_eq!(
+        model.composer_line(),
+        Some("Could not load the models here: timed out; choose another to start a session")
     );
 }

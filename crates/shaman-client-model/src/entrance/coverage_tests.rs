@@ -18,9 +18,9 @@ use crate::{
     draft::DraftKey,
     events::ManagedEvent,
     fixtures::{
-        act, apply, catalog, command, holding, kept_going_by_a_subagent, land, model, moment,
-        open_on, recovering, root, snapshot, start, studio, submit, submit_preparing, turn, update,
-        write,
+        act, apply, catalog, command, hear_offered, holding, kept_going_by_a_subagent, land, model,
+        moment, open_on, recovering, root, snapshot, start, studio, submit, submit_preparing, turn,
+        update, write,
     },
     keys::{ComposerMode, INTERRUPT_CONFIRMATION_TIMEOUT},
     moves::MOVE_PENDING_SAID,
@@ -62,6 +62,7 @@ fn lifecycle_at(model: &mut ClientModel, event: ManagedEvent, moment: Instant) -
 fn a_preparation_answered_with_an_error_refuses_the_claim_and_a_retry_prepares_again_as_its_provider()
  {
     let mut model = model();
+    hear_offered(&mut model, &Origin::Local, &selection("claude"));
     act(
         &mut model,
         ReaderAct::ChooseAgentSelection(selection("claude")),
@@ -1032,6 +1033,7 @@ fn a_replaced_server_lets_go_of_the_selection_asked_and_its_reading_settles_the_
             error: "busy".to_owned(),
         },
     );
+    hear_offered(&mut model, &Origin::Local, &selection("codex"));
     act(
         &mut model,
         ReaderAct::ChooseAgentSelection(selection("codex")),

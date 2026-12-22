@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, Health, NewSessionAgent, Origin, SessionReference,
+    AgentSelection, AgentSelectionOperationId, NewSessionAgent, Origin, SessionReference,
     SessionSnapshot, UpdateAgentSelectionRequest,
 };
 
@@ -47,12 +47,49 @@ struct PendingAgentSelection {
     selection: AgentSelection,
 }
 
+/// Which reading of a Server's a Client wants: one taken since the Landing
+/// came to stand there and since that Server's catalog last changed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ReadingOf {
+    pub(crate) landed: u64,
+    pub(crate) catalog: u64,
+}
+
+/// Asks the Server of the Landing's Origin what a Session begun there with no
+/// Agent Selection would get. Its answer is taken where it is still the one
+/// wanted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewSessionAgentRequest {
+    origin: Origin,
+    of: ReadingOf,
+}
+
+impl NewSessionAgentRequest {
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// The same, of the Remote by the name it goes by now.
+    pub fn asked_of(mut self, origin: Origin) -> Self {
+        self.origin = origin;
+        self
+    }
+}
+
+/// What a Server gives a Session begun with no Agent Selection.
+#[derive(Clone, Debug)]
+struct ServerDefault {
+    /// `None` where it could not be read.
+    said: Option<NewSessionAgent>,
+    of: ReadingOf,
+}
+
 /// The Agent Selections a Client holds.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgentSelections {
-    /// What each Server gives a Session begun with no Agent Selection, as its
-    /// latest `Health` said it (`new_session_agent`).
-    server_defaults: HashMap<Origin, AgentSelection>,
+    /// What each Server gives a Session begun with no Agent Selection, as it
+    /// was last read.
+    server_defaults: HashMap<Origin, ServerDefault>,
     pending: Option<PendingAgentSelection>,
     /// Newest complete Agent Selection awaiting the in-flight request; rapid
     /// cycles coalesce here so transport stays serialized per Session.
@@ -227,23 +264,51 @@ impl AgentSelections {
         }
     }
 
-    /// Takes what `origin`'s Server says, in its `Health`, that a Session
-    /// begun with no Agent Selection would get.
-    pub(crate) fn note_server_health(&mut self, origin: &Origin, health: &Health) {
-        match health.new_session_agent() {
-            NewSessionAgent::Agent(selection) => {
-                self.server_defaults.insert(origin.clone(), selection);
-            }
-            NewSessionAgent::NoAgent => {
-                self.server_defaults.remove(origin);
-            }
-        }
+    /// Takes what `origin`'s Server says a Session begun with no Agent
+    /// Selection would get, or that it could not be read, as the reading `of`.
+    pub(crate) fn note_server_default(
+        &mut self,
+        origin: &Origin,
+        said: Option<NewSessionAgent>,
+        of: ReadingOf,
+    ) {
+        self.server_defaults
+            .insert(origin.clone(), ServerDefault { said, of });
+    }
+
+    /// What to ask `origin`'s Server to have the reading `of`, where it isn't
+    /// held.
+    pub(crate) fn wanted_of(
+        &self,
+        origin: &Origin,
+        of: ReadingOf,
+    ) -> Option<NewSessionAgentRequest> {
+        self.server_defaults
+            .get(origin)
+            .is_none_or(|held| held.of != of)
+            .then(|| NewSessionAgentRequest {
+                origin: origin.clone(),
+                of,
+            })
+    }
+
+    /// Whether `request` asked for the reading `of`.
+    pub(crate) fn answers(request: &NewSessionAgentRequest, of: ReadingOf) -> bool {
+        request.of == of
     }
 
     /// What a Session begun on `origin` with no Agent Selection would get, as
-    /// that Server's latest `Health` said it.
-    pub(crate) fn server_default(&self, origin: &Origin) -> Option<&AgentSelection> {
-        self.server_defaults.get(origin)
+    /// its Server last said it. One said before the reading `of` stands until
+    /// that comes, but for there being none, which may only have been so then.
+    pub(crate) fn server_default(
+        &self,
+        origin: &Origin,
+        of: ReadingOf,
+    ) -> Option<&NewSessionAgent> {
+        let held = self.server_defaults.get(origin)?;
+        held.said
+            .as_ref()
+            .filter(|said| held.of == of || **said != NewSessionAgent::NoAgent)
     }
 
     pub(crate) fn forget_origin(&mut self, origin: &Origin) {

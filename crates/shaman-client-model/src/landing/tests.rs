@@ -13,7 +13,8 @@ use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::ManagedEvent,
     fixtures::{
-        act, apply, intent, model, on_branch, own_lifecycle, paired, root, studio, submit, write,
+        act, apply, hear_offered, intent, model, on_branch, own_lifecycle, paired, root, studio,
+        submit, write,
     },
     issues::StartFromIssue,
 };
@@ -81,7 +82,7 @@ fn preparing() -> (
     PreparationAttempt,
     shaman_protocol::PromptId,
 ) {
-    let mut model = model();
+    let mut model = with_an_agent();
     model.adopt_landing(in_a_repository(root(), root(), "main"));
     let intent = intent();
     model.landing_mut().set_new_worktree(Some(intent.clone()));
@@ -390,6 +391,7 @@ fn a_choice_of_machine_keeps_the_words_and_drops_what_was_the_other_machines() {
 #[test]
 fn a_prompt_waits_where_a_remote_has_yet_to_say_where_it_would_begin() {
     let mut model = model();
+    own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::default()));
     hear(&mut model, &[("studio", RemoteStatus::Available)]);
     act(&mut model, ReaderAct::MoveLanding(studio()));
     write(&mut model, "mend the gate");
@@ -528,15 +530,15 @@ fn with_an_agent() -> ClientModel {
     model
 }
 
+/// The reader chooses `codex`'s one Model, which this machine offers.
 fn choose_an_agent(model: &mut ClientModel) {
-    act(
-        model,
-        ReaderAct::ChooseAgentSelection(shaman_protocol::AgentSelection {
-            provider: shaman_protocol::ProviderId::new("codex"),
-            model: shaman_protocol::ModelId::new("gpt"),
-            options: Vec::new(),
-        }),
-    );
+    let chosen = shaman_protocol::AgentSelection {
+        provider: shaman_protocol::ProviderId::new("codex"),
+        model: shaman_protocol::ModelId::new("gpt"),
+        options: Vec::new(),
+    };
+    hear_offered(model, &Origin::Local, &chosen);
+    act(model, ReaderAct::ChooseAgentSelection(chosen));
 }
 
 /// `name`'s Repository beside the fixtures' own.

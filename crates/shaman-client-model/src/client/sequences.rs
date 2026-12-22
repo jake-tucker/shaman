@@ -130,6 +130,7 @@ impl ClientModel {
             LeftBehind::default()
         };
         self.landing.stand_on(&origin, way);
+        self.landings += 1;
         self.follow_landing_to(origin);
         // What was opened to choose where it stands lists the Server it left.
         let chose_there = |purpose: Option<&DestinationPurpose>| {

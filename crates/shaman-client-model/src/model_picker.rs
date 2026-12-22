@@ -495,9 +495,11 @@ pub struct ModelPicker {
     request_sequence: u64,
     active_request: Option<ModelListRequest>,
     cached_providers: HashMap<Origin, Vec<ProviderModels>>,
-    /// What each cached catalog gives a Session that names no Agent Selection,
-    /// read in the order its Server gave its Providers.
-    default_selections: HashMap<Origin, AgentSelection>,
+    /// How many catalogs each Server's has replaced.
+    catalog_revisions: HashMap<Origin, u64>,
+    /// Why the catalog of each Server could not be read, where it was asked for
+    /// and has not been heard since.
+    unread: HashMap<Origin, String>,
     catalog_revision: u64,
     providers: Vec<ProviderModels>,
     provider_scope: Option<ProviderId>,
@@ -612,7 +614,8 @@ impl ModelPicker {
             active.rename_origins(renames);
         }
         renames.rekey_origin_map(&mut self.cached_providers);
-        renames.rekey_origin_map(&mut self.default_selections);
+        renames.rekey_origin_map(&mut self.catalog_revisions);
+        renames.rekey_origin_map(&mut self.unread);
         for presentation in &mut self.selection_presentations {
             renames.apply_origin(&mut presentation.origin);
         }
@@ -641,29 +644,33 @@ impl ModelPicker {
 
     pub fn forget_origin(&mut self, origin: &Origin) {
         self.cached_providers.remove(origin);
-        self.default_selections.remove(origin);
+        self.unread.remove(origin);
         self.selection_presentations
             .retain(|presentation| &presentation.origin != origin);
     }
 
-    /// Reads `catalog` for what `origin`'s Server gives a Session that names no
-    /// Agent Selection, while its Providers are still in that Server's order.
-    fn note_default_selection(&mut self, origin: &Origin, catalog: &ModelCatalog) {
-        let default = catalog
-            .providers
-            .iter()
-            .filter(|provider| !is_unavailable(&provider.status) && !is_disabled(&provider.status))
-            .find_map(|provider| provider.models.iter().find(|model| model.is_default))
-            .map(ModelDescriptor::default_agent_selection);
-        match default {
-            Some(selection) => self.default_selections.insert(origin.clone(), selection),
-            None => self.default_selections.remove(origin),
-        };
+    /// Another catalog of `origin`'s Server is held.
+    fn note_read(&mut self, origin: &Origin) {
+        *self.catalog_revisions.entry(origin.clone()).or_default() += 1;
+        self.unread.remove(origin);
+    }
+
+    /// The catalog of `origin`'s Server could not be read, for `error`.
+    pub fn note_unread(&mut self, origin: Origin, error: String) {
+        self.unread.insert(origin, error);
+    }
+
+    /// Which of `origin`'s catalogs is held.
+    pub(crate) fn catalog_revision_of(&self, origin: &Origin) -> u64 {
+        self.catalog_revisions
+            .get(origin)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Takes in a catalog pushed unasked by `origin`'s Server.
     pub fn adopt_catalog(&mut self, origin: Origin, catalog: ModelCatalog) {
-        self.note_default_selection(&origin, &catalog);
+        self.note_read(&origin);
         let providers = normalize_catalog(catalog.providers);
         let sync_open = self.open && origin == *self.active_origin();
         if sync_open {
@@ -836,7 +843,7 @@ impl ModelPicker {
         if self.active_request.as_ref() != Some(request) {
             return;
         }
-        self.note_default_selection(request.origin(), &catalog);
+        self.note_read(request.origin());
         let providers = normalize_catalog(catalog.providers);
         self.cached_providers
             .insert(request.origin().clone(), providers.clone());
@@ -894,6 +901,7 @@ impl ModelPicker {
             self.focus(None, true);
         }
         self.active_request = None;
+        self.note_unread(request.origin().clone(), error.to_owned());
     }
 
     /// Sets the search query and focuses the first visible selectable row.
@@ -1713,7 +1721,7 @@ impl ModelPicker {
             .iter()
             .find(|model| model.id == selection.model)
             .map_or(ModelOffer::NotOffered, |model| {
-                ModelOffer::Offered(AgentSelection {
+                let held = AgentSelection {
                     options: selection
                         .options
                         .iter()
@@ -1726,15 +1734,26 @@ impl ModelPicker {
                         .cloned()
                         .collect(),
                     ..selection.clone()
-                })
+                };
+                ModelOffer::Offered(held)
             })
     }
 
-    /// The Agent Selection `origin`'s Server gives a Session that names none,
-    /// as its catalog says it: the default Model of the first Provider that
-    /// can work.
-    pub(crate) fn default_selection_on(&self, origin: &Origin) -> Option<AgentSelection> {
-        self.default_selections.get(origin).cloned()
+    /// Why it is not known whether `origin`'s Server offers `selection`, where
+    /// that is a failure to read its Models.
+    pub(crate) fn why_models_unread(
+        &self,
+        origin: &Origin,
+        selection: &AgentSelection,
+    ) -> Option<&str> {
+        match self.status_for(origin, &selection.provider) {
+            Some(
+                ProviderCatalogStatus::Failed { message }
+                | ProviderCatalogStatus::Stale { message },
+            ) => Some(message),
+            Some(_) => None,
+            None => self.unread.get(origin).map(String::as_str),
+        }
     }
 
     /// The concrete `ModelDescriptor` on `origin` for `current` (or that
@@ -3063,6 +3082,7 @@ fn still_to_be_listed(status: &ProviderCatalogStatus) -> bool {
         status,
         ProviderCatalogStatus::Refreshing
             | ProviderCatalogStatus::Stale { .. }
+            | ProviderCatalogStatus::Failed { .. }
             | ProviderCatalogStatus::Unknown
     )
 }

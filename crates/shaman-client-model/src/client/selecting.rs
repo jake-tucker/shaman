@@ -1,21 +1,34 @@
 //! The Agent Selection, as the model sequences it over what the Client holds.
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, LandingChoice, Origin, ProviderCapabilities,
-    ProviderId,
+    AgentSelection, AgentSelectionOperationId, Health, LandingChoice, NewSessionAgent, Origin,
+    ProviderCapabilities, ProviderId,
 };
 
 use super::ClientModel;
 use crate::{
-    agent_selection::{SelectionAsk, SelectionTaken},
+    agent_selection::{
+        AgentSelections, NewSessionAgentRequest, ReadingOf, SelectionAsk, SelectionTaken,
+    },
     model_picker::ModelOffer,
 };
+
+/// What a reader is told of a new Worktree the Landing's Server names no Agent
+/// for.
+const NO_AGENT_FOR_WORKTREE: &str =
+    "The server names no agent to prepare a new worktree for; choose one to go on";
+
+/// What a reader is told of an Approval Posture chosen for a Session the
+/// Landing's Server names no Agent for.
+const NO_AGENT_FOR_POSTURE: &str =
+    "The server names no agent to take the approval posture chosen; choose one to go on";
 
 /// What may be said of the Agent the composer in view writes to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgentInView {
-    /// Nothing yet: a Session on its way has not said which it runs on, or the
-    /// Landing's Server has not said which Models it offers.
+    /// Nothing: a Session on its way has not said which it runs on, or the
+    /// Landing's Server has not said, or could not be read for, which Models it
+    /// offers or what it gives a Session naming none.
     NotKnown,
     /// There is none to work with.
     Unavailable,
@@ -38,48 +51,176 @@ impl ClientModel {
 
     /// What may be said of the Agent the composer in view writes to.
     pub fn agent_in_view(&self) -> AgentInView {
-        let on_the_landing = self.open.reference().zip(self.open.snapshot()).is_none();
-        if self.open.is_loading() || (on_the_landing && !self.landing_agent_is_known()) {
+        if self.open.is_loading() {
             return AgentInView::NotKnown;
+        }
+        if self.open.reference().zip(self.open.snapshot()).is_none() {
+            return self.landing_agent();
         }
         self.agent_selection()
             .map_or(AgentInView::Unavailable, AgentInView::Selected)
     }
 
-    /// The Agent Selection a Session begun on the Landing begins from: the one
-    /// remembered, wherever it was chosen, held to the Model Options the
-    /// Landing's Server offers on that Model; or, where that Server does not
-    /// offer the Model or nothing is remembered, that Server's own default.
-    /// What is remembered stands either way, for a machine that offers it.
-    pub fn landing_agent_selection(&self) -> Option<AgentSelection> {
+    /// What the Landing's Server makes of the Agent Selection remembered,
+    /// wherever it was chosen. `None` where nothing is.
+    fn remembered_offer(&self) -> Option<ModelOffer> {
         let origin = &self.landing_origin;
-        if let Some(remembered) = self.remembered.agent_selection() {
-            match self.model_picker.offer_on(origin, remembered) {
-                ModelOffer::NotKnown => return Some(remembered.clone()),
-                ModelOffer::Offered(selection) => return Some(selection),
-                ModelOffer::NotOffered => {}
-            }
+        match self.remembered.agent_selection() {
+            Some(remembered) => Some(self.model_picker.offer_on(origin, remembered)),
+            // This machine's Server begins with what is remembered by itself.
+            None if self.knows_what_was_chosen() || *origin == Origin::Local => None,
+            None => Some(ModelOffer::NotKnown),
         }
+    }
+
+    /// The Agent a Session begun on the Landing begins with: the one
+    /// remembered, held to what the Landing's Server takes of it; or, where
+    /// that Server does not offer its Model or nothing is remembered, what that
+    /// Server says it gives a Session naming none. What is remembered stands
+    /// either way, for a machine that offers it.
+    fn landing_agent(&self) -> AgentInView {
+        match self.remembered_offer() {
+            Some(ModelOffer::NotKnown) => return AgentInView::NotKnown,
+            Some(ModelOffer::Offered(selection)) => return AgentInView::Selected(selection),
+            Some(ModelOffer::NotOffered) | None => {}
+        }
+        let origin = &self.landing_origin;
+        match self
+            .selections
+            .server_default(origin, self.landing_reading())
+        {
+            None => AgentInView::NotKnown,
+            Some(NewSessionAgent::NoAgent) => AgentInView::Unavailable,
+            // It said so before its catalog lost it.
+            Some(NewSessionAgent::Agent(selection))
+                if self.model_picker.offer_on(origin, selection) == ModelOffer::NotOffered =>
+            {
+                AgentInView::NotKnown
+            }
+            Some(NewSessionAgent::Agent(selection)) => AgentInView::Selected(selection.clone()),
+        }
+    }
+
+    /// The Agent Selection the Landing works with: that of
+    /// [`Self::agent_in_view`] there, or the one remembered while it is not
+    /// known whether its Server offers it.
+    pub fn landing_agent_selection(&self) -> Option<AgentSelection> {
+        match self.landing_agent() {
+            AgentInView::Selected(selection) => Some(selection),
+            AgentInView::NotKnown if self.remembered_offer() == Some(ModelOffer::NotKnown) => {
+                self.remembered.agent_selection().cloned()
+            }
+            AgentInView::NotKnown | AgentInView::Unavailable => None,
+        }
+    }
+
+    /// The Agent Selection a Session begun on the Landing is asked for with:
+    /// the one remembered, where the Landing's Server offers it, and otherwise
+    /// none, which leaves that Server to choose. One asked for again while its
+    /// Models are not known names what is remembered, never another in silence.
+    pub(super) fn agent_to_ask_for(&self) -> Option<AgentSelection> {
+        match self.remembered_offer()? {
+            ModelOffer::Offered(selection) => Some(selection),
+            ModelOffer::NotOffered => None,
+            ModelOffer::NotKnown => self.remembered.agent_selection().cloned(),
+        }
+    }
+
+    /// What a Prompt submitted from the Landing waits for before its Agent is
+    /// known, as its reader is told it: whether the Landing's Server offers
+    /// the Model remembered, or the Agent that a new Worktree is to be made for
+    /// or that the Approval Posture chosen is to be one of.
+    pub(crate) fn why_the_agent_waits(&self) -> Option<String> {
+        const LOADING: &str = "The models are still loading; this waits until their server answers";
+        let origin = &self.landing_origin;
+        if self.remembered_offer() == Some(ModelOffer::NotKnown) {
+            let unread = self
+                .remembered
+                .agent_selection()
+                .and_then(|remembered| self.model_picker.why_models_unread(origin, remembered));
+            return Some(unread.map_or_else(
+                || LOADING.to_owned(),
+                |error| {
+                    format!(
+                        "Could not load the models here: {error}; choose another to start a session"
+                    )
+                },
+            ));
+        }
+        let unnamed = if self.landing.wants_new_worktree() {
+            NO_AGENT_FOR_WORKTREE
+        } else if self.landing_approval_posture().is_some() {
+            NO_AGENT_FOR_POSTURE
+        } else {
+            return None;
+        };
+        if self.worktree_provider().is_some() {
+            return None;
+        }
+        let wait = if self.new_session_agent_wanted().is_some() {
+            LOADING
+        } else {
+            unnamed
+        };
+        Some(wait.to_owned())
+    }
+
+    /// The reading of the Landing's Server's `Health` that says what it gives a
+    /// Session naming no Agent now.
+    fn landing_reading(&self) -> ReadingOf {
+        ReadingOf {
+            landed: self.landings,
+            catalog: self.model_picker.catalog_revision_of(&self.landing_origin),
+        }
+    }
+
+    /// What to ask the Landing's Server for what it gives a Session naming no
+    /// Agent, for a Client to keep in flight: as the Landing comes to stand
+    /// there, and again as its catalog changes, which is where a change of its
+    /// Provider Settings shows.
+    pub fn new_session_agent_wanted(&self) -> Option<NewSessionAgentRequest> {
+        self.landing_server_answers()
+            .then(|| {
+                self.selections
+                    .wanted_of(&self.landing_origin, self.landing_reading())
+            })
+            .flatten()
+    }
+
+    /// Takes the answer to `request`, `None` where it could not be read. One
+    /// for a machine the Landing has left, or asked before its catalog
+    /// changed, says nothing.
+    pub(crate) fn take_new_session_agent(
+        &mut self,
+        request: &NewSessionAgentRequest,
+        said: Option<NewSessionAgent>,
+    ) {
+        let of = self.landing_reading();
+        if *request.origin() == self.landing_origin && AgentSelections::answers(request, of) {
+            self.selections
+                .note_server_default(&self.landing_origin, said, of);
+            self.clear_mismatched_landing_posture();
+        }
+    }
+
+    /// Takes what `origin`'s Server says in the `Health` it connected with.
+    pub(crate) fn note_server_health(&mut self, origin: &Origin, health: &Health) {
+        let of = ReadingOf {
+            landed: self.landings,
+            catalog: self.model_picker.catalog_revision_of(origin),
+        };
         self.selections
-            .server_default(origin)
-            .cloned()
-            .or_else(|| self.model_picker.default_selection_on(origin))
+            .note_server_default(origin, Some(health.new_session_agent()), of);
     }
 
-    /// Whether the Landing's Server has said enough of its Models to say what
-    /// a Session begun there begins with.
-    pub(super) fn landing_agent_is_known(&self) -> bool {
-        self.remembered.agent_selection().is_none_or(|remembered| {
-            self.model_picker.offer_on(&self.landing_origin, remembered) != ModelOffer::NotKnown
-        })
-    }
-
-    /// The Provider a new Worktree on the Landing is prepared for: that of
-    /// the Agent a Session begun there begins with. `None` where no Agent is
-    /// available on that Server.
+    /// The Provider a Session begun on the Landing begins with, which a new
+    /// Worktree there is prepared for. `None` where that is not known, or no
+    /// Agent is available on that Server.
     pub fn worktree_provider(&self) -> Option<ProviderId> {
-        self.landing_agent_selection()
-            .map(|selection| selection.provider)
+        match self.landing_agent() {
+            AgentInView::Selected(selection) => Some(selection.provider),
+            AgentInView::NotKnown | AgentInView::Unavailable => None,
+        }
     }
 
     /// The open Session's Provider, as its Server runs it, beside the Origin

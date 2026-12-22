@@ -25,6 +25,7 @@ use crossterm::event::{
 use ratatui::{Frame, layout::Position, style::Style};
 
 use shaman_client_model::{
+    agent_selection::NewSessionAgentRequest,
     client::{AvailabilityContext, ClientModel, CommandAvailability, operates_sessions},
     connection::Lifecycle,
     draft::LeftBehind,
@@ -4163,6 +4164,10 @@ pub enum ApplicationEvent {
         error: String,
     },
     LandingChoiceNotRemembered(String),
+    NewSessionAgentRead {
+        request: NewSessionAgentRequest,
+        said: Option<crate::protocol::NewSessionAgent>,
+    },
     AgentSelectionUpdated {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
@@ -7293,6 +7298,9 @@ impl Application {
                 self.state.load_skill_catalog(request, catalog);
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::NewSessionAgentRead { request, said } => {
+                self.apply_to_model(ClientEvent::NewSessionAgentRead { request, said })
+            }
             ApplicationEvent::LandingChoiceNotRemembered(error) => {
                 self.apply_to_model(ClientEvent::LandingChoiceNotRemembered(error))
             }
@@ -9204,7 +9212,7 @@ impl Application {
         }
         match choice {
             WorktreeChoice::New => {
-                let Some(selection) = self.state.model.landing_agent_selection() else {
+                let Some(provider) = self.state.model.worktree_provider() else {
                     self.state
                         .model
                         .worktree_picker_mut()
@@ -9220,7 +9228,7 @@ impl Application {
                             path: landing.source_directory(),
                         },
                         prompt: Default::default(),
-                        provider: selection.provider.clone(),
+                        provider,
                     };
                     self.state
                         .model
@@ -11179,6 +11187,12 @@ impl Application {
         // too, wherever the Landing stands.
         if accepted && request.origin() == &Origin::Local {
             self.state.onboarding.fail_listing(&error);
+        }
+        if accepted {
+            self.state
+                .model
+                .model_picker_mut()
+                .note_unread(request.origin().clone(), error.clone());
         }
         self.state.model_picker.fail(request, error);
         if accepted {

@@ -7,13 +7,13 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyModifiers};
 use shaman::{
     protocol::{
-        LandingChoice, LandingMachine, LandingWorkspace, Origin, PROTOCOL_FLOOR, RemoteStatus,
-        Workspace,
+        AgentSelection, LandingChoice, LandingMachine, LandingWorkspace, ModelId, Origin,
+        PROTOCOL_FLOOR, RemoteStatus, Workspace,
     },
     server::{PairingProtocol, ServerTimings},
     tui::{Application, HeadlessRun, TerminalFacts},
 };
-use shaman_client_model::client::ClientModel;
+use shaman_client_model::client::{AgentInView, ClientModel};
 
 use crate::{
     support::paired_servers::{PairedServers, REMOTE},
@@ -39,9 +39,14 @@ fn timings() -> ServerTimings {
 
 /// A reader on the Landing of `paired`'s Peer, Onboarding behind them.
 async fn on_the_landing(paired: &PairedServers) -> Reader {
+    on_the_landing_with(paired, opus()).await
+}
+
+/// The same, `chosen` the Agent they last chose.
+async fn on_the_landing_with(paired: &PairedServers, chosen: AgentSelection) -> Reader {
     let client = paired.peer.client().await;
     client
-        .remember_landing_choice(&LandingChoice::AgentSelection(opus()))
+        .remember_landing_choice(&LandingChoice::AgentSelection(chosen))
         .await
         .expect("choose the agent");
     // Where the remote comes to be begun on.
@@ -188,6 +193,33 @@ async fn a_remote_too_old_is_asked_again_as_it_is_chosen_and_begun_on_once_updat
         .await;
     reader.press(KeyCode::Enter, KeyModifiers::NONE);
     comes_to(&mut reader, "the landing stands there", stands_there).await;
+    drop(reader);
+    paired.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_without_the_model_last_chosen_shows_what_it_says_it_gives_itself() {
+    let paired = PairedServers::start("tui-landing-agent", timings()).await;
+    let theirs = AgentSelection {
+        model: ModelId::new("haiku"),
+        ..opus()
+    };
+    let there = paired.serving.client().await;
+    there
+        .remember_landing_choice(&LandingChoice::AgentSelection(theirs.clone()))
+        .await
+        .expect("choose the agent there");
+    let retired = AgentSelection {
+        model: ModelId::new("retired"),
+        ..opus()
+    };
+    let mut reader = on_the_landing_with(&paired, retired).await;
+    list_the_machines(&mut reader).await;
+    reader.press(KeyCode::Enter, KeyModifiers::NONE);
+    comes_to(&mut reader, "the remote says what it gives", |model| {
+        on_the_remote(model) && model.agent_in_view() == AgentInView::Selected(theirs.clone())
+    })
+    .await;
     drop(reader);
     paired.shutdown().await;
 }

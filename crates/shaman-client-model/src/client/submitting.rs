@@ -423,7 +423,7 @@ impl ClientModel {
                 linked_pull_requests: self.claimed_pull_requests(),
                 session_id: self.claimed_session_id(),
                 preparation_id: Some(prepared.id),
-                agent_selection: self.landing_agent_selection(),
+                agent_selection: self.agent_to_ask_for(),
                 execution_directory: prepared.destination,
                 prompt,
                 approval_posture: self.creation_approval_posture(),
@@ -443,8 +443,8 @@ impl ClientModel {
                 skill_invocations: prompt.skill_invocations.clone(),
                 attachments: prompt.attachments.clone(),
             };
-            if let Some(selection) = self.landing_agent_selection() {
-                request.provider = selection.provider.clone();
+            if let Some(provider) = self.worktree_provider() {
+                request.provider = provider;
             }
             // The Session begun in the Worktree is the claim's, by its identity.
             request.intended_session = self.claimed_session_id();
@@ -469,7 +469,7 @@ impl ClientModel {
             linked_pull_requests: self.claimed_pull_requests(),
             session_id: self.claimed_session_id(),
             preparation_id: None,
-            agent_selection: self.landing_agent_selection(),
+            agent_selection: self.agent_to_ask_for(),
             execution_directory: ExecutionDirectory { path },
             prompt,
             approval_posture: self.creation_approval_posture(),
@@ -564,7 +564,7 @@ impl ClientModel {
             linked_pull_requests: self.claimed_pull_requests(),
             session_id: self.claimed_session_id(),
             preparation_id: Some(id),
-            agent_selection: self.landing_agent_selection(),
+            agent_selection: self.agent_to_ask_for(),
             execution_directory: destination,
             prompt,
             approval_posture: self.creation_approval_posture(),

@@ -50,7 +50,7 @@
 //! says what to ask of a Server next.
 
 pub mod access;
-mod agent_selection;
+pub mod agent_selection;
 pub mod announcements;
 pub mod another_release;
 pub mod approval;

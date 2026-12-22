@@ -50,13 +50,14 @@ use std::{path::PathBuf, time::Instant};
 use shaman_protocol::{
     ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
     CompactSessionRequest, CreateSessionRequest, Decision, FileChangeDiffs, LandingChoice,
-    MoveDestination, MoveOutcome, MoveSessionRequest, Origin, PrepareCheckoutRequest,
-    PromptDelivery, PromptId, QuestionnaireId, QuestionnaireSubmission, SessionErrorCode,
-    SessionListItem, SessionReference, SessionSnapshot, SettingsDiagnostic, TurnId,
-    UpdateAgentSelectionRequest,
+    MoveDestination, MoveOutcome, MoveSessionRequest, NewSessionAgent, Origin,
+    PrepareCheckoutRequest, PromptDelivery, PromptId, QuestionnaireId, QuestionnaireSubmission,
+    SessionErrorCode, SessionListItem, SessionReference, SessionSnapshot, SettingsDiagnostic,
+    TurnId, UpdateAgentSelectionRequest,
 };
 
 use crate::{
+    agent_selection::NewSessionAgentRequest,
     agent_selection::SelectionAsk,
     announcements::Announcement,
     client::{AvailabilityContext, ClientModel, CommandAvailability},
@@ -206,6 +207,12 @@ pub enum ClientEvent {
     /// The Client's own Server could not remember what was chosen on the
     /// Landing, and why.
     LandingChoiceNotRemembered(String),
+    /// What the Landing's Server gives a Session naming no Agent, as it
+    /// answered `request`, or `None` where it could not be read.
+    NewSessionAgentRead {
+        request: NewSessionAgentRequest,
+        said: Option<NewSessionAgent>,
+    },
     /// A Session's Server took the Agent Selection `operation_id` asked for.
     AgentSelectionUpdated {
         operation_id: AgentSelectionOperationId,
@@ -1099,6 +1106,10 @@ impl ClientModel {
                 code,
                 error,
             } => self.take_creation_failure(attempt, prompt_id, code, error),
+            ClientEvent::NewSessionAgentRead { request, said } => {
+                self.take_new_session_agent(&request, said);
+                Applied::default()
+            }
             ClientEvent::LandingChoiceNotRemembered(error) => {
                 self.landing_choice_not_remembered(&error);
                 Applied::default()
