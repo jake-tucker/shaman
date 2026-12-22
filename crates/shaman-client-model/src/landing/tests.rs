@@ -200,9 +200,9 @@ fn each_outlook_keeps_where_its_landing_last_stood() {
         (Workspace::directory(far.clone()), Some(far.clone())),
     );
     assert_eq!(model.landing().execution_directory(), Some(far.as_path()));
-    act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
     model.landing_mut().turn_to(
-        &Outlook::Local,
+        &Origin::Local,
         (Workspace::directory(PathBuf::from(".")), None),
     );
     assert_eq!(model.landing().execution_directory(), Some(root()));
@@ -322,7 +322,7 @@ fn taking_a_created_session_clears_a_spent_worktree_intent() {
     let (mut detached, intent, attempt, prompt_id) = preparing();
     let _ = detached.take_checkout_prepared(attempt, prompt_id, made(&intent, &worktree_of_root()));
     let elsewhere =
-        shaman_protocol::SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new());
+        shaman_protocol::SessionReference::new(Origin::Local, shaman_protocol::SessionId::new());
     act(
         &mut detached,
         ReaderAct::OpenSession(elsewhere, crate::fixtures::moment()),
@@ -339,7 +339,7 @@ fn taking_a_created_session_clears_a_spent_worktree_intent() {
 /// The start of a Session from issue `12` of `acme/widgets`, titled `title`.
 fn start_from_issue(title: &str) -> StartFromIssue {
     StartFromIssue {
-        origin: Outlook::Local,
+        origin: Origin::Local,
         link: IssueLinkRequest {
             issue: shaman_protocol::IssueRef {
                 tracker: shaman_protocol::IssueTrackerKind::GitHub,

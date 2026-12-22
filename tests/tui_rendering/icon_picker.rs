@@ -13,8 +13,8 @@ use crossterm::event::{
 use shaman::{
     managed_client::SessionEvent,
     protocol::{
-        AppearanceSettings, EffectiveSettings, Outlook, SessionId, SessionListItem,
-        SidebarSettings, SidebarVisibility, Workspace, WorkspaceId,
+        AppearanceSettings, EffectiveSettings, Origin, SessionId, SessionListItem, SidebarSettings,
+        SidebarVisibility, Workspace, WorkspaceId,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId,
@@ -518,7 +518,7 @@ fn keyboard_choice_over_a_selector_entry_emits_set_workspace_icon_and_closes() {
     else {
         panic!("Enter chooses the focused glyph, got {transition:?}");
     };
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(chosen, workspace_id);
     assert_eq!(icon, "dev-rust");
     assert!(
@@ -554,7 +554,7 @@ fn pointer_choice_over_a_selector_entry_does_the_same() {
     else {
         panic!("a press on a cell chooses it, got {transition:?}");
     };
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(chosen, workspace_id);
     assert_eq!(icon, "dev-rust");
     assert!(!picker_is_drawn(&application));
@@ -669,7 +669,7 @@ fn keyboard_choice_over_a_workspace_picker_row_emits_set_workspace_icon_and_clos
     else {
         panic!("Enter chooses the focused glyph, got {transition:?}");
     };
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(chosen, workspace_id);
     assert_eq!(icon, "dev-rust");
     assert!(
@@ -705,7 +705,7 @@ fn pointer_choice_over_a_workspace_picker_row_does_the_same() {
     else {
         panic!("a press on a cell chooses it, got {transition:?}");
     };
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(chosen, workspace_id);
     assert_eq!(icon, "dev-rust");
     assert!(!picker_is_drawn(&application));

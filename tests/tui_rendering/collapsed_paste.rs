@@ -5,7 +5,7 @@
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use shaman::{
     protocol::{
-        CompactSessionRequest, EffectiveSettings, Outlook, SessionId, SessionReference,
+        CompactSessionRequest, EffectiveSettings, Origin, SessionId, SessionReference,
         SessionTimestamp, SkillDescriptor, SkillId,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
@@ -324,7 +324,7 @@ fn a_command_the_reader_wrote_takes_a_paste_after_it_in_full() {
     assert_eq!(
         command(&mut application, CommandId::SubmitSteer),
         ApplicationTransition::CompactSession {
-            session: SessionReference::new(Outlook::Local, session_id),
+            session: SessionReference::new(Origin::Local, session_id),
             request: CompactSessionRequest {
                 instructions: Some("keep\nthe\nnotes".to_owned()),
             },

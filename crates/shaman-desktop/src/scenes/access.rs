@@ -3,7 +3,7 @@
 
 use shaman_client_model::entrance::ClientEvent;
 use shaman_protocol::{
-    ApprovalPosture, ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode, Outlook,
+    ApprovalPosture, ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode, Origin,
     PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, SessionApprovalPosture,
     SessionErrorCode, SessionSnapshot, SessionTimestamp,
 };
@@ -335,8 +335,8 @@ pub(super) fn pose_peer_network_read_review(window: &mut Window) {
 }
 
 /// The Remote every scene below is turned toward or lists.
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 /// Attached, paired with "studio", which grants this side `grant`, and turned toward it.
@@ -443,7 +443,7 @@ pub(super) fn pose_paused(window: &mut Window) {
         remotes(PeerGrantPreset::Full.grant()),
         vec![
             (
-                Outlook::Local,
+                Origin::Local,
                 vec![fixtures::listed_at(&here, TITLES[1], now)],
             ),
             (studio(), vec![fixtures::listed_at(&there, TITLES[0], now)]),

@@ -20,7 +20,7 @@ use shaman::{
         CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision, CheckoutSummary,
         ChildDirectory, DirectoryListing, DirectorySourceControl, EffectiveSettings,
         ExecutionDirectory, ExecutionDirectoryStatus, ListDirectoryRequest, ModelId,
-        MoveDestination, MoveLocation, MoveOutcome, MoveSessionRequest, Outlook, PendingMove,
+        MoveDestination, MoveLocation, MoveOutcome, MoveSessionRequest, Origin, PendingMove,
         PromptDelivery, PromptOrder, PromptStatus, ProviderId, Repository, RepositoryId,
         RepositoryLocation, ResolvedWorkspace, SessionChange, SessionId, SessionListItem,
         SessionReference, SessionRevision, SessionSnapshot, SessionStatus, SessionSummary,
@@ -75,7 +75,7 @@ fn press_enter(application: &mut Application) -> ApplicationTransition {
 /// The Move the open Session `session_id` asks of its Server for `path`.
 fn move_to(session_id: SessionId, path: &str) -> ApplicationTransition {
     ApplicationTransition::MoveSession {
-        session: SessionReference::new(Outlook::Local, session_id),
+        session: SessionReference::new(Origin::Local, session_id),
         request: MoveSessionRequest {
             destination: MoveDestination::Directory {
                 path: PathBuf::from(path),
@@ -195,7 +195,7 @@ fn a_refused_move_says_why_and_leaves_the_session_where_it_was() {
 
         application
             .handle_event(ApplicationEvent::SessionMoveFailed {
-                session: SessionReference::new(Outlook::Local, session_id),
+                session: SessionReference::new(Origin::Local, session_id),
                 error: refusal.to_owned(),
             })
             .expect("hear the move refused");
@@ -246,7 +246,7 @@ fn a_move_reads_as_moving_until_the_server_answers() {
     };
     application
         .handle_event(ApplicationEvent::SessionMoved {
-            session: SessionReference::new(Outlook::Local, session_id),
+            session: SessionReference::new(Origin::Local, session_id),
             outcome: MoveOutcome::Moved {
                 session: *summary,
                 not_run: Vec::new(),
@@ -464,7 +464,7 @@ fn the_answer_to_a_move_waits_on_the_sessions_stream() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::SessionMoved {
-                session: SessionReference::new(Outlook::Local, session_id),
+                session: SessionReference::new(Origin::Local, session_id),
                 outcome: MoveOutcome::Moved {
                     session: *summary,
                     not_run: Vec::new()
@@ -1702,7 +1702,7 @@ fn a_pending_move_is_acknowledged_saying_when_it_applies() {
 
     application
         .handle_event(ApplicationEvent::SessionMoved {
-            session: SessionReference::new(Outlook::Local, session_id),
+            session: SessionReference::new(Origin::Local, session_id),
             outcome: MoveOutcome::Pending {
                 session: summary_bound_for(
                     session_id,
@@ -1785,7 +1785,7 @@ fn the_answer_that_a_move_is_pending_says_nothing_once_it_has_settled() {
     });
     application
         .handle_event(ApplicationEvent::SessionMoved {
-            session: SessionReference::new(Outlook::Local, session_id),
+            session: SessionReference::new(Origin::Local, session_id),
             outcome: MoveOutcome::Pending {
                 session: answered,
                 not_run: Vec::new(),
@@ -1807,7 +1807,7 @@ fn the_answer_to_a_move_is_said_only_of_the_session_it_was_asked_of() {
 
     application
         .handle_event(ApplicationEvent::SessionMoved {
-            session: SessionReference::new(Outlook::Local, SessionId::new()),
+            session: SessionReference::new(Origin::Local, SessionId::new()),
             outcome: MoveOutcome::Pending {
                 session: summary_bound_for(
                     session_id,
@@ -1829,7 +1829,7 @@ fn a_move_to_where_the_session_works_says_so_and_a_cancelled_one_says_it_is_canc
     let directories = directories();
     let mut application = connected_application(&directories.alpha);
     let (session_id, _) = enter_session(&mut application, &directories.alpha);
-    let session = SessionReference::new(Outlook::Local, session_id);
+    let session = SessionReference::new(Origin::Local, session_id);
     let summary = summary_bound_for(session_id, "The work", &directories.alpha, None);
 
     application
@@ -2199,7 +2199,7 @@ impl MoveFixture {
         (
             application,
             session_id,
-            SessionReference::new(Outlook::Local, session_id),
+            SessionReference::new(Origin::Local, session_id),
         )
     }
 }
@@ -2312,7 +2312,7 @@ fn another_workspace(path: &Path) -> Workspace {
 /// `workspaces`, leaving the reader on the Workspace Picker.
 fn open_workspace_picker(
     application: &mut Application,
-    outlook: &Outlook,
+    outlook: &Origin,
     workspaces: Vec<Workspace>,
 ) {
     walk_to(application, "Another workspace…");
@@ -2406,7 +2406,7 @@ fn bare_slash_move_opens_the_picker_on_the_sessions_own_repository() {
 
     let (outlook, _, _, request) = workspace_resolution(&reading)
         .unwrap_or_else(|| panic!("the picker reads the repository, not {reading:?}"));
-    assert_eq!(outlook, Outlook::Local);
+    assert_eq!(outlook, Origin::Local);
     assert_eq!(
         request.workspace_id,
         Some(fixture.context.workspace.id.clone())
@@ -2659,12 +2659,12 @@ fn another_workspace_lands_where_the_workspace_picker_would_land_a_new_session()
     );
     let (session_id, snapshot) = enter_session(&mut application, &fixture.linked);
     stand_session_in(&mut application, snapshot, &fixture.at(&fixture.linked));
-    let session = SessionReference::new(Outlook::Local, session_id);
+    let session = SessionReference::new(Origin::Local, session_id);
 
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![another_workspace(&ledger)],
     );
     assert!(screen(&application).contains(" Workspaces "));
@@ -2708,7 +2708,7 @@ fn escape_steps_back_through_the_workspace_chain() {
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![another_workspace(&ledger)],
     );
     type_terminal_text(&mut application, "ledger");
@@ -2769,7 +2769,7 @@ fn a_workspace_its_server_refuses_is_said_in_the_picker_and_moves_nothing() {
         open_move_picker(&mut application, fixture.at(&fixture.linked));
         open_workspace_picker(
             &mut application,
-            &Outlook::Local,
+            &Origin::Local,
             vec![another_workspace(&ledger)],
         );
         type_terminal_text(&mut application, "ledger");
@@ -2799,7 +2799,7 @@ fn a_bare_repository_asks_which_worktree_and_concludes_in_a_move() {
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![bare.workspace.clone()],
     );
     type_terminal_text(&mut application, "bare");
@@ -2858,7 +2858,7 @@ fn a_bare_repositorys_new_worktree_row_asks_for_a_worktree_of_that_repository() 
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![bare.workspace.clone()],
     );
     type_terminal_text(&mut application, "bare");
@@ -2892,7 +2892,7 @@ fn browse_opens_the_directory_browser_where_the_session_stands_and_concludes_in_
     else {
         panic!("the row lists the session's directory, not {listing:?}");
     };
-    assert_eq!(*outlook, Outlook::Local);
+    assert_eq!(*outlook, Origin::Local);
     assert_eq!(
         *request,
         ListDirectoryRequest {
@@ -2977,7 +2977,7 @@ fn browsing_to_a_bare_repository_asks_which_worktree_and_concludes_in_a_move() {
 
     let (outlook, _, _, request) = workspace_resolution(&resolution)
         .unwrap_or_else(|| panic!("the repository is read first, not {resolution:?}"));
-    assert_eq!(outlook, Outlook::Local);
+    assert_eq!(outlook, Origin::Local);
     assert_eq!(request.path, fixture.nested.join("vault.git"));
     assert_eq!(request.base.as_ref(), Some(&fixture.nested));
     assert_eq!(request.workspace_id, None);
@@ -3031,7 +3031,7 @@ fn a_bare_repository_browsed_to_from_the_workspace_picker_steps_back_through_eac
     open_move_picker(&mut application, fixture.at(&fixture.nested));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![another_workspace(&named_workspace_path("ledger"))],
     );
     let listing = invoke(&mut application, SemanticCommandId::WorkspaceBrowse);
@@ -3095,7 +3095,7 @@ fn browse_from_the_workspace_picker_concludes_in_a_move_and_steps_back_through_b
     open_move_picker(&mut application, fixture.at(&fixture.nested));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![another_workspace(&named_workspace_path("ledger"))],
     );
 
@@ -3118,7 +3118,7 @@ fn browse_from_the_workspace_picker_concludes_in_a_move_and_steps_back_through_b
 
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![another_workspace(&named_workspace_path("ledger"))],
     );
     let ApplicationTransition::ListDirectory {
@@ -3144,7 +3144,7 @@ fn browse_from_the_workspace_picker_concludes_in_a_move_and_steps_back_through_b
 #[test]
 fn a_remote_sessions_picker_reads_that_remote_and_its_move_goes_there() {
     let fixture = MoveFixture::new();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let mut application = application_looking_at_studio();
     let (session_id, snapshot, _) = enter_active_session(&mut application, &fixture.linked);
     stand_session_in(&mut application, snapshot, &fixture.at(&fixture.linked));
@@ -3218,7 +3218,7 @@ fn a_working_session_is_moved_from_the_picker_and_told_it_is_pending() {
     let mut application = connected_application(&named_workspace_path("elsewhere"));
     let (session_id, snapshot, _) = enter_active_session(&mut application, &fixture.linked);
     stand_session_in(&mut application, snapshot, &fixture.at(&fixture.linked));
-    let session = SessionReference::new(Outlook::Local, session_id);
+    let session = SessionReference::new(Origin::Local, session_id);
 
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     walk_to(&mut application, "main · ");
@@ -3279,7 +3279,7 @@ fn leaving_the_session_lets_go_of_the_chain() {
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![another_workspace(&ledger)],
     );
     type_terminal_text(&mut application, "ledger");
@@ -3376,7 +3376,7 @@ fn a_choice_waits_for_the_fresh_rows_of_a_session_that_moved_under_the_picker() 
     let mut application = connected_application(&named_workspace_path("elsewhere"));
     let (session_id, snapshot) = enter_session(&mut application, &fixture.linked);
     let snapshot = stand_session_in(&mut application, snapshot, &fixture.at(&fixture.linked));
-    let session = SessionReference::new(Outlook::Local, session_id);
+    let session = SessionReference::new(Origin::Local, session_id);
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     walk_to(&mut application, "* linked");
 
@@ -3465,7 +3465,7 @@ fn a_session_that_moves_beneath_a_question_leaves_the_question_standing() {
     open_move_picker(&mut application, fixture.at(&fixture.linked));
     open_workspace_picker(
         &mut application,
-        &Outlook::Local,
+        &Origin::Local,
         vec![bare.workspace.clone()],
     );
     type_terminal_text(&mut application, "bare");
@@ -3529,7 +3529,7 @@ fn a_refusal_of_a_session_since_left_says_nothing_beneath_another() {
 
     application
         .handle_event(refused(Some(SessionReference::new(
-            Outlook::Local,
+            Origin::Local,
             SessionId::new(),
         ))))
         .expect("hear another session's refusal");
@@ -3538,7 +3538,7 @@ fn a_refusal_of_a_session_since_left_says_nothing_beneath_another() {
 
     application
         .handle_event(refused(Some(SessionReference::new(
-            Outlook::Local,
+            Origin::Local,
             session_id,
         ))))
         .expect("hear this session's refusal");

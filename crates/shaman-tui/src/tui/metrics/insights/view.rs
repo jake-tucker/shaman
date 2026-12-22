@@ -40,7 +40,7 @@ use super::{
     compactions, delegation, heatmap, tools, turns, workspaces,
 };
 use crate::{
-    protocol::Outlook,
+    protocol::Origin,
     tui::{slots::truncate_to_width, usage::grouped_count},
 };
 
@@ -59,7 +59,7 @@ const BORDERED: u16 = 4;
 struct Drawing<'a> {
     view: &'a InsightsView,
     kept: &'a KeptReport,
-    origin: &'a Outlook,
+    origin: &'a Origin,
     range: MetricsRange,
     theme: &'a Theme,
 }
@@ -69,7 +69,7 @@ pub(in crate::tui) fn render(
     buffer: &mut Buffer,
     body: Rect,
     view: &InsightsView,
-    origin: &Outlook,
+    origin: &Origin,
     range: MetricsRange,
     theme: &Theme,
 ) {

@@ -14,7 +14,7 @@ use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::icon_picker::IconPickerTarget;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_icons::IconGroup;
-use shaman_protocol::{Outlook, SessionReference, WorkspaceId};
+use shaman_protocol::{Origin, SessionReference, WorkspaceId};
 
 use crate::chords::{ListStep, bare_chord, format_chord, list_step, tooltip_with_chord};
 use crate::composer::bare;
@@ -380,11 +380,7 @@ impl Window {
 
     /// Opens the Icon Picker for a Workspace row from the Workspace Picker's secondary-press menu, stepping the
     /// Workspace Picker aside so closing or choosing returns to it cleanly.
-    pub(crate) fn open_workspace_icon_picker(
-        &mut self,
-        origin: Outlook,
-        workspace_id: WorkspaceId,
-    ) {
+    pub(crate) fn open_workspace_icon_picker(&mut self, origin: Origin, workspace_id: WorkspaceId) {
         if self.refuse_act_on(&origin) {
             return;
         }
@@ -466,7 +462,7 @@ impl Window {
     }
 
     /// Reports a failed Workspace Icon update in the Workspace Picker if open, or on the composer line otherwise.
-    pub(crate) fn land_workspace_icon_failed(&mut self, origin: &Outlook, error: String) {
+    pub(crate) fn land_workspace_icon_failed(&mut self, origin: &Origin, error: String) {
         if *origin == *self.model.outlook() && self.model.workspace_picker().is_open() {
             self.model.workspace_picker_mut().refuse(error);
         } else {

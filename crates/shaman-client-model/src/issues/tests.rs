@@ -8,7 +8,7 @@ use shaman_protocol::{
     IssueReactionKind, IssueReactions, IssueSavedView, IssueSavedViews, IssueScopeEntry,
     IssueScopeRef, IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary,
     IssueTemplate, IssueTemplates, IssueTrackerKind, IssueUrlPattern, IssueUser,
-    IssueViewerPermissions, Outlook, ResolvedIssueUrl, SessionId, SessionIssueLink,
+    IssueViewerPermissions, Origin, ResolvedIssueUrl, SessionId, SessionIssueLink,
     SessionIssueLinks, SessionReference, SessionTimestamp, Workspace,
 };
 
@@ -17,8 +17,8 @@ use crate::forge_guidance::SHOWING_CACHED_DATA;
 
 const NOW: u64 = 1_000_000_000;
 
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 fn scope(scope: &str) -> IssueScopeRef {
@@ -203,14 +203,14 @@ impl Desk {
         self.gather();
     }
 
-    fn listing_ask(&mut self, origin: &Outlook) -> IssuesAsk {
+    fn listing_ask(&mut self, origin: &Origin) -> IssuesAsk {
         self.expect("a listing", |ask| {
             ask.origin == *origin && matches!(ask.request, IssuesRequest::List(_))
         })
     }
 
     /// Answers `origin`'s listing with `entries`.
-    fn lists(&mut self, origin: &Outlook, entries: Vec<IssueSummary>) {
+    fn lists(&mut self, origin: &Origin, entries: Vec<IssueSummary>) {
         let ask = self.listing_ask(origin);
         self.answer(
             &ask,
@@ -223,7 +223,7 @@ impl Desk {
 
     /// Answers `origin`'s Workspaces, each by its name and the repositories
     /// it tracks issues in, the first its primary.
-    fn holds(&mut self, origin: &Outlook, workspaces: &[(&str, &[&str])]) {
+    fn holds(&mut self, origin: &Origin, workspaces: &[(&str, &[&str])]) {
         let held = workspaces
             .iter()
             .map(|(name, _)| workspace(name))
@@ -337,8 +337,8 @@ fn on_an_issue() -> Desk {
 
 fn reading(whole: IssueDetail) -> Desk {
     let mut desk = Desk::arrive(&[]);
-    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
-    desk.lists(&Outlook::Local, vec![whole.summary.clone()]);
+    desk.holds(&Origin::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Origin::Local, vec![whole.summary.clone()]);
     desk.reads(whole);
     desk
 }
@@ -348,7 +348,7 @@ fn everywhere_lists_every_servers_issues_each_once_the_latest_changed_first() {
     let mut desk = Desk::arrive(&["studio", "attic"]);
     assert_eq!(desk.issues.standing(), InboxStanding::Reading);
     desk.lists(
-        &Outlook::Local,
+        &Origin::Local,
         vec![
             IssueSummary {
                 writable: false,
@@ -374,7 +374,7 @@ fn everywhere_lists_every_servers_issues_each_once_the_latest_changed_first() {
             // The Server that may change it is the one it is reached through.
             ("12", studio()),
             ("3", studio()),
-            ("7", Outlook::Local),
+            ("7", Origin::Local),
         ]
     );
     assert!(rows[0].selected, "the first stands selected");
@@ -387,7 +387,7 @@ fn everywhere_lists_every_servers_issues_each_once_the_latest_changed_first() {
 #[test]
 fn an_origin_shows_its_own_issues_without_asking_again_for_what_is_held() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "1", 10)]);
     desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
     desk.issues.cycle_origin();
     assert_eq!(desk.issues.scope().label(), "This machine");
@@ -406,7 +406,7 @@ fn an_origin_shows_its_own_issues_without_asking_again_for_what_is_held() {
 #[test]
 fn a_page_goes_on_from_each_parts_cursor_and_lists_nothing_twice() {
     let mut desk = Desk::arrive(&["studio"]);
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     desk.answer(
         &ask,
         IssuesResponse::List(IssueListing {
@@ -419,7 +419,7 @@ fn a_page_goes_on_from_each_parts_cursor_and_lists_nothing_twice() {
     assert!(desk.issues.offers_more());
     desk.issues.load_more();
     desk.issues.load_more();
-    let more = desk.listing_ask(&Outlook::Local);
+    let more = desk.listing_ask(&Origin::Local);
     let IssuesRequest::List(request) = &more.request else {
         unreachable!()
     };
@@ -439,7 +439,7 @@ fn a_page_goes_on_from_each_parts_cursor_and_lists_nothing_twice() {
     assert_eq!(desk.keys(), ["#5", "#2"], "what is listed stands");
     assert_eq!(desk.issues.banners().len(), 1);
     desk.issues.load_more();
-    let more = desk.listing_ask(&Outlook::Local);
+    let more = desk.listing_ask(&Origin::Local);
     desk.answer(
         &more,
         IssuesResponse::List(IssueListing {
@@ -478,13 +478,13 @@ fn a_settled_cursor_is_dropped_though_another_part_failed() {
             ..IssueListing::default()
         })
     };
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     desk.answer(&ask, listed(&["stale", "down"], &[], false));
     desk.issues.load_more();
-    let more = desk.listing_ask(&Outlook::Local);
+    let more = desk.listing_ask(&Origin::Local);
     desk.answer(&more, listed(&["fresh"], &["stale"], true));
     desk.issues.load_more();
-    let more = desk.listing_ask(&Outlook::Local);
+    let more = desk.listing_ask(&Origin::Local);
     let IssuesRequest::List(request) = &more.request else {
         unreachable!()
     };
@@ -497,7 +497,7 @@ fn a_settled_cursor_is_dropped_though_another_part_failed() {
 #[test]
 fn a_remote_not_signed_in_says_so_above_what_the_rest_list() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "1", 10)]);
     let ask = desk.listing_ask(&studio());
     let error = |scope: &str, kind| IssueListError {
         tracker: IssueTrackerKind::GitHub,
@@ -538,7 +538,7 @@ fn a_remote_not_signed_in_says_so_above_what_the_rest_list() {
 #[test]
 fn nothing_signed_in_stands_in_the_lists_place_with_the_way_to_fix_it() {
     let mut desk = Desk::arrive(&[]);
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     desk.settle(&ask, Err(failure(IssueErrorKind::NotConfigured, "none")));
     assert_eq!(desk.issues.standing(), InboxStanding::Blocked);
     let guidance = &desk.issues.banners()[0].guidance;
@@ -555,7 +555,7 @@ fn nothing_signed_in_stands_in_the_lists_place_with_the_way_to_fix_it() {
 #[test]
 fn a_server_not_answering_is_named_in_its_own_words() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.lists(&Origin::Local, Vec::new());
     let ask = desk.listing_ask(&studio());
     desk.settle(&ask, Err(IssueFailure::new(None, "connection refused")));
     assert_eq!(
@@ -567,8 +567,8 @@ fn a_server_not_answering_is_named_in_its_own_words() {
 #[test]
 fn an_empty_inbox_says_whether_there_is_anything_to_list() {
     let mut desk = Desk::arrive(&[]);
-    desk.holds(&Outlook::Local, &[("notes", &[])]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.holds(&Origin::Local, &[("notes", &[])]);
+    desk.lists(&Origin::Local, Vec::new());
     assert_eq!(
         desk.issues.standing(),
         InboxStanding::Empty(
@@ -576,8 +576,8 @@ fn an_empty_inbox_says_whether_there_is_anything_to_list() {
         )
     );
     let mut desk = Desk::arrive(&[]);
-    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.holds(&Origin::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Origin::Local, Vec::new());
     assert_eq!(
         desk.issues.standing(),
         InboxStanding::Empty("No issues match")
@@ -588,7 +588,7 @@ fn an_empty_inbox_says_whether_there_is_anything_to_list() {
 fn a_rate_limit_counts_down_over_what_was_last_read_and_reads_again_once_over() {
     let mut desk = on_an_issue();
     desk.issues.refresh();
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     assert_eq!(desk.keys(), ["#12"], "what is held shows while it is read");
     desk.answer(
         &ask,
@@ -622,7 +622,7 @@ fn a_rate_limit_counts_down_over_what_was_last_read_and_reads_again_once_over() 
             .is_none()
     );
     desk.issues.tick(SessionTimestamp(NOW + 240_000));
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     // A limit answered as already over is not asked after in a loop.
     desk.settle(&ask, Err(failure(rate_limited(NOW + 240_000), "spent")));
     desk.issues.tick(SessionTimestamp(NOW + 240_001));
@@ -636,10 +636,10 @@ fn a_rate_limit_counts_down_over_what_was_last_read_and_reads_again_once_over() 
 #[test]
 fn a_filter_drops_what_another_found_and_ignores_its_late_answer() {
     let mut desk = Desk::arrive(&[]);
-    let late = desk.listing_ask(&Outlook::Local);
+    let late = desk.listing_ask(&Origin::Local);
     desk.issues
         .apply_view(&ViewId::Preset(Preset::AssignedToMe));
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     let IssuesRequest::List(request) = &ask.request else {
         unreachable!()
     };
@@ -673,7 +673,7 @@ fn what_is_typed_narrows_at_once_and_enter_searches_for_it() {
     menu.title = "The menu wobbles".to_owned();
     let mut gear = summary("acme/widgets", "2", 20);
     gear.labels = vec![label("gears")];
-    desk.lists(&Outlook::Local, vec![menu, gear]);
+    desk.lists(&Origin::Local, vec![menu, gear]);
     desk.issues.begin_search();
     desk.issues.set_text("WOBB".to_owned());
     assert_eq!(desk.keys(), ["#1"]);
@@ -685,7 +685,7 @@ fn what_is_typed_narrows_at_once_and_enter_searches_for_it() {
         "no key pressed spends a search"
     );
     desk.issues.confirm_search();
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     let IssuesRequest::List(request) = &ask.request else {
         unreachable!()
     };
@@ -698,8 +698,8 @@ fn what_is_typed_narrows_at_once_and_enter_searches_for_it() {
 #[test]
 fn an_address_searched_for_opens_its_issue_read_only_where_no_workspace_holds_it() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.holds(&Outlook::Local, &[]);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.holds(&Origin::Local, &[]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "1", 10)]);
     desk.issues.begin_search();
     let url = "https://github.com/other/project/issues/9";
     desk.issues.set_text(url.to_owned());
@@ -707,7 +707,7 @@ fn an_address_searched_for_opens_its_issue_read_only_where_no_workspace_holds_it
     let ask = desk.expect("the address", |ask| {
         ask.request == IssuesRequest::ResolveUrl(url.to_owned())
     });
-    assert_eq!(ask.origin, Outlook::Local);
+    assert_eq!(ask.origin, Origin::Local);
     let outside = scope("other/project").issue("9");
     desk.answer(
         &ask,
@@ -785,7 +785,7 @@ fn the_presets_are_no_servers_and_the_saved_views_this_machines() {
     let ask = desk.expect("the saved views", |ask| {
         ask.request == IssuesRequest::SavedViews
     });
-    assert_eq!(ask.origin, Outlook::Local);
+    assert_eq!(ask.origin, Origin::Local);
     desk.answer(
         &ask,
         IssuesResponse::SavedViews(IssueSavedViews {
@@ -804,7 +804,7 @@ fn the_presets_are_no_servers_and_the_saved_views_this_machines() {
     desk.issues.previous_view();
     assert_eq!(desk.issues.view_label(), ("Old bugs".to_owned(), false));
     // Each Server leaves out its own hidden Workspaces, and no other's.
-    for (origin, hidden) in [(Outlook::Local, "notes"), (studio(), "gears")] {
+    for (origin, hidden) in [(Origin::Local, "notes"), (studio(), "gears")] {
         let ask = desk.listing_ask(&origin);
         let IssuesRequest::List(request) = ask.request else {
             unreachable!()
@@ -947,7 +947,7 @@ fn a_listing_of_views_begun_before_one_was_kept_is_read_again() {
 fn the_filters_are_shown_as_their_sheet_is_left() {
     let mut desk = Desk::arrive(&["studio"]);
     desk.holds(
-        &Outlook::Local,
+        &Origin::Local,
         &[
             ("widgets", &["acme/widgets", "ada/widgets"]),
             ("gears", &["acme/gears"]),
@@ -956,7 +956,7 @@ fn the_filters_are_shown_as_their_sheet_is_left() {
     let mut listed = summary("acme/widgets", "1", 10);
     listed.labels = vec![label("ui"), label("bug")];
     listed.assignees = vec![user("lin")];
-    desk.lists(&Outlook::Local, vec![listed]);
+    desk.lists(&Origin::Local, vec![listed]);
     desk.asked.clear();
     desk.issues.open_filters_sheet();
     assert_eq!(
@@ -1015,7 +1015,7 @@ fn the_filters_are_shown_as_their_sheet_is_left() {
         "nothing is searched for while the filters are still being chosen"
     );
     desk.issues.sheet_back();
-    let ask = desk.listing_ask(&Outlook::Local);
+    let ask = desk.listing_ask(&Origin::Local);
     let IssuesRequest::List(request) = ask.request else {
         unreachable!()
     };
@@ -1043,7 +1043,7 @@ fn the_filters_are_shown_as_their_sheet_is_left() {
 fn passing_over_issues_reads_a_few_and_the_one_stopped_on() {
     let mut desk = Desk::arrive(&[]);
     desk.lists(
-        &Outlook::Local,
+        &Origin::Local,
         (1..=9)
             .rev()
             .map(|key| summary("acme/widgets", &key.to_string(), key))
@@ -1075,7 +1075,7 @@ fn a_read_begun_before_a_change_never_undoes_it() {
     let mut desk = on_an_issue();
     desk.issues.refresh();
     let early_detail = desk.detail_ask("12");
-    let early_listing = desk.listing_ask(&Outlook::Local);
+    let early_listing = desk.listing_ask(&Origin::Local);
     desk.issues.open_state_sheet();
     desk.issues.sheet_move(1);
     desk.issues.sheet_activate();
@@ -1113,7 +1113,7 @@ fn a_read_begun_before_a_change_never_undoes_it() {
     let again = desk.detail_ask("12");
     // Nor does an index yet to catch up put it back.
     desk.issues.refresh();
-    let later = desk.listing_ask(&Outlook::Local);
+    let later = desk.listing_ask(&Origin::Local);
     desk.answer(
         &later,
         IssuesResponse::List(IssueListing {
@@ -1563,7 +1563,7 @@ fn an_issue_says_nothing_that_acts_on_a_terminal() {
 #[test]
 fn an_issue_not_read_says_why_and_is_not_asked_after_in_a_loop() {
     let mut desk = Desk::arrive(&[]);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "12", 500)]);
     let ask = desk.detail_ask("12");
     desk.settle(&ask, Err(failure(rate_limited(NOW + 5_000), "spent")));
     let reading = desk.issues.reading().unwrap();
@@ -1582,14 +1582,14 @@ fn an_issue_not_read_says_why_and_is_not_asked_after_in_a_loop() {
 #[test]
 fn the_sessions_linking_an_issue_are_found_on_every_server() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "12", 500)]);
     let linked_by = |title: &str, at| IssueLinkedSession {
         session_id: SessionId::new(),
         title: title.to_owned(),
         source: IssueLinkSource::Created,
         linked_at: SessionTimestamp(at),
     };
-    for (origin, title) in [(Outlook::Local, "Here"), (studio(), "There")] {
+    for (origin, title) in [(Origin::Local, "Here"), (studio(), "There")] {
         let ask = desk.expect("the linked sessions", |ask| {
             ask.origin == origin && matches!(ask.request, IssuesRequest::LinkedSessions(_))
         });
@@ -1609,7 +1609,7 @@ fn the_sessions_linking_an_issue_are_found_on_every_server() {
             .iter()
             .map(|linked| (linked.title.as_str(), linked.session.origin.clone()))
             .collect::<Vec<_>>(),
-        [("Here", Outlook::Local), ("There", studio())]
+        [("Here", Origin::Local), ("There", studio())]
     );
     assert_eq!(
         desk.issues
@@ -1730,7 +1730,7 @@ fn an_issue_is_linked_to_a_top_level_session_of_any_server() {
     assert!(rows[0].linked && !rows[0].changing);
     assert_eq!(
         desk.issues.linked_sessions()[0].session,
-        SessionReference::new(Outlook::Local, session)
+        SessionReference::new(Origin::Local, session)
     );
 }
 
@@ -1764,8 +1764,8 @@ fn templates() -> IssueTemplates {
 #[test]
 fn an_issue_is_filed_from_a_template_and_linked_to_the_session_behind() {
     let mut desk = Desk::arrive(&[]);
-    desk.lists(&Outlook::Local, Vec::new());
-    let active = SessionReference::new(Outlook::Local, SessionId::new());
+    desk.lists(&Origin::Local, Vec::new());
+    let active = SessionReference::new(Origin::Local, SessionId::new());
     // Opened before the repositories are known, it waits for them.
     desk.issues.open_create(Some(ActiveSession {
         session: active.clone(),
@@ -1773,7 +1773,7 @@ fn an_issue_is_filed_from_a_template_and_linked_to_the_session_behind() {
     }));
     assert!(desk.issues.template_rows().is_empty());
     desk.holds(
-        &Outlook::Local,
+        &Origin::Local,
         &[("widgets", &["fork/widgets", "acme/widgets"])],
     );
     let asked = |ask: &IssuesAsk| matches!(ask.request, IssuesRequest::Templates(_));
@@ -1854,7 +1854,7 @@ fn an_issue_is_filed_from_a_template_and_linked_to_the_session_behind() {
     assert_eq!(desk.keys(), ["#13"]);
     // An index yet to learn of it leaves it listed.
     desk.issues.refresh();
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.lists(&Origin::Local, Vec::new());
     assert_eq!(desk.keys(), ["#13"]);
 }
 
@@ -1863,7 +1863,7 @@ fn an_issue_filed_elsewhere_is_linked_to_no_session_here() {
     let mut desk = Desk::arrive(&["studio"]);
     desk.holds(&studio(), &[("gears", &["acme/gears"])]);
     desk.issues.open_create(Some(ActiveSession {
-        session: SessionReference::new(Outlook::Local, SessionId::new()),
+        session: SessionReference::new(Origin::Local, SessionId::new()),
         title: "Menus".to_owned(),
     }));
     let ask = desk.expect("its templates", |ask| {
@@ -1910,8 +1910,8 @@ fn an_issue_filed_elsewhere_is_linked_to_no_session_here() {
 fn a_session_begins_in_the_workspace_the_issue_plainly_belongs_to() {
     let started = |workspaces: &[(&str, &[&str])]| {
         let mut desk = Desk::arrive(&[]);
-        desk.holds(&Outlook::Local, workspaces);
-        desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+        desk.holds(&Origin::Local, workspaces);
+        desk.lists(&Origin::Local, vec![summary("acme/widgets", "12", 500)]);
         match desk.issues.start_session() {
             IssuesOutcome::StartSession(start) => *start,
             other => panic!("{other:?} begins no session"),
@@ -1919,7 +1919,7 @@ fn a_session_begins_in_the_workspace_the_issue_plainly_belongs_to() {
     };
     let only = started(&[("widgets", &["acme/widgets"]), ("gears", &["acme/gears"])]);
     assert_eq!(only.workspace, Some(workspace("widgets")));
-    assert_eq!(only.origin, Outlook::Local);
+    assert_eq!(only.origin, Origin::Local);
     assert_eq!(only.link.display_key.as_deref(), Some("#12"));
     assert_eq!(only.link.title.as_deref(), Some("Issue 12"));
     // A fork's clone has it as a second repository; the clone it is primary
@@ -1940,7 +1940,7 @@ fn a_session_begins_in_the_workspace_the_issue_plainly_belongs_to() {
 #[test]
 fn a_remote_no_longer_paired_takes_its_issues_along() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "1", 10)]);
     desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
     assert_eq!(desk.issues.selected().unwrap().origin, studio());
     let late = desk.detail_ask("2");
@@ -1951,13 +1951,13 @@ fn a_remote_no_longer_paired_takes_its_issues_along() {
         IssuesResponse::Detail(Box::new(detail(summary("acme/gears", "2", 20)))),
     );
     assert_eq!(desk.keys(), ["#1"]);
-    desk.listing_ask(&Outlook::Remote("attic".to_owned()));
+    desk.listing_ask(&Origin::Remote("attic".to_owned()));
 }
 
 #[test]
 fn a_sheet_open_on_a_remote_no_longer_paired_closes_and_says_so() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.lists(&Origin::Local, Vec::new());
     desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
     desk.reads(detail(summary("acme/gears", "2", 20)));
     desk.issues.open_comment_sheet();
@@ -2000,7 +2000,7 @@ fn an_address_resolved_late_moves_no_one_who_turned_elsewhere() {
     for (to, turn) in turns {
         let mut desk = Desk::arrive(&[]);
         desk.lists(
-            &Outlook::Local,
+            &Origin::Local,
             vec![
                 summary("acme/widgets", "2", 20),
                 summary("acme/widgets", "1", 10),
@@ -2032,14 +2032,14 @@ fn an_address_resolved_late_moves_no_one_who_turned_elsewhere() {
 fn a_link_that_failed_is_said_to_its_own_issue_alone() {
     let mut desk = Desk::arrive(&[]);
     desk.lists(
-        &Outlook::Local,
+        &Origin::Local,
         vec![
             summary("acme/widgets", "2", 20),
             summary("acme/widgets", "1", 10),
         ],
     );
     desk.reads(detail(summary("acme/widgets", "2", 20)));
-    let session = SessionReference::new(Outlook::Local, SessionId::new());
+    let session = SessionReference::new(Origin::Local, SessionId::new());
     desk.issues.unlink(&session).unwrap();
     let unlink = desk.expect("the link taken away", |ask| {
         matches!(ask.request, IssuesRequest::Unlink { .. })
@@ -2099,8 +2099,8 @@ fn a_comment_left_as_it_is_sent_comes_back_should_it_fail() {
 #[test]
 fn an_issue_left_as_it_is_filed_comes_back_should_it_fail() {
     let mut desk = Desk::arrive(&[]);
-    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.holds(&Origin::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Origin::Local, Vec::new());
     desk.issues.open_create(None);
     let ask = desk.expect("its templates", |ask| {
         matches!(ask.request, IssuesRequest::Templates(_))
@@ -2148,12 +2148,12 @@ fn mentioning_me(desk: &mut Desk) {
 #[test]
 fn a_remote_too_old_to_know_who_is_mentioned_is_left_out_and_named() {
     let mut desk = Desk::arrive(&["studio"]);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "1", 10)]);
     desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
     mentioning_me(&mut desk);
     let to_studio =
         |ask: &IssuesAsk| ask.origin == studio() && matches!(ask.request, IssuesRequest::List(_));
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "1", 10)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "1", 10)]);
     assert!(
         desk.take(to_studio).is_none(),
         "it is not asked before it is known to understand"
@@ -2171,7 +2171,7 @@ fn a_remote_too_old_to_know_who_is_mentioned_is_left_out_and_named() {
     );
     // Without that filter it lists as it always has.
     desk.issues.apply_view(&ViewId::Preset(Preset::AllOpen));
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.lists(&Origin::Local, Vec::new());
     desk.lists(&studio(), vec![summary("acme/gears", "2", 20)]);
     assert!(desk.issues.banners().is_empty());
     // Read again once updated, it is asked.
@@ -2179,7 +2179,7 @@ fn a_remote_too_old_to_know_who_is_mentioned_is_left_out_and_named() {
     desk.issues.refresh();
     desk.speaks(Some(shaman_protocol::ISSUE_MENTIONS_AND_SORT_SINCE));
     desk.lists(&studio(), vec![summary("acme/gears", "3", 30)]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.lists(&Origin::Local, Vec::new());
     assert_eq!(desk.keys(), ["#3"]);
     // Read afresh, what it listed shows while it is asked what it speaks.
     desk.issues.refresh();
@@ -2243,8 +2243,8 @@ fn a_remote_that_cannot_be_asked_what_it_speaks_answers_for_itself() {
 #[test]
 fn a_workspace_stood_in_before_it_is_listed_is_where_its_issues_begin() {
     let mut desk = Desk::arrive(&[]);
-    desk.issues.stand_in(Outlook::Local, workspace("widgets"));
-    desk.holds(&Outlook::Local, &[]);
+    desk.issues.stand_in(Origin::Local, workspace("widgets"));
+    desk.holds(&Origin::Local, &[]);
     desk.issues.refresh();
     let ask = desk.expect("the scopes", |ask| ask.request == IssuesRequest::Scopes);
     desk.answer(
@@ -2261,7 +2261,7 @@ fn a_workspace_stood_in_before_it_is_listed_is_where_its_issues_begin() {
             url_patterns: Vec::new(),
         }),
     );
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "12", 500)]);
     assert_eq!(desk.issues.rows()[0].place, "widgets");
     let IssuesOutcome::StartSession(start) = desk.issues.start_session() else {
         panic!("a session is begun")
@@ -2309,7 +2309,7 @@ fn a_comment_stands_where_it_was_written_whatever_opens_over_it() {
 fn what_is_written_of_one_issue_is_never_shown_of_another() {
     let mut desk = Desk::arrive(&[]);
     desk.lists(
-        &Outlook::Local,
+        &Origin::Local,
         vec![
             summary("acme/widgets", "12", 500),
             summary("acme/widgets", "11", 400),
@@ -2367,10 +2367,10 @@ fn a_reaction_pressed_is_given_at_once_and_a_second_waits_aloud() {
 fn a_filter_chosen_outright_is_shown_at_once() {
     let mut desk = Desk::arrive(&[]);
     desk.holds(
-        &Outlook::Local,
+        &Origin::Local,
         &[("widgets", &["acme/widgets"]), ("gears", &["acme/gears"])],
     );
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "12", 500)]);
     let hidden = desk.issues.workspace_filters()[1].clone();
     assert_eq!((hidden.label.as_str(), hidden.shown), ("gears", true));
     for choice in [
@@ -2455,7 +2455,7 @@ fn a_saved_view_keeps_the_filters_shown_once_told_to() {
 fn a_repository_is_chosen_to_file_in_outright() {
     let mut desk = Desk::arrive(&[]);
     desk.holds(
-        &Outlook::Local,
+        &Origin::Local,
         &[("widgets", &["acme/widgets"]), ("gears", &["acme/gears"])],
     );
     desk.issues.open_create(None);
@@ -2494,7 +2494,7 @@ fn a_run_that_ended_leaves_nothing_under_way_and_gives_back_what_was_written() {
     desk.asked.clear();
     desk.issues.reread();
     desk.answer(&sent, IssuesResponse::ViewRemoved);
-    desk.lists(&Outlook::Local, vec![summary("acme/widgets", "12", 500)]);
+    desk.lists(&Origin::Local, vec![summary("acme/widgets", "12", 500)]);
     desk.reads(detail(summary("acme/widgets", "12", 500)));
     assert_eq!(comment_written(&desk), "On its way");
     desk.issues.sheet_submit();
@@ -2567,8 +2567,8 @@ fn a_failure_landing_while_the_reader_is_away_is_said_as_they_come_back() {
 #[test]
 fn two_issues_that_could_not_be_filed_are_both_kept() {
     let mut desk = Desk::arrive(&[]);
-    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.holds(&Origin::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Origin::Local, Vec::new());
     let mut filed = Vec::new();
     for title in ["The first", "The second"] {
         desk.issues.open_create(None);
@@ -2620,8 +2620,8 @@ fn a_label_keeps_its_colour_as_a_narrower_search_reads_others() {
         })
     };
     let mut desk = Desk::arrive(&[]);
-    desk.holds(&Outlook::Local, &[("widgets", &["acme/widgets"])]);
-    desk.lists(&Outlook::Local, Vec::new());
+    desk.holds(&Origin::Local, &[("widgets", &["acme/widgets"])]);
+    desk.lists(&Origin::Local, Vec::new());
     desk.issues.open_create(None);
     let ask = desk.expect("its templates", |ask| {
         matches!(ask.request, IssuesRequest::Templates(_))

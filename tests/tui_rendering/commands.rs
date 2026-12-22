@@ -11,7 +11,7 @@ use ratatui::layout::Position;
 use shaman::{
     protocol::{
         AgentSelection, CompactSessionRequest, ModelId, MoveDestination, MoveSessionRequest,
-        Outlook, PromptId, ProviderId, SessionId, SessionReference,
+        Origin, PromptId, ProviderId, SessionId, SessionReference,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, CompletionMode,
@@ -68,7 +68,7 @@ fn slash_settle_sets_the_open_session_aside() {
             .expect("invoke the settle command"),
         ApplicationTransition::SettleSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 session_id,
             ),
             settled: true,
@@ -677,7 +677,7 @@ fn move_and_its_alias_dispatch_one_semantic_move_action() {
         assert_eq!(
             press_enter(&mut application),
             ApplicationTransition::MoveSession {
-                session: SessionReference::new(Outlook::Local, session_id),
+                session: SessionReference::new(Origin::Local, session_id),
                 request: MoveSessionRequest {
                     destination: MoveDestination::Directory {
                         path: "~/elsewhere".into(),
@@ -734,7 +734,7 @@ fn slash_compact_asks_the_open_sessions_provider_to_compact_now() {
     assert_eq!(
         press_enter(&mut application),
         ApplicationTransition::CompactSession {
-            session: SessionReference::new(Outlook::Local, session_id),
+            session: SessionReference::new(Origin::Local, session_id),
             request: CompactSessionRequest { instructions: None },
         },
         "the slash invokes session.compact on the open session, which carries no instructions"
@@ -764,7 +764,7 @@ fn slash_compact_asks_whichever_provider_the_open_session_runs_on() {
         assert_eq!(
             press_enter(&mut application),
             ApplicationTransition::CompactSession {
-                session: SessionReference::new(Outlook::Local, session_id),
+                session: SessionReference::new(Origin::Local, session_id),
                 request: CompactSessionRequest { instructions: None },
             },
             "{provider} compacts on request, so the request is sent"
@@ -783,7 +783,7 @@ fn text_after_slash_compact_is_sent_as_instructions_where_the_provider_takes_the
         assert_eq!(
             press_enter(&mut application),
             ApplicationTransition::CompactSession {
-                session: SessionReference::new(Outlook::Local, session_id),
+                session: SessionReference::new(Origin::Local, session_id),
                 request: CompactSessionRequest {
                     instructions: Some("keep the parser notes".to_owned()),
                 },
@@ -894,7 +894,7 @@ fn slash_compact_is_the_command_however_its_line_is_formatted() {
         assert_eq!(
             press_enter(&mut application),
             ApplicationTransition::CompactSession {
-                session: SessionReference::new(Outlook::Local, session_id),
+                session: SessionReference::new(Origin::Local, session_id),
                 request: CompactSessionRequest { instructions: None },
             },
             "{lines:?} asks for a compaction with nothing but whitespace after the command"
@@ -912,7 +912,7 @@ fn text_after_slash_compact_on_lines_of_its_own_is_instructions() {
     assert_eq!(
         press_enter(&mut application),
         ApplicationTransition::CompactSession {
-            session: SessionReference::new(Outlook::Local, session_id),
+            session: SessionReference::new(Origin::Local, session_id),
             request: CompactSessionRequest {
                 instructions: Some("keep\nthese notes".to_owned()),
             },
@@ -1102,7 +1102,7 @@ fn palette_deletion_confirms_the_open_session_and_escape_keeps_the_draft() {
         if attempt == 2 {
             assert_eq!(
                 key(&mut app, KeyCode::Enter),
-                ApplicationTransition::DeleteSession(SessionReference::new(Outlook::Local, id))
+                ApplicationTransition::DeleteSession(SessionReference::new(Origin::Local, id))
             );
         } else {
             if attempt == 0 {

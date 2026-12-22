@@ -6,8 +6,7 @@ use std::collections::HashMap;
 use crate::{
     protocol::{
         AgentSelection, ModelCatalog, ModelDescriptor, ModelId, ModelOptionKind, ModelOptionRole,
-        ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId, ProviderKind,
-        SettingMutation,
+        ModelOptionValue, Origin, ProviderCatalogStatus, ProviderId, ProviderKind, SettingMutation,
     },
     theme::Theme,
 };
@@ -41,7 +40,7 @@ pub(super) enum ModelPickerPurpose {
 /// is always called what its Provider calls it now.
 #[derive(Clone, Debug)]
 struct SelectionPresentation {
-    outlook: Outlook,
+    outlook: Origin,
     selection: AgentSelection,
     provider_display_name: String,
     model: Option<ModelDescriptor>,
@@ -49,7 +48,7 @@ struct SelectionPresentation {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ModelPicker {
-    outlook: Outlook,
+    outlook: Origin,
     open: bool,
     request_sequence: u64,
     active_request: Option<ModelListRequest>,
@@ -64,13 +63,13 @@ pub(super) struct ModelPicker {
     /// picker asked for or one the server pushed. Kept per Outlook so turning
     /// back to one names its Models again without waiting to hear the catalog
     /// anew.
-    cached_providers: HashMap<Outlook, Vec<ProviderModels>>,
+    cached_providers: HashMap<Origin, Vec<ProviderModels>>,
     /// Moves whenever a catalog in the cache changes, including listings and
     /// readings as well as pushes.
-    catalog_revisions: HashMap<Outlook, u64>,
+    catalog_revisions: HashMap<Origin, u64>,
     /// How many catalogs each Outlook's Server has pushed, which tells a
     /// reading asked of it earlier whether a newer word has landed since.
-    pushes: HashMap<Outlook, u64>,
+    pushes: HashMap<Origin, u64>,
     /// The Models on show, which outlive the overlay so a Provider the picker
     /// last listed goes on being named by it.
     list: AgentSelectionList,
@@ -84,11 +83,11 @@ pub(super) struct ModelPicker {
 /// picker. A name no catalog in hand gives is nothing, for the caller to
 /// stand something in for.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::tui) struct CatalogNames<'a>(&'a HashMap<Outlook, Vec<ProviderModels>>);
+pub(in crate::tui) struct CatalogNames<'a>(&'a HashMap<Origin, Vec<ProviderModels>>);
 
 impl<'a> CatalogNames<'a> {
     /// What `outlook`'s catalog lists for `provider`.
-    fn listed(&self, outlook: &Outlook, provider: &ProviderId) -> Option<&'a ProviderModels> {
+    fn listed(&self, outlook: &Origin, provider: &ProviderId) -> Option<&'a ProviderModels> {
         self.0
             .get(outlook)?
             .iter()
@@ -98,7 +97,7 @@ impl<'a> CatalogNames<'a> {
     /// Which kind of Provider `outlook`'s catalog says `provider` is.
     pub(in crate::tui) fn kind(
         &self,
-        outlook: &Outlook,
+        outlook: &Origin,
         provider: &ProviderId,
     ) -> Option<ProviderKind> {
         self.listed(outlook, provider)?.kind
@@ -107,7 +106,7 @@ impl<'a> CatalogNames<'a> {
     /// What `outlook`'s catalog calls `provider`.
     pub(in crate::tui) fn provider(
         &self,
-        outlook: &Outlook,
+        outlook: &Origin,
         provider: &ProviderId,
     ) -> Option<&'a str> {
         self.listed(outlook, provider)
@@ -120,7 +119,7 @@ impl<'a> CatalogNames<'a> {
     /// the row resolving to it, as Usage Metrics names an Actual Model.
     pub(in crate::tui) fn model(
         &self,
-        outlook: &Outlook,
+        outlook: &Origin,
         provider: Option<&ProviderId>,
         model: &ModelId,
     ) -> Option<&'a str> {
@@ -215,7 +214,7 @@ impl ModelPicker {
         request
     }
 
-    pub(super) fn adopt_outlook(&mut self, outlook: Outlook) {
+    pub(super) fn adopt_outlook(&mut self, outlook: Origin) {
         if self.outlook == outlook {
             return;
         }
@@ -245,7 +244,7 @@ impl ModelPicker {
     }
 
     /// Drops cached catalogs and push markers held for a removed Remote.
-    pub(super) fn forget_origin(&mut self, outlook: &Outlook) {
+    pub(super) fn forget_origin(&mut self, outlook: &Origin) {
         self.cached_providers.remove(outlook);
         self.catalog_revisions.remove(outlook);
         self.pushes.remove(outlook);
@@ -257,7 +256,7 @@ impl ModelPicker {
     }
 
     /// The latest catalog heard for `outlook`, or nothing yet.
-    pub(super) fn catalog_of(&self, outlook: &Outlook) -> &[ProviderModels] {
+    pub(super) fn catalog_of(&self, outlook: &Origin) -> &[ProviderModels] {
         self.cached_providers
             .get(outlook)
             .map_or(&[], Vec::as_slice)
@@ -346,14 +345,14 @@ impl ModelPicker {
         CatalogNames(&self.cached_providers)
     }
 
-    pub(super) fn catalog_revision(&self, outlook: &Outlook) -> u64 {
+    pub(super) fn catalog_revision(&self, outlook: &Origin) -> u64 {
         self.catalog_revisions
             .get(outlook)
             .copied()
             .unwrap_or_default()
     }
 
-    fn replace_catalog(&mut self, outlook: Outlook, providers: Vec<ProviderModels>) {
+    fn replace_catalog(&mut self, outlook: Origin, providers: Vec<ProviderModels>) {
         let revision = self.catalog_revisions.entry(outlook.clone()).or_default();
         *revision = revision.wrapping_add(1);
         self.cached_providers.insert(outlook, providers);
@@ -361,7 +360,7 @@ impl ModelPicker {
 
     /// How the latest catalog heard for `outlook` stands for each Provider,
     /// for a surface reporting Availability outside the picker.
-    pub(super) fn catalog_statuses(&self, outlook: &Outlook) -> CatalogStatuses<'_> {
+    pub(super) fn catalog_statuses(&self, outlook: &Origin) -> CatalogStatuses<'_> {
         CatalogStatuses(self.catalog_of(outlook))
     }
 
@@ -375,7 +374,7 @@ impl ModelPicker {
     /// A Provider's Models as `origin`'s Server last gave them. For the
     /// Outlook the picker looks at, that is [`Self::listed_provider`]'s
     /// answer; any other Origin has only the catalog last heard from it.
-    fn listed_on(&self, origin: &Outlook, provider: &ProviderId) -> Option<&ProviderModels> {
+    fn listed_on(&self, origin: &Origin, provider: &ProviderId) -> Option<&ProviderModels> {
         let cached = || {
             self.catalog_of(origin)
                 .iter()
@@ -424,20 +423,20 @@ impl ModelPicker {
     /// It feeds the cache every summary and Provider name is read from, and
     /// nothing else: the rows of a picker already open keep answering to the
     /// listing it asked for.
-    pub(super) fn adopt_catalog(&mut self, outlook: Outlook, catalog: ModelCatalog) {
+    pub(super) fn adopt_catalog(&mut self, outlook: Origin, catalog: ModelCatalog) {
         *self.pushes.entry(outlook.clone()).or_default() += 1;
         self.replace_catalog(outlook, normalize_catalog(catalog.providers));
     }
 
     /// How many catalogs `outlook`'s Server has pushed so far.
-    pub(super) fn pushes(&self, outlook: &Outlook) -> u64 {
+    pub(super) fn pushes(&self, outlook: &Origin) -> u64 {
         self.pushes.get(outlook).copied().unwrap_or_default()
     }
 
     /// Takes in what a reading of `outlook`'s Server found, asked of it when
     /// it had pushed `pushes` catalogs, into the cache as a push would go —
     /// unless it has pushed one since, which is its newer word.
-    pub(super) fn adopt_reading(&mut self, outlook: Outlook, catalog: ModelCatalog, pushes: u64) {
+    pub(super) fn adopt_reading(&mut self, outlook: Origin, catalog: ModelCatalog, pushes: u64) {
         if self.pushes(&outlook) == pushes {
             self.replace_catalog(outlook, normalize_catalog(catalog.providers));
         }
@@ -496,7 +495,7 @@ impl ModelPicker {
     /// chosen, as `origin`'s catalog names them.
     pub(super) fn selection_readings_on(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         selection: &AgentSelection,
         detailed: bool,
     ) -> Vec<SelectionReading> {
@@ -583,7 +582,7 @@ impl ModelPicker {
     /// Agent can capture metadata learned in the meantime.
     pub(super) fn remember_selection(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         selection: Option<&AgentSelection>,
     ) {
         let Some(selection) = selection else {
@@ -637,7 +636,7 @@ mod tests {
     /// catalog does not list it.
     #[test]
     fn a_paired_remotes_acp_provider_is_named_by_the_plug_from_that_remotes_catalog() {
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let gemini = ProviderId::new("gemini");
         let mut picker = ModelPicker::default();
         picker.adopt_catalog(
@@ -655,10 +654,10 @@ mod tests {
             },
         );
         let names = picker.catalog_names();
-        let glyph = |outlook: &Outlook| {
+        let glyph = |outlook: &Origin| {
             super::super::provider_icons::provider_icon(&gemini, names.kind(outlook, &gemini))
         };
         assert_eq!(glyph(&studio), Some(shaman_icons::ACP_PROVIDER));
-        assert_eq!(glyph(&Outlook::Local), None);
+        assert_eq!(glyph(&Origin::Local), None);
     }
 }

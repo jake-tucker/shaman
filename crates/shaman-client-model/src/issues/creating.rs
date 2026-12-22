@@ -5,7 +5,7 @@
 
 use shaman_protocol::{
     CreateIssueRequest, IssueCandidatesRequest, IssueExternalTemplate, IssueLabel, IssueScopeRef,
-    IssueTemplate, IssueTemplates, IssueTemplatesRequest, Outlook, SessionReference,
+    IssueTemplate, IssueTemplates, IssueTemplatesRequest, Origin, SessionReference,
 };
 
 use super::{
@@ -20,7 +20,7 @@ const BLANK_ISSUE: &str = "Blank issue";
 /// Where an issue may be filed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateTarget {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub scope: IssueScopeRef,
     /// The Workspace it belongs to, by name.
     pub workspace: String,

@@ -15,7 +15,7 @@ use crate::{
         workflows::{Details, Repository, Run, RunFilter, Target, parse_run_url},
     },
     protocol::{
-        ForgeErrorKind, Outlook, ServerWatchSummary, WORKFLOW_READ_PATH, WorkflowRead,
+        ForgeErrorKind, Origin, ServerWatchSummary, WORKFLOW_READ_PATH, WorkflowRead,
         WorkflowReadRequest, WorkflowReading, WorkflowRepository,
     },
     server::WatchRefusal,
@@ -118,12 +118,12 @@ impl BrokerTools {
         };
         let request = WorkflowReadRequest { target, read };
         let reading = match asked.origin()? {
-            Outlook::Remote(remote) => self
+            Origin::Remote(remote) => self
                 .operations
                 .ask_forge_at(&remote, WORKFLOW_READ_PATH, &request)
                 .await
                 .map_err(telling::remote_refusal)?,
-            Outlook::Local => {
+            Origin::Local => {
                 let stand = self.own_stand(asked)?;
                 services
                     .pull_requests

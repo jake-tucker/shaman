@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, DiffNotKept, FileChange, FileChangeDiffSummary,
-    FileChangeDiffs, FileDiff, FileDiffSummary, Outlook, SessionReference, SessionSnapshot, TurnId,
+    FileChangeDiffs, FileDiff, FileDiffSummary, Origin, SessionReference, SessionSnapshot, TurnId,
 };
 
 use crate::transcript::WorkKind;
@@ -309,7 +309,7 @@ impl FileDiffStore {
     }
 
     /// Clears cached diffs if they belong to a removed Remote.
-    pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
+    pub(crate) fn forget_origin(&mut self, origin: &Origin) {
         if self
             .session
             .as_ref()
@@ -524,7 +524,7 @@ impl FileDiffStore {
         &mut self,
         session: &SessionReference,
         snapshot: &SessionSnapshot,
-        origin: &Outlook,
+        origin: &Origin,
         allow_active: impl Fn(ActivityId) -> bool,
     ) -> Vec<FileChangeDiffRequest> {
         if self.session.as_ref() != Some(session) || &session.origin != origin {

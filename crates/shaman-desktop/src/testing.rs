@@ -400,7 +400,7 @@ pub(crate) fn opens_in(rt: &mut Runtime<Window>, resolved: shaman_protocol::Reso
     hand(
         rt,
         shaman_client_runtime::RuntimeEvent::WorkspaceResolved {
-            outlook: shaman_protocol::Outlook::Local,
+            outlook: shaman_protocol::Origin::Local,
             surface: shaman_client_model::workspaces::WorkspaceResolutionSurface::Outlook,
             request_id,
             result: Ok(resolved),

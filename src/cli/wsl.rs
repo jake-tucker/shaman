@@ -30,7 +30,7 @@ use super::{
 use crate::{
     managed_client::{ConnectStage, ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
-        IdentityKeyProblem, Outlook, SessionError, SessionErrorCode, SoftwareFallbackTier,
+        IdentityKeyProblem, Origin, SessionError, SessionErrorCode, SoftwareFallbackTier,
         update::ManualGuidance,
         wsl::{
             WslBrokenReason, WslDistroSnapshot, WslDistroState, WslHostState,
@@ -1167,7 +1167,7 @@ async fn update(
 }
 
 async fn count_busy_remote_sessions(client: &ManagedClient, remote_name: &str) -> usize {
-    let commands = client.session_commands_for(Outlook::Remote(remote_name.to_owned()));
+    let commands = client.session_commands_for(Origin::Remote(remote_name.to_owned()));
     tokio::time::timeout(BUSY_SESSION_PROBE_TIMEOUT, async {
         let sessions = commands.list_sessions(None).await.ok()?;
         Some(interrupted_by_a_restart(&commands, &sessions).await)

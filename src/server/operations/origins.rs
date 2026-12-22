@@ -43,7 +43,7 @@ use super::SessionOperations;
 use crate::{
     pairing::{PairingFailure, Redeemer},
     protocol::{
-        ACT_HEADER, ActId, Author, FOR_AGENT_HEADER, Health, ModelCatalog, Outlook, PeerCapability,
+        ACT_HEADER, ActId, Author, FOR_AGENT_HEADER, Health, ModelCatalog, Origin, PeerCapability,
         PeerRefusal, ReadRequest, Remote, RemoteHostInfo, RemoteStatus, SessionError,
         SessionErrorCode, SessionId, SessionListItem, SessionListing, SessionReadingAnswer,
         SessionReadingQuery, SnapshotWithSummary, Workspace, WorkspaceId, WorkspaceListing,
@@ -877,7 +877,7 @@ fn failed_with(status: StatusCode) -> String {
 /// and every Remote it is paired with.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Origins {
-    One(Outlook),
+    One(Origin),
     Everywhere,
 }
 
@@ -886,7 +886,7 @@ pub(crate) enum Origins {
 pub(crate) struct Gathered<T> {
     /// What each Origin that answered gave: this Server's first, then each
     /// Remote's in the order they were paired.
-    pub(crate) answered: Vec<(Outlook, T)>,
+    pub(crate) answered: Vec<(Origin, T)>,
     /// Every Remote that did not answer, saying why.
     pub(crate) unanswered: Vec<SilentRemote>,
 }
@@ -1311,7 +1311,7 @@ impl SessionOperations {
     /// lives on, if any, this Server's own key, and every Remote this Server
     /// is paired with by name and key — so the reading names each Server the
     /// Session refers to as this Server reaches it.
-    pub(crate) fn read_at(&self, origin: &Outlook) -> ReadAt {
+    pub(crate) fn read_at(&self, origin: &Origin) -> ReadAt {
         ReadAt {
             origin: origin.remote_name().map(str::to_owned),
             own_fingerprint: self.remotes.own_fingerprint(),
@@ -1448,13 +1448,13 @@ impl SessionOperations {
     /// through the Pairing, so only the slice asked for crosses it.
     pub(crate) async fn reading_of(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         session_id: SessionId,
         request: &ReadRequest,
     ) -> Result<SessionReadingAnswer, SessionReadRefusal> {
         match origin {
-            Outlook::Local => self.reading_here(session_id, request).await,
-            Outlook::Remote(name) => self.remote_reading(name, session_id, request).await,
+            Origin::Local => self.reading_here(session_id, request).await,
+            Origin::Remote(name) => self.remote_reading(name, session_id, request).await,
         }
     }
 
@@ -1574,19 +1574,19 @@ impl SessionOperations {
         path: &str,
     ) -> Result<Gathered<T>, OriginRefusal> {
         let remotes = match origins {
-            Origins::One(Outlook::Local) => {
+            Origins::One(Origin::Local) => {
                 return Ok(Gathered {
-                    answered: vec![(Outlook::Local, here.await)],
+                    answered: vec![(Origin::Local, here.await)],
                     unanswered: Vec::new(),
                 });
             }
-            Origins::One(Outlook::Remote(name)) => {
+            Origins::One(Origin::Remote(name)) => {
                 let remote = self.remotes.named(name)?;
                 let read = self.remotes.get(name, path).await;
                 self.remotes.still_paired(&remote)?;
                 return Ok(Gathered {
                     answered: vec![(
-                        Outlook::Remote(name.clone()),
+                        Origin::Remote(name.clone()),
                         read.map_err(|failure| failure.of_listing(name))?,
                     )],
                     unanswered: Vec::new(),
@@ -1603,7 +1603,7 @@ impl SessionOperations {
             )
         );
         let mut gathered = Gathered {
-            answered: vec![(Outlook::Local, local)],
+            answered: vec![(Origin::Local, local)],
             unanswered: Vec::new(),
         };
         // Each Pairing is asked after for every Remote at once, so one that
@@ -1616,7 +1616,7 @@ impl SessionOperations {
                 .still_paired(&remote)
                 .and_then(|()| read.map_err(|failure| failure.of_listing(&remote.name)));
             match read {
-                Ok(read) => gathered.answered.push((Outlook::Remote(remote.name), read)),
+                Ok(read) => gathered.answered.push((Origin::Remote(remote.name), read)),
                 Err(OriginRefusal::Silent(silent)) => gathered.unanswered.push(silent),
                 Err(OriginRefusal::UnknownRemote(_)) => {}
             }

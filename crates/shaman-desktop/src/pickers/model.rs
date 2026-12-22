@@ -1541,7 +1541,7 @@ impl Window {
 
     /// Opens the shared Model Picker stacked above Settings in Setting mode for
     /// an `AgentSelection` Open Setting (such as `derivation.errand`), always
-    /// browsing and refreshing `Outlook::Local` without altering an active
+    /// browsing and refreshing `Origin::Local` without altering an active
     /// Remote Outlook.
     pub(crate) fn open_setting_model_picker(&mut self, current: Option<&AgentSelection>) {
         self.leave_aside();

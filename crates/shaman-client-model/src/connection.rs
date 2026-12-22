@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use shaman_protocol::{
-    InterruptionPhase, Outlook, ServerIdentity, ShutdownReason, UnreachableReason,
+    InterruptionPhase, Origin, ServerIdentity, ShutdownReason, UnreachableReason,
 };
 
 use crate::another_release::AnotherRelease;
@@ -58,17 +58,17 @@ pub struct Connection {
     /// replaced it however this Client came to it.
     replacement_baseline: Option<ServerIdentity>,
     /// What each Origin's connection is presently recovering from, keyed by
-    /// the Origin whose Server stopped answering. `Outlook::Local` is this
+    /// the Origin whose Server stopped answering. `Origin::Local` is this
     /// machine's own Server, whose loss stands the whole frame down (ADR
     /// 0002). A Remote key is the narrower thing the glossary calls
     /// Unreachable — see [`Self::is_unreachable`] — which blocks only what
     /// goes to that Remote and leaves the rest of the Client as live as it
     /// ever was.
-    recovering: HashMap<Outlook, OriginRecovery>,
+    recovering: HashMap<Origin, OriginRecovery>,
     /// Origins whose connection is working while a single visible session
     /// stream stalled and is refreshing from a fresh snapshot (ADR-0123,
     /// ADR-0124: `"Refreshing session"`).
-    session_refreshing: HashSet<Outlook>,
+    session_refreshing: HashSet<Origin>,
     /// Manual stop preserves the last confirmed identity as useful final
     /// context.
     manually_stopped: bool,
@@ -150,14 +150,14 @@ impl Connection {
     /// — is not this to take, and moves nothing: a Remote's loss is its own
     /// reachability, taken by [`Self::take_origin_reachability`], and never
     /// the whole frame's.
-    pub(crate) fn take_lifecycle(&mut self, origin: &Outlook, event: &ManagedEvent) -> Lifecycle {
-        if *origin != Outlook::Local {
+    pub(crate) fn take_lifecycle(&mut self, origin: &Origin, event: &ManagedEvent) -> Lifecycle {
+        if *origin != Origin::Local {
             return Lifecycle::Unmoved;
         }
         match event {
             ManagedEvent::Connecting => {
                 self.identity = None;
-                self.end_recovery(&Outlook::Local);
+                self.end_recovery(&Origin::Local);
                 self.manually_stopped = false;
                 self.fatal_error = None;
                 self.another_release = None;
@@ -173,7 +173,7 @@ impl Connection {
                     .is_some_and(|heard| heard.instance_id != health.instance_id);
                 self.identity = Some(health.identity.clone());
                 self.replacement_baseline = Some(health.identity.clone());
-                self.end_recovery(&Outlook::Local);
+                self.end_recovery(&Origin::Local);
                 self.manually_stopped = false;
                 self.fatal_error = None;
                 self.another_release = None;
@@ -184,25 +184,25 @@ impl Connection {
                 }
             }
             ManagedEvent::Recovering(status) => {
-                self.begin_recovery(Outlook::Local, status.clone());
+                self.begin_recovery(Origin::Local, status.clone());
                 self.manually_stopped = false;
                 self.fatal_error = None;
                 self.another_release = None;
                 Lifecycle::Unmoved
             }
             ManagedEvent::RecoveryAttemptFailed(failure) => {
-                if let Some(held) = self.recovering.get_mut(&Outlook::Local) {
+                if let Some(held) = self.recovering.get_mut(&Origin::Local) {
                     held.last_error = Some(*failure);
                 }
                 Lifecycle::Unmoved
             }
             ManagedEvent::RemoteRecovered => {
-                self.end_recovery(&Outlook::Local);
+                self.end_recovery(&Origin::Local);
                 Lifecycle::Unmoved
             }
             ManagedEvent::ServerShutdown(shutdown) => {
                 if shutdown.reason == ShutdownReason::Manual {
-                    self.end_recovery(&Outlook::Local);
+                    self.end_recovery(&Origin::Local);
                     self.manually_stopped = true;
                     self.fatal_error = None;
                     self.another_release = None;
@@ -210,12 +210,12 @@ impl Connection {
                 Lifecycle::Unmoved
             }
             ManagedEvent::Fatal(error) => {
-                self.withhold_recovery(&Outlook::Local);
+                self.withhold_recovery(&Origin::Local);
                 self.fatal_error = Some(error.clone());
                 Lifecycle::Unmoved
             }
             ManagedEvent::AnotherRelease(release) => {
-                self.withhold_recovery(&Outlook::Local);
+                self.withhold_recovery(&Origin::Local);
                 self.another_release = Some(*release);
                 Lifecycle::Unmoved
             }
@@ -228,7 +228,7 @@ impl Connection {
     /// that stops answering blocks what goes to that Remote and nothing else,
     /// and one that answers again, or whose whole catalog is read afresh, is
     /// recovered.
-    pub(crate) fn take_origin_reachability(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_origin_reachability(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {
             ManagedEvent::Recovering(status) => self.begin_recovery(origin.clone(), status.clone()),
             // A Remote refusing this side what it may not do there answers.
@@ -246,7 +246,7 @@ impl Connection {
     /// grace period is served once per loss rather than once per retry. Any
     /// in-flight manual retry attempt has now reported back as failed, so
     /// `"Trying…"` returns to `"Try again"`.
-    pub(crate) fn begin_recovery(&mut self, origin: Outlook, status: RecoveryStatus) {
+    pub(crate) fn begin_recovery(&mut self, origin: Origin, status: RecoveryStatus) {
         let definitive = status
             .unreachable
             .as_ref()
@@ -296,7 +296,7 @@ impl Connection {
     /// Notes that the reader explicitly asked to retry reaching `origin` now
     /// ("Try again" / `⌘R` / `Ctrl+R`). Ends any remaining grace period so the
     /// status stays visible as `"Trying…"` until the attempt answers or fails.
-    pub fn begin_retry(&mut self, origin: &Outlook) {
+    pub fn begin_retry(&mut self, origin: &Origin) {
         if let Some(held) = self.recovering.get_mut(origin) {
             held.phase = InterruptionPhase::Unreachable;
             held.served = true;
@@ -308,7 +308,7 @@ impl Connection {
 
     /// Whether an explicit retry attempt for `origin` is currently in flight
     /// (showing `"Trying…"` and disabled until it answers or fails).
-    pub fn is_retrying(&self, origin: &Outlook) -> bool {
+    pub fn is_retrying(&self, origin: &Origin) -> bool {
         self.recovering
             .get(origin)
             .is_some_and(|held| held.retrying)
@@ -317,20 +317,20 @@ impl Connection {
     /// Immediately presents `origin`'s recovery if it is currently waiting out
     /// its grace period — as when a reader attempts a refused act inside the
     /// 1-second grace.
-    pub fn present_recovery_now(&mut self, origin: &Outlook) {
+    pub fn present_recovery_now(&mut self, origin: &Origin) {
         self.present_recovery(origin);
     }
 
     /// An Origin answers again, or is past recovering. Reconnection is
     /// silent: what was drawn about the loss simply leaves.
-    pub(crate) fn end_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn end_recovery(&mut self, origin: &Origin) {
         self.recovering.remove(origin);
         self.session_refreshing.remove(origin);
     }
 
     /// Marks or clears session-only refresh (`"Refreshing session"`) on a
     /// working connection when a single session stream stalled (ADR-0124).
-    pub fn set_session_refreshing(&mut self, origin: Outlook, refreshing: bool) {
+    pub fn set_session_refreshing(&mut self, origin: Origin, refreshing: bool) {
         if refreshing {
             self.session_refreshing.insert(origin);
         } else {
@@ -340,12 +340,12 @@ impl Connection {
 
     /// Whether `origin` is currently refreshing a stalled session stream on an
     /// otherwise working connection.
-    pub fn is_session_refreshing(&self, origin: &Outlook) -> bool {
+    pub fn is_session_refreshing(&self, origin: &Origin) -> bool {
         !self.recovering.contains_key(origin) && self.session_refreshing.contains(origin)
     }
 
     /// Returns the ADR-0123 / ADR-0124 [`InterruptionPhase`] for `origin`.
-    pub fn interruption_phase(&self, origin: &Outlook) -> InterruptionPhase {
+    pub fn interruption_phase(&self, origin: &Origin) -> InterruptionPhase {
         if let Some(held) = self.recovering.get(origin) {
             held.phase
         } else if self.session_refreshing.contains(origin) {
@@ -359,14 +359,14 @@ impl Connection {
     /// pass.
     pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
         renames.rekey_origin_map(&mut self.recovering);
-        let refreshed: HashSet<Outlook> = self
+        let refreshed: HashSet<Origin> = self
             .session_refreshing
             .drain()
             .map(|origin| match origin {
-                Outlook::Remote(name) => {
-                    Outlook::Remote(renames.renamed_name(&name).map_or(name, str::to_owned))
+                Origin::Remote(name) => {
+                    Origin::Remote(renames.renamed_name(&name).map_or(name, str::to_owned))
                 }
-                Outlook::Local => Outlook::Local,
+                Origin::Local => Origin::Local,
             })
             .collect();
         self.session_refreshing = refreshed;
@@ -375,8 +375,8 @@ impl Connection {
     /// Advances a recovering Remote past the 1-second threshold to subdued
     /// `"Reconnecting"` (ADR-0123, ADR-0124). Local losses and definitive
     /// failures escalate straight to [`Self::present_recovery`].
-    pub(crate) fn present_reconnecting(&mut self, origin: &Outlook) {
-        if *origin == Outlook::Local {
+    pub(crate) fn present_reconnecting(&mut self, origin: &Origin) {
+        if *origin == Origin::Local {
             self.present_recovery(origin);
             return;
         }
@@ -402,7 +402,7 @@ impl Connection {
     /// One Origin's loss has outlived its grace (3 s for Remotes, 1 s for
     /// Local, or immediately on a refused act / definitive failure) and
     /// becomes `"Unreachable"`.
-    pub(crate) fn present_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn present_recovery(&mut self, origin: &Origin) {
         if let Some(held) = self.recovering.get_mut(origin)
             && !held.served
         {
@@ -416,7 +416,7 @@ impl Connection {
     /// Holds a loss back from the frame again while the recovery itself
     /// stands, which is what a Fatal error does: the modal comes down, the
     /// reading behind it does not.
-    pub(crate) fn withhold_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn withhold_recovery(&mut self, origin: &Origin) {
         if let Some(held) = self.recovering.get_mut(origin) {
             held.presented = false;
         }
@@ -424,7 +424,7 @@ impl Connection {
 
     /// Every Remote Origin whose loss is still inside the 1-second silent
     /// handoff window before showing subdued `"Reconnecting"`.
-    pub fn origins_awaiting_reconnecting(&self) -> BTreeSet<Outlook> {
+    pub fn origins_awaiting_reconnecting(&self) -> BTreeSet<Origin> {
         self.recovering
             .iter()
             .filter(|(origin, held)| {
@@ -436,7 +436,7 @@ impl Connection {
 
     /// Every Origin whose loss is still waiting out its final Unreachable
     /// grace period (1 s for Local, 3 s for Remotes).
-    pub fn origins_awaiting_grace(&self) -> BTreeSet<Outlook> {
+    pub fn origins_awaiting_grace(&self) -> BTreeSet<Origin> {
         self.recovering
             .iter()
             .filter(|(_, held)| !held.served)
@@ -446,7 +446,7 @@ impl Connection {
 
     /// Every Origin recovering, drawn yet or not, with how its recovery
     /// stands.
-    pub fn recoveries(&self) -> impl Iterator<Item = (&Outlook, &RecoveryStatus)> {
+    pub fn recoveries(&self) -> impl Iterator<Item = (&Origin, &RecoveryStatus)> {
         self.recovering
             .iter()
             .map(|(origin, held)| (origin, &held.status))
@@ -454,13 +454,13 @@ impl Connection {
 
     /// How an Origin's recovery stands, whether or not its loss is drawn yet.
     #[cfg(test)]
-    pub(crate) fn recovery(&self, origin: &Outlook) -> Option<&RecoveryStatus> {
+    pub(crate) fn recovery(&self, origin: &Origin) -> Option<&RecoveryStatus> {
         self.recovering.get(origin).map(|held| &held.status)
     }
 
     /// The loss an Origin is presenting: one that has outlived its grace and
     /// so is the reader's to see.
-    pub fn presented_recovery(&self, origin: &Outlook) -> Option<&RecoveryStatus> {
+    pub fn presented_recovery(&self, origin: &Origin) -> Option<&RecoveryStatus> {
         self.recovering
             .get(origin)
             .filter(|held| held.presented)
@@ -471,7 +471,7 @@ impl Connection {
     /// stands the whole frame down. A Remote that stops answering is scoped
     /// to itself.
     pub fn local_loss_presented(&self) -> bool {
-        self.presented_recovery(&Outlook::Local).is_some()
+        self.presented_recovery(&Origin::Local).is_some()
     }
 
     /// Why the latest recovery attempt for this machine's own Server failed
@@ -479,7 +479,7 @@ impl Connection {
     /// is still under way or no loss is presented.
     pub fn local_recovery_error(&self) -> Option<RecoveryFailure> {
         self.recovering
-            .get(&Outlook::Local)
+            .get(&Origin::Local)
             .filter(|held| held.presented)
             .and_then(|held| held.last_error)
     }
@@ -487,20 +487,20 @@ impl Connection {
     /// Whether this Origin is the thing the glossary calls Unreachable or
     /// currently refreshing a stalled session stream, so stale actions
     /// (Send, Stop, Approval, Questionnaire) are disabled immediately.
-    pub fn is_unreachable(&self, origin: &Outlook) -> bool {
+    pub fn is_unreachable(&self, origin: &Origin) -> bool {
         origin.remote_name().is_some() && self.interruption_phase(origin).disables_stale_actions()
     }
 
     /// Why an Origin cannot be reached, where its reader can do something
     /// about it, as its latest attempt said: known whether or not its loss is
     /// drawn yet, and gone once it answers again.
-    pub fn unreachable_reason(&self, origin: &Outlook) -> Option<&UnreachableReason> {
+    pub fn unreachable_reason(&self, origin: &Origin) -> Option<&UnreachableReason> {
         self.recovering.get(origin)?.status.unreachable.as_ref()
     }
 
     /// The Relay address requiring a login to reach `origin`, if its latest
     /// unreachable reason is [`UnreachableReason::RelayLoginNeeded`].
-    pub fn relay_login_needed(&self, origin: &Outlook) -> Option<&str> {
+    pub fn relay_login_needed(&self, origin: &Origin) -> Option<&str> {
         self.unreachable_reason(origin)?.relay_login_needed()
     }
 
@@ -515,7 +515,7 @@ impl Connection {
     /// when it is answering or Local. Every refusal for a lost Remote — a key,
     /// a slash, a palette row, a menu item, or a Sidebar row — draws from this
     /// one sentence.
-    pub fn unreachable_refusal(&self, origin: &Outlook) -> Option<String> {
+    pub fn unreachable_refusal(&self, origin: &Origin) -> Option<String> {
         if !self.is_unreachable(origin) {
             return None;
         }
@@ -531,7 +531,7 @@ impl Connection {
 
     /// The refusal words when a picture is dropped or pasted toward an
     /// Unreachable Remote, or `None` when `origin` is answering or Local.
-    pub fn unreachable_picture_refusal(&self, origin: &Outlook) -> Option<String> {
+    pub fn unreachable_picture_refusal(&self, origin: &Origin) -> Option<String> {
         if !self.is_unreachable(origin) {
             return None;
         }
@@ -643,7 +643,7 @@ mod phase2_threshold_tests {
     #[test]
     fn interruption_thresholds_disable_stale_actions_at_zero_then_reconnecting_then_unreachable() {
         let mut conn = Connection::default();
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
 
         assert_eq!(
             conn.interruption_phase(&studio),
@@ -704,7 +704,7 @@ mod phase2_threshold_tests {
     #[test]
     fn definitive_reason_escalates_immediately_and_session_refresh_stays_scoped() {
         let mut conn = Connection::default();
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
 
         // Session-only refresh on a working connection disables stale actions
         // without reporting the remote unreachable.

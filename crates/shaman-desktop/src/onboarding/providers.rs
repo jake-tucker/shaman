@@ -10,7 +10,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, Switch};
 use shaman_client_model::provider_management::{
     self, ProviderGroup, enabled_in, listed_with_natives,
 };
-use shaman_protocol::{Outlook, ProviderCatalogStatus, ProviderInventoryEntry, ProviderSource};
+use shaman_protocol::{Origin, ProviderCatalogStatus, ProviderInventoryEntry, ProviderSource};
 
 use super::{
     BROWSE_REGISTRY_KEY, RECHECK_KEY, REGISTRY_BACK_KEY, WSL_ESCAPE_KEY, provider_card_key,
@@ -110,7 +110,7 @@ fn availability_of(window: &Window, entry: &ProviderInventoryEntry) -> ProviderC
     if let Some(status) = window
         .model
         .model_picker()
-        .status_for(&Outlook::Local, &entry.id)
+        .status_for(&Origin::Local, &entry.id)
     {
         return status.clone();
     }
@@ -289,7 +289,7 @@ fn provider_card(
     let model_count = window
         .model
         .model_picker()
-        .catalog_for(&Outlook::Local)
+        .catalog_for(&Origin::Local)
         .iter()
         .find(|p| p.provider == entry.id)
         .map(|p| p.models.len())

@@ -706,7 +706,7 @@ impl Window {
 
     pub(crate) fn interruption_action(
         &self,
-        origin: &shaman_protocol::Outlook,
+        origin: &shaman_protocol::Origin,
     ) -> shaman_client_model::relays::RecoveryAction {
         let health = origin
             .remote_name()
@@ -1441,7 +1441,7 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
             ),
         },
         None => {
-            let origin = shaman_protocol::Outlook::Remote(remote.name.clone());
+            let origin = shaman_protocol::Origin::Remote(remote.name.clone());
             let reason = window.model.recovery_reason(&origin).cloned();
             let status = if reason.is_some() {
                 RemoteStatus::Unavailable
@@ -1711,7 +1711,7 @@ pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         );
         if let shaman_client_model::relays::RecoveryAction::Relay { address, remedy } =
             window.model.recovery_action(
-                &shaman_protocol::Outlook::Remote(remote.name.clone()),
+                &shaman_protocol::Origin::Remote(remote.name.clone()),
                 Some(effective_status),
                 wrong_pin,
                 Some(reason),

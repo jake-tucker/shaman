@@ -5,8 +5,8 @@ use std::path::Path;
 
 use shaman_protocol::{
     AdmitPromptRequest, ApprovalPosture, ApprovalPostureApplication, CreateSessionRequest,
-    ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt, Outlook, PreparationPrompt,
-    Prompt, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionApprovalPosture,
+    ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt, Origin, PreparationPrompt, Prompt,
+    PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionApprovalPosture,
     SessionErrorCode, SessionId, SessionReference, SessionSnapshot, TurnStatus, Workspace,
 };
 
@@ -1347,7 +1347,7 @@ impl ClientModel {
     }
 
     /// The Prompt on its way where it begins a Session or goes to `origin`.
-    pub(crate) fn submission_pending_to(&self, origin: &Outlook) -> Option<PromptId> {
+    pub(crate) fn submission_pending_to(&self, origin: &Origin) -> Option<PromptId> {
         self.submissions.pending_to(origin)
     }
 

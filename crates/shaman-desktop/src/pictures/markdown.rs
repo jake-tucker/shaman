@@ -20,7 +20,7 @@ use shaman_client_model::visuals::{
     segment_agent_message_visuals, segments_have_visual_changes,
 };
 use shaman_protocol::{
-    AttachmentDescriptor, AttachmentId, Message, MessagePicture, Outlook, PictureNaming,
+    AttachmentDescriptor, AttachmentId, Message, MessagePicture, Origin, PictureNaming,
     SessionReference,
 };
 
@@ -258,7 +258,7 @@ fn build_agent_markdown_chunk(
     message: &Message,
     session: &SessionReference,
     selected: Option<&str>,
-    origin: &Outlook,
+    origin: &Origin,
     markdown_style: &MarkdownStyle,
     copy_frames: crate::markdown_copy::CopyFrames<'_>,
     syntax: &SyntaxTheme,
@@ -460,7 +460,7 @@ pub(crate) fn agent_message_view(
     message: &Message,
     session: &SessionReference,
     selected: Option<&str>,
-    origin: Outlook,
+    origin: Origin,
     markdown_style: &MarkdownStyle,
     copy_frames: crate::markdown_copy::CopyFrames<'_>,
     syntax: &SyntaxTheme,
@@ -626,7 +626,7 @@ pub(crate) struct TileSpec<'a> {
 
 /// Draws a wrapping row of Attachment thumbnails or Message link/code-span
 /// tiles: 220 pt wide alone, 116 pt wide among others, cropped to fill.
-pub(crate) fn tiles_row(tiles: &[TileSpec<'_>], origin: Outlook, kit: &Kit, window: &Window) -> El {
+pub(crate) fn tiles_row(tiles: &[TileSpec<'_>], origin: Origin, kit: &Kit, window: &Window) -> El {
     let alone = tiles.len() == 1;
     let (width, height) = if alone {
         (TILE_ALONE_WIDTH, TILE_ALONE_HEIGHT)
@@ -644,7 +644,7 @@ fn drawn_tile(
     tile: &TileSpec<'_>,
     width: f32,
     height: f32,
-    origin: &Outlook,
+    origin: &Origin,
     kit: &Kit,
     window: &Window,
 ) -> El {
@@ -775,7 +775,7 @@ pub(crate) fn failed_inline_frame(
     key: String,
     label: String,
     dimensions: [u32; 2],
-    origin: Outlook,
+    origin: Origin,
     id: AttachmentId,
     kit: &Kit,
 ) -> El {

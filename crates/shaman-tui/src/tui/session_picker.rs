@@ -3,7 +3,7 @@
 use std::{cmp::Reverse, collections::HashSet, path::Path};
 
 use crate::protocol::{
-    Outlook, Remote, SessionListItem, SessionReference, SessionStatus, SessionTimestamp,
+    Origin, Remote, SessionListItem, SessionReference, SessionStatus, SessionTimestamp,
 };
 
 use shaman_client_model::{
@@ -60,16 +60,16 @@ pub(super) struct SessionPicker {
     scope: SessionPickerScope,
     /// The Origins participating in Everywhere, local first and followed by
     /// each paired non-terminal Remote in the local Server's order.
-    everywhere_origins: Vec<Outlook>,
+    everywhere_origins: Vec<Origin>,
     everywhere_remote_sequence: u64,
     pending_everywhere_remotes: Option<u64>,
     /// The Remotes that have stopped answering, whose rows the picker holds
     /// are what they last said rather than what is so now.
-    recovering_origins: HashSet<Outlook>,
+    recovering_origins: HashSet<Origin>,
     /// The Remotes that stopped answering and have answered again, whose
     /// rows the picker holds are still only what they said before, until a
     /// fresh listing or catalog replaces them.
-    unrefreshed_origins: HashSet<Outlook>,
+    unrefreshed_origins: HashSet<Origin>,
     awaiting_dispatch: Vec<SessionListRequest>,
     query: String,
     selected: Option<SessionReference>,
@@ -84,7 +84,7 @@ pub(super) struct SessionPicker {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SessionPickerRow<'a> {
     pub(super) reference: &'a SessionReference,
-    pub(super) origin: &'a Outlook,
+    pub(super) origin: &'a Origin,
     pub(super) title: &'a str,
     /// The Icon Catalog name standing beside this row's Title, carried raw
     /// rather than resolved so drawing it stays gated in one place — the
@@ -138,7 +138,7 @@ impl SessionPicker {
         self.listing.adopt_current_workspace(workspace);
     }
 
-    pub(super) fn adopt_outlook(&mut self, outlook: Outlook) {
+    pub(super) fn adopt_outlook(&mut self, outlook: Origin) {
         self.listing.adopt_outlook(outlook);
         self.close();
     }
@@ -217,7 +217,7 @@ impl SessionPicker {
     /// the picker holds there, asking for that Origin's listing again where
     /// the change moves the catalog. Working and Monitoring are not drawn by
     /// this picker, so neither is taken into its rows.
-    pub(super) fn take_catalog_event(&mut self, outlook: &Outlook, event: &ManagedEvent) {
+    pub(super) fn take_catalog_event(&mut self, outlook: &Origin, event: &ManagedEvent) {
         if event.moves_the_session_catalog() {
             self.catch_up_origin(outlook.clone());
         }
@@ -342,7 +342,7 @@ impl SessionPicker {
             self.everywhere_origins = origins;
             return self.listing.refresh_origins(&self.everywhere_origins);
         }
-        let gained: Vec<Outlook> = origins
+        let gained: Vec<Origin> = origins
             .into_iter()
             .filter(|origin| !self.everywhere_origins.contains(origin))
             .collect();
@@ -391,13 +391,13 @@ impl SessionPicker {
         true
     }
 
-    pub(super) fn catalog_origins(&self) -> HashSet<Outlook> {
+    pub(super) fn catalog_origins(&self) -> HashSet<Origin> {
         if self.scope != SessionPickerScope::Everywhere {
             return HashSet::new();
         }
         self.everywhere_origins
             .iter()
-            .filter(|outlook| matches!(outlook, Outlook::Remote(_)))
+            .filter(|outlook| matches!(outlook, Origin::Remote(_)))
             .cloned()
             .collect()
     }
@@ -406,7 +406,7 @@ impl SessionPicker {
         self.scope == SessionPickerScope::Everywhere
     }
 
-    pub(super) fn includes_origin(&self, outlook: &Outlook) -> bool {
+    pub(super) fn includes_origin(&self, outlook: &Origin) -> bool {
         self.scope == SessionPickerScope::Everywhere && self.everywhere_origins.contains(outlook)
     }
 
@@ -414,7 +414,7 @@ impl SessionPicker {
     /// held until its replacement arrives. Everywhere is a chosen scope even
     /// while the overlay is hidden, so its listing stays current for the next
     /// time the reader shows it.
-    pub(super) fn catch_up_origin(&mut self, outlook: Outlook) {
+    pub(super) fn catch_up_origin(&mut self, outlook: Origin) {
         let participates = if self.scope == SessionPickerScope::Everywhere {
             self.everywhere_origins.contains(&outlook)
         } else {
@@ -432,7 +432,7 @@ impl SessionPicker {
 
     /// Keeps a Remote's rows on offer but takes what it last said as no
     /// longer current while it does not answer.
-    pub(super) fn mark_origin_recovering(&mut self, outlook: Outlook) {
+    pub(super) fn mark_origin_recovering(&mut self, outlook: Origin) {
         if self.includes_origin(&outlook) {
             self.unrefreshed_origins.insert(outlook.clone());
             self.recovering_origins.insert(outlook);
@@ -442,7 +442,7 @@ impl SessionPicker {
     /// A Remote answering again is no longer unreachable, but what the
     /// picker holds of it is still only what it said before, until it is read
     /// afresh, which is asked for here.
-    pub(super) fn mark_origin_answering(&mut self, outlook: &Outlook) {
+    pub(super) fn mark_origin_answering(&mut self, outlook: &Origin) {
         self.recovering_origins.remove(outlook);
         if self.unrefreshed_origins.contains(outlook) {
             self.catch_up_origin(outlook.clone());
@@ -451,14 +451,14 @@ impl SessionPicker {
 
     /// A fresh catalog snapshot makes what the picker holds of a Remote
     /// current again.
-    pub(super) fn mark_origin_catalog_current(&mut self, outlook: &Outlook) {
+    pub(super) fn mark_origin_catalog_current(&mut self, outlook: &Origin) {
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
     }
 
     /// Clears recovery state for a Remote the local Server no longer holds,
     /// without asking for a refresh that cannot succeed.
-    pub(super) fn end_origin_recovery(&mut self, outlook: &Outlook) {
+    pub(super) fn end_origin_recovery(&mut self, outlook: &Origin) {
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
     }
@@ -466,7 +466,7 @@ impl SessionPicker {
     /// Ends one Remote's participation and takes all of its rows away without
     /// allowing a delayed reply from that membership to validate if the same
     /// Remote name is paired again later.
-    pub(super) fn end_origin(&mut self, outlook: &Outlook) {
+    pub(super) fn end_origin(&mut self, outlook: &Origin) {
         if !self.includes_origin(outlook) {
             return;
         }

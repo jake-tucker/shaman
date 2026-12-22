@@ -18,9 +18,9 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
-        Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest, ModelId, Outlook,
-        PromptId, ProviderId, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest,
-        ServerShutdown, SessionId, SettingMutation, ShutdownReason, SkillCatalog, Way, Workspace,
+        Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest, ModelId, Origin, PromptId,
+        ProviderId, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest, ServerShutdown,
+        SessionId, SettingMutation, ShutdownReason, SkillCatalog, Way, Workspace,
     },
     provider::{
         AttributedProviderEvent, ErrandFuture, ProviderDecisionDelivery, ProviderErrand,
@@ -655,7 +655,7 @@ impl Held {
             // The Server's own Session catalog rides on its lifecycle stream, and keeps the listing true.
             RuntimeEvent::Lifecycle(event) => {
                 self.listing
-                    .take_catalog_event(&shaman::protocol::Outlook::Local, &event);
+                    .take_catalog_event(&shaman::protocol::Origin::Local, &event);
                 RuntimeEvent::Lifecycle(event)
             }
             event => event,
@@ -707,7 +707,7 @@ impl Held {
         vec![Ask::Runtime(RuntimeRequest::FetchForgeMedia {
             request,
             media: ForgeMedia {
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 url: url.to_owned(),
                 repo: None,
             },
@@ -844,7 +844,7 @@ impl Held {
     }
 
     /// Turns the Client toward `outlook`, following no Remote's catalog.
-    pub fn turn_outlook(&mut self, outlook: shaman::protocol::Outlook) -> Vec<TestAsk> {
+    pub fn turn_outlook(&mut self, outlook: shaman::protocol::Origin) -> Vec<TestAsk> {
         let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
         asks.push(owed::turning(Default::default()));
         asks

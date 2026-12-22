@@ -867,7 +867,7 @@ fn prompt_references_open_the_issue_in_shaman_and_preserve_a_deep_link_for_open_
 
 #[test]
 fn a_model_mention_after_an_issue_keeps_both_pills_and_copies_both_destinations() {
-    use shaman_protocol::{ComposerReference, Outlook, ReferenceBinding};
+    use shaman_protocol::{ComposerReference, Origin, ReferenceBinding};
     let (mut snapshot, _, _) = worked();
     let prompt = &mut snapshot.messages[0];
     let key = text_key(&message_key(prompt.id));
@@ -881,7 +881,7 @@ fn a_model_mention_after_an_issue_keeps_both_pills_and_copies_both_destinations(
     rt.update(|w, _| {
         w.model
             .model_picker_mut()
-            .adopt_catalog(Outlook::Local, fixtures::sample_model_catalog());
+            .adopt_catalog(Origin::Local, fixtures::sample_model_catalog());
     });
     rt.frame(0.0);
     // Rune exposes the source of each pill between direction isolates.

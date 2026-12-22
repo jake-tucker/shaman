@@ -11,7 +11,7 @@ use rune::{El, LiveRegion, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::status::StatusRole;
-use shaman_protocol::Outlook;
+use shaman_protocol::Origin;
 
 use crate::theme;
 use crate::window::Window;
@@ -32,7 +32,7 @@ pub(crate) const LOWER_KEY: &str = "above-ceiling-lower";
 pub(crate) const CHOOSE_KEY: &str = "above-ceiling-choose";
 
 /// The quiet tag the band wears after the name of the Remote `origin`, where that limits this side.
-pub(crate) fn tag(window: &Window, origin: &Outlook, kit: &Kit) -> Option<El> {
+pub(crate) fn tag(window: &Window, origin: &Origin, kit: &Kit) -> Option<El> {
     let tag = window.model.access_on(origin).tag()?;
     Some(pill(tag, kit).key(TAG_KEY))
 }
@@ -237,7 +237,7 @@ impl Window {
     }
 
     /// Refuses browsing the directories of `origin` where that does not let this side, saying why on the composer line.
-    pub(crate) fn refuse_browsing_if_not_allowed(&mut self, origin: &Outlook) -> bool {
+    pub(crate) fn refuse_browsing_if_not_allowed(&mut self, origin: &Origin) -> bool {
         let Some(why) = self.model.why_browsing_not_allowed(origin) else {
             return false;
         };
@@ -250,7 +250,7 @@ impl Window {
     pub(crate) fn access_told(&mut self, asks: &mut Vec<crate::run::Ask>) {
         let remotes = self.model.remotes().listed().to_vec();
         for remote in remotes {
-            let origin = Outlook::Remote(remote.name);
+            let origin = Origin::Remote(remote.name);
             if !self.model.access_on(&origin).operates() {
                 asks.extend(self.dialogs.let_go_of_changes_on(&origin));
                 self.let_go_of_description_on(&origin);
@@ -281,7 +281,7 @@ impl Window {
     }
 
     /// Whether `origin`'s Server may be asked what stands at a directory.
-    pub(crate) fn resolves_places_on(&self, origin: &Outlook) -> bool {
+    pub(crate) fn resolves_places_on(&self, origin: &Origin) -> bool {
         self.model.why_browsing_not_allowed(origin).is_none()
             && !self.model.connection().is_unreachable(origin)
     }

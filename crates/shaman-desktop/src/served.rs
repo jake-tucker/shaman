@@ -1334,7 +1334,7 @@ fn a_real_servers_approval_presents_and_delivers_its_decision() {
 
 #[test]
 fn two_servers_in_process_list_and_open_a_remotes_session_live() {
-    use shaman::protocol::Outlook;
+    use shaman::protocol::Origin;
 
     let tokio = runtime();
     let local = tokio.block_on(TestServer::start("desktop-two-server-local"));
@@ -1348,12 +1348,12 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
         tokio.block_on(remote.begin(&workspace(&remote_holder), "Work on remote studio"));
 
     let mut served = Served::on(&local);
-    let local_row = crate::sessions::key_of(&SessionReference::new(Outlook::Local, local_session));
+    let local_row = crate::sessions::key_of(&SessionReference::new(Origin::Local, local_session));
     served.until("the local Session is listed", |rt| find(rt, &local_row));
 
     // Pair the two Servers from another Client (as a TUI would) with no relaunch of the desktop window.
     tokio.block_on(local.pair_with("studio", &remote, serving_address));
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     served.until("the newly paired Remote reaches the window", |rt| {
         rt.state.model.remotes().named("studio").map(|_| ())
     });
@@ -1432,7 +1432,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
             .await
             .expect("rename studio to desk");
     });
-    let desk = Outlook::Remote("desk".to_owned());
+    let desk = Origin::Remote("desk".to_owned());
     served.until("the band reflects the renamed Remote", |rt| {
         (crate::testing::said_by(rt, "band-remote").as_deref() == Some("desk")).then_some(())
     });
@@ -1454,7 +1454,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     press(&mut served.rt, &local_row);
     served.until("the local Session opens", |rt| {
         let open = rt.state.model.open().reference()?;
-        (open.origin == Outlook::Local && open.session_id == local_session).then_some(())
+        (open.origin == Origin::Local && open.session_id == local_session).then_some(())
     });
     served.until("the local Session snapshot renders", |rt| {
         row_saying(rt, "Work on local")
@@ -1486,7 +1486,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     );
 
     // Open the Remote's Session directly from Everywhere while the Outlook is Local.
-    assert_eq!(served.rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
     press(&mut served.rt, &remote_row);
     served.until(
         "opening the Remote's Session from Everywhere turns the Outlook and reads it live",
@@ -1879,13 +1879,13 @@ fn refused_steers_stand_first_in_queue_and_several_return_to_one_composer_when_t
 fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_holds_one() {
     use crate::notifications::{NotificationPoster, notification_id};
     use crate::os::{OsNotification, RecordingNotifications};
-    use shaman::protocol::Outlook;
+    use shaman::protocol::Origin;
 
     let tokio = runtime();
     let server = tokio.block_on(TestServer::start("desktop-notifications-two-models"));
     let holder = tempfile::tempdir().expect("a directory for the Workspace");
     let session = tokio.block_on(server.begin(&workspace(&holder), "Shared turn finished"));
-    let session_ref = SessionReference::new(Outlook::Local, session);
+    let session_ref = SessionReference::new(Origin::Local, session);
 
     let (backend, recorded) = RecordingNotifications::new();
     let poster = NotificationPoster::new(Box::new(backend), false);
@@ -1930,7 +1930,7 @@ fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_
                     .state
                     .model
                     .notifications()
-                    .sessions_for(&Outlook::Local)
+                    .sessions_for(&Origin::Local)
                     .iter()
                     .any(|item| item.id() == session)
             };
@@ -1999,7 +1999,7 @@ fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_
 fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook() {
     use crate::notifications::notification_id;
     use crate::os::{NotificationPress, OsNotification};
-    use shaman::protocol::Outlook;
+    use shaman::protocol::Origin;
 
     let tokio = runtime();
     let local = tokio.block_on(TestServer::start("desktop-notif-remote-local"));
@@ -2009,7 +2009,7 @@ fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook
 
     let holder = tempfile::tempdir().expect("a directory for the Workspace");
     let remote_session = tokio.block_on(remote.begin(&workspace(&holder), "Remote build"));
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let remote_ref = SessionReference::new(studio.clone(), remote_session);
 
     let mut served = Served::on(&local);
@@ -2021,7 +2021,7 @@ fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook
 
     // Outlook stays Local; the paired Remote's catalog is held automatically for Notifications.
     served.until("paired Remote notification baseline is loaded", |rt| {
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
         rt.state
             .model
             .notifications()
@@ -2188,7 +2188,7 @@ fn unreachable_remote_open_session_states_words_intervention_and_transcript_catc
     let session_id = tokio.block_on(studio.begin(&studio_ws, "Run remote diagnostics"));
 
     let mut served = Served::on(&local);
-    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let remote = shaman::protocol::Origin::Remote("studio".to_owned());
     let reference = SessionReference::new(remote.clone(), session_id);
 
     served.until("paired Remote studio appears", |rt| {
@@ -2428,7 +2428,7 @@ fn unreachable_remote_refused_act_inside_grace_and_landing_on_two_servers() {
 
     // Inject a long grace so it never expires on its own: refusal inside grace must reveal the line immediately.
     let mut served = Served::on_with_grace(&local, Duration::from_secs(60));
-    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let remote = shaman::protocol::Origin::Remote("studio".to_owned());
 
     served.until("paired Remote studio appears", |rt| {
         rt.state
@@ -2529,7 +2529,7 @@ fn unreachable_remote_unheld_session_waits_and_opens_automatically_on_two_server
     let session_id = tokio.block_on(studio.begin(&studio_ws, "Waiting to open on studio"));
 
     let mut served = Served::on(&local);
-    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let remote = shaman::protocol::Origin::Remote("studio".to_owned());
     let reference = SessionReference::new(remote.clone(), session_id);
 
     served.until("paired Remote studio appears", |rt| {
@@ -2605,7 +2605,7 @@ fn unreachable_remote_provisional_beginning_caught_on_its_way_asks_again_once_on
     let holder = tempfile::tempdir().expect("workspace holder");
     let studio_ws = workspace(&holder);
     let mut served = Served::on(&local);
-    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let remote = shaman::protocol::Origin::Remote("studio".to_owned());
 
     served.until("paired Remote studio appears", |rt| {
         rt.state
@@ -2721,7 +2721,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
     let session_id = tokio.block_on(studio.begin(&studio_ws, "Open on studio before revocation"));
 
     let (mut served, _local_holder) = on_its_landing(&local);
-    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let remote = shaman::protocol::Origin::Remote("studio".to_owned());
     let reference = SessionReference::new(remote.clone(), session_id);
 
     served.until("paired Remote studio appears", |rt| {
@@ -2764,7 +2764,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
     served.until(
         "local removal leaves for Local Landing with notice strip",
         |rt| {
-            (*rt.state.model.outlook() == shaman::protocol::Outlook::Local
+            (*rt.state.model.outlook() == shaman::protocol::Origin::Local
                 && rt.state.model.open().route().is_none()
                 && find(rt, "notice-strip-text").is_some())
             .then_some(())
@@ -2855,7 +2855,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
     served.until(
         "remote revocation leaves for Local Landing with notice strip",
         |rt| {
-            (*rt.state.model.outlook() == shaman::protocol::Outlook::Local
+            (*rt.state.model.outlook() == shaman::protocol::Origin::Local
                 && rt.state.model.open().route().is_none()
                 && find(rt, "notice-strip-text").is_some())
             .then_some(())
@@ -2917,8 +2917,8 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     let studio_session_id = tokio.block_on(studio.begin(&studio_ws, "Studio row in Everywhere"));
 
     let (mut served, _local_holder) = on_its_landing(&local);
-    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
-    let local_ref = SessionReference::new(shaman::protocol::Outlook::Local, local_session_id);
+    let remote = shaman::protocol::Origin::Remote("studio".to_owned());
+    let local_ref = SessionReference::new(shaman::protocol::Origin::Local, local_session_id);
     let studio_ref = SessionReference::new(remote.clone(), studio_session_id);
 
     served.until("paired Remote studio appears", |rt| {
@@ -2955,7 +2955,7 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     );
     assert_eq!(
         served.rt.state.model.outlook(),
-        &shaman::protocol::Outlook::Local
+        &shaman::protocol::Origin::Local
     );
     assert_eq!(served.rt.state.model.open().reference(), Some(&local_ref));
 
@@ -2963,7 +2963,7 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     // desk's row leaves and nothing is said.
     tokio.block_on(local.pair_with("desk", &studio, serving_addr));
     let desk_ref = SessionReference::new(
-        shaman::protocol::Outlook::Remote("desk".to_owned()),
+        shaman::protocol::Origin::Remote("desk".to_owned()),
         studio_session_id,
     );
     let desk_row = crate::sessions::key_of(&desk_ref);

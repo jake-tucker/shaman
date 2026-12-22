@@ -16,7 +16,7 @@ use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnec
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
-        CreateSessionRequest, ExecutionDirectory, InitialPrompt, Outlook, PromptId,
+        CreateSessionRequest, ExecutionDirectory, InitialPrompt, Origin, PromptId,
         ResolveWorkspaceRequest, SessionId, SessionListItem, SessionStatus,
         WORKSPACE_LISTING_EVENT, Workspace, WorkspaceDescription, WorkspaceId, WorkspaceListing,
         WorkspaceUnavailability,
@@ -67,7 +67,7 @@ pub(super) async fn connected_client(state_dir: &Path, channel: &str) -> Managed
 /// before any Session has begun there.
 pub(super) async fn landing_workspace(client: &ManagedClient, directory: &Path) -> Workspace {
     client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .resolve_workspace(ResolveWorkspaceRequest {
             checkout_id: None,
             remembered_execution_directory: None,

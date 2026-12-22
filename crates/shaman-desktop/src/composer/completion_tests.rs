@@ -8,7 +8,7 @@ use shaman_client_model::completion::{COMPLETION_ROWS, command_matches_for_on};
 use shaman_client_model::entrance::ClientTransition;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    AdmitPromptRequest, ClientKind, ExecutionDirectory, MessageStatus, Outlook, PromptDelivery,
+    AdmitPromptRequest, ClientKind, ExecutionDirectory, MessageStatus, Origin, PromptDelivery,
     ProviderId, SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogCapabilities,
     SkillCatalogRequest, SkillCatalogStatus, SkillDescriptor, SkillId, TurnStatus,
 };
@@ -55,7 +55,7 @@ fn session(title: &str, turns: usize, working: bool) -> SessionSnapshot {
 }
 
 fn reference(snapshot: &SessionSnapshot) -> SessionReference {
-    SessionReference::new(Outlook::Local, snapshot.session.id)
+    SessionReference::new(Origin::Local, snapshot.session.id)
 }
 
 fn open_session(
@@ -1485,7 +1485,7 @@ fn model_mention_from_a_late_catalog_is_atomic_and_stays_plain_in_the_prompt() {
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             event: shaman_client_model::events::ManagedEvent::ModelCatalog(
                 fixtures::sample_model_catalog(),
             ),
@@ -1565,7 +1565,7 @@ fn model_mention_dismissal_leaves_shorthand_literal_and_click_inserts_only_one_r
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             event: shaman_client_model::events::ManagedEvent::ModelCatalog(
                 fixtures::sample_model_catalog(),
             ),

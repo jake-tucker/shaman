@@ -814,7 +814,7 @@ fn verify_shared_isolation_and_fail_closed_mount(
     captured_png: &[u8],
 ) -> Result<(), String> {
     use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
-    use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
+    use shaman_protocol::{Origin, SessionId, SessionReference, VisualId};
 
     use super::host::{
         VISUAL_CONTENT_RULE_LIST_JSON, VISUAL_DOCUMENT_URL, VisualResourceResolver,
@@ -929,7 +929,7 @@ fn verify_shared_isolation_and_fail_closed_mount(
         .ok_or_else(|| "parse visual_id".to_owned())?;
     let mount_req = VisualMountRequest {
         key: VisualKey {
-            session: SessionReference::new(Outlook::Local, SessionId::new()),
+            session: SessionReference::new(Origin::Local, SessionId::new()),
             visual_id,
         },
         title: "Linux latency chart".to_owned(),
@@ -1543,7 +1543,7 @@ mod tests {
         use shaman_client_runtime::RuntimeRequest;
         use shaman_protocol::{
             Activity, ActivityId, ActivityStatus, AppearanceMode, BROKER_SERVER_NAME, MessageRole,
-            MessageStatus, Outlook, PUBLISH_VISUAL_TOOL, SessionReference, SessionTimestamp,
+            MessageStatus, Origin, PUBLISH_VISUAL_TOOL, SessionReference, SessionTimestamp,
             TurnStatus, VisualDisplayMode, VisualId, VisualMeasurements,
         };
 
@@ -1689,7 +1689,7 @@ mod tests {
                 msg_ids.push(msg_id);
             }
 
-            let sref = SessionReference::new(Outlook::Local, session.id);
+            let sref = SessionReference::new(Origin::Local, session.id);
             fixtures::open(w, snap);
             for vid in [&visual_id_1, &visual_id_2, &visual_id_3] {
                 w.visuals

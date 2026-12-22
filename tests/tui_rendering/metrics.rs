@@ -15,7 +15,7 @@ use ratatui::style::Color;
 use shaman::{
     managed_client::{ManagedEvent, RecoveryStatus},
     protocol::{
-        Cost, CostTotal, CountedCost, EffectiveSettings, KeyedUsageMetrics, ModelId, Outlook,
+        Cost, CostTotal, CountedCost, EffectiveSettings, KeyedUsageMetrics, ModelId, Origin,
         ProviderId, SessionId, SessionReference, SessionTimestamp, SidebarVisibility,
         UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsBucket, UsageMetricsInterval,
         UsageMetricsKey, UsageMetricsKeyLabel, UsageMetricsQuery, UsageMetricsReport,
@@ -61,12 +61,12 @@ fn afternoon() -> SessionTimestamp {
 
 /// Types `/metrics` and presses Enter, answering what the press asked of
 /// which Server.
-fn ask(application: &mut Application) -> (Outlook, Uuid, UsageMetricsQuery) {
+fn ask(application: &mut Application) -> (Origin, Uuid, UsageMetricsQuery) {
     type_terminal_text(application, "/metrics");
     expect_read(key(application, KeyCode::Enter))
 }
 
-fn expect_read(transition: ApplicationTransition) -> (Outlook, Uuid, UsageMetricsQuery) {
+fn expect_read(transition: ApplicationTransition) -> (Origin, Uuid, UsageMetricsQuery) {
     match transition {
         ApplicationTransition::ReadUsageMetrics {
             origin,
@@ -286,7 +286,7 @@ fn slash_metrics_reads_the_last_thirty_local_days_by_model() {
 
     let (origin, _, query) = ask(&mut application);
 
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(query.breakdown, UsageMetricsBreakdown::Model);
     let midnights: Vec<SessionTimestamp> = (0..=30)
         .map(|day| {
@@ -679,7 +679,7 @@ fn the_reader_can_leave_while_the_reconnect_modal_stands_over_the_view() {
             },
         )))
         .expect("begin recovery");
-    grace_elapses(&mut application, Outlook::Local);
+    grace_elapses(&mut application, Origin::Local);
     let rows = screen(&application).join("\n");
     assert!(rows.contains("Reconnecting to Shaman"), "{rows}");
 
@@ -786,7 +786,7 @@ fn r_reads_again_and_only_the_newest_answer_lands() {
     answer(&mut application, first, Ok(report(&query)));
 
     let (origin, second, again) = expect_read(key(&mut application, KeyCode::Char('r')));
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_ne!(first, second);
     assert_eq!(again, query, "the same thirty days, read anew");
     let rows = screen(&application);
@@ -818,10 +818,10 @@ fn a_remote_outlook_reads_the_remote_and_its_silence_is_explained() {
         .with_time_zone(zone(NEW_YORK));
 
     let (origin, _, _) = ask(&mut application);
-    assert_eq!(origin, Outlook::Remote("studio".to_owned()));
+    assert_eq!(origin, Origin::Remote("studio".to_owned()));
 
     studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
-    grace_elapses(&mut application, Outlook::Remote("studio".to_owned()));
+    grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
     assert_eq!(
         key(&mut application, KeyCode::Char('r')),
         ApplicationTransition::Continue,
@@ -1054,7 +1054,7 @@ fn all_time_with_no_report_yet_first_reads_when_the_earliest_turn_was() {
         })
         .expect("deliver the earliest turn");
     let (origin, request_id, all_time) = expect_read(transition);
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     let mut months: Vec<jiff::civil::DateTime> = (6..=12)
         .map(|month| date(2025, month, 1).at(0, 0, 0, 0))
         .collect();
@@ -1411,7 +1411,7 @@ fn a_range_chosen_while_the_remote_is_unreachable_is_refused_in_the_view() {
         .with_time_zone(zone(NEW_YORK));
     ask(&mut application);
     studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
-    grace_elapses(&mut application, Outlook::Remote("studio".to_owned()));
+    grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
 
     assert_eq!(
         press(&mut application, '2'),
@@ -2210,7 +2210,7 @@ fn an_answer_awaited_before_a_choice_the_origin_could_not_read_never_lands() {
             .with_time_zone(zone(NEW_YORK));
         let (_, request_id, query) = ask(&mut application);
         studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
-        grace_elapses(&mut application, Outlook::Remote("studio".to_owned()));
+        grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
         assert_eq!(
             press(&mut application, choose),
             ApplicationTransition::Continue
@@ -3841,7 +3841,7 @@ fn down_past_the_legend_focuses_the_sessions_and_enter_opens_one_closing_the_vie
     assert_eq!(
         key(&mut application, KeyCode::Enter),
         ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
+            Origin::Local,
             top[1].session_id
         ))
     );
@@ -3860,7 +3860,7 @@ fn a_click_on_a_session_row_opens_it_from_the_server_the_view_reads() {
     assert_eq!(
         press_at(&mut application, (x, y)),
         ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
+            Origin::Local,
             top[2].session_id
         ))
     );
@@ -3877,7 +3877,7 @@ fn a_click_on_a_session_row_opens_it_from_the_server_the_view_reads() {
     assert_eq!(
         press_at(&mut remote, (x, y)),
         ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Remote("studio".to_owned()),
+            Origin::Remote("studio".to_owned()),
             top[1].session_id
         ))
     );
@@ -3947,7 +3947,7 @@ pub(super) fn remove_studio(application: &mut Application) -> ApplicationTransit
         matches!(
             turned,
             ApplicationTransition::TurnOutlook {
-                outlook: Outlook::Local,
+                outlook: Origin::Local,
                 ..
             }
         ),
@@ -3966,7 +3966,7 @@ fn turning_the_outlook_beneath_the_overview_reads_the_server_it_now_names() {
 
     let (origin, request_id, query) = expect_read(remove_studio(&mut application));
 
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     let rows = screen(&application);
     assert!(rows[0].starts_with(" Metrics"), "the view stays open");
     row(&rows, "Reading usage metrics…");

@@ -99,7 +99,7 @@ fn issue(key: &str) -> IssueRef {
 
 fn links(pull_requests: Vec<SessionPullRequestLink>) -> SessionLinks {
     SessionLinks {
-        session: SessionReference::new(Outlook::Local, SessionId::new()),
+        session: SessionReference::new(Origin::Local, SessionId::new()),
         directory: Some(root().to_path_buf()),
         workspace: WorkspaceId("widgets".to_owned()),
         pull_requests,
@@ -168,7 +168,7 @@ pub(crate) fn repository() -> RepositoryId {
 fn place() -> Workplace {
     Workplace {
         at: WorktreeAt {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             checkout: CheckoutId::from_root(&repository(), root()),
         },
         root: root().to_path_buf(),
@@ -370,23 +370,23 @@ fn a_branchs_pull_request_is_the_one_last_read_whichever_is_heard_last() {
     let place = place();
     stand(&mut work, &place, tree(&["menu.rs"]));
     work.take_branch_status(
-        &Outlook::Local,
+        &Origin::Local,
         branch_status(Some(PullRequestState::Open), 20),
     );
     assert_eq!(
         work.smart_action(&place.at),
         Some(GitStackedAction::CommitPush)
     );
-    work.take_branch_status(&Outlook::Local, branch_status(None, 10));
+    work.take_branch_status(&Origin::Local, branch_status(None, 10));
     assert!(work.branch_pull_request(&place.at).is_some());
     // Another Server's branch of the same name is another branch.
     work.take_branch_status(
-        &Outlook::Remote("studio".to_owned()),
+        &Origin::Remote("studio".to_owned()),
         branch_status(None, 30),
     );
     assert!(work.branch_pull_request(&place.at).is_some());
     work.take_branch_status(
-        &Outlook::Local,
+        &Origin::Local,
         branch_status(Some(PullRequestState::Merged), 40),
     );
     assert_eq!(
@@ -599,7 +599,7 @@ fn the_list_stays_on_what_it_stood_on_as_links_come_and_go() {
     assert!(work.issue_cards(&links)[0].focused);
     assert_eq!(
         work.act_on_link(&links, LinkAct::Open),
-        WorkOutcome::OpenIssue(IssueAt::new(Outlook::Local, &issue("7")))
+        WorkOutcome::OpenIssue(IssueAt::new(Origin::Local, &issue("7")))
     );
     work.act_on_link(&links, LinkAct::Unlink);
     assert!(matches!(
@@ -778,7 +778,7 @@ fn checks_waiting_on_somebodys_approval_are_read_again_seldom() {
 fn checks_a_server_does_not_list_are_said_to_be_so() {
     let mut work = work();
     let mut links = links(vec![link(142)]);
-    links.session.origin = Outlook::Remote("studio".to_owned());
+    links.session.origin = Origin::Remote("studio".to_owned());
     work.open_links(&links);
     work.take_asks();
     work.act_on_link(&links, LinkAct::Checks);
@@ -2766,7 +2766,7 @@ fn words_say_what_they_follow() {
     assert_eq!(follows(&work), Some("yours"));
     // Another machine's Settings are not this one's to say.
     let mut there = place;
-    there.at.origin = Outlook::Remote("studio".to_owned());
+    there.at.origin = Origin::Remote("studio".to_owned());
     work.open_actions(there, Some(GitStackedAction::Commit), &[]);
     assert_eq!(follows(&work), None);
 }
@@ -2775,7 +2775,7 @@ fn words_say_what_they_follow() {
 
 fn from() -> CheckoutFrom {
     CheckoutFrom {
-        origin: Outlook::Local,
+        origin: Origin::Local,
         directory: root().to_path_buf(),
         place: Some(place()),
     }

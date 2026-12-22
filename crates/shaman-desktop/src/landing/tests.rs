@@ -173,7 +173,7 @@ fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
 fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stands() {
     let root = repository_root();
     let (mut rt, mut replies) = landed_in(fixtures::in_a_repository(&root, &root, "main"));
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     rt.update(move |window, _| {
         fixtures::remotes(
             window,
@@ -185,7 +185,7 @@ fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stan
         );
         window.turn_outlook(studio);
     });
-    rt.update(|window, _| window.turn_outlook(Outlook::Local));
+    rt.update(|window, _| window.turn_outlook(Origin::Local));
     settled(&mut rt);
     asked(&mut replies);
     assert!(
@@ -205,7 +205,7 @@ fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stan
     );
     let stands_in = asks.iter().find_map(|ask| match ask {
         Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::Outlook,
             request,
             ..
@@ -222,7 +222,7 @@ fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stan
 fn opening_a_session_before_the_window_knows_where_it_opens_leaves_the_landing_to_open_there() {
     let Opened { mut rt, .. } = opened();
     running(&mut rt);
-    let reference = SessionReference::new(Outlook::Local, fixtures::session().id);
+    let reference = SessionReference::new(Origin::Local, fixtures::session().id);
     rt.update({
         let reference = reference.clone();
         move |window, _| window.open_session(reference)
@@ -388,10 +388,10 @@ fn the_checkout_state_follows_what_its_server_reads_live() {
         let association = window
             .model
             .landing()
-            .resolved_checkout(&Outlook::Local)
+            .resolved_checkout(&Origin::Local)
             .and_then(|checkout| checkout.association.clone())
             .unwrap();
-        fixtures::reads_branch(window, &Outlook::Local, &association, "moved");
+        fixtures::reads_branch(window, &Origin::Local, &association, "moved");
     });
     rt.frame(0.0);
     assert_eq!(said(&rt, "reading-checkout-text"), "moved");
@@ -462,7 +462,7 @@ fn an_unavailable_directory_and_a_landing_with_nowhere_to_begin_say_so() {
 #[test]
 fn toward_a_remote_the_band_says_on_studio_and_the_workspace_reading_is_preceded_by_the_remote() {
     let (mut rt, _) = on_the_landing();
-    rt.update(|window, _| fixtures::turned(window, Outlook::Remote("studio".to_owned())));
+    rt.update(|window, _| fixtures::turned(window, Origin::Remote("studio".to_owned())));
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
     assert_eq!(text_of(&rt, "band-outlook"), "on studio");
@@ -867,7 +867,7 @@ fn when_the_server_answers_the_session_takes_the_views_place_and_nothing_beside_
     let mut snapshot = snapshot;
     snapshot.session.checkout = Some(association.clone());
     rt.update(move |window, _| {
-        fixtures::reads_branch(window, &Outlook::Local, &association, "main");
+        fixtures::reads_branch(window, &Origin::Local, &association, "main");
     });
     hand(
         &mut rt,
@@ -1114,7 +1114,7 @@ fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered(
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::Outlook,
             request_id: first,
             result: Ok(ResolvedWorkspace::directory(stale_root.clone())),
@@ -1131,7 +1131,7 @@ fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered(
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::Outlook,
             request_id: second,
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),

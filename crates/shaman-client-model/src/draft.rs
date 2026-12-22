@@ -19,7 +19,7 @@ use std::{
 };
 
 use shaman_protocol::{
-    AttachmentBinding, AttachmentDescriptor, AttachmentId, InitialPrompt, Outlook, PromptId,
+    AttachmentBinding, AttachmentDescriptor, AttachmentId, InitialPrompt, Origin, PromptId,
     SessionReference, SkillCatalog, SkillDescriptor, SkillId, SkillInvocation,
     session_projection::describe_attachments, skill_marker_matches,
 };
@@ -61,7 +61,7 @@ impl DraftKey {
 
     /// The Server what is written there is for, the Landing's being
     /// `outlook`'s.
-    pub fn origin<'a>(&'a self, outlook: &'a Outlook) -> &'a Outlook {
+    pub fn origin<'a>(&'a self, outlook: &'a Origin) -> &'a Origin {
         self.session().map_or(outlook, |session| &session.origin)
     }
 }
@@ -1085,7 +1085,7 @@ impl Drafts {
     }
 
     /// Salvage unsent work before the name can belong to another machine.
-    pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
+    pub(crate) fn forget_origin(&mut self, origin: &Origin) {
         let Some(name) = origin.remote_name() else {
             return;
         };

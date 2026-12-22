@@ -9,7 +9,7 @@ use shaman_client_model::metrics::{MetricsMeasure, MetricsRange, MetricsReadRefu
 use shaman_client_model::remotes::{RemoteRenamed, RemoteRenames};
 use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    Outlook, SessionTimestamp, UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsBucket,
+    Origin, SessionTimestamp, UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsBucket,
     UsageMetricsModelView, UsageMetricsReport,
 };
 use uuid::Uuid;
@@ -462,8 +462,8 @@ fn outlook_turn_drops_foreign_reports_and_rename_rekeys_origin() {
     // Rename test: seed a remote report and rename studio -> buildbox.
     let zone = jiff::tz::TimeZone::UTC;
     let (buckets, usage, insights, workspaces) = sample_metrics_reports(&zone);
-    let studio = Outlook::Remote("studio".to_owned());
-    let buildbox = Outlook::Remote("buildbox".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let buildbox = Origin::Remote("buildbox".to_owned());
     rt.update(move |w, _| {
         w.metrics.pose_reports(
             super::PosedMetricsReports {
@@ -494,10 +494,10 @@ fn outlook_turn_drops_foreign_reports_and_rename_rekeys_origin() {
             MetricsRange::ThirtyDays,
             MetricsReadRefusal::Failed("remote down".to_owned()),
         );
-        w.metrics.turn_toward(&Outlook::Local);
+        w.metrics.turn_toward(&Origin::Local);
     });
     assert!(matches!(
-        rt.state.metrics.usage_content(&Outlook::Local),
+        rt.state.metrics.usage_content(&Origin::Local),
         super::UsageContent::Reading
     ));
 }

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use shaman_protocol::{
-    Outlook, SessionTimestamp,
+    Origin, SessionTimestamp,
     update::{
         ApplyJournal, ApplyPhase, ExternalManager, InstallKind, ManualGuidance, ManualReason,
         NewServer, ReleaseNotesResponse, ReleaseSummary, ReleaseTrack, RollbackNotice,
@@ -572,11 +572,11 @@ fn a_watched_apply_the_server_says_is_over_is_let_go_of() {
 #[test]
 fn the_confirmation_speaks_of_this_machine_alone() {
     assert_eq!(
-        scope_sentence(&Outlook::Local),
+        scope_sentence(&Origin::Local),
         "This updates and restarts Shaman on this machine. Every session is kept."
     );
     assert_eq!(
-        scope_sentence(&Outlook::Remote("studio".to_owned())),
+        scope_sentence(&Origin::Remote("studio".to_owned())),
         "This updates and restarts Shaman on this machine. Sessions on studio aren't affected."
     );
     assert_eq!(

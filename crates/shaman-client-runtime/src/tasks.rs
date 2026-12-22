@@ -21,7 +21,7 @@ use shaman_client_model::{
 };
 use shaman_managed_client::{Administration, ManagedClient, SessionCommands, SessionSubscription};
 use shaman_protocol::{
-    Outlook, RecentWorkspaceRequest, ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference,
+    Origin, RecentWorkspaceRequest, ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference,
     SkillCatalogRequest,
 };
 use tokio::task::JoinHandle;
@@ -69,7 +69,7 @@ pub(crate) struct SessionTasks {
     /// Servers concurrently. A fresh request supersedes only that exact
     /// surface-and-Origin conversation.
     listing_sessions: HashMap<
-        (shaman_client_model::listing::SessionListSurface, Outlook),
+        (shaman_client_model::listing::SessionListSurface, Origin),
         (SessionListRequest, JoinHandle<()>),
     >,
     /// The Workspace Picker's one listing in flight, superseded by the next
@@ -78,9 +78,9 @@ pub(crate) struct SessionTasks {
     /// The Model Picker's one listing in flight, superseded by the next
     /// opening or retry.
     listing_models: Option<(ModelListRequest, JoinHandle<()>)>,
-    listing_skills: Option<((Outlook, SkillCatalogRequest), JoinHandle<()>)>,
+    listing_skills: Option<((Origin, SkillCatalogRequest), JoinHandle<()>)>,
     catalog_sequence: u64,
-    catalog_origins: HashMap<Outlook, (u64, JoinHandle<()>)>,
+    catalog_origins: HashMap<Origin, (u64, JoinHandle<()>)>,
     /// The per-tree subscription a Client follows, named by the Session it
     /// was asked through.
     subagent_tree: Option<(SessionReference, JoinHandle<()>)>,
@@ -287,7 +287,7 @@ impl SessionTasks {
     pub(crate) fn reconcile_catalog_origins(
         &mut self,
         client: &ManagedClient,
-        wanted: HashSet<Outlook>,
+        wanted: HashSet<Origin>,
         arrivals: &Arrivals,
     ) {
         self.catalog_origins.retain(|outlook, (_, task)| {
@@ -314,7 +314,7 @@ impl SessionTasks {
     }
 
     /// Whether `id` is still the live catalog stream task tracked for `origin`.
-    pub(crate) fn is_current_catalog_origin(&self, origin: &Outlook, id: u64) -> bool {
+    pub(crate) fn is_current_catalog_origin(&self, origin: &Origin, id: u64) -> bool {
         self.catalog_origins
             .get(origin)
             .is_some_and(|(current, _)| *current == id)
@@ -323,7 +323,7 @@ impl SessionTasks {
     /// Drops the catalog stream entry for `origin` when its task `id` ends (as
     /// on removal or terminal failure), so no finished task lingers or blocks
     /// a future stream under the same name.
-    pub(crate) fn finish_catalog_origin(&mut self, origin: &Outlook, id: u64) {
+    pub(crate) fn finish_catalog_origin(&mut self, origin: &Origin, id: u64) {
         if self.is_current_catalog_origin(origin, id) {
             self.catalog_origins.remove(origin);
         }
@@ -373,7 +373,7 @@ impl SessionTasks {
     pub(crate) fn resolve_workspace(
         &mut self,
         commands: SessionCommands,
-        outlook: Outlook,
+        outlook: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         request: ResolveWorkspaceRequest,
@@ -410,7 +410,7 @@ impl SessionTasks {
         arrivals: &Arrivals,
     ) {
         self.schedule_workspace_resolution(
-            Outlook::Local,
+            Origin::Local,
             WorkspaceResolutionSurface::Outlook,
             request_id,
             async move { commands.recent_workspace(request).await },
@@ -423,7 +423,7 @@ impl SessionTasks {
     pub(crate) fn resolve_sidekick_workspace(
         &mut self,
         commands: SessionCommands,
-        outlook: Outlook,
+        outlook: Origin,
         request_id: u64,
         arrivals: &Arrivals,
     ) {
@@ -442,7 +442,7 @@ impl SessionTasks {
     /// its latest request is answered.
     fn schedule_workspace_resolution(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         resolution: impl Future<Output = Result<ResolvedWorkspace>> + Send + 'static,
@@ -655,7 +655,7 @@ impl SessionTasks {
     pub(crate) fn list_skills_if_needed(
         &mut self,
         commands: SessionCommands,
-        outlook: Outlook,
+        outlook: Origin,
         request: SkillCatalogRequest,
         arrivals: &Arrivals,
     ) {
@@ -686,7 +686,7 @@ impl SessionTasks {
     pub(crate) fn refresh_skills(
         &mut self,
         commands: SessionCommands,
-        outlook: Outlook,
+        outlook: Origin,
         request: SkillCatalogRequest,
         arrivals: &Arrivals,
     ) {
@@ -762,7 +762,7 @@ mod tests {
     #[tokio::test]
     async fn finish_catalog_origin_drops_only_matching_task_id() {
         let mut tasks = SessionTasks::default();
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let first = tokio::spawn(std::future::pending::<()>());
         tasks.catalog_origins.insert(studio.clone(), (1, first));
 
@@ -911,7 +911,7 @@ mod tests {
         .await
         .unwrap();
 
-        let ubuntu = Outlook::Remote("ubuntu".to_owned());
+        let ubuntu = Origin::Remote("ubuntu".to_owned());
         let mut sidebar = shaman_client_model::sidebar::SidebarListing::new(
             shaman_protocol::Workspace::directory(state_dir.path().to_path_buf()),
         );

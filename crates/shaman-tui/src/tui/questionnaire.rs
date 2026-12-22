@@ -137,7 +137,7 @@ pub(super) fn pending(snapshot: &SessionSnapshot) -> impl Iterator<Item = &Quest
 }
 
 impl QuestionnairePanels {
-    pub(super) fn discard_origin(&mut self, origin: &crate::protocol::Outlook) {
+    pub(super) fn discard_origin(&mut self, origin: &crate::protocol::Origin) {
         let sessions: Vec<_> = self
             .availability
             .keys()
@@ -181,7 +181,7 @@ impl QuestionnairePanels {
 
     /// Drops questionnaire drafts and catalog tracking held for a removed
     /// Remote.
-    pub(super) fn forget_origin(&mut self, outlook: &crate::protocol::Outlook) {
+    pub(super) fn forget_origin(&mut self, outlook: &crate::protocol::Origin) {
         self.drafts
             .retain(|(session, _), _| session.origin != *outlook);
         self.availability
@@ -203,7 +203,7 @@ impl QuestionnairePanels {
 
     pub(super) fn retain_origin(
         &mut self,
-        origin: &crate::protocol::Outlook,
+        origin: &crate::protocol::Origin,
         sessions: &[crate::protocol::SessionId],
     ) {
         let removed: Vec<_> = self

@@ -315,12 +315,12 @@ fn too_long(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use shaman_protocol::{Outlook, SessionId};
+    use shaman_protocol::{Origin, SessionId};
 
     use super::*;
 
     fn session() -> SessionReference {
-        SessionReference::new(Outlook::Local, SessionId::new())
+        SessionReference::new(Origin::Local, SessionId::new())
     }
 
     #[test]

@@ -45,7 +45,7 @@ use ratatui::layout::{Position, Rect};
 use uuid::Uuid;
 
 use crate::protocol::{
-    InsightsQuery, InsightsReport, Outlook, SessionTimestamp, UsageMetricsBreakdown,
+    InsightsQuery, InsightsReport, Origin, SessionTimestamp, UsageMetricsBreakdown,
     UsageMetricsKey, UsageMetricsQuery, UsageMetricsReport,
 };
 
@@ -421,8 +421,8 @@ struct RangeReads<T, C = ()> {
     /// The last answer kept for each range, so switching between tabs or
     /// ranges reads nothing again. Only what was read from the Outlook the
     /// view is turned toward is shown.
-    kept: HashMap<MetricsRange, (Outlook, T)>,
-    refused: Option<(Outlook, MetricsRange, MetricsReadRefusal)>,
+    kept: HashMap<MetricsRange, (Origin, T)>,
+    refused: Option<(Origin, MetricsRange, MetricsReadRefusal)>,
 }
 
 /// A read awaited: its request, the Outlook it asked, the range it asked
@@ -430,7 +430,7 @@ struct RangeReads<T, C = ()> {
 #[derive(Clone, Debug)]
 struct AskedRead<C> {
     request_id: Uuid,
-    origin: Outlook,
+    origin: Origin,
     range: MetricsRange,
     context: C,
 }
@@ -447,7 +447,7 @@ impl<T, C> Default for RangeReads<T, C> {
 
 impl<T, C> RangeReads<T, C> {
     /// What is kept for `range` from `origin`, where anything is.
-    fn kept(&self, origin: &Outlook, range: MetricsRange) -> Option<&T> {
+    fn kept(&self, origin: &Origin, range: MetricsRange) -> Option<&T> {
         self.kept
             .get(&range)
             .filter(|(read_from, _)| read_from == origin)
@@ -455,14 +455,14 @@ impl<T, C> RangeReads<T, C> {
     }
 
     /// Whether the read of `range` from `origin` is on its way.
-    fn is_reading(&self, origin: &Outlook, range: MetricsRange) -> bool {
+    fn is_reading(&self, origin: &Origin, range: MetricsRange) -> bool {
         self.asked
             .as_ref()
             .is_some_and(|asked| asked.origin == *origin && asked.range == range)
     }
 
     /// Why the last read of `range` from `origin` was refused, where it was.
-    fn refusal(&self, origin: &Outlook, range: MetricsRange) -> Option<&MetricsReadRefusal> {
+    fn refusal(&self, origin: &Origin, range: MetricsRange) -> Option<&MetricsReadRefusal> {
         self.refused
             .as_ref()
             .filter(|(refused_by, refused, _)| refused_by == origin && *refused == range)
@@ -470,7 +470,7 @@ impl<T, C> RangeReads<T, C> {
     }
 
     /// Awaits a read of `range` from `origin`, answering its request.
-    fn ask(&mut self, origin: Outlook, range: MetricsRange, context: C) -> Uuid {
+    fn ask(&mut self, origin: Origin, range: MetricsRange, context: C) -> Uuid {
         let request_id = Uuid::new_v4();
         self.asked = Some(AskedRead {
             request_id,
@@ -512,7 +512,7 @@ impl<T, C> RangeReads<T, C> {
 
     /// Says why `range` has nothing fresh from `origin`, giving up the read
     /// awaited. What is already kept for it stays, the refusal beside it.
-    fn refuse(&mut self, origin: Outlook, range: MetricsRange, refusal: MetricsReadRefusal) {
+    fn refuse(&mut self, origin: Origin, range: MetricsRange, refusal: MetricsReadRefusal) {
         self.asked = None;
         self.refused = Some((origin, range, refusal));
     }
@@ -528,7 +528,7 @@ impl<T, C> RangeReads<T, C> {
 
     /// Lets go of everything kept, awaited, or refused that is not of
     /// `outlook`'s Server.
-    fn keep_only(&mut self, outlook: &Outlook) {
+    fn keep_only(&mut self, outlook: &Origin) {
         self.kept.retain(|_, (origin, _)| origin == outlook);
         if self
             .asked
@@ -687,12 +687,12 @@ pub(in crate::tui) struct InsightsView {
 
 impl InsightsView {
     /// The report kept for `range` from `origin`, where one is.
-    fn report(&self, origin: &Outlook, range: MetricsRange) -> Option<&KeptReport> {
+    fn report(&self, origin: &Origin, range: MetricsRange) -> Option<&KeptReport> {
         self.reports.kept(origin, range)
     }
 
     /// The Workspaces kept for `range` from `origin`, where they are.
-    fn workspaces_of(&self, origin: &Outlook, range: MetricsRange) -> Option<&[WorkspaceRow]> {
+    fn workspaces_of(&self, origin: &Origin, range: MetricsRange) -> Option<&[WorkspaceRow]> {
         self.workspaces
             .kept(origin, range)
             .map(|kept| kept.rows.as_slice())
@@ -702,7 +702,7 @@ impl InsightsView {
     /// with neither on its way, so that showing it must read them. A range
     /// whose read was refused lacks one, so showing it again reads it
     /// again.
-    pub(in crate::tui) fn lacks(&self, origin: &Outlook, range: MetricsRange) -> bool {
+    pub(in crate::tui) fn lacks(&self, origin: &Origin, range: MetricsRange) -> bool {
         let lacking =
             self.report(origin, range).is_none() || self.workspaces_of(origin, range).is_none();
         lacking && !self.is_reading(origin, range) && !self.workspaces.is_reading(origin, range)
@@ -713,7 +713,7 @@ impl InsightsView {
     /// refused in the tab instead.
     pub(in crate::tui) fn ask(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         range: MetricsRange,
         now: SessionTimestamp,
         zone: &TimeZone,
@@ -763,7 +763,7 @@ impl InsightsView {
 
     /// Lets go of everything read from, or asked of, any Server but the one
     /// `outlook` names, as the Outlook turns toward it.
-    pub(in crate::tui) fn keep_only(&mut self, outlook: &Outlook) {
+    pub(in crate::tui) fn keep_only(&mut self, outlook: &Origin) {
         self.reports.keep_only(outlook);
         self.workspaces.keep_only(outlook);
     }
@@ -819,7 +819,7 @@ impl InsightsView {
     /// stored before Shaman timed Turns, which only All time, reaching back
     /// to the first moment a Turn can be placed at, would otherwise hold:
     /// as its Workspace read says.
-    pub(in crate::tui) fn leaves_out_untimed(&self, origin: &Outlook, range: MetricsRange) -> bool {
+    pub(in crate::tui) fn leaves_out_untimed(&self, origin: &Origin, range: MetricsRange) -> bool {
         range == MetricsRange::AllTime
             && self
                 .workspaces
@@ -832,7 +832,7 @@ impl InsightsView {
     /// beside it.
     pub(in crate::tui) fn refuse(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         range: MetricsRange,
         refusal: MetricsReadRefusal,
     ) {
@@ -847,14 +847,14 @@ impl InsightsView {
     }
 
     /// Whether a read of `range` from `origin` is on its way.
-    pub(in crate::tui) fn is_reading(&self, origin: &Outlook, range: MetricsRange) -> bool {
+    pub(in crate::tui) fn is_reading(&self, origin: &Origin, range: MetricsRange) -> bool {
         self.reports.is_reading(origin, range)
     }
 
     /// What the Workspaces panel shows for `range`, read from `origin`.
     pub(super) fn workspaces_content(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         range: MetricsRange,
     ) -> WorkspacesContent<'_> {
         match (
@@ -871,7 +871,7 @@ impl InsightsView {
     /// `range` from `origin`, where it ranks that many.
     pub(in crate::tui) fn workspace(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         range: MetricsRange,
         item: usize,
     ) -> Option<UsageMetricsKey> {
@@ -881,14 +881,14 @@ impl InsightsView {
 
     /// How many items `panel` offers for selection in what is shown for
     /// `range` from `origin`: none before its report lands.
-    fn items(&self, origin: &Outlook, range: MetricsRange, panel: InsightsPanel) -> usize {
+    fn items(&self, origin: &Origin, range: MetricsRange, panel: InsightsPanel) -> usize {
         let workspaces = self.workspaces_of(origin, range).unwrap_or_default();
         self.report(origin, range)
             .map_or(0, |kept| panel.items(kept, workspaces))
     }
 
     /// What the tab shows for `range`, read from `origin`.
-    pub(super) fn content(&self, origin: &Outlook, range: MetricsRange) -> InsightsContent<'_> {
+    pub(super) fn content(&self, origin: &Origin, range: MetricsRange) -> InsightsContent<'_> {
         match (
             self.report(origin, range),
             self.reports.refusal(origin, range),
@@ -903,7 +903,7 @@ impl InsightsView {
     /// again, where it could not.
     pub(in crate::tui) fn stale_because(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         range: MetricsRange,
     ) -> Option<&MetricsReadRefusal> {
         self.report(origin, range)
@@ -1026,7 +1026,7 @@ impl InsightsView {
     /// does not scroll.
     pub(in crate::tui) fn scroll(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         range: MetricsRange,
         panel: InsightsPanel,
         to: RowScroll,
@@ -1064,12 +1064,7 @@ impl InsightsView {
     /// shown for `range` from `origin`, stopping at the first and last.
     /// With no panel focused, or none of its items to select, it does
     /// nothing.
-    pub(in crate::tui) fn move_item(
-        &mut self,
-        origin: &Outlook,
-        range: MetricsRange,
-        to: ItemMove,
-    ) {
+    pub(in crate::tui) fn move_item(&mut self, origin: &Origin, range: MetricsRange, to: ItemMove) {
         let Some(panel) = self.focused else {
             return;
         };
@@ -1095,7 +1090,7 @@ impl InsightsView {
     /// `origin`, focusing the panel, where it has that item.
     pub(in crate::tui) fn select_item(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         range: MetricsRange,
         panel: InsightsPanel,
         item: usize,
@@ -1200,7 +1195,7 @@ impl InsightsView {
 #[cfg(test)]
 mod tests {
     use super::{
-        InsightsContent, InsightsPanelView as _, InsightsView, Laid, MetricsRange, Outlook, PANELS,
+        InsightsContent, InsightsPanelView as _, InsightsView, Laid, MetricsRange, Origin, PANELS,
     };
     use crate::protocol::{InsightsReport, SessionTimestamp};
 
@@ -1278,7 +1273,7 @@ mod tests {
         let range = MetricsRange::ThirtyDays;
         let request_id = view
             .ask(
-                Outlook::Local,
+                Origin::Local,
                 range,
                 SessionTimestamp(1_800_000_000_000),
                 &jiff::tz::TimeZone::UTC,
@@ -1286,17 +1281,17 @@ mod tests {
             .expect("a placeable moment")
             .request_id;
         view.receive(request_id, Ok(InsightsReport::default()));
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
 
         assert!(matches!(
-            view.content(&Outlook::Local, range),
+            view.content(&Origin::Local, range),
             InsightsContent::Report(_)
         ));
         assert!(matches!(
             view.content(&studio, range),
             InsightsContent::Reading
         ));
-        assert!(!view.lacks(&Outlook::Local, range));
+        assert!(!view.lacks(&Origin::Local, range));
         assert!(view.lacks(&studio, range));
     }
 }

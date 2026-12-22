@@ -42,7 +42,7 @@ use super::{
 use crate::{
     protocol::{
         IssueCommentAudience, IssueLinkSource, IssueReactionGroup, IssueState, IssueStateCategory,
-        Outlook, PullRequestState, SessionTimestamp,
+        Origin, PullRequestState, SessionTimestamp,
     },
     theme::Theme,
     tui::{
@@ -1316,8 +1316,8 @@ fn render_inspector(
             theme.accent.primary,
         );
         let place = match &session.session.origin {
-            Outlook::Local => String::new(),
-            Outlook::Remote(remote) => format!("[{}] ", remote),
+            Origin::Local => String::new(),
+            Origin::Remote(remote) => format!("[{}] ", remote),
         };
         let source = match session.source {
             IssueLinkSource::Manual => "linked by you",

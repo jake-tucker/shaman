@@ -249,7 +249,7 @@ fn a_watch_stop_that_fails_offers_the_gesture_again() {
     application
         .handle_event(ApplicationEvent::SessionOperationFailed {
             asked_from: Some(shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 session_id,
             )),
             error: "Provider watch stop failed".to_owned(),

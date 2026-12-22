@@ -18,7 +18,7 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, EffectiveSettings, FileChange, FileChangeDiffSummary,
-    FileChangeDiffs, FileDiff, FileDiffSummary, GroupPosture, Outlook, SessionReference,
+    FileChangeDiffs, FileDiff, FileDiffSummary, GroupPosture, Origin, SessionReference,
     SessionRevision, SessionSnapshot, TurnStatus,
 };
 
@@ -72,7 +72,7 @@ fn ctrl_letter(platform: Platform, letter: char) -> Key {
 }
 
 fn open_session(
-    origin: Outlook,
+    origin: Origin,
     snapshot: &SessionSnapshot,
     edit_settings: impl FnOnce(&mut EffectiveSettings),
 ) -> (
@@ -98,7 +98,7 @@ fn open_session(
         let reference = reference.clone();
         let snapshot = snapshot.clone();
         move |window, _| {
-            if origin != Outlook::Local {
+            if origin != Origin::Local {
                 fixtures::turned(window, origin);
             }
             window.open_session(reference.clone());
@@ -182,7 +182,7 @@ fn a_file_change_with_a_kept_diff_opens_under_its_row_and_has_a_second_way_into_
     let (snapshot, _, ids) =
         active_turn_with_activities(|turn| vec![fixtures::edit(turn, "src/transcript.rs")]);
     let edit_id = ids[0];
-    let (mut rt, mut replies, reference) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, mut replies, reference) = open_session(Origin::Local, &snapshot, |_| ());
     let key = activity_key(edit_id);
 
     // Clicking the File Change row opens it inline and asks the runtime for its diffs.
@@ -295,7 +295,7 @@ fn a_file_change_with_no_diff_shows_its_paths_alone_and_does_not_open_and_too_la
         };
         vec![single_no_diff, multi_no_diff, too_large, kept_over_cap]
     });
-    let (mut rt, mut replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, mut replies, _) = open_session(Origin::Local, &snapshot, |_| ());
 
     // Single-file no-diff: non-interactive group, no Diff Sheet button, does not open.
     let single_key = activity_key(ids[0]);
@@ -396,7 +396,7 @@ fn a_working_file_change_shows_its_paths_and_no_growing_diff() {
             }),
         }]
     });
-    let (mut rt, mut replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, mut replies, _) = open_session(Origin::Local, &snapshot, |_| ());
     let key = activity_key(ids[0]);
 
     assert_eq!(element(&rt, &line_key(&key)).role, "group");
@@ -412,7 +412,7 @@ fn a_working_file_change_shows_its_paths_and_no_growing_diff() {
 #[test]
 fn an_unreachable_remote_shows_its_message_and_loads_on_recovery_and_other_failure_offers_try_again_and_sheet_opens_either_way()
  {
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let (snapshot, _, ids) = active_turn_with_activities(|turn| {
         vec![
             fixtures::edit(turn, "src/first.rs"),
@@ -524,7 +524,7 @@ fn a_fetched_diff_is_kept_for_the_session_and_refetched_when_the_activity_summar
     let (mut snapshot, _, ids) =
         active_turn_with_activities(|turn| vec![fixtures::edit(turn, "src/lib.rs")]);
     let edit_id = ids[0];
-    let (mut rt, mut replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, mut replies, _) = open_session(Origin::Local, &snapshot, |_| ());
     let key = activity_key(edit_id);
 
     // Open -> fetch -> deliver.
@@ -577,7 +577,7 @@ fn a_fetched_diff_is_kept_for_the_session_and_refetched_when_the_activity_summar
 
 #[test]
 fn a_pre_route_remote_answering_empty_reads_as_a_file_change_with_no_diff() {
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let (snapshot, _, ids) =
         active_turn_with_activities(|turn| vec![fixtures::edit(turn, "src/old_remote.rs")]);
     let edit_id = ids[0];
@@ -613,7 +613,7 @@ fn diff_sheet_keyboard_steps_side_list_pages_diff_reaches_layout_switch_by_tab_a
         ]
     });
     let (read_id, cmd_id, edit_id) = (ids[0], ids[1], ids[2]);
-    let (mut rt, mut replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, mut replies, _) = open_session(Origin::Local, &snapshot, |_| ());
 
     // Ensure the composer holds focus before opening the Diff Sheet so we verify focus returns
     // cleanly on close (spec E10).
@@ -807,7 +807,7 @@ fn reconcile_in_window_fetches_diffs_on_expanded_posture_switch_back_and_active_
     let _ = asked(&mut replies);
 
     // Attach under expanded posture -> settled File Change fetches immediately.
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     rt.update({
         let reference = reference.clone();
         move |window, _| window.open_session(reference)
@@ -842,7 +842,7 @@ fn reconcile_in_window_fetches_diffs_on_expanded_posture_switch_back_and_active_
     // Switch to Session B and back to Session A -> expanded File Changes refetch on re-attach.
     let other_session = fixtures::session();
     let other_snap = fixtures::snapshot(&other_session, "Other");
-    let other_ref = SessionReference::new(Outlook::Local, other_session.id);
+    let other_ref = SessionReference::new(Origin::Local, other_session.id);
     rt.update({
         let other_ref = other_ref.clone();
         move |window, _| window.open_session(other_ref)
@@ -904,7 +904,7 @@ fn mixed_kept_and_paths_only_file_change_renders_both_inline_and_in_diff_sheet()
         }]
     });
     let edit_id = ids[0];
-    let (mut rt, mut replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, mut replies, _) = open_session(Origin::Local, &snapshot, |_| ());
     let key = activity_key(edit_id);
 
     press(&mut rt, &line_key(&key));
@@ -944,7 +944,7 @@ fn too_large_only_file_change_updates_when_summary_revision_changes() {
         vec![fixtures::edit_too_large(turn, "src/first_big.rs")]
     });
     let edit_id = ids[0];
-    let (mut rt, _replies, _) = open_session(Outlook::Local, &snapshot, |_| ());
+    let (mut rt, _replies, _) = open_session(Origin::Local, &snapshot, |_| ());
     let key = activity_key(edit_id);
 
     press(&mut rt, &line_key(&key));
@@ -1326,7 +1326,7 @@ async fn assert_copilot_captured_diffs_parse_through_server() {
 
     let diffs = server
         .user
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .file_change_diffs(session_id, activity_id)
         .await
         .expect("fetch file_change_diffs");

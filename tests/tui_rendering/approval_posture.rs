@@ -53,7 +53,7 @@ fn cycle_and_picker_use_the_typed_approval_posture_without_losing_the_draft() {
         transition,
         ApplicationTransition::UpdateApprovalPosture {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 session_id
             ),
             request: shaman::protocol::UpdateApprovalPostureRequest {
@@ -107,7 +107,7 @@ fn cycle_and_picker_use_the_typed_approval_posture_without_losing_the_draft() {
             .unwrap(),
         ApplicationTransition::UpdateApprovalPosture {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 session_id
             ),
             request: shaman::protocol::UpdateApprovalPostureRequest { posture: None },
@@ -271,7 +271,7 @@ fn the_pointer_focuses_a_posture_and_pressing_one_chooses_it() {
         left_click_at(&mut application, untrusted),
         ApplicationTransition::UpdateApprovalPosture {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 session_id
             ),
             request: shaman::protocol::UpdateApprovalPostureRequest {

@@ -710,7 +710,7 @@ impl Reader {
         self.application
             .handle_event(shaman::tui::ApplicationEvent::PromptAdmissionSucceeded {
                 session: shaman::protocol::SessionReference::new(
-                    shaman::protocol::Outlook::Local,
+                    shaman::protocol::Origin::Local,
                     session_id,
                 ),
                 prompt_id: request.prompt.id,

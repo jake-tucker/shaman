@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shaman_protocol::{
-    BranchPullRequestStatus, BranchPullRequestStatusRequest, CheckoutId, GitStackedAction, Outlook,
+    BranchPullRequestStatus, BranchPullRequestStatusRequest, CheckoutId, GitStackedAction, Origin,
     PullRequestState, RepositoryId, SessionId, SessionReference, WorkingTreeChange,
     WorkingTreeStatus,
 };
@@ -21,7 +21,7 @@ const BRANCHES_KEPT: usize = 512;
 /// One Worktree, on the Server whose it is.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WorktreeAt {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub checkout: CheckoutId,
 }
 
@@ -225,7 +225,7 @@ impl PullRequestWork {
 
     /// Takes in which pull request a branch of `origin`'s has, as its Server
     /// answered or announced it, unless something read later is held.
-    pub fn take_branch_status(&mut self, origin: &Outlook, status: BranchPullRequestStatus) {
+    pub fn take_branch_status(&mut self, origin: &Origin, status: BranchPullRequestStatus) {
         let key = (
             origin.clone(),
             status.repository_id.clone(),
@@ -265,7 +265,7 @@ impl PullRequestWork {
     /// read.
     pub fn branch_status(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         repository: &RepositoryId,
         branch: &str,
     ) -> Option<&BranchPullRequestStatus> {

@@ -4,7 +4,7 @@
 
 use shaman_protocol::{
     IssueLinkRequest, IssueLinkSource, IssueLinkedSession, IssueLinkedSessionsRequest,
-    LinkSessionIssueRequest, Outlook, SessionReference, SessionSummary, SessionTimestamp,
+    LinkSessionIssueRequest, Origin, SessionReference, SessionSummary, SessionTimestamp,
     UnlinkSessionIssueRequest,
 };
 
@@ -105,7 +105,7 @@ impl IssuesBrowser {
         &mut self,
         id: u64,
         at: &IssueAt,
-        server: &Outlook,
+        server: &Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         let Some(linked) = self
@@ -136,7 +136,7 @@ impl IssuesBrowser {
     /// A Session on `origin`'s Server was linked to an issue or let go of
     /// one, by whoever did it: which Sessions link the issue shown is read
     /// again.
-    pub fn links_changed(&mut self, origin: &Outlook) {
+    pub fn links_changed(&mut self, origin: &Origin) {
         for held in self.details.values_mut() {
             if let Some(linked) = held.linked.get_mut(origin) {
                 linked.make_stale();
@@ -209,7 +209,7 @@ impl IssuesBrowser {
     pub(super) fn take_sessions(
         &mut self,
         id: u64,
-        origin: &Outlook,
+        origin: &Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         let now = self.now();

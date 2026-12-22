@@ -19,7 +19,7 @@ use shaman::{
         ApprovalSubject, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
         EffectiveSettings, ModelAvailability, ModelCatalog, ModelId, ModelOptionChoice,
         ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
-        ModelOptionRole, Outlook, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling,
+        ModelOptionRole, Origin, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling,
         Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, ProviderCatalogStatus,
         ProviderId, ProviderModelCatalog, RemoteHealth, RemoteStatus, Repository, RepositoryId,
         RepositoryLocation, SessionApprovalPosture, SessionErrorCode, SessionId, SessionReference,
@@ -32,8 +32,8 @@ use shaman::{
     },
 };
 
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 fn without(capability: PeerCapability) -> PeerGrant {

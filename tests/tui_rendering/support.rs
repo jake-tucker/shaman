@@ -16,7 +16,7 @@ use shaman::{
         Activity, ActivityId, AgentSelection, Approval, ApprovalId, ApprovalOutcome,
         ApprovalSubject, Decision, EffectiveSettings, ExecutionDirectory, Health, LifecycleState,
         Message, MessageId, MessageRole, MessageStatus, ModelAvailability, ModelDescriptor,
-        ModelId, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, ProviderId,
+        ModelId, Origin, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, ProviderId,
         Question, Questionnaire, QuestionnaireId, QuestionnaireOutcome, ResolveWorkspaceRequest,
         ServerIdentity, Session, SessionChange, SessionId, SessionListItem, SessionRevision,
         SessionSnapshot, SessionStatus, SessionSummary, SessionTimestamp, SettingMutation,
@@ -576,7 +576,7 @@ pub fn press_new_session(application: &mut Application) -> ApplicationTransition
 pub fn workspace_resolution(
     transition: &ApplicationTransition,
 ) -> Option<(
-    Outlook,
+    Origin,
     WorkspaceResolutionSurface,
     u64,
     ResolveWorkspaceRequest,
@@ -1270,7 +1270,7 @@ pub fn studio_stops_answering_because(
 ) {
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: shaman::protocol::Outlook::Remote("studio".to_owned()),
+            outlook: shaman::protocol::Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
                 attempt,
                 retry_in,
@@ -1317,7 +1317,7 @@ pub fn own_server_replaced(application: &mut Application) -> ApplicationTransiti
 
 /// The grace period for one Origin's loss runs out, which is what lets the
 /// loss be drawn at all.
-pub fn grace_elapses(application: &mut Application, outlook: shaman::protocol::Outlook) {
+pub fn grace_elapses(application: &mut Application, outlook: shaman::protocol::Origin) {
     application
         .handle_event(ApplicationEvent::ReconnectGraceElapsed(outlook))
         .expect("elapse the reconnect grace period");

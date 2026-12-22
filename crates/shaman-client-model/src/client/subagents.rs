@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use shaman_protocol::{
-    Activity, ActivityStatus, Outlook, ProviderId, SessionReference, SessionSnapshot,
+    Activity, ActivityStatus, Origin, ProviderId, SessionReference, SessionSnapshot,
     SubagentTreeEntry, TurnStatus, Waiting,
 };
 
@@ -428,9 +428,10 @@ impl ClientModel {
                     origin: entry.origin,
                     origin_fingerprint: entry.origin_fingerprint,
                 });
-                let lives_on = reach.origin().cloned().unwrap_or_else(|| {
-                    Outlook::Remote(entry.origin.unwrap_or_default().to_owned())
-                });
+                let lives_on = reach
+                    .origin()
+                    .cloned()
+                    .unwrap_or_else(|| Origin::Remote(entry.origin.unwrap_or_default().to_owned()));
                 let reference = SessionReference::new(lives_on, entry.session_id);
                 let paired = reach.origin().is_some();
                 let unreachable = self.connection.is_unreachable(&reference.origin);
@@ -540,7 +541,7 @@ impl ClientModel {
 
     /// Whether a Provider on an Origin stops one of its Subagents on its own,
     /// as that Origin's catalog declares.
-    fn stops_alone(&self) -> impl Fn(&Outlook, &ProviderId) -> bool + '_ {
+    fn stops_alone(&self) -> impl Fn(&Origin, &ProviderId) -> bool + '_ {
         |origin, provider| {
             self.model_picker
                 .capabilities_on(origin, provider)
@@ -585,7 +586,7 @@ impl ClientModel {
     }
 
     /// Whether `origin` is a Remote currently answering (not Unreachable).
-    pub fn is_origin_reachable(&self, origin: &Outlook) -> bool {
+    pub fn is_origin_reachable(&self, origin: &Origin) -> bool {
         !self.connection.is_unreachable(origin)
     }
 }
@@ -626,7 +627,7 @@ mod tests {
     use std::time::Instant;
 
     use shaman_protocol::{
-        Activity, ActivityStatus, ExecutionDirectory, ModelAvailability, Outlook, ProviderId,
+        Activity, ActivityStatus, ExecutionDirectory, ModelAvailability, Origin, ProviderId,
         Remote, RemoteStatus, Session, SessionId, SessionReference, SessionRevision,
         SessionSnapshot, SessionStatus, SessionTimestamp, SubagentTreeEntry, SubagentTreeRevision,
         SubagentTreeSnapshot, SubagentTreeTopLevel, Workspace,
@@ -692,7 +693,7 @@ mod tests {
     #[test]
     fn removing_a_remote_purges_subagent_tree_picker_aside_focus_and_catalog_origins() {
         let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
 
         // Pair `studio` first.
         let _ = model.apply(ClientEvent::Lifecycle {
@@ -879,7 +880,7 @@ mod tests {
             moment: Instant::now(),
         });
         let (p, r, m) = (SessionId::new(), SessionId::new(), SessionId::new());
-        let a = Outlook::Remote("a".to_owned());
+        let a = Origin::Remote("a".to_owned());
         hear_remotes(
             &mut model,
             vec![remote("studio", "studio-fp"), remote("a", "a-fp")],
@@ -901,13 +902,13 @@ mod tests {
         assert_eq!(
             tree.reference_to(Some("workshop"), r),
             Some(SessionReference::new(
-                Outlook::Remote("studio".to_owned()),
+                Origin::Remote("studio".to_owned()),
                 r
             ))
         );
         assert_eq!(
             tree.reference_to(Some("laptop"), m),
-            Some(SessionReference::new(Outlook::Local, m))
+            Some(SessionReference::new(Origin::Local, m))
         );
 
         // Renaming studio here reaches the same entry under its new name.
@@ -922,13 +923,13 @@ mod tests {
         assert_eq!(
             tree.reference_to(Some("workshop"), r),
             Some(SessionReference::new(
-                Outlook::Remote("atelier".to_owned()),
+                Origin::Remote("atelier".to_owned()),
                 r
             ))
         );
         assert_eq!(
             model.subagent_tree().catalog_origins(),
-            HashSet::from([Outlook::Remote("atelier".to_owned())])
+            HashSet::from([Origin::Remote("atelier".to_owned())])
         );
 
         // Removing it leaves the entry standing, not paired.
@@ -944,8 +945,8 @@ mod tests {
         );
     }
 
-    fn studio() -> Outlook {
-        Outlook::Remote("studio".to_owned())
+    fn studio() -> Origin {
+        Origin::Remote("studio".to_owned())
     }
 
     /// The Session of a remote brokered Subagent `session_id` on studio,
@@ -980,7 +981,7 @@ mod tests {
         };
         recovering(&mut model);
 
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert_eq!(
             model.unreachable_remote().map(|remote| remote.name),
             Some("studio"),
@@ -988,7 +989,7 @@ mod tests {
         );
 
         let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
-            SessionReference::new(Outlook::Local, p),
+            SessionReference::new(Origin::Local, p),
             Instant::now(),
         )));
         assert!(
@@ -1005,7 +1006,7 @@ mod tests {
         let (p, r, c) = (SessionId::new(), SessionId::new(), SessionId::new());
         open_tree(
             &mut model,
-            SessionReference::new(Outlook::Local, p),
+            SessionReference::new(Origin::Local, p),
             vec![
                 remote_entry(entry(r, p), "studio", "studio-fp", None),
                 remote_entry(entry(c, r), "studio", "studio-fp", Some("studio")),
@@ -1028,12 +1029,12 @@ mod tests {
     #[test]
     fn opening_a_remote_subagent_from_its_parents_tree_keeps_the_outlook_on_the_trees_origin() {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();
-        let parent = SessionReference::new(Outlook::Local, p);
+        let parent = SessionReference::new(Origin::Local, p);
         let remote = SessionReference::new(studio(), r);
 
         open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
 
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert_eq!(model.open().reference(), Some(&remote));
         assert_eq!(
             model.session_header().and_then(|header| header.remote),
@@ -1088,7 +1089,7 @@ mod tests {
             moment: Instant::now(),
         });
 
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert_eq!(
             model.notices().showing().map(|notice| notice.kind.clone()),
             Some(crate::notice::NoticeKind::NewerRemote("studio".to_owned())),
@@ -1108,7 +1109,7 @@ mod tests {
         );
         assert_eq!(
             model.subagent_tree_request(),
-            Some(SessionReference::new(Outlook::Local, p))
+            Some(SessionReference::new(Origin::Local, p))
         );
 
         open_attached(
@@ -1118,9 +1119,9 @@ mod tests {
         );
         assert_eq!(
             model.open_subagent_parent(),
-            Some(SessionReference::new(Outlook::Local, p))
+            Some(SessionReference::new(Origin::Local, p))
         );
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
     }
 
     #[test]
@@ -1131,12 +1132,12 @@ mod tests {
         snapshot.session.parent = Some(p);
         open_attached(
             &mut model,
-            SessionReference::new(Outlook::Local, child),
+            SessionReference::new(Origin::Local, child),
             snapshot,
         );
         assert_eq!(
             model.open_subagent_parent(),
-            Some(SessionReference::new(Outlook::Local, p))
+            Some(SessionReference::new(Origin::Local, p))
         );
 
         // A peer-owned Subagent opened directly has no parent this Client
@@ -1144,7 +1145,7 @@ mod tests {
         let r = SessionId::new();
         open_attached(
             &mut model,
-            SessionReference::new(Outlook::Local, r),
+            SessionReference::new(Origin::Local, r),
             remote_subagent_snapshot(r, p),
         );
         assert!(model.is_subagent_session());
@@ -1157,7 +1158,7 @@ mod tests {
         let (p, r) = (SessionId::new(), SessionId::new());
         open_attached(
             &mut model,
-            SessionReference::new(Outlook::Local, r),
+            SessionReference::new(Origin::Local, r),
             remote_subagent_snapshot(r, p),
         );
 
@@ -1185,7 +1186,7 @@ mod tests {
         assert_eq!(model.subagent_from_peer(), None);
         assert_eq!(
             model.subagent_bar().and_then(|bar| bar.parent),
-            Some(SessionReference::new(Outlook::Local, p))
+            Some(SessionReference::new(Origin::Local, p))
         );
     }
 
@@ -1238,7 +1239,7 @@ mod tests {
             (&mut on_studio, studio(), "Capped by studio's posture limit"),
             (
                 &mut on_this_machine,
-                Outlook::Local,
+                Origin::Local,
                 "Capped by laptop's posture limit",
             ),
         ] {
@@ -1254,7 +1255,7 @@ mod tests {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();
         let remote = SessionReference::new(studio(), r);
         open_attached(&mut model, remote, remote_subagent_snapshot(r, p));
-        let parent = SessionReference::new(Outlook::Local, p);
+        let parent = SessionReference::new(Origin::Local, p);
         assert_eq!(model.sidebar_highlight().as_ref(), Some(&parent));
         model
             .apply(ClientEvent::SessionSettled { session: parent })
@@ -1279,7 +1280,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(applied.ended, Some(remote));
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
     }
 
     /// Whether the model raised a Notice that a Remote's Pairing ended.
@@ -1295,7 +1296,7 @@ mod tests {
     fn a_remote_subagents_pairing_removed_while_open_steps_back_to_its_parent() {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();
         let remote = SessionReference::new(studio(), r);
-        let parent = SessionReference::new(Outlook::Local, p);
+        let parent = SessionReference::new(Origin::Local, p);
         open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
 
         use crate::draft::DraftKey;
@@ -1328,7 +1329,7 @@ mod tests {
             })
         );
         assert_eq!(model.open().route(), Some(&parent));
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert!(applied.outlook_left_remote.is_none());
         assert!(told_remote_ended(&model));
         assert_eq!(model.subagent_tree_request(), Some(parent));
@@ -1338,7 +1339,7 @@ mod tests {
     fn a_remote_subagents_pairing_revoked_or_incompatible_while_open_steps_back_too() {
         for status in [RemoteStatus::Revoked, RemoteStatus::Behind] {
             let (mut model, p, r, _) = local_tree_with_remote_subagents();
-            let parent = SessionReference::new(Outlook::Local, p);
+            let parent = SessionReference::new(Origin::Local, p);
             open_attached(
                 &mut model,
                 SessionReference::new(studio(), r),
@@ -1363,7 +1364,7 @@ mod tests {
                 "{status:?}"
             );
             assert_eq!(model.open().route(), Some(&parent));
-            assert_eq!(model.outlook(), &Outlook::Local);
+            assert_eq!(model.outlook(), &Origin::Local);
             assert!(told_remote_ended(&model), "{status:?}");
         }
     }
@@ -1378,7 +1379,7 @@ mod tests {
         let applied = hear_remotes(&mut model, Vec::new());
 
         // Its spawner `R` went with studio; `P` survives.
-        let parent = SessionReference::new(Outlook::Local, p);
+        let parent = SessionReference::new(Origin::Local, p);
         assert_eq!(applied.ended, Some(SessionReference::new(studio(), c)));
         assert!(!applied.left);
         assert_eq!(
@@ -1389,7 +1390,7 @@ mod tests {
             })
         );
         assert_eq!(model.open().route(), Some(&parent));
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert!(told_remote_ended(&model));
     }
 
@@ -1398,7 +1399,7 @@ mod tests {
         let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
         hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
         let (p, r) = (SessionId::new(), SessionId::new());
-        let parent = SessionReference::new(Outlook::Local, p);
+        let parent = SessionReference::new(Origin::Local, p);
         let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenInTree {
             session: SessionReference::new(studio(), r),
             tree: parent.clone(),
@@ -1431,7 +1432,7 @@ mod tests {
         assert!(applied.left);
         assert_eq!(applied.stepped_back, None);
         assert_eq!(model.open().route(), None);
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert!(told_remote_ended(&model));
     }
 
@@ -1473,7 +1474,7 @@ mod tests {
         unanswered.unanswered = true;
         open_tree(
             &mut model,
-            SessionReference::new(Outlook::Local, p),
+            SessionReference::new(Origin::Local, p),
             vec![
                 settled,
                 moved,
@@ -1489,7 +1490,7 @@ mod tests {
                 ),
             ],
         );
-        let local = |id| SessionReference::new(Outlook::Local, id);
+        let local = |id| SessionReference::new(Origin::Local, id);
         let on_studio = |id| SessionReference::new(studio(), id);
         let place = |remote: Option<&str>, path: &str| {
             Some(EntryLocation {
@@ -1499,7 +1500,7 @@ mod tests {
             })
         };
 
-        let on_vault = SessionReference::new(Outlook::Remote("vault".to_owned()), n);
+        let on_vault = SessionReference::new(Origin::Remote("vault".to_owned()), n);
 
         // The settled Subagent's working child is lifted and the Subagent
         // whose Remote does not answer is left out; the one on a Server this
@@ -1608,7 +1609,7 @@ mod tests {
         ];
         open_attached(
             &mut model,
-            SessionReference::new(Outlook::Local, p),
+            SessionReference::new(Origin::Local, p),
             snapshot,
         );
 
@@ -1619,10 +1620,10 @@ mod tests {
                 .map(|row| (row.session.clone(), row.stoppable(), row.opens()))
                 .collect::<Vec<_>>(),
             vec![
-                (SessionReference::new(Outlook::Local, here), true, true),
+                (SessionReference::new(Origin::Local, here), true, true),
                 (SessionReference::new(studio(), there), true, true),
                 (
-                    SessionReference::new(Outlook::Remote("vault".to_owned()), unpaired),
+                    SessionReference::new(Origin::Remote("vault".to_owned()), unpaired),
                     false,
                     false
                 ),
@@ -1701,7 +1702,7 @@ mod tests {
         let (p, n) = (SessionId::new(), SessionId::new());
         open_tree(
             &mut model,
-            SessionReference::new(Outlook::Local, p),
+            SessionReference::new(Origin::Local, p),
             vec![remote_entry(entry(n, p), "vault", "vault-fp", None)],
         );
 
@@ -1717,7 +1718,7 @@ mod tests {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();
         hear_catalog(
             &mut model,
-            &Outlook::Local,
+            &Origin::Local,
             vec![listed("gemini", "Gemini here", None, None)],
         );
         hear_catalog(
@@ -1732,7 +1733,7 @@ mod tests {
             on_provider(remote_subagent_snapshot(r, p), "gemini"),
         );
 
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert_eq!(
             model.open_session_provider_name().as_deref(),
             Some("Gemini on studio")

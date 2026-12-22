@@ -3,7 +3,7 @@
 //! how each Origin stands out.
 
 use shaman_protocol::{
-    ModelAvailability, Outlook, Remote, RemoteStatus, Session, SessionCatalogRevision,
+    ModelAvailability, Origin, Remote, RemoteStatus, Session, SessionCatalogRevision,
     SessionCatalogSnapshot, SessionDeleted, SessionId, SessionListItem, SessionReference,
     SessionStatus, SessionSummary, SessionTimestamp, SessionTitleChanged,
     SidebarScope as InitialSidebarScope, Workspace, WorkspacePaths,
@@ -119,7 +119,7 @@ fn an_ask_is_handed_over_once_and_its_answer_lands_as_the_reader_looking_again()
     assert_eq!(titles(&listed), ["Work"]);
     assert!(
         listed
-            .listed_session(&SessionReference::new(Outlook::Local, session_id))
+            .listed_session(&SessionReference::new(Origin::Local, session_id))
             .is_some()
     );
 }
@@ -138,7 +138,7 @@ fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothin
     // A closed Sidebar still takes what the change says, but asks nothing:
     // revealing it asks anyway.
     assert_eq!(
-        listed.take_catalog_event(&Outlook::Local, &retitled, false),
+        listed.take_catalog_event(&Origin::Local, &retitled, false),
         ListingChange::Retitled
     );
     assert_eq!(titles(&listed), ["After"]);
@@ -146,7 +146,7 @@ fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothin
 
     // A shown one asks again, and the answer is a catch-up, not the reader
     // looking again.
-    listed.take_catalog_event(&Outlook::Local, &retitled, true);
+    listed.take_catalog_event(&Origin::Local, &retitled, true);
     let request = the_one_ask(&mut listed);
     assert_eq!(
         listed.load(&request, vec![summary(kept, "After", "here")]),
@@ -159,7 +159,7 @@ fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothin
 
     // What moves nothing in the catalog moves nothing here.
     assert_eq!(
-        listed.take_catalog_event(&Outlook::Local, &ManagedEvent::Connecting, true),
+        listed.take_catalog_event(&Origin::Local, &ManagedEvent::Connecting, true),
         ListingChange::Unmoved
     );
     assert!(listed.take_listing_requests().is_empty());
@@ -273,7 +273,7 @@ fn everywhere_discovers_its_remotes_once_and_a_superseded_answer_is_refused() {
         .iter()
         .map(|request| request.outlook().clone())
         .collect::<Vec<_>>();
-    assert_eq!(origins, [Outlook::Local, studio()]);
+    assert_eq!(origins, [Origin::Local, studio()]);
     assert_eq!(
         listed.catalog_origins().into_iter().collect::<Vec<_>>(),
         [studio()]
@@ -296,9 +296,9 @@ fn turning_toward_another_outlook_asks_it_only_where_the_sidebar_is_shown() {
         [studio()]
     );
 
-    assert!(listed.adopt_outlook(Outlook::Local, true));
+    assert!(listed.adopt_outlook(Origin::Local, true));
     let request = the_one_ask(&mut listed);
-    assert_eq!(request.outlook(), &Outlook::Local);
+    assert_eq!(request.outlook(), &Origin::Local);
     assert_eq!(titles(&listed), ["Local"], "the rows held stand meanwhile");
     assert_eq!(
         listed.load(&request, vec![summary(SessionId::new(), "Local", "here")]),
@@ -336,7 +336,7 @@ fn rows_a_reconciled_catalog_does_not_name_leave_and_a_deletion_takes_its_row() 
 
     assert_eq!(
         listed.take_catalog_event(
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::SessionDeleted(SessionDeleted {
                 session_id: deleted
             }),
@@ -345,7 +345,7 @@ fn rows_a_reconciled_catalog_does_not_name_leave_and_a_deletion_takes_its_row() 
         ListingChange::Dropped
     );
     listed.take_catalog_event(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
             workspace_paths: WorkspacePaths::default(),
             revision: SessionCatalogRevision(2),
@@ -364,10 +364,10 @@ fn a_retry_clears_the_complaint_and_asks_the_origin_again() {
     listed.report_error("the server refused".to_owned());
     assert_eq!(listed.listing().error(), Some("the server refused"));
 
-    let request = listed.retry_origin(Outlook::Local);
+    let request = listed.retry_origin(Origin::Local);
 
     assert!(listed.listing().error().is_none());
-    assert_eq!(request.outlook(), &Outlook::Local);
+    assert_eq!(request.outlook(), &Origin::Local);
 }
 
 #[test]
@@ -519,7 +519,7 @@ mod shelves {
 #[test]
 fn a_remote_the_server_says_it_gained_joins_everywhere_and_is_asked_for_its_sessions() {
     let mut listed = SidebarListing::new(workspace("here"));
-    let laptop = Outlook::Remote("laptop".to_owned());
+    let laptop = Origin::Remote("laptop".to_owned());
     let mut gained = remote("laptop", RemoteStatus::Available);
     gained.fingerprint = "laptop's".to_owned();
 
@@ -544,8 +544,8 @@ fn a_remote_the_server_says_it_gained_joins_everywhere_and_is_asked_for_its_sess
             .map(SessionListRequest::outlook)
             .collect::<Vec<_>>(),
         [
-            &Outlook::Local,
-            &Outlook::Remote("studio".to_owned()),
+            &Origin::Local,
+            &Origin::Remote("studio".to_owned()),
             &laptop,
         ],
         "the pushed listing satisfies Everywhere immediately"
@@ -568,7 +568,7 @@ fn a_remote_the_server_says_it_gained_joins_everywhere_and_is_asked_for_its_sess
     // A second Remote paired afterwards joins and is the only one asked.
     let mut desk = remote("desk", RemoteStatus::Available);
     desk.fingerprint = "desk's".to_owned();
-    let desk_origin = Outlook::Remote("desk".to_owned());
+    let desk_origin = Origin::Remote("desk".to_owned());
     let asked = listed.take_remotes(&[studio_listed, gained, desk]);
     assert_eq!(
         asked

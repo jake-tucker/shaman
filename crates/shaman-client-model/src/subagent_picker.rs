@@ -162,7 +162,7 @@ impl SubagentPicker {
     }
 
     /// Drops selection if the selected Session lived on a removed Remote.
-    pub fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
+    pub fn forget_origin(&mut self, origin: &shaman_protocol::Origin) {
         if self.selected.as_ref().is_some_and(|r| r.origin == *origin) {
             self.close();
         }
@@ -442,7 +442,7 @@ impl AsideFocusState {
     }
 
     /// Clears focus if the focused Session lived on a removed Remote.
-    pub fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
+    pub fn forget_origin(&mut self, origin: &shaman_protocol::Origin) {
         if matches!(
             self.focused,
             Some(AsideItemKey::Session(ref reference)) if reference.origin == *origin
@@ -454,12 +454,12 @@ impl AsideFocusState {
 
 #[cfg(test)]
 mod tests {
-    use shaman_protocol::Outlook;
+    use shaman_protocol::Origin;
 
     use super::*;
 
     fn entry() -> SessionReference {
-        SessionReference::new(Outlook::Local, SessionId::new())
+        SessionReference::new(Origin::Local, SessionId::new())
     }
 
     #[test]

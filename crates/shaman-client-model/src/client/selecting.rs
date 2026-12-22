@@ -1,7 +1,7 @@
 //! The Agent Selection, as the model sequences it over what the Client holds.
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, Outlook, ProviderCapabilities, ProviderId,
+    AgentSelection, AgentSelectionOperationId, Origin, ProviderCapabilities, ProviderId,
 };
 
 use super::ClientModel;
@@ -34,7 +34,7 @@ impl ClientModel {
 
     /// The open Session's Provider, as its Server runs it, beside the Origin
     /// whose catalog speaks for it.
-    pub(crate) fn open_session_provider(&self) -> Option<(&Outlook, &ProviderId)> {
+    pub(crate) fn open_session_provider(&self) -> Option<(&Origin, &ProviderId)> {
         let reference = self.open.reference()?;
         let selection = self.open.snapshot()?.session.agent_selection.as_ref()?;
         Some((&reference.origin, &selection.provider))
@@ -63,7 +63,7 @@ impl ClientModel {
     /// the one a Session begun on the Landing would begin with. A Session on
     /// its way has no Provider known yet, so none is answered for its draft,
     /// rather than the Landing's.
-    pub(crate) fn provider_in_view(&self) -> Option<(Outlook, ProviderId)> {
+    pub(crate) fn provider_in_view(&self) -> Option<(Origin, ProviderId)> {
         if let Some(route) = self.open.route() {
             return self
                 .open_session_provider()
@@ -191,7 +191,7 @@ impl ClientModel {
 
     /// Forgets the Landing's selection remembered for `outlook`, whose
     /// Pairing has ended.
-    pub(crate) fn forget_landing_selection(&mut self, outlook: &Outlook) {
+    pub(crate) fn forget_landing_selection(&mut self, outlook: &Origin) {
         self.selections.forget_landing_for(outlook);
     }
 
@@ -202,8 +202,8 @@ impl ClientModel {
         &mut self,
         selection: Option<AgentSelection>,
     ) -> bool {
-        let in_view = self.open.projection().is_none() && self.outlook == Outlook::Local;
-        self.clear_mismatched_landing_posture(&Outlook::Local, selection.as_ref());
+        let in_view = self.open.projection().is_none() && self.outlook == Origin::Local;
+        self.clear_mismatched_landing_posture(&Origin::Local, selection.as_ref());
         self.selections.take_server_landing(selection, in_view);
         in_view
     }

@@ -1,7 +1,7 @@
 use shaman_protocol::{
     ForgeAdministration, ForgeAuthSource, ForgeErrorKind, ForgeHostConfig, ForgeHostDiagnostics,
     ForgeHostStatus, ForgeKind, ForgeSavedToken, ForgeStatus, ForgeStorageTier, ForgeTokenCheck,
-    GhDiagnostics, Outlook, SessionTimestamp,
+    GhDiagnostics, Origin, SessionTimestamp,
 };
 
 use super::*;
@@ -1047,7 +1047,7 @@ fn leaving_the_tab_drops_a_token_typed_and_never_sent() {
 
 #[test]
 fn a_remote_s_standing_is_read_once_at_a_time_and_says_what_is_wrong() {
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let mut settings = IntegrationsSettings::default();
     settings.read_status(studio.clone());
     settings.read_status(studio.clone());
@@ -1109,7 +1109,7 @@ fn a_remote_s_standing_is_read_once_at_a_time_and_says_what_is_wrong() {
         Some(ForgeErrorKind::NotConfigured)
     );
     assert_eq!(
-        settings.status_problem(&Outlook::Remote("lab".to_owned()), "github.com", now),
+        settings.status_problem(&Origin::Remote("lab".to_owned()), "github.com", now),
         None,
         "nothing read of a Remote says nothing of it"
     );
@@ -1793,7 +1793,7 @@ fn a_run_that_ended_leaves_nothing_waiting_on_its_answers() {
     let mut settings = read(vec![host("github.com")]);
     settings.recheck("github.com");
     settings.read();
-    settings.read_status(Outlook::Remote("studio".into()));
+    settings.read_status(Origin::Remote("studio".into()));
     focus_host(&mut settings, "github.com");
     settings.focus_item(HostItem::Token);
     settings.activate_item();
@@ -1804,7 +1804,7 @@ fn a_run_that_ended_leaves_nothing_waiting_on_its_answers() {
     assert_eq!(settings.sheet(), None);
     assert_eq!(settings.take_asks(), []);
     assert_eq!(reading(&settings, "github.com").busy, None);
-    assert_eq!(settings.status(&Outlook::Remote("studio".into())), None);
+    assert_eq!(settings.status(&Origin::Remote("studio".into())), None);
     settings.arrive();
     assert_eq!(settings.take_asks(), [ForgeAsk::Administration]);
 }

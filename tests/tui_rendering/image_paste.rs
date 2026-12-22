@@ -10,7 +10,7 @@ use shaman::{
     managed_client::SessionEvent,
     protocol::{
         Activity, ApprovalOutcome, ApprovalSubject, AttachmentBinding, AttachmentDescriptor,
-        AttachmentId, AttachmentKind, Outlook, PromptDelivery, SessionId, SessionTimestamp,
+        AttachmentId, AttachmentKind, Origin, PromptDelivery, SessionId, SessionTimestamp,
         TextSpan,
     },
     tui::{
@@ -82,7 +82,7 @@ pub(crate) fn paste_image(
     application: &mut Application,
     tag: &str,
     stored: AttachmentDescriptor,
-) -> Outlook {
+) -> Origin {
     let paste = read_clipboard(application);
     let ApplicationTransition::UploadAttachment {
         paste: uploading,
@@ -133,7 +133,7 @@ fn a_pasted_image_is_uploaded_and_labelled_with_numbers_a_draft_never_reuses() {
     let mut application = connected_application(workspace.path());
 
     let origin = paste_image(&mut application, "first", descriptor("first", 1280, 720, 1));
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     paste_image(
         &mut application,
         "second",
@@ -620,7 +620,7 @@ fn a_steer_and_a_queued_prompt_carry_their_bindings() {
         let (session_id, _, _) = enter_active_session(&mut application, workspace.path());
         type_terminal_text(&mut application, "See ");
         let origin = paste_image(&mut application, "shot", descriptor("shot", 2, 2, 70));
-        assert_eq!(origin, Outlook::Local);
+        assert_eq!(origin, Origin::Local);
 
         let ApplicationTransition::AdmitPrompt { session, request } =
             submit(&mut application, command)

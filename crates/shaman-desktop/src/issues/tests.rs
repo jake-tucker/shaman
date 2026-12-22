@@ -7,7 +7,7 @@ use shaman_client_model::forge_media::ForgeMediaBytes;
 use shaman_client_model::issues::{IssuesAsk, IssuesRequest};
 use shaman_client_runtime::{Replies, RuntimeEvent};
 use shaman_protocol::{
-    IssueErrorKind, IssueListSort, IssueListState, Outlook, SessionId, SessionReference,
+    IssueErrorKind, IssueListSort, IssueListState, Origin, SessionId, SessionReference,
 };
 
 use super::*;
@@ -535,7 +535,7 @@ fn the_servers_read_are_chosen_from_a_menu() {
     assert_eq!(desk.listed(), ["#9"]);
     assert_eq!(desk.text(&down(inbox::ORIGINS_KEY)), "studio");
     desk.press(inbox::ORIGINS_KEY);
-    desk.press(&inbox::origin_key(&OriginScope::One(Outlook::Local)));
+    desk.press(&inbox::origin_key(&OriginScope::One(Origin::Local)));
     assert_eq!(desk.listed(), ["#128", "#121", "#6021", "#44"]);
 }
 
@@ -650,7 +650,7 @@ fn the_reader_is_paged_by_the_keys_that_turn_a_page() {
 #[test]
 fn what_a_tracker_plans_an_issue_as_is_what_its_pill_and_its_picker_say() {
     let mut desk = Desk::over(|world| {
-        let issue = world.issue(&Outlook::Local, "121").unwrap();
+        let issue = world.issue(&Origin::Local, "121").unwrap();
         let option = |name: &str, current| shaman_protocol::IssueStateOption {
             name: name.to_owned(),
             category: shaman_protocol::IssueStateCategory::Open,
@@ -737,7 +737,7 @@ fn an_issues_image_is_fetched_as_it_nears_view_drawn_and_opened_whole() {
 #[test]
 fn an_image_that_cannot_be_drawn_is_a_link_and_one_nowhere_is_its_name() {
     let mut desk = Desk::over(|world| {
-        world.issue(&Outlook::Local, "128").unwrap().body = "\
+        world.issue(&Origin::Local, "128").unwrap().body = "\
 ![A film](https://github.com/user-attachments/assets/film.mp4)\n\n![Passwords](file:///etc/passwd)\n"
             .to_owned();
     });
@@ -869,7 +869,7 @@ fn a_comment_that_fails_is_kept_with_why_where_it_was_written() {
         .find(|ask| matches!(ask.request, IssuesRequest::Comment(_)))
         .expect("it is sent");
     desk.world
-        .issue(&Outlook::Local, "128")
+        .issue(&Origin::Local, "128")
         .unwrap()
         .summary
         .writable = false;
@@ -912,7 +912,7 @@ fn an_issue_outside_the_workspaces_is_read_and_changed_nowhere() {
 fn a_rate_limit_counts_down_over_what_was_read_waking_only_as_it_changes() {
     let mut desk = Desk::over(|world| {
         world.errors.insert(
-            Outlook::Local,
+            Origin::Local,
             vec![fixtures::issues::rate_limited(NOW + 4 * 60_000)],
         );
         world
@@ -955,7 +955,7 @@ fn this_machines_missing_sign_in_opens_its_settings() {
     let mut desk = Desk::over(|world| {
         world
             .errors
-            .insert(Outlook::Local, vec![fixtures::issues::signed_out()]);
+            .insert(Origin::Local, vec![fixtures::issues::signed_out()]);
     });
     desk.press(&format!("{}-act", reader::banner_key(0)));
     assert!(desk.rt.state.settings.is_open());
@@ -1009,7 +1009,7 @@ fn a_linked_session_is_turned_to_and_its_link_taken_away() {
     let mut desk = Desk::over(|world| {
         world.linked = vec![fixtures::issues::linked(session, "Clamp the menu", NOW)];
     });
-    let reference = SessionReference::new(Outlook::Local, session);
+    let reference = SessionReference::new(Origin::Local, session);
     let card = inspector::item_key(&InspectorItem::Session(reference.clone()));
     assert_eq!(
         element(&desk.rt, &card).label.as_deref(),
@@ -1269,7 +1269,7 @@ fn a_session_begins_on_a_landing_that_shows_exactly_what_it_sends() {
     hand(
         &mut desk.rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: shaman_client_model::workspaces::WorkspaceResolutionSurface::WorkspacePicker,
             request_id,
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
@@ -1528,7 +1528,7 @@ fn the_filters_open_hold_back_no_chord_and_shut_with_the_sidebar() {
 #[test]
 fn an_image_put_in_anothers_place_is_asked_for_in_its_stead() {
     let mut desk = Desk::over(|world| {
-        world.issue(&Outlook::Local, "128").unwrap().body =
+        world.issue(&Origin::Local, "128").unwrap().body =
             "![Shot](https://github.com/user-attachments/assets/before.png)".to_owned();
     });
     let urls = |desk: &Desk| {
@@ -1543,7 +1543,7 @@ fn an_image_put_in_anothers_place_is_asked_for_in_its_stead() {
             .collect::<Vec<_>>()
     };
     assert_eq!(urls(&desk), ["before.png"]);
-    desk.world.issue(&Outlook::Local, "128").unwrap().body =
+    desk.world.issue(&Origin::Local, "128").unwrap().body =
         "![Shot](https://github.com/user-attachments/assets/after.png)".to_owned();
     desk.press(inbox::REFRESH_KEY);
     assert_eq!(urls(&desk), ["before.png", "after.png"]);
@@ -1561,7 +1561,7 @@ fn an_image_put_in_anothers_place_is_asked_for_in_its_stead() {
 #[test]
 fn a_long_thread_builds_only_what_is_near_view_and_fetches_no_more() {
     let mut desk = Desk::over(|world| {
-        let issue = world.issue(&Outlook::Local, "128").unwrap();
+        let issue = world.issue(&Origin::Local, "128").unwrap();
         issue.body = "Short".to_owned();
         issue.timeline.clear();
         issue.comments_cursor = None;
@@ -1611,7 +1611,7 @@ fn a_single_older_comment_is_counted_as_one_and_many_as_many() {
         (23, "Load 21 older comments"),
     ] {
         let desk = Desk::over(|world| {
-            let issue = world.issue(&Outlook::Local, "128").unwrap();
+            let issue = world.issue(&Origin::Local, "128").unwrap();
             issue.summary.comment_count = count;
         });
         assert_eq!(desk.text(reader::OLDER_KEY), words);
@@ -1658,7 +1658,7 @@ fn what_acts_on_a_view_is_no_part_of_the_list_of_them() {
 fn a_body_two_issues_share_asks_for_its_image_of_each_ones_own_server() {
     let shared = "![Shot](https://github.com/user-attachments/assets/shared.png)";
     let mut desk = Desk::over(|world| {
-        world.issue(&Outlook::Local, "128").unwrap().body = shared.to_owned();
+        world.issue(&Origin::Local, "128").unwrap().body = shared.to_owned();
         world.issue(&studio(), "9").unwrap().body = shared.to_owned();
     });
     let asked_of = |desk: &Desk| {
@@ -1670,10 +1670,10 @@ fn a_body_two_issues_share_asks_for_its_image_of_each_ones_own_server() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(asked_of(&desk), [Outlook::Local]);
+    assert_eq!(asked_of(&desk), [Origin::Local]);
     // Neither is here yet, so nothing but whose it is tells the two drawings apart.
     desk.press(&desk.row("9"));
-    assert_eq!(asked_of(&desk), [Outlook::Local, studio()]);
+    assert_eq!(asked_of(&desk), [Origin::Local, studio()]);
     assert_eq!(desk.rt.state.issues.shown[0].origin, studio());
 }
 
@@ -1696,7 +1696,7 @@ fn issue_bodies_and_comments_offer_focusable_copy_buttons_for_code_and_quotes() 
     use crate::markdown_copy::{code_copy_key, diff_copy_key, quote_copy_key};
 
     let mut desk = Desk::over(|world| {
-        let issue = world.issue(&Outlook::Local, "128").unwrap();
+        let issue = world.issue(&Origin::Local, "128").unwrap();
         issue.body = concat!(
             "```rust\n",
             "let issue_code = 42;\n",
@@ -1714,7 +1714,7 @@ fn issue_bodies_and_comments_offer_focusable_copy_buttons_for_code_and_quotes() 
     });
     let last_comment_id = desk
         .world
-        .issue(&Outlook::Local, "128")
+        .issue(&Origin::Local, "128")
         .unwrap()
         .comments
         .last()
@@ -1813,7 +1813,7 @@ fn issue_bodies_and_comments_offer_focusable_copy_buttons_for_code_and_quotes() 
 #[test]
 fn issue_description_and_comments_render_mermaid_with_independent_keyboard_source_toggles() {
     let mut desk = Desk::over(|world| {
-        let issue = world.issue(&Outlook::Local, "128").unwrap();
+        let issue = world.issue(&Origin::Local, "128").unwrap();
         issue.body = "Architecture:\n\n```mermaid\nstateDiagram-v2\n  title Issue lifecycle\n  [*] --> Open\n  Open --> Closed\n```\n\n```mermaid\nkanban\n  Backlog\n```\n"
             .to_owned();
         if let Some(comment) = issue.comments.first_mut() {
@@ -1854,7 +1854,7 @@ fn issue_description_and_comments_render_mermaid_with_independent_keyboard_sourc
     );
 
     // Comment renders its own Mermaid diagram independently.
-    let comment_id = desk.world.issue(&Outlook::Local, "128").unwrap().comments[0]
+    let comment_id = desk.world.issue(&Origin::Local, "128").unwrap().comments[0]
         .id
         .clone();
     let comment_body_key = reader::comment_body_key(&comment_id);

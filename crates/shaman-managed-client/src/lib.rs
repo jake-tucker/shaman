@@ -27,7 +27,7 @@ use crate::{
     protocol::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
         CreateSessionRequest, Health, InterruptOutcome, InvitePreview, IssueInviteRequest,
-        IssuedInvite, LifecycleState, ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, Peer,
+        IssuedInvite, LifecycleState, ModelCatalog, MoveOutcome, MoveSessionRequest, Origin, Peer,
         PrepareInviteRequest, PreparedInvite, Prompt, PromptId, RedeemInviteRequest, Relay,
         RelayListing, RelayLogin, RelayMachines, RelayRemoval, Remote, RemoteHealth, RemoteRemoval,
         ResolveWorkspaceRequest, RuntimeDescriptor, SessionApprovalPosture, SessionId,
@@ -622,7 +622,7 @@ impl ManagedClient {
         self.config_dir.as_deref()
     }
 
-    pub fn outlook(&self, outlook: Outlook) -> OutlookClient {
+    pub fn outlook(&self, outlook: Origin) -> OutlookClient {
         OutlookClient {
             commands: self.session_commands_for(outlook),
         }
@@ -1400,13 +1400,13 @@ impl ManagedClient {
 
     /// The commands a Peer may ask, sent to this Client's own Server.
     pub fn session_commands(&self) -> SessionCommands {
-        self.session_commands_for(Outlook::Local)
+        self.session_commands_for(Origin::Local)
     }
 
     /// The commands a Peer may ask, sent to the Server `outlook` names over
     /// a loopback transport through this Client's own Server: the same
     /// commands and readers a thin Client runs over a Pairing transport.
-    pub fn session_commands_for(&self, outlook: Outlook) -> SessionCommands {
+    pub fn session_commands_for(&self, outlook: Origin) -> SessionCommands {
         SessionCommands::new(
             std::sync::Arc::new(loopback::LoopbackTransport::new(
                 self.http.clone(),

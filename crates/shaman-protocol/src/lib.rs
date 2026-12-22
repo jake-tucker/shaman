@@ -4078,11 +4078,11 @@ pub struct SetRemoteIconRequest {
     pub icon: String,
 }
 
-/// The Server whose world a Client is presently presenting. This is Client
-/// state rather than wire state: Remote requests still travel through the
-/// local Server's explicit proxy route.
+/// A Server as a Client reaches it: its own machine's, or a Remote by name.
+/// This is Client state rather than wire state: Remote requests still travel
+/// through the local Server's explicit proxy route.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Outlook {
+pub enum Origin {
     #[default]
     Local,
     Remote(String),
@@ -4117,7 +4117,7 @@ pub fn validate_remote_name(name: &str) -> Result<(), RemoteNameError> {
     }
 }
 
-impl Outlook {
+impl Origin {
     pub fn remote_name(&self) -> Option<&str> {
         match self {
             Self::Local => None,
@@ -4131,12 +4131,12 @@ impl Outlook {
 /// retain both even while the current UI presents one Outlook at a time.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SessionReference {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub session_id: SessionId,
 }
 
 impl SessionReference {
-    pub fn new(origin: Outlook, session_id: SessionId) -> Self {
+    pub fn new(origin: Origin, session_id: SessionId) -> Self {
         Self { origin, session_id }
     }
 }

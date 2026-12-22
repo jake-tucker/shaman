@@ -16,7 +16,7 @@ use shaman::{
         IssueReactionKind, IssueSavedView, IssueSavedViews, IssueScopeEntry, IssueScopeRef,
         IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTemplate,
         IssueTemplates, IssueTrackerKind, IssueUrlPattern, IssueUser, IssueViewerPermissions,
-        ModelId, Outlook, ProviderId, PullRequestState, PullRequestStatuses, Remote, RemoteStatus,
+        ModelId, Origin, ProviderId, PullRequestState, PullRequestStatuses, Remote, RemoteStatus,
         Repository, RepositoryId, RepositoryLocation, ResolvedIssueUrl, ResolvedWorkspace,
         SessionId, SessionIssueLink, SessionIssueLinks, SessionSummary, SessionTimestamp,
         SourceControlAvailability, SourceControlCapabilities, Workspace,
@@ -1362,7 +1362,7 @@ impl Desk {
     /// Answers the listing asked of `origin`.
     fn lists_on(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         entries: Vec<IssueSummary>,
         errors: Vec<IssueListError>,
     ) {
@@ -1388,12 +1388,12 @@ impl Desk {
 fn a_remote_not_signed_in_is_named_above_this_machines_issues() {
     let mut desk = beside_a_remote();
     desk.lists_on(
-        &Outlook::Local,
+        &Origin::Local,
         vec![summary("acme/widgets", "12", "The menu wobbles", 5)],
         Vec::new(),
     );
     desk.lists_on(
-        &Outlook::Remote("studio".to_owned()),
+        &Origin::Remote("studio".to_owned()),
         Vec::new(),
         vec![IssueListError {
             tracker: IssueTrackerKind::GitHub,
@@ -1424,11 +1424,11 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
             settings,
         )))
         .expect("settings enable new worktrees for issues");
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let gears = workspace(&desk.holder, "gears");
     // What this machine holds is of no account to it.
     for (origin, held) in [
-        (Outlook::Local, Vec::new()),
+        (Origin::Local, Vec::new()),
         (studio.clone(), vec![gears.clone()]),
     ] {
         for (is, response) in [
@@ -1463,7 +1463,7 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
             desk.answer(&ask, response);
         }
     }
-    desk.lists_on(&Outlook::Local, Vec::new(), Vec::new());
+    desk.lists_on(&Origin::Local, Vec::new(), Vec::new());
     desk.lists_on(
         &studio,
         vec![summary("acme/gears", "3", "Gears grind", 5)],

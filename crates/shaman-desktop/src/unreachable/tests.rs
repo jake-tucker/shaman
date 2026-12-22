@@ -9,7 +9,7 @@ use shaman_client_model::entrance::{ClientEvent, ClientTransition};
 use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_client_runtime::{Ask, RuntimeRequest};
 use shaman_protocol::{
-    ActivityStatus, ApprovalSubject, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder,
+    ActivityStatus, ApprovalSubject, Origin, Prompt, PromptDelivery, PromptId, PromptOrder,
     PromptStatus, RelayAccount, RemoteStatus, SessionReference, SubagentTreeSnapshot,
     UnreachableReason, Workspace, WorkspaceListing, WorkspaceListingRevision, WorkspacePaths,
 };
@@ -55,14 +55,14 @@ fn open_remote_working_session() -> (
     Runtime<Window>,
     Recorded,
     shaman_client_runtime::Replies<crate::run::Desktop>,
-    Outlook,
+    Origin,
     SessionReference,
 ) {
     let opened = Opening::new().open();
     let mut rt = opened.rt;
     let recorded = opened.recorded;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let local = fixtures::session();
     let session = fixtures::session();
     let reference = SessionReference::new(remote.clone(), session.id);
@@ -77,7 +77,7 @@ fn open_remote_working_session() -> (
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
                 vec![
                     (
-                        Outlook::Local,
+                        Origin::Local,
                         vec![fixtures::listed_at(&local, "Local", now)],
                     ),
                     (
@@ -102,7 +102,7 @@ fn open_remote_working_session() -> (
 
 fn mark_recovering(
     rt: &mut Runtime<Window>,
-    origin: &Outlook,
+    origin: &Origin,
     reason: Option<UnreachableReason>,
     past_grace: bool,
 ) {
@@ -126,7 +126,7 @@ fn mark_recovering(
     settle(rt);
 }
 
-fn mark_recovered(rt: &mut Runtime<Window>, origin: &Outlook) {
+fn mark_recovered(rt: &mut Runtime<Window>, origin: &Origin) {
     let origin = origin.clone();
     rt.update(move |w, _| {
         w.model.sidebar_mut().mark_origin_answering(&origin, true);
@@ -338,7 +338,7 @@ fn composer_takes_draft_behind_disabled_send_and_refuses_pictures_and_working_tu
 fn pending_intervention_leaves_composer_place_and_retakes_it_when_remote_answers_keeping_draft() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let session = fixtures::session();
     rt.update({
         let remote = remote.clone();
@@ -412,7 +412,7 @@ fn pending_intervention_leaves_composer_place_and_retakes_it_when_remote_answers
 fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_or_refused() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let local = fixtures::session();
     let parent = fixtures::session();
     let child = fixtures::subagent_session(parent.id, "claude", Some("claude-sonnet-4-6"));
@@ -433,7 +433,7 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
                 vec![
                     (
-                        Outlook::Local,
+                        Origin::Local,
                         vec![fixtures::listed_at(&local, "Local", now)],
                     ),
                     (
@@ -600,7 +600,7 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
 fn open_workspace_dialog_stays_open_shows_reason_keeps_rows_disabled_and_carries_on() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     rt.update({
         let remote = remote.clone();
         move |w, _| {
@@ -669,7 +669,7 @@ fn open_workspace_dialog_stays_open_shows_reason_keeps_rows_disabled_and_carries
 fn open_worktree_dialog_stays_open_shows_reason_inside_grace_on_refused_act_and_carries_on() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let root = fixtures::workspace();
     let linked_root = fixtures::workspace().join("work-feature");
     rt.update({
@@ -749,7 +749,7 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
 
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let root = fixtures::workspace();
     let child_path = root.join("packages");
     rt.update({
@@ -894,7 +894,7 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
 fn turning_outlook_to_already_unreachable_remote_defers_resolution_until_recovery() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
 
     rt.update({
         let remote = remote.clone();
@@ -961,7 +961,7 @@ fn turning_outlook_to_already_unreachable_remote_defers_resolution_until_recover
 fn unheld_remote_session_reads_opens_when_it_answers_and_reattaches_on_recovery() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let session = fixtures::session();
     let reference = SessionReference::new(remote.clone(), session.id);
 
@@ -1040,7 +1040,7 @@ fn unheld_remote_session_reads_opens_when_it_answers_and_reattaches_on_recovery(
 fn provisional_session_caught_on_its_way_keeps_row_and_asks_again_once() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
 
     rt.update({
         let remote = remote.clone();
@@ -1468,7 +1468,7 @@ fn unreachable_debug_scenes_render_without_error() {
 fn landing_toward_unreachable_remote_shows_band_refuses_readings_and_keeps_draft() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
 
     rt.update({
         let remote = remote.clone();

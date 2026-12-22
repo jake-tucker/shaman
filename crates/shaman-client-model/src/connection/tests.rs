@@ -2,7 +2,7 @@
 //! catalog events in, the standing and its readings out.
 
 use shaman_protocol::{
-    Outlook, ServerShutdown, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
+    Origin, ServerShutdown, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
     ShutdownReason, UnreachableReason, WorkspacePaths,
 };
 
@@ -13,8 +13,8 @@ use crate::{
     fixtures::{health, recovering},
 };
 
-fn remote() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn remote() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 #[test]
@@ -23,7 +23,7 @@ fn a_server_answering_as_another_instance_than_last_replaced_it() {
     let first = SessionId::new();
 
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
+        connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(first))),
         Lifecycle::Connected
     );
     assert_eq!(
@@ -31,13 +31,13 @@ fn a_server_answering_as_another_instance_than_last_replaced_it() {
         Some(first.as_uuid())
     );
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
+        connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(first))),
         Lifecycle::Connected
     );
 
     let second = SessionId::new();
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(second))),
+        connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(second))),
         Lifecycle::Replaced { asked: false }
     );
     assert_eq!(
@@ -53,23 +53,23 @@ fn a_server_answering_as_another_instance_than_last_replaced_it() {
 fn connecting_afresh_still_judges_the_next_to_answer_against_the_last_heard() {
     let mut connection = Connection::default();
     let first = SessionId::new();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(first)));
 
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connecting),
+        connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connecting),
         Lifecycle::Unmoved
     );
     assert!(connection.identity().is_none());
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
+        connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(first))),
         Lifecycle::Connected,
         "the same instance, answering a fresh connection"
     );
 
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connecting);
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connecting);
     assert_eq!(
         connection.take_lifecycle(
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::Connected(health(SessionId::new()))
         ),
         Lifecycle::Replaced { asked: false }
@@ -80,12 +80,12 @@ fn connecting_afresh_still_judges_the_next_to_answer_against_the_last_heard() {
 fn a_new_instance_asked_for_is_answered_by_the_next_to_answer_whichever_it_is() {
     let mut connection = Connection::default();
     let first = SessionId::new();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(first)));
 
     connection.note_new_instance_asked();
     assert!(connection.new_instance_asked());
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(first))),
+        connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(first))),
         Lifecycle::Connected
     );
     assert!(!connection.new_instance_asked(), "spent all the same");
@@ -93,7 +93,7 @@ fn a_new_instance_asked_for_is_answered_by_the_next_to_answer_whichever_it_is() 
     connection.note_new_instance_asked();
     assert_eq!(
         connection.take_lifecycle(
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::Connected(health(SessionId::new()))
         ),
         Lifecycle::Replaced { asked: true }
@@ -104,26 +104,26 @@ fn a_new_instance_asked_for_is_answered_by_the_next_to_answer_whichever_it_is() 
 fn a_loss_is_held_through_its_grace_and_presented_once_it_is_served() {
     let mut connection = Connection::default();
 
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
     assert!(!connection.local_loss_presented());
     assert_eq!(
         connection
             .origins_awaiting_grace()
             .into_iter()
             .collect::<Vec<_>>(),
-        [Outlook::Local]
+        [Origin::Local]
     );
 
-    connection.present_recovery(&Outlook::Local);
+    connection.present_recovery(&Origin::Local);
     assert!(connection.local_loss_presented());
     assert!(connection.origins_awaiting_grace().is_empty());
 
     // A later attempt of the same loss goes on being drawn and asks for no
     // second grace.
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(2)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(2)));
     assert_eq!(
         connection
-            .presented_recovery(&Outlook::Local)
+            .presented_recovery(&Origin::Local)
             .map(|status| status.attempt),
         Some(2)
     );
@@ -131,42 +131,42 @@ fn a_loss_is_held_through_its_grace_and_presented_once_it_is_served() {
 
     // Answering again takes the loss away silently.
     connection.take_lifecycle(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::Connected(health(SessionId::new())),
     );
     assert!(!connection.local_loss_presented());
-    assert!(connection.recovery(&Outlook::Local).is_none());
+    assert!(connection.recovery(&Origin::Local).is_none());
 }
 
 #[test]
 fn a_failed_recovery_attempt_records_its_error_across_retries_until_reattached() {
     let mut connection = Connection::default();
 
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
     assert_eq!(connection.local_recovery_error(), None);
 
     // An error arriving before the grace elapses stays withheld with the overlay
     // until the grace is served.
     connection.take_lifecycle(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::RecoveryAttemptFailed(crate::events::RecoveryFailure::Exited),
     );
     assert_eq!(connection.local_recovery_error(), None);
 
-    connection.present_recovery(&Outlook::Local);
+    connection.present_recovery(&Origin::Local);
     assert_eq!(
         connection.local_recovery_error(),
         Some(crate::events::RecoveryFailure::Exited)
     );
 
     // Subsequent retries keep the last error until a newer failure replaces it.
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(2)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(2)));
     assert_eq!(
         connection.local_recovery_error(),
         Some(crate::events::RecoveryFailure::Exited)
     );
     connection.take_lifecycle(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::RecoveryAttemptFailed(crate::events::RecoveryFailure::TimedOut),
     );
     assert_eq!(
@@ -176,7 +176,7 @@ fn a_failed_recovery_attempt_records_its_error_across_retries_until_reattached()
 
     // Answering clears the error with the recovery.
     connection.take_lifecycle(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::Connected(health(SessionId::new())),
     );
     assert_eq!(connection.local_recovery_error(), None);
@@ -185,30 +185,30 @@ fn a_failed_recovery_attempt_records_its_error_across_retries_until_reattached()
 #[test]
 fn a_fatal_error_takes_the_loss_off_the_frame_and_a_served_grace_does_not_put_it_back() {
     let mut connection = Connection::default();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
-    connection.present_recovery(&Outlook::Local);
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.present_recovery(&Origin::Local);
 
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Fatal("gone".to_owned())),
+        connection.take_lifecycle(&Origin::Local, &ManagedEvent::Fatal("gone".to_owned())),
         Lifecycle::Unmoved
     );
     assert_eq!(connection.fatal_error(), Some("gone"));
     assert!(!connection.local_loss_presented());
-    assert!(connection.recovery(&Outlook::Local).is_some());
+    assert!(connection.recovery(&Origin::Local).is_some());
 
-    connection.present_recovery(&Outlook::Local);
+    connection.present_recovery(&Origin::Local);
     assert!(!connection.local_loss_presented());
 }
 
 #[test]
 fn a_server_of_another_release_takes_the_loss_off_the_frame_and_holds_the_side_to_update() {
     let mut connection = Connection::default();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
-    connection.present_recovery(&Outlook::Local);
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.present_recovery(&Origin::Local);
 
     let older = ManagedEvent::AnotherRelease(AnotherRelease::ServerOlder);
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &older),
+        connection.take_lifecycle(&Origin::Local, &older),
         Lifecycle::Unmoved
     );
     assert_eq!(
@@ -218,7 +218,7 @@ fn a_server_of_another_release_takes_the_loss_off_the_frame_and_holds_the_side_t
     assert!(!connection.local_loss_presented());
 
     connection.take_lifecycle(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::Connected(health(SessionId::new())),
     );
     assert_eq!(connection.another_release(), None);
@@ -228,39 +228,39 @@ fn a_server_of_another_release_takes_the_loss_off_the_frame_and_holds_the_side_t
 fn a_manual_stop_ends_the_loss_and_keeps_the_last_identity() {
     let mut connection = Connection::default();
     let instance = SessionId::new();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(instance)));
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(instance)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
 
     let manual = ManagedEvent::ServerShutdown(ServerShutdown {
         instance_id: instance.as_uuid(),
         reason: ShutdownReason::Manual,
     });
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &manual),
+        connection.take_lifecycle(&Origin::Local, &manual),
         Lifecycle::Unmoved
     );
     assert!(connection.manually_stopped());
-    assert!(connection.recovery(&Outlook::Local).is_none());
+    assert!(connection.recovery(&Origin::Local).is_none());
     assert!(connection.identity().is_some());
 
     let replacement = ManagedEvent::ServerShutdown(ServerShutdown {
         instance_id: instance.as_uuid(),
         reason: ShutdownReason::Replacement,
     });
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
     assert_eq!(
-        connection.take_lifecycle(&Outlook::Local, &replacement),
+        connection.take_lifecycle(&Origin::Local, &replacement),
         Lifecycle::Unmoved
     );
     assert!(!connection.manually_stopped());
-    assert!(connection.recovery(&Outlook::Local).is_some());
+    assert!(connection.recovery(&Origin::Local).is_some());
 }
 
 #[test]
 fn only_a_remote_recovering_is_unreachable_and_its_catalog_read_afresh_recovers_it() {
     let mut connection = Connection::default();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
-    assert!(!connection.is_unreachable(&Outlook::Local));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
+    assert!(!connection.is_unreachable(&Origin::Local));
 
     let mut status = recovering(1);
     status.unreachable = Some(UnreachableReason::RelayLoginNeeded {
@@ -287,35 +287,35 @@ fn only_a_remote_recovering_is_unreachable_and_its_catalog_read_afresh_recovers_
     assert!(!connection.is_unreachable(&remote()));
     assert!(connection.unreachable_reason(&remote()).is_none());
     // The local Server's own loss is no business of a Remote's catalog.
-    assert!(connection.recovery(&Outlook::Local).is_some());
+    assert!(connection.recovery(&Origin::Local).is_some());
 }
 
 #[test]
 fn recovering_again_clears_a_manual_stop_and_a_fatal_error() {
     let mut connection = Connection::default();
     connection.take_lifecycle(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::ServerShutdown(ServerShutdown {
             instance_id: SessionId::new().as_uuid(),
             reason: ShutdownReason::Manual,
         }),
     );
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Fatal("gone".to_owned()));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Fatal("gone".to_owned()));
     assert!(connection.manually_stopped());
     assert_eq!(connection.fatal_error(), Some("gone"));
 
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
 
     assert!(!connection.manually_stopped());
     assert!(connection.fatal_error().is_none());
-    assert!(connection.recovery(&Outlook::Local).is_some());
+    assert!(connection.recovery(&Origin::Local).is_some());
 }
 
 #[test]
 fn a_lifecycle_event_heard_from_a_remote_is_not_the_clients_own_servers_to_take() {
     let mut connection = Connection::default();
     let instance = SessionId::new();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Connected(health(instance)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Connected(health(instance)));
 
     for event in [
         ManagedEvent::Recovering(recovering(1)),
@@ -334,7 +334,7 @@ fn a_lifecycle_event_heard_from_a_remote_is_not_the_clients_own_servers_to_take(
     }
 
     assert!(!connection.local_loss_presented());
-    assert!(connection.recovery(&Outlook::Local).is_none());
+    assert!(connection.recovery(&Origin::Local).is_none());
     assert!(connection.recovery(&remote()).is_none());
     assert!(!connection.manually_stopped());
     assert_eq!(
@@ -346,14 +346,14 @@ fn a_lifecycle_event_heard_from_a_remote_is_not_the_clients_own_servers_to_take(
 #[test]
 fn a_fatal_error_is_taken_from_the_clients_own_server_alone() {
     let mut connection = Connection::default();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
-    connection.present_recovery(&Outlook::Local);
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.present_recovery(&Origin::Local);
 
     connection.take_lifecycle(&remote(), &ManagedEvent::Fatal("elsewhere".to_owned()));
     assert!(connection.fatal_error().is_none());
     assert!(connection.local_loss_presented());
 
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Fatal("gone".to_owned()));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Fatal("gone".to_owned()));
     assert_eq!(connection.fatal_error(), Some("gone"));
     assert!(!connection.local_loss_presented());
 }
@@ -361,16 +361,16 @@ fn a_fatal_error_is_taken_from_the_clients_own_server_alone() {
 #[test]
 fn a_remote_answering_again_does_not_end_the_clients_own_servers_loss() {
     let mut connection = Connection::default();
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
 
     assert_eq!(
         connection.take_lifecycle(&remote(), &ManagedEvent::RemoteRecovered),
         Lifecycle::Unmoved
     );
-    assert!(connection.recovery(&Outlook::Local).is_some());
+    assert!(connection.recovery(&Origin::Local).is_some());
 
-    connection.take_lifecycle(&Outlook::Local, &ManagedEvent::RemoteRecovered);
-    assert!(connection.recovery(&Outlook::Local).is_none());
+    connection.take_lifecycle(&Origin::Local, &ManagedEvent::RemoteRecovered);
+    assert!(connection.recovery(&Origin::Local).is_none());
 }
 
 #[test]
@@ -497,7 +497,7 @@ fn wsl_unreachable_reasons_render_brief_and_actionable_wording() {
         );
 
         let mut connection = Connection::default();
-        let wsl_remote = Outlook::Remote("ubuntu".to_owned());
+        let wsl_remote = Origin::Remote("ubuntu".to_owned());
         connection.begin_recovery(
             wsl_remote.clone(),
             RecoveryStatus {

@@ -11,7 +11,7 @@ use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     managed_client::SubagentTreeEvent,
     protocol::{
-        ActivityStatus, EffectiveSettings, ModelId, Outlook, PromptId, ProviderId, SessionId,
+        ActivityStatus, EffectiveSettings, ModelId, Origin, PromptId, ProviderId, SessionId,
         SessionReference, SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision,
         SubagentTreeSnapshot, SubagentTreeTopLevel,
     },
@@ -121,7 +121,7 @@ fn subagent(
 }
 
 fn local(session_id: SessionId) -> SessionReference {
-    SessionReference::new(Outlook::Local, session_id)
+    SessionReference::new(Origin::Local, session_id)
 }
 
 /// A client with the Sidekick's Session open and its tree in hand, the Aside

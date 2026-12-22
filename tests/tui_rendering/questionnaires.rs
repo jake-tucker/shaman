@@ -6,7 +6,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     managed_client::SessionEvent,
     protocol::{
-        Activity, ActivityId, Answer, Outlook, Question, QuestionAnswer, QuestionChoice,
+        Activity, ActivityId, Answer, Origin, Question, QuestionAnswer, QuestionChoice,
         Questionnaire, QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission,
         SessionChange, SessionReference, SessionSnapshot, SessionTimestamp, SessionUpdate,
         TranscriptItem, TurnStatus,
@@ -625,7 +625,7 @@ fn concurrent_questionnaires_keep_individual_drafts_across_navigation_and_sessio
     app.handle_event(ApplicationEvent::QuestionnaireSubmissionReconciled {
         id: first,
         session: shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             snapshot.session.id,
         ),
         snapshot: Some(snapshot.clone()),
@@ -708,7 +708,7 @@ fn stream_updates_a_reconciled_snapshot_already_covers_are_passed_over() {
     }
     app.handle_event(ApplicationEvent::QuestionnaireSubmissionReconciled {
         id,
-        session: SessionReference::new(Outlook::Local, session_id),
+        session: SessionReference::new(Origin::Local, session_id),
         snapshot: Some(snapshot.clone()),
         error: None,
     })
@@ -1075,7 +1075,7 @@ fn submission_reconciliation_preserves_rejected_drafts_and_disables_unconfirmed_
             ApplicationTransition::SubmitQuestionnaire { .. }
         ));
         let session = shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             snapshot.session.id,
         );
         app.handle_event(ApplicationEvent::QuestionnaireSubmissionReconciled {

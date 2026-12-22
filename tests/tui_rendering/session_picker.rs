@@ -10,7 +10,7 @@ use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        EffectiveSettings, ModelAvailability, Outlook, PromptId, Remote, RemoteStatus, Session,
+        EffectiveSettings, ModelAvailability, Origin, PromptId, Remote, RemoteStatus, Session,
         SessionCatalogRevision, SessionCatalogSnapshot, SessionCreated, SessionDeleted, SessionId,
         SessionListItem, SessionStatus, SessionSummary, SessionTimestamp, SessionTitleChanged,
         SettingsSnapshot, SidebarSettings, SidebarVisibility, UnreadableSessionSummary, Workspace,
@@ -150,7 +150,7 @@ fn session_picker_orders_marks_focuses_and_wraps_live_sessions() {
             )))
             .expect("select wrapped session row"),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             newest_id,
         ))
     );
@@ -203,7 +203,7 @@ fn session_picker_requires_confirmation_and_removes_authoritatively_deleted_sess
             )))
             .expect("confirm session deletion"),
         ApplicationTransition::DeleteSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             selected_id,
         ))
     );
@@ -320,7 +320,7 @@ fn session_picker_selection_opens_the_target_optimistically_and_keeps_the_old_dr
             )))
             .expect("begin target attach"),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             target_id,
         ))
     );
@@ -580,7 +580,7 @@ fn session_picker_scope_cycles_through_current_all_and_everywhere() {
     };
     assert!(catalog_origins.is_empty());
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].outlook(), &Outlook::Local);
+    assert_eq!(requests[0].outlook(), &Origin::Local);
     assert_eq!(
         requests[0].scope(),
         &SessionListScope::CurrentWorkspace((workspace.path().to_owned()).into())
@@ -649,8 +649,8 @@ fn everywhere_picker_asks_each_origin_and_draws_one_tagged_recency_order() {
     assert_eq!(
         catalog_origins,
         std::collections::HashSet::from([
-            Outlook::Remote("studio".to_owned()),
-            Outlook::Remote("sleeping".to_owned()),
+            Origin::Remote("studio".to_owned()),
+            Origin::Remote("sleeping".to_owned()),
         ])
     );
     assert_eq!(requests.len(), 3);
@@ -661,21 +661,21 @@ fn everywhere_picker_asks_each_origin_and_draws_one_tagged_recency_order() {
 
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => vec![session_summary(
+            Origin::Local => vec![session_summary(
                 SessionId::new(),
                 workspace.path(),
                 "Local middle",
                 SessionStatus::Idle,
                 20,
             )],
-            Outlook::Remote(name) if name == "studio" => vec![session_summary(
+            Origin::Remote(name) if name == "studio" => vec![session_summary(
                 SessionId::new(),
                 &named_workspace_path("studio"),
                 "X [studio]",
                 SessionStatus::Idle,
                 30,
             )],
-            Outlook::Remote(name) if name == "sleeping" => vec![session_summary(
+            Origin::Remote(name) if name == "sleeping" => vec![session_summary(
                 SessionId::new(),
                 &named_workspace_path("sleeping"),
                 "Sleeping oldest",
@@ -766,7 +766,7 @@ fn everywhere_picker_asks_each_origin_and_draws_one_tagged_recency_order() {
 
     let transition = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::RemoteFailed {
                 status: RemoteStatus::Revoked,
                 message: "Pairing revoked".to_owned(),
@@ -779,7 +779,7 @@ fn everywhere_picker_asks_each_origin_and_draws_one_tagged_recency_order() {
     else {
         panic!("ending a background origin reconciles catalog ownership");
     };
-    assert!(!catalog_origins.contains(&Outlook::Remote("studio".to_owned())));
+    assert!(!catalog_origins.contains(&Origin::Remote("studio".to_owned())));
     assert!(
         !rendered_application_rows_at(&application, 120, 24)
             .join("\n")
@@ -858,8 +858,8 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
     };
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => Vec::new(),
-            Outlook::Remote(name) if name == "studio" => vec![session_summary(
+            Origin::Local => Vec::new(),
+            Origin::Remote(name) if name == "studio" => vec![session_summary(
                 target,
                 &foreign_workspace,
                 "Foreign work",
@@ -874,7 +874,7 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
     }
 
     let reference =
-        shaman::protocol::SessionReference::new(Outlook::Remote("studio".to_owned()), target);
+        shaman::protocol::SessionReference::new(Origin::Remote("studio".to_owned()), target);
     let picker = rendered_application_rows_at(&application, 120, 24);
     assert!(
         picker
@@ -892,9 +892,9 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
             )))
             .expect("choose the foreign session"),
         ApplicationTransition::TurnOutlookAndViewAndAttach {
-            catalog_origins: std::collections::HashSet::from([Outlook::Remote(
-                "studio".to_owned(),
-            )]),
+            catalog_origins: std::collections::HashSet::from([
+                Origin::Remote("studio".to_owned(),)
+            ]),
             session: reference.clone(),
         }
     );
@@ -958,7 +958,7 @@ fn an_open_everywhere_picker_catches_up_only_the_origin_whose_catalog_moved() {
 
     let ApplicationTransition::ListSessions(request) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -968,7 +968,7 @@ fn an_open_everywhere_picker_catches_up_only_the_origin_whose_catalog_moved() {
         panic!("the picker should catch up the changed origin");
     };
     assert_eq!(request.surface(), SessionListSurface::SessionPicker);
-    assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
     application
         .handle_event(ApplicationEvent::SessionsListed {
             request,
@@ -984,7 +984,7 @@ fn an_open_everywhere_picker_catches_up_only_the_origin_whose_catalog_moved() {
 
     let ApplicationTransition::ListSessions(hidden_request) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -996,7 +996,7 @@ fn an_open_everywhere_picker_catches_up_only_the_origin_whose_catalog_moved() {
     assert_eq!(hidden_request.surface(), SessionListSurface::SessionPicker);
     assert_eq!(
         hidden_request.outlook(),
-        &Outlook::Remote("studio".to_owned())
+        &Origin::Remote("studio".to_owned())
     );
 }
 
@@ -1017,7 +1017,7 @@ fn a_terminal_remote_failure_does_not_touch_an_independently_scoped_picker() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::RemoteFailed {
                 status: RemoteStatus::Revoked,
                 message: "Pairing revoked".to_owned(),
@@ -1240,7 +1240,7 @@ fn session_picker_scroll_window_keeps_the_current_session_visible() {
             )))
             .expect("select wrapped newest session"),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             newest_id,
         ))
     );
@@ -1856,7 +1856,7 @@ fn the_pointer_focuses_a_session_and_pressing_one_opens_it_as_enter_does() {
     assert_eq!(
         left_click_at(&mut application, newest),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            Outlook::Local,
+            Origin::Local,
             newest_id,
         ))
     );

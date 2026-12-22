@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use shaman_protocol::{Outlook, Remote, RemoteStatus, SessionReference};
+use shaman_protocol::{Origin, Remote, RemoteStatus, SessionReference};
 
 use crate::pairings::Pairings;
 
@@ -47,16 +47,16 @@ impl RemoteRenames {
     }
 
     /// The new Origin `origin` moves to, if it is in this batch.
-    pub fn renamed_origin(&self, origin: &Outlook) -> Option<Outlook> {
+    pub fn renamed_origin(&self, origin: &Origin) -> Option<Origin> {
         match origin {
-            Outlook::Remote(name) => self.by_name.get(name).map(|to| Outlook::Remote(to.clone())),
-            Outlook::Local => None,
+            Origin::Remote(name) => self.by_name.get(name).map(|to| Origin::Remote(to.clone())),
+            Origin::Local => None,
         }
     }
 
     /// Moves `origin` in place if it is renamed in this batch, answering
     /// whether it moved.
-    pub fn apply_origin(&self, origin: &mut Outlook) -> bool {
+    pub fn apply_origin(&self, origin: &mut Origin) -> bool {
         let Some(to) = self.renamed_origin(origin) else {
             return false;
         };
@@ -82,8 +82,8 @@ impl RemoteRenames {
         }
     }
 
-    /// Re-keys every `Outlook` key in `map` in a single pass.
-    pub fn rekey_origin_map<V>(&self, map: &mut HashMap<Outlook, V>) {
+    /// Re-keys every `Origin` key in `map` in a single pass.
+    pub fn rekey_origin_map<V>(&self, map: &mut HashMap<Origin, V>) {
         if self.is_empty() || map.is_empty() {
             return;
         }
@@ -96,8 +96,8 @@ impl RemoteRenames {
             .collect();
     }
 
-    /// Re-keys every `Outlook` entry in `set` in a single pass.
-    pub fn rekey_origin_set(&self, set: &mut HashSet<Outlook>) {
+    /// Re-keys every `Origin` entry in `set` in a single pass.
+    pub fn rekey_origin_set(&self, set: &mut HashSet<Origin>) {
         if self.is_empty() || set.is_empty() {
             return;
         }
@@ -242,10 +242,10 @@ impl RemoteLeftReason {
 }
 
 /// Report that the model left the Remote the Outlook was turned toward and
-/// returned to this machine's Landing (`Outlook::Local`).
+/// returned to this machine's Landing (`Origin::Local`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutlookLeftRemote {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub reason: RemoteLeftReason,
 }
 
@@ -260,8 +260,8 @@ pub struct OutlookRemoved {
 /// The Remote the Outlook was turned toward having been renamed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutlookRenamed {
-    pub from: Outlook,
-    pub to: Outlook,
+    pub from: Origin,
+    pub to: Origin,
     /// The Session open on the renamed Remote, already re-keyed to `to`.
     pub open_session: Option<SessionReference>,
     /// Whether `open_session` was already hydrated (so its live stream should
@@ -314,13 +314,13 @@ impl KnownRemotes {
 
     /// The current name of `origin` if it names a Remote that was renamed
     /// since an in-flight ask was stamped with it, or `origin` unchanged.
-    pub fn resolve_origin(&self, origin: &Outlook) -> Outlook {
+    pub fn resolve_origin(&self, origin: &Origin) -> Origin {
         match origin {
-            Outlook::Remote(name) => self.renamed_from.get(name).map_or_else(
-                || origin.clone(),
-                |current| Outlook::Remote(current.clone()),
-            ),
-            Outlook::Local => Outlook::Local,
+            Origin::Remote(name) => self
+                .renamed_from
+                .get(name)
+                .map_or_else(|| origin.clone(), |current| Origin::Remote(current.clone())),
+            Origin::Local => Origin::Local,
         }
     }
 
@@ -603,37 +603,37 @@ mod tests {
         known.hear(vec![remote("studio", "aa")]);
         known.hear(vec![remote("desk", "aa")]);
         assert_eq!(
-            known.resolve_origin(&Outlook::Remote("studio".to_owned())),
-            Outlook::Remote("desk".to_owned())
+            known.resolve_origin(&Origin::Remote("studio".to_owned())),
+            Origin::Remote("desk".to_owned())
         );
 
         // A second rename chains the earlier alias onto the latest name.
         known.hear(vec![remote("study", "aa")]);
         assert_eq!(
-            known.resolve_origin(&Outlook::Remote("studio".to_owned())),
-            Outlook::Remote("study".to_owned())
+            known.resolve_origin(&Origin::Remote("studio".to_owned())),
+            Origin::Remote("study".to_owned())
         );
         assert_eq!(
-            known.resolve_origin(&Outlook::Remote("desk".to_owned())),
-            Outlook::Remote("study".to_owned())
+            known.resolve_origin(&Origin::Remote("desk".to_owned())),
+            Origin::Remote("study".to_owned())
         );
 
         // Pairing a new Remote under the old name clears that alias.
         known.hear(vec![remote("study", "aa"), remote("studio", "bb")]);
         assert_eq!(
-            known.resolve_origin(&Outlook::Remote("studio".to_owned())),
-            Outlook::Remote("studio".to_owned())
+            known.resolve_origin(&Origin::Remote("studio".to_owned())),
+            Origin::Remote("studio".to_owned())
         );
         assert_eq!(
-            known.resolve_origin(&Outlook::Remote("desk".to_owned())),
-            Outlook::Remote("study".to_owned())
+            known.resolve_origin(&Origin::Remote("desk".to_owned())),
+            Origin::Remote("study".to_owned())
         );
 
         // Removing the target clears aliases that pointed to it.
         known.hear(vec![remote("studio", "bb")]);
         assert_eq!(
-            known.resolve_origin(&Outlook::Remote("desk".to_owned())),
-            Outlook::Remote("desk".to_owned())
+            known.resolve_origin(&Origin::Remote("desk".to_owned())),
+            Origin::Remote("desk".to_owned())
         );
     }
 

@@ -24,7 +24,7 @@ use shaman::{
         SubagentTreeEvent, SubagentTreeSubscription,
     },
     protocol::{
-        ApprovalPosture, ClaudePermissionMode, Outlook, Peer, PeerCapability, PeerGrant,
+        ApprovalPosture, ClaudePermissionMode, Origin, Peer, PeerCapability, PeerGrant,
         PeerGrantPreset, PeersRemoved, PostureCeiling, RemoteHealth, RemoteRemoval, RemoteStatus,
         ServingStanding, SessionError, SessionErrorCode, SettingMutation, TurnStatus,
         UpdatePeerRequest,
@@ -336,7 +336,7 @@ struct Reading {
 impl Reading {
     async fn of(laptop: &HostedServer, session: SessionId) -> Self {
         let client = laptop.client().await;
-        let outlook = client.outlook(Outlook::Remote(REMOTE.to_owned()));
+        let outlook = client.outlook(Origin::Remote(REMOTE.to_owned()));
         let mut reading = Self {
             catalog: outlook.subscribe_catalog(),
             session: outlook

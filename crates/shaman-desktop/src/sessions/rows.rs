@@ -34,7 +34,7 @@ use shaman_client_model::sidebar::words::{
     self, Liveness, RightSlot, RowSays, standing_presentation,
 };
 use shaman_protocol::{
-    Outlook, SessionReference, SessionStanding, SessionTimestamp, SidebarRowDensity,
+    Origin, SessionReference, SessionStanding, SessionTimestamp, SidebarRowDensity,
     UnreachableReason,
 };
 
@@ -786,7 +786,7 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) ->
 /// Pressing the row (or its action) retries immediately (reading `"Trying…"` while in flight). Where a Relay needs a
 /// login, the row gains a second line, `"login needed"`, and its press, its action, and its context menu offer
 /// `"Log in to reconnect"`.
-pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
+pub(super) fn unreachable(window: &Window, outlook: &Origin, kit: &Kit) -> El {
     let remote = outlook
         .remote_name()
         .expect("an Unreachable entry is always a Remote");
@@ -1002,7 +1002,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
 /// The slim subdued row that stands in place of the Sessions of a Remote that does not let this side read them: its
 /// name and which way they are kept, `[access paused]` or `[sessions not allowed]`, and nothing to press, since only its
 /// owner can allow them again. Resting on it says so.
-pub(super) fn withheld(window: &Window, outlook: &Outlook, kit: &Kit) -> El {
+pub(super) fn withheld(window: &Window, outlook: &Origin, kit: &Kit) -> El {
     let remote = outlook.remote_name().unwrap_or_default();
     let access = window.model.access_on(outlook);
     let marker = access.barred().map(Barred::marker).unwrap_or_default();

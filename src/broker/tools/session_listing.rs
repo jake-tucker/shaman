@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     protocol::{
-        AutoSettle, Outlook, SessionId, SessionListItem, SessionStanding, SessionTimestamp,
+        AutoSettle, Origin, SessionId, SessionListItem, SessionStanding, SessionTimestamp,
         StandingReading, Waiting,
     },
     server::operations::{Gathered, Origins},
@@ -157,7 +157,7 @@ pub(super) struct ListArguments {
 impl Default for ListArguments {
     fn default() -> Self {
         Self {
-            origins: Origins::One(Outlook::Local),
+            origins: Origins::One(Origin::Local),
             workspace: None,
             title: None,
             liveness: Liveness::Active,
@@ -242,7 +242,7 @@ impl ListArguments {
     /// Has the listing range over this server alone, whatever it asked for,
     /// and say `why`.
     pub(super) fn leave_remotes_out(&mut self, why: String) {
-        self.origins = Origins::One(Outlook::Local);
+        self.origins = Origins::One(Origin::Local);
         self.remotes_left_out = Some(why);
     }
 
@@ -255,7 +255,7 @@ impl ListArguments {
     /// says, is one this listing asks for. A Workspace of this Server is
     /// named as this machine names its paths; one of a Remote by the very
     /// text its row gave, since the Remote's path syntax is its own.
-    fn admits(&self, origin: &Outlook, session: &SessionListItem, settled: bool) -> bool {
+    fn admits(&self, origin: &Origin, session: &SessionListItem, settled: bool) -> bool {
         let liveness = match self.liveness {
             Liveness::Active => !settled,
             Liveness::Settled => settled,
@@ -263,8 +263,8 @@ impl ListArguments {
         };
         let workspace = self.workspace.as_deref().is_none_or(|named| {
             session.workspace().is_some_and(|workspace| match origin {
-                Outlook::Local => workspace.is_named_by(named),
-                Outlook::Remote(_) => workspace.is_spelled_by(named),
+                Origin::Local => workspace.is_named_by(named),
+                Origin::Remote(_) => workspace.is_spelled_by(named),
             })
         });
         // Matched as the Sidebar's search matches a Title: a plain
@@ -487,7 +487,7 @@ pub(super) fn listing(
     }
 }
 
-fn listed_session(origin: Outlook, session: &SessionListItem, settled: bool) -> ListedSession {
+fn listed_session(origin: Origin, session: &SessionListItem, settled: bool) -> ListedSession {
     let standing = StandingReading::of(session).standing();
     let links = session.readable();
     ListedSession {
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn a_remotes_workspace_is_named_by_the_text_its_row_gave_whatever_this_machines_paths_make_of_it()
      {
-        let remote = Outlook::Remote("workstation".to_owned());
+        let remote = Origin::Remote("workstation".to_owned());
         let named = |workspace: &str, path: &str| {
             arguments(json!({ "workspace": workspace }))
                 .expect("a Workspace")
@@ -695,7 +695,7 @@ mod tests {
     #[test]
     fn a_row_needing_intervention_says_what_waits_beneath_it_by_kind() {
         let row = |session: &SessionListItem| {
-            serde_json::to_value(listed_session(Outlook::Local, session, false))
+            serde_json::to_value(listed_session(Origin::Local, session, false))
                 .expect("a row is JSON")
         };
         let waiting = waiting_on(2, 1);
@@ -707,7 +707,7 @@ mod tests {
         assert!(
             arguments(json!({ "standing": "needs_intervention" }))
                 .expect("a Standing")
-                .admits(&Outlook::Local, &waiting, false),
+                .admits(&Origin::Local, &waiting, false),
             "whatever waits, the Standing is the one the filter names"
         );
         let idle = waiting_on(0, 0);
@@ -723,12 +723,12 @@ mod tests {
         let after = |moment: &str, at: u64| {
             arguments(json!({ "active_after": moment }))
                 .expect("a moment")
-                .admits(&Outlook::Local, &last_active_at(at), false)
+                .admits(&Origin::Local, &last_active_at(at), false)
         };
         let before = |moment: &str, at: u64| {
             arguments(json!({ "active_before": moment }))
                 .expect("a moment")
-                .admits(&Outlook::Local, &last_active_at(at), false)
+                .admits(&Origin::Local, &last_active_at(at), false)
         };
         let half_past = "1970-01-01T00:00:00.0005Z";
         assert!(!after(half_past, 0), "0 ms is not at or after 0.5 ms");

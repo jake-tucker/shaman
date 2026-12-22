@@ -9,7 +9,7 @@
 
 use shaman_protocol::{
     Activity, AgentSelection, ClientKind, FoldPosture, GroupPosture, ModelAvailability,
-    ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue, Outlook, SessionStatus,
+    ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue, Origin, SessionStatus,
     TurnStatus,
 };
 
@@ -730,7 +730,7 @@ impl ClientModel {
     /// that acts on the open Session — which may live on a Server the
     /// Outlook is not turned toward, as a remote Subagent opened from its
     /// parent's tree does — and the Outlook's otherwise.
-    pub(crate) fn origin_bound_for(&self, id: SemanticCommandId) -> &Outlook {
+    pub(crate) fn origin_bound_for(&self, id: SemanticCommandId) -> &Origin {
         match self.open.route() {
             Some(route) if acts_on_open_session(id) => &route.origin,
             _ => &self.outlook,
@@ -739,7 +739,7 @@ impl ClientModel {
 
     /// The Unreachable Remote retrying reaches: the open session's first,
     /// then the outlook's. `None` where neither is Unreachable.
-    pub fn remote_retry_origin(&self) -> Option<Outlook> {
+    pub fn remote_retry_origin(&self) -> Option<Origin> {
         self.open
             .route()
             .map(|route| &route.origin)

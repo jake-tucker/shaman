@@ -398,7 +398,7 @@ fn cancel_selected_prompt_clears_composer_line_and_skips_unadmitted_prompts() {
 
 #[test]
 fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_remote() {
-    use shaman_protocol::Outlook;
+    use shaman_protocol::Origin;
 
     let mut session = snapshot();
     let first = queued_prompt("first", 1);
@@ -425,7 +425,7 @@ fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_
 
     // Toward a pre-B3 Remote whose idle Session still reports a queued Prompt: shown as reported
     // and its cancel asks that Remote to cancel it.
-    let remote = Outlook::Remote("legacy".to_owned());
+    let remote = Origin::Remote("legacy".to_owned());
     act(&mut model, ReaderAct::TurnOutlook(remote.clone()));
     let mut remote_session = snapshot();
     let stranded = queued_prompt("left on idle remote", 1);
@@ -584,7 +584,7 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
     assert!(!m.key_surface().takes_window_chords());
 
     m.directory_browser_mut().open(
-        shaman_protocol::Outlook::Local,
+        shaman_protocol::Origin::Local,
         std::path::PathBuf::from("."),
         crate::directory_browser::DirectoryBrowserProvenance::Standalone(
             crate::destination::DestinationPurpose::Landing,
@@ -624,7 +624,7 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
         sub_model
             .subagent_picker_mut()
             .open_over(&[shaman_protocol::SessionReference::new(
-                shaman_protocol::Outlook::Local,
+                shaman_protocol::Origin::Local,
                 SessionId::new(),
             )])
     );
@@ -644,7 +644,7 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
     queued_snap.prompts.push(first_prompt);
     let mut queued_model = open_on(&queued_snap);
     assert!(queued_model.subagent_picker_mut().open_over(&[
-        shaman_protocol::SessionReference::new(shaman_protocol::Outlook::Local, SessionId::new(),)
+        shaman_protocol::SessionReference::new(shaman_protocol::Origin::Local, SessionId::new(),)
     ]));
     assert_eq!(queued_model.key_surface(), KeySurface::SubagentPicker);
     act(&mut queued_model, ReaderAct::OpenQueuedPrompts);

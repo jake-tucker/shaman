@@ -1007,7 +1007,7 @@ async fn verified_original_creates_only_on_commit_and_replaces_the_offer() {
             .await
             .unwrap();
         assert!(model.finish_pairing(id, Ok(&saved)));
-        assert_eq!(model.outlook(), &shaman::protocol::Outlook::Local);
+        assert_eq!(model.outlook(), &shaman::protocol::Origin::Local);
         assert_eq!(
             model
                 .composer_line()

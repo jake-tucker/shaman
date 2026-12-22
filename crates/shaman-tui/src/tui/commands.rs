@@ -13,7 +13,7 @@ use shaman_client_model::chord::{Chord, Key, Modifiers};
 use super::text_layout::CursorTarget;
 
 use crate::protocol::{
-    ApprovalId, AttachmentId, Outlook, QuestionnaireId, SessionReference, TurnId, WorkspaceId,
+    ApprovalId, AttachmentId, Origin, QuestionnaireId, SessionReference, TurnId, WorkspaceId,
 };
 
 use shaman_client_model::commands::LEADER;
@@ -69,7 +69,7 @@ pub(super) enum SemanticSubject {
     Turn(TurnId),
     Questionnaire(QuestionnaireId),
     Approval(ApprovalId),
-    Origin(Outlook),
+    Origin(Origin),
     /// One Session, which is what a reader names by acting on its row rather
     /// than on the Session they have open.
     Session(SessionReference),
@@ -77,7 +77,7 @@ pub(super) enum SemanticSubject {
     /// what a Sidebar selector entry or a Workspace Picker row names it by,
     /// since neither carries a Session to name it through.
     Workspace {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
     },
     /// One of the Client's own Server's Relays, by its address — what a
@@ -122,11 +122,11 @@ pub(super) trait InvokeOn {
     /// This command invoked against one Workspace, which is what a Sidebar
     /// selector entry's or a Workspace Picker row's own context menu names it
     /// by.
-    fn on_workspace(self, origin: Outlook, workspace_id: WorkspaceId) -> SemanticInvocation;
+    fn on_workspace(self, origin: Origin, workspace_id: WorkspaceId) -> SemanticInvocation;
 
     /// This command invoked against one Origin, which is what an unreachable
     /// Remote row names when the reader retries it.
-    fn on_origin(self, outlook: Outlook) -> SemanticInvocation;
+    fn on_origin(self, outlook: Origin) -> SemanticInvocation;
 
     /// This command invoked against one of the Client's own Server's Relays,
     /// which is what a Notice of it, or a Remote out of reach for want of a
@@ -177,7 +177,7 @@ impl InvokeOn for SemanticCommandId {
         }
     }
 
-    fn on_workspace(self, origin: Outlook, workspace_id: WorkspaceId) -> SemanticInvocation {
+    fn on_workspace(self, origin: Origin, workspace_id: WorkspaceId) -> SemanticInvocation {
         SemanticInvocation {
             id: self,
             subject: SemanticSubject::Workspace {
@@ -187,7 +187,7 @@ impl InvokeOn for SemanticCommandId {
         }
     }
 
-    fn on_origin(self, outlook: Outlook) -> SemanticInvocation {
+    fn on_origin(self, outlook: Origin) -> SemanticInvocation {
         SemanticInvocation {
             id: self,
             subject: SemanticSubject::Origin(outlook),

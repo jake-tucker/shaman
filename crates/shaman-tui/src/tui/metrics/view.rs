@@ -24,7 +24,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     protocol::{
-        Outlook, UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsReport,
+        Origin, UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsReport,
         UsageMetricsSession,
     },
     theme::Theme,
@@ -105,7 +105,7 @@ const UNCHARTED: &str =
 pub(in crate::tui) fn render(
     frame: &mut Frame<'_>,
     view: &MetricsView,
-    outlook: &Outlook,
+    outlook: &Origin,
     theme: &Theme,
 ) {
     let area = frame.area();
@@ -417,7 +417,7 @@ fn render_insights(
     buffer: &mut Buffer,
     area: Rect,
     view: &MetricsView,
-    outlook: &Outlook,
+    outlook: &Origin,
     theme: &Theme,
 ) {
     let range = view.range();

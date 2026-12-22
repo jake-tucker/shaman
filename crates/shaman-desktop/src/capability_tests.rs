@@ -10,7 +10,7 @@ use shaman_client_model::entrance::ClientTransition;
 use shaman_client_model::events::ManagedEvent;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    AgentSelection, ManualCompaction, ModelCatalog, ModelId, Outlook, PromptDelivery,
+    AgentSelection, ManualCompaction, ModelCatalog, ModelId, Origin, PromptDelivery,
     ProviderCapabilities, ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog,
     SessionReference, SessionSnapshot,
 };
@@ -41,7 +41,7 @@ fn settle(rt: &mut Runtime<Window>) {
 }
 
 /// `origin`'s Server lists Gemini as an ACP Provider declaring `capabilities`.
-fn hear_gemini(rt: &mut Runtime<Window>, origin: Outlook, capabilities: ProviderCapabilities) {
+fn hear_gemini(rt: &mut Runtime<Window>, origin: Origin, capabilities: ProviderCapabilities) {
     hand(
         rt,
         RuntimeEvent::Catalog {
@@ -89,7 +89,7 @@ fn open_session(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
             sessions: vec![fixtures::listed(&snapshot.session, &snapshot.title)],
         },
     );
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     press(&mut rt, &crate::sessions::key_of(&reference));
     hand(
         &mut rt,
@@ -144,7 +144,7 @@ fn a_working_turn_of_a_provider_taking_no_steer_queues_what_return_sends_and_off
     let (mut rt, mut replies) = open_session(&snapshot);
     hear_gemini(
         &mut rt,
-        Outlook::Local,
+        Origin::Local,
         ProviderCapabilities {
             supports_steer: false,
             ..ProviderCapabilities::default()
@@ -175,7 +175,7 @@ fn the_palette_dims_compact_and_move_by_what_the_sessions_provider_declares() {
     let (mut rt, _) = open_session(&snapshot);
     hear_gemini(
         &mut rt,
-        Outlook::Local,
+        Origin::Local,
         ProviderCapabilities {
             supports_move: false,
             manual_compaction: ManualCompaction::Unsupported,
@@ -205,7 +205,7 @@ fn an_image_is_refused_before_it_is_attached_naming_a_provider_that_takes_none()
     let (mut rt, mut replies) = open_session(&snapshot);
     hear_gemini(
         &mut rt,
-        Outlook::Local,
+        Origin::Local,
         ProviderCapabilities {
             supports_image_attachments: false,
             ..ProviderCapabilities::default()
@@ -240,11 +240,11 @@ fn an_acp_provider_is_drawn_by_the_plug_as_its_origins_catalog_says() {
     // A paired Remote listing it says nothing of this machine's Session.
     hear_gemini(
         &mut rt,
-        Outlook::Remote("studio".to_owned()),
+        Origin::Remote("studio".to_owned()),
         ProviderCapabilities::default(),
     );
     assert!(!drawn(&rt));
-    hear_gemini(&mut rt, Outlook::Local, ProviderCapabilities::default());
+    hear_gemini(&mut rt, Origin::Local, ProviderCapabilities::default());
     assert!(drawn(&rt));
 }
 
@@ -253,7 +253,7 @@ fn an_acp_provider_is_drawn_by_the_plug_as_its_origins_catalog_says() {
 fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_on_the_landing() {
     let mut rt = opened().rt;
     let _replies = running(&mut rt);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     hear_gemini(&mut rt, studio.clone(), ProviderCapabilities::default());
     rt.update(move |w, _| w.turn_outlook(studio));
     rt.update(|w, _| {
@@ -280,7 +280,7 @@ fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_on_the_landing() {
 fn a_paired_remotes_acp_provider_heads_its_models_with_the_plug_in_the_model_picker() {
     let mut rt = opened().rt;
     let _replies = running(&mut rt);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     hand(
         &mut rt,
         RuntimeEvent::Catalog {

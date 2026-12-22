@@ -13,7 +13,7 @@ use shaman_client_model::visuals::{
 use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, BROKER_SERVER_NAME, GroupPosture, MessageRole,
-    MessageStatus, Outlook, PUBLISH_VISUAL_TOOL, PublishVisualResult, SessionChange,
+    MessageStatus, Origin, PUBLISH_VISUAL_TOOL, PublishVisualResult, SessionChange,
     SessionReference, SessionRevision, SessionUpdate, TextSelectionPlainText, ToolCallVisibility,
     TranscriptItem, TurnId, TurnStatus, VisualId, VisualMeasurements,
 };
@@ -90,7 +90,7 @@ fn open_with_published_activity(
     let activity_id = ActivityId::new();
     let output_json = r#"{"visual_id":"vis_0123456789abcdef0123456789abcdef","title":"Build latency","description":"Bar chart comparing p50 and p95 build durations across releases.","markdown_reference":"[Build latency](shaman-visual://vis_0123456789abcdef0123456789abcdef)","measurements":{"viewport_width":760,"content_width":760,"content_height":420,"captured_height":420},"document_bytes":2048,"still_bytes":16384}"#;
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Visual session");
     let turn = fixtures::turn(turn_status);
     let turn_id = turn.id;
@@ -334,8 +334,8 @@ fn rename_origins_rekeys_cached_stills_in_flight_fetches_and_open_viewer() {
     use shaman_protocol::SessionId;
 
     let session_id = SessionId::new();
-    let old_session = SessionReference::new(Outlook::Remote("workstation".to_owned()), session_id);
-    let new_session = SessionReference::new(Outlook::Remote("build-box".to_owned()), session_id);
+    let old_session = SessionReference::new(Origin::Remote("workstation".to_owned()), session_id);
+    let new_session = SessionReference::new(Origin::Remote("build-box".to_owned()), session_id);
 
     let cached_id = VisualId::parse("vis_11111111111111111111111111111111").unwrap();
     let in_flight_id = VisualId::parse("vis_22222222222222222222222222222222").unwrap();
@@ -485,7 +485,7 @@ fn streaming_partial_link_resolves_in_place_once_complete_and_opens_viewer() {
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Streaming visual");
     let turn = fixtures::turn(TurnStatus::Active);
     let turn_id = turn.id;
@@ -626,7 +626,7 @@ fn foreign_unresolved_labels_and_raw_html_never_fetch_or_open_external_links() {
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Security & reuse");
     let turn1 = fixtures::turn(TurnStatus::Completed);
     let t1 = turn1.id;
@@ -739,7 +739,7 @@ fn settled_turn_folding_superseded_work_hidden_tool_calls_and_replay_preserve_un
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Unplaced visuals");
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -914,7 +914,7 @@ fn copying_markdown_across_placed_visual_preserves_shaman_visual_reference() {
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Copy markdown");
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -1021,7 +1021,7 @@ fn interrupted_and_failed_turns_preserve_multiple_unplaced_visuals_in_publicatio
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Cancelled & failed");
 
     // Turn 1: Interrupted mid-stream after two publications and a partial link.
@@ -1160,7 +1160,7 @@ fn mermaid_diagram_and_placed_visual_in_same_message_preserve_keys_stops_and_tog
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Mermaid + visual");
     let turn = fixtures::turn(TurnStatus::Active);
     let turn_id = turn.id;
@@ -1305,7 +1305,7 @@ fn segmented_markdown_copy_slices_partial_blocks() {
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Segmented partial copy");
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -1410,7 +1410,7 @@ fn segmented_markdown_copy_preserves_trailing_reference_definitions() {
     asked(&mut replies);
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Reference definition copy");
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -1479,7 +1479,7 @@ fn transient_remote_visual_failure_retries_on_reconnect_while_permanent_failure_
     asked(&mut replies);
 
     let session = fixtures::session();
-    let remote_origin = Outlook::Remote("studio".to_owned());
+    let remote_origin = Origin::Remote("studio".to_owned());
     let session_ref = SessionReference::new(remote_origin, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Remote visuals");
     let turn = fixtures::turn(TurnStatus::Completed);
@@ -1654,7 +1654,7 @@ fn open_session_with_placed_visual(
 
     let visual_id = VisualId::parse("vis_live0123456789abcdef0123456789ab").unwrap();
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Interactive visual");
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -2329,7 +2329,7 @@ fn secondary_press(rt: &mut Runtime<Window>, key: &str) {
 }
 
 fn open_with_placed_visual(
-    origin: Outlook,
+    origin: Origin,
 ) -> (
     Opened,
     Replies,
@@ -2415,7 +2415,7 @@ fn open_with_placed_visual(
 
 #[test]
 fn inline_frame_menu_and_context_menu_offer_save_as_html_and_view_source_with_safe_local_save() {
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let (mut opened, mut replies, session_ref, card_key, published) =
         open_with_placed_visual(remote);
 
@@ -2521,7 +2521,7 @@ fn inline_frame_menu_and_context_menu_offer_save_as_html_and_view_source_with_sa
 #[test]
 fn expanded_viewer_offers_view_source_copy_retry_and_save_as_html_controls() {
     let (mut opened, mut replies, session_ref, card_key, published) =
-        open_with_placed_visual(Outlook::Local);
+        open_with_placed_visual(Origin::Local);
 
     // Open expanded viewer directly into View source via the frame menu.
     press(&mut opened.rt, &inline_more_key(&card_key));
@@ -2819,7 +2819,7 @@ fn build_visual_session_snapshot(
     VisualId,
 ) {
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, label);
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -3793,7 +3793,7 @@ fn on_demand_visual_shows_still_with_accessible_activation_and_loads_on_command(
     );
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "On demand visuals");
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -4066,7 +4066,7 @@ fn static_visual_display_keeps_still_runs_no_scripts_and_preserves_text_and_merm
     );
 
     let session = fixtures::session();
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Static visual");
     let turn = fixtures::turn(TurnStatus::Completed);
     let turn_id = turn.id;
@@ -4795,7 +4795,7 @@ fn native_wheel_delta_events_scroll_transcript_repeatedly_when_unfocused_and_ign
 /// document fetches, and waits until its live interactive instance is mounted
 /// and `Ready`.
 fn open_with_live_visual(
-    origin: Outlook,
+    origin: Origin,
     still_png: &[u8],
 ) -> (
     Opened,
@@ -4959,7 +4959,7 @@ fn live_visual_inline_and_expanded_actions_copy_and_save_live_png_never_substitu
     // Use a remote Outlook to confirm live capture stays strictly local to this window
     // and never issues any server/runtime request.
     let (mut opened, mut replies, _session_ref, card_key, _published, mount_id) =
-        open_with_live_visual(Outlook::Remote("studio".to_owned()), &still_png);
+        open_with_live_visual(Origin::Remote("studio".to_owned()), &still_png);
     opened
         .recorded
         .visual_host
@@ -5110,7 +5110,7 @@ fn visual_image_actions_are_omitted_when_host_unavailable_unreliable_or_static_m
 
     // Case A: Host reports live capture unreliable (`supports_live_capture() == false`) even while live view runs.
     let (mut opened, _replies, _session_ref, card_key, _published, _mount_id) =
-        open_with_live_visual(Outlook::Local, &still_png);
+        open_with_live_visual(Origin::Local, &still_png);
     opened.recorded.visual_host.set_capture_supported(false);
     settle(&mut opened.rt);
 
@@ -5171,7 +5171,7 @@ fn visual_image_actions_are_omitted_when_host_unavailable_unreliable_or_static_m
 
     // Case C: Unavailable host omits image actions everywhere.
     let (mut unavail, _unavail_replies, _s, unavail_card, _pub) =
-        open_with_placed_visual(Outlook::Local);
+        open_with_placed_visual(Origin::Local);
     unavail
         .recorded
         .visual_host
@@ -5195,7 +5195,7 @@ fn live_capture_cancellation_handles_save_dialog_cancel_viewer_close_restart_and
     let live_png = solid_png(16, 16, [0xee, 0x88, 0x11]);
 
     let (mut opened, _replies, _session_ref, card_key, _published, mount_id) =
-        open_with_live_visual(Outlook::Local, &still_png);
+        open_with_live_visual(Origin::Local, &still_png);
     opened
         .recorded
         .visual_host
@@ -5278,7 +5278,7 @@ fn live_capture_cancellation_handles_save_dialog_cancel_viewer_close_restart_and
         .capture_requests
         .last()
         .expect("recorded pre-switch capture request");
-    let other_session = SessionReference::new(Outlook::Local, fixtures::session().id);
+    let other_session = SessionReference::new(Origin::Local, fixtures::session().id);
     opened.rt.update(move |window, _| {
         window.open_session(other_session);
     });
@@ -5302,7 +5302,7 @@ fn runtime_capture_failure_explains_failure_offers_html_and_never_substitutes_st
     let still_png = solid_png(8, 8, [0x10, 0x30, 0x50]);
 
     let (mut opened, mut replies, session_ref, card_key, published, mount_id) =
-        open_with_live_visual(Outlook::Local, &still_png);
+        open_with_live_visual(Origin::Local, &still_png);
 
     // 1. Inline runtime capture failure raises an explanatory notice offering Save as HTML
     //    and NEVER substitutes the published still.
@@ -5412,9 +5412,9 @@ fn two_independent_windows_capture_different_live_states_locally() {
     let win2_live_png = solid_png(16, 12, [0x22, 0x44, 0xee]);
 
     let (mut win1, mut replies1, _s1, card1, _pub1, mount1) =
-        open_with_live_visual(Outlook::Local, &still_png);
+        open_with_live_visual(Origin::Local, &still_png);
     let (mut win2, mut replies2, _s2, card2, _pub2, mount2) =
-        open_with_live_visual(Outlook::Local, &still_png);
+        open_with_live_visual(Origin::Local, &still_png);
 
     win1.recorded
         .visual_host
@@ -5519,7 +5519,7 @@ fn capture_failure_debug_scenes_render_accessible_explanations_and_html_fallback
 fn runtime_capture_failure_punctuates_unpunctuated_errors_and_handles_mid_capture_eviction() {
     let still_png = solid_png(8, 8, [0x15, 0x25, 0x35]);
     let (mut opened, _replies, _session_ref, card_key, _published, mount_id) =
-        open_with_live_visual(Outlook::Local, &still_png);
+        open_with_live_visual(Origin::Local, &still_png);
 
     // 1. Unpunctuated host error gets a period inserted cleanly before the HTML offer.
     opened

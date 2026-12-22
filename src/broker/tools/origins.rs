@@ -32,7 +32,7 @@ use super::{
     workspaces::ListedWorkspace,
 };
 use crate::{
-    protocol::{EVERYWHERE, Outlook, RemoteHostInfo, SessionId, names_everywhere},
+    protocol::{EVERYWHERE, Origin, RemoteHostInfo, SessionId, names_everywhere},
     server::operations::{
         ActRefusal, OriginRefusal, Origins, Refusal, RemoteActRefusal, SilentRemote,
     },
@@ -124,16 +124,16 @@ pub(super) fn origins_property(listed: &str) -> Value {
 pub(super) fn origin(
     tool: BrokerTool,
     arguments: &Map<String, Value>,
-) -> Result<Outlook, ToolRefusal> {
+) -> Result<Origin, ToolRefusal> {
     match named_origin(tool, arguments)? {
-        None => Ok(Outlook::Local),
+        None => Ok(Origin::Local),
         Some(name) if names_everywhere(&name) => Err(ToolRefusal::new(format!(
             "{}'s `origin` names the one server a Session lives on, and `{EVERYWHERE}` names no \
              one server; pass the `origin` the Session's row gave, or leave it out for a Session \
              on this server.",
             tool.name()
         ))),
-        Some(name) => Ok(Outlook::Remote(name)),
+        Some(name) => Ok(Origin::Remote(name)),
     }
 }
 
@@ -145,9 +145,9 @@ pub(super) fn origins(
     arguments: &Map<String, Value>,
 ) -> Result<Origins, ToolRefusal> {
     Ok(match named_origin(tool, arguments)? {
-        None => Origins::One(Outlook::Local),
+        None => Origins::One(Origin::Local),
         Some(name) if names_everywhere(&name) => Origins::Everywhere,
-        Some(name) => Origins::One(Outlook::Remote(name)),
+        Some(name) => Origins::One(Origin::Remote(name)),
     })
 }
 
@@ -290,10 +290,10 @@ impl From<SilentRemote> for Unanswered {
 
 /// The name a row from `origin` carries as its `origin`: a Remote's, and
 /// none for this server's own.
-pub(super) fn row_origin(origin: Outlook) -> Option<String> {
+pub(super) fn row_origin(origin: Origin) -> Option<String> {
     match origin {
-        Outlook::Local => None,
-        Outlook::Remote(name) => Some(name),
+        Origin::Local => None,
+        Origin::Remote(name) => Some(name),
     }
 }
 
@@ -436,12 +436,12 @@ mod tests {
     #[test]
     fn an_origin_names_a_remote_and_none_names_this_server() {
         let read = |called| origin(BrokerTool::ReadSession, &arguments(called));
-        assert_eq!(read(json!({})), Ok(Outlook::Local));
-        assert_eq!(read(json!({ "origin": null })), Ok(Outlook::Local));
-        assert_eq!(read(json!({ "origin": "  " })), Ok(Outlook::Local));
+        assert_eq!(read(json!({})), Ok(Origin::Local));
+        assert_eq!(read(json!({ "origin": null })), Ok(Origin::Local));
+        assert_eq!(read(json!({ "origin": "  " })), Ok(Origin::Local));
         assert_eq!(
             read(json!({ "origin": " workstation " })),
-            Ok(Outlook::Remote("workstation".to_owned())),
+            Ok(Origin::Remote("workstation".to_owned())),
             "no Remote's name has anything around it"
         );
         for everywhere in ["everywhere", "Everywhere"] {
@@ -465,7 +465,7 @@ mod tests {
     #[test]
     fn a_listings_origin_may_range_everywhere() {
         let read = |called| origins(BrokerTool::ListSessions, &arguments(called));
-        assert_eq!(read(json!({})), Ok(Origins::One(Outlook::Local)));
+        assert_eq!(read(json!({})), Ok(Origins::One(Origin::Local)));
         assert_eq!(
             read(json!({ "origin": "everywhere" })),
             Ok(Origins::Everywhere)
@@ -477,7 +477,7 @@ mod tests {
         );
         assert_eq!(
             read(json!({ "origin": "workstation" })),
-            Ok(Origins::One(Outlook::Remote("workstation".to_owned())))
+            Ok(Origins::One(Origin::Remote("workstation".to_owned())))
         );
     }
 

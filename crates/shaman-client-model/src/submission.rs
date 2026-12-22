@@ -26,7 +26,7 @@ use std::{
 
 use shaman_protocol::{
     ApprovalPosture, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
-    InitialPrompt, IssueLinkRequest, Outlook, PreparationId, PrepareCheckoutRequest, Prompt,
+    InitialPrompt, IssueLinkRequest, Origin, PreparationId, PrepareCheckoutRequest, Prompt,
     PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionId, SessionPullRequestLink,
     SessionReference, SessionSnapshot,
 };
@@ -330,7 +330,7 @@ struct CreationAsked {
     attempt: CreationAttempt,
     request: CreateSessionRequest,
     /// The Server asked.
-    origin: Outlook,
+    origin: Origin,
     /// Whether the run that asked it ended before it was answered, so that it
     /// is asked again of the Server that answers next.
     cut_off: bool,
@@ -344,7 +344,7 @@ struct CreationAsked {
 struct PreparationAsked {
     attempt: PreparationAttempt,
     request: PrepareCheckoutRequest,
-    origin: Outlook,
+    origin: Origin,
     /// Whether the attempt failed as its Server went away, so that it is
     /// asked again once that Server answers rather than given up.
     interrupted: bool,
@@ -379,7 +379,7 @@ pub(crate) enum RemoteRetryAsk {
 /// The saved Remote beginning held until its Remote answers again.
 #[derive(Clone, Debug)]
 struct PendingRemoteRetry {
-    origin: Outlook,
+    origin: Origin,
     prompt: InitialPrompt,
     request: RemoteRetryRequest,
 }
@@ -452,14 +452,14 @@ struct FollowedPrompt {
 #[derive(Clone, Debug, Default)]
 struct Losses {
     /// The Origins whose Server has gone away at least once.
-    gone: HashSet<Outlook>,
+    gone: HashSet<Origin>,
     /// The Sessions of those Origins read afresh since their Server last
     /// went away.
     read_since: HashSet<SessionReference>,
 }
 
 impl Losses {
-    fn note(&mut self, origin: &Outlook) {
+    fn note(&mut self, origin: &Origin) {
         self.gone.insert(origin.clone());
         self.read_since.retain(|session| session.origin != *origin);
     }
@@ -476,7 +476,7 @@ impl Losses {
         self.gone.contains(&session.origin) && !self.read_since.contains(session)
     }
 
-    fn forget(&mut self, origin: &Outlook) {
+    fn forget(&mut self, origin: &Origin) {
         self.gone.remove(origin);
         self.read_since.retain(|session| session.origin != *origin);
     }
@@ -637,7 +637,7 @@ impl Submissions {
     }
 
     /// The Prompt on its way where it begins a Session or goes to `origin`.
-    pub(crate) fn pending_to(&self, origin: &Outlook) -> Option<PromptId> {
+    pub(crate) fn pending_to(&self, origin: &Origin) -> Option<PromptId> {
         self.pending
             .as_ref()
             .filter(|pending| match &pending.target {
@@ -723,7 +723,7 @@ impl Submissions {
     pub(crate) fn ask_creation(
         &mut self,
         request: CreateSessionRequest,
-        origin: &Outlook,
+        origin: &Origin,
     ) -> (CreationAttempt, CreateSessionRequest) {
         let attempt = CreationAttempt::fresh();
         if let Some(pending) = self
@@ -763,7 +763,7 @@ impl Submissions {
     /// its Server answers.
     pub(crate) fn ask_cut_off_creation_again(
         &mut self,
-        outlook: &Outlook,
+        outlook: &Origin,
     ) -> Option<(CreationAttempt, CreateSessionRequest)> {
         let asked = self
             .pending
@@ -782,7 +782,7 @@ impl Submissions {
         &mut self,
         attempt: PreparationAttempt,
         request: PrepareCheckoutRequest,
-        origin: Outlook,
+        origin: Origin,
     ) {
         if let Some(pending) = self.pending.as_mut() {
             pending.preparation = Some(PreparationAsked {
@@ -820,7 +820,7 @@ impl Submissions {
     /// Prompt and the request to ask.
     pub(crate) fn ask_interrupted_preparation_again(
         &mut self,
-        outlook: &Outlook,
+        outlook: &Origin,
     ) -> Option<(PreparationAttempt, PromptId, PrepareCheckoutRequest)> {
         let pending = self.pending.as_mut()?;
         let asked = pending
@@ -890,7 +890,7 @@ impl Submissions {
     /// Returns whether a claim was caught.
     pub(crate) fn catch_remote_beginning(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         prompt_id: Option<PromptId>,
     ) -> bool {
         let Some(remote) = origin.remote_name().map(str::to_owned) else {
@@ -967,7 +967,7 @@ impl Submissions {
     /// if no automatic retry is owed.
     pub(crate) fn take_remote_beginning_retry(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
     ) -> Option<RemoteRetryAsk> {
         let owed = self
             .pending_remote_retry
@@ -1256,7 +1256,7 @@ impl Submissions {
 
     /// Lets go of everything held of `origin`, whose Pairing has ended, so
     /// none of its Sessions will be read again.
-    pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
+    pub(crate) fn forget_origin(&mut self, origin: &Origin) {
         self.followed
             .retain(|followed| followed.session.origin != *origin);
         self.withdrawing
@@ -1319,14 +1319,14 @@ impl Submissions {
     /// what this Client holds waiting there may not have outlived it, which
     /// the next fresh reading of each of its Sessions says. Noted once for
     /// each loss, by whoever knows the Server was not away already.
-    pub(crate) fn note_server_gone(&mut self, origin: &Outlook) {
+    pub(crate) fn note_server_gone(&mut self, origin: &Origin) {
         self.losses.note(origin);
     }
 
     /// The Server of `origin` answers again as the instance last heard, so
     /// whatever its stream missed, nothing stopped, and nothing held waiting
     /// there is owed back on its account.
-    pub(crate) fn forget_loss(&mut self, origin: &Outlook) {
+    pub(crate) fn forget_loss(&mut self, origin: &Origin) {
         self.losses.forget(origin);
     }
 
@@ -1338,7 +1338,7 @@ impl Submissions {
 
     /// The Sessions of `origin` this Client follows a Prompt in or awaits a
     /// withdrawal or edit from.
-    pub(crate) fn sessions_waited_on(&self, origin: &Outlook) -> HashSet<SessionReference> {
+    pub(crate) fn sessions_waited_on(&self, origin: &Origin) -> HashSet<SessionReference> {
         self.followed
             .iter()
             .map(|followed| &followed.session)

@@ -18,7 +18,7 @@
 
 use std::collections::HashSet;
 
-use shaman_protocol::{Outlook, SessionReference};
+use shaman_protocol::{Origin, SessionReference};
 
 use super::ClientModel;
 
@@ -74,18 +74,18 @@ impl ClientModel {
         if self.own_server_away() {
             return;
         }
-        let mut cut_off = self.submissions.sessions_waited_on(&Outlook::Local);
+        let mut cut_off = self.submissions.sessions_waited_on(&Origin::Local);
         if let Some(open) = self
             .open
             .reference()
-            .filter(|open| open.origin == Outlook::Local)
+            .filter(|open| open.origin == Origin::Local)
         {
             cut_off.insert(open.clone());
         }
         let loss = self.own_loss.get_or_insert_with(OwnServerLoss::default);
         loss.away = true;
         loss.unjudged.extend(cut_off);
-        self.submissions.note_server_gone(&Outlook::Local);
+        self.submissions.note_server_gone(&Origin::Local);
         self.notifications_mut().note_own_server_lost();
     }
 
@@ -201,7 +201,7 @@ impl ClientModel {
     }
 
     /// Drops any Session held across a loss belonging to a removed Remote.
-    pub(crate) fn forget_own_loss_origin(&mut self, origin: &Outlook) {
+    pub(crate) fn forget_own_loss_origin(&mut self, origin: &Origin) {
         let Some(loss) = self.own_loss.as_mut() else {
             return;
         };

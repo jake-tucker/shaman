@@ -6144,7 +6144,7 @@ fn render_split_settings_panel(
     // Settings are the reader's own Server's, so its Config Documents are
     // named as that Server spells its paths, however the Outlook is turned.
     let paths = state
-        .paths_for(&crate::protocol::Outlook::Local)
+        .paths_for(&crate::protocol::Origin::Local)
         .unwrap_or_default();
     let details = focus.map(|focus| {
         setting_details::DetailsPane::of(
@@ -7916,7 +7916,7 @@ fn sidebar_unreachable_lines(
                 "  {}",
                 unreachable_reason::offer(
                     state,
-                    &crate::protocol::Outlook::Remote(remote.name.to_owned())
+                    &crate::protocol::Origin::Remote(remote.name.to_owned())
                 )
             ),
             width,
@@ -11848,7 +11848,7 @@ mod pairing_tests {
             identity: None,
             network_sharing: Default::default(),
         };
-        overlay.load_remotes(vec![remote.clone()], &crate::protocol::Outlook::Local);
+        overlay.load_remotes(vec![remote.clone()], &crate::protocol::Origin::Local);
         for dismiss in [true, false] {
             let preview = InvitePreview {
                 hostname: "studio".into(),

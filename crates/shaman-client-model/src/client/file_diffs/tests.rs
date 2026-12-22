@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, DiffNotKept, ExecutionDirectory, FileChange,
     FileChangeDiffSummary, FileChangeDiffs, FileDiff, FileDiffSummary, GroupPosture,
-    ModelAvailability, Outlook, Session, SessionId, SessionReference, SessionRevision,
+    ModelAvailability, Origin, Session, SessionId, SessionReference, SessionRevision,
     SessionSnapshot, SessionStatus, SessionTimestamp, SettingsSnapshot, TranscriptItem, Turn,
     TurnId, TurnStatus, Workspace,
 };
@@ -26,7 +26,7 @@ fn workspace() -> PathBuf {
 }
 
 fn model_with_snapshot(
-    origin: Outlook,
+    origin: Origin,
     snapshot: SessionSnapshot,
 ) -> (ClientModel, SessionReference) {
     let mut model = ClientModel::new(Workspace::directory(workspace()));
@@ -36,7 +36,7 @@ fn model_with_snapshot(
     model
         .apply(ClientEvent::SettingsReported(Box::new(settings)))
         .unwrap();
-    if origin != Outlook::Local {
+    if origin != Origin::Local {
         model
             .apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())))
             .unwrap();
@@ -200,7 +200,7 @@ fn opening_a_file_change_fetches_once_keeps_it_for_the_session_and_refetches_on_
     let other_id = other.id();
     let mut snapshot = make_snapshot(vec![other, edit], turn_id);
     snapshot.turns[0].status = TurnStatus::Active;
-    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot);
+    let (mut model, session) = model_with_snapshot(Origin::Local, snapshot);
 
     // Opening in place asks for the diff once.
     let asks = press_open(&mut model, edit_id, true);
@@ -325,7 +325,7 @@ fn unreachable_remote_waits_and_auto_loads_when_it_answers_while_other_failures_
     );
     let edit_id = edit.id();
     let snapshot = make_snapshot(vec![edit], turn_id);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let (mut model, session) = model_with_snapshot(studio.clone(), snapshot);
 
     // Remote becomes unreachable.
@@ -464,7 +464,7 @@ fn too_large_working_and_pre_route_remote_readings_hold() {
     );
     let pre_route_id = pre_route.id();
     let snapshot = make_snapshot(vec![too_large, working, pre_route], turn_id);
-    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot);
+    let (mut model, session) = model_with_snapshot(Origin::Local, snapshot);
 
     // Too large opens without fetching and reads TooLarge.
     let asks = press_open(&mut model, too_large_id, true);
@@ -553,7 +553,7 @@ fn diff_sheet_steps_through_the_turns_activities_and_remembers_layout() {
     );
     let (id1, id2, id3) = (first.id(), second.id(), third.id());
     let snapshot = make_snapshot(vec![first, second, third], turn_id);
-    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot);
+    let (mut model, session) = model_with_snapshot(Origin::Local, snapshot);
 
     let asks = model
         .apply(ClientEvent::Reader(ReaderAct::OpenDiffSheet(id2)))
@@ -628,7 +628,7 @@ fn out_of_order_stale_diff_response_does_not_evict_newer_in_flight_or_loaded_rev
     let edit_id = edit.id();
     let mut snapshot = make_snapshot(vec![edit], turn_id);
     snapshot.turns[0].status = TurnStatus::Active;
-    let (mut model, session) = model_with_snapshot(Outlook::Local, snapshot.clone());
+    let (mut model, session) = model_with_snapshot(Origin::Local, snapshot.clone());
 
     // Open at rev 1 -> rev 1 in flight.
     let asks = press_open(&mut model, edit_id, true);
@@ -730,7 +730,7 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     let edit_a_id = edit_a.id();
     let mut snap_a = make_snapshot(vec![edit_a], turn_a);
     snap_a.turns[0].status = TurnStatus::Active;
-    let (mut model, session_a) = model_with_snapshot(Outlook::Local, snap_a.clone());
+    let (mut model, session_a) = model_with_snapshot(Origin::Local, snap_a.clone());
 
     let asks = press_open(&mut model, edit_a_id, true);
     assert_eq!(asks.len(), 1);
@@ -750,7 +750,7 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     // Switch to Session B (clears Session A's cached diffs).
     let turn_b = TurnId::new();
     let snap_b = make_snapshot(Vec::new(), turn_b);
-    let session_b = SessionReference::new(Outlook::Local, snap_b.session.id);
+    let session_b = SessionReference::new(Origin::Local, snap_b.session.id);
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_b,
@@ -831,7 +831,7 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     let too_large_e_id = too_large_e.id();
     let mut snap_e = make_snapshot(vec![edit_e, active_e, too_large_e], turn_e);
     snap_e.turns[0].status = TurnStatus::Active;
-    let session_e = SessionReference::new(Outlook::Local, snap_e.session.id);
+    let session_e = SessionReference::new(Origin::Local, snap_e.session.id);
     expanded_model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_e.clone(),
@@ -912,8 +912,8 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
     let in_flight_id = in_flight_edit.id();
     let waiting_id = waiting_edit.id();
     let snapshot = make_snapshot(vec![loaded_edit, in_flight_edit, waiting_edit], turn_id);
-    let studio = Outlook::Remote("studio".to_owned());
-    let desk = Outlook::Remote("desk".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let desk = Origin::Remote("desk".to_owned());
     let (mut model, old_session) = model_with_snapshot(studio.clone(), snapshot);
     let remote = |name: &str| shaman_protocol::Remote {
         edit_revision: Default::default(),
@@ -1061,7 +1061,7 @@ fn changed_files_reading_is_ready_empty_on_landing_awaiting_while_opening_and_de
     let mut model = ClientModel::new(Workspace::directory(workspace()));
     assert_eq!(model.changed_files(), ChangesReading::Ready(Vec::new()));
 
-    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    let session_ref = SessionReference::new(Origin::Local, SessionId::new());
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_ref.clone(),
@@ -1103,7 +1103,7 @@ fn file_history_diff_sheet_opens_steps_filters_multi_file_changes_and_follows_re
     use crate::file_diffs::DiffSheetSource;
 
     let mut model = ClientModel::new(Workspace::directory(workspace()));
-    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    let session_ref = SessionReference::new(Origin::Local, SessionId::new());
     let t1 = TurnId::new();
     let t2 = TurnId::new();
     let mut snapshot = make_snapshot(Vec::new(), t1);
@@ -1316,7 +1316,7 @@ fn reveal_activity_closes_diff_sheet_and_opens_hiding_turn_fold_and_group() {
     use crate::transcript::{RowKey, TranscriptUnit, UnitKey};
 
     let mut model = ClientModel::new(Workspace::directory(workspace()));
-    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    let session_ref = SessionReference::new(Origin::Local, SessionId::new());
     let turn_id = TurnId::new();
     // Adjacent Command + FileChange in a settled Turn -> hidden behind BOTH Turn Fold AND collapsed Work Group!
     let cmd_id = ActivityId::new();
@@ -1401,7 +1401,7 @@ fn reveal_activity_closes_diff_sheet_and_opens_hiding_turn_fold_and_group() {
 #[test]
 fn reading_for_file_resolves_rename_summary_keyed_under_moved_to() {
     let mut model = ClientModel::new(Workspace::directory(workspace()));
-    let session_ref = SessionReference::new(Outlook::Local, SessionId::new());
+    let session_ref = SessionReference::new(Origin::Local, SessionId::new());
     let turn_id = TurnId::new();
     let old_path = workspace().join("src").join("old.rs");
     let new_path = workspace().join("src").join("new.rs");
@@ -1485,8 +1485,8 @@ fn a_session_open_beside_the_outlook_asks_its_diffs_of_its_own_origin() {
     );
     let activity_id = edit.id();
     let snapshot = make_snapshot(vec![edit], turn_id);
-    let studio = Outlook::Remote("studio".to_owned());
-    let (mut model, _) = model_with_snapshot(Outlook::Local, make_snapshot(Vec::new(), turn_id));
+    let studio = Origin::Remote("studio".to_owned());
+    let (mut model, _) = model_with_snapshot(Origin::Local, make_snapshot(Vec::new(), turn_id));
     let reference = SessionReference::new(studio.clone(), snapshot.session.id);
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
@@ -1500,7 +1500,7 @@ fn a_session_open_beside_the_outlook_asks_its_diffs_of_its_own_origin() {
             moment: Instant::now(),
         })
         .unwrap();
-    assert_eq!(model.outlook(), &Outlook::Local);
+    assert_eq!(model.outlook(), &Origin::Local);
 
     let asked = press_open(&mut model, activity_id, true);
 

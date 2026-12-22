@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, Health, NewSessionAgent, Outlook, ProviderId,
+    AgentSelection, AgentSelectionOperationId, Health, NewSessionAgent, Origin, ProviderId,
     SessionReference, SessionSnapshot, UpdateAgentSelectionRequest,
 };
 
@@ -52,11 +52,11 @@ struct PendingAgentSelection {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgentSelections {
     /// The Landing's selection on each Outlook this Client has turned from.
-    by_outlook: HashMap<Outlook, Option<AgentSelection>>,
+    by_outlook: HashMap<Origin, Option<AgentSelection>>,
     /// The Provider a new Worktree is prepared for on each Server, as that
     /// Server's latest `Health` said it (`new_session_agent`), when the user
     /// has not pinned a Landing selection of their own.
-    server_worktree_provider: HashMap<Outlook, Option<ProviderId>>,
+    server_worktree_provider: HashMap<Origin, Option<ProviderId>>,
     landing: Option<AgentSelection>,
     confirmed_landing: Option<AgentSelection>,
     pending_landing: Option<AgentSelection>,
@@ -169,7 +169,7 @@ impl AgentSelections {
     pub(crate) fn take_landing_confirmation(
         &mut self,
         selection: AgentSelection,
-        outlook: &Outlook,
+        outlook: &Origin,
     ) -> SelectionTaken {
         if self.pending_landing.take().is_none() {
             return SelectionTaken::Stale;
@@ -304,14 +304,14 @@ impl AgentSelections {
     }
 
     /// Remembers the Landing's selection as `outlook`'s.
-    pub(crate) fn remember_landing_for(&mut self, outlook: &Outlook) {
+    pub(crate) fn remember_landing_for(&mut self, outlook: &Origin) {
         self.by_outlook
             .insert(outlook.clone(), self.landing.clone());
     }
 
     /// Takes up the Landing's selection remembered for `outlook`, letting go
     /// of what was asked of the Server turned from.
-    pub(crate) fn resume_landing_for(&mut self, outlook: &Outlook) {
+    pub(crate) fn resume_landing_for(&mut self, outlook: &Origin) {
         self.forget_session_selections();
         self.landing = self.by_outlook.get(outlook).cloned().flatten();
         self.confirmed_landing = self.landing.clone();
@@ -319,14 +319,14 @@ impl AgentSelections {
         self.queued_landing = None;
     }
 
-    pub(crate) fn forget_landing_for(&mut self, outlook: &Outlook) {
+    pub(crate) fn forget_landing_for(&mut self, outlook: &Origin) {
         self.by_outlook.remove(outlook);
         self.server_worktree_provider.remove(outlook);
     }
 
     /// Records the Provider a Server's `Health` says a new Session would get,
     /// matching `shaman-thin-client`'s rule: `new_session_agent()`.
-    pub(crate) fn note_server_health(&mut self, origin: &Outlook, health: &Health) {
+    pub(crate) fn note_server_health(&mut self, origin: &Origin, health: &Health) {
         let provider = match health.new_session_agent() {
             NewSessionAgent::Agent(selection) => Some(selection.provider),
             NewSessionAgent::NoAgent => None,
@@ -337,14 +337,14 @@ impl AgentSelections {
 
     /// The Provider a new Worktree should be prepared for on `origin`, from
     /// that Server's latest `Health`.
-    pub(crate) fn server_worktree_provider(&self, origin: &Outlook) -> Option<ProviderId> {
+    pub(crate) fn server_worktree_provider(&self, origin: &Origin) -> Option<ProviderId> {
         self.server_worktree_provider.get(origin).cloned().flatten()
     }
 
     /// The Client's own Server said what a Session begun on its Landing
     /// begins from; the Landing takes it where `in_view`.
     pub(crate) fn take_server_landing(&mut self, selection: Option<AgentSelection>, in_view: bool) {
-        self.by_outlook.insert(Outlook::Local, selection.clone());
+        self.by_outlook.insert(Origin::Local, selection.clone());
         if in_view {
             self.landing = selection.clone();
             self.confirmed_landing = selection;

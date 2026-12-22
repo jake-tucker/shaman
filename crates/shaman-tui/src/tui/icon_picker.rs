@@ -21,7 +21,7 @@ use std::{cell::Cell, cell::RefCell, ops::Range};
 use ratatui::layout::Position;
 use shaman_icons::IconEntry;
 
-use crate::protocol::{Outlook, SessionReference, WorkspaceId};
+use crate::protocol::{Origin, SessionReference, WorkspaceId};
 
 use super::list_window::ListWindow;
 
@@ -64,7 +64,7 @@ pub(super) const CELL_GUTTER: u16 = 1;
 pub(super) enum IconPickerTarget {
     Session(SessionReference),
     Workspace {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
     },
     Remote(String),
@@ -356,10 +356,10 @@ pub(super) fn columns_for_width(width: u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Outlook, SessionId};
+    use crate::protocol::{Origin, SessionId};
 
     fn target() -> IconPickerTarget {
-        IconPickerTarget::Session(SessionReference::new(Outlook::Local, SessionId::new()))
+        IconPickerTarget::Session(SessionReference::new(Origin::Local, SessionId::new()))
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::tui_rendering::support::{
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     protocol::{
-        Outlook, Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginOutcome,
+        Origin, Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginOutcome,
         RelayLoginRefusal, RelayRemoval, RelayState, RelayUnreachable,
     },
     tui::{
@@ -315,7 +315,7 @@ fn a_listing_asked_for_earlier_lands_nowhere() {
 fn relay_lists_the_clients_own_server_whichever_way_the_outlook_is_turned() {
     let mut application = application_looking_at_studio();
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
-    grace_elapses(&mut application, Outlook::Remote("studio".to_owned()));
+    grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
 
     // The Relays are the Client's own Server's, so a Remote that has stopped
     // answering refuses nothing here.

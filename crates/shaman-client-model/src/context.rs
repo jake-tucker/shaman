@@ -740,7 +740,7 @@ impl SessionTelemetry {
 
 #[cfg(test)]
 mod tests {
-    use shaman_protocol::{ContextPart, Outlook, SessionId};
+    use shaman_protocol::{ContextPart, Origin, SessionId};
 
     use super::*;
 
@@ -887,7 +887,7 @@ mod tests {
 
     #[test]
     fn dialog_ignores_stale_and_duplicate_answers_and_shows_unsupported_with_fill() {
-        let session = SessionReference::new(Outlook::Local, SessionId::new());
+        let session = SessionReference::new(Origin::Local, SessionId::new());
         let mut dialog = ContextBreakdownDialog::<u64>::default();
         dialog.open(
             Some(session.clone()),

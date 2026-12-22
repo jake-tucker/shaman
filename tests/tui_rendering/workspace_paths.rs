@@ -81,7 +81,7 @@ fn local_landing_uses_the_servers_home_while_a_session_uses_the_workspace_name()
 #[test]
 fn remote_landing_paths_and_session_names_follow_the_remote_path_style() {
     use shaman::protocol::{
-        Outlook, PathStyle, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
+        Origin, PathStyle, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
     };
     use std::path::Path;
 
@@ -176,7 +176,7 @@ fn remote_landing_paths_and_session_names_follow_the_remote_path_style() {
         let session_id = SessionId::new();
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Outlook::Remote("studio".into()),
+                outlook: Origin::Remote("studio".into()),
                 event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                     workspace_paths: WorkspacePaths {
                         home: home.map(str::to_owned),
@@ -220,7 +220,7 @@ fn remote_landing_paths_and_session_names_follow_the_remote_path_style() {
 #[test]
 fn the_workspace_picker_offers_no_remotes_sidekick_workspace() {
     use shaman::protocol::{
-        Outlook, PathStyle, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
+        Origin, PathStyle, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
     };
     use shaman::tui::{ApplicationTransition, CommandId, SemanticCommandId};
 
@@ -232,7 +232,7 @@ fn the_workspace_picker_offers_no_remotes_sidekick_workspace() {
     let ids = [SessionId::new(), SessionId::new()];
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".into()),
+            outlook: Origin::Remote("studio".into()),
             event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                 workspace_paths: WorkspacePaths {
                     home: Some("/home/Remote".into()),
@@ -278,7 +278,7 @@ fn the_workspace_picker_offers_no_remotes_sidekick_workspace() {
 fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use shaman::protocol::{
-        Outlook, PathStyle, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
+        Origin, PathStyle, SessionCatalogRevision, SessionCatalogSnapshot, SessionId,
         SessionListItem, SessionSummary, SessionTimestamp,
     };
     use shaman::tui::{ApplicationTransition, CommandId, SemanticCommandId};
@@ -310,7 +310,7 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
             let id = SessionId::new();
             application
                 .handle_event(ApplicationEvent::OriginCatalog {
-                    outlook: Outlook::Remote("studio".into()),
+                    outlook: Origin::Remote("studio".into()),
                     event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                         workspace_paths: WorkspacePaths {
                             home: Some(home.into()),

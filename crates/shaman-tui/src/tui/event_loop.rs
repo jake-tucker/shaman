@@ -2145,7 +2145,7 @@ impl RunLoop {
 
     fn receive_origin_catalog(
         &mut self,
-        origin: crate::protocol::Outlook,
+        origin: crate::protocol::Origin,
         event: crate::managed_client::ManagedEvent,
         asks: &mut Vec<TuiAsk>,
     ) -> Result<()> {
@@ -3001,7 +3001,7 @@ mod tests {
     };
     use crate::{
         managed_client::ManagedEvent,
-        protocol::{EffectiveSettings, Outlook, RemoteStatus, SettingsSnapshot},
+        protocol::{EffectiveSettings, Origin, RemoteStatus, SettingsSnapshot},
     };
 
     #[test]
@@ -3029,7 +3029,7 @@ mod tests {
     #[test]
     fn a_picker_alone_everywhere_takes_a_remotes_reachability() {
         use crate::tui::{ApplicationTransition, CommandId, SemanticCommandId};
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let mut application = Application::default();
         application
             .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -3094,7 +3094,7 @@ mod tests {
             workspaces: Vec::new(),
         });
 
-        assert!(application.accepts_catalog_event(&Outlook::Remote("studio".to_owned()), &event));
+        assert!(application.accepts_catalog_event(&Origin::Remote("studio".to_owned()), &event));
     }
 
     #[test]
@@ -3102,8 +3102,8 @@ mod tests {
         let application = Application::default();
         let event = ManagedEvent::RemoteRecovered;
 
-        assert!(!application.accepts_catalog_event(&Outlook::Remote("studio".to_owned()), &event,));
-        assert!(application.accepts_catalog_event(&Outlook::Local, &event));
+        assert!(!application.accepts_catalog_event(&Origin::Remote("studio".to_owned()), &event,));
+        assert!(application.accepts_catalog_event(&Origin::Local, &event));
     }
 
     /// Records what an ANSI terminal would receive. Going through `write_ansi`
@@ -4693,7 +4693,7 @@ mod reconnect_grace_tests {
 
     use crate::{
         managed_client::ManagedEvent,
-        protocol::Outlook,
+        protocol::Origin,
         tui::state::{Application, ApplicationEvent},
     };
 
@@ -4720,12 +4720,12 @@ mod reconnect_grace_tests {
             .expect("lose the local server");
         assert_eq!(
             application.origins_awaiting_grace(),
-            [Outlook::Local].into(),
+            [Origin::Local].into(),
             "a fresh loss is owed its grace"
         );
 
         application
-            .handle_event(ApplicationEvent::ReconnectGraceElapsed(Outlook::Local))
+            .handle_event(ApplicationEvent::ReconnectGraceElapsed(Origin::Local))
             .expect("serve the grace");
 
         // Every further attempt of the same recovery asks for nothing.
@@ -4748,7 +4748,7 @@ mod reconnect_grace_tests {
             .expect("lose the local server afresh");
         assert_eq!(
             application.origins_awaiting_grace(),
-            [Outlook::Local].into(),
+            [Origin::Local].into(),
             "a fresh loss is owed a grace of its own"
         );
     }
@@ -4795,7 +4795,7 @@ mod thumbnail_tests {
     use shaman_client_runtime::Client as _;
 
     use crate::{
-        protocol::{AttachmentId, Outlook},
+        protocol::{AttachmentId, Origin},
         terminal::{CellSize, GraphicsProtocol},
         tui::{
             attachment_preview::{AttachmentPreviews, AttachmentRows, PreviewMode, PreviewScope},
@@ -4866,7 +4866,7 @@ mod thumbnail_tests {
         );
 
         previews.hold_for(
-            PreviewScope::Landing(Outlook::Remote("studio".to_owned())),
+            PreviewScope::Landing(Origin::Remote("studio".to_owned())),
             strips,
         );
         assert!(previews.awaited().is_empty(), "the scope left awaits none");
@@ -4921,7 +4921,7 @@ mod ready_event_tests {
     use crate::{
         managed_client::{ManagedClient, ManagedEvent, SessionEvent, SessionSubscription},
         protocol::{
-            ModelAvailability, Outlook, SESSION_ERROR_CODE_HEADER, SESSION_SNAPSHOT_EVENT, Session,
+            ModelAvailability, Origin, SESSION_ERROR_CODE_HEADER, SESSION_SNAPSHOT_EVENT, Session,
             SessionChange, SessionDeleted, SessionError, SessionErrorCode, SessionId,
             SessionReference, SessionRevision, SessionSnapshot, SessionStatus, SessionTimestamp,
             SessionUpdate, Workspace,
@@ -5546,7 +5546,7 @@ mod ready_event_tests {
     #[tokio::test]
     async fn a_providers_recheck_leaves_the_model_listing_in_flight_alone() {
         let mut run = offline_run_loop(Application::default());
-        let listing = ModelListRequest::new(1, Outlook::Remote("studio".to_owned()));
+        let listing = ModelListRequest::new(1, Origin::Remote("studio".to_owned()));
         run.runtime.client_mut_for_tests().listing_models =
             Some((listing.clone(), tokio::spawn(std::future::pending())));
 
@@ -5661,7 +5661,7 @@ mod ready_event_tests {
             .receive(
                 None,
                 Event::Runtime(RuntimeEvent::Catalog {
-                    origin: Outlook::Local,
+                    origin: Origin::Local,
                     event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
                 }),
             )
@@ -5723,7 +5723,7 @@ mod ready_event_tests {
         let session_id = snapshot.session.id;
         let client = ManagedClient::reaching(&server_of_a_session_deleted_after(&snapshot).await);
         let mut subscription = client
-            .session_commands_for(Outlook::Remote("studio".to_owned()))
+            .session_commands_for(Origin::Remote("studio".to_owned()))
             .attach_session(session_id)
             .await
             .expect("attach the session");
@@ -5749,7 +5749,7 @@ mod ready_event_tests {
         use shaman_client_runtime::{Ask, RuntimeRequest};
 
         let mut run = offline_run_loop(Application::default());
-        let opening = SessionReference::new(Outlook::Local, SessionId::new());
+        let opening = SessionReference::new(Origin::Local, SessionId::new());
         let mut asks = Vec::new();
         run.asks_for(
             ApplicationTransition::SettleSession {
@@ -5783,7 +5783,7 @@ mod ready_event_tests {
 
         let mut exit = Exit::Now;
         let mut asks = Vec::new();
-        let elsewhere = SessionReference::new(Outlook::Local, SessionId::new());
+        let elsewhere = SessionReference::new(Origin::Local, SessionId::new());
         run.receive_runtime(
             RuntimeEvent::SessionSettled { session: elsewhere },
             &mut asks,

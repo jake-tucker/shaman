@@ -73,7 +73,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::protocol::{
-    ActId, Activity, ActivityId, ApprovalOutcome, Author, Outlook, PromptId, PromptStatus,
+    ActId, Activity, ActivityId, ApprovalOutcome, Author, Origin, PromptId, PromptStatus,
     QuestionnaireId, QuestionnaireOutcome, SessionId, SessionReference, SessionSnapshot,
     SessionTimestamp, SessionTreeOutline, Turn, TurnId,
 };
@@ -555,7 +555,7 @@ impl SessionStore {
             state.hold_report(
                 sidekick,
                 SidekickReport::past_following(SidekickReportSubject {
-                    session: SessionReference::new(Outlook::Remote(remote.to_owned()), read_by),
+                    session: SessionReference::new(Origin::Remote(remote.to_owned()), read_by),
                     title,
                     subagent: None,
                 }),
@@ -1081,7 +1081,7 @@ impl TreeKept {
         title: &str,
     ) -> Vec<RemoteRaise> {
         let subject = |session_id: SessionId| SidekickReportSubject {
-            session: SessionReference::new(Outlook::Remote(remote.to_owned()), head),
+            session: SessionReference::new(Origin::Remote(remote.to_owned()), head),
             title: title.to_owned(),
             subagent: (session_id != head).then_some(session_id),
         };

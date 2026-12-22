@@ -34,7 +34,7 @@ use shaman_client_model::pictures::{
 };
 use shaman_client_model::transcript::{Opening, TranscriptUnit};
 use shaman_protocol::{
-    Activity, AttachmentId, MessageRole, Outlook, SessionReference, SessionTimestamp,
+    Activity, AttachmentId, MessageRole, Origin, SessionReference, SessionTimestamp,
 };
 
 pub(crate) use held::{Decoding, HeldImages, PictureState};
@@ -216,7 +216,7 @@ impl PictureStore {
 
     /// Ensures `id` is cached or queued to fetch from `origin`. Returns an
     /// [`Ask::Thumbnail`] when a new fetch should be dispatched.
-    pub(crate) fn ensure_fetched(&mut self, origin: Outlook, id: AttachmentId) -> Option<Ask> {
+    pub(crate) fn ensure_fetched(&mut self, origin: Origin, id: AttachmentId) -> Option<Ask> {
         // No failure of these lapses by itself: "Try again" is the reader's.
         let request = self.held.want(&id, SessionTimestamp(0))?;
         Some(Ask::Thumbnail {
@@ -228,7 +228,7 @@ impl PictureStore {
     }
 
     /// Clears any failure for `id` and dispatches a fresh fetch.
-    pub(crate) fn retry(&mut self, origin: Outlook, id: AttachmentId) -> Option<Ask> {
+    pub(crate) fn retry(&mut self, origin: Origin, id: AttachmentId) -> Option<Ask> {
         self.held.forget(&id);
         self.ensure_fetched(origin, id)
     }
@@ -433,7 +433,7 @@ impl Window {
     }
 
     /// Retries a failed picture fetch (from a frame's `"Try again"` button).
-    pub(crate) fn retry_picture(&mut self, origin: Outlook, id: AttachmentId) {
+    pub(crate) fn retry_picture(&mut self, origin: Origin, id: AttachmentId) {
         if let Some(ask) = self.pictures.retry(origin, id) {
             self.reply(vec![ask]);
         }

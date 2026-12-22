@@ -22,7 +22,7 @@ use shaman::{
         AgentSelection, ChildDirectory, DerivationErrand, DerivationSettings, DirectoryListing,
         DirectorySourceControl, EffectiveSettings, Health, ModelAvailability, ModelCatalog,
         ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
-        ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, Outlook,
+        ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, Origin,
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderUnavailability,
         RemoteHealth, RemoteStatus, SettingMutation, SettingsDiagnostic,
         SettingsDiagnosticSeverity, SettingsSnapshot, SidebarSettings, SidebarVisibility,
@@ -207,8 +207,8 @@ fn onboarding_offered_beneath_connect_is_withdrawn_once_a_remote_is_chosen() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Remote("studio".to_owned()),
-            catalog_origins: HashSet::from([Outlook::Remote("studio".to_owned())]),
+            outlook: Origin::Remote("studio".to_owned()),
+            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
     assert!(
@@ -232,8 +232,8 @@ fn a_client_viewing_a_remote_offers_no_onboarding_there() {
     assert_eq!(
         turn_outlook(&mut application, KeyCode::Down),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Remote("studio".to_owned()),
-            catalog_origins: HashSet::from([Outlook::Remote("studio".to_owned())]),
+            outlook: Origin::Remote("studio".to_owned()),
+            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
 
@@ -253,7 +253,7 @@ fn a_client_viewing_a_remote_offers_no_onboarding_there() {
     assert_eq!(
         turn_outlook(&mut application, KeyCode::Up),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -1192,7 +1192,7 @@ fn the_recheck_reads_the_clients_own_server_over_a_remote_and_its_listing_still_
     else {
         panic!("the picker asks the remote for its models");
     };
-    assert_eq!(listing.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(listing.outlook(), &Origin::Remote("studio".to_owned()));
     press(&mut application, KeyCode::Esc);
 
     type_terminal_text(&mut application, "/onboarding");
@@ -2439,7 +2439,7 @@ fn retrying_on_the_derivation_step_viewing_studio(workspace: &Path) -> Applicati
     );
     deliver_catalog(&mut application, local_catalog_with_claude_failing());
     turn_outlook(&mut application, KeyCode::Down);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
             outlook: studio.clone(),
@@ -2915,7 +2915,7 @@ fn a_retry_from_the_derivation_step_leaves_a_remote_listing_in_flight_to_settle(
     else {
         panic!("the picker asks the remote for its models");
     };
-    assert_eq!(listing.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(listing.outlook(), &Origin::Remote("studio".to_owned()));
     press(&mut application, KeyCode::Esc);
 
     type_terminal_text(&mut application, "/onboarding");
@@ -4205,7 +4205,7 @@ fn expect_listing(transition: ApplicationTransition) -> (DirectoryListingId, Pat
     };
     assert_eq!(
         outlook,
-        Outlook::Local,
+        Origin::Local,
         "the server whose roots are named is the one browsed"
     );
     (listing_id, request.path)

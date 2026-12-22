@@ -822,7 +822,7 @@ fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next
     );
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(shaman_protocol::Outlook::Local),
+        crate::entrance::ReaderAct::TurnOutlook(shaman_protocol::Origin::Local),
     );
     crate::fixtures::act(
         &mut model,
@@ -848,7 +848,7 @@ fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next
 }
 
 /// The reader turns to `outlook`.
-fn turn_to(model: &mut ClientModel, outlook: shaman_protocol::Outlook) {
+fn turn_to(model: &mut ClientModel, outlook: shaman_protocol::Origin) {
     crate::fixtures::act(model, crate::entrance::ReaderAct::TurnOutlook(outlook));
 }
 
@@ -889,7 +889,7 @@ fn a_remote_that_stops_unheard_while_the_outlook_is_turned_away_gives_back_when_
     let key = draft_key(&model, &session);
     let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
 
-    turn_to(&mut model, shaman_protocol::Outlook::Local);
+    turn_to(&mut model, shaman_protocol::Origin::Local);
     turn_to(&mut model, studio());
     open_as(&mut model, &session, &as_restored(&held));
 
@@ -934,7 +934,7 @@ fn under_everywhere_a_remote_turned_away_from_is_judged_by_its_own_stream() {
         PromptDelivery::Queue,
     );
 
-    turn_to(&mut model, shaman_protocol::Outlook::Local);
+    turn_to(&mut model, shaman_protocol::Origin::Local);
     turn_to(&mut model, studio());
     let mut read_again = settling(&held, held.prompts.len() - 1, PromptStatus::Cancelled);
     read_again.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);

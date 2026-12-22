@@ -11,7 +11,7 @@ use shaman::{
     managed_client::SessionEvent,
     protocol::{
         Activity, ActivityId, ActivityStatus, CompactionTrigger, InitialPrompt, Message, MessageId,
-        MessageRole, MessageStatus, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder,
+        MessageRole, MessageStatus, Origin, Prompt, PromptDelivery, PromptId, PromptOrder,
         PromptStatus, PromptWithdrawal, SessionChange, SessionId, SessionReference,
         SessionRevision, SessionStatus, SessionTimestamp, SessionUpdate, TranscriptItem, Turn,
         TurnId, TurnStatus,
@@ -161,7 +161,7 @@ fn provisional_steer_is_immediate_single_and_reconciles_in_place() {
     else {
         panic!("a session steer should request prompt admission");
     };
-    assert_eq!(admitted_to.origin, shaman::protocol::Outlook::Local);
+    assert_eq!(admitted_to.origin, shaman::protocol::Origin::Local);
     assert_eq!(admitted_to.session_id, session_id);
     let prompt_id = request.prompt.id;
     let provisional = rendered_application_rows(&application).join("\n");
@@ -436,7 +436,7 @@ fn escape_confirmation_is_local_and_targets_the_observed_active_turn() {
     else {
         panic!("the second Esc should issue the session's interruption");
     };
-    assert_eq!(session_id.origin, shaman::protocol::Outlook::Local);
+    assert_eq!(session_id.origin, shaman::protocol::Origin::Local);
     assert_eq!(session_id.session_id, expected_session_id);
 }
 
@@ -577,7 +577,7 @@ fn an_admission_result_from_another_origin_cannot_settle_the_pending_prompt() {
     };
     let prompt_id = request.prompt.id;
     let other_origin =
-        SessionReference::new(Outlook::Remote("studio".to_owned()), session.session_id);
+        SessionReference::new(Origin::Remote("studio".to_owned()), session.session_id);
 
     application
         .handle_event(ApplicationEvent::PromptAdmissionFailed {
@@ -1156,7 +1156,7 @@ fn a_held_prompt_first_seen_withdrawn_after_a_reconnect_still_comes_back() {
     let prompt = send_steer(&mut application, "Now the lexer");
     application
         .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
-            session: SessionReference::new(Outlook::Local, session.session_id()),
+            session: SessionReference::new(Origin::Local, session.session_id()),
             prompt_id: prompt.id,
         })
         .expect("the server admits it");
@@ -1185,7 +1185,7 @@ fn a_held_prompt_whose_admission_was_answered_elsewhere_comes_back_on_return() {
         .expect("leave for the landing before the server answers");
     application
         .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
-            session: SessionReference::new(Outlook::Local, session.session_id()),
+            session: SessionReference::new(Origin::Local, session.session_id()),
             prompt_id: prompt.id,
         })
         .expect("the server admits it while the reader is away");
@@ -1377,7 +1377,7 @@ fn a_prompt_sent_from_an_idle_view_comes_back_however_little_of_the_hold_its_wri
             }
             writer
                 .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
-                    session: SessionReference::new(Outlook::Local, session.session_id()),
+                    session: SessionReference::new(Origin::Local, session.session_id()),
                     prompt_id: prompt.id,
                 })
                 .expect("the server admits it");
@@ -1443,7 +1443,7 @@ fn a_prompt_sent_from_an_idle_view_never_overwrites_the_draft_its_writer_left() 
         .expect("leave for another session, which keeps the draft where it was written");
     writer
         .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
-            session: SessionReference::new(Outlook::Local, session.session_id()),
+            session: SessionReference::new(Origin::Local, session.session_id()),
             prompt_id: prompt.id,
         })
         .expect("the server admits it while the writer is away");

@@ -10,7 +10,7 @@ use shaman_protocol::{
     LiveConnectionRecord, LocalConnectivityHeartbeat, LocalConnectivitySnapshot,
     LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup,
     LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, MissingConnectionEvidence, Outlook,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, MissingConnectionEvidence, Origin,
     PathInstance, Peer, PeerActivePath, PeerGrant, PeerGrantPreset, PostureCeiling,
     RelayLegCarrier, Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind,
     ServingStanding, StatedGrant, SubscriptionKind, UdpBindStatus, Way,
@@ -137,7 +137,7 @@ fn enter_from_sidebar_footer_preserves_outlook_session_and_restores_focus_withou
     let (mut rt, mut replies) = attach_with_pairings(vec![studio], Vec::new());
 
     rt.update(|w, tx| {
-        crate::fixtures::turned(w, Outlook::Remote("Studio".to_owned()));
+        crate::fixtures::turned(w, Origin::Remote("Studio".to_owned()));
         w.focus_main_foot(tx);
     });
     rt.frame(1.0 / 60.0);

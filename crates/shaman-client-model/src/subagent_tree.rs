@@ -13,7 +13,7 @@ use std::{
 };
 
 use shaman_protocol::{
-    Activity, ActivityStatus, Outlook, ProviderId, SessionId, SessionReference, SessionSnapshot,
+    Activity, ActivityStatus, Origin, ProviderId, SessionId, SessionReference, SessionSnapshot,
     SubagentTreeChange, SubagentTreeEntry, SubagentTreeSnapshot, SubagentTreeTopLevel,
 };
 
@@ -192,7 +192,7 @@ impl WorkingTreeItem<'_> {
 /// the Client's own [`Pairings`], by the key its entry gives.
 #[derive(Clone, Debug)]
 pub struct SubagentTreeReading {
-    origin: Outlook,
+    origin: Origin,
     tree: SubagentTreeSnapshot,
     pairings: Pairings,
 }
@@ -200,7 +200,7 @@ pub struct SubagentTreeReading {
 impl SubagentTreeReading {
     /// The tree `snapshot` describes, headed on `origin`, reaching no Server
     /// but `origin` until it is told the Client's [`Pairings`].
-    pub fn new(origin: Outlook, snapshot: SubagentTreeSnapshot) -> Self {
+    pub fn new(origin: Origin, snapshot: SubagentTreeSnapshot) -> Self {
         Self {
             origin,
             tree: snapshot,
@@ -226,7 +226,7 @@ impl SubagentTreeReading {
         self.pairings.reach(Named::entry(&self.origin, entry))
     }
 
-    pub const fn origin(&self) -> &Outlook {
+    pub const fn origin(&self) -> &Origin {
         &self.origin
     }
 
@@ -316,7 +316,7 @@ impl SubagentTreeReading {
 
     /// The name the tree's Server gives the Server this Client reaches as
     /// `origin`, where any entry of the tree lives there.
-    fn tree_name_of(&self, origin: &Outlook) -> Option<&str> {
+    fn tree_name_of(&self, origin: &Origin) -> Option<&str> {
         self.tree.subagents.iter().find_map(|entry| {
             let name = entry.origin.as_deref()?;
             (self.entry_reach(entry).origin() == Some(origin)).then_some(name)
@@ -472,7 +472,7 @@ impl SubagentTreeReading {
     /// names of this machine's own Server's tree. Another Server's names for
     /// its Remotes are its own, and stay.
     pub fn rename_origins(&mut self, renames: &RemoteRenames) {
-        let names_are_ours = self.origin == Outlook::Local;
+        let names_are_ours = self.origin == Origin::Local;
         renames.apply_origin(&mut self.origin);
         if !names_are_ours {
             return;
@@ -655,7 +655,7 @@ impl SubagentTreeReading {
             let lives_on = reach
                 .origin()
                 .cloned()
-                .unwrap_or_else(|| Outlook::Remote(node.origin.clone().unwrap_or_default()));
+                .unwrap_or_else(|| Origin::Remote(node.origin.clone().unwrap_or_default()));
             ordered.push(WorkingTreeItem {
                 reference: SessionReference::new(lives_on, node.session_id),
                 reach,
@@ -1004,7 +1004,7 @@ impl SubagentTreeFollow {
 
     /// The Remotes the tree in hand names Sessions on, whose catalogs say what
     /// those Sessions' Providers and Models are called.
-    pub fn catalog_origins(&self) -> HashSet<Outlook> {
+    pub fn catalog_origins(&self) -> HashSet<Origin> {
         let Some(reading) = self.reading.as_ref() else {
             return HashSet::new();
         };
@@ -1014,7 +1014,7 @@ impl SubagentTreeFollow {
             .iter()
             .filter(|entry| entry.origin.is_some())
             .filter_map(|entry| reading.entry_reach(entry).origin().cloned())
-            .filter(|origin| matches!(origin, Outlook::Remote(_)) && *origin != reading.origin)
+            .filter(|origin| matches!(origin, Origin::Remote(_)) && *origin != reading.origin)
             .collect()
     }
 
@@ -1031,7 +1031,7 @@ impl SubagentTreeFollow {
         target: &SessionReference,
         open_reference: Option<&SessionReference>,
         open_snapshot: Option<&SessionSnapshot>,
-        stops_alone: impl Fn(&Outlook, &ProviderId) -> bool,
+        stops_alone: impl Fn(&Origin, &ProviderId) -> bool,
     ) -> bool {
         if let Some(reading) = &self.reading
             && let Some(entry) = reading.subagent_entry(target)
@@ -1101,7 +1101,7 @@ impl SubagentTreeFollow {
     /// brokered record belonging to a removed Remote `origin`. A tree headed
     /// elsewhere keeps its Subagents on `origin`, which the Pairings it is
     /// told next no longer reach: its Server says when they leave it.
-    pub fn forget_origin(&mut self, origin: &Outlook) {
+    pub fn forget_origin(&mut self, origin: &Origin) {
         if self.through.as_ref().is_some_and(|r| r.origin == *origin) {
             self.through = None;
         }
@@ -1221,7 +1221,7 @@ mod tests {
         let child = SessionId::new();
         let grandchild = SessionId::new();
         let reading = SubagentTreeReading::new(
-            Outlook::Local,
+            Origin::Local,
             SubagentTreeSnapshot {
                 revision: SubagentTreeRevision::INITIAL,
                 top_level: top(root, "Main work"),
@@ -1245,7 +1245,7 @@ mod tests {
                 ],
             },
         );
-        let r = |id| SessionReference::new(Outlook::Local, id);
+        let r = |id| SessionReference::new(Origin::Local, id);
         assert_eq!(reading.trail_for(&r(root)), vec![]);
         assert_eq!(
             reading.trail_for(&r(child)),
@@ -1294,7 +1294,7 @@ mod tests {
             SessionId::new(),
         );
         let reading = SubagentTreeReading::new(
-            Outlook::Local,
+            Origin::Local,
             SubagentTreeSnapshot {
                 revision: SubagentTreeRevision::INITIAL,
                 top_level: top(p, "Plan"),
@@ -1330,8 +1330,8 @@ mod tests {
             c,
             l,
         } = cross_server();
-        let local = |id| SessionReference::new(Outlook::Local, id);
-        let studio = |id| SessionReference::new(Outlook::Remote("studio".to_owned()), id);
+        let local = |id| SessionReference::new(Origin::Local, id);
+        let studio = |id| SessionReference::new(Origin::Remote("studio".to_owned()), id);
 
         let order = reading
             .depth_first()
@@ -1371,7 +1371,7 @@ mod tests {
         let root = SessionId::new();
         let native_child = SessionId::new();
         let brokered_child = SessionId::new();
-        let r = |id| SessionReference::new(Outlook::Local, id);
+        let r = |id| SessionReference::new(Origin::Local, id);
 
         let mut copilot_top = top(root, "Work");
         copilot_top.provider = Some(ProviderId::new("copilot"));
@@ -1407,7 +1407,7 @@ mod tests {
         );
         follow.note_brokered(r(brokered_child));
 
-        let floor = |_: &Outlook, provider: &ProviderId| {
+        let floor = |_: &Origin, provider: &ProviderId| {
             crate::providers::floor_capabilities(provider).supports_subagent_stop
         };
         assert!(!follow.can_stop_entry(&r(native_child), None, None, floor));
@@ -1420,7 +1420,7 @@ mod tests {
     fn a_native_subagent_stops_alone_where_its_origins_catalog_says_its_provider_can() {
         let root = SessionId::new();
         let child = SessionId::new();
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let r = |id| SessionReference::new(studio.clone(), id);
 
         let mut gemini_top = top(root, "Work");
@@ -1446,7 +1446,7 @@ mod tests {
         );
 
         let asked = std::cell::RefCell::new(Vec::new());
-        let stops = |origin: &Outlook, provider: &ProviderId| {
+        let stops = |origin: &Origin, provider: &ProviderId| {
             asked.borrow_mut().push((origin.clone(), provider.clone()));
             provider.as_str() == "gemini"
         };
@@ -1455,7 +1455,7 @@ mod tests {
             asked.into_inner(),
             [(studio.clone(), ProviderId::new("gemini"))]
         );
-        assert!(!follow.can_stop_entry(&r(child), None, None, |_: &Outlook, _: &ProviderId| false));
+        assert!(!follow.can_stop_entry(&r(child), None, None, |_: &Origin, _: &ProviderId| false));
     }
 
     /// A tree headed on the Remote `a`: `P` heading it, `R` on a Remote `a`
@@ -1502,7 +1502,7 @@ mod tests {
                 ),
             ],
         };
-        let reading = SubagentTreeReading::new(Outlook::Remote("a".to_owned()), snapshot)
+        let reading = SubagentTreeReading::new(Origin::Remote("a".to_owned()), snapshot)
             .with_pairings(desk_pairings());
         (reading, ids)
     }
@@ -1514,16 +1514,16 @@ mod tests {
     #[test]
     fn an_entry_on_another_server_is_reached_by_its_key_under_this_clients_own_name() {
         let (reading, [p, r, c, u, m]) = headed_on_a();
-        let a = |id| SessionReference::new(Outlook::Remote("a".to_owned()), id);
-        let desk = |id| SessionReference::new(Outlook::Remote("desk".to_owned()), id);
+        let a = |id| SessionReference::new(Origin::Remote("a".to_owned()), id);
+        let desk = |id| SessionReference::new(Origin::Remote("desk".to_owned()), id);
 
         assert_eq!(reading.reference_to(Some("workshop"), r), Some(desk(r)));
         assert_eq!(
             reading.reference_to(Some("laptop"), m),
-            Some(SessionReference::new(Outlook::Local, m))
+            Some(SessionReference::new(Origin::Local, m))
         );
         assert!(reading.contains(&desk(c)));
-        assert!(reading.contains(&SessionReference::new(Outlook::Local, m)));
+        assert!(reading.contains(&SessionReference::new(Origin::Local, m)));
         assert_eq!(reading.parent_reference_of(&desk(c)), Some(desk(r)));
         assert_eq!(reading.parent_reference_of(&desk(r)), Some(a(p)));
 
@@ -1545,7 +1545,7 @@ mod tests {
     #[test]
     fn an_ended_tree_is_asked_for_again_once_a_session_of_it_lands() {
         let (root, child) = (SessionId::new(), SessionId::new());
-        let r = |id| SessionReference::new(Outlook::Local, id);
+        let r = |id| SessionReference::new(Origin::Local, id);
         let mut follow = SubagentTreeFollow::default();
         follow.receive(
             r(root),
@@ -1587,8 +1587,8 @@ mod tests {
     #[test]
     fn a_followed_tree_reaches_its_remote_entries_through_the_pairings_it_is_told() {
         let (reading, [p, r, _, u, _]) = headed_on_a();
-        let a = |id| SessionReference::new(Outlook::Remote("a".to_owned()), id);
-        let desk = |id| SessionReference::new(Outlook::Remote("desk".to_owned()), id);
+        let a = |id| SessionReference::new(Origin::Remote("a".to_owned()), id);
+        let desk = |id| SessionReference::new(Origin::Remote("desk".to_owned()), id);
         let mut follow = SubagentTreeFollow::default();
         follow.know_pairings(desk_pairings());
         follow.note_opened(&a(p), Instant::now());
@@ -1600,14 +1600,14 @@ mod tests {
 
         assert_eq!(
             follow.catalog_origins(),
-            HashSet::from([Outlook::Remote("desk".to_owned())])
+            HashSet::from([Origin::Remote("desk".to_owned())])
         );
         // A brokered Subagent on a paired Remote may be stopped, whatever its
         // Provider; one on a Remote this Client cannot reach may not.
-        let never = |_: &Outlook, _: &ProviderId| false;
+        let never = |_: &Origin, _: &ProviderId| false;
         assert!(follow.can_stop_entry(&desk(r), None, None, never));
         assert!(!follow.can_stop_entry(
-            &SessionReference::new(Outlook::Remote("vault".to_owned()), u),
+            &SessionReference::new(Origin::Remote("vault".to_owned()), u),
             None,
             None,
             never
@@ -1639,7 +1639,7 @@ mod tests {
         let studio_pairing = pairings(None, &[("atelier", "studio-fp")]);
         let done = ActivityStatus::Completed;
         let reading = SubagentTreeReading::new(
-            Outlook::Local,
+            Origin::Local,
             SubagentTreeSnapshot {
                 revision: SubagentTreeRevision::INITIAL,
                 top_level: heading.clone(),
@@ -1708,7 +1708,7 @@ mod tests {
         );
 
         let alone = SubagentTreeReading::new(
-            Outlook::Local,
+            Origin::Local,
             SubagentTreeSnapshot {
                 revision: SubagentTreeRevision::INITIAL,
                 top_level: heading,
@@ -1723,7 +1723,7 @@ mod tests {
         let (p, r, n) = (SessionId::new(), SessionId::new(), SessionId::new());
         let active = ActivityStatus::Active;
         let reading = SubagentTreeReading::new(
-            Outlook::Local,
+            Origin::Local,
             SubagentTreeSnapshot {
                 revision: SubagentTreeRevision::INITIAL,
                 top_level: top(p, "Plan"),
@@ -1740,7 +1740,7 @@ mod tests {
         )
         .with_pairings(pairings(None, &[("studio", "studio-fp")]));
 
-        let items = reading.working_subtree_beneath(&SessionReference::new(Outlook::Local, p));
+        let items = reading.working_subtree_beneath(&SessionReference::new(Origin::Local, p));
         assert_eq!(
             items
                 .iter()

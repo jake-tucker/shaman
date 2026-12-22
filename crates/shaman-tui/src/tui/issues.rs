@@ -37,7 +37,7 @@ use super::{
     side_column::{FrameColumns, Side, SideColumn, lay_out},
     state::{Application, ApplicationTransition, CommandId, TuiState},
 };
-use crate::protocol::{Outlook, SessionReference, SessionTimestamp};
+use crate::protocol::{Origin, SessionReference, SessionTimestamp};
 
 /// How wide the inbox stands where the frame has room for it.
 const INBOX_WIDTH: u16 = 34;
@@ -1095,7 +1095,7 @@ impl Application {
 
     /// Says in the browser that `origin` is out of reach, answering whether
     /// it is.
-    fn refuse_unreachable_for_issues(&mut self, origin: &Outlook) -> bool {
+    fn refuse_unreachable_for_issues(&mut self, origin: &Origin) -> bool {
         let refusal = self.state.model.connection().unreachable_refusal(origin);
         let refused = refusal.is_some();
         if let Some(refusal) = refusal {

@@ -2,7 +2,7 @@
 //! asked for it: the Workspace Picker's listing, and which surface a
 //! resolution of where the Client works answers.
 
-use shaman_protocol::Outlook;
+use shaman_protocol::Origin;
 
 /// The Workspace Picker's request for the Workspaces its Outlook's Server
 /// lists from its Workspace Registry. Each opening of the picker numbers a
@@ -10,16 +10,16 @@ use shaman_protocol::Outlook;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceListRequest {
     id: u64,
-    outlook: Outlook,
+    outlook: Origin,
 }
 
 impl WorkspaceListRequest {
     /// The `id`th listing asked of `outlook`'s Server.
-    pub const fn new(id: u64, outlook: Outlook) -> Self {
+    pub const fn new(id: u64, outlook: Origin) -> Self {
         Self { id, outlook }
     }
 
-    pub fn outlook(&self) -> &Outlook {
+    pub fn outlook(&self) -> &Origin {
         &self.outlook
     }
 }

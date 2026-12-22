@@ -16,10 +16,10 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
     let (runtime, mut provider) = provider_support::ControlledProvider::new();
     let pair = paired_servers_with_runtime("file-change-diffs", false, Some(runtime)).await;
     let workspace = tempfile::tempdir().unwrap();
-    let local = pair.serving_client.outlook(Outlook::Local);
+    let local = pair.serving_client.outlook(Origin::Local);
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let session_id = local
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
@@ -130,10 +130,10 @@ async fn a_remote_stopping_mid_answer_fails_the_diff_ask_cleanly() {
     let mut pair =
         paired_servers_with_runtime("file-change-diffs-mid-answer", false, Some(runtime)).await;
     let workspace = tempfile::tempdir().unwrap();
-    let local = pair.serving_client.outlook(Outlook::Local);
+    let local = pair.serving_client.outlook(Origin::Local);
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let session_id = local
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),

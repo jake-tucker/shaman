@@ -13,7 +13,7 @@ use shaman_client_model::issues::{
 };
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::{
-    AppearanceMode, AsideVisibility, CheckoutKind, Outlook, PostureCeiling, SessionReference,
+    AppearanceMode, AsideVisibility, CheckoutKind, Origin, PostureCeiling, SessionReference,
     SessionStanding, SidebarRowDensity, SidebarVisibility, Waiting,
 };
 
@@ -46,7 +46,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("landing-remote", |w| {
         attached(w, Platform::current());
         listed(w);
-        fixtures::turned(w, Outlook::Remote("studio".to_owned()));
+        fixtures::turned(w, Origin::Remote("studio".to_owned()));
         fixtures::landing_in_repository(w);
         w.model
             .landing_mut()
@@ -91,7 +91,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("workspace-picker-remote", |w| {
         attached(w, Platform::current());
         listed(w);
-        fixtures::turned(w, Outlook::Remote("studio".to_owned()));
+        fixtures::turned(w, Origin::Remote("studio".to_owned()));
         fixtures::landing_in_repository(w);
         pose_workspace_picker(w);
     }),
@@ -165,7 +165,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // A Session of a Remote's open, the Outlook turned toward it: the band names the Remote before the Workspace.
     ("band-remote", |w| {
         attached(w, Platform::current());
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         fixtures::turned(w, studio.clone());
         open_on_a_branch(w, &studio, CheckoutKind::Linked, "remote-work");
     }),
@@ -800,7 +800,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // The Diff Sheet modal on a File Change from an unreachable Remote.
     ("diff-sheet-unreachable", |w| {
         attached(w, Platform::current());
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         fixtures::turned(w, studio.clone());
         let open = listed(w);
         let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
@@ -1174,7 +1174,7 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::open(w, snapshot);
         if let Some(request) = w.skill_catalog_request() {
             w.load_skill_catalog(
-                shaman_protocol::Outlook::Local,
+                shaman_protocol::Origin::Local,
                 request.clone(),
                 sample_skill_catalog(&request),
             );
@@ -1199,7 +1199,7 @@ pub(crate) const SCENES: &[Scene] = &[
             "I used model:codex/gpt-5.4 for the first pass. Examples in code stay as written.\n\n`model:other/inline`\n\n~~~\nmodel:other/fenced\n~~~".into();
         fixtures::open(w, snapshot);
         w.model.model_picker_mut().adopt_catalog(
-            shaman_protocol::Outlook::Local,
+            shaman_protocol::Origin::Local,
             fixtures::sample_model_catalog(),
         );
         w.composer = rune::TextEdit::new("Compare model:codex/gpt-5.4 with &claude");
@@ -1229,7 +1229,7 @@ pub(crate) const SCENES: &[Scene] = &[
         if let Some(request) = w.skill_catalog_request() {
             let catalog = sample_skill_catalog(&request);
             let review = catalog.skills[0].clone();
-            w.load_skill_catalog(shaman_protocol::Outlook::Local, request, catalog);
+            w.load_skill_catalog(shaman_protocol::Origin::Local, request, catalog);
             let pill_id = w.composer_pills.register_skill(&review);
             let mut edit = rune::TextEdit::new("Check this diff with ");
             edit.insert_pill(pill_id, "$review");
@@ -1272,7 +1272,7 @@ pub(crate) const SCENES: &[Scene] = &[
             paste_id,
             crate::composer::attachments::PendingUpload {
                 draft: w.model.draft_in_view(),
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 uploading_label: uploading_label.clone(),
                 final_label: "[Image 2]".to_owned(),
                 bytes: png2,
@@ -1328,7 +1328,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("drop-veil-unreachable", |w| {
         attached(w, Platform::current());
         listed(w);
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         fixtures::turned(w, studio.clone());
         fixtures::landing_in_repository(w);
         fixtures::mark_unreachable(w, studio.clone());
@@ -1582,7 +1582,7 @@ pub(crate) const SCENES: &[Scene] = &[
         attached(w, Platform::current());
         listed(w);
         fixtures::landing_in_repository(w);
-        let studio = shaman_protocol::Outlook::Remote("studio".to_owned());
+        let studio = shaman_protocol::Origin::Remote("studio".to_owned());
         fixtures::remotes(
             w,
             vec![fixtures::remote(
@@ -1616,7 +1616,7 @@ pub(crate) const SCENES: &[Scene] = &[
         attached(w, Platform::current());
         listed(w);
         fixtures::landing_in_repository(w);
-        let studio = shaman_protocol::Outlook::Remote("studio".to_owned());
+        let studio = shaman_protocol::Origin::Remote("studio".to_owned());
         fixtures::remotes(
             w,
             vec![fixtures::remote(
@@ -1718,7 +1718,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        w.turn_outlook(Outlook::Remote("studio".to_owned()));
+        w.turn_outlook(Origin::Remote("studio".to_owned()));
         w.open_restart_dialog();
     }),
     // "Restart server" confirmation dialog with its button busy while reading the shell's environment.
@@ -1807,7 +1807,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        w.turn_outlook(Outlook::Remote("studio".to_owned()));
+        w.turn_outlook(Origin::Remote("studio".to_owned()));
         fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
         w.open_update_confirm();
         w.take_update_answer(shaman_client_model::update::UpdateAnswer::LocalWork(Some(
@@ -1910,7 +1910,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // An unheld Remote Session waiting to open while its Remote is Unreachable.
     ("unreachable-waiting-open", |w| {
         attached(w, Platform::current());
-        let remote = Outlook::Remote("studio".to_owned());
+        let remote = Origin::Remote("studio".to_owned());
         fixtures::remotes(
             w,
             vec![fixtures::remote(
@@ -1936,7 +1936,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // A Provisional Session caught on its way when its Remote stopped answering.
     ("unreachable-provisional", |w| {
         attached(w, Platform::current());
-        let remote = Outlook::Remote("studio".to_owned());
+        let remote = Origin::Remote("studio".to_owned());
         fixtures::remotes(
             w,
             vec![fixtures::remote(
@@ -1955,7 +1955,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // The Landing turned toward an Unreachable Remote: `unreachable` in the band and standing composer line.
     ("unreachable-landing", |w| {
         attached(w, Platform::current());
-        let remote = Outlook::Remote("studio".to_owned());
+        let remote = Origin::Remote("studio".to_owned());
         fixtures::remotes(
             w,
             vec![fixtures::remote(
@@ -1971,7 +1971,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // The Workspace Picker standing open when the Outlook's Remote stops answering: inline dialog banner, rows kept.
     ("unreachable-dialog", |w| {
         attached(w, Platform::current());
-        let remote = Outlook::Remote("studio".to_owned());
+        let remote = Origin::Remote("studio".to_owned());
         fixtures::remotes(
             w,
             vec![fixtures::remote(
@@ -2028,7 +2028,7 @@ pub(crate) const SCENES: &[Scene] = &[
         let catalog = fixtures::sample_model_catalog();
         w.model
             .model_picker_mut()
-            .adopt_catalog(Outlook::Local, catalog);
+            .adopt_catalog(Origin::Local, catalog);
         w.open_model_picker();
     }),
     // The Model Picker in a window too narrow for two columns: stacked single-column layout.
@@ -2815,7 +2815,7 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model
             .issues_mut()
             .open_create(Some(shaman_client_model::issues::ActiveSession {
-                session: SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new()),
+                session: SessionReference::new(Origin::Local, shaman_protocol::SessionId::new()),
                 title: "Clamp the scope menu".to_owned(),
             }));
         world.settle(w);
@@ -2830,7 +2830,7 @@ pub(crate) const SCENES: &[Scene] = &[
         pose_issues(w, |world| {
             let retry_at = world.now + 4 * 60_000;
             world.errors.insert(
-                Outlook::Local,
+                Origin::Local,
                 vec![fixtures::issues::rate_limited(retry_at)],
             );
             world.errors.insert(
@@ -2900,9 +2900,7 @@ pub(crate) const SCENES: &[Scene] = &[
     // A comment that could not be sent, kept where it was written with why.
     ("issues-comment-failed", |w| {
         let mut world = pose_issues(w, |world| {
-            let whole = world
-                .issue(&Outlook::Local, "128")
-                .expect("the first issue");
+            let whole = world.issue(&Origin::Local, "128").expect("the first issue");
             whole.body = "It opens over the band.".to_owned();
             whole.timeline.truncate(1);
         });
@@ -2934,7 +2932,7 @@ pub(crate) const SCENES: &[Scene] = &[
         listed(w);
         fixtures::landing_in_repository(w);
         w.model.begin_from_issue(&StartFromIssue {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             link: shaman_protocol::IssueLinkRequest {
                 issue: fixtures::issues::scope("acme/widgets").issue("128"),
                 display_key: Some("#128".to_owned()),
@@ -3044,7 +3042,7 @@ pub(crate) const SCENES: &[Scene] = &[
         link.source = shaman_protocol::PullRequestLinkSource::Checkout;
         w.model.begin_from_pull_request(
             &shaman_client_model::pull_request_work::StartFromPullRequest {
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 directory: shaman_protocol::ExecutionDirectory {
                     path: fixtures::pr::checked_out_at(),
                 },
@@ -3860,7 +3858,7 @@ fn pose_metrics(w: &mut Window, pose: MetricsPose) {
             let (buckets, usage, insights, workspaces) = sample_metrics_reports(&zone);
             w.metrics.pose_reports(
                 crate::metrics::PosedMetricsReports {
-                    origin: Outlook::Local,
+                    origin: Origin::Local,
                     range: MetricsRange::ThirtyDays,
                     buckets,
                     usage,
@@ -3910,7 +3908,7 @@ fn pose_metrics(w: &mut Window, pose: MetricsPose) {
             };
             w.metrics.pose_reports(
                 crate::metrics::PosedMetricsReports {
-                    origin: Outlook::Local,
+                    origin: Origin::Local,
                     range: MetricsRange::ThirtyDays,
                     buckets,
                     usage: empty_usage,
@@ -3922,7 +3920,7 @@ fn pose_metrics(w: &mut Window, pose: MetricsPose) {
         }
         MetricsPose::Error => {
             w.metrics.pose_refusal(
-                Outlook::Local,
+                Origin::Local,
                 MetricsRange::ThirtyDays,
                 MetricsReadRefusal::Failed(
                     "Could not read metrics from this machine's server".to_owned(),
@@ -3956,7 +3954,7 @@ fn lose_local_past_grace(
             moment: std::time::Instant::now(),
         });
     }
-    let _ = window.apply(ClientEvent::GraceElapsed(Outlook::Local));
+    let _ = window.apply(ClientEvent::GraceElapsed(Origin::Local));
 }
 
 /// Standing in the whole-window state `state`.
@@ -3977,7 +3975,7 @@ fn working(window: &mut Window, platform: Platform) {
     attached(window, platform);
     open_on_a_branch(
         window,
-        &Outlook::Local,
+        &Origin::Local,
         CheckoutKind::Main,
         "desktop-app-window",
     );
@@ -3985,7 +3983,7 @@ fn working(window: &mut Window, platform: Platform) {
 
 /// Lists a Session for each of [`TITLES`] on `origin`, the Outlook turned toward it, and opens the first, which works
 /// in a Worktree of the kind `kind` that its Server reads as standing on `branch`, with an Icon beside its Title.
-fn open_on_a_branch(window: &mut Window, origin: &Outlook, kind: CheckoutKind, branch: &str) {
+fn open_on_a_branch(window: &mut Window, origin: &Origin, kind: CheckoutKind, branch: &str) {
     let mut open = listed(window);
     let association = fixtures::worktree(fixtures::workspace(), kind);
     open.checkout = Some(association.clone());
@@ -4074,7 +4072,7 @@ pub(crate) fn pose_issues(
     adjust(&mut world);
     w.forge_media.pose(
         ForgeMedia {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             url: fixtures::issues::SHOT.to_owned(),
             repo: Some("acme/widgets".to_owned()),
         },
@@ -4549,7 +4547,7 @@ fn pose_sidekick(window: &mut Window) {
         )),
         moment: std::time::Instant::now(),
     });
-    if outlook != Outlook::Local {
+    if outlook != Origin::Local {
         let _ = window.model.apply(ClientEvent::Catalog {
             origin: outlook,
             event: Box::new(shaman_managed_client::ManagedEvent::WorkspaceListing(
@@ -4740,7 +4738,7 @@ fn pose_directory_browser(window: &mut Window) {
 /// Attached, turned toward `studio`, listing studio's Sessions with the first open.
 fn sidebar_remote(window: &mut Window) {
     attached(window, Platform::current());
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     fixtures::remotes(
         window,
         vec![
@@ -4780,7 +4778,7 @@ fn sidebar_remote(window: &mut Window) {
 /// `studio` is recovering so its rows stand dimmed above its slim `[unreachable]` row.
 fn sidebar_everywhere(window: &mut Window, studio_unreachable: bool) {
     attached(window, Platform::current());
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let now = window.sidebar.clock.now();
     let local_active = fixtures::session();
     let local_settled = fixtures::session();
@@ -4833,7 +4831,7 @@ fn sidebar_everywhere(window: &mut Window, studio_unreachable: bool) {
             },
         )],
         vec![
-            (Outlook::Local, vec![local_active_item, local_settled_item]),
+            (Origin::Local, vec![local_active_item, local_settled_item]),
             (
                 studio.clone(),
                 vec![remote_active_item, remote_settled_item],
@@ -4862,7 +4860,7 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
     let scout = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
     let tracer = fixtures::subagent_session(scout.id, "claude", Some("claude-haiku-4-5"));
     let verifier = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
-    let top_ref = SessionReference::new(Outlook::Local, top.id);
+    let top_ref = SessionReference::new(Origin::Local, top.id);
 
     let mut tracer_entry = fixtures::tree_entry(
         tracer.id,
@@ -4945,11 +4943,7 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
                     tracer.id, tracer.id,
                 ));
             fixtures::open(window, snapshot);
-            fixtures::subagent_tree(
-                window,
-                SessionReference::new(Outlook::Local, scout.id),
-                tree,
-            );
+            fixtures::subagent_tree(window, SessionReference::new(Origin::Local, scout.id), tree);
         }
         SubagentScenePose::GrandchildIntervention => {
             let mut snapshot = fixtures::snapshot(&tracer, "Trace subagent focus transitions");
@@ -4974,7 +4968,7 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
             fixtures::open(window, snapshot);
             fixtures::subagent_tree(
                 window,
-                SessionReference::new(Outlook::Local, tracer.id),
+                SessionReference::new(Origin::Local, tracer.id),
                 tree,
             );
             window.present_intervention_if_unblocked();
@@ -5168,7 +5162,7 @@ fn pose_sidekick_tree(window: &mut Window) {
     fixtures::open(window, snapshot);
     fixtures::subagent_tree(
         window,
-        SessionReference::new(Outlook::Local, sidekick.id),
+        SessionReference::new(Origin::Local, sidekick.id),
         tree,
     );
     window.open_subagent_picker();
@@ -5177,7 +5171,7 @@ fn pose_sidekick_tree(window: &mut Window) {
 /// Marks `origin` as Unreachable past its 1-second grace in both the connection tracker and Sidebar.
 fn pose_remote_unreachable_past_grace(
     window: &mut Window,
-    origin: &Outlook,
+    origin: &Origin,
     reason: Option<shaman_protocol::UnreachableReason>,
 ) {
     let status = shaman_client_model::events::RecoveryStatus {
@@ -5205,7 +5199,7 @@ fn pose_unreachable_remote_open(
     reason: Option<shaman_protocol::UnreachableReason>,
 ) {
     attached(window, Platform::current());
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let local = fixtures::session();
     let studio_session = fixtures::session();
     let now = window.session_clock.now();
@@ -5218,7 +5212,7 @@ fn pose_unreachable_remote_open(
         )],
         vec![
             (
-                Outlook::Local,
+                Origin::Local,
                 vec![fixtures::listed_at(&local, TITLES[0], now)],
             ),
             (
@@ -5350,7 +5344,7 @@ fn open_picture_scene(
             message_id: agent_id,
         },
     ];
-    let reference = SessionReference::new(Outlook::Local, session.id);
+    let reference = SessionReference::new(Origin::Local, session.id);
     fixtures::open(window, snapshot);
     (reference, user_id, agent_id)
 }
@@ -5659,7 +5653,7 @@ fn pose_model_picker_session(window: &mut Window, narrow: bool, unknown_posture:
     window
         .model
         .model_picker_mut()
-        .adopt_catalog(Outlook::Local, catalog);
+        .adopt_catalog(Origin::Local, catalog);
     let open = listed(window);
     let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
     snapshot.session.agent_selection = Some(sonnet);
@@ -5787,7 +5781,7 @@ fn pose_move_waiting(window: &mut Window) {
         shaman_protocol::SessionListItem::Readable(summary) => *summary,
         shaman_protocol::SessionListItem::Unreadable(_) => unreachable!(),
     };
-    let reference = shaman_protocol::SessionReference::new(Outlook::Local, open.id);
+    let reference = shaman_protocol::SessionReference::new(Origin::Local, open.id);
     fixtures::open(window, snapshot);
     let _ = window.apply(ClientEvent::SessionMoved {
         session: reference,
@@ -5833,7 +5827,7 @@ fn pose_move_applied(window: &mut Window) {
     snapshot.session.workspace = shaman_protocol::Workspace::directory(dest.clone());
     snapshot.session.execution_directory = shaman_protocol::ExecutionDirectory { path: dest };
     snapshot.session.checkout = Some(checkout.clone());
-    fixtures::reads_branch(window, &Outlook::Local, &checkout, "feature/move");
+    fixtures::reads_branch(window, &Origin::Local, &checkout, "feature/move");
     fixtures::open(window, snapshot);
 }
 
@@ -5972,12 +5966,7 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
     let mut open = listed(window);
     let association = fixtures::worktree(fixtures::workspace(), CheckoutKind::Main);
     open.checkout = Some(association.clone());
-    fixtures::reads_branch(
-        window,
-        &Outlook::Local,
-        &association,
-        "desktop-context-cost",
-    );
+    fixtures::reads_branch(window, &Origin::Local, &association, "desktop-context-cost");
     let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
     snapshot.icon = Some(ICON.to_owned());
     fixtures::settled_conversation(&mut snapshot, 1);
@@ -6019,7 +6008,7 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
     let latest_turn = snapshot.turns.last().map(|turn| turn.id);
     fixtures::open(window, snapshot);
 
-    let open_ref = SessionReference::new(Outlook::Local, open.id);
+    let open_ref = SessionReference::new(Origin::Local, open.id);
     let scout = fixtures::subagent_session(open.id, "claude", Some("claude-sonnet-4-6"));
     let verifier = fixtures::subagent_session(open.id, "claude", Some("claude-haiku-4-5"));
     let tree = shaman_protocol::SubagentTreeSnapshot {
@@ -6613,7 +6602,7 @@ fn pose_onboarding(w: &mut Window, step: crate::onboarding::OnboardingStep, open
         .pose(fixtures::provider_inventory(), None);
     w.model
         .model_picker_mut()
-        .adopt_catalog(Outlook::Local, fixtures::sample_model_catalog());
+        .adopt_catalog(Origin::Local, fixtures::sample_model_catalog());
     let current = w.model.settings().clone();
     w.onboarding
         .open_fresh(crate::onboarding::OnboardingOpening::Offered, &current);

@@ -26,7 +26,7 @@ use shaman::{
     protocol::{
         Activity, ActivityId, ActivityStatus, AppearanceSettings, ApprovalId, AsideSettings,
         AsideVisibility, AutoSettle, EffectiveSettings, LatestTurnStatus, Message, MessageId,
-        MessageRole, MessageStatus, Outlook, PromptId, Remote, RemoteStatus, ServerShutdown,
+        MessageRole, MessageStatus, Origin, PromptId, Remote, RemoteStatus, ServerShutdown,
         SessionCatalogRevision, SessionCatalogSnapshot, SessionChange, SessionContentWidth,
         SessionCreated, SessionDeleted, SessionId, SessionListItem, SessionMonitoringChanged,
         SessionReference, SessionRevision, SessionSettings, SessionSettlementChanged,
@@ -2814,7 +2814,7 @@ fn enter_attaches_the_selected_session_in_place() {
     assert_eq!(
         press_sidebar_key(&mut application, KeyCode::Enter),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             wanted,
         )),
         "Enter attaches the session the reader has selected"
@@ -5137,7 +5137,7 @@ fn enter_attaches_the_result_the_reader_is_on() {
     assert_eq!(
         press_sidebar_key(&mut application, KeyCode::Enter),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             wanted,
         )),
         "Enter attaches the result the reader is on"
@@ -5401,7 +5401,7 @@ fn a_left_press_on_a_row_attaches_the_session_it_stands_on() {
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "Wanted work"),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             wanted,
         )),
         "the press opens the session under it, keys or no keys"
@@ -5627,7 +5627,7 @@ fn the_menu_deletes_a_row_shaman_cannot_read_after_asking_again() {
     assert_eq!(
         press_menu_item(&mut application, anchor, 0),
         ApplicationTransition::DeleteSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             wanted,
         )),
         "and the second press takes the damaged work away"
@@ -5646,7 +5646,7 @@ fn the_menu_sets_the_row_it_stands_on_aside() {
         press_menu_item(&mut application, anchor, 0),
         ApplicationTransition::SettleSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 wanted,
             ),
             settled: true,
@@ -5681,7 +5681,7 @@ fn the_menu_takes_a_settled_row_back_off_the_shelf() {
         press_menu_item(&mut application, anchor, 0),
         ApplicationTransition::SettleSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 brought_back,
             ),
             settled: false,
@@ -5714,7 +5714,7 @@ fn the_menu_asks_again_before_it_deletes() {
     assert_eq!(
         press_menu_item(&mut application, anchor, 2),
         ApplicationTransition::DeleteSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             wanted,
         )),
         "and the second press acts on the session the menu stands on"
@@ -5834,7 +5834,7 @@ fn a_right_press_inside_the_menu_leaves_it_where_it_is() {
         press_menu_item(&mut application, anchor, 0),
         ApplicationTransition::SettleSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 wanted,
             ),
             settled: true,
@@ -5864,7 +5864,7 @@ fn remote(name: &str, status: RemoteStatus) -> Remote {
 }
 
 struct EverywhereListing {
-    catalog_origins: std::collections::HashSet<Outlook>,
+    catalog_origins: std::collections::HashSet<Origin>,
     requests: Vec<shaman::tui::SessionListRequest>,
 }
 
@@ -5896,7 +5896,7 @@ fn everywhere_with_studio(
     workspace: &Path,
     local_sessions: Vec<SessionListItem>,
     studio_sessions: Vec<SessionListItem>,
-) -> (Application, std::collections::HashSet<Outlook>) {
+) -> (Application, std::collections::HashSet<Origin>) {
     let mut application = sidebar_focused(workspace, Vec::new());
     let EverywhereListing {
         catalog_origins,
@@ -5909,10 +5909,10 @@ fn everywhere_with_studio(
     let mut studio_sessions = Some(studio_sessions);
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => local_sessions
+            Origin::Local => local_sessions
                 .take()
                 .expect("Everywhere asks the local origin once"),
-            Outlook::Remote(name) if name == "studio" => {
+            Origin::Remote(name) if name == "studio" => {
                 studio_sessions.take().expect("Everywhere asks studio once")
             }
             other => panic!("unexpected listing origin: {other:?}"),
@@ -6040,11 +6040,11 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
     assert_eq!(
         origins,
         std::collections::HashSet::from([
-            Outlook::Local,
-            Outlook::Remote("studio".to_owned()),
-            Outlook::Remote("sleeping".to_owned()),
-            Outlook::Remote("older".to_owned()),
-            Outlook::Remote("newer".to_owned()),
+            Origin::Local,
+            Origin::Remote("studio".to_owned()),
+            Origin::Remote("sleeping".to_owned()),
+            Origin::Remote("older".to_owned()),
+            Origin::Remote("newer".to_owned()),
         ]),
         "an ended pairing is not asked, while one unavailable, or too far apart to speak \
          when last asked, may answer again once updated"
@@ -6052,10 +6052,10 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
     assert_eq!(
         catalog_origins,
         std::collections::HashSet::from([
-            Outlook::Remote("studio".to_owned()),
-            Outlook::Remote("sleeping".to_owned()),
-            Outlook::Remote("older".to_owned()),
-            Outlook::Remote("newer".to_owned()),
+            Origin::Remote("studio".to_owned()),
+            Origin::Remote("sleeping".to_owned()),
+            Origin::Remote("older".to_owned()),
+            Origin::Remote("newer".to_owned()),
         ]),
         "Everywhere watches every remote whose pairing stands"
     );
@@ -6066,7 +6066,7 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
 
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => vec![
+            Origin::Local => vec![
                 listed("Local newest", workspace.path(), 40, minutes_ago(1)),
                 settled(
                     "Local history",
@@ -6076,7 +6076,7 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
                     hours_ago(3),
                 ),
             ],
-            Outlook::Remote(name) if name == "studio" => vec![
+            Origin::Remote(name) if name == "studio" => vec![
                 listed(
                     "Studio older",
                     &workspace.path().join("foreign-studio"),
@@ -6091,7 +6091,7 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
                     minutes_ago(2),
                 ),
             ],
-            Outlook::Remote(name) if ["sleeping", "older", "newer"].contains(&name.as_str()) => {
+            Origin::Remote(name) if ["sleeping", "older", "newer"].contains(&name.as_str()) => {
                 Vec::new()
             }
             other => panic!("unexpected listing origin: {other:?}"),
@@ -6163,7 +6163,7 @@ fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_leading_to_its_land
             matches!(
                 &transition,
                 ApplicationTransition::TurnOutlook { outlook, .. }
-                    if *outlook == Outlook::Remote("studio".to_owned())
+                    if *outlook == Origin::Remote("studio".to_owned())
             ),
             "{transition:?}"
         );
@@ -6195,8 +6195,8 @@ fn everywhere_prefixes_foreign_workspaces_independently_of_title_truncation() {
     );
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => vec![listed("Local work", workspace.path(), 2, now())],
-            Outlook::Remote(_) => vec![listed(
+            Origin::Local => vec![listed("Local work", workspace.path(), 2, now())],
+            Origin::Remote(_) => vec![listed(
                 "A foreign title long enough that the sidebar must truncate it",
                 &workspace.path().join("remote"),
                 1,
@@ -6246,7 +6246,7 @@ fn opening_a_foreign_row_keeps_the_pickers_everywhere_streams() {
     );
     assert_eq!(
         sidebar_origins,
-        std::collections::HashSet::from([Outlook::Remote("studio".to_owned())])
+        std::collections::HashSet::from([Origin::Remote("studio".to_owned())])
     );
 
     // The Session picker widens to Everywhere on its own and learns of a
@@ -6295,10 +6295,10 @@ fn opening_a_foreign_row_keeps_the_pickers_everywhere_streams() {
     assert_eq!(
         press_sidebar_key(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Outlook::Remote("studio".to_owned()), foreign),
+            session: SessionReference::new(Origin::Remote("studio".to_owned()), foreign),
             catalog_origins: std::collections::HashSet::from([
-                Outlook::Remote("studio".to_owned()),
-                Outlook::Remote("laptop".to_owned()),
+                Origin::Remote("studio".to_owned()),
+                Origin::Remote("laptop".to_owned()),
             ]),
         },
         "the turn keeps the laptop stream the picker alone is interested in"
@@ -6338,7 +6338,7 @@ fn enter_on_a_foreign_row_turns_then_opens_it_without_disturbing_everywhere() {
     assert_eq!(
         press_sidebar_key(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Outlook::Remote("studio".to_owned()), foreign),
+            session: SessionReference::new(Origin::Remote("studio".to_owned()), foreign),
             catalog_origins,
         },
         "the outlook turn and attach are one ordered client transition"
@@ -6352,7 +6352,7 @@ fn enter_on_a_foreign_row_turns_then_opens_it_without_disturbing_everywhere() {
         open_sidebar_text(&application).contains("Studio work"),
         "the open title accent lands on the foreign row without repainting its origin tag"
     );
-    let reference = SessionReference::new(Outlook::Remote("studio".to_owned()), foreign);
+    let reference = SessionReference::new(Origin::Remote("studio".to_owned()), foreign);
     application
         .handle_event(ApplicationEvent::OriginSessionAttached {
             reference,
@@ -6410,7 +6410,7 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "First studio work"),
         ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Outlook::Remote("studio".to_owned()), first),
+            session: SessionReference::new(Origin::Remote("studio".to_owned()), first),
             catalog_origins: catalog_origins.clone(),
         }
     );
@@ -6433,14 +6433,14 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "Local work"),
         ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Outlook::Local, local),
+            session: SessionReference::new(Origin::Local, local),
             catalog_origins: catalog_origins.clone(),
         }
     );
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "Second studio work"),
         ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Outlook::Remote("studio".to_owned()), second),
+            session: SessionReference::new(Origin::Remote("studio".to_owned()), second),
             catalog_origins,
         }
     );
@@ -6472,18 +6472,18 @@ fn a_transient_remote_drop_dims_only_its_rows_and_marks_it_unreachable() {
     );
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => vec![settled(
+            Origin::Local => vec![settled(
                 "Local history",
                 workspace.path(),
                 1,
                 minutes_ago(2),
                 minutes_ago(1),
             )],
-            Outlook::Remote(name) if name == "studio" => vec![working(
+            Origin::Remote(name) if name == "studio" => vec![working(
                 listed("Studio work", &workspace.path().join("studio"), 3, now()),
                 seconds_ago(90),
             )],
-            Outlook::Remote(name) if name == "laptop" => vec![listed(
+            Origin::Remote(name) if name == "laptop" => vec![listed(
                 "Laptop work",
                 &workspace.path().join("laptop"),
                 2,
@@ -6499,7 +6499,7 @@ fn a_transient_remote_drop_dims_only_its_rows_and_marks_it_unreachable() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Outlook::Remote("studio".to_owned()),
+                outlook: Origin::Remote("studio".to_owned()),
                 event: ManagedEvent::Recovering(RecoveryStatus {
                     attempt: 1,
                     retry_in: Duration::from_secs(5),
@@ -6543,8 +6543,8 @@ fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
     );
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => Vec::new(),
-            Outlook::Remote(_) => vec![listed(
+            Origin::Local => Vec::new(),
+            Origin::Remote(_) => vec![listed(
                 "Studio work",
                 &workspace.path().join("studio"),
                 1,
@@ -6557,7 +6557,7 @@ fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
     }
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6578,7 +6578,7 @@ fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
     else {
         panic!("Enter should retry the unreachable remote immediately");
     };
-    assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
     assert_eq!(request.surface(), SessionListSurface::Sidebar);
     assert_eq!(request.scope(), &SessionListScope::AllWorkspaces);
 }
@@ -6601,7 +6601,7 @@ fn an_unreachable_remotes_context_menu_retries_it_now() {
     }
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6622,7 +6622,7 @@ fn an_unreachable_remotes_context_menu_retries_it_now() {
     else {
         panic!("the menu should retry the unreachable remote immediately");
     };
-    assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
 }
 
 /// Everywhere listing `remote`, which has stopped answering because the
@@ -6658,7 +6658,7 @@ fn everywhere_with_a_remote_unreachable_for(
     }
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote(remote_name.to_owned()),
+            outlook: Origin::Remote(remote_name.to_owned()),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6801,7 +6801,7 @@ fn everywhere_workspace_names_use_each_rows_origin_path_style() {
     let mut application = sidebar_focused(workspace.path(), Vec::new());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".into()),
+            outlook: Origin::Remote("studio".into()),
             event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                 workspace_paths: WorkspacePaths {
                     home: Some(r"C:\Users\Remote".into()),
@@ -6822,8 +6822,8 @@ fn everywhere_workspace_names_use_each_rows_origin_path_style() {
     let remote_path = Path::new(r"C:\Users\Remote\shaman");
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => Vec::new(),
-            Outlook::Remote(_) => vec![listed_as(remote_id, "Remote work", remote_path, 1)],
+            Origin::Local => Vec::new(),
+            Origin::Remote(_) => vec![listed_as(remote_id, "Remote work", remote_path, 1)],
         };
         application
             .handle_event(ApplicationEvent::SessionsListed { request, sessions })
@@ -6850,8 +6850,8 @@ fn a_fresh_remote_snapshot_clears_its_unreachable_presentation() {
     );
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => Vec::new(),
-            Outlook::Remote(_) => vec![listed_as(
+            Origin::Local => Vec::new(),
+            Origin::Remote(_) => vec![listed_as(
                 remote_session,
                 "Studio work",
                 &workspace.path().join("studio"),
@@ -6862,7 +6862,7 @@ fn a_fresh_remote_snapshot_clears_its_unreachable_presentation() {
             .handle_event(ApplicationEvent::SessionsListed { request, sessions })
             .expect("take the origin listing");
     }
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
             outlook: remote.clone(),
@@ -6938,7 +6938,7 @@ fn foreign_row_menu_actions_keep_the_rows_origin_and_delete_still_confirms() {
             ),
         ],
     );
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
 
     let active_anchor = open_menu_on(&mut application, "Foreign active");
     assert_eq!(
@@ -6984,14 +6984,14 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
     );
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => vec![listed("Local work", workspace.path(), 3, now())],
-            Outlook::Remote(name) if name == "studio" => vec![listed(
+            Origin::Local => vec![listed("Local work", workspace.path(), 3, now())],
+            Origin::Remote(name) if name == "studio" => vec![listed(
                 "Studio work",
                 &workspace.path().join("studio"),
                 2,
                 now(),
             )],
-            Outlook::Remote(name) if name == "laptop" => vec![listed(
+            Origin::Remote(name) if name == "laptop" => vec![listed(
                 "Laptop work",
                 &workspace.path().join("laptop"),
                 1,
@@ -7003,7 +7003,7 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
             .handle_event(ApplicationEvent::SessionsListed { request, sessions })
             .expect("take the origin listing");
     }
-    let failed = Outlook::Remote("studio".to_owned());
+    let failed = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
             outlook: failed.clone(),
@@ -7033,7 +7033,7 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
     assert!(requests.is_empty());
     assert_eq!(
         catalog_origins,
-        std::collections::HashSet::from([Outlook::Remote("laptop".to_owned())])
+        std::collections::HashSet::from([Origin::Remote("laptop".to_owned())])
     );
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(drawn_in_sidebar(&rows, "Local work"));
@@ -7056,11 +7056,11 @@ fn everywhere_searches_one_flat_tagged_list_then_a_workspace_returns_to_the_outl
     );
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => vec![
+            Origin::Local => vec![
                 listed("Matching local", workspace.path(), 4, now()),
                 listed("Other local", workspace.path(), 2, now()),
             ],
-            Outlook::Remote(_) => vec![
+            Origin::Remote(_) => vec![
                 listed(
                     "Matching foreign",
                     &workspace.path().join("foreign-only"),
@@ -7143,7 +7143,7 @@ fn reopening_everywhere_refreshes_the_remote_set_and_every_origin_listing() {
     );
     let ApplicationTransition::ListSessions(hidden_refresh) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -7154,7 +7154,7 @@ fn reopening_everywhere_refreshes_the_remote_set_and_every_origin_listing() {
     };
     assert_eq!(
         hidden_refresh.outlook(),
-        &Outlook::Remote("studio".to_owned())
+        &Origin::Remote("studio".to_owned())
     );
     let ApplicationTransition::ListEverywhereRemotes(request_id) = press_toggle(&mut application)
     else {
@@ -7174,7 +7174,7 @@ fn reopening_everywhere_refreshes_the_remote_set_and_every_origin_listing() {
     };
     assert_eq!(
         catalog_origins,
-        std::collections::HashSet::from([Outlook::Remote("studio".to_owned())])
+        std::collections::HashSet::from([Origin::Remote("studio".to_owned())])
     );
     assert_eq!(second.len(), 2);
     assert!(second.iter().all(|request| {
@@ -7202,7 +7202,7 @@ fn a_remote_catalog_change_catches_up_only_its_origin_while_everywhere_is_chosen
 
     let ApplicationTransition::ListSessions(request) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -7213,7 +7213,7 @@ fn a_remote_catalog_change_catches_up_only_its_origin_while_everywhere_is_chosen
     };
     assert_eq!(
         request.outlook(),
-        &Outlook::Remote("studio".to_owned()),
+        &Origin::Remote("studio".to_owned()),
         "the unrelated local origin is undisturbed"
     );
 }
@@ -7229,8 +7229,8 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
     );
     for request in requests {
         let title = match request.outlook() {
-            Outlook::Local => "Local title",
-            Outlook::Remote(_) => "Remote title",
+            Origin::Local => "Local title",
+            Origin::Remote(_) => "Remote title",
         };
         application
             .handle_event(ApplicationEvent::SessionsListed {
@@ -7242,7 +7242,7 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
 
     let transition = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionTitleChanged(SessionTitleChanged {
                 session_id: shared_id,
                 title: "Retitled remotely".to_owned(),
@@ -7270,8 +7270,8 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
     );
     for request in requests {
         let title = match request.outlook() {
-            Outlook::Local => "Local work",
-            Outlook::Remote(_) => "Remote work",
+            Origin::Local => "Local work",
+            Origin::Remote(_) => "Remote work",
         };
         application
             .handle_event(ApplicationEvent::SessionsListed {
@@ -7283,7 +7283,7 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
 
     let transition = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
                 session_id: shared_id,
                 inputs: SessionStandingInputs {
@@ -7307,7 +7307,7 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
     let ApplicationTransition::ListSessions(request) = transition else {
         panic!("the remote outcome catches up its origin");
     };
-    assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
     let buffer = rendered_application_buffer(&application, WIDE, 20);
     let rows = crate::tui_rendering::support::buffer_rows(&buffer);
     let remote = u16::try_from(rendered_row(&rows, "Remote work")).expect("screen row");
@@ -7536,8 +7536,8 @@ fn an_everywhere_initial_scope_launches_into_the_merged_listing() {
 
     for request in requests {
         let sessions = match request.outlook() {
-            Outlook::Local => vec![listed("Local work", workspace.path(), 2, now())],
-            Outlook::Remote(name) if name == "studio" => vec![listed(
+            Origin::Local => vec![listed("Local work", workspace.path(), 2, now())],
+            Origin::Remote(name) if name == "studio" => vec![listed(
                 "Studio work",
                 &workspace.path().join("studio"),
                 1,
@@ -8785,7 +8785,7 @@ fn advance_opening_clock(now: &Arc<Mutex<Instant>>, by: Duration) {
 }
 
 fn local_session(session_id: SessionId) -> SessionReference {
-    SessionReference::new(Outlook::Local, session_id)
+    SessionReference::new(Origin::Local, session_id)
 }
 
 fn fail_opening_session(application: &mut Application, target: SessionId, error: &str) {
@@ -9777,7 +9777,7 @@ fn a_press_opens_a_session_the_way_enter_does_and_raises_no_row_focus() {
     assert_eq!(
         press_line(&mut application, MouseButton::Left, WANTED),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             target,
         )),
         "the press opens the session under it"
@@ -10729,7 +10729,7 @@ fn open_subagent(
 fn deliver_family_tree(application: &mut Application, through: SessionId, family: &Family) {
     application
         .handle_event(ApplicationEvent::SubagentTree {
-            through: SessionReference::new(Outlook::Local, through),
+            through: SessionReference::new(Origin::Local, through),
             event: SubagentTreeEvent::Snapshot(family.tree()),
         })
         .expect("take the per-tree subscription's snapshot");
@@ -11026,9 +11026,7 @@ fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_everywhere_unsai
     assert_eq!(
         hear_remotes(&mut application, vec![studio.clone()]),
         ApplicationTransition::ReconcileCatalogOrigins {
-            catalog_origins: std::collections::HashSet::from([Outlook::Remote(
-                "studio".to_owned()
-            )]),
+            catalog_origins: std::collections::HashSet::from([Origin::Remote("studio".to_owned())]),
             requests: Vec::new(),
         },
         "a Remote listed already is asked nothing more"
@@ -11044,14 +11042,14 @@ fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_everywhere_unsai
     assert_eq!(
         catalog_origins,
         std::collections::HashSet::from([
-            Outlook::Remote("studio".to_owned()),
-            Outlook::Remote("laptop".to_owned()),
+            Origin::Remote("studio".to_owned()),
+            Origin::Remote("laptop".to_owned()),
         ])
     );
     let [request] = requests.as_slice() else {
         panic!("only the Remote gained is asked for its Sessions: {requests:?}");
     };
-    assert_eq!(request.outlook(), &Outlook::Remote("laptop".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("laptop".to_owned()));
     application
         .handle_event(ApplicationEvent::SessionsListed {
             request: request.clone(),
@@ -11070,9 +11068,7 @@ fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_everywhere_unsai
     assert_eq!(
         hear_remotes(&mut application, vec![laptop]),
         ApplicationTransition::ReconcileCatalogOrigins {
-            catalog_origins: std::collections::HashSet::from([Outlook::Remote(
-                "laptop".to_owned()
-            )]),
+            catalog_origins: std::collections::HashSet::from([Origin::Remote("laptop".to_owned())]),
             requests: Vec::new(),
         },
         "the removed Remote's catalog stream is let go"
@@ -11102,7 +11098,7 @@ fn a_remote_renamed_in_everywhere_rekeys_its_sidebar_rows_in_place() {
     assert_eq!(
         hear_remotes(&mut application, vec![desk]),
         ApplicationTransition::ReconcileCatalogOrigins {
-            catalog_origins: std::collections::HashSet::from([Outlook::Remote("desk".to_owned())]),
+            catalog_origins: std::collections::HashSet::from([Origin::Remote("desk".to_owned())]),
             requests: Vec::new(),
         },
         "the catalog stream switches to the new name and the re-keyed rows stand"
@@ -11125,7 +11121,7 @@ fn a_background_everywhere_remote_removed_event_clears_recovery_before_remotes_p
         Vec::new(),
         vec![listed("Studio work", &foreign_workspace, 2, now())],
     );
-    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let studio_outlook = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
             outlook: studio_outlook.clone(),
@@ -11191,7 +11187,7 @@ fn palette_actions_follow_the_open_session_while_focus_moves_to_the_sidebar() {
     assert_eq!(
         key(&mut app, KeyCode::Enter),
         ApplicationTransition::SettleSession {
-            session: SessionReference::new(Outlook::Local, open),
+            session: SessionReference::new(Origin::Local, open),
             settled: false
         }
     );

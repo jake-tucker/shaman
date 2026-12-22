@@ -1943,7 +1943,7 @@ fn prompt_history_walks_multi_entry_and_multiline_history_without_losing_a_draft
     application
         .handle_event(ApplicationEvent::PromptAdmissionSucceeded {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 session_id,
             ),
             prompt_id: request.prompt.id,
@@ -3929,7 +3929,7 @@ fn the_frame_itself_does_not_change_as_the_caret_blinks() {
 fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
     use crate::tui_rendering::support::{deliver_remotes, remote_granting};
     use shaman::protocol::{
-        ModelAvailability, ModelCatalog, Outlook, ProviderCatalogStatus, ProviderModelCatalog,
+        ModelAvailability, ModelCatalog, Origin, ProviderCatalogStatus, ProviderModelCatalog,
     };
     let workspace = workspace_dir();
     let mut app = Application::new(workspace.path(), Default::default());
@@ -3942,7 +3942,7 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
     )))
     .unwrap();
     deliver_remotes(&mut app, vec![remote_granting("desk", None)]);
-    let desk = Outlook::Remote("desk".into());
+    let desk = Origin::Remote("desk".into());
     let catalog = ModelCatalog {
         providers: vec![ProviderModelCatalog {
             provider: ProviderId::new("copilot"),

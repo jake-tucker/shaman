@@ -15,7 +15,7 @@ use shaman::{
     protocol::{
         AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId, ApprovalSubject,
         CreateSessionRequest, ExecutionDirectory, InitialPrompt, ModelAvailability,
-        ModelDescriptor, ModelId, Outlook, PromptId, ProviderId, SessionId, SessionReference,
+        ModelDescriptor, ModelId, Origin, PromptId, ProviderId, SessionId, SessionReference,
         Workspace,
     },
     provider::{ProviderEvent, ProviderEventAttribution, ProviderSubagentId},
@@ -119,7 +119,7 @@ impl DrivenClient {
     }
 
     fn turn_to_remote(&mut self, remote: &str) {
-        let origin = Outlook::Remote(remote.to_owned());
+        let origin = Origin::Remote(remote.to_owned());
         let catalog_origins = HashSet::from([origin.clone()]);
         self.act(
             ReaderAct::TurnOutlook(origin),
@@ -218,7 +218,7 @@ async fn create_remote_session(
     prompt: &str,
 ) -> SessionId {
     serving_client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
             linked_pull_requests: Vec::new(),
@@ -295,7 +295,7 @@ async fn stilled_turn_and_held_subagent_intervention_recover_when_remote_answers
         .await;
 
     // Attach a real Runtime + ClientModel on the connecting Server, turned toward `workstation`.
-    let workstation = Outlook::Remote("workstation".to_owned());
+    let workstation = Origin::Remote("workstation".to_owned());
     let reference = SessionReference::new(workstation.clone(), session_id);
     let mut client =
         DrivenClient::connect(pair.connecting_client_config.clone(), workspace.path()).await;
@@ -452,7 +452,7 @@ async fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_opens_when
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
 
-    let workstation = Outlook::Remote("workstation".to_owned());
+    let workstation = Origin::Remote("workstation".to_owned());
     let stay_ref = SessionReference::new(workstation.clone(), stay_id);
     let leave_ref = SessionReference::new(workstation.clone(), leave_id);
 

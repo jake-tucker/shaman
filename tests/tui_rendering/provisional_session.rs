@@ -863,7 +863,7 @@ mod aside {
     use shaman::{
         managed_client::SubagentTreeEvent,
         protocol::{
-            ActivityStatus, EffectiveSettings, Outlook, SessionId, SessionReference,
+            ActivityStatus, EffectiveSettings, Origin, SessionId, SessionReference,
             SessionTimestamp, SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision,
             SubagentTreeSnapshot, SubagentTreeTopLevel,
         },
@@ -1023,7 +1023,7 @@ mod aside {
         let explore = SessionId::new();
         application
             .handle_event(ApplicationEvent::SubagentTree {
-                through: SessionReference::new(Outlook::Local, top),
+                through: SessionReference::new(Origin::Local, top),
                 event: SubagentTreeEvent::Snapshot(tree(top, explore)),
             })
             .expect("take the session's tree");

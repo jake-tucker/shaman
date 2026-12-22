@@ -2694,7 +2694,7 @@ mod tests {
             ProviderInput, ProviderPrompt, Report, SidekickIntervention, SidekickReport,
             SidekickReportSubject, SubagentReport, SubagentReportOutcome,
         };
-        use crate::protocol::{Outlook, SessionId, SessionReference};
+        use crate::protocol::{Origin, SessionId, SessionReference};
         let report = Report::from(SubagentReport::new(
             SessionId::new(),
             "Researcher",
@@ -2705,7 +2705,7 @@ mod tests {
         ));
         let sidekick = Report::from(SidekickReport::intervention_owed(
             SidekickReportSubject {
-                session: SessionReference::new(Outlook::Local, SessionId::new()),
+                session: SessionReference::new(Origin::Local, SessionId::new()),
                 title: "Fix the flaky test".to_owned(),
                 subagent: None,
             },

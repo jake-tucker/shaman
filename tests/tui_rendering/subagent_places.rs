@@ -14,7 +14,7 @@ use shaman::{
     managed_client::{ManagedEvent, SubagentTreeEvent},
     protocol::{
         Activity, ActivityStatus, AgentId, AgentIdentity, AgentSelection, EffectiveSettings,
-        ModelAvailability, ModelCatalog, ModelId, Outlook, PromptId, ProviderCatalogStatus,
+        ModelAvailability, ModelCatalog, ModelId, Origin, PromptId, ProviderCatalogStatus,
         ProviderId, ProviderModelCatalog, Remote, RemoteStatus, SessionId, SessionReference,
         SessionSnapshot, SessionStatus, SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision,
         SubagentTreeSnapshot, SubagentTreeTopLevel, TurnStatus,
@@ -147,7 +147,7 @@ fn open_tree(
         .expect("open the top-level session");
     application
         .handle_event(ApplicationEvent::SubagentTree {
-            through: SessionReference::new(Outlook::Local, top),
+            through: SessionReference::new(Origin::Local, top),
             event: SubagentTreeEvent::Snapshot(tree),
         })
         .expect("take the tree");
@@ -689,7 +689,7 @@ fn the_picker_browses_the_whole_working_tree_across_servers_and_stops_a_remote_s
         .expect("open the top-level session");
     application
         .handle_event(ApplicationEvent::SubagentTree {
-            through: SessionReference::new(Outlook::Local, top),
+            through: SessionReference::new(Origin::Local, top),
             event: SubagentTreeEvent::Snapshot(tree(
                 top_level(top, here),
                 vec![
@@ -779,7 +779,7 @@ fn the_picker_browses_the_whole_working_tree_across_servers_and_stops_a_remote_s
     assert_eq!(
         stop,
         ApplicationTransition::InterruptSession {
-            session: SessionReference::new(Outlook::Remote(OUR_NAME.to_owned()), ledger),
+            session: SessionReference::new(Origin::Remote(OUR_NAME.to_owned()), ledger),
         },
         "a reachable working remote subagent is stopped on its own server"
     );
@@ -822,7 +822,7 @@ fn opening_a_remote_subagent_from_its_tree_keeps_the_outlook_and_esc_returns_acr
     let workspace = workspace_dir();
     let here = workspace.path();
     let (top, ledger) = (SessionId::new(), SessionId::new());
-    let studio = Outlook::Remote(OUR_NAME.to_owned());
+    let studio = Origin::Remote(OUR_NAME.to_owned());
     let mut application = client(here, false, Some(None));
     open_tree(
         &mut application,
@@ -878,7 +878,7 @@ fn opening_a_remote_subagent_from_its_tree_keeps_the_outlook_and_esc_returns_acr
     );
     assert_eq!(
         press_key(&mut application, crossterm::event::KeyCode::Esc),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Outlook::Local, top)),
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Origin::Local, top)),
         "Esc walks back across servers to the parent"
     );
 }
@@ -967,7 +967,7 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
     let workspace = workspace_dir();
     let here = workspace.path();
     let (top, ledger) = (SessionId::new(), SessionId::new());
-    let studio = Outlook::Remote(OUR_NAME.to_owned());
+    let studio = Origin::Remote(OUR_NAME.to_owned());
     let mut application = client(here, false, Some(None));
     let mut parent = failed_session_snapshot(top, PromptId::new(), "Open work", here);
     parent.session.status = SessionStatus::Active;
@@ -1046,7 +1046,7 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
     // stays in its picker with no Stop until its remote answers.
     assert_eq!(
         press_key(&mut application, crossterm::event::KeyCode::Esc),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Outlook::Local, top)),
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Origin::Local, top)),
     );
     application
         .handle_event(ApplicationEvent::SessionAttached(parent))
@@ -1077,7 +1077,7 @@ fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
         .expect("open the top-level session");
     application
         .handle_event(ApplicationEvent::SubagentTree {
-            through: SessionReference::new(Outlook::Local, top),
+            through: SessionReference::new(Origin::Local, top),
             event: SubagentTreeEvent::Snapshot(tree(
                 top_level(top, here),
                 vec![on_remote(
@@ -1125,7 +1125,7 @@ fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
         picker.contains("Ledger · atelier · ledger: Bind the ledger"),
         "and so does the picker, reading the same tree: {picker}"
     );
-    let renamed = SessionReference::new(Outlook::Remote("atelier".to_owned()), ledger);
+    let renamed = SessionReference::new(Origin::Remote("atelier".to_owned()), ledger);
     assert_eq!(
         press_key(&mut application, crossterm::event::KeyCode::Char('x')),
         ApplicationTransition::InterruptSession {
@@ -1173,7 +1173,7 @@ fn a_delegation_row_is_drawn_again_once_its_remote_says_how_it_spells_its_paths(
         .with_sidekick_workspace(&remote_workspace("assistant"));
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote(OUR_NAME.to_owned()),
+            outlook: Origin::Remote(OUR_NAME.to_owned()),
             event: ManagedEvent::WorkspaceListing(listing),
         })
         .expect("hear studio's workspace listing");
@@ -1214,7 +1214,7 @@ fn opened_remote_subagent(
     click_aside_row(application, "Bind the ledger");
     application
         .handle_event(ApplicationEvent::OriginSessionAttached {
-            reference: SessionReference::new(Outlook::Remote(OUR_NAME.to_owned()), ledger),
+            reference: SessionReference::new(Origin::Remote(OUR_NAME.to_owned()), ledger),
             snapshot,
         })
         .expect("attach the remote subagent");
@@ -1257,7 +1257,7 @@ fn a_remote_subagent_open_beside_the_outlook_is_named_by_its_own_servers_catalog
     // A Provider only studio hosts, which this machine's catalog never names.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote(OUR_NAME.to_owned()),
+            outlook: Origin::Remote(OUR_NAME.to_owned()),
             event: ManagedEvent::ModelCatalog(ModelCatalog {
                 providers: vec![ProviderModelCatalog {
                     provider: ProviderId::new("kiro"),
@@ -1365,7 +1365,7 @@ fn an_attach_from_another_server_than_the_route_or_the_outlook_is_taken_nowhere(
     assert_eq!(
         application
             .handle_event(ApplicationEvent::OriginSessionAttached {
-                reference: SessionReference::new(Outlook::Remote(OUR_NAME.to_owned()), stranger),
+                reference: SessionReference::new(Origin::Remote(OUR_NAME.to_owned()), stranger),
                 snapshot: peer_owned_subagent(stranger, SessionId::new(), "laptop"),
             })
             .expect("take the stray attach"),

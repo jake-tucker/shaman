@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use shaman_protocol::{
-    Activity, ActivityId, ActivityStatus, FileChangeDiffs, Outlook, SessionReference,
+    Activity, ActivityId, ActivityStatus, FileChangeDiffs, Origin, SessionReference,
 };
 
 use super::ClientModel;
@@ -430,7 +430,7 @@ impl ClientModel {
     /// answers again.
     pub(crate) fn retry_waiting_file_change_diffs(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
     ) -> Vec<FileChangeDiffRequest> {
         let (Some(session), Some(snapshot)) = (self.open.reference(), self.open.snapshot()) else {
             return Vec::new();

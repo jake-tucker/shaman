@@ -11,7 +11,7 @@ use shaman_client_model::{
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     AdmitPromptRequest, ApprovalOutcome, ApprovalPosture, ApprovalPostureApplication,
-    ApprovalSubject, ClaudePermissionMode, Decision, Outlook, PeerCapability, PeerGrant,
+    ApprovalSubject, ClaudePermissionMode, Decision, Origin, PeerCapability, PeerGrant,
     PeerGrantPreset, PostureCeiling, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
     PromptWithdrawal, SessionApprovalPosture, SessionChange, SessionReference, SessionRevision,
     SessionSnapshot, SessionUpdate, TurnId, TurnStatus,
@@ -92,7 +92,7 @@ fn refused_steer(text: &str, order: u64, turn_id: TurnId) -> Prompt {
 }
 
 fn reference(snapshot: &SessionSnapshot) -> SessionReference {
-    SessionReference::new(Outlook::Local, snapshot.session.id)
+    SessionReference::new(Origin::Local, snapshot.session.id)
 }
 
 fn open_session(snapshot: &SessionSnapshot) -> (Runtime<Window>, Replies) {
@@ -895,7 +895,7 @@ fn pre_b3_remote_shows_queued_card_on_idle_session_and_its_cross_cancels_it() {
     let mut replies = running(&mut rt);
     asked(&mut replies);
 
-    let remote = Outlook::Remote("legacy-remote".to_owned());
+    let remote = Origin::Remote("legacy-remote".to_owned());
     let mut snapshot = fixtures::snapshot(&fixtures::session(), "Idle legacy remote");
     let stranded = queued_prompt("Left queued on older server", 1);
     snapshot.prompts.push(stranded.clone());
@@ -1013,7 +1013,7 @@ fn a_queued_prompt_is_let_alone_where_its_session_may_only_be_read() {
     let platform = Platform::Mac;
     let mut rt = opened().rt;
     let mut replies = running(&mut rt);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let (mut snapshot, _) = working_session("Read only");
     let queued = queued_prompt("Wait your turn", 1);
     snapshot.prompts.push(queued.clone());

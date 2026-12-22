@@ -37,7 +37,7 @@ use shaman_client_model::provider_management::{
 use crate::{
     protocol::{
         AgentSelection, DerivationErrand, EffectiveSettings, ModelDescriptor, ModelId,
-        NATIVE_PROVIDER_IDS, Outlook, ProviderCatalogStatus, ProviderId, ProviderInventory,
+        NATIVE_PROVIDER_IDS, Origin, ProviderCatalogStatus, ProviderId, ProviderInventory,
         ProviderInventoryEntry, ProviderKind, ProviderSource, ProviderUnavailability,
         SettingMutation, settings::WORKSPACE_ROOTS_LIST,
     },
@@ -184,9 +184,9 @@ impl<'a> OwnServer<'a> {
     ) -> Self {
         Self {
             settings,
-            catalog: model_picker.catalog_statuses(&Outlook::Local),
-            providers: model_picker.catalog_of(&Outlook::Local),
-            pushes: model_picker.pushes(&Outlook::Local),
+            catalog: model_picker.catalog_statuses(&Origin::Local),
+            providers: model_picker.catalog_of(&Origin::Local),
+            pushes: model_picker.pushes(&Origin::Local),
             inventory,
             wsl_escape_hatch,
         }

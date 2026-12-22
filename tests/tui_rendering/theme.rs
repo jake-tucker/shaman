@@ -8,7 +8,7 @@ use ratatui::style::Color;
 use serde_json::json;
 use shaman::{
     protocol::{
-        AppearanceMode, AppearanceSettings, EffectiveSettings, Outlook, Remote, RemoteHealth,
+        AppearanceMode, AppearanceSettings, EffectiveSettings, Origin, Remote, RemoteHealth,
         RemoteStatus, SettingMutation, SidebarSettings, SidebarVisibility, Way,
     },
     tui::{
@@ -421,7 +421,7 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
     assert!(matches!(
         press(&mut application, KeyCode::Enter, KeyModifiers::NONE),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Remote(name),
+            outlook: Origin::Remote(name),
             ..
         } if name == "studio"
     ));

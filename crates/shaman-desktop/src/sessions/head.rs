@@ -7,7 +7,7 @@ use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::sidebar::SidebarListingScope;
-use shaman_protocol::{Outlook, Remote, RemoteStatus};
+use shaman_protocol::{Origin, Remote, RemoteStatus};
 
 use super::{SidebarItem, is_origin_unreachable, remote_icon, scope_label};
 use crate::chords::{command_label, list_step, tooltip_with_chord};
@@ -50,7 +50,7 @@ impl Window {
         }
     }
 
-    fn choose_machine(&mut self, outlook: Outlook, tx: &mut Tx) {
+    fn choose_machine(&mut self, outlook: Origin, tx: &mut Tx) {
         if self.model.outlook() == &outlook {
             self.dismiss_look_into(tx);
         } else {
@@ -97,10 +97,10 @@ pub(crate) fn scope_key(scope: &SidebarListingScope) -> String {
 }
 
 /// The key of the "Look into" entry for `outlook`.
-pub(crate) fn outlook_key(outlook: &Outlook) -> String {
+pub(crate) fn outlook_key(outlook: &Origin) -> String {
     match outlook {
-        Outlook::Local => "outlook-local".to_owned(),
-        Outlook::Remote(name) => format!("outlook-remote-{name}"),
+        Origin::Local => "outlook-local".to_owned(),
+        Origin::Remote(name) => format!("outlook-remote-{name}"),
     }
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn trigger_label(window: &Window) -> String {
 /// Whether `remote` should be marked unreachable in the "Look into" menu: the Server's remembered `Unavailable` status,
 /// plus live recovery state while its catalog stream is followed.
 fn remote_unreachable_in_menu(window: &Window, remote: &Remote) -> bool {
-    let origin = Outlook::Remote(remote.name.clone());
+    let origin = Origin::Remote(remote.name.clone());
     if window.catalog_origins().contains(&origin) {
         is_origin_unreachable(window, &origin) || remote.status == RemoteStatus::Unavailable
     } else {
@@ -327,10 +327,10 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     }
     menu = menu.separator().group_label(LOOK_INTO).item(
         MenuItem::new(THIS_MACHINE)
-            .key(outlook_key(&Outlook::Local))
-            .checked(*outlook == Outlook::Local)
+            .key(outlook_key(&Origin::Local))
+            .checked(*outlook == Origin::Local)
             .on_select_tx(|window: &mut Window, tx: &mut Tx| {
-                window.choose_machine(Outlook::Local, tx)
+                window.choose_machine(Origin::Local, tx)
             }),
     );
     for remote in window
@@ -340,7 +340,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .iter()
         .filter(|remote| remote.status != RemoteStatus::Revoked)
     {
-        let origin = Outlook::Remote(remote.name.clone());
+        let origin = Origin::Remote(remote.name.clone());
         let unreachable = remote_unreachable_in_menu(window, remote);
         let looks_into = origin.clone();
         let icon_color = if unreachable {

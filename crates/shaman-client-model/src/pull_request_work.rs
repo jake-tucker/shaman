@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use shaman_protocol::{
-    BranchPullRequestStatus, Outlook, PullRequestRef, RepositoryId, SessionReference,
+    BranchPullRequestStatus, Origin, PullRequestRef, RepositoryId, SessionReference,
     SessionTimestamp,
 };
 
@@ -142,9 +142,9 @@ enum Pending {
     References,
     Tree(WorktreeAt),
     /// A branch's pull request, of one of the Server's.
-    Branch(Outlook),
-    Checks((Outlook, PullRequestRef)),
-    IssueStatuses(Outlook),
+    Branch(Origin),
+    Checks((Origin, PullRequestRef)),
+    IssueStatuses(Origin),
     /// What a reference written to be linked names.
     LinkNamed(SessionReference),
     /// A change of a Session's links.
@@ -159,7 +159,7 @@ enum Pending {
     Worktrees,
     CheckoutFound,
     CheckedOut {
-        origin: Outlook,
+        origin: Origin,
         number: u64,
         /// The Session it was checked out from, where it was from one.
         session: Option<SessionReference>,
@@ -168,7 +168,7 @@ enum Pending {
 
 #[derive(Clone, Debug)]
 struct ReferenceSearch {
-    origin: Outlook,
+    origin: Origin,
     request: shaman_protocol::ReferenceSearchRequest,
     id: u64,
     scope: crate::text_binding::ReferenceScope,
@@ -187,15 +187,15 @@ pub struct PullRequestWork {
     /// Where the reader stands.
     place: Option<Workplace>,
     trees: HashMap<WorktreeAt, branches::HeldTree>,
-    branches: HashMap<(Outlook, RepositoryId, String), BranchPullRequestStatus>,
+    branches: HashMap<(Origin, RepositoryId, String), BranchPullRequestStatus>,
     sheet: Option<WorkSheet>,
-    checks: HashMap<(Outlook, PullRequestRef), links::HeldChecks>,
+    checks: HashMap<(Origin, PullRequestRef), links::HeldChecks>,
     issue_states: links::IssueStates,
     /// The Sessions whose links are being changed, one change to each.
     changing: HashMap<SessionReference, (u64, LinkChange)>,
     /// The pull requests whose statuses are to be read, by the Server each is
     /// read through.
-    statuses_wanted: Vec<(Outlook, Vec<PullRequestRef>)>,
+    statuses_wanted: Vec<(Origin, Vec<PullRequestRef>)>,
     /// What an action in each Worktree is to do, as its reader set it out.
     drafts: HashMap<WorktreeAt, actions::Draft>,
     runs: HashMap<WorktreeAt, ActionRun>,
@@ -313,7 +313,7 @@ impl PullRequestWork {
     }
 
     /// The pull requests shown whose statuses are to be read.
-    pub(crate) fn take_statuses_wanted(&mut self) -> Vec<(Outlook, Vec<PullRequestRef>)> {
+    pub(crate) fn take_statuses_wanted(&mut self) -> Vec<(Origin, Vec<PullRequestRef>)> {
         std::mem::take(&mut self.statuses_wanted)
     }
 
@@ -326,7 +326,7 @@ impl PullRequestWork {
 
     pub(crate) fn reference_scope(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         workspace: &shaman_protocol::WorkspaceId,
     ) -> Option<&crate::text_binding::ReferenceScope> {
         self.references
@@ -337,7 +337,7 @@ impl PullRequestWork {
 
     pub(crate) fn reference_completions(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         request: shaman_protocol::ReferenceSearchRequest,
     ) -> Vec<shaman_protocol::ComposerReference> {
         // Re-reading after any answer, even a failure, must not start another search.
@@ -367,7 +367,7 @@ impl PullRequestWork {
         vec![]
     }
 
-    fn ask(&mut self, origin: &Outlook, pending: Pending, request: WorkRequest) -> u64 {
+    fn ask(&mut self, origin: &Origin, pending: Pending, request: WorkRequest) -> u64 {
         self.asked += 1;
         self.pending.insert(self.asked, pending);
         self.asks.push(WorkAsk {
@@ -487,7 +487,7 @@ impl PullRequestWork {
 
     /// Forgets what was read through a Server `kept` does not pick out, as one
     /// no longer paired, and closes what stood open on it.
-    pub fn keep_origins(&mut self, kept: impl Fn(&Outlook) -> bool) {
+    pub fn keep_origins(&mut self, kept: impl Fn(&Origin) -> bool) {
         if self
             .references
             .as_ref()

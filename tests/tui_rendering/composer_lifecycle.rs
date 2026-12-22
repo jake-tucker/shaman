@@ -6,7 +6,7 @@
 
 use crossterm::event::KeyCode;
 use shaman::{
-    protocol::{AttachmentId, Outlook, PromptId, SessionId, SessionReference, SessionTimestamp},
+    protocol::{AttachmentId, Origin, PromptId, SessionId, SessionReference, SessionTimestamp},
     tui::{
         Application, ApplicationEvent, ApplicationTransition, AttachmentCheckId, ClipboardRead,
         CommandId, SemanticCommandId,
@@ -66,7 +66,7 @@ fn open_through_the_picker(
         .expect("list the sessions");
     assert_eq!(
         key(application, KeyCode::Enter),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Outlook::Local, target))
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Origin::Local, target))
     );
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
@@ -214,7 +214,7 @@ fn recall(application: &mut Application) -> AttachmentCheckId {
             origin,
             attachments,
         } => {
-            assert_eq!(origin, Outlook::Local);
+            assert_eq!(origin, Origin::Local);
             assert_eq!(attachments, vec![AttachmentId::new("wide-hash")]);
             check
         }
@@ -533,10 +533,7 @@ fn turning_the_outlook_leaves_a_landing_drafts_attachments_behind_as_plain_text(
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     type_terminal_text(&mut application, "See ");
-    assert_eq!(
-        paste_image(&mut application, "wide", wide()),
-        Outlook::Local
-    );
+    assert_eq!(paste_image(&mut application, "wide", wide()), Origin::Local);
 
     turn_toward_studio(&mut application);
     let rows = rendered_application_rows(&application);
@@ -610,7 +607,7 @@ fn a_paste_still_uploading_when_the_outlook_turns_is_not_labelled_into_the_landi
     ) else {
         panic!("the image is uploaded");
     };
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
 
     turn_toward_studio(&mut application);
     application
@@ -674,7 +671,7 @@ fn turn_toward_studio(application: &mut Application) {
     else {
         panic!("choosing the remote turns the outlook");
     };
-    assert_eq!(outlook, Outlook::Remote("studio".to_owned()));
+    assert_eq!(outlook, Origin::Remote("studio".to_owned()));
 }
 
 #[test]

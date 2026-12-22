@@ -820,7 +820,7 @@ async fn a_description_set_before_the_first_session_stands_once_one_is_begun() {
     .expect("spawn server");
     let mut client = connected_client(state_dir.path(), "workspace-description-before").await;
     let landing = client
-        .outlook(shaman::protocol::Outlook::Local)
+        .outlook(shaman::protocol::Origin::Local)
         .resolve_workspace(shaman::protocol::ResolveWorkspaceRequest {
             checkout_id: None,
             remembered_execution_directory: None,

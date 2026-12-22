@@ -41,7 +41,7 @@ use shaman_client_model::{
     model_mention::{self, MentionCandidate},
 };
 use shaman_protocol::{
-    AttachmentId, ClientKind, ComposerReference, Outlook, SkillCatalog, SkillCatalogCapabilities,
+    AttachmentId, ClientKind, ComposerReference, Origin, SkillCatalog, SkillCatalogCapabilities,
     SkillCatalogRequest, SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation, TextSpan,
 };
 
@@ -595,14 +595,14 @@ impl ComposerCompletion {
 /// The loaded Skill Catalog for the current Outlook and request, if any.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SkillCatalogState {
-    loaded: Option<(Outlook, SkillCatalogRequest, SkillCatalog)>,
+    loaded: Option<(Origin, SkillCatalogRequest, SkillCatalog)>,
 }
 
 impl SkillCatalogState {
     /// Returns the loaded catalog if it matches `outlook` and `request`.
     pub(crate) fn get(
         &self,
-        outlook: &Outlook,
+        outlook: &Origin,
         request: &SkillCatalogRequest,
     ) -> Option<&SkillCatalog> {
         self.loaded
@@ -614,14 +614,14 @@ impl SkillCatalogState {
     }
 
     /// Whether a catalog is already loaded for `(outlook, request)`.
-    pub(crate) fn has(&self, outlook: &Outlook, request: &SkillCatalogRequest) -> bool {
+    pub(crate) fn has(&self, outlook: &Origin, request: &SkillCatalogRequest) -> bool {
         self.get(outlook, request).is_some()
     }
 
     /// Stores `catalog` for `(outlook, request)`.
     pub(crate) fn store(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         request: SkillCatalogRequest,
         catalog: SkillCatalog,
     ) {
@@ -632,7 +632,7 @@ impl SkillCatalogState {
     /// stops re-requesting automatically while explicit retry still sees it.
     pub(crate) fn store_failed(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         request: SkillCatalogRequest,
         error: String,
     ) {
@@ -656,7 +656,7 @@ impl SkillCatalogState {
 
     /// Clears the stored catalog if it belongs to `origin` (e.g. when a Remote
     /// is removed or recovers from unreachable).
-    pub(crate) fn clear_origin(&mut self, origin: &Outlook) {
+    pub(crate) fn clear_origin(&mut self, origin: &Origin) {
         if self
             .loaded
             .as_ref()
@@ -1566,7 +1566,7 @@ impl Window {
 
     /// Stores a pushed `SkillCatalogUpdated` event from `origin` if it matches
     /// the active view.
-    pub(crate) fn take_skill_catalog_updated(&mut self, origin: Outlook, catalog: &SkillCatalog) {
+    pub(crate) fn take_skill_catalog_updated(&mut self, origin: Origin, catalog: &SkillCatalog) {
         let request = SkillCatalogRequest {
             provider: catalog.provider.clone(),
             execution_directory: catalog.execution_directory.clone(),
@@ -1607,7 +1607,7 @@ impl Window {
     /// resolves the draft's Skills against it, and updates the completion list.
     pub(crate) fn load_skill_catalog(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         request: SkillCatalogRequest,
         catalog: SkillCatalog,
     ) {
@@ -1623,7 +1623,7 @@ impl Window {
     /// completion status.
     pub(crate) fn fail_skill_catalog(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         request: SkillCatalogRequest,
         error: String,
     ) {

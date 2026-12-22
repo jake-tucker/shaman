@@ -15,7 +15,7 @@ use shaman_client_model::{
 use shaman_managed_client::{
     ManagedClient, ManagedEvent, SessionCommands, SessionStreamError, SessionSubscription,
 };
-use shaman_protocol::{Outlook, SessionDeleted, SessionId, SessionReference};
+use shaman_protocol::{Origin, SessionDeleted, SessionId, SessionReference};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     time::Sleep,
@@ -123,10 +123,10 @@ pub struct Runtime<C: Client> {
     access_answered: UnboundedReceiver<C::Answer>,
 
     /// One 1-second `"Reconnecting"` timer per recovering Remote Origin.
-    reconnecting: Vec<(Outlook, Pin<Box<Sleep>>)>,
+    reconnecting: Vec<(Origin, Pin<Box<Sleep>>)>,
     /// One grace period per Origin presently recovering (1 s for Local, 3 s
     /// for Remotes).
-    grace: Vec<(Outlook, Pin<Box<Sleep>>)>,
+    grace: Vec<(Origin, Pin<Box<Sleep>>)>,
     /// The opening Session's one-shot quiet-period wakeup, with its deadline.
     opening_loading: Option<(Instant, Pin<Box<Sleep>>)>,
     /// The Subagent tree's one-shot quiet-period wakeup, with its deadline.
@@ -165,7 +165,7 @@ pub struct Runtime<C: Client> {
 enum Judgment {
     /// An answer from this Server, awaited while the Outlook is turned
     /// toward it.
-    Outlook(Outlook),
+    Outlook(Origin),
     /// An answer for this Session, awaited while it is open.
     Session(SessionReference),
     /// The answer to this attach, awaited while no other has superseded it
@@ -225,7 +225,7 @@ enum Settling {
     /// A Session created: its stream is subscribed to where the reply has
     /// it open.
     Created {
-        outlook: Outlook,
+        outlook: Origin,
         session_id: SessionId,
     },
 }
@@ -233,8 +233,8 @@ enum Settling {
 /// Where the runtime's next event comes from.
 enum Source<C: Client> {
     Lifecycle(Option<ManagedEvent>),
-    Reconnecting(Outlook),
-    Grace(Outlook),
+    Reconnecting(Origin),
+    Grace(Origin),
     OpeningLoading,
     TreeLoading,
     NotificationHold,
@@ -698,7 +698,7 @@ impl<C: Client> Runtime<C> {
             if self.grace.iter().any(|(armed, _)| armed == outlook) {
                 continue;
             }
-            let delay = if *outlook == Outlook::Local {
+            let delay = if *outlook == Origin::Local {
                 self.timings.reconnect_grace
             } else {
                 self.timings.unreachable_after
@@ -717,7 +717,7 @@ impl<C: Client> Runtime<C> {
         }
     }
 
-    fn commands_for(&self, outlook: Outlook) -> SessionCommands {
+    fn commands_for(&self, outlook: Origin) -> SessionCommands {
         self.managed.session_commands_for(outlook)
     }
 
@@ -805,7 +805,7 @@ impl<C: Client> Runtime<C> {
                 .refusals()
                 .know_access(KnownAccess::of(remotes));
             for name in &changed.removed {
-                let removed = Outlook::Remote(name.clone());
+                let removed = Origin::Remote(name.clone());
                 self.grace.retain(|(outlook, _)| *outlook != removed);
             }
             let renames = RemoteRenames::from_renamed(&changed.renamed);
@@ -1592,7 +1592,7 @@ impl<C: Client> Runtime<C> {
             ),
             RuntimeRequest::Update(ask) => crate::spawn::spawn_update_ask(
                 self.managed.administration(),
-                self.commands_for(Outlook::Local),
+                self.commands_for(Origin::Local),
                 ask,
                 self.notice_claimant,
                 self.apply_spawn,
@@ -1726,7 +1726,7 @@ impl<C: Client> Runtime<C> {
                     shaman_client_model::integrations::ForgeAsk::Status { origin } => {
                         origin.clone()
                     }
-                    _ => Outlook::Local,
+                    _ => Origin::Local,
                 };
                 crate::spawn::spawn_forge_ask(
                     self.managed.administration(),

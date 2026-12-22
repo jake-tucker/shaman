@@ -31,7 +31,7 @@ use shaman::{
         EffectiveSettings, ExecutionDirectory, ExecutionDirectoryStatus, ListDirectoryRequest,
         ModelAvailability, ModelCatalog, ModelId, ModelOptionChoice, ModelOptionChoiceId,
         ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole,
-        ModelOptionSelection, ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId,
+        ModelOptionSelection, ModelOptionValue, Origin, ProviderCatalogStatus, ProviderId,
         ProviderModelCatalog, Repository, RepositoryId, RepositoryLocation,
         ResolveWorkspaceRequest, ResolvedWorkspace, SessionId, SessionListItem, SessionStatus,
         SessionTimestamp, SidebarScope, SidebarSettings, SidebarVisibility,
@@ -61,7 +61,7 @@ fn the_browse_command_opens_the_browser_rooted_at_the_execution_directory() {
 
     assert_eq!(
         outlook,
-        Outlook::Local,
+        Origin::Local,
         "the outlook's server is asked for its directories"
     );
     assert_eq!(
@@ -110,7 +110,7 @@ fn pressing_the_landing_s_subdirectory_opens_the_browser_rooted_there() {
 
     assert_eq!(
         outlook,
-        Outlook::Local,
+        Origin::Local,
         "the outlook's server is asked for its directories"
     );
     assert_eq!(
@@ -228,7 +228,7 @@ fn a_directory_s_children_are_asked_for_only_when_it_is_opened() {
     );
     let (outlook, listing_id, request) = expect_listing(key(&mut application, KeyCode::Char(' ')));
 
-    assert_eq!(outlook, Outlook::Local);
+    assert_eq!(outlook, Origin::Local);
     assert_eq!(
         request,
         ListDirectoryRequest {
@@ -1164,7 +1164,7 @@ fn the_browser_lists_the_directories_of_the_server_the_outlook_is_turned_toward(
 
     assert_eq!(
         outlook,
-        Outlook::Remote("studio".to_owned()),
+        Origin::Remote("studio".to_owned()),
         "a remote's directories are read on the remote, never on this client"
     );
 }
@@ -1265,7 +1265,7 @@ fn enter_chooses_the_focused_directory_and_lands_there_once_the_server_answers()
     let (outlook, surface, request) = expect_choice(&choice);
     assert_eq!(
         outlook,
-        Outlook::Local,
+        Origin::Local,
         "the outlook's server is asked where the directory chosen stands"
     );
     assert_eq!(
@@ -1865,7 +1865,7 @@ fn a_workspace_the_workspace_picker_listed_wears_its_icon_while_the_sidebar_is_h
     crate::tui_rendering::connecting::turn_to_studio(&mut application);
     let (outlook, listing_id, _) =
         expect_listing(invoke(&mut application, SemanticCommandId::WorkspaceBrowse));
-    assert_eq!(outlook, Outlook::Remote("studio".to_owned()));
+    assert_eq!(outlook, Origin::Remote("studio".to_owned()));
     answer_with(
         &mut application,
         listing_id,
@@ -4110,7 +4110,7 @@ fn browsing_on_windows(directory: &str, parent: Option<&str>, children: &[&str])
     let mut application = application_looking_at_studio();
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                 workspace_paths: WorkspacePaths {
                     home: None,
@@ -4255,7 +4255,7 @@ const SPINNER: char = '⠋';
 /// surface its answer is taken by, and the request.
 fn expect_choice(
     transition: &ApplicationTransition,
-) -> (Outlook, WorkspaceResolutionSurface, ResolveWorkspaceRequest) {
+) -> (Origin, WorkspaceResolutionSurface, ResolveWorkspaceRequest) {
     let ApplicationTransition::DetachSessionAndResolveWorkspace { .. } = transition else {
         panic!(
             "choosing opens the landing, letting go of whatever the client was on, and asks \
@@ -4531,7 +4531,7 @@ fn show_or_hide_hidden(application: &mut Application) -> ApplicationTransition {
 
 /// Opens the browser the way a reader does, by `/browse`, answering the
 /// listing it asked for.
-fn browse(application: &mut Application) -> (Outlook, DirectoryListingId, ListDirectoryRequest) {
+fn browse(application: &mut Application) -> (Origin, DirectoryListingId, ListDirectoryRequest) {
     type_terminal_text(application, "/browse");
     expect_listing(key(application, KeyCode::Enter))
 }
@@ -4539,14 +4539,14 @@ fn browse(application: &mut Application) -> (Outlook, DirectoryListingId, ListDi
 /// Opens the browser by Ctrl+X B, answering the listing it asked for.
 fn browse_by_chord(
     application: &mut Application,
-) -> (Outlook, DirectoryListingId, ListDirectoryRequest) {
+) -> (Origin, DirectoryListingId, ListDirectoryRequest) {
     chord(application, KeyCode::Char('x'), KeyModifiers::CONTROL);
     expect_listing(chord(application, KeyCode::Char('b'), KeyModifiers::NONE))
 }
 
 fn expect_listing(
     transition: ApplicationTransition,
-) -> (Outlook, DirectoryListingId, ListDirectoryRequest) {
+) -> (Origin, DirectoryListingId, ListDirectoryRequest) {
     let ApplicationTransition::ListDirectory {
         outlook,
         listing_id,

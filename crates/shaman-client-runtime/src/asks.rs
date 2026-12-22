@@ -20,7 +20,7 @@ use shaman_client_model::{
 };
 use shaman_protocol::{
     ActivityId, ApprovalPosture, AttachmentId, CheckoutRemovalTarget, InsightsQuery,
-    ListDirectoryRequest, Outlook, RecentWorkspaceRequest, RemoveCheckoutRequest,
+    ListDirectoryRequest, Origin, RecentWorkspaceRequest, RemoveCheckoutRequest,
     ResolveWorkspaceRequest, SessionReference, SettingMutation, SkillCatalogRequest,
     UpdateApprovalPostureRequest, UsageMetricsQuery, VisualId, WorkspaceId,
 };
@@ -216,7 +216,7 @@ impl<C: Client> Replies<C> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Whereabouts {
     /// The Server the Client is turned toward.
-    pub outlook: Outlook,
+    pub outlook: Origin,
     /// The Session the main view has open, if any.
     pub session: Option<SessionReference>,
     /// The Approval Posture that Session was last seen under
@@ -238,7 +238,7 @@ pub enum Ask<C: Client> {
     /// with [`crate::Event::Thumbnail`] under `request`.
     Thumbnail {
         request: ThumbnailRequest,
-        origin: Outlook,
+        origin: Origin,
         attachment_id: AttachmentId,
         at: C::DrawnAt,
     },
@@ -387,7 +387,7 @@ pub enum RuntimeRequest {
     /// Keep a catalog stream open for each of `catalog_origins` and for no
     /// other, and list Sessions as each of `requests` asks.
     ReconcileCatalogOrigins {
-        catalog_origins: HashSet<Outlook>,
+        catalog_origins: HashSet<Origin>,
         requests: Vec<SessionListRequest>,
     },
     /// Restart the catalog stream of the recovering Origin `request` names
@@ -398,17 +398,17 @@ pub enum RuntimeRequest {
     /// keep a catalog stream open for each of `catalog_origins` and for no
     /// other.
     TurnOutlook {
-        catalog_origins: HashSet<Outlook>,
+        catalog_origins: HashSet<Origin>,
     },
     /// Ask `outlook`'s Server to read its Skills again.
     RefreshSkills {
-        outlook: Outlook,
+        outlook: Origin,
         request: SkillCatalogRequest,
     },
     /// Resolve a Workspace on `outlook`'s Server as `surface`'s resolution
     /// `request_id`, superseding what that surface was resolving.
     ResolveWorkspace {
-        outlook: Outlook,
+        outlook: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         request: ResolveWorkspaceRequest,
@@ -423,7 +423,7 @@ pub enum RuntimeRequest {
     /// Ask `outlook`'s Server for its Sidekick Workspace, as the Sidekick
     /// resolution `request_id`.
     ResolveSidekickWorkspace {
-        outlook: Outlook,
+        outlook: Origin,
         request_id: u64,
     },
     /// Stop what `surface` was resolving.
@@ -433,13 +433,13 @@ pub enum RuntimeRequest {
     /// Upload a pasted image's PNG bytes to `origin`.
     UploadAttachment {
         paste: PasteId,
-        origin: Outlook,
+        origin: Origin,
         png: Vec<u8>,
     },
     /// Ask `origin` whether it still stores each of `attachments`.
     CheckAttachments {
         check: AttachmentCheckId,
-        origin: Outlook,
+        origin: Origin,
         attachments: Vec<AttachmentId>,
     },
     /// Ask `session`'s Provider what fills its context.
@@ -456,14 +456,14 @@ pub enum RuntimeRequest {
     },
     /// Ask `origin`'s Server for its Usage Metrics.
     ReadUsageMetrics {
-        origin: Outlook,
+        origin: Origin,
         request_id: uuid::Uuid,
         query: UsageMetricsQuery,
     },
     /// Ask `origin`'s Server for its Insights, and beside them for its Usage
     /// Metrics by Workspace under `workspaces_request_id`.
     ReadInsightsAndWorkspaces {
-        origin: Outlook,
+        origin: Origin,
         request_id: uuid::Uuid,
         query: InsightsQuery,
         workspaces_request_id: uuid::Uuid,
@@ -473,7 +473,7 @@ pub enum RuntimeRequest {
     OpenLink(String),
     /// Ask `outlook`'s Server for the children of the directory `request` names.
     ListDirectory {
-        outlook: Outlook,
+        outlook: Origin,
         listing_id: DirectoryListingId,
         request: ListDirectoryRequest,
     },
@@ -485,7 +485,7 @@ pub enum RuntimeRequest {
     DismissIdentitySoftwareNotice(shaman_protocol::IdentityNoticeDismissal),
     /// Save `description` for `workspace_id` on `origin`'s Server.
     SetWorkspaceDescription {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
         path: PathBuf,
         description: String,
@@ -493,13 +493,13 @@ pub enum RuntimeRequest {
     /// Inspect the linked Worktree `target` on `outlook`'s Server before
     /// removing it.
     PreviewCheckoutRemoval {
-        outlook: Outlook,
+        outlook: Origin,
         request_id: CheckoutRemovalId,
         target: Box<CheckoutRemovalTarget>,
     },
     /// Remove the previewed linked Worktree on `outlook`'s Server.
     RemoveCheckout {
-        outlook: Outlook,
+        outlook: Origin,
         request_id: CheckoutRemovalId,
         request: Box<RemoveCheckoutRequest>,
     },
@@ -558,7 +558,7 @@ pub enum RuntimeRequest {
     /// [`crate::RuntimeEvent::WorkspaceIconSet`] or
     /// [`crate::RuntimeEvent::WorkspaceIconSetFailed`].
     SetWorkspaceIcon {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
         icon: String,
     },
@@ -593,11 +593,11 @@ pub struct Wants {
     pub visual_exports: HashSet<VisualExportRequest>,
     /// The Remote Origins whose loss is inside the 1-second silent handoff
     /// window, answered once with [`crate::RuntimeEvent::ReconnectingElapsed`].
-    pub awaiting_reconnecting: BTreeSet<Outlook>,
+    pub awaiting_reconnecting: BTreeSet<Origin>,
     /// The Origins whose loss the Client holds back from the reader for its
     /// final grace (3 s for Remotes, 1 s for Local), each of which is answered
     /// once with [`crate::RuntimeEvent::GraceElapsed`].
-    pub awaiting_grace: BTreeSet<Outlook>,
+    pub awaiting_grace: BTreeSet<Origin>,
     /// When an opening Session still loading is to say so, answered with
     /// [`crate::RuntimeEvent::OpeningLoadingDelayElapsed`].
     pub opening_loading: Option<Instant>,

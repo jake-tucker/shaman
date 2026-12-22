@@ -10,7 +10,7 @@ use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
 use shaman_managed_client::channel::Channel;
 use shaman_managed_client::{ManagedEvent, RecoveryStatus};
 use shaman_protocol::{
-    ApprovalId, LatestTurnStatus, NotificationEvents, Outlook, PathStyle, QuestionnaireId,
+    ApprovalId, LatestTurnStatus, NotificationEvents, Origin, PathStyle, QuestionnaireId,
     RemoteStatus, Session, SessionDeleted, SessionId, SessionListItem, SessionMonitoringChanged,
     SessionReference, SessionRevision, SessionStandingInputs, SessionStandingInputsChanged,
     SessionTimestamp, SubagentInterventions, TurnStatus, Workspace, WorkspacePaths,
@@ -76,7 +76,7 @@ fn attached_window(initial: Vec<SessionListItem>) -> (Runtime<Window>, Replies<D
     let (requests, _) = drain_notification_listings(&mut replies);
     let local_request = requests
         .into_iter()
-        .find(|request| *request.outlook() == Outlook::Local)
+        .find(|request| *request.outlook() == Origin::Local)
         .expect("initial local Notifications listing requested on connect");
     hand(
         &mut rt,
@@ -129,8 +129,8 @@ fn settled_turn(status: TurnStatus, at: u64) -> LatestTurnStatus {
 fn all_six_notification_bodies_and_second_line_words() {
     let local_id = SessionId::new();
     let subagent_id = SessionId::new();
-    let local_ref = SessionReference::new(Outlook::Local, local_id);
-    let subagent_ref = SessionReference::new(Outlook::Local, subagent_id);
+    let local_ref = SessionReference::new(Origin::Local, local_id);
+    let subagent_ref = SessionReference::new(Origin::Local, subagent_id);
     let workspace = Workspace::directory(absolute_root().join("shaman"));
 
     let mut model = ClientModel::new(workspace.clone());
@@ -223,7 +223,7 @@ fn all_six_notification_bodies_and_second_line_words() {
     );
 
     // Remote Session precedes its Workspace name with "<remote> › ".
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let remote_ref = SessionReference::new(studio.clone(), SessionId::new());
     let remote_call = NotificationCall {
         session: remote_ref.clone(),
@@ -239,7 +239,7 @@ fn all_six_notification_bodies_and_second_line_words() {
     );
 
     // Cross-OS Windows Remote path uses the Remote's Windows path syntax.
-    let winbox = Outlook::Remote("winbox".to_owned());
+    let winbox = Origin::Remote("winbox".to_owned());
     let _ = model.apply(ClientEvent::Catalog {
         origin: winbox.clone(),
         event: Box::new(ManagedEvent::Connected(
@@ -276,8 +276,8 @@ fn all_six_notification_bodies_and_second_line_words() {
 fn replacement_and_withdrawals_through_window_and_recording_stand_in() {
     let alpha = session_in("shaman");
     let beta = session_in("docs");
-    let alpha_ref = SessionReference::new(Outlook::Local, alpha.id);
-    let beta_ref = SessionReference::new(Outlook::Local, beta.id);
+    let alpha_ref = SessionReference::new(Origin::Local, alpha.id);
+    let beta_ref = SessionReference::new(Origin::Local, beta.id);
 
     let (mut rt, mut replies, recorded) = attached_window(vec![
         fixtures::listed_at(&alpha, "Alpha work", SessionTimestamp(NOW)),
@@ -502,7 +502,7 @@ fn focus_and_attention_rules_through_rune_on_focus() {
     let open_session = session_in("shaman");
     let other_session = session_in("shaman");
     let subagent_id = SessionId::new();
-    let open_ref = SessionReference::new(Outlook::Local, open_session.id);
+    let open_ref = SessionReference::new(Origin::Local, open_session.id);
 
     let (mut rt, mut replies, recorded) = attached_window(vec![
         fixtures::listed_at(&open_session, "Open session", SessionTimestamp(NOW)),
@@ -719,8 +719,8 @@ fn paired_remotes_are_always_held_and_raise_under_local_outlook_and_rename() {
             fixtures::remote("revoked", "bb", RemoteStatus::Revoked),
         ])),
     );
-    let studio = Outlook::Remote("studio".to_owned());
-    let revoked = Outlook::Remote("revoked".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let revoked = Origin::Remote("revoked".to_owned());
     assert!(rt.state.catalog_origins().contains(&studio));
     assert!(!rt.state.catalog_origins().contains(&revoked));
 
@@ -777,7 +777,7 @@ fn paired_remotes_are_always_held_and_raise_under_local_outlook_and_rename() {
             RemoteStatus::Available,
         )])),
     );
-    let desk = Outlook::Remote("desk".to_owned());
+    let desk = Origin::Remote("desk".to_owned());
     let desk_ref = SessionReference::new(desk.clone(), remote_session.id);
     assert_eq!(
         recorded.notifications.standing(),
@@ -805,9 +805,9 @@ fn press_opens_subagent_or_top_level_turns_remote_outlook_closes_overlays_and_ig
     let parent = session_in("shaman");
     let other = session_in("shaman");
     let subagent_id = SessionId::new();
-    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
-    let subagent_ref = SessionReference::new(Outlook::Local, subagent_id);
-    let other_ref = SessionReference::new(Outlook::Local, other.id);
+    let parent_ref = SessionReference::new(Origin::Local, parent.id);
+    let subagent_ref = SessionReference::new(Origin::Local, subagent_id);
+    let other_ref = SessionReference::new(Origin::Local, other.id);
 
     let (mut rt, mut replies, recorded) = attached_window(vec![
         fixtures::listed_at(&parent, "Parent session", SessionTimestamp(NOW)),
@@ -916,7 +916,7 @@ fn press_opens_subagent_or_top_level_turns_remote_outlook_closes_overlays_and_ig
             RemoteStatus::Available,
         )])),
     );
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let (requests, _) = drain_notification_listings(&mut replies);
     let studio_req = requests
         .into_iter()
@@ -995,7 +995,7 @@ fn press_opens_subagent_or_top_level_turns_remote_outlook_closes_overlays_and_ig
             unreachable: None,
         })),
     );
-    hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+    hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
     let _ = asked(&mut replies);
     let other_notif_id = notification_id(&other_ref);
     let before_forward = *recorded.brought_forward.borrow();
@@ -1065,8 +1065,8 @@ fn platform_identities_and_linux_first_frame_deferral() {
     let win_id = identity(Platform::Windows, &release, Some(&exe));
     poster.register(&win_id).unwrap();
     assert_eq!(recorded.registered(), [win_id]);
-    let id_a = SessionReference::new(Outlook::Local, SessionId::new());
-    let id_b = SessionReference::new(Outlook::Local, SessionId::new());
+    let id_a = SessionReference::new(Origin::Local, SessionId::new());
+    let id_b = SessionReference::new(Origin::Local, SessionId::new());
     let call_a = NotificationCall {
         session: id_a.clone(),
         title: "A".to_owned(),
@@ -1130,7 +1130,7 @@ fn two_models_sharing_one_poster_hold_one_notification_for_the_same_session() {
     let poster = NotificationPoster::new(Box::new(backend), false);
 
     let session = session_in("shaman");
-    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let session_ref = SessionReference::new(Origin::Local, session.id);
 
     let open_shared = || {
         let Opened { mut rt, .. } = Opening::new()
@@ -1140,7 +1140,7 @@ fn two_models_sharing_one_poster_hold_one_notification_for_the_same_session() {
         let (requests, _) = drain_notification_listings(&mut replies);
         let local_req = requests
             .into_iter()
-            .find(|r| *r.outlook() == Outlook::Local)
+            .find(|r| *r.outlook() == Origin::Local)
             .unwrap();
         hand(
             &mut rt,
@@ -1191,8 +1191,8 @@ fn fast_exit_hook_withdraws_every_standing_notification() {
     let slot = FastExitSlot::new();
     slot.install(poster.clone());
 
-    let first = SessionReference::new(Outlook::Local, SessionId::new());
-    let second = SessionReference::new(Outlook::Remote("studio".to_owned()), SessionId::new());
+    let first = SessionReference::new(Origin::Local, SessionId::new());
+    let second = SessionReference::new(Origin::Remote("studio".to_owned()), SessionId::new());
     poster.apply_changes(
         &[
             NotificationChange::raise(NotificationCall {
@@ -1224,7 +1224,7 @@ fn focus_regain_before_notification_press_still_closes_standing_sheet_and_picker
     use shaman_client_model::keys::KeySurface;
 
     let open_session = session_in("shaman");
-    let open_ref = SessionReference::new(Outlook::Local, open_session.id);
+    let open_ref = SessionReference::new(Origin::Local, open_session.id);
     let notif_id = notification_id(&open_ref);
 
     let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
@@ -1346,7 +1346,7 @@ fn focus_regain_before_notification_press_still_closes_standing_sheet_and_picker
 #[test]
 fn revoking_the_last_paired_remote_emits_empty_reconcile_catalog_origins() {
     let (mut rt, mut replies, recorded) = attached_window(Vec::new());
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
 
     // Pair one Remote `studio` and establish its notification baseline.
     land(
@@ -1419,8 +1419,8 @@ fn revoking_the_last_paired_remote_emits_empty_reconcile_catalog_origins() {
 fn pressing_notification_closes_command_palette_and_opens_target_session() {
     let current = session_in("shaman");
     let target = session_in("api");
-    let current_ref = SessionReference::new(Outlook::Local, current.id);
-    let target_ref = SessionReference::new(Outlook::Local, target.id);
+    let current_ref = SessionReference::new(Origin::Local, current.id);
+    let target_ref = SessionReference::new(Origin::Local, target.id);
     let (mut rt, mut replies, recorded) = attached_window(vec![
         fixtures::listed_at(&current, "Current work", SessionTimestamp(NOW)),
         fixtures::listed_at(&target, "API work", SessionTimestamp(NOW)),
@@ -1521,8 +1521,8 @@ fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_with_the_out
  {
     let parent = session_in("shaman");
     let subagent = SessionId::new();
-    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
-    let studio = Outlook::Remote("studio".to_owned());
+    let parent_ref = SessionReference::new(Origin::Local, parent.id);
+    let studio = Origin::Remote("studio".to_owned());
     let subagent_ref = SessionReference::new(studio.clone(), subagent);
     let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
         &parent,
@@ -1565,7 +1565,7 @@ fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_with_the_out
 
     assert_eq!(
         rt.state.model.outlook(),
-        &Outlook::Local,
+        &Origin::Local,
         "the Outlook turns to the parent's Origin, not the subagent's"
     );
     assert_eq!(rt.state.model.open().route(), Some(&subagent_ref));
@@ -1587,7 +1587,7 @@ fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_with_the_out
 #[test]
 fn an_unpaired_remote_subagents_intervention_opens_its_parent() {
     let parent = session_in("shaman");
-    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
+    let parent_ref = SessionReference::new(Origin::Local, parent.id);
     let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
         &parent,
         "Parent session",
@@ -1611,7 +1611,7 @@ fn an_unpaired_remote_subagents_intervention_opens_its_parent() {
 
     press_notification(&mut rt, id);
 
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&parent_ref));
     let asks = asked(&mut replies);
     assert!(
@@ -1628,8 +1628,8 @@ fn a_remote_subagents_notification_is_withdrawn_while_its_remote_is_unreachable_
  {
     let parent = session_in("shaman");
     let subagent = SessionId::new();
-    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
-    let studio = Outlook::Remote("studio".to_owned());
+    let parent_ref = SessionReference::new(Origin::Local, parent.id);
+    let studio = Origin::Remote("studio".to_owned());
     let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
         &parent,
         "Parent session",

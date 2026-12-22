@@ -319,7 +319,7 @@ fn an_issue_is_listed_read_with_its_image_commented_on_and_a_session_begun_from_
     push(&mut served, ISSUES_BUTTON_KEY);
     push(&mut served, &row);
     let card = inspector::item_key(&InspectorItem::Session(
-        shaman_protocol::SessionReference::new(shaman_protocol::Outlook::Local, session),
+        shaman_protocol::SessionReference::new(shaman_protocol::Origin::Local, session),
     ));
     served.until("the Session linked to it is named", |rt| {
         within(rt, &card)

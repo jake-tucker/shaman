@@ -11,7 +11,7 @@
 //! sends them to the Landing, with their draft.
 
 use shaman_protocol::{
-    Activity, ActivityId, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId, PromptStatus,
+    Activity, ActivityId, Origin, PrepareCheckoutRequest, PromptDelivery, PromptId, PromptStatus,
     SessionCatalogRevision, SessionCatalogSnapshot, SessionDeleted, SessionId, SessionReference,
     SessionRevision, SessionSnapshot, TranscriptItem, TurnStatus, WorkspacePaths,
 };
@@ -114,8 +114,8 @@ fn errors_said(model: &ClientModel) -> Vec<String> {
         .collect()
 }
 
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 #[test]
@@ -733,7 +733,7 @@ fn a_session_its_own_stream_finds_missing_after_the_new_server_answers_is_not_he
     replace_own_server(&mut model);
     let applied = catalog(
         &mut model,
-        &Outlook::Local,
+        &Origin::Local,
         ManagedEvent::SessionDeleted(SessionDeleted {
             session_id: session.session.id,
         }),

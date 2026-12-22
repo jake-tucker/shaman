@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use shaman_protocol::{
     HiddenWorkspace, IssueFilter, IssueListRequest, IssueListSort, IssueListState, IssueSavedView,
-    IssueSavedViewInput, Outlook, WorkspaceId,
+    IssueSavedViewInput, Origin, WorkspaceId,
 };
 
 /// The viewer, as a filter names them.
@@ -48,19 +48,19 @@ impl Involvement {
 pub enum OriginScope {
     #[default]
     Everywhere,
-    One(Outlook),
+    One(Origin),
 }
 
 impl OriginScope {
     pub fn label(&self) -> String {
         match self {
             Self::Everywhere => "Everywhere".to_owned(),
-            Self::One(Outlook::Local) => super::THIS_MACHINE.to_owned(),
-            Self::One(Outlook::Remote(name)) => name.clone(),
+            Self::One(Origin::Local) => super::THIS_MACHINE.to_owned(),
+            Self::One(Origin::Remote(name)) => name.clone(),
         }
     }
 
-    pub fn includes(&self, origin: &Outlook) -> bool {
+    pub fn includes(&self, origin: &Origin) -> bool {
         match self {
             Self::Everywhere => true,
             Self::One(one) => one == origin,
@@ -68,7 +68,7 @@ impl OriginScope {
     }
 
     /// The scope after this one, around every Server of `origins`.
-    pub(super) fn next(&self, origins: &[Outlook]) -> Self {
+    pub(super) fn next(&self, origins: &[Origin]) -> Self {
         let next = match self {
             Self::Everywhere => origins.first(),
             Self::One(one) => origins
@@ -86,7 +86,7 @@ pub struct InboxFilter {
     pub wire: IssueFilter,
     /// The Workspaces left out, by the Server each lives on: one added later
     /// shows.
-    pub hide_workspaces: BTreeSet<(Outlook, WorkspaceId)>,
+    pub hide_workspaces: BTreeSet<(Origin, WorkspaceId)>,
 }
 
 impl InboxFilter {
@@ -199,7 +199,7 @@ impl InboxFilter {
     }
 
     /// What `origin`'s Server is asked, from the start of its listing.
-    pub(super) fn request(&self, origin: &Outlook) -> IssueListRequest {
+    pub(super) fn request(&self, origin: &Origin) -> IssueListRequest {
         IssueListRequest {
             hide_workspaces: self
                 .hide_workspaces
@@ -237,10 +237,7 @@ impl InboxFilter {
                 .iter()
                 .map(|hidden| {
                     (
-                        hidden
-                            .origin
-                            .clone()
-                            .map_or(Outlook::Local, Outlook::Remote),
+                        hidden.origin.clone().map_or(Origin::Local, Origin::Remote),
                         hidden.workspace_id.clone(),
                     )
                 })
@@ -262,7 +259,7 @@ pub enum FilterChoice {
     Assignee(String),
     /// Whether one Workspace's issues are shown.
     Workspace {
-        origin: Outlook,
+        origin: Origin,
         id: WorkspaceId,
         shown: bool,
     },

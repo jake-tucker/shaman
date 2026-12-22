@@ -5,7 +5,7 @@
 //! says are written once. How it is laid out, cut to its room and pressed is
 //! each Client's own.
 
-use shaman_protocol::{Outlook, SessionSnapshot, Workspace};
+use shaman_protocol::{Origin, SessionSnapshot, Workspace};
 
 use crate::checkouts_and_paths::CheckoutStateReading;
 use crate::client::ClientModel;
@@ -80,7 +80,7 @@ impl ClientModel {
     /// or the one a Provisional Session claims, drawn from its claim.
     pub fn header_of<'a>(
         &'a self,
-        origin: &Outlook,
+        origin: &Origin,
         snapshot: &'a SessionSnapshot,
     ) -> SessionHeader<'a> {
         let title = one_spaced(&snapshot.title);
@@ -123,7 +123,7 @@ fn one_spaced(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use shaman_protocol::{
-        CheckoutKind, CheckoutRevision, CheckoutStateChanged, CheckoutSummary, Outlook,
+        CheckoutKind, CheckoutRevision, CheckoutStateChanged, CheckoutSummary, Origin,
         SessionSnapshot,
     };
 
@@ -136,11 +136,11 @@ mod tests {
     fn open_reading(mut session: SessionSnapshot, reading: CheckoutSummary) -> ClientModel {
         session.session.checkout = Some(reading.association.clone());
         let mut model = open_on(&session);
-        read(&mut model, &Outlook::Local, reading);
+        read(&mut model, &Origin::Local, reading);
         model
     }
 
-    fn read(model: &mut ClientModel, origin: &Outlook, reading: CheckoutSummary) {
+    fn read(model: &mut ClientModel, origin: &Origin, reading: CheckoutSummary) {
         let event = Box::new(ManagedEvent::CheckoutStateChanged(CheckoutStateChanged {
             checkout_id: reading.association.id.clone(),
             checkout_state: Some(reading),
@@ -148,11 +148,11 @@ mod tests {
         apply(
             model,
             match origin {
-                Outlook::Local => ClientEvent::Lifecycle {
+                Origin::Local => ClientEvent::Lifecycle {
                     event,
                     moment: moment(),
                 },
-                Outlook::Remote(_) => ClientEvent::Catalog {
+                Origin::Remote(_) => ClientEvent::Catalog {
                     origin: origin.clone(),
                     event,
                     moment: moment(),
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn a_remotes_session_names_its_remote() {
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let mut model = model();
         act(
             &mut model,

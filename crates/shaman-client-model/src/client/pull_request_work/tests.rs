@@ -397,14 +397,14 @@ fn a_command_watches_no_more_the_one_watched_and_asks_which_of_several() {
 fn a_row_says_its_pull_request_or_else_what_nobody_else_has() {
     let mut model = open_on(&session());
     let unlinked = summary(&session());
-    assert_eq!(model.row_badge(&Outlook::Local, &unlinked), None);
+    assert_eq!(model.row_badge(&Origin::Local, &unlinked), None);
     let ahead = WorkingTreeStatus {
         ahead_count: 3,
         ..tree(&[])
     };
     stands(&mut model, ahead);
     assert_eq!(
-        model.row_badge(&Outlook::Local, &unlinked),
+        model.row_badge(&Origin::Local, &unlinked),
         Some(RowBadge::Unpushed(3))
     );
     assert_eq!(
@@ -416,7 +416,7 @@ fn a_row_says_its_pull_request_or_else_what_nobody_else_has() {
     running.snapshot.as_mut().unwrap().checks_state = PullRequestChecksState::Pending;
     running.watch = Some(watch(PullRequestWatchUntil::Checks, true));
     assert_eq!(
-        model.row_badge(&Outlook::Local, &summary(&linking(vec![running.clone()]))),
+        model.row_badge(&Origin::Local, &summary(&linking(vec![running.clone()]))),
         Some(RowBadge::PullRequest {
             number: 142,
             look: PullRequestLook::Open,
@@ -427,7 +427,7 @@ fn a_row_says_its_pull_request_or_else_what_nobody_else_has() {
     running.snapshot.as_mut().unwrap().state = PullRequestState::Merged;
     running.watch = None;
     assert_eq!(
-        model.row_badge(&Outlook::Local, &summary(&linking(vec![running.clone()]))),
+        model.row_badge(&Origin::Local, &summary(&linking(vec![running.clone()]))),
         Some(RowBadge::PullRequest {
             number: 142,
             look: PullRequestLook::Merged,
@@ -459,7 +459,7 @@ fn start(title: &str) -> StartFromPullRequest {
     let mut link = link(142);
     link.snapshot.as_mut().unwrap().title = title.to_owned();
     StartFromPullRequest {
-        origin: Outlook::Local,
+        origin: Origin::Local,
         directory: ExecutionDirectory {
             path: root().join("pr-142"),
         },
@@ -470,7 +470,7 @@ fn start(title: &str) -> StartFromPullRequest {
 
 fn from_issue() -> crate::issues::StartFromIssue {
     crate::issues::StartFromIssue {
-        origin: Outlook::Local,
+        origin: Origin::Local,
         link: shaman_protocol::IssueLinkRequest {
             issue: issue_link().issue,
             display_key: Some("#7".to_owned()),

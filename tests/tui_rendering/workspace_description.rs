@@ -14,7 +14,7 @@ use crossterm::event::{
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        AppearanceSettings, EffectiveSettings, Outlook, Workspace, WorkspaceDescription,
+        AppearanceSettings, EffectiveSettings, Origin, Workspace, WorkspaceDescription,
         WorkspaceDescriptionChanged, WorkspaceId,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
@@ -312,7 +312,7 @@ fn saving_asks_the_workspace_s_origin_to_set_what_the_reader_typed() {
     assert_eq!(
         transition,
         ApplicationTransition::SetWorkspaceDescription {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: WorkspaceId::directory(&atlas),
             path: atlas.clone(),
             description: "Maps.".to_owned(),
@@ -325,7 +325,7 @@ fn saving_asks_the_workspace_s_origin_to_set_what_the_reader_typed() {
 
     application
         .handle_event(ApplicationEvent::WorkspaceDescriptionSaved {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: WorkspaceId::directory(&atlas),
         })
         .expect("take the server's answer");
@@ -350,7 +350,7 @@ fn a_refused_save_keeps_the_draft_and_says_why() {
 
     application
         .handle_event(ApplicationEvent::WorkspaceDescriptionSetFailed {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: WorkspaceId::directory(&workspace(&["work", "atlas"])),
             error: "Remote API request failed".to_owned(),
         })
@@ -388,7 +388,7 @@ fn a_save_that_fails_after_the_editor_was_closed_brings_the_draft_back() {
 
     application
         .handle_event(ApplicationEvent::WorkspaceDescriptionSetFailed {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: WorkspaceId::directory(&workspace(&["work", "atlas"])),
             error: "Remote API request failed".to_owned(),
         })
@@ -419,7 +419,7 @@ fn the_workspace_of_a_fresh_landing_can_be_described_before_any_session() {
     assert_eq!(
         transition,
         ApplicationTransition::SetWorkspaceDescription {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: WorkspaceId::directory(&here),
             path: here.clone(),
             description: "Somewhere new.".to_owned(),
@@ -501,7 +501,7 @@ fn backspace_edits_the_description_and_ctrl_u_clears_it_for_derivation() {
     assert_eq!(
         transition,
         ApplicationTransition::SetWorkspaceDescription {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: WorkspaceId::directory(&ledger),
             path: ledger.clone(),
             description: String::new(),
@@ -653,7 +653,7 @@ fn a_remote_workspace_s_description_is_saved_to_that_remote() {
     assert_eq!(
         transition,
         ApplicationTransition::SetWorkspaceDescription {
-            origin: Outlook::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             workspace_id: WorkspaceId::directory(&studio_work),
             path: studio_work.clone(),
             description: "Painted on the studio.".to_owned(),
@@ -709,7 +709,7 @@ fn a_local_description_never_reaches_a_remote_workspace_of_the_same_identity() {
         else {
             panic!("opening the workspace picker asks its outlook for its workspaces");
         };
-        assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+        assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
         application
             .handle_event(ApplicationEvent::WorkspacesListed {
                 request,
@@ -772,7 +772,7 @@ fn a_local_description_never_reaches_a_remote_workspace_of_the_same_identity() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::WorkspaceDescriptionChanged(WorkspaceDescriptionChanged {
                 workspace_id: WorkspaceId::directory(&shared),
                 description: Some(WorkspaceDescription {

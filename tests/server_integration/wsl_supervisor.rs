@@ -29,7 +29,7 @@ use shaman::{
         ask_replacement_stop, stop_server,
     },
     protocol::{
-        InviteOfferAnswer, InviteRelays, OfferInviteRequest, Outlook, RedeemInviteRequest,
+        InviteOfferAnswer, InviteRelays, OfferInviteRequest, Origin, RedeemInviteRequest,
         RemoteStatus, RuntimeDescriptor, SessionErrorCode, SettingMutation, UnreachableReason, Way,
     },
     server::{RunningServer, ServerConfig, ServerTimings, WslPortScope},
@@ -593,7 +593,7 @@ async fn lazy_wake_sse_suppression_after_wsl_shutdown_and_explicit_wake_override
     // 3. First Client catalog subscription (Everywhere / Remote SSE) wakes WSL2 lazily.
     let win_client = win_dirs.connect_client().await;
     let mut catalog = win_client
-        .outlook(Outlook::Remote(DISTRO_NAME.to_owned()))
+        .outlook(Origin::Remote(DISTRO_NAME.to_owned()))
         .subscribe_catalog();
     timeout(PROGRESS_DEADLINE, async {
         loop {
@@ -765,7 +765,7 @@ async fn manual_stop_suppresses_demands_and_auto_reanchors_after_manual_wsl_rest
     );
     // Targeted request (Outlook switch -> list_workspaces) is ALSO suppressed on ManuallyStopped.
     let targeted = win_client
-        .outlook(Outlook::Remote(DISTRO_NAME.to_owned()))
+        .outlook(Origin::Remote(DISTRO_NAME.to_owned()))
         .list_workspaces()
         .await;
     assert!(
@@ -1122,7 +1122,7 @@ async fn recreated_distro_key_mismatch_refuses_without_auto_trust() {
     assert!(wake_err.message.contains("different identity key"));
 
     let proxy_err = win_client
-        .outlook(Outlook::Remote(DISTRO_NAME.to_owned()))
+        .outlook(Origin::Remote(DISTRO_NAME.to_owned()))
         .list_workspaces()
         .await
         .expect_err("proxied request against recreated distro must fail without auto-trusting K2");

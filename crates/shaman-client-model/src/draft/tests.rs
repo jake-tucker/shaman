@@ -1,9 +1,9 @@
-use shaman_protocol::{AttachmentId, Outlook, SessionId};
+use shaman_protocol::{AttachmentId, Origin, SessionId};
 
 use super::*;
 
 fn session() -> DraftKey {
-    DraftKey::Session(SessionReference::new(Outlook::Local, SessionId::new()))
+    DraftKey::Session(SessionReference::new(Origin::Local, SessionId::new()))
 }
 
 fn written(drafts: &mut Drafts, key: DraftKey, text: &str) {
@@ -202,9 +202,9 @@ fn explicit_attachment_and_paste_bindings_sync_and_retain_cleanly() {
 /// kept there alone, and goes wherever that does.
 #[test]
 fn a_line_of_commands_is_kept_apart_from_the_draft_it_stands_over() {
-    use shaman_protocol::{Outlook, SessionId, SessionReference};
+    use shaman_protocol::{Origin, SessionId, SessionReference};
 
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let session = DraftKey::Session(SessionReference::new(studio.clone(), SessionId::new()));
     for draft in [DraftKey::Landing, session.clone()] {
         let commands = draft.clone().commands();
@@ -212,11 +212,11 @@ fn a_line_of_commands_is_kept_apart_from_the_draft_it_stands_over() {
         assert_eq!(commands.clone().commands(), commands);
         assert_eq!(commands.session(), draft.session());
         assert_eq!(
-            commands.origin(&Outlook::Local),
-            draft.origin(&Outlook::Local)
+            commands.origin(&Origin::Local),
+            draft.origin(&Origin::Local)
         );
     }
-    assert_eq!(session.commands().origin(&Outlook::Local), &studio);
+    assert_eq!(session.commands().origin(&Origin::Local), &studio);
 }
 
 #[test]
@@ -297,7 +297,7 @@ fn folded_and_expanded_pastes_use_the_same_server_scope() {
 
 #[test]
 fn removal_recovers_each_clients_background_draft_without_changing_its_landing() {
-    let origin = Outlook::Remote("Studio".into());
+    let origin = Origin::Remote("Studio".into());
     let session = SessionReference::new(origin.clone(), SessionId::new());
     for writer in ["desktop", "terminal"] {
         let mut drafts = Drafts::default();

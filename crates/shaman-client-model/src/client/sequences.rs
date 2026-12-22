@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use shaman_protocol::{
-    CompactSessionRequest, MoveDestination, MoveOutcome, MoveSessionRequest, Outlook,
+    CompactSessionRequest, MoveDestination, MoveOutcome, MoveSessionRequest, Origin,
     SessionReference,
 };
 
@@ -83,7 +83,7 @@ impl ClientModel {
     /// a Prompt written there, and the Prompt on its way there let go of. The
     /// Prompts it follows in Sessions there are kept, as leaving a Session for
     /// the Landing keeps them, to settle when the reader is back.
-    pub(crate) fn turn_outlook(&mut self, outlook: Outlook) -> Applied {
+    pub(crate) fn turn_outlook(&mut self, outlook: Origin) -> Applied {
         self.selections.remember_landing_for(&self.outlook);
         self.turn_to(outlook);
         let (_, released) = self.leave_session();
@@ -121,7 +121,7 @@ impl ClientModel {
     /// go of.
     pub(crate) fn leave_remote(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         message: &str,
     ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
         let released = self

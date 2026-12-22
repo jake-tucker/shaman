@@ -4,7 +4,7 @@ use shaman_protocol::{
     EffectiveSettings, ModelAdvisory, ModelAdvisorySeverity, ModelAvailability, ModelCatalog,
     ModelDescriptor, ModelDetails, ModelId, ModelOptionChoice, ModelOptionChoiceId,
     ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionValue,
-    ModelPrice, ModelPriceCategory, ModelPriceTier, ModelPrices, Outlook, ProviderCatalogStatus,
+    ModelPrice, ModelPriceCategory, ModelPriceTier, ModelPrices, Origin, ProviderCatalogStatus,
     ProviderId, ProviderModelCatalog, ProviderUnavailability, SessionApprovalPosture,
     SessionReference, SessionStatus, SessionTimestamp, Turn, TurnId, TurnStatus,
     UpdateApprovalPostureRequest, Workspace,
@@ -266,7 +266,7 @@ fn plain_words_read_every_provider_posture_from_schema_descriptors() {
 #[test]
 fn picker_stages_edits_until_use_and_discards_on_close() {
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, sample_catalog());
+    picker.adopt_catalog(Origin::Local, sample_catalog());
     let current = claude_sonnet().default_agent_selection();
     let settings = EffectiveSettings::default();
     let session_posture = SessionApprovalPosture {
@@ -332,7 +332,7 @@ fn picker_stages_edits_until_use_and_discards_on_close() {
 #[test]
 fn unavailable_provider_models_cannot_be_selected_and_retry_row_is_present() {
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, sample_catalog());
+    picker.adopt_catalog(Origin::Local, sample_catalog());
     let _req = picker.open(None, None, None, false);
 
     // Codex is unavailable: its models are marked unavailable and refuse pointer select.
@@ -354,7 +354,7 @@ fn unavailable_provider_models_cannot_be_selected_and_retry_row_is_present() {
 #[test]
 fn unknown_posture_lists_known_values_with_none_ticked_over_update_notice() {
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, sample_catalog());
+    picker.adopt_catalog(Origin::Local, sample_catalog());
     let current = claude_sonnet().default_agent_selection();
     let settings = EffectiveSettings::default();
     let unknown_posture = SessionApprovalPosture {
@@ -401,14 +401,14 @@ fn unknown_posture_lists_known_values_with_none_ticked_over_update_notice() {
 #[test]
 fn routing_tier_default_names_none_and_non_default_reads_in_summary() {
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, sample_catalog());
+    picker.adopt_catalog(Origin::Local, sample_catalog());
     let auto = AgentSelection {
         provider: ProviderId::new("copilot"),
         model: ModelId::new("auto"),
         options: Vec::new(),
     };
     let readings: Vec<_> = picker
-        .selection_readings_on(&Outlook::Local, &auto, true)
+        .selection_readings_on(&Origin::Local, &auto, true)
         .into_iter()
         .map(|r| r.text)
         .collect();
@@ -423,7 +423,7 @@ fn routing_tier_default_names_none_and_non_default_reads_in_summary() {
         Some("hydrafusion")
     );
     let readings: Vec<_> = picker
-        .selection_readings_on(&Outlook::Local, &chosen, true)
+        .selection_readings_on(&Origin::Local, &chosen, true)
         .into_iter()
         .map(|r| r.text)
         .collect();
@@ -435,7 +435,7 @@ fn composer_reading_tracks_next_turn_and_posture_application_states() {
     let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
     model
         .model_picker_mut()
-        .adopt_catalog(Outlook::Local, sample_catalog());
+        .adopt_catalog(Origin::Local, sample_catalog());
 
     let sonnet = claude_sonnet().default_agent_selection();
     let opus = claude_opus().default_agent_selection();
@@ -470,7 +470,7 @@ fn composer_reading_tracks_next_turn_and_posture_application_states() {
         started_at: Some(SessionTimestamp(1_000)),
         settled_at: None,
     });
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
 
     let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
         reference,
@@ -558,7 +558,7 @@ fn step_posture_walks_every_row_both_directions_from_follow_setting_without_trap
 
     // Forward (+1) from FollowSetting: FollowSetting -> Default -> AcceptEdits -> DontAsk -> BypassPermissions -> Auto -> FollowSetting.
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, sample_catalog());
+    picker.adopt_catalog(Origin::Local, sample_catalog());
     let current = claude_sonnet().default_agent_selection();
     let session_posture = SessionApprovalPosture {
         value: ApprovalPosture::Claude {
@@ -643,7 +643,7 @@ fn step_posture_walks_every_row_both_directions_from_follow_setting_without_trap
         }
     }
     let mut codex_picker = ModelPicker::default();
-    codex_picker.adopt_catalog(Outlook::Local, codex_catalog);
+    codex_picker.adopt_catalog(Origin::Local, codex_catalog);
     let codex_sel = AgentSelection {
         provider: ProviderId::new("codex"),
         model: ModelId::new("gpt-5.4"),
@@ -709,7 +709,7 @@ fn stale_provider_keeps_cached_models_selectable_and_focus_skips_unavailable_def
     claude.status = ProviderCatalogStatus::Stale {
         message: "refresh timed out".to_owned(),
     };
-    picker.adopt_catalog(Outlook::Local, catalog);
+    picker.adopt_catalog(Origin::Local, catalog);
     let _ = picker.open(None, None, None, false);
 
     let rows = picker.rows(None);
@@ -748,7 +748,7 @@ fn stale_provider_keeps_cached_models_selectable_and_focus_skips_unavailable_def
         }
     }
     let mut picker2 = ModelPicker::default();
-    picker2.adopt_catalog(Outlook::Local, catalog2);
+    picker2.adopt_catalog(Origin::Local, catalog2);
     let _ = picker2.open(None, None, None, false);
     assert_eq!(
         picker2.focused_model().map(|m| m.provider.as_str()),
@@ -760,7 +760,7 @@ fn stale_provider_keeps_cached_models_selectable_and_focus_skips_unavailable_def
 
 #[test]
 fn remote_pinned_session_reads_setting_posture_from_catalog() {
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let mut catalog = sample_catalog();
     for p in &mut catalog.providers {
         if p.provider == ProviderId::new("claude") {
@@ -954,7 +954,7 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
     model
         .model_picker_mut()
-        .adopt_catalog(Outlook::Local, catalog.clone());
+        .adopt_catalog(Origin::Local, catalog.clone());
     let claude_sel = claude_sonnet().default_agent_selection();
     let _ = fixtures::act(
         &mut model,
@@ -1054,7 +1054,7 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
 
     // 2. Codex: picking OnRequest (Setting's own policy) pins OnRequest + WorkspaceWrite.
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, catalog.clone());
+    picker.adopt_catalog(Origin::Local, catalog.clone());
     let codex_sel = codex_model().default_agent_selection();
     let _ = picker.open_landing(Some(&codex_sel), None);
     let codex_default = ApprovalPosture::Codex {
@@ -1120,7 +1120,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
     };
 
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, catalog.clone());
+    picker.adopt_catalog(Origin::Local, catalog.clone());
     // Open on Claude with AcceptEdits already pinned on the Landing.
     let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits.clone()));
     let claude_sec = picker.posture_section(&settings).unwrap();
@@ -1239,7 +1239,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     let claude_sel = claude_sonnet().default_agent_selection();
     model
         .model_picker_mut()
-        .adopt_catalog(Outlook::Local, catalog);
+        .adopt_catalog(Origin::Local, catalog);
     let _ = fixtures::act(
         &mut model,
         ReaderAct::ChooseAgentSelection(claude_sel.clone()),
@@ -1337,17 +1337,17 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
             moment: fixtures::moment(),
         },
     );
-    assert_eq!(model.outlook(), &Outlook::Remote("lab".to_owned()));
+    assert_eq!(model.outlook(), &Origin::Remote("lab".to_owned()));
     assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
 
     // Turning back to Local restores Local's AcceptEdits!
-    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
     assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
 
     // Turning back to lab restores lab's BypassPermissions!
     let _ = fixtures::act(
         &mut model,
-        ReaderAct::TurnOutlook(Outlook::Remote("lab".to_owned())),
+        ReaderAct::TurnOutlook(Origin::Remote("lab".to_owned())),
     );
     assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
 
@@ -1360,7 +1360,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     };
     assert_eq!(request.approval_posture, Some(bypass.clone()));
     // lab stops answering mid-creation, then recovers -> auto-retry resends the exact same posture!
-    let lab = Outlook::Remote("lab".to_owned());
+    let lab = Origin::Remote("lab".to_owned());
     let _ = fixtures::apply(
         &mut model,
         ClientEvent::Catalog {
@@ -1391,7 +1391,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
 
     // Back to Local: Worktree preparation carries approval_posture into CreateSessionRequest,
     // NOT spent until SessionCreated!
-    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
     assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
     let intent = fixtures::intent();
     model.landing_mut().set_new_worktree(Some(intent.clone()));
@@ -1596,7 +1596,7 @@ fn landing_unmaterializable_other_provider_model_cannot_commit_or_wipe_posture()
         permission_mode: ClaudePermissionMode::AcceptEdits,
     };
     let mut picker = ModelPicker::default();
-    picker.adopt_catalog(Outlook::Local, catalog);
+    picker.adopt_catalog(Origin::Local, catalog);
     let _ = picker.open_landing(Some(&claude_sel), Some(claude_override));
 
     // Focus the unmaterializable Codex model and even stage a Codex posture override.
@@ -1636,7 +1636,7 @@ fn adopt_catalog_while_picker_is_open_focuses_and_stages_model() {
         None,
         None,
     );
-    picker.adopt_catalog(Outlook::Local, catalog);
+    picker.adopt_catalog(Origin::Local, catalog);
     assert_eq!(
         picker.focused_model().map(|m| &m.id),
         Some(&ModelId::new("claude-sonnet-4-6"))
@@ -1798,7 +1798,7 @@ fn an_acp_providers_posture_is_one_group_of_its_three_values() {
     use shaman_protocol::AcpPermissions;
     let mut picker = ModelPicker::default();
     picker.adopt_catalog(
-        Outlook::Local,
+        Origin::Local,
         ModelCatalog {
             providers: vec![acp_catalog(Some(acp_posture(AcpPermissions::DontAsk)))],
         },
@@ -1913,7 +1913,7 @@ fn an_acp_providers_mode_leads_the_options_the_picker_lists() {
 
     let mut picker = ModelPicker::default();
     picker.adopt_catalog(
-        Outlook::Local,
+        Origin::Local,
         ModelCatalog {
             providers: vec![ProviderModelCatalog {
                 provider: ProviderId::new("claude"),
@@ -1938,7 +1938,7 @@ fn an_acp_providers_mode_leads_the_options_the_picker_lists() {
 
 #[test]
 fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let mut picker = ModelPicker::default();
 
     let local_model = claude_sonnet();
@@ -1948,7 +1948,7 @@ fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
     remote_only.is_default = true;
 
     picker.adopt_catalog(
-        Outlook::Local,
+        Origin::Local,
         ModelCatalog {
             providers: vec![ProviderModelCatalog {
                 provider: ProviderId::new("claude"),
@@ -1981,8 +1981,8 @@ fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
 
     let req = picker.open_setting(None);
     assert_eq!(picker.purpose(), ModelPickerPurpose::Setting);
-    assert_eq!(req.outlook(), &Outlook::Local);
-    assert_eq!(picker.active_outlook(), &Outlook::Local);
+    assert_eq!(req.outlook(), &Origin::Local);
+    assert_eq!(picker.active_outlook(), &Origin::Local);
     assert_eq!(
         picker.focused_model().map(|m| &m.id),
         Some(&local_model.id),
@@ -2030,9 +2030,9 @@ fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
         "refreshed Local model is selectable"
     );
 
-    // Retry also targets Outlook::Local.
+    // Retry also targets Origin::Local.
     let retry_req = picker.begin_retry();
-    assert_eq!(retry_req.outlook(), &Outlook::Local);
+    assert_eq!(retry_req.outlook(), &Origin::Local);
 
     // Closing restores the picker's active_outlook to the untouched Remote Outlook.
     picker.close();
@@ -2069,7 +2069,7 @@ fn setting_mode_strips_user_only_options_keeps_only_non_default_overrides_and_hi
 
     let mut picker = ModelPicker::default();
     picker.adopt_catalog(
-        Outlook::Local,
+        Origin::Local,
         ModelCatalog {
             providers: vec![ProviderModelCatalog {
                 provider: ProviderId::new("claude"),
@@ -2215,7 +2215,7 @@ fn setting_mode_rows_mark_setting_pin_and_selection_readings_resolve_against_loc
 
     let mut picker = ModelPicker::default();
     picker.adopt_catalog(
-        Outlook::Local,
+        Origin::Local,
         ModelCatalog {
             providers: vec![ProviderModelCatalog {
                 provider: ProviderId::new("claude"),
@@ -2229,9 +2229,9 @@ fn setting_mode_rows_mark_setting_pin_and_selection_readings_resolve_against_loc
         },
     );
     // Turn active Outlook to a Remote whose catalog is empty.
-    picker.adopt_outlook(Outlook::Remote("studio".to_owned()));
+    picker.adopt_outlook(Origin::Remote("studio".to_owned()));
 
-    // Setting selection readings always read Outlook::Local, ignore RoutingTier default,
+    // Setting selection readings always read Origin::Local, ignore RoutingTier default,
     // and include only non-default non-user-only overrides.
     let pinned_no_overrides = AgentSelection {
         provider: model.provider.clone(),
@@ -2305,7 +2305,7 @@ fn model_mentions_keep_provider_identity_and_highlight_as_machines_answer() {
     catalog.providers[2].models.push(gpt);
     fixtures::catalog(
         &mut client,
-        &Outlook::Remote("desk".into()),
+        &Origin::Remote("desk".into()),
         ManagedEvent::ModelCatalog(catalog.clone()),
     );
     let rows = client.model_mentions("copilot/gpt54", None);
@@ -2365,7 +2365,7 @@ fn model_mention_labels_follow_catalog_names_without_options_or_a_machine() {
     let mut catalog = fresh_all_providers_catalog(None, None, None);
     fixtures::catalog(
         &mut client,
-        &Outlook::Remote("desk".into()),
+        &Origin::Remote("desk".into()),
         ManagedEvent::ModelCatalog(catalog.clone()),
     );
     assert_eq!(

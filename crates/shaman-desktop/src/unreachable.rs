@@ -62,7 +62,7 @@ pub(crate) fn stilled_dot(diameter: f32, kit: &Kit) -> El {
 
 /// Shared data extracted once for both [`composer_banner`] and [`dialog_banner`].
 struct BannerReading {
-    origin: shaman_protocol::Outlook,
+    origin: shaman_protocol::Origin,
     summary: String,
     detail: Option<String>,
     action: RecoveryAction,
@@ -81,7 +81,7 @@ fn banner_reading(window: &Window) -> Option<BannerReading> {
 /// an Everywhere listing).
 fn banner_reading_for_origin(
     window: &Window,
-    origin: &shaman_protocol::Outlook,
+    origin: &shaman_protocol::Origin,
 ) -> Option<BannerReading> {
     let phase = window.model.connection().interruption_phase(origin);
     if phase == InterruptionPhase::RefreshingSession {
@@ -225,7 +225,7 @@ pub(crate) fn dialog_banner(window: &Window, dialog_prefix: &str, kit: &Kit) -> 
 /// Inline unreachable notice drawn inside an open modal dialog targeting `origin` when `origin` stops answering.
 pub(crate) fn dialog_banner_for_origin(
     window: &Window,
-    origin: &shaman_protocol::Outlook,
+    origin: &shaman_protocol::Origin,
     dialog_prefix: &str,
     kit: &Kit,
 ) -> Option<El> {
@@ -291,7 +291,7 @@ pub(crate) fn dialog_banner_for_origin(
 /// `"Trying…"` (disabled) while an explicit retry is in flight, or `"Try again"`.
 fn action_button(
     key: impl Into<String>,
-    origin: shaman_protocol::Outlook,
+    origin: shaman_protocol::Origin,
     action: RecoveryAction,
     retrying: bool,
     kit: &Kit,
@@ -311,7 +311,7 @@ fn action_button(
 }
 
 impl Window {
-    pub(crate) fn recover_origin(&mut self, tx: &mut Tx, origin: &shaman_protocol::Outlook) {
+    pub(crate) fn recover_origin(&mut self, tx: &mut Tx, origin: &shaman_protocol::Origin) {
         self.sidebar.unreachable_menu = None;
         match self.interruption_action(origin) {
             RecoveryAction::Relay { address, remedy } => {
@@ -360,7 +360,7 @@ impl Window {
 
     /// Refuses an act on a Session or Workspace of `origin` when `origin` is an Unreachable Remote, or one that does not
     /// let this side operate Sessions, saying why on the composer line.
-    pub(crate) fn refuse_act_on(&mut self, origin: &shaman_protocol::Outlook) -> bool {
+    pub(crate) fn refuse_act_on(&mut self, origin: &shaman_protocol::Origin) -> bool {
         self.refuse_origin_if_unreachable(origin) || self.model.refuse_act_on(origin)
     }
 
@@ -368,7 +368,7 @@ impl Window {
     /// and saying why on the composer line.
     pub(crate) fn refuse_origin_if_unreachable(
         &mut self,
-        origin: &shaman_protocol::Outlook,
+        origin: &shaman_protocol::Origin,
     ) -> bool {
         if !crate::sessions::is_origin_unreachable(self, origin) {
             return false;

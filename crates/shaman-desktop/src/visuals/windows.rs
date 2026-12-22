@@ -2457,7 +2457,7 @@ fn check_eq(label: &str, actual: &str, expected: &str) -> Result<(), String> {
 #[cfg(debug_assertions)]
 pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), String> {
     use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
-    use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
+    use shaman_protocol::{Origin, SessionId, SessionReference, VisualId};
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
@@ -2714,7 +2714,7 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         .ok_or_else(|| "parse visual id".to_owned())?;
     let request = VisualMountRequest {
         key: VisualKey {
-            session: SessionReference::new(Outlook::Local, SessionId::new()),
+            session: SessionReference::new(Origin::Local, SessionId::new()),
             visual_id,
         },
         title: "Native Windows chart".to_owned(),
@@ -3713,7 +3713,7 @@ fn capture_live_png_sync(
 pub(crate) fn verify_webview2_live_capture_on_ui_thread()
 -> Result<crate::LiveCaptureVerification, String> {
     use shaman_client_model::visuals::VisualDocumentBundle;
-    use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
+    use shaman_protocol::{Origin, SessionId, SessionReference, VisualId};
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject};
     use windows::Win32::UI::HiDpi::{
@@ -3969,7 +3969,7 @@ pub(crate) fn verify_webview2_live_capture_on_ui_thread()
     let visual_id = VisualId::parse("vis_fedcba9876543210fedcba9876543210")
         .ok_or_else(|| "parse capture visual id".to_owned())?;
     let request_key = VisualKey {
-        session: SessionReference::new(Outlook::Local, SessionId::new()),
+        session: SessionReference::new(Origin::Local, SessionId::new()),
         visual_id,
     };
 
@@ -4145,7 +4145,7 @@ mod tests {
     #[test]
     fn unavailable_windows_visual_host_fails_closed() {
         use shaman_client_model::visuals::VisualDocumentBundle;
-        use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
+        use shaman_protocol::{Origin, SessionId, SessionReference, VisualId};
 
         use crate::theme::{self, Form, Theme};
         use crate::visuals::VisualKey;
@@ -4164,7 +4164,7 @@ mod tests {
 
         let req = VisualMountRequest {
             key: VisualKey {
-                session: SessionReference::new(Outlook::Local, SessionId::new()),
+                session: SessionReference::new(Origin::Local, SessionId::new()),
                 visual_id: VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap(),
             },
             title: "Unavailable chart".to_owned(),

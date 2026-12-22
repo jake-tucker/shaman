@@ -56,7 +56,7 @@ impl MovesInFlight {
         }
     }
 
-    pub(crate) fn forget_origin(&mut self, origin: &shaman_protocol::Outlook) {
+    pub(crate) fn forget_origin(&mut self, origin: &shaman_protocol::Origin) {
         self.0.retain(|session| session.origin != *origin);
     }
 }

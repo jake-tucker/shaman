@@ -8,7 +8,7 @@ use shaman_client_runtime::{Event, RuntimeEvent};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AttachmentBinding, AttachmentDescriptor, AttachmentId,
     AttachmentKind, GroupPosture, Message, MessageId, MessagePicture, MessageRole, MessageStatus,
-    Outlook, PictureNaming, PictureNotKept, PictureOutcome, SessionChange, SessionRevision,
+    Origin, PictureNaming, PictureNotKept, PictureOutcome, SessionChange, SessionRevision,
     SessionSnapshot, SessionUpdate, TextSpan, TranscriptItem, Turn, TurnId, TurnStatus,
 };
 
@@ -768,7 +768,7 @@ fn lru_eviction_in_picture_store_drops_least_recently_shown_and_releases_decoded
         window.pictures.seed_ready(id_a.clone(), a.clone());
         window.pictures.seed_ready(id_b.clone(), b.clone());
         // Touch A so B is least recently shown.
-        let _ = window.pictures.ensure_fetched(Outlook::Local, id_a.clone());
+        let _ = window.pictures.ensure_fetched(Origin::Local, id_a.clone());
         window.pictures.seed_ready(id_c.clone(), c.clone());
     });
 
@@ -1930,8 +1930,8 @@ fn remote_rename_rekeys_open_picture_viewer_and_visible_rows() {
             },
         ],
     );
-    let studio = Outlook::Remote("studio".to_owned());
-    let workstation = Outlook::Remote("workstation".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let workstation = Origin::Remote("workstation".to_owned());
     let studio_ref = shaman_protocol::SessionReference::new(studio.clone(), snapshot.session.id);
 
     let mut rt = Opening::new().open().rt;

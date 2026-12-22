@@ -437,7 +437,7 @@ pub(crate) fn open(
         .expect("it works in a Worktree");
     super::reads_branch(
         window,
-        &shaman_protocol::Outlook::Local,
+        &shaman_protocol::Origin::Local,
         &association,
         BRANCH,
     );

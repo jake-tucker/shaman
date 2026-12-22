@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::protocol::{
-    InvitePreview, InviteText, Outlook, PairBackOffers, RedeemInviteRequest, Remote, RemoteHealth,
+    InvitePreview, InviteText, Origin, PairBackOffers, RedeemInviteRequest, Remote, RemoteHealth,
     RemoteStatus, UnreachableReason, Way,
 };
 
@@ -54,7 +54,7 @@ pub use shaman_client_model::discovery::ConnectRequest;
 pub(super) struct ConnectOverlay {
     pub(super) withdrawing: Option<uuid::Uuid>,
     pub(super) confirmation: Option<(uuid::Uuid, ConnectRequest)>,
-    recovery_target: Option<Outlook>,
+    recovery_target: Option<Origin>,
     state: ConnectOverlayState,
     known_names: Vec<String>,
     known_remotes: Vec<Remote>,
@@ -301,7 +301,7 @@ pub(super) enum ConnectInputMode {
 }
 
 impl ConnectOverlay {
-    pub(super) fn open_for(&mut self, machines: &mut FoundMachines, origin: Outlook) {
+    pub(super) fn open_for(&mut self, machines: &mut FoundMachines, origin: Origin) {
         self.open(machines);
         self.recovery_target = Some(origin);
     }
@@ -441,7 +441,7 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn load_remotes(&mut self, remotes: Vec<Remote>, outlook: &Outlook) {
+    pub(super) fn load_remotes(&mut self, remotes: Vec<Remote>, outlook: &Origin) {
         self.known_names = remotes.iter().map(|remote| remote.name.clone()).collect();
         // Opening `/connect` is strictly passive (ADR-0124, #1176): display
         // locally remembered standing without initiating network probes.
@@ -1655,19 +1655,19 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn selected_outlook(&self) -> Option<Outlook> {
+    pub(super) fn selected_outlook(&self) -> Option<Origin> {
         let ConnectOverlayState::RemotePicker { selected, .. } = self.state else {
             return None;
         };
         if selected == 0 {
-            return Some(Outlook::Local);
+            return Some(Origin::Local);
         }
         let remote = self.known_remotes.get(selected - 1)?;
         matches!(
             self.remote_statuses.get(&remote.name),
             Some(RemoteProbeStatus::Available)
         )
-        .then(|| Outlook::Remote(remote.name.clone()))
+        .then(|| Origin::Remote(remote.name.clone()))
     }
 }
 

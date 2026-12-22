@@ -434,7 +434,7 @@ pub(crate) struct Recovery {
     pending: Vec<RelayLoginLapse>,
     claiming: Vec<RelayLoginLapse>,
     logged_in: std::collections::HashSet<String>,
-    pub(crate) retries: Vec<(shaman_protocol::Outlook, String)>,
+    pub(crate) retries: Vec<(shaman_protocol::Origin, String)>,
 }
 
 pub fn lapse_lasts(relays: &[Relay], address: &str, lapse: Uuid) -> bool {
@@ -517,7 +517,7 @@ impl ClientModel {
 
     pub fn recovery_action(
         &self,
-        origin: &shaman_protocol::Outlook,
+        origin: &shaman_protocol::Origin,
         checked: Option<shaman_protocol::RemoteStatus>,
         wrong_pin: bool,
         reason: Option<&shaman_protocol::UnreachableReason>,
@@ -587,7 +587,7 @@ impl ClientModel {
 
     pub fn recovery_reason(
         &self,
-        origin: &shaman_protocol::Outlook,
+        origin: &shaman_protocol::Origin,
     ) -> Option<&shaman_protocol::UnreachableReason> {
         let reason = self.connection().unreachable_reason(origin)?;
         if origin
@@ -707,7 +707,7 @@ impl ClientModel {
         claimed
     }
 
-    pub fn take_login_retries(&mut self) -> Vec<shaman_protocol::Outlook> {
+    pub fn take_login_retries(&mut self) -> Vec<shaman_protocol::Origin> {
         std::mem::take(&mut self.login_recovery.retries)
             .into_iter()
             .filter_map(|(origin, address)| {
@@ -1279,10 +1279,10 @@ mod tests {
     #[test]
     fn an_eligible_login_beats_an_identity_mismatch_but_never_authenticated_removal_or_incompatibility()
      {
-        use shaman_protocol::{Outlook, RemoteStatus, UnreachableReason};
+        use shaman_protocol::{Origin, RemoteStatus, UnreachableReason};
         let (list, _) = example();
         let mut client = crate::fixtures::model();
-        let origin = Outlook::Remote("studio".into());
+        let origin = Origin::Remote("studio".into());
         let reason = UnreachableReason::RelayLoginNeeded {
             relay: list.relays[0].address.clone(),
         };

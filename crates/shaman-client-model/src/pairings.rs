@@ -10,7 +10,7 @@
 //! Client knows of its own Pairings and answers each with a [`Reach`].
 
 use shaman_protocol::{
-    Activity, Outlook, Remote, RemoteStatus, SubagentInterventions, SubagentTreeEntry,
+    Activity, Origin, Remote, RemoteStatus, SubagentInterventions, SubagentTreeEntry,
 };
 
 /// How a Server names the Server a Session lives on: the heading Origin, as
@@ -19,14 +19,14 @@ use shaman_protocol::{
 /// neither, for a Session of its own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Named<'a> {
-    pub heading: &'a Outlook,
+    pub heading: &'a Origin,
     pub origin: Option<&'a str>,
     pub origin_fingerprint: Option<&'a str>,
 }
 
 impl<'a> Named<'a> {
     /// A Session of `heading`'s own.
-    pub const fn own(heading: &'a Outlook) -> Self {
+    pub const fn own(heading: &'a Origin) -> Self {
         Self {
             heading,
             origin: None,
@@ -35,7 +35,7 @@ impl<'a> Named<'a> {
     }
 
     /// The Session the tree headed on `heading` holds as `entry`.
-    pub fn entry(heading: &'a Outlook, entry: &'a SubagentTreeEntry) -> Self {
+    pub fn entry(heading: &'a Origin, entry: &'a SubagentTreeEntry) -> Self {
         Self {
             heading,
             origin: entry.origin.as_deref(),
@@ -44,7 +44,7 @@ impl<'a> Named<'a> {
     }
 
     /// The Subagent whose Interventions `heading` says `interventions` of.
-    pub fn interventions(heading: &'a Outlook, interventions: &'a SubagentInterventions) -> Self {
+    pub fn interventions(heading: &'a Origin, interventions: &'a SubagentInterventions) -> Self {
         Self {
             heading,
             origin: interventions.origin.as_deref(),
@@ -54,7 +54,7 @@ impl<'a> Named<'a> {
 
     /// The Subagent a row of a Transcript held on `heading` spawned, where
     /// `activity` is such a row.
-    pub fn spawned_by(heading: &'a Outlook, activity: &'a Activity) -> Option<Self> {
+    pub fn spawned_by(heading: &'a Origin, activity: &'a Activity) -> Option<Self> {
         match activity {
             Activity::Subagent {
                 origin,
@@ -75,7 +75,7 @@ impl<'a> Named<'a> {
 pub enum Reach {
     /// On the Origin this Client knows that Server by, where it may be
     /// opened, and stopped while it works and its Origin answers.
-    Paired(Outlook),
+    Paired(Origin),
     /// On a Server this Client holds no Pairing with, by the name the
     /// Server naming it gives it: it cannot be opened or stopped here.
     NotPaired { origin: String },
@@ -83,7 +83,7 @@ pub enum Reach {
 
 impl Reach {
     /// The Origin the Session opens on, where this Client reaches it.
-    pub const fn origin(&self) -> Option<&Outlook> {
+    pub const fn origin(&self) -> Option<&Origin> {
         match self {
             Self::Paired(origin) => Some(origin),
             Self::NotPaired { .. } => None,
@@ -94,8 +94,8 @@ impl Reach {
     /// holds a Pairing with it.
     pub fn paired_remote(&self) -> Option<&str> {
         match self {
-            Self::Paired(Outlook::Remote(ours)) => Some(ours),
-            Self::Paired(Outlook::Local) | Self::NotPaired { .. } => None,
+            Self::Paired(Origin::Remote(ours)) => Some(ours),
+            Self::Paired(Origin::Local) | Self::NotPaired { .. } => None,
         }
     }
 
@@ -174,17 +174,17 @@ impl Pairings {
         };
         let reached = match origin_fingerprint {
             Some(fingerprint) if self.own_fingerprint.as_deref() == Some(fingerprint) => {
-                Some(Outlook::Local)
+                Some(Origin::Local)
             }
             Some(fingerprint) => self
                 .remotes
                 .iter()
                 .find(|remote| remote.fingerprint == fingerprint)
-                .map(|remote| Outlook::Remote(remote.name.clone())),
-            None => (*heading == Outlook::Local)
+                .map(|remote| Origin::Remote(remote.name.clone())),
+            None => (*heading == Origin::Local)
                 .then(|| self.remotes.iter().find(|remote| remote.name == origin))
                 .flatten()
-                .map(|remote| Outlook::Remote(remote.name.clone())),
+                .map(|remote| Origin::Remote(remote.name.clone())),
         };
         reached.map_or_else(
             || Reach::NotPaired {
@@ -211,12 +211,12 @@ mod tests {
         )
     }
 
-    fn studio() -> Outlook {
-        Outlook::Remote("studio".to_owned())
+    fn studio() -> Origin {
+        Origin::Remote("studio".to_owned())
     }
 
     fn named<'a>(
-        heading: &'a Outlook,
+        heading: &'a Origin,
         origin: Option<&'a str>,
         origin_fingerprint: Option<&'a str>,
     ) -> Named<'a> {
@@ -234,8 +234,8 @@ mod tests {
             Reach::Paired(studio())
         );
         assert_eq!(
-            pairings().reach(Named::own(&Outlook::Local)),
-            Reach::Paired(Outlook::Local)
+            pairings().reach(Named::own(&Origin::Local)),
+            Reach::Paired(Origin::Local)
         );
     }
 
@@ -246,11 +246,11 @@ mod tests {
         // it as `desk`.
         assert_eq!(
             pairings.reach(named(&studio(), Some("workshop"), Some("desk-fp"))),
-            Reach::Paired(Outlook::Remote("desk".to_owned()))
+            Reach::Paired(Origin::Remote("desk".to_owned()))
         );
         assert_eq!(
             pairings.reach(named(&studio(), Some("laptop"), Some("own-fp"))),
-            Reach::Paired(Outlook::Local)
+            Reach::Paired(Origin::Local)
         );
         // A Remote one side is too old to speak with is reached by none.
         assert_eq!(
@@ -268,7 +268,7 @@ mod tests {
             pairings.reach(named(&studio(), Some("vault"), Some("vault-fp"))),
             pairings.reach(named(&studio(), Some("vault"), Some("old-fp"))),
             pairings.reach(named(&studio(), Some("vault"), None)),
-            pairings.reach(named(&Outlook::Local, Some("vault"), None)),
+            pairings.reach(named(&Origin::Local, Some("vault"), None)),
         ] {
             assert_eq!(
                 reach,
@@ -285,8 +285,8 @@ mod tests {
     fn a_name_without_a_key_is_trusted_only_from_this_machines_own_server() {
         let pairings = pairings();
         assert_eq!(
-            pairings.reach(named(&Outlook::Local, Some("desk"), None)),
-            Reach::Paired(Outlook::Remote("desk".to_owned()))
+            pairings.reach(named(&Origin::Local, Some("desk"), None)),
+            Reach::Paired(Origin::Remote("desk".to_owned()))
         );
         assert_eq!(
             pairings.reach(named(&studio(), Some("desk"), None)),

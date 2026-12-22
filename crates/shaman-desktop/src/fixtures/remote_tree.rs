@@ -10,15 +10,15 @@
 use std::path::PathBuf;
 
 use shaman_protocol::{
-    ActivityStatus, Outlook, Session, SessionId, SessionReference, SessionSnapshot, SessionStatus,
+    ActivityStatus, Origin, Session, SessionId, SessionReference, SessionSnapshot, SessionStatus,
     SessionTimestamp, SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot,
 };
 
 use crate::fixtures;
 
 /// The Remote this machine is paired with, where `R` and `C` live.
-pub(crate) fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+pub(crate) fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 /// The key fingerprint `studio` is paired by.
@@ -69,7 +69,7 @@ pub(crate) struct Tree {
 
 impl Tree {
     pub(crate) fn p_ref(&self) -> SessionReference {
-        SessionReference::new(Outlook::Local, self.p.id)
+        SessionReference::new(Origin::Local, self.p.id)
     }
 
     pub(crate) fn r_ref(&self) -> SessionReference {
@@ -83,7 +83,7 @@ impl Tree {
 
     #[cfg(test)]
     pub(crate) fn l_ref(&self) -> SessionReference {
-        SessionReference::new(Outlook::Local, self.l)
+        SessionReference::new(Origin::Local, self.l)
     }
 
     /// The Activity of `P`'s delegation to `subagent`.

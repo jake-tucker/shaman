@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use shaman_protocol::{
-    ForgeErrorKind, Outlook, PullRequestChecksState, PullRequestRef, PullRequestSnapshot,
+    ForgeErrorKind, Origin, PullRequestChecksState, PullRequestRef, PullRequestSnapshot,
     PullRequestStatuses as ReadStatuses,
 };
 
@@ -23,7 +23,7 @@ const STATUSES_KEPT: usize = 512;
 pub struct PullRequestStatusesAsk {
     /// Which ask this is, the later the higher, which its answer carries back.
     pub id: u64,
-    pub origin: Outlook,
+    pub origin: Origin,
     pub pull_requests: Vec<PullRequestRef>,
 }
 
@@ -46,15 +46,15 @@ struct Held {
 pub struct PullRequestStatuses {
     asked: u64,
     asks: Vec<PullRequestStatusesAsk>,
-    pending: BTreeMap<u64, (Outlook, BTreeSet<PullRequestRef>)>,
-    held: HashMap<(Outlook, PullRequestRef), Held>,
+    pending: BTreeMap<u64, (Origin, BTreeSet<PullRequestRef>)>,
+    held: HashMap<(Origin, PullRequestRef), Held>,
 }
 
 impl PullRequestStatuses {
     /// Asks `origin`'s Server how each of `pull_requests` stands, unless it is already being asked of them all.
     pub fn read(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         pull_requests: impl IntoIterator<Item = PullRequestRef>,
     ) {
         let wanted = pull_requests
@@ -136,7 +136,7 @@ impl PullRequestStatuses {
     /// How `pull_request` stands as `origin`'s Server last read it, where it has.
     pub fn of(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         pull_request: &PullRequestRef,
     ) -> Option<&PullRequestSnapshot> {
         self.held
@@ -145,7 +145,7 @@ impl PullRequestStatuses {
     }
 
     /// Forgets what was read through a Server `kept` does not pick out, as one no longer paired.
-    pub fn keep_origins(&mut self, kept: impl Fn(&Outlook) -> bool) {
+    pub fn keep_origins(&mut self, kept: impl Fn(&Origin) -> bool) {
         self.held.retain(|(origin, _), _| kept(origin));
         self.pending.retain(|_, (origin, _)| kept(origin));
     }
@@ -219,7 +219,7 @@ mod tests {
     }
 
     fn checks(held: &PullRequestStatuses, number: u64) -> Option<PullRequestChecksState> {
-        held.of(&Outlook::Local, &pull_request(number))
+        held.of(&Origin::Local, &pull_request(number))
             .map(|snapshot| snapshot.checks_state)
     }
 
@@ -228,11 +228,11 @@ mod tests {
         let mut held = PullRequestStatuses::default();
         let mut shouted = pull_request(1);
         shouted.repository = "Acme/Widgets".to_owned();
-        held.read(&Outlook::Local, [pull_request(2), shouted, pull_request(1)]);
-        held.read(&Outlook::Local, [pull_request(1)]);
+        held.read(&Origin::Local, [pull_request(2), shouted, pull_request(1)]);
+        held.read(&Origin::Local, [pull_request(1)]);
         let [first] = held.take_asks().try_into().expect("one ask");
         assert_eq!(first.pull_requests, [pull_request(1), pull_request(2)]);
-        held.read(&Outlook::Local, [pull_request(1), pull_request(3)]);
+        held.read(&Origin::Local, [pull_request(1), pull_request(3)]);
         let [second] = held.take_asks().try_into().expect("another is asked of");
         held.take_answer(answer(
             second.id,
@@ -255,7 +255,7 @@ mod tests {
     fn what_was_read_stands_through_a_failure_and_goes_once_it_cannot_be_read() {
         let mut held = PullRequestStatuses::default();
         let read = |held: &mut PullRequestStatuses| {
-            held.read(&Outlook::Local, [pull_request(1)]);
+            held.read(&Origin::Local, [pull_request(1)]);
             held.take_asks().remove(0).id
         };
         let id = read(&mut held);
@@ -286,7 +286,7 @@ mod tests {
     fn one_that_could_not_be_read_just_then_is_shown_as_it_last_was() {
         let mut held = PullRequestStatuses::default();
         let reads = |held: &mut PullRequestStatuses, status| {
-            held.read(&Outlook::Local, [pull_request(1)]);
+            held.read(&Origin::Local, [pull_request(1)]);
             let id = held.take_asks().remove(0).id;
             held.take_answer(answer(id, vec![status]));
         };

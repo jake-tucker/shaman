@@ -11,7 +11,7 @@ use shaman_client_model::issues::{
     TextField, plain,
 };
 use shaman_client_model::status::StatusRole;
-use shaman_protocol::{IssueListSort, IssueListState, Outlook};
+use shaman_protocol::{IssueListSort, IssueListState, Origin};
 
 use super::{IssuesAct, does, parts, popovers};
 use crate::chords::list_step;
@@ -77,8 +77,8 @@ pub(crate) fn workspace_key(place: usize) -> String {
 pub(crate) fn origin_key(scope: &OriginScope) -> String {
     match scope {
         OriginScope::Everywhere => "issues-origin-everywhere".to_owned(),
-        OriginScope::One(Outlook::Local) => "issues-origin-local".to_owned(),
-        OriginScope::One(Outlook::Remote(name)) => format!("issues-origin-remote-{name}"),
+        OriginScope::One(Origin::Local) => "issues-origin-local".to_owned(),
+        OriginScope::One(Origin::Remote(name)) => format!("issues-origin-remote-{name}"),
     }
 }
 

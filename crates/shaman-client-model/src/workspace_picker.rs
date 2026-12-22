@@ -9,7 +9,7 @@ use std::{
 };
 
 use shaman_protocol::{
-    MAX_WORKSPACE_DESCRIPTION_CHARS, Outlook, RepositoryLocation, Workspace, WorkspaceDescription,
+    MAX_WORKSPACE_DESCRIPTION_CHARS, Origin, RepositoryLocation, Workspace, WorkspaceDescription,
     WorkspaceId, WorkspaceListing, WorkspacePaths, WorkspaceUnavailability, description_too_long,
     one_line_description,
 };
@@ -30,7 +30,7 @@ use crate::{
 #[derive(Clone, Debug)]
 struct RegistryListing {
     /// The Server the picker asks, which is the Outlook's.
-    outlook: Outlook,
+    outlook: Origin,
     /// The Workspace this client works in, which the picker offers whether
     /// or not its Server lists it, being where the reader's next Session
     /// will be.
@@ -42,7 +42,7 @@ struct RegistryListing {
     /// The newest listing heard from each Server, pushed or answering the
     /// picker, which the picker opens on at once and which each newer one
     /// replaces in place. A Server not yet heard from has none.
-    heard: HashMap<Outlook, WorkspaceListing>,
+    heard: HashMap<Origin, WorkspaceListing>,
     /// Whether the picker waits on a listing with none of its Server's to
     /// draw meanwhile.
     loading: bool,
@@ -52,7 +52,7 @@ struct RegistryListing {
 impl RegistryListing {
     fn new(current_workspace: Workspace) -> Self {
         Self {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             current_workspace,
             request_sequence: 0,
             pending_request: None,
@@ -91,7 +91,7 @@ impl RegistryListing {
         true
     }
 
-    fn hear(&mut self, outlook: Outlook, listing: WorkspaceListing) -> bool {
+    fn hear(&mut self, outlook: Origin, listing: WorkspaceListing) -> bool {
         let newer = self.heard.get(&outlook).is_none_or(|held| {
             held.revision.run != listing.revision.run
                 || listing.revision.is_no_older_than(&held.revision)
@@ -130,7 +130,7 @@ impl RegistryListing {
 
     fn copies_mut<'a>(
         &'a mut self,
-        outlook: &Outlook,
+        outlook: &Origin,
         workspace_id: &'a WorkspaceId,
     ) -> impl Iterator<Item = &'a mut Workspace> {
         let current = (outlook == &self.outlook).then_some(&mut self.current_workspace);
@@ -219,7 +219,7 @@ pub struct WorkspaceRow {
     /// The Workspace's own identity.
     pub workspace_id: WorkspaceId,
     /// The Origin this Workspace stands on.
-    pub origin: Outlook,
+    pub origin: Origin,
     /// The Workspace's Description, as the listing carries it — `None` for
     /// one with none.
     pub description: Option<String>,
@@ -232,7 +232,7 @@ pub struct WorkspaceRow {
 /// The Description a reader is writing for one Workspace.
 #[derive(Clone, Debug)]
 struct DescriptionEditor {
-    origin: Outlook,
+    origin: Origin,
     workspace_id: WorkspaceId,
     path: PathBuf,
     name: String,
@@ -244,7 +244,7 @@ struct DescriptionEditor {
 }
 
 impl DescriptionEditor {
-    fn is_for(&self, origin: &Outlook, workspace_id: &WorkspaceId) -> bool {
+    fn is_for(&self, origin: &Origin, workspace_id: &WorkspaceId) -> bool {
         &self.origin == origin && &self.workspace_id == workspace_id
     }
 
@@ -258,7 +258,7 @@ impl DescriptionEditor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DescriptionEditorView<'a> {
     /// The Server whose Workspace it describes.
-    pub origin: &'a Outlook,
+    pub origin: &'a Origin,
     pub name: &'a str,
     pub text: &'a str,
     /// How long the Description is as it will be kept, which is what the
@@ -271,7 +271,7 @@ pub struct DescriptionEditorView<'a> {
 /// A Description the reader saved, bound for its Workspace's own Origin.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DescriptionEdit {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub workspace_id: WorkspaceId,
     pub path: PathBuf,
     pub text: String,
@@ -373,7 +373,7 @@ impl WorkspacePicker {
         self.purpose.as_ref()
     }
 
-    pub fn outlook(&self) -> &Outlook {
+    pub fn outlook(&self) -> &Origin {
         &self.listing.outlook
     }
 
@@ -475,7 +475,7 @@ impl WorkspacePicker {
             .unwrap_or_default()
     }
 
-    pub fn adopt_outlook(&mut self, outlook: Outlook) {
+    pub fn adopt_outlook(&mut self, outlook: Origin) {
         self.paths = None;
         self.listing.outlook = outlook;
         self.close();
@@ -498,7 +498,7 @@ impl WorkspacePicker {
     }
 
     /// Drops cached Workspace listings held for a removed Remote.
-    pub fn forget_origin(&mut self, outlook: &Outlook) {
+    pub fn forget_origin(&mut self, outlook: &Origin) {
         self.listing.heard.remove(outlook);
     }
 
@@ -513,7 +513,7 @@ impl WorkspacePicker {
         self.keep_selection_offered();
     }
 
-    pub fn hear(&mut self, outlook: Outlook, listing: WorkspaceListing) {
+    pub fn hear(&mut self, outlook: Origin, listing: WorkspaceListing) {
         let is_current = outlook == self.listing.outlook;
         let paths = listing.workspace_paths.clone();
         if self.listing.hear(outlook, listing) {
@@ -532,7 +532,7 @@ impl WorkspacePicker {
 
     pub fn set_workspace_icon_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         workspace_id: &WorkspaceId,
         icon: Option<String>,
     ) {
@@ -543,7 +543,7 @@ impl WorkspacePicker {
 
     pub fn set_workspace_description_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         workspace_id: &WorkspaceId,
         description: Option<WorkspaceDescription>,
     ) {
@@ -653,7 +653,7 @@ impl WorkspacePicker {
             .map(|description| description.text)
     }
 
-    pub fn selected_target(&self) -> Option<(Outlook, WorkspaceId)> {
+    pub fn selected_target(&self) -> Option<(Origin, WorkspaceId)> {
         let workspace = self.selected_workspace()?;
         Some((self.listing.outlook.clone(), workspace.id))
     }
@@ -729,7 +729,7 @@ impl WorkspacePicker {
 
     /// Opens the Description editor over one Workspace the picker offers,
     /// seeded with the Description it carries.
-    pub fn open_description_editor(&mut self, origin: Outlook, workspace_id: WorkspaceId) -> bool {
+    pub fn open_description_editor(&mut self, origin: Origin, workspace_id: WorkspaceId) -> bool {
         if !self.open {
             return false;
         }
@@ -837,7 +837,7 @@ impl WorkspacePicker {
         Some(edit)
     }
 
-    pub fn description_saved(&mut self, origin: &Outlook, workspace_id: &WorkspaceId) {
+    pub fn description_saved(&mut self, origin: &Origin, workspace_id: &WorkspaceId) {
         if self
             .submitted_description
             .as_ref()
@@ -856,7 +856,7 @@ impl WorkspacePicker {
 
     pub fn description_save_failed(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         workspace_id: &WorkspaceId,
         error: String,
     ) -> bool {
@@ -891,7 +891,7 @@ impl WorkspacePicker {
     /// no Description from this side any longer, where nothing was written in
     /// it. What was written stays for the reader to copy, or to save once it
     /// may be, and one on its way is settled by its answer.
-    pub fn let_go_of_description_on(&mut self, origin: &Outlook) -> bool {
+    pub fn let_go_of_description_on(&mut self, origin: &Origin) -> bool {
         self.description_editor
             .take_if(|editor| &editor.origin == origin && !editor.saving && !editor.is_written_in())
             .is_some()
@@ -1042,7 +1042,7 @@ mod tests {
                 workspaces: vec![current.clone()],
             },
         );
-        assert!(picker.open_description_editor(Outlook::Local, current.id.clone()));
+        assert!(picker.open_description_editor(Origin::Local, current.id.clone()));
         picker.set_description_text("Core desktop\nworkspace");
         let edit = picker.save_description().expect("saves within limit");
         assert_eq!(edit.text, "Core desktop workspace");
@@ -1050,7 +1050,7 @@ mod tests {
 
         // Failure gives back the draft with the error.
         assert!(picker.description_save_failed(
-            &Outlook::Local,
+            &Origin::Local,
             &current.id,
             "disk full".to_owned()
         ));
@@ -1061,7 +1061,7 @@ mod tests {
 
         // Saving again and succeeding closes the editor.
         assert!(picker.save_description().is_some());
-        picker.description_saved(&Outlook::Local, &current.id);
+        picker.description_saved(&Origin::Local, &current.id);
         assert!(!picker.description_editor_is_open());
     }
 
@@ -1076,7 +1076,7 @@ mod tests {
         let current = Workspace::directory(PathBuf::from(r"C:\Users\jake\.shaman\sidekick"));
         let project = Workspace::directory(PathBuf::from(r"C:\Users\jake\work\shaman"));
         let mut picker = WorkspacePicker::new(current.clone());
-        picker.adopt_outlook(Outlook::Remote("winbox".to_owned()));
+        picker.adopt_outlook(Origin::Remote("winbox".to_owned()));
         let req = picker.open(DestinationPurpose::Landing);
         picker.load(
             &req,
@@ -1112,9 +1112,9 @@ mod tests {
     #[test]
     fn rename_origins_and_forget_origin_rekey_picker_state_atomically() {
         let mut picker = WorkspacePicker::new(Workspace::directory(root("work")));
-        let old = Outlook::Remote("studio".to_owned());
-        let renamed = Outlook::Remote("lab".to_owned());
-        let removed = Outlook::Remote("oldbox".to_owned());
+        let old = Origin::Remote("studio".to_owned());
+        let renamed = Origin::Remote("lab".to_owned());
+        let removed = Origin::Remote("oldbox".to_owned());
         picker.adopt_outlook(old.clone());
         let req = picker.open(DestinationPurpose::Landing);
         let ws = Workspace::directory(root("work"));

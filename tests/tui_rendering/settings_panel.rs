@@ -26,7 +26,7 @@ use shaman::{
         ChildDirectory, CodexSettings, DerivationErrand, DerivationSettings, DirectoryListing,
         DirectorySourceControl, EffectiveSettings, FoldPosture, ModelAvailability, ModelCatalog,
         ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
-        ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, Outlook,
+        ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, Origin,
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderSettings,
         ProviderUnavailability, ReasoningSummaryDetail, ReasoningVisibility, SessionContentWidth,
         SessionId, SessionSettings, SettingMutation, SettingScope, SettingsSnapshot, SidebarScope,
@@ -1318,7 +1318,7 @@ fn expect_listing(transition: ApplicationTransition) -> (DirectoryListingId, Pat
     };
     assert_eq!(
         outlook,
-        Outlook::Local,
+        Origin::Local,
         "the server whose settings are edited is the one browsed"
     );
     (listing_id, request.path)
@@ -1675,7 +1675,7 @@ fn remote_access_returns_to_studios_draft_and_edits_only_the_local_description()
     let snapshot =
         super::support::navigable_session_snapshot(SessionId::new(), workspace.path(), 1);
     app.handle_event(ApplicationEvent::OriginSessionAttached {
-        reference: SessionReference::new(Outlook::Remote("studio".into()), snapshot.session.id),
+        reference: SessionReference::new(Origin::Remote("studio".into()), snapshot.session.id),
         snapshot,
     })
     .unwrap();
@@ -6283,7 +6283,7 @@ fn a_diagnostic_names_its_config_document_from_the_readers_home() {
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             event: ManagedEvent::SessionCatalogReconciled(
                 shaman::protocol::SessionCatalogSnapshot {
                     workspace_paths: shaman::protocol::WorkspacePaths {

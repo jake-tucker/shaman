@@ -2,7 +2,7 @@
 //! Saved Views this machine's Server keeps, which every Client and Peer of it
 //! reads — and the sheet they are applied, kept, renamed and removed in.
 
-use shaman_protocol::{IssueSavedView, IssueSavedViewInput, Outlook};
+use shaman_protocol::{IssueSavedView, IssueSavedViewInput, Origin};
 
 use super::{
     InboxFilter, IssueFailure, IssuesBrowser, IssuesRequest, IssuesResponse, IssuesSheet, Pending,
@@ -147,7 +147,7 @@ impl IssuesBrowser {
     }
 
     pub(super) fn read_views(&mut self) {
-        let id = self.ask(&Outlook::Local, Pending::Views, IssuesRequest::SavedViews);
+        let id = self.ask(&Origin::Local, Pending::Views, IssuesRequest::SavedViews);
         self.views.reading = Some(id);
     }
 
@@ -385,7 +385,7 @@ impl IssuesBrowser {
         if self.views.changing.is_some() {
             return Err(VIEWS_BUSY);
         }
-        let id = self.ask(&Outlook::Local, Pending::View, request);
+        let id = self.ask(&Origin::Local, Pending::View, request);
         self.views.changing = Some((id, change));
         Ok(())
     }

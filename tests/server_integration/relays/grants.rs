@@ -9,7 +9,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use shaman::protocol::{
-    AUTHOR_HEADER, Author, FOR_AGENT_HEADER, IssueInviteRequest, Outlook, Peer, PeerCapability,
+    AUTHOR_HEADER, Author, FOR_AGENT_HEADER, IssueInviteRequest, Origin, Peer, PeerCapability,
     PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling, RemoteStatus, SessionError,
     SessionErrorCode, SessionId, StatedGrant, UpdatePeerRequest,
 };
@@ -830,7 +830,7 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
     let mut catalog = servers
         .laptop
         .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()))
+        .outlook(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     next_catalog_event(&mut catalog).await;
 
@@ -1182,7 +1182,7 @@ async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_
     let mut catalog = servers
         .laptop
         .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()))
+        .outlook(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,

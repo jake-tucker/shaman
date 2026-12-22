@@ -2,7 +2,7 @@
 use super::PREFIX;
 use crate::{client::ClientModel, matching::fuzzy_score, model_picker::ModelKey};
 use shaman_protocol::{
-    ModelAvailability, ModelId, Outlook, ProviderCatalogStatus, ProviderId, RemoteStatus,
+    ModelAvailability, ModelId, Origin, ProviderCatalogStatus, ProviderId, RemoteStatus,
 };
 use std::collections::HashMap;
 
@@ -85,7 +85,7 @@ impl ClientModel {
         let here = self.open_origin();
         let origin = std::iter::once(here.clone())
             .chain(
-                std::iter::once(Outlook::Local)
+                std::iter::once(Origin::Local)
                     .chain(self.mention_remotes())
                     .filter(|origin| origin != here),
             )
@@ -102,12 +102,12 @@ impl ClientModel {
 
     /// Keep a readable machine's catalog stream open during recovery so
     /// its suggestions can return as soon as it answers.
-    pub fn mention_remotes(&self) -> impl Iterator<Item = Outlook> + '_ {
+    pub fn mention_remotes(&self) -> impl Iterator<Item = Origin> + '_ {
         self.remotes()
             .listed()
             .iter()
             .filter(|remote| remote.status == RemoteStatus::Available)
-            .map(|remote| Outlook::Remote(remote.name.clone()))
+            .map(|remote| Origin::Remote(remote.name.clone()))
             .filter(|origin| self.access_on(origin).reads())
     }
 
@@ -115,7 +115,7 @@ impl ClientModel {
         let mut found = HashMap::new();
         // Group before filtering. Two machines can publish different names
         // for the same id. Searching either name should show both machines.
-        for origin in std::iter::once(Outlook::Local).chain(self.mention_remotes()) {
+        for origin in std::iter::once(Origin::Local).chain(self.mention_remotes()) {
             if self.connection().is_unreachable(&origin) {
                 continue;
             }

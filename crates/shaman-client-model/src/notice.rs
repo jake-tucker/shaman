@@ -9,7 +9,7 @@
 //! view — and may keep Notices of its own beside these.
 
 use shaman_protocol::{
-    IdentityBacking, IdentityKindId, IdentityNoticeDismissal, IdentityStanding, Outlook,
+    IdentityBacking, IdentityKindId, IdentityNoticeDismissal, IdentityStanding, Origin,
     SettingsDiagnostic, SettingsDiagnosticSeverity,
 };
 
@@ -478,7 +478,7 @@ impl ModelNotices {
     }
 
     /// Drops any active `NewerRemote` Notice for a removed Remote.
-    pub(crate) fn forget_origin(&mut self, origin: &Outlook) {
+    pub(crate) fn forget_origin(&mut self, origin: &Origin) {
         let Some(removed) = origin.remote_name() else {
             return;
         };

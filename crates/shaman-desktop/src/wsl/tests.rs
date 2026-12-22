@@ -16,7 +16,7 @@ use shaman_protocol::wsl::{
     WslStoppedKind, WslUpdateInfo, WslUpdateRequest,
 };
 use shaman_protocol::{
-    AppearanceMode, Outlook, RemoteStatus, SoftwareFallbackTier, UnreachableReason,
+    AppearanceMode, Origin, RemoteStatus, SoftwareFallbackTier, UnreachableReason,
 };
 
 use super::*;
@@ -899,7 +899,7 @@ fn wsl_dialog_post_setup_handoff_copies_command_switches_outlook_and_dismisses()
     assert!(find(&rt, WSL_DIALOG_KEY).is_none());
     assert_eq!(
         rt.state.model.outlook(),
-        &Outlook::Remote("Ubuntu".to_owned())
+        &Origin::Remote("Ubuntu".to_owned())
     );
 }
 
@@ -983,7 +983,7 @@ fn unreachable_sidebar_rows_surface_all_four_wsl_reasons_and_send_wake_intent_on
 
     for (reason, expected_sentence) in cases {
         let (mut rt, mut replies, _) = attached_on(Platform::Windows);
-        let remote = Outlook::Remote("Ubuntu".to_owned());
+        let remote = Origin::Remote("Ubuntu".to_owned());
         hand(
             &mut rt,
             shaman_client_runtime::RuntimeEvent::Lifecycle(ManagedEvent::Remotes(vec![
@@ -1118,12 +1118,12 @@ fn removing_currently_viewed_wsl_remote_does_not_steal_focus_behind_open_wsl_mod
         ])),
     );
     rt.update(|w, _| {
-        w.turn_outlook(Outlook::Remote("Ubuntu".to_owned()));
+        w.turn_outlook(Origin::Remote("Ubuntu".to_owned()));
     });
     rt.frame(0.0);
     assert_eq!(
         rt.state.model.outlook(),
-        &Outlook::Remote("Ubuntu".to_owned())
+        &Origin::Remote("Ubuntu".to_owned())
     );
 
     let mut running_distro = distro_entry("Ubuntu", 2, true, WslDistroState::PairedRunning);
@@ -1144,7 +1144,7 @@ fn removing_currently_viewed_wsl_remote_does_not_steal_focus_behind_open_wsl_mod
         shaman_client_runtime::RuntimeEvent::Lifecycle(ManagedEvent::Remotes(Vec::new())),
     );
 
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert!(find(&rt, WSL_DIALOG_KEY).is_some());
     assert!(
         !rt.state.composer.focused,

@@ -3,7 +3,7 @@
 //! model reads afterward out.
 
 use shaman_protocol::{
-    Activity, ActivityId, ActivityStatus, ExecutionDirectory, MoveLocation, Outlook, SessionChange,
+    Activity, ActivityId, ActivityStatus, ExecutionDirectory, MoveLocation, Origin, SessionChange,
     SessionDeleted, SessionId, SessionReference, SessionRevision, SessionSnapshot,
     SessionTimestamp, SessionUpdate, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
 };
@@ -69,7 +69,7 @@ fn open_on(session: &SessionSnapshot) -> ClientModel {
 #[test]
 fn a_route_is_open_and_loading_until_its_snapshot_hydrates_it() {
     let session = snapshot();
-    let target = SessionReference::new(Outlook::Local, session.session.id);
+    let target = SessionReference::new(Origin::Local, session.session.id);
     let mut model = model();
 
     model.open_route(target.clone(), std::time::Instant::now());
@@ -108,7 +108,7 @@ fn a_route_is_open_and_loading_until_its_snapshot_hydrates_it() {
 #[test]
 fn a_failed_attach_keeps_the_route_and_says_why_until_another_route_opens() {
     let session = snapshot();
-    let target = SessionReference::new(Outlook::Local, session.session.id);
+    let target = SessionReference::new(Origin::Local, session.session.id);
     let mut model = model();
     model.open_route(target.clone(), std::time::Instant::now());
 
@@ -144,7 +144,7 @@ fn a_snapshot_of_the_session_already_open_replaces_none_and_says_it_was_viewed()
     );
     assert_eq!(
         taken.viewed,
-        Some(SessionReference::new(Outlook::Local, session.session.id))
+        Some(SessionReference::new(Origin::Local, session.session.id))
     );
 }
 
@@ -176,7 +176,7 @@ fn an_update_that_settles_a_turn_lands_and_says_the_session_was_viewed() {
         .expect("the update lands");
     assert_eq!(
         settled.viewed,
-        Some(SessionReference::new(Outlook::Local, session.session.id))
+        Some(SessionReference::new(Origin::Local, session.session.id))
     );
     assert_eq!(
         model.open().snapshot().map(|open| open.turns.len()),
@@ -356,7 +356,7 @@ fn an_update_passing_over_an_unknown_change_says_so_whether_or_not_it_lands() {
 fn a_deleted_session_is_remembered_on_its_origin_alone() {
     let mut model = model();
     let session_id = SessionId::new();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
 
     model.take_departure(
         &studio,
@@ -364,13 +364,13 @@ fn a_deleted_session_is_remembered_on_its_origin_alone() {
     );
 
     assert!(model.has_departed(&SessionReference::new(studio, session_id)));
-    assert!(!model.has_departed(&SessionReference::new(Outlook::Local, session_id)));
+    assert!(!model.has_departed(&SessionReference::new(Origin::Local, session_id)));
 }
 
 #[test]
 fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
     let mut model = model();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     model.turn_to(studio.clone());
 
     model.take_origin_reachability(&studio, &ManagedEvent::Recovering(recovering(3)));
@@ -385,9 +385,9 @@ fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
     );
 
     // The local Server's loss is the whole frame's, never the banner's.
-    model.turn_to(Outlook::Local);
-    model.take_lifecycle(&Outlook::Local, &ManagedEvent::Recovering(recovering(1)));
-    model.present_recovery(&Outlook::Local);
+    model.turn_to(Origin::Local);
+    model.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
+    model.present_recovery(&Origin::Local);
     assert!(model.unreachable_remote().is_none());
     assert!(model.connection().local_loss_presented());
 }
@@ -472,7 +472,7 @@ fn a_turn_settled_by_a_status_change_says_the_session_was_viewed() {
     assert!(!settled.turn_began);
     assert_eq!(
         settled.viewed,
-        Some(SessionReference::new(Outlook::Local, session.session.id))
+        Some(SessionReference::new(Origin::Local, session.session.id))
     );
 }
 
@@ -549,7 +549,7 @@ fn an_update_changing_the_agent_selection_says_so_and_one_that_does_not_is_silen
 }
 
 /// A second Session than `snapshot()`'s, on `origin`.
-fn another_on(origin: Outlook) -> SessionReference {
+fn another_on(origin: Origin) -> SessionReference {
     SessionReference::new(origin, SessionId::new())
 }
 
@@ -585,8 +585,8 @@ fn a_turn_beginning_refolds_the_open_views_turns_and_no_other_views() {
     let session = snapshot();
     let mut model = open_on(&session);
     let open = model.in_outlook(session.session.id);
-    let held = another_on(Outlook::Local);
-    let elsewhere = another_on(Outlook::Remote("studio".to_owned()));
+    let held = another_on(Origin::Local);
+    let elsewhere = another_on(Origin::Remote("studio".to_owned()));
     let opened_turn = TurnId::new();
     for view in [&open, &held, &elsewhere] {
         model.hold_view(view.clone()).expand_turn(opened_turn);
@@ -621,7 +621,7 @@ fn a_turn_beginning_refolds_the_open_views_turns_and_no_other_views() {
 #[test]
 fn each_held_view_keeps_its_own_disclosure_and_is_let_go_of_alone() {
     let mut model = model();
-    let (first, second) = (another_on(Outlook::Local), another_on(Outlook::Local));
+    let (first, second) = (another_on(Origin::Local), another_on(Origin::Local));
     let group = ActivityId::new();
 
     model.hold_view(first.clone()).expand_group(group);
@@ -646,9 +646,9 @@ fn settings_that_stop_commands_growing_take_every_held_views_growth_back() {
     growing.settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(500);
     model.take_settings(growing.clone());
     let views = [
-        another_on(Outlook::Local),
-        another_on(Outlook::Local),
-        another_on(Outlook::Remote("studio".to_owned())),
+        another_on(Origin::Local),
+        another_on(Origin::Local),
+        another_on(Origin::Remote("studio".to_owned())),
     ];
     let (grown, set_by_hand) = (ActivityId::new(), ActivityId::new());
     for view in &views {
@@ -712,8 +712,8 @@ fn changing_default_fold_posture_refolds_every_held_view_and_drops_manual_folds(
         .expect("apply ungrouped settings");
 
     let open = model.in_outlook(session.session.id);
-    let parked_local = another_on(Outlook::Local);
-    let parked_remote = another_on(Outlook::Remote("studio".to_owned()));
+    let parked_local = another_on(Origin::Local);
+    let parked_remote = another_on(Origin::Remote("studio".to_owned()));
     let all_views = [open.clone(), parked_local.clone(), parked_remote.clone()];
 
     let (folded_by_hand, expanded_by_hand, opened_group, opened_turn) = (
@@ -869,8 +869,8 @@ fn changing_transcript_groups_refolds_every_held_view_and_moves_the_plan_stamp()
         .apply(ClientEvent::SettingsReported(Box::new(detailed.clone())))
         .unwrap();
     let open = model.in_outlook(session.session.id);
-    let parked_local = another_on(Outlook::Local);
-    let parked_remote = another_on(Outlook::Remote("studio".to_owned()));
+    let parked_local = another_on(Origin::Local);
+    let parked_remote = another_on(Origin::Remote("studio".to_owned()));
     let all_views = [open.clone(), parked_local.clone(), parked_remote.clone()];
 
     let (other_group, manual_activity) = (ActivityId::new(), ActivityId::new());
@@ -1002,8 +1002,8 @@ fn unchanged_fold_settings_leave_manual_folds_and_groups_intact() {
     let session = snapshot();
     let mut model = open_on(&session);
     let open = model.in_outlook(session.session.id);
-    let parked_local = another_on(Outlook::Local);
-    let parked_remote = another_on(Outlook::Remote("studio".to_owned()));
+    let parked_local = another_on(Origin::Local);
+    let parked_remote = another_on(Origin::Remote("studio".to_owned()));
     let all_views = [open, parked_local, parked_remote];
 
     let (activity, group) = (ActivityId::new(), ActivityId::new());
@@ -1238,8 +1238,8 @@ fn a_session_that_fails_to_open_is_left_or_whose_server_shuts_down_says_nothing_
     );
 }
 
-fn studio_origin() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio_origin() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 fn studio_catalog(model: &mut ClientModel, event: ManagedEvent) -> crate::entrance::Applied {
@@ -1426,7 +1426,7 @@ fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreach
     crate::fixtures::apply(
         &mut model,
         crate::entrance::ClientEvent::Catalog {
-            origin: Outlook::Remote("desk".to_owned()),
+            origin: Origin::Remote("desk".to_owned()),
             event: Box::new(ManagedEvent::RemoteRecovered),
             moment: crate::fixtures::moment(),
         },
@@ -1707,7 +1707,7 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
         }))
     };
 
-    // Load two working Sessions and one idle Session on Outlook::Local.
+    // Load two working Sessions and one idle Session on Origin::Local.
     let local_working_a = listed(true);
     let local_working_b = listed(true);
     let local_idle = listed(false);
@@ -1739,13 +1739,13 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
     // Open one of the local working Sessions with a settled snapshot: the fresher snapshot wins.
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(Outlook::Local),
+        crate::entrance::ReaderAct::TurnOutlook(Origin::Local),
     );
     let mut settled_snapshot = snapshot();
     settled_snapshot.session.id = local_working_a_id;
     settled_snapshot.session.status = SessionStatus::Idle;
     settled_snapshot.session.working_since = None;
-    let reference = SessionReference::new(Outlook::Local, local_working_a_id);
+    let reference = SessionReference::new(Origin::Local, local_working_a_id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
@@ -1892,7 +1892,7 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
         },
     );
 
-    // Load a listed working Session on Outlook::Local.
+    // Load a listed working Session on Origin::Local.
     let mut listed_session = snapshot().session;
     listed_session.status = SessionStatus::Active;
     listed_session.working_since = Some(SessionTimestamp(1_000));
@@ -2130,7 +2130,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
     let recovered = crate::fixtures::apply(
         &mut model,
         ClientEvent::Catalog {
-            origin: Outlook::Remote("desk".to_owned()),
+            origin: Origin::Remote("desk".to_owned()),
             event: Box::new(ManagedEvent::RemoteRecovered),
             moment: crate::fixtures::moment(),
         },
@@ -2177,7 +2177,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
     crate::fixtures::apply(
         &mut model,
         ClientEvent::Catalog {
-            origin: Outlook::Remote("desk".to_owned()),
+            origin: Origin::Remote("desk".to_owned()),
             event: Box::new(ManagedEvent::Recovering(crate::events::RecoveryStatus {
                 attempt: 1,
                 retry_in: std::time::Duration::from_secs(1),
@@ -2196,7 +2196,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
     let second_recovery = crate::fixtures::apply(
         &mut model,
         ClientEvent::Catalog {
-            origin: Outlook::Remote("desk".to_owned()),
+            origin: Origin::Remote("desk".to_owned()),
             event: Box::new(ManagedEvent::RemoteRecovered),
             moment: crate::fixtures::moment(),
         },
@@ -2602,7 +2602,7 @@ fn reverse_offer_requires_a_current_way_and_a_deliberate_choice() {
     let result = offered.composer_line().unwrap();
     assert!(result.starts_with("Paired with studio"));
     assert!(result.contains("Waiting for an answer"));
-    assert_eq!(offered.outlook(), &shaman_protocol::Outlook::Local);
+    assert_eq!(offered.outlook(), &shaman_protocol::Origin::Local);
 }
 #[test]
 fn paused_inbound_access_suppresses_an_offer_even_under_another_name() {

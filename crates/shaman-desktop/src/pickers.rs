@@ -25,7 +25,7 @@ use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    ExecutionDirectory, ExecutionDirectoryStatus, MoveDestination, Outlook, PrepareCheckoutRequest,
+    ExecutionDirectory, ExecutionDirectoryStatus, MoveDestination, Origin, PrepareCheckoutRequest,
     ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference, Workspace, WorkspaceId,
 };
 
@@ -313,7 +313,7 @@ impl Window {
     /// or stalled while `origin` was Unreachable, leaving already-loaded rows intact and newly re-enabled.
     pub(crate) fn carry_on_pickers_after_recovery(
         &mut self,
-        origin: &shaman_protocol::Outlook,
+        origin: &shaman_protocol::Origin,
         asks: &mut Vec<Ask>,
     ) {
         if *origin != *self.model.outlook() {
@@ -406,15 +406,15 @@ impl Window {
     }
 
     /// Fallback root on the local Server when no Landing browse root is known: the local Server's home directory, or
-    /// the current Landing directory when already turned toward `Outlook::Local` (never leaking a Remote path onto
-    /// `Outlook::Local`).
+    /// the current Landing directory when already turned toward `Origin::Local` (never leaking a Remote path onto
+    /// `Origin::Local`).
     fn local_directory_browser_home(&self) -> PathBuf {
         self.model
             .checkouts_and_paths()
-            .paths_for(&Outlook::Local)
+            .paths_for(&Origin::Local)
             .and_then(|paths| paths.home.as_ref().map(PathBuf::from))
             .unwrap_or_else(|| {
-                if *self.model.outlook() == Outlook::Local {
+                if *self.model.outlook() == Origin::Local {
                     self.directory_browser_start()
                 } else {
                     PathBuf::new()
@@ -541,7 +541,7 @@ impl Window {
             }
         }
         let outlook = if for_onboarding || for_list_editor {
-            Outlook::Local
+            Origin::Local
         } else {
             self.model.outlook().clone()
         };
@@ -551,7 +551,7 @@ impl Window {
             let root = self
                 .model
                 .landing()
-                .browse_root(self.model.outlook(), &Outlook::Local);
+                .browse_root(self.model.outlook(), &Origin::Local);
             if root.as_os_str().is_empty() {
                 self.local_directory_browser_home()
             } else {
@@ -866,7 +866,7 @@ impl Window {
     }
 
     /// Builds a `WorkspaceResolutionSurface::MovePicker` ask for the open Session's Repository on `origin`.
-    pub(crate) fn read_move_picker_ask(&mut self, origin: Outlook) -> Option<Ask> {
+    pub(crate) fn read_move_picker_ask(&mut self, origin: Origin) -> Option<Ask> {
         let snapshot = self.model.open().snapshot()?;
         let request = ResolveWorkspaceRequest {
             checkout_id: None,
@@ -925,7 +925,7 @@ impl Window {
     }
 
     /// Closes the pickers choosing where a Session of `origin` is to Move, which no longer lets this side Move it.
-    pub(crate) fn let_go_of_moves_on(&mut self, origin: &Outlook) -> Vec<Ask> {
+    pub(crate) fn let_go_of_moves_on(&mut self, origin: &Origin) -> Vec<Ask> {
         let moves_there = [
             self.model.worktree_picker().purpose(),
             self.model.workspace_picker().purpose(),
@@ -992,7 +992,7 @@ impl Window {
     /// Resolves a Workspace (or bare Repository in the Directory Browser) chosen as a Move destination.
     pub(super) fn resolve_move_workspace(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         request: ResolveWorkspaceRequest,
     ) {
         let surface = WorkspaceResolutionSurface::MoveWorkspace;

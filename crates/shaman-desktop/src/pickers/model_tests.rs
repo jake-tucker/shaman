@@ -19,7 +19,7 @@ use shaman_protocol::{
     Activity, ActivityId, AgentId, AgentIdentity, AgentSelection, ApprovalPosture,
     ApprovalPostureApplication, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
     CopilotPermissions, MessageRole, MessageStatus, ModelAttribution, ModelCatalog, ModelId,
-    ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, Outlook,
+    ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, Origin,
     ProviderCatalogStatus, ProviderId, ProviderModelCatalog, Reroute, RouteAction, RouteDecision,
     RouteStep, SessionApprovalPosture, SessionChange, SessionReference, SessionRevision,
     SessionSnapshot, SessionUpdate, TurnStatus, UpdateApprovalPostureRequest,
@@ -113,7 +113,7 @@ fn deliver_catalog(rt: &mut Runtime<Window>, catalog: ModelCatalog) {
     hand(
         rt,
         RuntimeEvent::Catalog {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             event: ManagedEvent::ModelCatalog(catalog),
         },
     );
@@ -143,7 +143,7 @@ fn open_session_with(
 ) -> SessionReference {
     snap.session.agent_selection = Some(selection);
     snap.session.approval_posture = posture;
-    let reference = SessionReference::new(Outlook::Local, snap.session.id);
+    let reference = SessionReference::new(Origin::Local, snap.session.id);
     let r = reference.clone();
     rt.update(move |w, _| w.open_session(r));
     rt.frame(0.0);
@@ -946,7 +946,7 @@ fn chords_slash_commands_reasoning_and_posture_cycles_and_unreachable_remote() {
 
     // Unreachable Remote disables under-composer reading and refuses ⇧⌘M.
     let (mut rt, _replies) = attached_window(Platform::Mac);
-    let remote = Outlook::Remote("devbox".to_owned());
+    let remote = Origin::Remote("devbox".to_owned());
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
@@ -1495,7 +1495,7 @@ fn narrow_viewport_collapses_columns_and_all_new_scenes_render() {
 #[test]
 fn remote_becoming_unreachable_while_picker_open_shows_single_banner_after_grace() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
@@ -1572,7 +1572,7 @@ fn remote_becoming_unreachable_while_picker_open_shows_single_banner_after_grace
 #[test]
 fn session_event_refreshing_shows_refreshing_session_banner_without_affecting_other_origins() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
@@ -1606,7 +1606,7 @@ fn session_event_refreshing_shows_refreshing_session_banner_without_affecting_ot
         rt.state
             .model
             .connection()
-            .interruption_phase(&Outlook::Local),
+            .interruption_phase(&Origin::Local),
         shaman_protocol::InterruptionPhase::Connected
     );
     assert!(
@@ -1749,7 +1749,7 @@ fn slash_commands_handle_unbuilt_unreachable_grace_and_provisional_session_clean
     // 2. Submitting /models on an unreachable Remote INSIDE the 1-second grace ends grace immediately
     // and keeps the draft.
     let (mut rt_remote, mut remote_replies) = attached_window(Platform::Mac);
-    let remote = Outlook::Remote("devbox".to_owned());
+    let remote = Origin::Remote("devbox".to_owned());
     hand(
         &mut rt_remote,
         RuntimeEvent::Catalog {
@@ -2263,7 +2263,7 @@ fn landing_posture_toward_a_remote_refreshes_from_its_catalog() {
         "fp-studio",
         shaman_protocol::RemoteStatus::Available,
     );
-    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let studio_outlook = Origin::Remote("studio".to_owned());
     rt.update(|w, _| {
         fixtures::remotes(w, vec![studio]);
     });
@@ -2335,7 +2335,7 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
         "fp-studio",
         shaman_protocol::RemoteStatus::Available,
     );
-    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let studio_outlook = Origin::Remote("studio".to_owned());
     let studio_catalog = fresh_catalog_with_postures(
         Some(ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::Default,

@@ -70,7 +70,7 @@ use super::{
 };
 use crate::{
     protocol::{
-        CloneWorkspaceRequest, Outlook, Repository, RepositoryLocation,
+        CloneWorkspaceRequest, Origin, Repository, RepositoryLocation,
         SetWorkspaceDescriptionRequest, Workspace, WorkspaceDescription, WorkspaceId,
         WorkspacePaths, WorkspaceUnavailability, one_line_description,
     },
@@ -370,7 +370,7 @@ fn listed_origins(
         )));
     }
     takes_no_arguments(tool, arguments)?;
-    Ok(Origins::One(Outlook::Local))
+    Ok(Origins::One(Origin::Local))
 }
 
 /// The JSON Schema of `set_workspace_description`'s arguments.
@@ -563,11 +563,11 @@ fn listed_workspace(
 fn named_among(
     known: Vec<Workspace>,
     named: &str,
-    origin: &Outlook,
+    origin: &Origin,
 ) -> Result<Option<Workspace>, ToolRefusal> {
     let mut named_so = known.into_iter().filter(|workspace| match origin {
-        Outlook::Local => workspace.is_named_by(named),
-        Outlook::Remote(_) => workspace.is_spelled_by(named),
+        Origin::Local => workspace.is_named_by(named),
+        Origin::Remote(_) => workspace.is_spelled_by(named),
     });
     match (named_so.next(), named_so.next()) {
         (Some(workspace), None) => Ok(Some(workspace)),
@@ -650,7 +650,7 @@ impl BrokerTools {
     ) -> Result<Vec<ListedWorkspace>, OriginRefusal> {
         let gathered = self
             .operations
-            .workspaces_in(&Origins::One(Outlook::Remote(name.to_owned())))
+            .workspaces_in(&Origins::One(Origin::Remote(name.to_owned())))
             .await?;
         let sidekick_paths = self.operations.remote_workspace_paths(name).await;
         let mut workspaces = Vec::new();
@@ -689,8 +689,8 @@ impl BrokerTools {
         let sidekicks = futures_util::future::join_all(gathered.answered.iter().map(
             |(origin, _)| async move {
                 match origin {
-                    Outlook::Local => None,
-                    Outlook::Remote(name) => self.operations.remote_workspace_paths(name).await,
+                    Origin::Local => None,
+                    Origin::Remote(name) => self.operations.remote_workspace_paths(name).await,
                 }
             },
         ))
@@ -700,8 +700,8 @@ impl BrokerTools {
             let paths = listing.workspace_paths;
             for workspace in listing.workspaces {
                 let sidekick = match &origin {
-                    Outlook::Local => self.sessions.is_sidekick_workspace(&workspace.id),
-                    Outlook::Remote(_) => sidekick_paths
+                    Origin::Local => self.sessions.is_sidekick_workspace(&workspace.id),
+                    Origin::Remote(_) => sidekick_paths
                         .as_ref()
                         .is_some_and(|there| there.is_sidekick_workspace(&workspace.path)),
                 };
@@ -734,7 +734,7 @@ impl BrokerTools {
     ) -> Result<Value, ToolRefusal> {
         let arguments = DescribeArguments::read(&call.arguments)?;
         let origin = origins::origin(BrokerTool::SetWorkspaceDescription, &call.arguments)?;
-        if let Outlook::Remote(name) = &origin {
+        if let Origin::Remote(name) = &origin {
             return self.describe_remote_workspace(call, name, arguments).await;
         }
         let (workspace, presented_at) = match named_among(
@@ -778,14 +778,14 @@ impl BrokerTools {
         let origin = origins::origin(BrokerTool::CloneWorkspace, &call.arguments)?;
         let author = self.sidekick_author(call);
         let (paths, workspace) = match &origin {
-            Outlook::Local => (
+            Origin::Local => (
                 crate::paths::discover_workspace_paths(),
                 self.operations
                     .clone_workspace(&request, &author)
                     .await
                     .map_err(|refusal| ToolRefusal::new(refusal.to_string()))?,
             ),
-            Outlook::Remote(name) => {
+            Origin::Remote(name) => {
                 let cloned = self
                     .operations
                     .clone_remote_workspace(name, &request, author)
@@ -819,7 +819,7 @@ impl BrokerTools {
             .remote_workspaces(name)
             .await
             .map_err(origins::remote_act_refusal)?;
-        let remote = Outlook::Remote(name.to_owned());
+        let remote = Origin::Remote(name.to_owned());
         let (workspace, presented_at) =
             match named_among(listing.workspaces, &arguments.workspace, &remote)? {
                 Some(known) => {
@@ -894,7 +894,7 @@ mod tests {
         let atlas = workspace("atlas");
         let notes = workspace("notes");
         let known = vec![atlas.clone(), notes.clone()];
-        let here = Outlook::Local;
+        let here = Origin::Local;
         assert_eq!(
             named_among(known.clone(), &notes.id.0, &here),
             Ok(Some(notes))
@@ -911,7 +911,7 @@ mod tests {
         );
         assert_eq!(named_among(known.clone(), "elsewhere", &here), Ok(None));
         assert_eq!(
-            named_among(known, &path, &Outlook::Remote("workstation".to_owned())),
+            named_among(known, &path, &Origin::Remote("workstation".to_owned())),
             Ok(Some(atlas)),
             "a Remote's Workspace is named by the text its path is spelled in"
         );
@@ -919,7 +919,7 @@ mod tests {
 
     #[test]
     fn a_remotes_workspace_is_named_only_by_the_very_text_of_its_path() {
-        let remote = Outlook::Remote("workstation".to_owned());
+        let remote = Origin::Remote("workstation".to_owned());
         let spelled = Workspace::directory(std::path::PathBuf::from("/srv/atlas"));
         assert_eq!(
             named_among(vec![spelled.clone()], "/srv/atlas", &remote),
@@ -942,7 +942,7 @@ mod tests {
         let refusal = named_among(
             vec![directory.clone(), repository.clone()],
             &directory.path.to_string_lossy(),
-            &Outlook::Local,
+            &Origin::Local,
         )
         .expect_err("refused");
         assert!(
@@ -955,7 +955,7 @@ mod tests {
             named_among(
                 vec![directory, repository.clone()],
                 "git:atlas",
-                &Outlook::Local
+                &Origin::Local
             ),
             Ok(Some(repository)),
             "and either is named by its identity"
@@ -1184,7 +1184,7 @@ mod tests {
     /// reaches where its `origin` says.
     #[test]
     fn a_listing_reaches_where_its_origin_says_only_for_a_caller_reaching_remotes() {
-        let here = Ok(Origins::One(Outlook::Local));
+        let here = Ok(Origins::One(Origin::Local));
         for confined in [BrokerProfile::CONFINED, BrokerProfile::PEERS] {
             refused_any_origin(confined, &here);
         }
@@ -1228,7 +1228,7 @@ mod tests {
         );
         assert_eq!(
             listed(profile, json!({ "origin": "workstation" })),
-            Ok(Origins::One(Outlook::Remote("workstation".to_owned())))
+            Ok(Origins::One(Origin::Remote("workstation".to_owned())))
         );
         assert_eq!(
             listed(profile, json!({ "limit": 5 })),

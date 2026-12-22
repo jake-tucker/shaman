@@ -303,7 +303,7 @@ fn rapid_reasoning_cycles_coalesce_to_one_serialized_latest_selection() {
     else {
         panic!("the first cycle should dispatch one selection request");
     };
-    assert_eq!(first_session.origin, shaman::protocol::Outlook::Local);
+    assert_eq!(first_session.origin, shaman::protocol::Origin::Local);
     assert_eq!(first_session.session_id, session_id);
     assert_eq!(first_request.selection, cycling_selection("medium"));
     assert_reasoning_summary(&application, "Medium");
@@ -349,7 +349,7 @@ fn rapid_reasoning_cycles_coalesce_to_one_serialized_latest_selection() {
     else {
         panic!("settling should flush the coalesced latest selection");
     };
-    assert_eq!(flushed_session.origin, shaman::protocol::Outlook::Local);
+    assert_eq!(flushed_session.origin, shaman::protocol::Origin::Local);
     assert_eq!(flushed_session.session_id, session_id);
     assert_eq!(flushed_request.selection, cycling_selection("low"));
     assert_ne!(flushed_request.operation_id, first_request.operation_id);

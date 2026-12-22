@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use shaman_protocol::{
     CheckoutKind, CheckoutPullRequestRequest, CheckoutRevision, CheckoutSummary,
-    ExecutionDirectory, Outlook, PullRequestCheckout, PullRequestCheckoutMode, PullRequestRef,
+    ExecutionDirectory, Origin, PullRequestCheckout, PullRequestCheckoutMode, PullRequestRef,
     ResolvePullRequestRequest, ResolveWorkspaceRequest, ResolvedPullRequest,
     SessionPullRequestLink, SessionReference, Workspace,
 };
@@ -48,7 +48,7 @@ impl CheckoutDestination {
 /// Repository, and the Worktree that is, where it is known.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckoutFrom {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub directory: PathBuf,
     pub place: Option<Workplace>,
 }
@@ -122,7 +122,7 @@ pub struct FoundPullRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartFromPullRequest {
     /// The Server it is checked out on.
-    pub origin: Outlook,
+    pub origin: Origin,
     pub directory: ExecutionDirectory,
     pub link: SessionPullRequestLink,
     /// What its reader is told of the branch it is on, where pushing or
@@ -135,13 +135,13 @@ pub struct StartFromPullRequest {
 /// the directory `request` resolves there, known as `workspace` until it has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LandInCheckout {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub workspace: Workspace,
     pub request: ResolveWorkspaceRequest,
 }
 
 impl StartFromPullRequest {
-    fn of(origin: Outlook, checked: PullRequestCheckout) -> Self {
+    fn of(origin: Origin, checked: PullRequestCheckout) -> Self {
         Self {
             origin,
             directory: checked.execution_directory,
@@ -428,7 +428,7 @@ impl PullRequestWork {
     pub(super) fn take_checked_out(
         &mut self,
         id: u64,
-        origin: &Outlook,
+        origin: &Origin,
         number: u64,
         session: Option<SessionReference>,
         result: Result<WorkResponse, WorkFailure>,

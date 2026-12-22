@@ -11,7 +11,7 @@ use shaman_client_model::keys::{ComposerMode, FocusedSurface, KeySurface};
 use shaman_client_model::notice::NoticeSeverity;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    ActivityId, ActivityStatus, ApprovalId, ApprovalSubject, Outlook, Prompt, PromptDelivery,
+    ActivityId, ActivityStatus, ApprovalId, ApprovalSubject, Origin, Prompt, PromptDelivery,
     PromptId, PromptOrder, PromptStatus, Session, SessionId, SessionListItem, SessionReference,
     SessionSnapshot, SessionTimestamp, SubagentTreeRevision, SubagentTreeSnapshot,
 };
@@ -133,7 +133,7 @@ fn list_sessions(
 }
 
 fn open_and_attach(rt: &mut Runtime<Window>, snapshot: SessionSnapshot) -> SessionReference {
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     let r = reference.clone();
     rt.update(move |w, _| w.open_session(r));
     rt.frame(0.0);
@@ -450,7 +450,7 @@ fn window_chords_answer_from_any_pane_and_not_under_overlays_and_unbuilt_surface
                 unreachable: None,
             })),
         );
-        hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
         assert!(rt.state.reconnect_overlay_open());
         send_chord(&mut rt, platform, 'b', false);
         send_chord(&mut rt, platform, 'b', true);
@@ -547,7 +547,7 @@ fn keyboard_navigation_reaches_the_settled_heading_before_its_rows() {
     send_key(&mut rt, RuneKey::Down, BARE);
     assert_eq!(
         rt.state.active_sidebar_highlight(),
-        Some(SessionReference::new(Outlook::Local, session.id))
+        Some(SessionReference::new(Origin::Local, session.id))
     );
     send_key(&mut rt, RuneKey::Up, BARE);
     send_key(&mut rt, RuneKey::Left, BARE);
@@ -570,7 +570,7 @@ fn switch_session_focuses_sidebar_search_opens_or_peeks_navigates_and_opens_row_
             let mut item = fixtures::listed_at(&s, &format!("Session {idx:02}"), now);
             fixtures::summary_of(&mut item).updated_at =
                 SessionTimestamp(now.0 - (idx as u64 + 1) * 60_000);
-            sessions.push(SessionReference::new(Outlook::Local, s.id));
+            sessions.push(SessionReference::new(Origin::Local, s.id));
             items.push(item);
             if idx == 0 {
                 let bad = fixtures::session();
@@ -1177,7 +1177,7 @@ fn mac_cmd_q_and_cmd_w_quit_everywhere_and_off_macos_there_is_no_quit_or_close_c
                 unreachable: None,
             })),
         );
-        hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
         assert!(rt.state.reconnect_overlay_open());
         let before = *recorded.quits.borrow();
         send_key(&mut rt, RuneKey::Command('q'), primary(platform));
@@ -1463,7 +1463,7 @@ fn f6_out_of_open_subagent_picker_closes_picker_and_hands_keys_to_aside_and_side
         let mut o_item = fixtures::listed_at(&other, "Other", now);
         fixtures::summary_of(&mut p_item).updated_at = SessionTimestamp(now.0 - 60_000);
         fixtures::summary_of(&mut o_item).updated_at = SessionTimestamp(now.0 - 120_000);
-        let other_ref = SessionReference::new(Outlook::Local, other.id);
+        let other_ref = SessionReference::new(Origin::Local, other.id);
         list_sessions(&mut rt, &mut replies, vec![p_item, o_item]);
 
         let child_id = SessionId::new();
@@ -1498,7 +1498,7 @@ fn f6_out_of_open_subagent_picker_closes_picker_and_hands_keys_to_aside_and_side
             rt.state.model.aside_focus().focused(),
             Some(
                 &shaman_client_model::subagent_picker::AsideItemKey::Session(
-                    SessionReference::new(Outlook::Local, child_id)
+                    SessionReference::new(Origin::Local, child_id)
                 )
             ),
             "{platform:?}: Aside list keys walk to child after F6 from SubagentPicker"

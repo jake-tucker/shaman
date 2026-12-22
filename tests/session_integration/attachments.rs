@@ -387,7 +387,7 @@ async fn an_attachment_is_fetched_by_id_with_its_sniffed_type_and_an_unknown_id_
 async fn a_head_of_an_attachment_answers_whether_it_is_stored_without_its_bytes() {
     use shaman::{
         managed_client::{ManagedClient, ManagedClientConfig},
-        protocol::Outlook,
+        protocol::Origin,
     };
 
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
@@ -472,7 +472,7 @@ async fn a_head_of_an_attachment_answers_whether_it_is_stored_without_its_bytes(
     );
     assert!(
         client
-            .outlook(Outlook::Local)
+            .outlook(Origin::Local)
             .attachment_exists(&attachment.id)
             .await
             .expect("ask through the Outlook")
@@ -1639,7 +1639,7 @@ async fn server_start_sweeps_uploads_no_stored_prompt_binds_once_past_their_grac
 async fn a_prompt_the_composer_builds_around_a_pasted_image_is_admitted_as_bound() {
     use shaman::{
         managed_client::{ManagedClient, ManagedClientConfig},
-        protocol::Outlook,
+        protocol::Origin,
         tui::{
             Application, ApplicationEvent, ApplicationTransition, ClipboardRead, CommandId,
             SemanticCommandId, TerminalFacts,
@@ -1691,7 +1691,7 @@ async fn a_prompt_the_composer_builds_around_a_pasted_image_is_admitted_as_bound
     else {
         panic!("a clipboard image is uploaded");
     };
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     let stored = client
         .outlook(origin.clone())
         .upload_attachment(pasted)

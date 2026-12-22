@@ -79,7 +79,7 @@ use shaman_client_model::working::{
 };
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AttachmentBinding, Message, MessageId, MessageRole,
-    Outlook, SessionReference, SessionTimestamp, TurnId,
+    Origin, SessionReference, SessionTimestamp, TurnId,
 };
 
 use crate::diff_sheet;
@@ -195,7 +195,7 @@ struct Drawing {
     /// Where the Session works, which the paths its work touched are named from.
     workspace: PathBuf,
     /// Which Server owns this Session, for fetching its Pictures and Attachments.
-    origin: Outlook,
+    origin: Origin,
     /// The open Session this Transcript belongs to, for roving keyboard focus.
     session: SessionReference,
     /// The Servers this Client reaches, through which a delegation's row opens the Subagent it spawned where it lives.
@@ -738,7 +738,7 @@ fn prompt_spoken(said: &str, attachments: usize, pending: bool) -> String {
 /// Accessible name for an Agent Message row (spec E16): the Agent's name, as the catalog of `origin`, the Server the
 /// Session lives on, names it, then its text, capped at Rune's 400 bytes (past which a screen reader steps into the
 /// row's Markdown children).
-fn agent_message_spoken(message: &Message, origin: &Outlook, window: &Window) -> String {
+fn agent_message_spoken(message: &Message, origin: &Origin, window: &Window) -> String {
     let picker = window.model.model_picker();
     let agent_name = if let Some(attribution) = &message.model {
         picker.actual_model_display_name_on(
@@ -1141,7 +1141,7 @@ pub(crate) fn prompt_with_attachments(
     bindings: &TextBindings,
     attachments: &[AttachmentBinding],
     message_id: Option<MessageId>,
-    origin: &Outlook,
+    origin: &Origin,
     k: &Kit,
     pending: bool,
     window: &Window,
@@ -1186,7 +1186,7 @@ fn prompt_words(
     key: &str,
     said: &str,
     bindings: &TextBindings,
-    origin: &Outlook,
+    origin: &Origin,
     k: &Kit,
     pending: bool,
     window: &Window,
@@ -2362,7 +2362,7 @@ pub(crate) fn activity_line(activity: &Activity, workspace: &std::path::Path) ->
 fn activity_line_named(
     activity: &Activity,
     workspace: &std::path::Path,
-    catalog: Option<(&ModelPicker, &Outlook)>,
+    catalog: Option<(&ModelPicker, &Origin)>,
 ) -> String {
     let provider_name = |provider: &shaman_protocol::ProviderId| {
         catalog

@@ -43,7 +43,7 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    Outlook, PrepareCheckoutResult, PromptId, RecentWorkspaceRequest, ResolvedWorkspace,
+    Origin, PrepareCheckoutResult, PromptId, RecentWorkspaceRequest, ResolvedWorkspace,
     SessionSnapshot, Workspace, WorkspacePaths,
 };
 
@@ -97,7 +97,7 @@ pub(crate) struct Resolution {
     opening_place: Option<u64>,
     /// A Remote Outlook whose Landing workspace could not be resolved yet because that Remote was Unreachable,
     /// queued to resolve once that Remote answers.
-    deferred_remote_outlook: Option<Outlook>,
+    deferred_remote_outlook: Option<Origin>,
 }
 
 impl Resolution {
@@ -216,7 +216,7 @@ impl Resolution {
         self.pending.remove(&surface).is_some()
     }
 
-    /// Drops every pending ask belonging to a route (leaving startup `Outlook` untouched) and returns the surfaces
+    /// Drops every pending ask belonging to a route (leaving startup `Origin` untouched) and returns the surfaces
     /// cancelled so the runtime can abort them.
     pub(crate) fn cancel_route(&mut self) -> Vec<WorkspaceResolutionSurface> {
         [
@@ -242,12 +242,12 @@ impl Resolution {
     }
 
     /// Defers resolving `outlook`'s Landing workspace until `outlook` answers again.
-    pub(crate) fn defer_remote_outlook(&mut self, outlook: Outlook) {
+    pub(crate) fn defer_remote_outlook(&mut self, outlook: Origin) {
         self.deferred_remote_outlook = Some(outlook);
     }
 
     /// Takes the deferred Landing workspace resolution for `origin` when `origin` answers again.
-    pub(crate) fn take_deferred_remote_outlook(&mut self, origin: &Outlook) -> bool {
+    pub(crate) fn take_deferred_remote_outlook(&mut self, origin: &Origin) -> bool {
         if self.deferred_remote_outlook.as_ref() == Some(origin) {
             self.deferred_remote_outlook = None;
             true
@@ -257,7 +257,7 @@ impl Resolution {
     }
 
     /// Clears a deferred Landing resolution for a removed Remote.
-    pub(crate) fn remove_deferred_remote(&mut self, origin: &Outlook) {
+    pub(crate) fn remove_deferred_remote(&mut self, origin: &Origin) {
         if self.deferred_remote_outlook.as_ref() == Some(origin) {
             self.deferred_remote_outlook = None;
         }
@@ -835,7 +835,7 @@ impl Window {
     /// an open Session waits on nothing of the Landing's.
     pub(crate) fn landing_wait(&self) -> Option<LandingWait<'_>> {
         let opening = self.resolution.awaited_opening_place().is_some()
-            && *self.model.outlook() == Outlook::Local
+            && *self.model.outlook() == Origin::Local
             && self.model.open().route().is_none();
         if opening {
             return Some(LandingWait::Opening);
@@ -860,7 +860,7 @@ impl Window {
     /// with where its Landing stands unanswered, asks only that again: nothing but its opening moves the Landing to
     /// where work last was.
     pub(crate) fn resolve_landing(&mut self) -> Option<Ask> {
-        if self.resolution.is_answered() || *self.model.outlook() != Outlook::Local {
+        if self.resolution.is_answered() || *self.model.outlook() != Origin::Local {
             return None;
         }
         if self.resolution.has_yet_to_open() {
@@ -872,7 +872,7 @@ impl Window {
             }));
         }
         Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::Outlook,
             request_id: self.resolution.begin(WorkspaceResolutionSurface::Outlook),
             request: self.model.landing().launch_request(),
@@ -880,7 +880,7 @@ impl Window {
     }
 
     /// Asks `outlook`'s Server where its Landing stands after the Outlook turned toward it.
-    pub(crate) fn resolve_outlook_landing(&mut self, outlook: Outlook) -> Ask {
+    pub(crate) fn resolve_outlook_landing(&mut self, outlook: Origin) -> Ask {
         let request = self.model.landing().current_request(&outlook);
         Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             outlook,
@@ -929,7 +929,7 @@ impl Window {
                     }
                     // After turning toward a Remote, refresh the Sidebar once its canonical Workspace is known
                     // (replacing the temporary `.` fallback), with rows already shown standing.
-                    if *self.model.outlook() != Outlook::Local
+                    if *self.model.outlook() != Origin::Local
                         && *self.model.sidebar().scope()
                             != shaman_client_model::sidebar::SidebarListingScope::Everywhere
                     {

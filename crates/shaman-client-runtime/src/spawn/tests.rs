@@ -13,7 +13,7 @@ use shaman_managed_client::{
 };
 use shaman_protocol::{
     ApprovalPosture, AttachmentId, ClaudePermissionMode, CompactSessionRequest, ExecutionDirectory,
-    InsightsQuery, Outlook, PeerCapability, PeerGrant, PostureCeiling, PrepareCheckoutRequest,
+    InsightsQuery, Origin, PeerCapability, PeerGrant, PostureCeiling, PrepareCheckoutRequest,
     ProviderId, RemoteStatus, SESSION_SNAPSHOT_EVENT, SessionError, SessionErrorCode, SessionId,
     SessionReference, SessionTimestamp, UsageMetricsInterval,
 };
@@ -62,7 +62,7 @@ async fn a_session_withheld_is_subscribed_to_once_it_is_allowed() {
         },
     );
     let (arrivals, mut arrived) = tokio::sync::mpsc::unbounded_channel();
-    let reference = SessionReference::new(Outlook::Remote("desk".to_owned()), session_id);
+    let reference = SessionReference::new(Origin::Remote("desk".to_owned()), session_id);
     let subscribing =
         spawn_session_subscription(commands, reference.clone(), Arrivals::new(arrivals));
 
@@ -85,7 +85,7 @@ async fn a_session_withheld_is_subscribed_to_once_it_is_allowed() {
 /// refusal at all, in the words it came with (ADR-0078).
 #[test]
 fn a_refusal_for_what_is_not_allowed_is_said_in_the_shared_words() {
-    let desk = Outlook::Remote("desk".to_owned());
+    let desk = Origin::Remote("desk".to_owned());
     let refused = |required: Option<PeerCapability>| {
         anyhow::Error::new(SessionError {
             required_capability: required,
@@ -145,7 +145,7 @@ fn granting(grant: PeerGrant) -> KnownAccess {
 /// said in the Server's own words, which alone tell which.
 #[test]
 fn a_refusal_for_the_posture_ceiling_is_said_by_the_posture_the_session_holds() {
-    let desk = Outlook::Remote("desk".to_owned());
+    let desk = Origin::Remote("desk".to_owned());
     let session = SessionReference::new(desk.clone(), SessionId::new());
     let other = SessionReference::new(desk.clone(), SessionId::new());
     let refused = anyhow::Error::new(SessionError::posture_ceiling_exceeded(
@@ -199,7 +199,7 @@ async fn a_preparation_refused_for_what_is_not_allowed_is_forbidden_and_says_so(
     let (sender, mut arrived) = tokio::sync::mpsc::unbounded_channel();
     spawn_checkout_preparation(
         commands,
-        Outlook::Remote("desk".to_owned()),
+        Origin::Remote("desk".to_owned()),
         PreparationAttempt::from_count(1),
         shaman_protocol::PromptId::new(),
         PrepareCheckoutRequest {
@@ -236,7 +236,7 @@ async fn a_preparation_refused_for_what_is_not_allowed_is_forbidden_and_says_so(
 /// applied; any other refusal still says why.
 #[test]
 fn an_interrupt_finding_nothing_left_to_stop_is_no_failure() {
-    let session = SessionReference::new(Outlook::Local, SessionId::new());
+    let session = SessionReference::new(Origin::Local, SessionId::new());
 
     assert!(matches!(
         interrupt_result(
@@ -575,7 +575,7 @@ async fn a_refused_promotion_says_why() {
         }
         .run(
             commands,
-            SessionReference::new(Outlook::Local, session_id),
+            SessionReference::new(Origin::Local, session_id),
             &arrivals(),
         )
         .await;
@@ -600,7 +600,7 @@ async fn a_refused_promotion_says_why() {
 #[tokio::test]
 async fn a_queued_prompt_a_remote_does_not_let_go_of_says_why() {
     use shaman_client::testing::{Answering, refusal};
-    let session = SessionReference::new(Outlook::Remote("desk".to_owned()), SessionId::new());
+    let session = SessionReference::new(Origin::Remote("desk".to_owned()), SessionId::new());
     let (session_id, prompt_id) = (session.session_id, shaman_protocol::PromptId::new());
     for operation in [
         super::SessionOperation::PromotePrompt {

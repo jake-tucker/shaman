@@ -13,7 +13,7 @@ use crate::tui_rendering::support::{
 use shaman::{
     managed_client::{ManagedEvent, SessionEvent},
     protocol::{
-        InitialPrompt, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
+        InitialPrompt, Origin, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
         SessionChange, SessionId, SessionRevision, SessionSnapshot, SessionStatus,
         SessionTimestamp, SessionUpdate, Turn, TurnId, TurnStatus,
     },
@@ -22,8 +22,8 @@ use shaman::{
 use std::time::Duration;
 use uuid::Uuid;
 
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 /// A Session of `studio`'s whose Turn works, attached in an Application

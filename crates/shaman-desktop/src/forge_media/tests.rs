@@ -8,7 +8,7 @@ use shaman_client_model::forge_media::{
     ForgeMedia, ForgeMediaBytes, ForgeMediaFailure, ForgeMediaRequest,
 };
 use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
-use shaman_protocol::{ForgeErrorKind, Outlook, SessionTimestamp};
+use shaman_protocol::{ForgeErrorKind, Origin, SessionTimestamp};
 
 use super::{
     INLINE_MAX_HEIGHT, LIGHTBOX_IMAGE_KEY, LIGHTBOX_SCRIM_KEY, MOST_PIXELS, PREVIEW_SIDE,
@@ -29,7 +29,7 @@ const CLIP: &str = "body-1";
 
 fn media(url: &str) -> ForgeMedia {
     ForgeMedia {
-        origin: Outlook::Local,
+        origin: Origin::Local,
         url: url.to_owned(),
         repo: Some("o/r".to_owned()),
     }
@@ -170,7 +170,7 @@ fn an_image_is_asked_for_once_through_its_own_server() {
     let (mut opened, mut replies) = opened();
     let rt = &mut opened.rt;
     let elsewhere = ForgeMedia {
-        origin: Outlook::Remote("studio".to_owned()),
+        origin: Origin::Remote("studio".to_owned()),
         ..shot()
     };
     show(rt, &[shot(), elsewhere.clone()]);

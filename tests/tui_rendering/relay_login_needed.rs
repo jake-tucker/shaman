@@ -26,7 +26,7 @@ use crossterm::event::{
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        EffectiveSettings, Outlook, Relay, RelayAccount, RelayListing, RelayLogin,
+        EffectiveSettings, Origin, Relay, RelayAccount, RelayListing, RelayLogin,
         RelayLoginOutcome, RelayLoginRefusal, RelayRemoval, RelayState, RelayUnreachable,
         SessionId, SettingsSnapshot, SidebarSettings, SidebarVisibility, UnreachableReason,
     },
@@ -701,7 +701,7 @@ fn everything_else_stays_live_while_a_relay_needs_a_login_or_is_unreachable() {
             relay: COMPANY.to_owned(),
         }),
     );
-    grace_elapses(&mut application, Outlook::Remote("studio".to_owned()));
+    grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
 
     // The keystroke that dismisses the Notice still types, and the composer
     // holds what the reader writes.

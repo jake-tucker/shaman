@@ -13,7 +13,7 @@ use rune::{El, Key, KeyEvent, Mods, Tx, col, el, rich, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_managed_client::RestartStage;
-use shaman_protocol::Outlook;
+use shaman_protocol::Origin;
 
 use crate::chords::{bare_chord, button_label_with_key, format_chord, tooltip_with_chord};
 use crate::start::{StartFailure, StartRequest};
@@ -74,12 +74,12 @@ pub(crate) struct RestartDialog {
 
 /// Plain sentence stating that Restart replaces this machine's own server
 /// whatever the Outlook is turned to.
-pub(crate) fn scope_sentence(outlook: &Outlook) -> String {
+pub(crate) fn scope_sentence(outlook: &Origin) -> String {
     match outlook {
-        Outlook::Local => {
+        Origin::Local => {
             "This restarts Shaman's server on this machine. Every session is kept.".to_owned()
         }
-        Outlook::Remote(remote) => format!(
+        Origin::Remote(remote) => format!(
             "This restarts Shaman's server on this machine. Sessions on {remote} aren't affected."
         ),
     }
@@ -425,7 +425,7 @@ mod tests {
     use shaman_client_model::commands::SemanticCommandId;
     use shaman_managed_client::{RestartStage, StartupFailure};
     use shaman_protocol::{
-        AppearanceMode, Outlook, RemoteStatus, SessionStanding, SessionTimestamp,
+        AppearanceMode, Origin, RemoteStatus, SessionStanding, SessionTimestamp,
     };
 
     use super::*;
@@ -587,7 +587,7 @@ mod tests {
                     window,
                     vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
                 );
-                window.turn_outlook(Outlook::Remote("studio".to_owned()));
+                window.turn_outlook(Origin::Remote("studio".to_owned()));
                 let remote_reqs = window.model.sidebar_mut().take_listing_requests();
                 if let Some(req) = remote_reqs.first() {
                     window.model.sidebar_mut().load(
@@ -617,7 +617,7 @@ mod tests {
             let s1 = s1.clone();
             let s2 = s2.clone();
             move |window, _| {
-                window.turn_outlook(Outlook::Local);
+                window.turn_outlook(Origin::Local);
                 fixtures::listing(
                     window,
                     vec![

@@ -16,7 +16,7 @@ use std::{
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        AttachmentDescriptor, Outlook, RelayState, RemoteStatus, SessionErrorCode,
+        AttachmentDescriptor, Origin, RelayState, RemoteStatus, SessionErrorCode,
         UnreachableReason, Way,
     },
     server::ServerTimings,
@@ -138,7 +138,7 @@ async fn a_remote_is_reached_directly_then_through_the_relay_then_directly_again
     let remote = paired
         .laptop
         .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()));
+        .outlook(Origin::Remote(REMOTE.to_owned()));
     let mut catalog = remote.subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -254,7 +254,7 @@ async fn a_remote_whose_listener_is_turned_off_is_carried_through_the_relay_on_i
     let remote = paired
         .laptop
         .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()));
+        .outlook(Origin::Remote(REMOTE.to_owned()));
     let mut catalog = remote.subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -302,7 +302,7 @@ async fn a_standing_joined_stream_carries_what_is_asked_at_once_while_the_direct
     let remote = paired
         .laptop
         .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()));
+        .outlook(Origin::Remote(REMOTE.to_owned()));
     let mut catalog = remote.subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -347,7 +347,7 @@ async fn the_direct_ways_are_tried_again_in_the_background_at_a_pace_and_only_wh
     let remote = paired
         .laptop
         .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()));
+        .outlook(Origin::Remote(REMOTE.to_owned()));
     let mut catalog = remote.subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -442,7 +442,7 @@ async fn everything_asked_by_a_direct_way_travels_over_one_connection() {
     let remote = paired
         .laptop
         .client
-        .outlook(Outlook::Remote(REMOTE.to_owned()));
+        .outlook(Origin::Remote(REMOTE.to_owned()));
     let mut catalog = remote.subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,

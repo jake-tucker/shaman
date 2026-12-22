@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AgentSelection, ExecutionDirectory, ModelId,
-    MoveDestination, MoveLocation, MoveOutcome, Outlook, PrepareCheckoutRequest, PromptDelivery,
+    MoveDestination, MoveLocation, MoveOutcome, Origin, PrepareCheckoutRequest, PromptDelivery,
     PromptStatus, ProviderId, SessionChange, SessionId, TranscriptItem, TurnStatus,
 };
 
@@ -353,7 +353,7 @@ fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_
     assert!(model.remotes().listed().is_empty());
     assert_eq!(
         model.outlook(),
-        &Outlook::Local,
+        &Origin::Local,
         "removing the Outlook's Remote returns the model to Local"
     );
     assert_eq!(
@@ -429,7 +429,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
 
     let mut desk_remote = studio_remote;
     desk_remote.name = "desk".to_owned();
-    let desk = Outlook::Remote("desk".to_owned());
+    let desk = Origin::Remote("desk".to_owned());
     let desk_ref = SessionReference::new(desk.clone(), session_id);
 
     let applied = lifecycle_at(
@@ -548,7 +548,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
         ManagedEvent::Remotes(vec![study_remote]),
         moment(),
     );
-    let study_ref = SessionReference::new(Outlook::Remote("study".to_owned()), session_id);
+    let study_ref = SessionReference::new(Origin::Remote("study".to_owned()), session_id);
     apply(
         &mut model,
         ClientEvent::PromptAdmissionFailed {
@@ -580,9 +580,9 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         identity: None,
         network_sharing: Default::default(),
     };
-    let a = Outlook::Remote("a".to_owned());
-    let b = Outlook::Remote("b".to_owned());
-    let c = Outlook::Remote("c".to_owned());
+    let a = Origin::Remote("a".to_owned());
+    let b = Origin::Remote("b".to_owned());
+    let c = Origin::Remote("c".to_owned());
     let mut model = model();
     lifecycle_at(
         &mut model,
@@ -721,8 +721,8 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
         identity: None,
         network_sharing: Default::default(),
     };
-    let studio_origin = Outlook::Remote("studio".to_owned());
-    let laptop_origin = Outlook::Remote("laptop".to_owned());
+    let studio_origin = Origin::Remote("studio".to_owned());
+    let laptop_origin = Origin::Remote("laptop".to_owned());
     let fp1_path = std::env::temp_dir().join("shaman-coalesce-fp1");
     let fp2_path = std::env::temp_dir().join("shaman-coalesce-fp2");
     let session_studio = SessionId::new();
@@ -884,7 +884,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             })
         );
         assert!(changed.outlook_renamed.is_none());
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert!(model.open().reference().is_none());
         assert_eq!(
             model.composer_line(),
@@ -933,7 +933,7 @@ fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
         &mut model,
         ClientEvent::LandingAgentSelectionConfirmed(selection("codex")),
     );
-    act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
 
     apply(&mut model, ClientEvent::PairingEnded(studio()));
     act(&mut model, ReaderAct::TurnOutlook(studio()));
@@ -1002,7 +1002,7 @@ fn an_interrupts_confirmation_lapses_on_a_servers_event_as_on_the_tick() {
     apply(
         &mut model,
         ClientEvent::Catalog {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             event: Box::new(ManagedEvent::ChangeSkipped),
             moment: start() + 2 * INTERRUPT_CONFIRMATION_TIMEOUT + Duration::from_millis(2),
         },
@@ -1170,7 +1170,7 @@ fn turning_the_outlook_keeps_the_steers_followed_on_the_server_turned_from() {
     );
 
     act(&mut model, ReaderAct::TurnOutlook(studio()));
-    act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
 
     assert_eq!(
         model
@@ -1447,7 +1447,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
         );
         assert_eq!(applied.ended, Some(reference));
         assert!(applied.left);
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert!(model.open().route().is_none());
         assert_eq!(
             model.notices().showing().map(|n| n.text.as_str()),
@@ -1530,9 +1530,9 @@ fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_upd
         moment(),
     );
 
-    // Stay on Outlook::Local with a Local Session open.
+    // Stay on Origin::Local with a Local Session open.
     let local_snap = snapshot();
-    let local_ref = SessionReference::new(Outlook::Local, local_snap.session.id);
+    let local_ref = SessionReference::new(Origin::Local, local_snap.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(local_ref.clone(), moment()),
@@ -1558,7 +1558,7 @@ fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_upd
     assert!(applied.outlook_left_remote.is_none());
     assert!(model.notices().showing().is_none());
     assert_eq!(model.open().reference(), Some(&local_ref));
-    assert_eq!(model.outlook(), &Outlook::Local);
+    assert_eq!(model.outlook(), &Origin::Local);
     assert!(!model.notification_catalog_origins().contains(&studio()));
 
     // Once studio is updated and answers Available again, background notification tracking resumes.

@@ -12,7 +12,7 @@ use shaman_client_model::keys::KeySurface;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent};
 use shaman_protocol::{
-    Activity, ActivityId, Answer, ApprovalSubject, Author, GroupPosture, Outlook, Question,
+    Activity, ActivityId, Answer, ApprovalSubject, Author, GroupPosture, Origin, Question,
     QuestionAnswer, QuestionChoice, Questionnaire, QuestionnaireId, QuestionnaireOutcome,
     QuestionnaireSubmission, Remote, RemoteStatus, SessionId, SessionReference, SessionRevision,
     SessionSnapshot, SessionTimestamp, TurnId,
@@ -198,7 +198,7 @@ fn open_session_with_platform(
     );
     let _ = asked(&mut replies);
 
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     rt.update({
         let reference = reference.clone();
         move |window, _| window.open_session(reference)
@@ -854,7 +854,7 @@ fn unreachable_remote_holds_questionnaire_keeping_draft_and_retakes_when_recover
     );
     let _ = asked(&mut replies);
 
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     hand(
         &mut rt,
         RuntimeEvent::Lifecycle(ManagedEvent::Remotes(vec![Remote {

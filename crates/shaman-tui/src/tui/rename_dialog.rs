@@ -368,10 +368,10 @@ fn too_long(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Outlook, SessionId};
+    use crate::protocol::{Origin, SessionId};
 
     fn session() -> SessionReference {
-        SessionReference::new(Outlook::Local, SessionId::new())
+        SessionReference::new(Origin::Local, SessionId::new())
     }
 
     fn offered(dialog: &mut RenameDialog, session: SessionReference) {

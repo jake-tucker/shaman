@@ -2053,7 +2053,7 @@ fn other_provider_settings_render_synthetic_numeric_text_list_and_agent_selectio
         window
             .model
             .model_picker_mut()
-            .adopt_catalog(shaman_protocol::Outlook::Local, catalog);
+            .adopt_catalog(shaman_protocol::Origin::Local, catalog);
         window.settings.set_schema(SYNTHETIC_PROVIDER_OPEN_SCHEMA);
     });
     land(

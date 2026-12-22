@@ -12,7 +12,7 @@ use super::{
     Gathered, OriginRefusal, SessionOperations,
     origins::{Paired, RemoteActRefusal},
 };
-use crate::protocol::{IssueListRequest, IssueListing, Outlook};
+use crate::protocol::{IssueListRequest, IssueListing, Origin};
 
 impl SessionOperations {
     /// What the Remote `name` answers a `POST` of `body` to `path` with,
@@ -83,7 +83,7 @@ impl SessionOperations {
         };
         for (name, listed) in read {
             match listed {
-                Ok(listing) => gathered.answered.push((Outlook::Remote(name), listing)),
+                Ok(listing) => gathered.answered.push((Origin::Remote(name), listing)),
                 Err(OriginRefusal::Silent(silent)) => gathered.unanswered.push(silent),
                 Err(OriginRefusal::UnknownRemote(_)) => {}
             }

@@ -296,14 +296,14 @@ pub(crate) fn kept_going_by_a_subagent() -> SessionSnapshot {
 }
 
 /// The Remote the tests pair with.
-pub(crate) fn studio() -> shaman_protocol::Outlook {
-    shaman_protocol::Outlook::Remote("studio".to_owned())
+pub(crate) fn studio() -> shaman_protocol::Origin {
+    shaman_protocol::Origin::Remote("studio".to_owned())
 }
 
 /// Hands `event` of `origin`'s catalog stream to the model's entrance.
 pub(crate) fn catalog(
     model: &mut crate::client::ClientModel,
-    origin: &shaman_protocol::Outlook,
+    origin: &shaman_protocol::Origin,
     event: crate::events::ManagedEvent,
 ) -> crate::entrance::Applied {
     apply(
@@ -466,12 +466,12 @@ pub(crate) fn acp(
 /// The model hears `origin`'s Server push a catalog listing `providers`.
 pub(crate) fn hear_catalog(
     model: &mut crate::client::ClientModel,
-    origin: &shaman_protocol::Outlook,
+    origin: &shaman_protocol::Origin,
     providers: Vec<shaman_protocol::ProviderModelCatalog>,
 ) {
     let event =
         crate::events::ManagedEvent::ModelCatalog(shaman_protocol::ModelCatalog { providers });
-    if *origin == shaman_protocol::Outlook::Local {
+    if *origin == shaman_protocol::Origin::Local {
         own_lifecycle(model, event);
     } else {
         catalog(model, origin, event);

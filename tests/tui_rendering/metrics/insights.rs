@@ -16,7 +16,7 @@ use shaman::{
     protocol::{
         ApprovalInsights, CacheInsights, CompactionCounts, CompactionInsights, Cost, CountedCost,
         DelegationInsights, EstimatedSaving, FreedShare, InsightsQuery, InsightsReport,
-        InsightsTool, Outlook, QUARTER_HOUR_MS, QuarterHourTurns, ToolTally, TurnDurations,
+        InsightsTool, Origin, QUARTER_HOUR_MS, QuarterHourTurns, ToolTally, TurnDurations,
         TurnInsights, UsageMetricsInterval, UsageMetricsQuery,
     },
     tui::{
@@ -43,7 +43,7 @@ fn command_for_ctrl(application: &Application, code: KeyCode) -> Option<CommandI
 /// The two reads showing Insights asks for together: its own, and the
 /// one-bucket Usage Metrics read its Workspaces panel fills from.
 struct InsightsReads {
-    origin: Outlook,
+    origin: Origin,
     request_id: Uuid,
     insights: InsightsQuery,
     workspaces_request_id: Uuid,
@@ -69,7 +69,7 @@ fn expect_insights_reads(transition: ApplicationTransition) -> InsightsReads {
     }
 }
 
-fn expect_insights_read(transition: ApplicationTransition) -> (Outlook, Uuid, InsightsQuery) {
+fn expect_insights_read(transition: ApplicationTransition) -> (Origin, Uuid, InsightsQuery) {
     let reads = expect_insights_reads(transition);
     (reads.origin, reads.request_id, reads.insights)
 }
@@ -300,7 +300,7 @@ fn the_view_opens_on_overview_and_ctrl_right_reads_insights_for_the_shared_range
 
     let (origin, _, query) = expect_insights_read(ctrl(&mut application, KeyCode::Right));
 
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(
         query.interval,
         spanned(&overview),
@@ -630,7 +630,7 @@ fn insights_asked_of_a_remote_that_stopped_answering_are_refused_in_the_tab() {
     assert_eq!(insights_origin, origin);
     answer_insights(&mut application, request_id, Ok(worked()));
     studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
-    grace_elapses(&mut application, Outlook::Remote("studio".to_owned()));
+    grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
 
     assert_eq!(
         press(&mut application, '2'),
@@ -663,7 +663,7 @@ fn turning_the_outlook_beneath_insights_reads_both_tabs_from_the_server_it_now_n
 
     let reads = expect_insights_reads(remove_studio(&mut application));
 
-    assert_eq!(reads.origin, Outlook::Local);
+    assert_eq!(reads.origin, Origin::Local);
     let rows = screen(&application);
     row(&rows, "Reading insights…");
     assert!(
@@ -674,7 +674,7 @@ fn turning_the_outlook_beneath_insights_reads_both_tabs_from_the_server_it_now_n
     let (origin, _, _) = expect_read(ctrl(&mut application, KeyCode::Left));
     assert_eq!(
         origin,
-        Outlook::Local,
+        Origin::Local,
         "studio's Overview went with the outlook, so this machine's is read"
     );
 }

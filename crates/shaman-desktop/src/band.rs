@@ -22,7 +22,7 @@ use shaman_client_model::header::{INITIALISING_TITLE, SessionHeader};
 use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::subagent_tree::TrailCrumb;
 use shaman_client_model::working::WorkingState;
-use shaman_protocol::Outlook;
+use shaman_protocol::Origin;
 
 use crate::icons;
 use crate::platform::Controls;
@@ -75,7 +75,7 @@ pub(crate) struct OwnedCheckout {
 /// switches and restore visited sessions on frame 0 without bleeding another origin's status.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OwnedSessionHeader {
-    pub(crate) origin: Outlook,
+    pub(crate) origin: Origin,
     pub(crate) remote_unreachable: bool,
     pub(crate) icon: Option<char>,
     pub(crate) title: String,
@@ -87,7 +87,7 @@ pub(crate) struct OwnedSessionHeader {
 }
 
 impl OwnedSessionHeader {
-    fn from_header(origin: Outlook, remote_unreachable: bool, header: &SessionHeader<'_>) -> Self {
+    fn from_header(origin: Origin, remote_unreachable: bool, header: &SessionHeader<'_>) -> Self {
         Self {
             origin,
             remote_unreachable,
@@ -913,7 +913,7 @@ mod tests {
             let association = open.checkout.clone().unwrap();
             crate::fixtures::reads_branch(
                 window,
-                &shaman_protocol::Outlook::Local,
+                &shaman_protocol::Origin::Local,
                 &association,
                 "moved",
             );
@@ -1032,7 +1032,7 @@ mod tests {
         use shaman_client_model::events::SubagentTreeEvent;
         use shaman_client_runtime::RuntimeEvent;
         use shaman_protocol::{
-            ActivityStatus, Outlook, SessionReference, SubagentTreeRevision, SubagentTreeSnapshot,
+            ActivityStatus, Origin, SessionReference, SubagentTreeRevision, SubagentTreeSnapshot,
         };
 
         let mut rt = Opening::new().open().rt;
@@ -1050,14 +1050,14 @@ mod tests {
             shaman_protocol::CheckoutKind::Main,
         );
         session_a.checkout = Some(assoc_a.clone());
-        let ref_a = SessionReference::new(Outlook::Local, session_a.id);
+        let ref_a = SessionReference::new(Origin::Local, session_a.id);
         let mut snap_a = crate::fixtures::snapshot(&session_a, "Parent session");
         snap_a.icon = Some(ICON.to_owned());
 
         rt.update({
             let ref_a = ref_a.clone();
             move |w, _| {
-                crate::fixtures::reads_branch(w, &Outlook::Local, &assoc_a, "main");
+                crate::fixtures::reads_branch(w, &Origin::Local, &assoc_a, "main");
                 w.open_session(ref_a);
             }
         });
@@ -1081,7 +1081,7 @@ mod tests {
         // 2. Switch to an unvisited Subagent B — before SessionAttached arrives, the band stays mounted.
         let sub_b =
             crate::fixtures::subagent_session(session_a.id, "claude", Some("claude-sonnet-4-6"));
-        let ref_b = SessionReference::new(Outlook::Local, sub_b.id);
+        let ref_b = SessionReference::new(Origin::Local, sub_b.id);
         let tree = SubagentTreeSnapshot {
             revision: SubagentTreeRevision::INITIAL,
             top_level: crate::fixtures::tree_top_level(

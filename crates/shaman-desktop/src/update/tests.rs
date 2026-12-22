@@ -465,7 +465,7 @@ fn the_applying_overlay_says_the_helpers_phase_and_stands_in_for_the_reconnect_o
     );
     hand(
         &mut window.rt,
-        RuntimeEvent::GraceElapsed(shaman_protocol::Outlook::Local),
+        RuntimeEvent::GraceElapsed(shaman_protocol::Origin::Local),
     );
     assert!(window.rt.state.model.connection().local_loss_presented());
     assert!(!present(&window.rt, "reconnect-overlay"));
@@ -1031,7 +1031,7 @@ fn review_under_the_reconnect_overlay_leaves_the_settings_view_open_and_opens_no
     );
     hand(
         &mut window.rt,
-        RuntimeEvent::GraceElapsed(shaman_protocol::Outlook::Local),
+        RuntimeEvent::GraceElapsed(shaman_protocol::Origin::Local),
     );
     assert!(window.rt.state.reconnect_overlay_open());
     window.rt.update(|window, _| window.open_update_sheet());

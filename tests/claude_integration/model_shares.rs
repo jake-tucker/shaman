@@ -16,7 +16,7 @@ use crate::support::usage::{self, by_model, share, usd};
 use serde_json::json;
 use shaman::protocol::{
     AgentSelection, Cost, ModelId, ModelOptionChoiceId, ModelOptionId, ModelOptionSelection,
-    ModelOptionValue, ModelShare, Outlook, ProviderId, SessionSnapshot, TurnStatus, Usage,
+    ModelOptionValue, ModelShare, Origin, ProviderId, SessionSnapshot, TurnStatus, Usage,
     UsageMetricsKey, UsageMetricsModelView, UsageMetricsReport,
 };
 
@@ -442,13 +442,13 @@ async fn a_turn_under_default_is_read_under_the_model_it_resolved_to_in_the_actu
         .expect("discover Claude Models");
     let actual = session
         .client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .usage_metrics(&by_model(UsageMetricsModelView::Actual))
         .await
         .expect("read Usage Metrics in the Actual view");
     let selected = session
         .client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .usage_metrics(&by_model(UsageMetricsModelView::Selected))
         .await
         .expect("read Usage Metrics in the Selected view");
@@ -698,7 +698,7 @@ async fn a_model_reached_at_another_raw_id_is_one_actual_model_under_its_canonic
         .expect("discover Claude Models");
     let actual = session
         .client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .usage_metrics(&by_model(UsageMetricsModelView::Actual))
         .await
         .expect("read Usage Metrics in the Actual view");
@@ -785,7 +785,7 @@ async fn a_share_under_a_canonical_id_is_labelled_by_the_row_resolving_to_its_da
 
     let actual = session
         .client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .usage_metrics(&by_model(UsageMetricsModelView::Actual))
         .await
         .expect("read Usage Metrics in the Actual view");
@@ -821,7 +821,7 @@ async fn both_views(session: &DurableSession) -> (UsageMetricsReport, UsageMetri
         .await
         .expect("discover Claude Models");
     let read = |model_view| {
-        let client = session.client.outlook(Outlook::Local);
+        let client = session.client.outlook(Origin::Local);
         async move {
             client
                 .usage_metrics(&by_model(model_view))

@@ -14,7 +14,7 @@ use shaman::{
         AttachmentDescriptor, AttachmentId, AttachmentKind, CodexApprovalPolicy, CodexSandboxMode,
         CreateSessionRequest, Health, IdentityBacking, IdentityStanding, InitialPrompt,
         IssueInviteRequest, LifecycleState, ListenerState, ModelAvailability, ModelDescriptor,
-        ModelId, Outlook, PROTOCOL_VERSION, PromptDelivery, PromptId, ProviderId,
+        ModelId, Origin, PROTOCOL_VERSION, PromptDelivery, PromptId, ProviderId,
         RedeemInviteRequest, RemoteRemoval, RemoteStatus, ResolveWorkspaceRequest,
         SERVER_SHUTDOWN_EVENT, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, ServerIdentity,
         ServerShutdown, SessionError, SessionErrorCode, SessionSnapshot, SessionUpdate,
@@ -1721,7 +1721,7 @@ async fn disabling_serving_ends_a_live_peer_stream_without_disturbing_local_clie
         .expect("turn Serving back on through the same local Client");
     assert_eq!(pair.serving.serving_address(), Some(serving_address));
     pair.connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .list_sessions(None)
         .await
         .expect("the existing Pairing authenticates against the reused Server identity");
@@ -1738,7 +1738,7 @@ async fn outlook_client_lists_its_remotes_workspace_registry() {
     let workspace = tempfile::tempdir().expect("create Serving Workspace");
     let resolved = pair
         .serving_client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .resolve_workspace(ResolveWorkspaceRequest {
             checkout_id: None,
             remembered_execution_directory: None,
@@ -1757,7 +1757,7 @@ async fn outlook_client_lists_its_remotes_workspace_registry() {
 
     let listing = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .list_workspaces()
         .await
         .expect("list the Remote's Workspaces through the local Server");
@@ -1792,7 +1792,7 @@ async fn a_remotes_workspace_listing_reaches_a_client_through_the_pairing() {
     let described = async |path: &std::path::Path, description: &str| {
         let resolved = pair
             .serving_client
-            .outlook(Outlook::Local)
+            .outlook(Origin::Local)
             .resolve_workspace(ResolveWorkspaceRequest {
                 checkout_id: None,
                 remembered_execution_directory: None,
@@ -1813,7 +1813,7 @@ async fn a_remotes_workspace_listing_reaches_a_client_through_the_pairing() {
     let notes = described(notes.path(), "Where the notes are kept.").await;
     let mut catalog = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .subscribe_catalog();
     let mut next_heard = async || {
         let mut paths = support::next_workspace_listing(async || catalog.next().await)
@@ -1864,7 +1864,7 @@ async fn outlook_client_runs_session_commands_and_streams_against_its_remote() {
     let workspace = tempfile::tempdir().expect("create Serving Workspace");
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let mut catalog = remote.subscribe_catalog();
     let initial = timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
         .await
@@ -2013,7 +2013,7 @@ async fn a_remote_session_is_moved_by_its_owning_server() {
     .await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
@@ -2154,7 +2154,7 @@ async fn successive_remote_requests_reuse_transport_while_an_outlook_holds_inter
     let mut pair = paired_servers("remote-transport-reuse").await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let mut catalog = remote.subscribe_catalog();
     timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
         .await
@@ -2200,7 +2200,7 @@ async fn a_connection_that_never_finishes_its_handshake_holds_up_no_peer() {
 
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     timeout(PROGRESS_DEADLINE, remote.list_sessions(None))
         .await
         .expect("the Peer is answered while the silent connection waits")
@@ -2340,11 +2340,11 @@ async fn catalog_subscriptions_hold_independent_interest_in_two_remotes() {
 
     let mut workstation_catalog = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .subscribe_catalog();
     let laptop_outlook = pair
         .connecting_client
-        .outlook(Outlook::Remote("laptop".to_owned()));
+        .outlook(Origin::Remote("laptop".to_owned()));
     let mut laptop_catalog = laptop_outlook.subscribe_catalog();
     for catalog in [&mut workstation_catalog, &mut laptop_catalog] {
         assert!(matches!(
@@ -2432,7 +2432,7 @@ async fn remote_requests_remember_the_last_route_that_answered() {
     pair.wire.set_online(false).await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
 
     remote
         .list_sessions(None)
@@ -2466,7 +2466,7 @@ async fn a_remote_remembers_the_way_that_last_answered_across_a_restart() {
     let mut pair = paired_servers_with_alternate_route("remote-last-way-restart", true).await;
     pair.wire.set_online(false).await;
     pair.connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .list_sessions(None)
         .await
         .expect("Remote listing falls back to the Invite's second way");
@@ -2480,7 +2480,7 @@ async fn a_remote_remembers_the_way_that_last_answered_across_a_restart() {
         .expect("the test Pairing has a second way")
         .opened_connections();
     pair.connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .list_sessions(None)
         .await
         .expect("Remote listing answers after the restart");
@@ -2507,7 +2507,7 @@ async fn a_remote_catalog_interest_retries_a_transient_drop_with_injected_backof
     let mut pair = paired_servers("remote-transient-recovery").await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let mut catalog = remote.subscribe_catalog();
     assert!(matches!(
         timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
@@ -2572,7 +2572,7 @@ async fn dropping_remote_catalog_interest_stops_its_retry_loop() {
     let mut pair = paired_servers("remote-interest-release").await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let mut catalog = remote.subscribe_catalog();
     timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
         .await
@@ -2607,7 +2607,7 @@ async fn revocation_stops_remote_catalog_retries_and_surfaces_a_terminal_status(
     let mut pair = paired_servers("remote-live-revocation").await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let mut catalog = remote.subscribe_catalog();
     timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
         .await
@@ -2664,7 +2664,7 @@ async fn revocation_stops_retries_when_a_remote_session_is_the_only_interest() {
     let mut pair = paired_servers("remote-session-revocation").await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let workspace = tempfile::tempdir().expect("create Serving Workspace");
     let created = remote
         .create_session(CreateSessionRequest {
@@ -2730,7 +2730,7 @@ async fn a_remote_session_as_the_only_interest_recovers_with_the_injected_backof
     let mut pair = paired_servers("remote-session-recovery").await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let workspace = tempfile::tempdir().expect("create Serving Workspace");
     let created = remote
         .create_session(CreateSessionRequest {
@@ -2809,7 +2809,7 @@ async fn outlook_client_resolves_workspace_paths_on_its_remote() {
     std::fs::create_dir(&nested).expect("create nested Remote Workspace");
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
 
     let resolved = remote
         .resolve_workspace(ResolveWorkspaceRequest {
@@ -2928,7 +2928,7 @@ async fn a_remote_workspace_s_description_is_set_at_its_origin() {
     let workspace = tempfile::tempdir().expect("create Remote Workspace");
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let mut catalog = remote.subscribe_catalog();
     assert!(matches!(
         timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
@@ -3025,7 +3025,7 @@ async fn a_remote_workspace_s_description_is_set_at_its_origin() {
     )
     .await
     .expect("attach a later Client");
-    let later_remote = later.outlook(Outlook::Remote("workstation".to_owned()));
+    let later_remote = later.outlook(Origin::Remote("workstation".to_owned()));
     let listed = later_remote
         .list_sessions(None)
         .await
@@ -3478,7 +3478,7 @@ async fn a_serving_server_that_no_longer_speaks_with_its_peer_is_status_and_refu
     assert_eq!(status.status, RemoteStatus::Ahead);
 
     let mut catalog = connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .subscribe_catalog();
     let terminal = timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
         .await
@@ -4597,7 +4597,7 @@ async fn a_remote_renamed_removed_and_paired_by_one_client_is_told_to_another() 
         .expect("rename the Remote from the other Client");
     assert_eq!(support::next_remote_names(&mut watching).await, ["studio"]);
 
-    let studio = watching.outlook(Outlook::Remote("studio".to_owned()));
+    let studio = watching.outlook(Origin::Remote("studio".to_owned()));
     let mut catalog = studio.subscribe_catalog();
     assert!(matches!(
         timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
@@ -4805,7 +4805,7 @@ async fn an_attachment_check_through_the_proxy_keeps_the_reason_for_a_not_found(
 
     let remote = pair
         .connecting_client
-        .outlook(shaman::protocol::Outlook::Remote("workstation".to_owned()));
+        .outlook(shaman::protocol::Origin::Remote("workstation".to_owned()));
     assert!(
         remote
             .attachment_exists(&stored.id)
@@ -4845,7 +4845,7 @@ async fn an_attachment_check_through_the_proxy_keeps_the_reason_for_a_not_found(
         "remote_not_found"
     );
     pair.connecting_client
-        .outlook(shaman::protocol::Outlook::Remote(
+        .outlook(shaman::protocol::Origin::Remote(
             "no-such-machine".to_owned(),
         ))
         .attachment_exists(&stored.id)
@@ -5248,7 +5248,7 @@ async fn a_remote_is_paired_and_reached_through_the_proxy_its_server_is_given() 
     );
 
     pair.connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .list_sessions(None)
         .await
         .expect("the Remote answers through the proxy");
@@ -5279,7 +5279,7 @@ async fn a_remote_whose_address_no_proxy_exempts_is_reached_directly() {
     .await;
 
     pair.connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()))
+        .outlook(Origin::Remote("workstation".to_owned()))
         .list_sessions(None)
         .await
         .expect("the Remote answers directly");
@@ -6901,7 +6901,7 @@ async fn remote_catalog_delivers_model_names_and_updates_without_listing_models(
         paired_servers_with_runtime("remote-model-catalog", false, Some(runtime.clone())).await;
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".into()));
+        .outlook(Origin::Remote("workstation".into()));
     let mut subscription = remote.subscribe_catalog();
     let catalog = timeout(PROGRESS_DEADLINE, async {
         loop {
@@ -6980,7 +6980,7 @@ async fn the_subagent_tree_streams_through_a_remote_outlook() {
     let workspace = tempfile::tempdir().expect("create Serving Workspace");
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let created = remote
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),

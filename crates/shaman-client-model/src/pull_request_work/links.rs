@@ -843,7 +843,7 @@ impl PullRequestWork {
     pub(super) fn take_checks(
         &mut self,
         id: u64,
-        at: &(shaman_protocol::Outlook, PullRequestRef),
+        at: &(shaman_protocol::Origin, PullRequestRef),
         result: Result<WorkResponse, WorkFailure>,
     ) {
         let now = self.now();
@@ -886,7 +886,7 @@ impl PullRequestWork {
 
     pub(super) fn take_issue_statuses(
         &mut self,
-        origin: &shaman_protocol::Outlook,
+        origin: &shaman_protocol::Origin,
         result: Result<WorkResponse, WorkFailure>,
     ) {
         // An issue whose tracker does not say is shown without a state.
@@ -1338,4 +1338,4 @@ fn issue_in(
 }
 
 /// The states held of issues, so the parent need not name their type.
-pub(super) type IssueStates = BTreeMap<(shaman_protocol::Outlook, IssueRef), IssueState>;
+pub(super) type IssueStates = BTreeMap<(shaman_protocol::Origin, IssueRef), IssueState>;

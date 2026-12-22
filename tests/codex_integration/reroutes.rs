@@ -9,7 +9,7 @@ use crate::codex_integration::usage::{MeteredSession, metered_session, settled_t
 use shaman::{
     managed_client::ManagedClient,
     protocol::{
-        Activity, Cost, MessageRole, ModelAttribution, ModelId, ModelShare, Outlook, ProviderId,
+        Activity, Cost, MessageRole, ModelAttribution, ModelId, ModelShare, Origin, ProviderId,
         Reroute, SessionSnapshot, SessionTimestamp, TurnStatus, Usage, UsageMetricsBreakdown,
         UsageMetricsInterval, UsageMetricsKey, UsageMetricsModelView, UsageMetricsQuery,
         UsageMetricsReport,
@@ -189,7 +189,7 @@ async fn by_model(client: &ManagedClient, model_view: UsageMetricsModelView) -> 
         end: SessionTimestamp(i64::MAX as u64),
     };
     let report = client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .usage_metrics(&UsageMetricsQuery {
             buckets: vec![all],
             breakdown: UsageMetricsBreakdown::Model,

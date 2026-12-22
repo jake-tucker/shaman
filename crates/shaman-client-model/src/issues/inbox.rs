@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use shaman_protocol::{
     ISSUE_MENTIONS_AND_SORT_SINCE, IssueDetail, IssueErrorKind, IssueListError, IssueListRequest,
-    IssueListSort, IssueListState, IssueRef, IssueScopes, IssueStateCategory, IssueSummary,
-    Outlook, ResolvedIssueUrl, SessionTimestamp, Workspace, WorkspaceId,
+    IssueListSort, IssueListState, IssueRef, IssueScopes, IssueStateCategory, IssueSummary, Origin,
+    ResolvedIssueUrl, SessionTimestamp, Workspace, WorkspaceId,
 };
 
 use super::{
@@ -172,7 +172,7 @@ pub enum InboxStanding {
 /// Why part of the inbox could not be read, said above what could.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IssuesBanner {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub guidance: Guidance,
 }
 
@@ -186,7 +186,7 @@ impl IssuesBrowser {
         &self.filter
     }
 
-    fn in_scope(&self) -> Vec<Outlook> {
+    fn in_scope(&self) -> Vec<Origin> {
         self.origins
             .iter()
             .filter(|origin| self.scope.includes(origin))
@@ -282,7 +282,7 @@ impl IssuesBrowser {
     pub(super) fn take_what_it_speaks(
         &mut self,
         id: u64,
-        origin: &Outlook,
+        origin: &Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         if let Some(server) = self
@@ -299,7 +299,7 @@ impl IssuesBrowser {
 
     /// What `origin` cannot do of the filter shown for being older than this
     /// machine, and which side updating puts it right.
-    fn behind_guidance(&self, origin: &Outlook, server: &ServerIssues) -> Option<Guidance> {
+    fn behind_guidance(&self, origin: &Origin, server: &ServerIssues) -> Option<Guidance> {
         let remote = plain::one_line(origin.remote_name()?);
         let wire = &self.filter.wire;
         let warning = |message, presentation| Guidance {
@@ -395,7 +395,7 @@ impl IssuesBrowser {
 
     pub(super) fn take_scopes(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         // A Server that cannot say its scopes cannot list them either, and
@@ -408,7 +408,7 @@ impl IssuesBrowser {
 
     pub(super) fn take_workspaces(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         if let Ok(IssuesResponse::Workspaces(workspaces)) = result {
@@ -423,7 +423,7 @@ impl IssuesBrowser {
     fn as_changed(
         &self,
         id: u64,
-        origin: &Outlook,
+        origin: &Origin,
         entries: Vec<IssueSummary>,
     ) -> Vec<IssueSummary> {
         entries
@@ -457,7 +457,7 @@ impl IssuesBrowser {
     /// The issues filed here on `origin` that its listing does not show and
     /// the filter plainly does: a search index takes a moment to learn of
     /// one.
-    fn filed(&self, origin: &Outlook, listed: &[IssueSummary]) -> Vec<IssueSummary> {
+    fn filed(&self, origin: &Origin, listed: &[IssueSummary]) -> Vec<IssueSummary> {
         let wire = &self.filter.wire;
         if !wire.text.is_empty()
             || !wire.labels.is_empty()
@@ -502,7 +502,7 @@ impl IssuesBrowser {
     pub(super) fn take_listing(
         &mut self,
         id: u64,
-        origin: &Outlook,
+        origin: &Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         let result = answered!(result, List);
@@ -545,7 +545,7 @@ impl IssuesBrowser {
     pub(super) fn take_more(
         &mut self,
         id: u64,
-        origin: &Outlook,
+        origin: &Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         let result = answered!(result, List);
@@ -919,7 +919,7 @@ impl IssuesBrowser {
 
     /// The Server to ask which issue `url` names: the first with a tracker
     /// on its host, and this machine's where none is known to have one.
-    fn server_recognising(&self, url: &str) -> Outlook {
+    fn server_recognising(&self, url: &str) -> Origin {
         let host = url
             .split_once("://")
             .map_or(url, |(_, rest)| rest)
@@ -962,7 +962,7 @@ impl IssuesBrowser {
     pub(super) fn take_url(
         &mut self,
         id: u64,
-        origin: Outlook,
+        origin: Origin,
         result: Result<IssuesResponse, IssueFailure>,
     ) {
         // A reader who has turned to anything else since is left there.

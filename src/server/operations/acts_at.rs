@@ -39,7 +39,7 @@ use super::{
 };
 use crate::protocol::{
     ActId, AdmitPromptRequest, Author, InterruptOutcome, MoveDestination, MoveOutcome,
-    MoveSessionRequest, Outlook, PROMPT_ADMISSION_HEADER, PromptAdmission, PromptId,
+    MoveSessionRequest, Origin, PROMPT_ADMISSION_HEADER, PromptAdmission, PromptId,
     QuestionnaireId, QuestionnaireSubmission, ResolveWorkspaceRequest, ResolvedWorkspace,
     SessionErrorCode, SessionId, SessionSummary, SetWorkspaceDescriptionRequest,
     SettleSessionRequest, WorkspaceListing,
@@ -95,15 +95,15 @@ impl SessionOperations {
     /// refuse it for a Sidekick of its own (ADR 0043).
     async fn dispatch<A, T, R>(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         act: A,
         acting: Acting<'_>,
         here: impl AsyncFnOnce(A) -> Result<T, R>,
         there: impl AsyncFnOnce(&str, ActId, A) -> Result<T, RemoteActRefusal>,
     ) -> Result<T, ActRefusal<R>> {
         match origin {
-            Outlook::Local => here(act).await.map_err(ActRefusal::Here),
-            Outlook::Remote(name) => {
+            Origin::Local => here(act).await.map_err(ActRefusal::Here),
+            Origin::Remote(name) => {
                 if let Some(sidekick) = acting.author.sidekick_session()
                     && self
                         .sessions
@@ -134,7 +134,7 @@ impl SessionOperations {
     /// it — or nothing, for a retry that found it admitted already.
     pub(crate) async fn admit_prompt_at(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         session_id: SessionId,
         request: AdmitPromptRequest,
         author: Author,
@@ -182,7 +182,7 @@ impl SessionOperations {
     /// [`Self::interrupt_session`] interrupts one here.
     pub(crate) async fn interrupt_session_at(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         session_id: SessionId,
         author: Author,
     ) -> Result<InterruptOutcome, ActRefusal<InterruptRefusal>> {
@@ -232,7 +232,7 @@ impl SessionOperations {
     /// left standing.
     pub(crate) async fn settle_session_at(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         session_id: SessionId,
         settled: bool,
         author: Author,
@@ -270,7 +270,7 @@ impl SessionOperations {
     /// `author`, as [`Self::answer_questionnaire`] answers one here.
     pub(crate) async fn answer_questionnaire_at(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         session_id: SessionId,
         id: QuestionnaireId,
         submission: QuestionnaireSubmission,
@@ -280,7 +280,7 @@ impl SessionOperations {
         // Subagent hears of that work through Subagent Reports alone, so it
         // is owed no Sidekick Report of the answer (ADR-0095).
         let own_tree = match (origin, author.sidekick_session()) {
-            (Outlook::Remote(name), Some(sidekick)) => {
+            (Origin::Remote(name), Some(sidekick)) => {
                 self.stands_in_own_remote_tree(sidekick, name, session_id)
                     .await
             }
@@ -321,7 +321,7 @@ impl SessionOperations {
     /// own home and the Session's directory there.
     pub(crate) async fn move_session_at(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         session_id: SessionId,
         destination: MoveDestination,
         author: Author,

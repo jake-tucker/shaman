@@ -503,7 +503,7 @@ fn landing_remote_and_path_icons_are_measured_by_existing_truncation() {
     show_icons(&mut app);
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
     app.handle_event(ApplicationEvent::WorkspaceResolved {
-        outlook: Outlook::Remote("studio".to_owned()),
+        outlook: Origin::Remote("studio".to_owned()),
         surface: shaman::tui::WorkspaceResolutionSurface::Outlook,
         request_id: 2,
         result: Ok(layout.context.clone()),
@@ -1065,7 +1065,7 @@ fn on_a_remote_the_remotes_name_opens_connect_and_the_workspace_after_it_the_wor
         let mut app = layout.app();
         crate::tui_rendering::connecting::turn_to_studio(&mut app);
         app.handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             surface: shaman::tui::WorkspaceResolutionSurface::Outlook,
             request_id: 2,
             result: Ok(layout.context.clone()),
@@ -1183,7 +1183,7 @@ fn pressing_the_subdirectory_beneath_the_landing_composer_opens_the_directory_br
         };
         assert_eq!(
             (outlook, &request.path),
-            (&Outlook::Local, &layout.nested),
+            (&Origin::Local, &layout.nested),
             "{}: the root is the subdirectory, on the outlook's server",
             framing.what
         );
@@ -1251,7 +1251,7 @@ fn pressing_the_subdirectory_is_refused_while_the_remote_is_unreachable() {
     // The Remote spells its paths for the Landing, which is what lets the
     // Landing say where within the Worktree it works.
     app.handle_event(ApplicationEvent::OriginCatalog {
-        outlook: Outlook::Remote("studio".to_owned()),
+        outlook: Origin::Remote("studio".to_owned()),
         event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
             workspace_paths: shaman::paths::workspace_paths_from_home(Some(&layout.root)),
             revision: SessionCatalogRevision::INITIAL,
@@ -1261,7 +1261,7 @@ fn pressing_the_subdirectory_is_refused_while_the_remote_is_unreachable() {
     })
     .unwrap();
     app.handle_event(ApplicationEvent::WorkspaceResolved {
-        outlook: Outlook::Remote("studio".to_owned()),
+        outlook: Origin::Remote("studio".to_owned()),
         surface: shaman::tui::WorkspaceResolutionSurface::Outlook,
         request_id: 2,
         result: Ok(layout.context.clone()),
@@ -1450,7 +1450,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
     let mut app = layout.app();
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
     app.handle_event(ApplicationEvent::WorkspaceResolved {
-        outlook: Outlook::Remote("studio".to_owned()),
+        outlook: Origin::Remote("studio".to_owned()),
         surface: WorkspaceResolutionSurface::Outlook,
         request_id: 2,
         result: Ok(layout.at(&layout.main)),
@@ -1463,7 +1463,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
     else {
         panic!("Remote owns checkout discovery")
     };
-    assert_eq!(*outlook, Outlook::Remote("studio".to_owned()));
+    assert_eq!(*outlook, Origin::Remote("studio".to_owned()));
     assert_eq!(
         request
             .remembered_execution_directory
@@ -1495,7 +1495,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
     assert!(matches!(
         key(&mut app, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             ..
         }
     ));
@@ -1506,7 +1506,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
     else {
         panic!("Local context resolves locally")
     };
-    assert_eq!(*outlook, Outlook::Local);
+    assert_eq!(*outlook, Origin::Local);
     assert_eq!(
         request
             .remembered_execution_directory
@@ -2775,7 +2775,7 @@ fn a_lost_remote_refuses_a_removal_in_the_selector_and_escape_steps_out() {
     let mut app = layout.app();
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
     app.handle_event(ApplicationEvent::WorkspaceResolved {
-        outlook: Outlook::Remote("studio".to_owned()),
+        outlook: Origin::Remote("studio".to_owned()),
         surface: shaman::tui::WorkspaceResolutionSurface::Outlook,
         request_id: 2,
         result: Ok(layout.context.clone()),
@@ -2846,7 +2846,7 @@ fn a_lost_remote_refuses_a_worktree_in_the_selector_and_escape_closes_it() {
     let mut app = layout.app();
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
     app.handle_event(ApplicationEvent::WorkspaceResolved {
-        outlook: Outlook::Remote("studio".to_owned()),
+        outlook: Origin::Remote("studio".to_owned()),
         surface: shaman::tui::WorkspaceResolutionSurface::Outlook,
         request_id: 2,
         result: Ok(layout.context.clone()),

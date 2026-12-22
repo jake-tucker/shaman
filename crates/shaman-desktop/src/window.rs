@@ -1610,13 +1610,13 @@ mod tests {
             asks.iter().any(|ask| matches!(
                 ask,
                 crate::run::Ask::Runtime(RuntimeRequest::ListSessions(request))
-                    if *request.outlook() == shaman_protocol::Outlook::Local
+                    if *request.outlook() == shaman_protocol::Origin::Local
             )),
             "this machine's Sessions are listed under Everywhere: {asks:?}"
         );
         assert_eq!(
             rt.state.model.sidebar().everywhere_origins(),
-            [shaman_protocol::Outlook::Local]
+            [shaman_protocol::Origin::Local]
         );
     }
 
@@ -1646,10 +1646,7 @@ mod tests {
                 .model
                 .sidebar_mut()
                 .choose_scope(SidebarListingScope::Everywhere);
-            crate::fixtures::turned(
-                window,
-                shaman_protocol::Outlook::Remote("studio".to_owned()),
-            );
+            crate::fixtures::turned(window, shaman_protocol::Origin::Remote("studio".to_owned()));
             window.leave_session();
         });
         one.frame(0.0);
@@ -1660,7 +1657,7 @@ mod tests {
             other.model.sidebar().scope(),
             &SidebarListingScope::AllWorkspaces
         );
-        assert_eq!(other.model.outlook(), &shaman_protocol::Outlook::Local);
+        assert_eq!(other.model.outlook(), &shaman_protocol::Origin::Local);
         assert!(other.model.open().route().is_some());
         assert_eq!(one.panes.sidebar.width(), dragged);
         assert!(!one.panes.aside.is_open());

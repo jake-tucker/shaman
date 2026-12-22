@@ -16,7 +16,7 @@ use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::rename_dialog::RenameDialog;
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::{Outlook, SessionReference};
+use shaman_protocol::{Origin, SessionReference};
 
 use crate::run::Ask;
 use crate::window::Window;
@@ -93,7 +93,7 @@ impl SessionDialogs {
     }
 
     /// Closes any open dialog targeting `origin` once that Remote is removed, revoked, or incompatible.
-    pub(crate) fn cleanup_origin(&mut self, origin: &Outlook) -> Option<Ask> {
+    pub(crate) fn cleanup_origin(&mut self, origin: &Origin) -> Option<Ask> {
         if self
             .context
             .session()
@@ -105,7 +105,7 @@ impl SessionDialogs {
     }
 
     /// Closes any open dialog that would change a Session or Workspace of `origin`, which no longer lets this side.
-    pub(crate) fn let_go_of_changes_on(&mut self, origin: &Outlook) -> Option<Ask> {
+    pub(crate) fn let_go_of_changes_on(&mut self, origin: &Origin) -> Option<Ask> {
         let mut ask = None;
         if self
             .rename

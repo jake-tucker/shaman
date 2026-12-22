@@ -9,7 +9,7 @@ use serde_json::json;
 use shaman::{
     managed_client::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     protocol::{
-        Activity, ActivityId, MessageRole, Outlook, SessionId, SessionReference, SessionSnapshot,
+        Activity, ActivityId, MessageRole, Origin, SessionId, SessionReference, SessionSnapshot,
         SessionUpdate, TranscriptItem,
     },
     tui::{Application, ApplicationEvent, CommandId, SemanticCommandId},
@@ -22,8 +22,8 @@ use crate::tui_rendering::support::{
 
 const NEWER: &str = "studio runs a newer Shaman; some things may not show";
 
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 /// `value`, read as a Remote newer than this build sends it.
@@ -243,7 +243,7 @@ fn each_newer_remote_is_said_of_in_its_own_right() {
     // and its trees.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("attic".to_owned()),
+            outlook: Origin::Remote("attic".to_owned()),
             event: ManagedEvent::ChangeSkipped,
         })
         .expect("take attic's skipped change");

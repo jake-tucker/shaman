@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 
 use shaman_protocol::{
-    Outlook, SessionListItem,
+    Origin, SessionListItem,
     update::{
         ApplyJournal, ApplyPhase, InstallKind, ManualGuidance, ManualReason, ReleaseNotesResponse,
         ReleaseSummary, ReleaseTrack, RollbackNotice, UpdateEligibility, UpdateFailurePhase,
@@ -1258,7 +1258,7 @@ pub fn rollback_notice_text(notice: &RollbackNotice) -> String {
 
 /// What a confirmation says of where an apply reaches, the Outlook turned as
 /// `outlook` is: this machine alone, and never a Remote's Sessions.
-pub fn scope_sentence(outlook: &Outlook) -> String {
+pub fn scope_sentence(outlook: &Origin) -> String {
     match outlook.remote_name() {
         None => {
             "This updates and restarts Shaman on this machine. Every session is kept.".to_owned()

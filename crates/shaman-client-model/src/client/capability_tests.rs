@@ -5,7 +5,7 @@
 //! from an older Server names none.
 
 use shaman_protocol::{
-    AgentSelection, AttachmentId, ModelId, Outlook, PromptDelivery, PromptStatus,
+    AgentSelection, AttachmentId, ModelId, Origin, PromptDelivery, PromptStatus,
     ProviderCapabilities, ProviderId, ProviderKind, TurnStatus,
 };
 
@@ -35,7 +35,7 @@ fn declaring(change: impl FnOnce(&mut ProviderCapabilities)) -> ProviderCapabili
 fn hear_local(model: &mut ClientModel, gemini: ProviderCapabilities) {
     hear_catalog(
         model,
-        &Outlook::Local,
+        &Origin::Local,
         vec![
             listed(
                 "codex",
@@ -273,7 +273,7 @@ fn a_session_still_loading_takes_its_draft_for_no_providers_but_its_own() {
 #[test]
 fn a_paired_remotes_acp_provider_is_named_by_the_plug_as_a_local_one_is() {
     let mut model = model();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     hear_catalog(
         &mut model,
         &studio,
@@ -287,8 +287,8 @@ fn a_paired_remotes_acp_provider_is_named_by_the_plug_as_a_local_one_is() {
     );
     assert_eq!(picker.display_name_on(&studio, &gemini), "Gemini");
     // Nothing this machine's own Server lists says what it is here.
-    assert_eq!(picker.glyph_on(&Outlook::Local, &gemini), None);
-    assert_eq!(picker.display_name_on(&Outlook::Local, &gemini), "gemini");
+    assert_eq!(picker.glyph_on(&Origin::Local, &gemini), None);
+    assert_eq!(picker.display_name_on(&Origin::Local, &gemini), "gemini");
 
     hear_local(&mut model, ProviderCapabilities::default());
     choose(&mut model, "gemini");
@@ -305,16 +305,16 @@ fn a_native_provider_without_declared_capabilities_falls_back_on_the_floor() {
     let mut model = model();
     hear_catalog(
         &mut model,
-        &Outlook::Local,
+        &Origin::Local,
         vec![listed("claude", "Claude", None, None)],
     );
     let picker = model.model_picker();
     let claude = ProviderId::new("claude");
     let floor = crate::providers::floor_capabilities(&claude);
-    assert_eq!(picker.capabilities_on(&Outlook::Local, &claude), floor);
+    assert_eq!(picker.capabilities_on(&Origin::Local, &claude), floor);
     assert!(floor.supports_subagent_stop);
     assert_eq!(
-        picker.glyph_on(&Outlook::Local, &claude),
+        picker.glyph_on(&Origin::Local, &claude),
         shaman_icons::provider_glyph("claude")
     );
 }

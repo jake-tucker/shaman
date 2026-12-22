@@ -7,9 +7,8 @@ use std::path::PathBuf;
 
 use shaman_protocol::{
     CheckoutBranchOutcome, CheckoutId, CheckoutKind, CheckoutRemovalPreview, CheckoutRemovalTarget,
-    CheckoutSummary, ExecutionDirectoryStatus, Outlook, RemoveCheckoutRequest,
-    RemoveCheckoutResult, ResolvedWorkspace, SourceControlAvailability, SourceControlCapability,
-    WorkspacePaths,
+    CheckoutSummary, ExecutionDirectoryStatus, Origin, RemoveCheckoutRequest, RemoveCheckoutResult,
+    ResolvedWorkspace, SourceControlAvailability, SourceControlCapability, WorkspacePaths,
 };
 
 use crate::{
@@ -105,13 +104,13 @@ pub struct CheckoutRemovalReading {
 impl CheckoutRemovalReading {
     pub fn of(
         preview: &CheckoutRemovalPreview,
-        outlook: &Outlook,
+        outlook: &Origin,
         paths: Option<&WorkspacePaths>,
         removing: bool,
     ) -> Self {
         let server = match outlook {
-            Outlook::Local => "Local server",
-            Outlook::Remote(alias) => alias.as_str(),
+            Origin::Local => "Local server",
+            Origin::Remote(alias) => alias.as_str(),
         };
         let location = paths.map_or_else(
             || preview.target.checkout.root.to_string_lossy().into_owned(),
@@ -469,7 +468,7 @@ impl WorktreePicker {
 
     /// The heading naming the current location above the list (or the question
     /// for a bare Repository in a Move).
-    pub fn current_heading(&self, outlook: &Outlook, known: &CheckoutsAndPaths) -> Option<String> {
+    pub fn current_heading(&self, outlook: &Origin, known: &CheckoutsAndPaths) -> Option<String> {
         let context = self.context.as_ref()?;
         let presentation = context
             .workspace
@@ -492,7 +491,7 @@ impl WorktreePicker {
     }
 
     /// Every row the selector presents, in order.
-    pub fn rows(&self, outlook: &Outlook, known: &CheckoutsAndPaths) -> Vec<WorktreeRowReading> {
+    pub fn rows(&self, outlook: &Origin, known: &CheckoutsAndPaths) -> Vec<WorktreeRowReading> {
         let mut rows = Vec::new();
         if let Some(context) = &self.context
             && self.offers_worktrees()
@@ -654,7 +653,7 @@ impl WorktreePicker {
         request_id: CheckoutRemovalId,
         result: Result<RemoveCheckoutResult, String>,
         landing: &mut Landing,
-        outlook: &Outlook,
+        outlook: &Origin,
     ) -> bool {
         if self.removal_request != Some(request_id) {
             return false;
@@ -804,7 +803,7 @@ mod tests {
         // And a Session on its way elsewhere is not begun.
         let mut moving = loaded();
         moving.purpose = Some(DestinationPurpose::Move {
-            session: SessionReference::new(Outlook::Local, SessionId::new()),
+            session: SessionReference::new(Origin::Local, SessionId::new()),
         });
         moving.offer_pull_requests();
         assert!(!moving.offers_pull_requests());
@@ -875,9 +874,9 @@ mod tests {
                 error: None,
             }),
             &mut landing,
-            &Outlook::Local,
+            &Origin::Local,
         ));
-        let reading = CheckoutRemovalReading::of(&preview, &Outlook::Local, None, false);
+        let reading = CheckoutRemovalReading::of(&preview, &Origin::Local, None, false);
         assert!(reading.requires_force);
         assert!(!reading.can_remove);
         assert!(reading.can_force_remove);
@@ -901,7 +900,7 @@ mod tests {
     fn a_question_with_no_worktrees_offers_nothing_to_walk() {
         let mut picker = WorktreePicker::default();
         let purpose = DestinationPurpose::Move {
-            session: SessionReference::new(Outlook::Local, SessionId::new()),
+            session: SessionReference::new(Origin::Local, SessionId::new()),
         };
         picker.ask_which(
             purpose,

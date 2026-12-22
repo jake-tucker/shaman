@@ -13,7 +13,7 @@ use ratatui::style::Color;
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        AgentSelection, InvitePreview, ModelAvailability, ModelCatalog, ModelId, Outlook,
+        AgentSelection, InvitePreview, ModelAvailability, ModelCatalog, ModelId, Origin,
         PeerGrantPreset, PreparedInvite, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
         RedeemInviteRequest, Relay, RelayListing, RelayState, Remote, RemoteHealth, RemoteRemoval,
         RemoteStatus, Session, SessionCreated, SessionId, SessionListItem, SessionReference,
@@ -65,8 +65,8 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Remote("studio".to_owned()),
-            catalog_origins: HashSet::from([Outlook::Remote("studio".to_owned())]),
+            outlook: Origin::Remote("studio".to_owned()),
+            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
 
@@ -128,7 +128,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
     else {
         panic!("opening the model picker asks the remote for its models");
     };
-    assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn a_transient_remote_drop_reconnects_over_the_existing_view_and_preserves_its_c
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
                 attempt: 1,
                 retry_in: std::time::Duration::from_millis(5),
@@ -153,7 +153,7 @@ fn a_transient_remote_drop_reconnects_over_the_existing_view_and_preserves_its_c
         })
         .unwrap();
     application
-        .handle_event(ApplicationEvent::ReconnectGraceElapsed(Outlook::Remote(
+        .handle_event(ApplicationEvent::ReconnectGraceElapsed(Origin::Remote(
             "studio".to_owned(),
         )))
         .unwrap();
@@ -166,7 +166,7 @@ fn a_transient_remote_drop_reconnects_over_the_existing_view_and_preserves_its_c
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::RemoteRecovered,
         })
         .unwrap();
@@ -194,7 +194,7 @@ fn a_revoked_remote_returns_to_the_local_landing_with_the_session_composer_recov
     assert_eq!(
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Outlook::Remote("studio".to_owned()),
+                outlook: Origin::Remote("studio".to_owned()),
                 event: ManagedEvent::RemoteFailed {
                     status: RemoteStatus::Revoked,
                     message: "Remote revoked this pairing".to_owned(),
@@ -202,7 +202,7 @@ fn a_revoked_remote_returns_to_the_local_landing_with_the_session_composer_recov
             })
             .unwrap(),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -282,7 +282,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -300,7 +300,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
     else {
         panic!("the local picker asks the local server for its sessions");
     };
-    assert_eq!(request.outlook(), &Outlook::Local);
+    assert_eq!(request.outlook(), &Origin::Local);
     assert_eq!(
         request.scope(),
         &shaman::tui::SessionListScope::CurrentWorkspace((local_workspace).into())
@@ -426,7 +426,7 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -506,7 +506,7 @@ fn equal_session_ids_in_different_outlooks_keep_separate_drafts() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -534,7 +534,7 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
     else {
         panic!("revealing the remote sidebar asks for its sessions");
     };
-    assert_eq!(initial.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(initial.outlook(), &Origin::Remote("studio".to_owned()));
     application
         .handle_event(ApplicationEvent::SessionsListed {
             request: initial,
@@ -544,7 +544,7 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
 
     let ApplicationTransition::ListSessions(refresh) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -553,7 +553,7 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
     else {
         panic!("a remote catalog change refreshes its visible sidebar");
     };
-    assert_eq!(refresh.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(refresh.outlook(), &Origin::Remote("studio".to_owned()));
 }
 
 /// A Workspace chosen on a Remote resolves there, and a fresh Landing is a
@@ -667,7 +667,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
     else {
         panic!("opening the picker asks the remote for its sessions");
     };
-    assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
     let session_id = SessionId::new();
     application
         .handle_event(ApplicationEvent::SessionsListed {
@@ -709,7 +709,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::ViewAndAttachSession(SessionReference {
-            origin: Outlook::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             session_id,
         })
     );
@@ -773,7 +773,7 @@ fn a_remote_workspace_pick_is_validated_by_that_remote() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::DetachSessionAndResolveWorkspace {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             request_id: 2,
             request: shaman::protocol::ResolveWorkspaceRequest {
                 checkout_id: None,
@@ -813,8 +813,8 @@ fn application_looking_at_studio() -> Application {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Remote("studio".to_owned()),
-            catalog_origins: HashSet::from([Outlook::Remote("studio".to_owned())]),
+            outlook: Origin::Remote("studio".to_owned()),
+            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
     application
@@ -867,8 +867,8 @@ pub(super) fn turn_to_studio(application: &mut Application) {
     assert_eq!(
         press(application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Remote("studio".to_owned()),
-            catalog_origins: HashSet::from([Outlook::Remote("studio".to_owned())]),
+            outlook: Origin::Remote("studio".to_owned()),
+            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
 }
@@ -1951,7 +1951,7 @@ fn removing_the_remote_the_outlook_is_turned_toward_turns_back_to_local() {
     assert!(matches!(
         hear_remotes(&mut application, vec![]),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             ..
         }
     ));
@@ -2004,7 +2004,7 @@ fn removing_the_current_remote_shows_removal_words_regardless_of_arrival_order()
         assert!(matches!(
             hear_remotes(&mut application, vec![]),
             ApplicationTransition::TurnOutlook {
-                outlook: Outlook::Local,
+                outlook: Origin::Local,
                 ..
             }
         ));
@@ -2217,7 +2217,7 @@ fn a_remote_removed_by_another_hand_under_the_outlook_returns_to_the_landing_say
     assert_eq!(
         hear_remotes(&mut application, Vec::new()),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -2247,7 +2247,7 @@ fn a_remote_renamed_by_another_hand_under_the_outlook_is_followed_under_its_new_
     let mut application = application_looking_at_studio();
     hear_remotes(&mut application, vec![studio_remote()]);
     let session_id = SessionId::new();
-    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let studio_outlook = Origin::Remote("studio".to_owned());
     let studio_ref = SessionReference::new(studio_outlook, session_id);
     application
         .handle_event(ApplicationEvent::SessionAttached(
@@ -2269,7 +2269,7 @@ fn a_remote_renamed_by_another_hand_under_the_outlook_is_followed_under_its_new_
 
     let mut desk = studio_remote();
     desk.name = "desk".to_owned();
-    let desk_outlook = Outlook::Remote("desk".to_owned());
+    let desk_outlook = Origin::Remote("desk".to_owned());
 
     assert_eq!(
         hear_remotes(&mut application, vec![desk]),
@@ -2356,7 +2356,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
     let mut application = application_looking_at_studio();
     hear_remotes(&mut application, vec![studio_remote()]);
     let session_id = SessionId::new();
-    let studio_outlook = Outlook::Remote("studio".to_owned());
+    let studio_outlook = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::SessionAttached(
             navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
@@ -2388,7 +2388,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
     // one-shot `ViewAndAttach`).
     let mut desk = studio_remote();
     desk.name = "desk".to_owned();
-    let desk_outlook = Outlook::Remote("desk".to_owned());
+    let desk_outlook = Origin::Remote("desk".to_owned());
     assert_eq!(
         hear_remotes(&mut application, vec![desk]),
         ApplicationTransition::FollowRenamedSession {
@@ -2488,8 +2488,8 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
-            outlook: Outlook::Remote("desk".to_owned()),
-            catalog_origins: HashSet::from([Outlook::Remote("desk".to_owned())]),
+            outlook: Origin::Remote("desk".to_owned()),
+            catalog_origins: HashSet::from([Origin::Remote("desk".to_owned())]),
         }
     );
 
@@ -2580,7 +2580,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         press(&mut application, KeyCode::Down);
         press(&mut application, KeyCode::Enter);
 
-        let studio_outlook = Outlook::Remote("studio".to_owned());
+        let studio_outlook = Origin::Remote("studio".to_owned());
         let session_id = SessionId::new();
         application
             .handle_event(ApplicationEvent::SessionAttached(
@@ -2643,8 +2643,8 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         assert_eq!(
             press(&mut application, KeyCode::Enter),
             ApplicationTransition::TurnOutlook {
-                outlook: Outlook::Remote("studio".to_owned()),
-                catalog_origins: HashSet::from([Outlook::Remote("studio".to_owned())]),
+                outlook: Origin::Remote("studio".to_owned()),
+                catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
             }
         );
 
@@ -2652,7 +2652,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         assert_eq!(
             transition,
             ApplicationTransition::TurnOutlook {
-                outlook: Outlook::Local,
+                outlook: Origin::Local,
                 catalog_origins: HashSet::new(),
             },
             "Outlook on removed studio returns to Local Landing"

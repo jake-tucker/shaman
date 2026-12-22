@@ -44,10 +44,10 @@ async fn a_prompt_promoted_in_a_remotes_session_steers_its_working_turn_at_once(
     let workspace = tempfile::tempdir().unwrap();
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let session_id = pair
         .serving_client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
             linked_pull_requests: Vec::new(),
@@ -188,10 +188,10 @@ async fn a_promotion_a_remote_refuses_as_its_admission_would_reaches_the_peer_as
     );
     let remote = pair
         .connecting_client
-        .outlook(Outlook::Remote("workstation".to_owned()));
+        .outlook(Origin::Remote("workstation".to_owned()));
     let session_id = pair
         .serving_client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
             linked_pull_requests: Vec::new(),

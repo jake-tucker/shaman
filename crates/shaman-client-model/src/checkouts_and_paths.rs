@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use shaman_protocol::{
-    CheckoutId, CheckoutKind, CheckoutRevision, CheckoutSummary, Outlook,
-    SourceControlAvailability, WorkspacePaths,
+    CheckoutId, CheckoutKind, CheckoutRevision, CheckoutSummary, Origin, SourceControlAvailability,
+    WorkspacePaths,
 };
 
 use crate::events::ManagedEvent;
@@ -25,9 +25,9 @@ use crate::events::ManagedEvent;
 pub struct CheckoutsAndPaths {
     /// The owning Server's current reading of each Worktree its catalog
     /// represents, by the Origin that said it.
-    checkout_states: HashMap<(Outlook, CheckoutId), CheckoutSummary>,
+    checkout_states: HashMap<(Origin, CheckoutId), CheckoutSummary>,
     /// How each Server the Client has heard from spells and names its paths.
-    workspace_paths: HashMap<Outlook, WorkspacePaths>,
+    workspace_paths: HashMap<Origin, WorkspacePaths>,
 }
 
 impl CheckoutsAndPaths {
@@ -35,7 +35,7 @@ impl CheckoutsAndPaths {
     /// path facts as it answers, a catalog's snapshot whole, with its path
     /// facts, and one Worktree's reading as it changes. Anything else leaves
     /// them as they stand.
-    pub(crate) fn take(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {
             ManagedEvent::Connected(health) => {
                 self.workspace_paths
@@ -75,7 +75,7 @@ impl CheckoutsAndPaths {
 
     /// Forgets all `origin` said, as its Pairing ends: reaching it again takes
     /// a new Invite, so nothing it said survives.
-    pub(crate) fn forget(&mut self, origin: &Outlook) {
+    pub(crate) fn forget(&mut self, origin: &Origin) {
         self.workspace_paths.remove(origin);
         self.checkout_states
             .retain(|(checkout_origin, _), _| checkout_origin != origin);
@@ -101,7 +101,7 @@ impl CheckoutsAndPaths {
     /// its catalog has one.
     pub fn checkout_state(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         checkout_id: &CheckoutId,
     ) -> Option<&CheckoutSummary> {
         self.checkout_states
@@ -109,7 +109,7 @@ impl CheckoutsAndPaths {
     }
 
     /// Every path fact a Server has answered with, by its Origin.
-    pub fn workspace_paths(&self) -> &HashMap<Outlook, WorkspacePaths> {
+    pub fn workspace_paths(&self) -> &HashMap<Origin, WorkspacePaths> {
         &self.workspace_paths
     }
 
@@ -118,23 +118,23 @@ impl CheckoutsAndPaths {
     /// on this very machine, the ones this machine has. A Remote that has not
     /// yet answered has none, and its paths are left exactly as it spelled
     /// them rather than read with the Client's own syntax.
-    pub fn paths_for(&self, origin: &Outlook) -> Option<WorkspacePaths> {
+    pub fn paths_for(&self, origin: &Origin) -> Option<WorkspacePaths> {
         self.workspace_paths
             .get(origin)
             .cloned()
-            .or_else(|| (origin == &Outlook::Local).then(WorkspacePaths::default))
+            .or_else(|| (origin == &Origin::Local).then(WorkspacePaths::default))
     }
 
     /// The name of the directory `path` names, in `origin`'s own syntax where
     /// its facts are known, and otherwise its last component.
-    pub fn workspace_name(&self, origin: &Outlook, path: &Path) -> String {
+    pub fn workspace_name(&self, origin: &Origin, path: &Path) -> String {
         self.paths_for(origin)
             .map_or_else(|| workspace_name(path), |paths| paths.name(path))
     }
 
     /// `path` spelled as `origin`'s Server presents it, or as a plain path
     /// where `origin` has not answered yet.
-    pub fn workspace_label(&self, origin: &Outlook, path: &Path) -> String {
+    pub fn workspace_label(&self, origin: &Origin, path: &Path) -> String {
         self.paths_for(origin).map_or_else(
             || path.to_string_lossy().into_owned(),
             |paths| paths.label(path),
@@ -145,7 +145,7 @@ impl CheckoutsAndPaths {
     /// relative to `presented_root` or its managed container.
     pub fn worktree_location(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         root: &Path,
         presented_root: Option<&Path>,
     ) -> String {
@@ -340,7 +340,7 @@ mod tests {
         }
     }
 
-    fn catalog(origin: &Outlook, event: ManagedEvent) -> ClientEvent {
+    fn catalog(origin: &Origin, event: ManagedEvent) -> ClientEvent {
         ClientEvent::Catalog {
             origin: origin.clone(),
             event: Box::new(event),
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn each_origins_checkout_states_are_taken_whole_and_then_as_they_change() {
         let mut model = model();
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let local = on_branch("here", CheckoutKind::Main, "main");
         let remote = on_branch("there", CheckoutKind::Linked, "feature");
         apply(
@@ -367,7 +367,7 @@ mod tests {
         );
         let places = model.checkouts_and_paths();
         assert_eq!(
-            places.checkout_state(&Outlook::Local, &local.association.id),
+            places.checkout_state(&Origin::Local, &local.association.id),
             Some(&local)
         );
         assert_eq!(
@@ -375,7 +375,7 @@ mod tests {
             Some(&remote)
         );
         assert_eq!(
-            places.checkout_state(&Outlook::Local, &remote.association.id),
+            places.checkout_state(&Origin::Local, &remote.association.id),
             None,
             "one Origin's reading is not another's"
         );
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(
             model
                 .checkouts_and_paths()
-                .checkout_state(&Outlook::Local, &local.association.id),
+                .checkout_state(&Origin::Local, &local.association.id),
             None,
             "a reading withdrawn is gone"
         );
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn a_path_is_named_in_its_own_servers_syntax_where_that_server_has_said_it() {
         let mut model = model();
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let windows = WorkspacePaths {
             style: PathStyle::Windows,
             ..WorkspacePaths::default()
@@ -441,7 +441,7 @@ mod tests {
         assert!(
             model
                 .checkouts_and_paths()
-                .paths_for(&Outlook::Local)
+                .paths_for(&Origin::Local)
                 .is_some()
         );
         apply(

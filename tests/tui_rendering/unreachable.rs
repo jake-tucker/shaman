@@ -13,15 +13,15 @@ use crossterm::event::KeyCode;
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        Outlook, Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginOutcome, RelayState,
+        Origin, Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginOutcome, RelayState,
         SessionId, UnreachableReason,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
 };
 use std::time::Duration;
 
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 #[test]
@@ -835,7 +835,7 @@ fn exit_passes_even_under_the_local_servers_own_modal() {
             },
         )))
         .expect("lose the local server");
-    grace_elapses(&mut application, Outlook::Local);
+    grace_elapses(&mut application, Origin::Local);
     assert!(
         rendered_application_rows(&application)
             .join("\n")
@@ -1260,7 +1260,7 @@ fn a_fatal_error_that_lowers_the_modal_is_not_overruled_by_a_later_grace() {
             },
         )))
         .expect("lose the local server");
-    grace_elapses(&mut application, Outlook::Local);
+    grace_elapses(&mut application, Origin::Local);
     assert!(
         rendered_application_rows(&application)
             .join("\n")
@@ -1282,7 +1282,7 @@ fn a_fatal_error_that_lowers_the_modal_is_not_overruled_by_a_later_grace() {
 
     // The recovery goes on retrying beneath it. A grace coming due again must
     // not put the modal back over what the reader is being told.
-    grace_elapses(&mut application, Outlook::Local);
+    grace_elapses(&mut application, Origin::Local);
     let still_failed = rendered_application_rows(&application).join("\n");
     assert!(
         !still_failed.contains("Reconnecting to Shaman"),
@@ -1421,7 +1421,7 @@ fn turn_toward_studio(application: &mut Application) {
         matches!(
             turned,
             ApplicationTransition::TurnOutlook {
-                outlook: Outlook::Remote(_),
+                outlook: Origin::Remote(_),
                 ..
             }
         ),
@@ -1716,7 +1716,7 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
         matches!(
             turned,
             ApplicationTransition::TurnOutlook {
-                outlook: Outlook::Local,
+                outlook: Origin::Local,
                 ..
             }
         ),

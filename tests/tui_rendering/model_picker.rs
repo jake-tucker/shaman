@@ -114,7 +114,7 @@ fn provider_icons_decorate_agent_summaries_on_the_landing_and_in_sessions() {
 
 #[test]
 fn remote_session_names_follow_its_pushed_catalog_without_opening_models() {
-    use shaman::protocol::Outlook;
+    use shaman::protocol::Origin;
 
     let workspace = workspace_dir();
     let mut application = Application::new(workspace.path(), Default::default());
@@ -136,7 +136,7 @@ fn remote_session_names_follow_its_pushed_catalog_without_opening_models() {
     for name in ["Remembered model", "Renamed model"] {
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Outlook::Remote("studio".into()),
+                outlook: Origin::Remote("studio".into()),
                 event: ManagedEvent::ModelCatalog(ModelCatalog {
                     providers: vec![ProviderModelCatalog {
                         provider: ProviderId::new("fixture-provider"),
@@ -985,7 +985,7 @@ fn session_model_selection_is_provider_scoped_optimistic_and_rolls_back_locally(
     else {
         panic!("applying a session model's options should update agent selection");
     };
-    assert_eq!(updated_session.origin, shaman::protocol::Outlook::Local);
+    assert_eq!(updated_session.origin, shaman::protocol::Origin::Local);
     assert_eq!(updated_session.session_id, session_id);
     assert_eq!(request.selection.model, ModelId::new("new"));
     assert_eq!(

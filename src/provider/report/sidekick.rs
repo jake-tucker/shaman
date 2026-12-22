@@ -697,7 +697,7 @@ fn origin_lost(formatter: &mut fmt::Formatter<'_>, lost: &SidekickOriginLost) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Outlook;
+    use crate::protocol::Origin;
 
     /// The top-level Session a Report of one is about.
     fn session_of(report: &SidekickReport) -> SessionId {
@@ -708,7 +708,7 @@ mod tests {
     }
 
     fn local(session_id: SessionId) -> SessionReference {
-        SessionReference::new(Outlook::Local, session_id)
+        SessionReference::new(Origin::Local, session_id)
     }
 
     /// The top-level Session `session_id` of this Server, titled `title`, or
@@ -1013,7 +1013,7 @@ mod tests {
         let report = SidekickReport::intervention_owed(
             SidekickReportSubject {
                 session: SessionReference::new(
-                    Outlook::Remote("studio".to_owned()),
+                    Origin::Remote("studio".to_owned()),
                     SessionId::new(),
                 ),
                 title: format!("{}\nand more", "t".repeat(400)),
@@ -1037,7 +1037,7 @@ mod tests {
     /// asks, or `subagent` beneath it.
     fn at_studio(session_id: SessionId, subagent: Option<SessionId>) -> SidekickReportSubject {
         SidekickReportSubject {
-            session: SessionReference::new(Outlook::Remote("studio".to_owned()), session_id),
+            session: SessionReference::new(Origin::Remote("studio".to_owned()), session_id),
             title: "Fix the parser".to_owned(),
             subagent,
         }

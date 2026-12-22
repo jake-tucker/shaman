@@ -42,7 +42,7 @@ use shaman_client_model::{
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    AgentSelection, ClientKind, EffectiveSettings, Outlook, SettingMutation, SettingsDiagnostic,
+    AgentSelection, ClientKind, EffectiveSettings, Origin, SettingMutation, SettingsDiagnostic,
     SettingsDiagnosticSeverity, WorkspacePaths,
     settings::{
         NumericSettingChoice, SCHEMA, SettingChoice, SettingChoiceSurface, SettingDescriptor,
@@ -1423,7 +1423,7 @@ pub(crate) fn local_workspace_paths(window: &Window) -> WorkspacePaths {
     window
         .model
         .checkouts_and_paths()
-        .paths_for(&Outlook::Local)
+        .paths_for(&Origin::Local)
         .unwrap_or_default()
 }
 
@@ -4143,7 +4143,7 @@ fn numeric_field(
     cluster
 }
 
-/// Formats a pinned `AgentSelection` against `Outlook::Local`'s catalog readings (resolved Model display name plus
+/// Formats a pinned `AgentSelection` against `Origin::Local`'s catalog readings (resolved Model display name plus
 /// any explicit non-default non-user-only Model Option overrides), falling back to `provider · model` when absent
 /// from the local catalog. Returns `(summary, resolved_in_catalog)`.
 fn format_pinned_agent_selection(
@@ -4204,7 +4204,7 @@ fn agent_selection_strip(
     if let Some(glyph) = window
         .model
         .model_picker()
-        .glyph_on(&Outlook::Local, &selection.provider)
+        .glyph_on(&Origin::Local, &selection.provider)
     {
         strip = strip.child(icons::glyph(glyph, 13.0, c.icon_muted).a11y_hidden());
     }

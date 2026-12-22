@@ -29,7 +29,7 @@ use crate::{
         ISSUE_SCOPES_PATH, IssueBrief, IssueChildOrder, IssueComment, IssueCommentPage,
         IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind, IssueFilter,
         IssueListRequest, IssueListState, IssueListing, IssueParentChange, IssueRef, IssueScopeRef,
-        IssueScopes, IssueSummary, IssueTrackerKind, IssueUrlRequest, Outlook, ResolvedIssueUrl,
+        IssueScopes, IssueSummary, IssueTrackerKind, IssueUrlRequest, Origin, ResolvedIssueUrl,
         SetIssueStateRequest, UpdateIssueRelationships, UpdateIssueRequest, WorkspaceId,
     },
     server::operations::Origins,
@@ -64,10 +64,10 @@ impl CommentsCursor {
 
 /// `origin` as the first part of a cursor's key, with nothing in it that ends
 /// it: none for this Server's own.
-fn origin_key(origin: &Outlook) -> String {
+fn origin_key(origin: &Origin) -> String {
     match origin {
-        Outlook::Local => String::new(),
-        Outlook::Remote(name) => URL_SAFE_NO_PAD.encode(name),
+        Origin::Local => String::new(),
+        Origin::Remote(name) => URL_SAFE_NO_PAD.encode(name),
     }
 }
 
@@ -493,12 +493,12 @@ impl BrokerTools {
         let trackers = self.own_trackers(services, stand.as_ref()).await;
         if let Some(url) = given.reference("url")? {
             let resolved: ResolvedIssueUrl = match &origin {
-                Outlook::Remote(remote) => self
+                Origin::Remote(remote) => self
                     .operations
                     .ask_forge_at(remote, ISSUE_RESOLVE_URL_PATH, &IssueUrlRequest { url })
                     .await
                     .map_err(telling::remote_refusal)?,
-                Outlook::Local => trackers
+                Origin::Local => trackers
                     .resolve_url_for(&url, AGENT)
                     .await
                     .map_err(|error| telling::issue_refusal(&error))?,
@@ -521,7 +521,7 @@ impl BrokerTools {
             for scope in &scopes {
                 let issue = scope.issue(&key);
                 let read = match &origin {
-                    Outlook::Local => trackers
+                    Origin::Local => trackers
                         .detail(&issue, false, AGENT)
                         .await
                         .map(drop)
@@ -531,7 +531,7 @@ impl BrokerTools {
                                 telling::issue_refusal(&error),
                             )
                         }),
-                    Outlook::Remote(remote) => self
+                    Origin::Remote(remote) => self
                         .detail_at(
                             remote,
                             &IssueDetailRequest {
@@ -565,7 +565,7 @@ impl BrokerTools {
         &self,
         services: &ForgeServices,
         asked: &Asked<'_>,
-        origin: &Outlook,
+        origin: &Origin,
         stand: Option<&ForgeStand>,
     ) -> Result<Vec<IssueScopeRef>, ToolRefusal> {
         let given = asked.given;
@@ -618,12 +618,12 @@ impl BrokerTools {
     async fn scopes_of(
         &self,
         services: &ForgeServices,
-        origin: &Outlook,
+        origin: &Origin,
         workspace: &WorkspaceId,
     ) -> Result<Vec<IssueScopeRef>, ToolRefusal> {
         let entries = match origin {
-            Outlook::Local => services.issues.scopes_of(workspace, AGENT).await,
-            Outlook::Remote(remote) => {
+            Origin::Local => services.issues.scopes_of(workspace, AGENT).await,
+            Origin::Remote(remote) => {
                 let mut scopes = self
                     .operations
                     .read_forge_at::<IssueScopes>(remote, ISSUE_SCOPES_PATH)
@@ -675,11 +675,11 @@ impl BrokerTools {
                 ));
             }
             let page: IssueCommentPage = match &origin {
-                Outlook::Local => trackers
+                Origin::Local => trackers
                     .comments(&issue, cursor.page.as_deref(), AGENT)
                     .await
                     .map_err(|error| telling::issue_refusal(&error))?,
-                Outlook::Remote(remote) => self
+                Origin::Remote(remote) => self
                     .operations
                     .ask_forge_at(
                         remote,
@@ -722,11 +722,11 @@ impl BrokerTools {
             relationship_cursors: Some(cursors),
         };
         let detail = match &origin {
-            Outlook::Local => trackers
+            Origin::Local => trackers
                 .read_detail(&request, AGENT)
                 .await
                 .map_err(|error| telling::issue_refusal(&error))?,
-            Outlook::Remote(remote) => {
+            Origin::Remote(remote) => {
                 let mut read = self
                     .detail_at(remote, &request)
                     .await
@@ -775,7 +775,7 @@ impl BrokerTools {
         let origins = if asked.call.profile.is_sidekick() {
             origins::origins(asked.tool.into(), &asked.call.arguments)?
         } else {
-            Origins::One(Outlook::Local)
+            Origins::One(Origin::Local)
         };
         let stand = self.own_stand(asked)?;
         let workspace = given
@@ -817,8 +817,8 @@ impl BrokerTools {
                     .map(|(key, value)| (key.to_owned(), value.to_owned()))
                     .collect();
                 let listing: IssueListing = match origin {
-                    Outlook::Local => trackers.list(&request, AGENT).await,
-                    Outlook::Remote(remote) => self
+                    Origin::Local => trackers.list(&request, AGENT).await,
+                    Origin::Remote(remote) => self
                         .operations
                         .ask_forge_at(remote, ISSUE_LIST_PATH, &request)
                         .await
@@ -827,10 +827,10 @@ impl BrokerTools {
                 (vec![(origin.clone(), listing)], Vec::new())
             }
             Origins::Everywhere => {
-                let here = std::iter::once(Outlook::Local);
+                let here = std::iter::once(Origin::Local);
                 let remotes = self.operations.remote_names();
                 let mut parts = here
-                    .chain(remotes.into_iter().map(Outlook::Remote))
+                    .chain(remotes.into_iter().map(Origin::Remote))
                     .map(|origin| (origin_key(&origin), origin, request.clone()))
                     .collect::<Vec<_>>();
                 for (key, value) in &cursors {
@@ -855,8 +855,8 @@ impl BrokerTools {
                 let mut asked = Vec::new();
                 for (_, origin, request) in parts {
                     match origin {
-                        Outlook::Local => own = Some(request),
-                        Outlook::Remote(name) => asked.push((name, request)),
+                        Origin::Local => own = Some(request),
+                        Origin::Remote(name) => asked.push((name, request)),
                     }
                 }
                 let (here, there) = tokio::join!(
@@ -869,7 +869,7 @@ impl BrokerTools {
                     self.operations.issues_listed_by(asked)
                 );
                 let mut listings = here
-                    .map(|listing| (Outlook::Local, listing))
+                    .map(|listing| (Origin::Local, listing))
                     .into_iter()
                     .collect::<Vec<_>>();
                 listings.extend(there.answered);
@@ -885,8 +885,8 @@ impl BrokerTools {
             began_again |= !listing.settled_cursors.is_empty();
             let key = origin_key(&origin);
             let named = match &origin {
-                Outlook::Local => None,
-                Outlook::Remote(name) => Some(name.clone()),
+                Origin::Local => None,
+                Origin::Remote(name) => Some(name.clone()),
             };
             issues.extend(listing.entries.iter().take(MOST_LISTED).map(|entry| {
                 let mut told = told_summary(entry);
@@ -1085,7 +1085,7 @@ impl BrokerTools {
         let link = !subagent && given.flag("link")?.unwrap_or(true);
         let (stand, trackers) = self.changing(services, asked).await?;
         let scopes = self
-            .scopes_meant(services, asked, &Outlook::Local, Some(&stand))
+            .scopes_meant(services, asked, &Origin::Local, Some(&stand))
             .await?;
         let default_scope = &scopes[0];
         let parent = match &parent_raw {

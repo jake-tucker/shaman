@@ -5,7 +5,7 @@
 use std::{path::PathBuf, time::Instant};
 
 use shaman_protocol::{
-    ActivityStatus, Outlook, SessionChange, SessionId, SessionReference, SessionSnapshot,
+    ActivityStatus, Origin, SessionChange, SessionId, SessionReference, SessionSnapshot,
     SessionUpdate, WorkspaceId, session_projection::apply_update,
 };
 
@@ -333,7 +333,7 @@ impl OpenSession {
     /// now that `origin` answers again, returning the route to attach.
     pub(crate) fn resume_waiting_for_remote(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         loading_from: Instant,
     ) -> Option<SessionReference> {
         if !self.waiting_for_remote || self.hydrated.is_some() {
@@ -431,7 +431,7 @@ impl OpenSession {
     /// Session arrives with no route of its own, and says what it came to.
     pub(crate) fn take_event(
         &mut self,
-        outlook: &Outlook,
+        outlook: &Origin,
         event: SessionEvent,
     ) -> Result<SessionEventTaken, UpdateRefused> {
         if self.events_blocked {

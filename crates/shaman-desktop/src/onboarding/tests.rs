@@ -8,7 +8,7 @@ use shaman_protocol::{
     AppearanceMode, ChildDirectory, DerivationErrand, DirectoryListing, DirectorySourceControl,
     EffectiveSettings, ModelAvailability, ModelCatalog, ModelDescriptor, ModelId,
     ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
-    ModelOptionSelection, ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId,
+    ModelOptionSelection, ModelOptionValue, Origin, ProviderCatalogStatus, ProviderId,
     ProviderInventory, ProviderInventoryEntry, ProviderKind, ProviderModelCatalog, ProviderSource,
     ProviderUnavailability, SettingMutation, SettingsSnapshot,
 };
@@ -587,7 +587,7 @@ fn roots_step_validates_browses_with_directory_browser_saves_and_marks_onboarded
             _ => None,
         })
         .expect("expected ListDirectory ask");
-    assert_eq!(list_ask.0, Outlook::Local);
+    assert_eq!(list_ask.0, Origin::Local);
 
     let root_dir = PathBuf::from(if cfg!(windows) {
         r"C:\Users\someone"

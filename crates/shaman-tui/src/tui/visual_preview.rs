@@ -857,7 +857,7 @@ mod tests {
     use std::io::Cursor;
 
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-    use shaman_protocol::{Outlook, SessionId};
+    use shaman_protocol::{Origin, SessionId};
 
     use super::*;
 
@@ -884,7 +884,7 @@ mod tests {
 
     fn session_scope(n: u128) -> PreviewScope {
         PreviewScope::Session(SessionReference {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             session_id: SessionId::from_uuid(uuid::Uuid::from_u128(n)),
         })
     }
@@ -1269,7 +1269,7 @@ mod tests {
         let id_2 = "vis_22222222222222222222222222222222";
         let snapshot = snapshot_with_visuals(&[(id_1, "CON"), (id_2, "Q4 / Revenue [Final]")]);
         let remote_session = SessionReference {
-            origin: Outlook::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             session_id: snapshot.session.id,
         };
 
@@ -1432,7 +1432,7 @@ mod tests {
         );
         assert_eq!(tracker.awaited(), [req].into());
         tracker.cancel_not_in(Some(&SessionReference::new(
-            Outlook::Local,
+            Origin::Local,
             SessionId::new(),
         )));
         assert!(tracker.awaited().is_empty());

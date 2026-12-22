@@ -6,7 +6,7 @@ use shaman_client_model::chord::Platform;
 pub use shaman_client_model::wsl::{WslAnswer, WslAsk};
 use shaman_client_model::wsl::{WslDistroAction, WslFlow, WslHandoffAction, WslSetupOptionField};
 
-use crate::protocol::Outlook;
+use crate::protocol::Origin;
 
 use super::{
     keymap::command_for_terminal_event,
@@ -496,7 +496,7 @@ impl Application {
                     .map(|name| {
                         self.state
                             .model
-                            .working_sessions_on(&Outlook::Remote(name.to_owned()))
+                            .working_sessions_on(&Origin::Remote(name.to_owned()))
                     })
                     .unwrap_or(0);
                 self.state
@@ -560,7 +560,7 @@ impl Application {
     }
 
     fn switch_outlook_to_wsl_remote(&mut self, remote_name: String) -> ApplicationTransition {
-        let outlook = Outlook::Remote(remote_name);
+        let outlook = Origin::Remote(remote_name);
         self.state.close_wsl();
         self.state.settings_panel.close();
         if *self.state.model.outlook() == outlook {

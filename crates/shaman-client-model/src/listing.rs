@@ -9,7 +9,7 @@ use std::{
 };
 
 use shaman_protocol::{
-    Outlook, Remote, RemoteStatus, SessionId, SessionListItem, SessionReference,
+    Origin, Remote, RemoteStatus, SessionId, SessionListItem, SessionReference,
     SessionStandingInputs, SessionSummary, SessionTimestamp, StandingReading, Workspace,
 };
 
@@ -82,17 +82,12 @@ pub enum SessionListSurface {
 pub struct SessionListRequest {
     surface: SessionListSurface,
     id: u64,
-    outlook: Outlook,
+    outlook: Origin,
     scope: SessionListScope,
 }
 
 impl SessionListRequest {
-    fn new(
-        surface: SessionListSurface,
-        id: u64,
-        outlook: Outlook,
-        scope: SessionListScope,
-    ) -> Self {
+    fn new(surface: SessionListSurface, id: u64, outlook: Origin, scope: SessionListScope) -> Self {
         Self {
             surface,
             id,
@@ -109,7 +104,7 @@ impl SessionListRequest {
         self.surface
     }
 
-    pub fn outlook(&self) -> &Outlook {
+    pub fn outlook(&self) -> &Origin {
         &self.outlook
     }
 }
@@ -155,12 +150,12 @@ pub struct SessionListing {
     /// The surface this listing belongs to, stamped on every request it makes
     /// so a reply lands on the listing that asked and on no other.
     surface: SessionListSurface,
-    outlook: Outlook,
+    outlook: Origin,
     /// The Workspace `CurrentWorkspace` scope means, kept so narrowing back to
     /// it needs nothing from the caller.
     current_workspace: Workspace,
     scope: SessionListScope,
-    origins: HashMap<Outlook, OriginListing>,
+    origins: HashMap<Origin, OriginListing>,
 }
 
 /// One row held by a Client listing: the wire item together with the Origin
@@ -173,12 +168,12 @@ pub struct ListedSession {
 }
 
 impl ListedSession {
-    fn new(origin: Outlook, item: SessionListItem) -> Self {
+    fn new(origin: Origin, item: SessionListItem) -> Self {
         let reference = SessionReference::new(origin, item.id());
         Self { reference, item }
     }
 
-    fn stamp_all(origin: &Outlook, sessions: Vec<SessionListItem>) -> Vec<Self> {
+    fn stamp_all(origin: &Origin, sessions: Vec<SessionListItem>) -> Vec<Self> {
         sessions
             .into_iter()
             .map(|session| Self::new(origin.clone(), session))
@@ -286,10 +281,10 @@ struct OriginListing {
 /// so does one too far apart from this Server to speak with when last asked,
 /// whose Pairing stands for an update to heal: asking it is what finds it
 /// healed.
-pub fn everywhere_origins(remotes: Vec<Remote>) -> Vec<Outlook> {
-    let mut origins = vec![Outlook::Local];
+pub fn everywhere_origins(remotes: Vec<Remote>) -> Vec<Origin> {
+    let mut origins = vec![Origin::Local];
     origins.extend(remotes.into_iter().filter_map(|remote| {
-        (remote.status != RemoteStatus::Revoked).then_some(Outlook::Remote(remote.name))
+        (remote.status != RemoteStatus::Revoked).then_some(Origin::Remote(remote.name))
     }));
     origins
 }
@@ -311,7 +306,7 @@ impl SessionListing {
     ) -> Self {
         Self {
             surface,
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             scope,
             current_workspace: current_workspace.into(),
             origins: HashMap::new(),
@@ -330,7 +325,7 @@ impl SessionListing {
     /// request conversation and rows alone. Any prior failure of this Origin's
     /// own listing goes with the fresh ask, while a failure reported beside
     /// the rows (such as a refused attach) stays on show through the refresh.
-    fn refresh_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    fn refresh_origin(&mut self, outlook: Origin) -> SessionListRequest {
         let request = self.catch_up_origin(outlook);
         let origin = self.origin_mut(request.outlook().clone());
         origin.sessions.clear();
@@ -348,7 +343,7 @@ impl SessionListing {
     /// supersedes whatever this listing was waiting for before.
     /// Asks one named Origin again without disturbing rows held for any
     /// Origin, including the one being refreshed.
-    pub fn catch_up_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    pub fn catch_up_origin(&mut self, outlook: Origin) -> SessionListRequest {
         let surface = self.surface;
         let scope = self.scope.clone();
         let origin = self.origin_mut(outlook.clone());
@@ -363,7 +358,7 @@ impl SessionListing {
     /// they stand until the reply replaces them whole rather than blanking a
     /// column that was already true. An Origin holding nothing says it is
     /// loading, as a first visit should.
-    pub fn revisit_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    pub fn revisit_origin(&mut self, outlook: Origin) -> SessionListRequest {
         let request = self.catch_up_origin(outlook);
         let origin = self.origin_mut(request.outlook().clone());
         origin.loading = origin.sessions.is_empty();
@@ -373,7 +368,7 @@ impl SessionListing {
     /// Starts one fresh listing conversation per Origin. The caller dispatches
     /// the returned requests independently, so a slow Server cannot hold up or
     /// invalidate any other Server's answer.
-    pub fn refresh_origins(&mut self, origins: &[Outlook]) -> Vec<SessionListRequest> {
+    pub fn refresh_origins(&mut self, origins: &[Origin]) -> Vec<SessionListRequest> {
         origins
             .iter()
             .cloned()
@@ -539,7 +534,7 @@ impl SessionListing {
 
     fn retitle_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         session_id: SessionId,
         title: String,
         icon: Option<String>,
@@ -554,7 +549,7 @@ impl SessionListing {
 
     fn set_title_pending_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         session_id: SessionId,
         title_pending: bool,
     ) {
@@ -572,7 +567,7 @@ impl SessionListing {
     /// listed for it.
     fn set_workspace_icon_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         workspace_id: &shaman_protocol::WorkspaceId,
         icon: Option<String>,
     ) {
@@ -590,7 +585,7 @@ impl SessionListing {
 
     fn settle_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         session_id: SessionId,
         settled_at: Option<SessionTimestamp>,
     ) {
@@ -607,7 +602,7 @@ impl SessionListing {
     /// next listing lands.
     fn set_working_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         session_id: SessionId,
         working_since: Option<SessionTimestamp>,
     ) {
@@ -637,7 +632,7 @@ impl SessionListing {
     /// keeps, and unlike one it never moves when the Session was last active.
     fn set_monitoring_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         session_id: SessionId,
         monitoring_since: Option<SessionTimestamp>,
     ) {
@@ -651,7 +646,7 @@ impl SessionListing {
     /// Rail and right slot before the catch-up listing arrives.
     fn set_standing_inputs_origin(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         session_id: SessionId,
         mut standing_inputs: SessionStandingInputs,
     ) {
@@ -722,7 +717,7 @@ impl SessionListing {
     /// the listing the change has a surface ask for lands; and says what it
     /// did. A creation says an id and nothing a row is drawn from, and a
     /// total moving or a Workspace's Description moves nothing a row draws.
-    pub fn take_catalog_event(&mut self, origin: &Outlook, event: &ManagedEvent) -> ListingChange {
+    pub fn take_catalog_event(&mut self, origin: &Origin, event: &ManagedEvent) -> ListingChange {
         let origin = origin.clone();
         match event {
             ManagedEvent::SessionTitleChanged(retitled) => {
@@ -808,7 +803,7 @@ impl SessionListing {
     /// to revise, so it is passed over rather than reported missing.
     fn readable_mut(
         &mut self,
-        outlook: &Outlook,
+        outlook: &Origin,
         session_id: SessionId,
     ) -> Option<&mut SessionSummary> {
         self.origin_mut(outlook.clone())
@@ -822,13 +817,13 @@ impl SessionListing {
             })
     }
 
-    fn remove_origin(&mut self, outlook: Outlook, session_id: SessionId) {
+    fn remove_origin(&mut self, outlook: Origin, session_id: SessionId) {
         let origin = self.origin_mut(outlook);
         origin.sessions.retain(|summary| summary.id() != session_id);
         origin.working_overrides.remove(&session_id);
     }
 
-    fn retain_origin(&mut self, outlook: Outlook, session_ids: &[SessionId]) {
+    fn retain_origin(&mut self, outlook: Origin, session_ids: &[SessionId]) {
         let origin = self.origin_mut(outlook);
         origin
             .sessions
@@ -841,7 +836,7 @@ impl SessionListing {
     /// Records working-state changes from `origin`'s lifecycle stream without
     /// mutating `origin.sessions`, so a surface's own `take_catalog_event`
     /// still observes pre-event rows when relocating focus.
-    pub(crate) fn note_working_event(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn note_working_event(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {
             ManagedEvent::SessionWorkingChanged(working) => {
                 let origin = self.origin_mut(origin.clone());
@@ -881,7 +876,7 @@ impl SessionListing {
     /// The Sessions currently working on `origin`, combining listed rows whose
     /// `working_since` is set with any working-state overrides reported on
     /// `origin`'s lifecycle stream since the last listing loaded.
-    pub fn working_session_ids(&self, origin: &Outlook) -> HashSet<SessionId> {
+    pub fn working_session_ids(&self, origin: &Origin) -> HashSet<SessionId> {
         let Some(origin) = self.origins.get(origin) else {
             return HashSet::new();
         };
@@ -927,7 +922,7 @@ impl SessionListing {
     /// overrides and `working_since` on cached readable rows — once a
     /// replacement Server connects and nothing from the old Server is still
     /// working.
-    pub(crate) fn clear_working(&mut self, origin: &Outlook) {
+    pub(crate) fn clear_working(&mut self, origin: &Origin) {
         if let Some(origin) = self.origins.get_mut(origin) {
             origin.working_overrides.clear();
             for listed in &mut origin.sessions {
@@ -945,7 +940,7 @@ impl SessionListing {
 
     /// Rows held for `origin`, regardless of which Origin the listing is
     /// currently turned toward.
-    pub fn sessions_for(&self, origin: &Outlook) -> &[ListedSession] {
+    pub fn sessions_for(&self, origin: &Origin) -> &[ListedSession] {
         self.origins
             .get(origin)
             .map_or(&[], |listing| listing.sessions.as_slice())
@@ -953,7 +948,7 @@ impl SessionListing {
 
     /// Rows held for the named Origins, in Origin order. Surfaces merging
     /// these rows impose their own shelf order afterwards.
-    pub fn sessions_across(&self, origins: &[Outlook]) -> Vec<&ListedSession> {
+    pub fn sessions_across(&self, origins: &[Origin]) -> Vec<&ListedSession> {
         origins
             .iter()
             .filter_map(|origin| self.origins.get(origin))
@@ -966,7 +961,7 @@ impl SessionListing {
     /// sequence. A Remote can leave and later rejoin discovery; its next ask
     /// must not reuse an id that a delayed reply from its previous membership
     /// still carries.
-    pub fn retain_origins(&mut self, origins: &[Outlook]) {
+    pub fn retain_origins(&mut self, origins: &[Origin]) {
         for (outlook, origin) in &mut self.origins {
             if origins.contains(outlook) {
                 continue;
@@ -980,7 +975,7 @@ impl SessionListing {
     }
 
     /// Forgets one Origin's rows and any request still in flight for it.
-    pub(crate) fn remove_origin_catalog(&mut self, outlook: &Outlook) {
+    pub(crate) fn remove_origin_catalog(&mut self, outlook: &Origin) {
         self.origins.remove(outlook);
     }
 
@@ -1058,7 +1053,7 @@ impl SessionListing {
         &self.scope
     }
 
-    pub fn outlook(&self) -> &Outlook {
+    pub fn outlook(&self) -> &Origin {
         &self.outlook
     }
 
@@ -1085,7 +1080,7 @@ impl SessionListing {
     /// Turns this listing toward another Origin. Its rows and request state
     /// become the ones the surface reads; every other Origin's state remains
     /// held separately and no reply can cross between them.
-    pub fn adopt_outlook(&mut self, outlook: Outlook) {
+    pub fn adopt_outlook(&mut self, outlook: Origin) {
         self.outlook = outlook;
     }
 
@@ -1093,7 +1088,7 @@ impl SessionListing {
         self.current_origin().is_some_and(|origin| origin.loading)
     }
 
-    pub fn is_loading_across(&self, origins: &[Outlook]) -> bool {
+    pub fn is_loading_across(&self, origins: &[Origin]) -> bool {
         origins.iter().any(|origin| {
             self.origins
                 .get(origin)
@@ -1106,7 +1101,7 @@ impl SessionListing {
             .and_then(|origin| origin.error.as_ref().map(OriginError::as_str))
     }
 
-    pub fn error_across(&self, origins: &[Outlook]) -> Option<&str> {
+    pub fn error_across(&self, origins: &[Origin]) -> Option<&str> {
         origins.iter().find_map(|origin| {
             self.origins
                 .get(origin)
@@ -1142,7 +1137,7 @@ impl SessionListing {
     }
 
     /// Clears any complaint held for `outlook`.
-    pub fn clear_origin_error(&mut self, outlook: &Outlook) {
+    pub fn clear_origin_error(&mut self, outlook: &Origin) {
         if let Some(origin) = self.origins.get_mut(outlook) {
             origin.error = None;
         }
@@ -1158,7 +1153,7 @@ impl SessionListing {
     }
 
     /// Whether `origin` currently has any listing request in flight.
-    pub(crate) fn has_pending_request(&self, origin: &Outlook) -> bool {
+    pub(crate) fn has_pending_request(&self, origin: &Origin) -> bool {
         self.origins
             .get(origin)
             .is_some_and(|origin| origin.pending_request.is_some())
@@ -1178,7 +1173,7 @@ impl SessionListing {
         self.origins.entry(self.outlook.clone()).or_default()
     }
 
-    fn origin_mut(&mut self, outlook: Outlook) -> &mut OriginListing {
+    fn origin_mut(&mut self, outlook: Origin) -> &mut OriginListing {
         self.origins.entry(outlook).or_default()
     }
 }
@@ -1188,7 +1183,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use shaman_protocol::{
-        ModelAvailability, Outlook, Session, SessionId, SessionListItem, SessionReference,
+        ModelAvailability, Origin, Session, SessionId, SessionListItem, SessionReference,
         SessionStatus, SessionSummary, SessionTimestamp, UnreadableSessionSummary, Workspace,
     };
 
@@ -1216,7 +1211,7 @@ mod tests {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let local = listing.refresh();
-        let studio = shaman_protocol::Outlook::Remote("studio".to_owned());
+        let studio = shaman_protocol::Origin::Remote("studio".to_owned());
         listing.adopt_outlook(studio.clone());
         let remote = listing.refresh();
 
@@ -1230,11 +1225,11 @@ mod tests {
         );
         assert_eq!(titles(&listing), vec!["Remote"]);
 
-        listing.adopt_outlook(shaman_protocol::Outlook::Local);
+        listing.adopt_outlook(shaman_protocol::Origin::Local);
         assert_eq!(titles(&listing), vec!["Local"]);
         assert_eq!(
             listing.sessions()[0].reference().origin,
-            shaman_protocol::Outlook::Local
+            shaman_protocol::Origin::Local
         );
     }
 
@@ -1305,7 +1300,7 @@ mod tests {
         let session_id = listing.sessions()[0].id();
 
         listing.retitle_origin(
-            Outlook::Local,
+            Origin::Local,
             session_id,
             "Testing".to_owned(),
             Some("md-bug".to_owned()),
@@ -1324,7 +1319,7 @@ mod tests {
         listing.load(&request, vec![summary("Newer", 2), summary("Set aside", 1)]);
         let session_id = listing.sessions()[1].id();
 
-        listing.settle_origin(Outlook::Local, session_id, Some(SessionTimestamp(9)));
+        listing.settle_origin(Origin::Local, session_id, Some(SessionTimestamp(9)));
 
         assert_eq!(titles(&listing), vec!["Newer", "Set aside"]);
         assert_eq!(
@@ -1333,7 +1328,7 @@ mod tests {
         );
         assert_eq!(listing.sessions()[0].settled_at(), None);
 
-        listing.settle_origin(Outlook::Local, session_id, None);
+        listing.settle_origin(Origin::Local, session_id, None);
 
         assert_eq!(listing.sessions()[1].settled_at(), None);
     }
@@ -1346,7 +1341,7 @@ mod tests {
         listing.load(&request, vec![summary("Newer", 2), summary("Working", 1)]);
         let session_id = listing.sessions()[1].id();
 
-        listing.set_working_origin(Outlook::Local, session_id, Some(SessionTimestamp(9)));
+        listing.set_working_origin(Origin::Local, session_id, Some(SessionTimestamp(9)));
 
         assert_eq!(titles(&listing), vec!["Newer", "Working"]);
         assert_eq!(
@@ -1356,7 +1351,7 @@ mod tests {
         );
         assert_eq!(listing.sessions()[0].working_since(), None);
 
-        listing.set_working_origin(Outlook::Local, session_id, None);
+        listing.set_working_origin(Origin::Local, session_id, None);
 
         assert_eq!(
             listing.sessions()[1].working_since(),
@@ -1373,10 +1368,10 @@ mod tests {
         listing.load(&request, vec![summary("Kept", 2), summary("Deleted", 1)]);
         let deleted = listing.sessions()[1].id();
 
-        listing.remove_origin(Outlook::Local, deleted);
+        listing.remove_origin(Origin::Local, deleted);
 
         assert_eq!(titles(&listing), vec!["Kept"]);
-        assert!(!listing.contains(&SessionReference::new(Outlook::Local, deleted)));
+        assert!(!listing.contains(&SessionReference::new(Origin::Local, deleted)));
     }
 
     #[test]
@@ -1387,7 +1382,7 @@ mod tests {
         listing.load(&request, vec![summary("Kept", 2), summary("Gone", 1)]);
         let kept = listing.sessions()[0].id();
 
-        listing.retain_origin(Outlook::Local, &[kept]);
+        listing.retain_origin(Origin::Local, &[kept]);
 
         assert_eq!(titles(&listing), vec!["Kept"]);
     }
@@ -1435,10 +1430,10 @@ mod tests {
     fn an_origin_returning_to_everywhere_does_not_reuse_its_old_request_sequence() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let remote = Outlook::Remote("studio".to_owned());
+        let remote = Origin::Remote("studio".to_owned());
         let stale = listing.refresh_origin(remote.clone());
 
-        listing.retain_origins(&[Outlook::Local]);
+        listing.retain_origins(&[Origin::Local]);
         let current = listing.refresh_origin(remote);
 
         assert!(
@@ -1450,7 +1445,7 @@ mod tests {
             !listing.awaits(&current),
             "the current reply lands even though another origin is on show"
         );
-        listing.adopt_outlook(Outlook::Remote("studio".to_owned()));
+        listing.adopt_outlook(Origin::Remote("studio".to_owned()));
         assert_eq!(titles(&listing), vec!["Current"]);
     }
 
@@ -1592,12 +1587,12 @@ mod tests {
             icon: None,
         });
         // Another Origin's change names a Session of its own, whatever its id.
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         listing.take_catalog_event(&studio, &retitle);
         assert_eq!(titles(&listing), ["Kept", "Gone"]);
 
         assert_eq!(
-            listing.take_catalog_event(&Outlook::Local, &retitle),
+            listing.take_catalog_event(&Origin::Local, &retitle),
             ListingChange::Retitled
         );
         assert_eq!(titles(&listing), ["Renamed", "Gone"]);
@@ -1607,12 +1602,12 @@ mod tests {
             settled_at: Some(SessionTimestamp(9)),
         });
         assert_eq!(
-            listing.take_catalog_event(&Outlook::Local, &settled),
+            listing.take_catalog_event(&Origin::Local, &settled),
             ListingChange::Revised
         );
         assert_eq!(
             listing
-                .readable(&SessionReference::new(Outlook::Local, kept_id))
+                .readable(&SessionReference::new(Origin::Local, kept_id))
                 .and_then(|summary| summary.settled_at),
             Some(SessionTimestamp(9))
         );
@@ -1621,13 +1616,13 @@ mod tests {
             session_id: gone_id,
         });
         assert_eq!(
-            listing.take_catalog_event(&Outlook::Local, &deleted),
+            listing.take_catalog_event(&Origin::Local, &deleted),
             ListingChange::Dropped
         );
         assert_eq!(ids(&listing), [kept_id]);
 
         assert_eq!(
-            listing.take_catalog_event(&Outlook::Local, &ManagedEvent::Connecting),
+            listing.take_catalog_event(&Origin::Local, &ManagedEvent::Connecting),
             ListingChange::Unmoved
         );
         assert_eq!(ids(&listing), [kept_id]);
@@ -1667,7 +1662,7 @@ mod tests {
             Some("Could not reach the server to load sessions")
         );
 
-        let catch_up = listing.catch_up_origin(Outlook::Local);
+        let catch_up = listing.catch_up_origin(Origin::Local);
         assert!(
             listing.would_move(&catch_up, &[]),
             "clearing a listing error moves the frame even when the listing is empty"
@@ -1679,7 +1674,7 @@ mod tests {
         );
 
         // A fresh refresh clears a prior listing error immediately while loading.
-        let failed_again = listing.catch_up_origin(Outlook::Local);
+        let failed_again = listing.catch_up_origin(Origin::Local);
         listing.fail(&failed_again, "Could not load sessions".to_owned());
         assert_eq!(listing.error(), Some("Could not load sessions"));
         let refreshed = listing.refresh();
@@ -1691,9 +1686,9 @@ mod tests {
         assert!(listing.error().is_none());
 
         // load_authoritative also clears a listing error after a catch-up failure.
-        let failed_before_auth = listing.catch_up_origin(Outlook::Local);
+        let failed_before_auth = listing.catch_up_origin(Origin::Local);
         listing.fail(&failed_before_auth, "Could not load sessions".to_owned());
-        let authoritative = listing.catch_up_origin(Outlook::Local);
+        let authoritative = listing.catch_up_origin(Origin::Local);
         assert!(listing.load_authoritative(&authoritative, vec![summary("Authoritative", 4)]));
         assert!(listing.error().is_none());
 

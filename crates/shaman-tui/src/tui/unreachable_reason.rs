@@ -8,7 +8,7 @@ use crate::protocol::UnreachableReason;
 
 pub(super) fn offer(
     state: &super::state::TuiState,
-    origin: &crate::protocol::Outlook,
+    origin: &crate::protocol::Origin,
 ) -> &'static str {
     state.recovery_action(origin).label()
 }

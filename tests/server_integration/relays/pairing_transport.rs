@@ -11,7 +11,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use shaman::protocol::{
     Activity, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId,
     ApprovalSubject, CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt,
-    ModelAvailability, ModelDescriptor, ModelId, Outlook, PROTOCOL_VERSION, PeerCapability,
+    ModelAvailability, ModelDescriptor, ModelId, Origin, PROTOCOL_VERSION, PeerCapability,
     PeerRefusal, Prompt, PromptDelivery, PromptId, ProviderId, RedeemInviteRequest,
     RelayLoginOutcome, Remote, RemoteStatus, SessionChange, SessionCreated, SessionDeleted,
     SessionError, SessionErrorCode, SessionId, SessionSnapshot, UPLOAD_BODY_LIMIT,
@@ -1055,7 +1055,7 @@ async fn the_readers_behave_alike_over_loopback_and_over_a_pairing() {
         &paired
             .workstation
             .client
-            .session_commands_for(Outlook::Local),
+            .session_commands_for(Origin::Local),
         over_loopback.path(),
     )
     .await;

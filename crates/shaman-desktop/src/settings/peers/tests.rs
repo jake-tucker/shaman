@@ -1818,7 +1818,7 @@ fn remote_removal_starts_on_cancel_and_rejects_a_reused_name() {
 fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
     use shaman::tui::{Application, ApplicationEvent, CommandId, SemanticCommandId as Id};
     use shaman_client_model::draft::DraftKey;
-    use shaman_protocol::{Outlook, RemoteStatus};
+    use shaman_protocol::{Origin, RemoteStatus};
 
     let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
     let remote = fixtures::remote("studio", &laptop().fingerprint, RemoteStatus::Available);
@@ -1851,7 +1851,7 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
         .unwrap();
     terminal.handle_event(command(Id::ConnectNext)).unwrap();
     terminal.handle_event(command(Id::OutlookSelect)).unwrap();
-    let origin = Outlook::Remote("studio".into());
+    let origin = Origin::Remote("studio".into());
     assert_eq!(terminal.client_model().outlook(), &origin);
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
     rt.update(|w, _| fixtures::turned(w, origin.clone()));
@@ -1944,7 +1944,7 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
         (rt.state.model.as_ref(), "desktop"),
         (terminal.client_model(), "terminal"),
     ] {
-        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.outlook(), &Origin::Local);
         assert_eq!(model.peers().len(), 1);
         let mut draft = model.drafts().get(&DraftKey::Landing).unwrap().clone();
         assert_eq!(draft.text(), format!("{writer} open"));
@@ -2192,7 +2192,7 @@ fn offer_review_validates_names_and_binds_sharing_to_a_local_answer() {
         shaman_protocol::RemoteStatus::Unavailable,
     );
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
-    rt.update(|w, _| fixtures::turned(w, shaman_protocol::Outlook::Remote("taken".into())));
+    rt.update(|w, _| fixtures::turned(w, shaman_protocol::Origin::Remote("taken".into())));
     let mut offers = standing_offer(&peer);
     offers.held[0].supports_network_sharing_review = true;
     let review = shaman_client_model::paired_peers::PairBackOfferReview::of(&offers.held[0]);
@@ -2250,7 +2250,7 @@ fn offer_review_validates_names_and_binds_sharing_to_a_local_answer() {
     assert!(asked(&mut replies).iter().any(|a| matches!(a, Ask::Own(OwnRequest::AnswerOffer(_,shaman_protocol::AnswerOfferRequest::Accept { name, network_sharing: Some(false) })) if name == "studio")));
     assert_eq!(
         rt.state.model.outlook(),
-        &shaman_protocol::Outlook::Remote("taken".into())
+        &shaman_protocol::Origin::Remote("taken".into())
     );
     let tree = rt.accessibility_json();
     assert!(

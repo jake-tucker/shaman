@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use shaman_protocol::Outlook;
+use shaman_protocol::Origin;
 use tokio::time::Sleep;
 
 /// Arms a grace period for every Origin still owed one, and gives up the one
@@ -17,8 +17,8 @@ use tokio::time::Sleep;
 /// because its grace has already been served. Each loss is held back from the
 /// reader for a grace of its own, once.
 pub(crate) fn sync_reconnect_grace(
-    armed: &mut Vec<(Outlook, Pin<Box<Sleep>>)>,
-    awaiting: &BTreeSet<Outlook>,
+    armed: &mut Vec<(Origin, Pin<Box<Sleep>>)>,
+    awaiting: &BTreeSet<Origin>,
     grace: Duration,
 ) {
     armed.retain(|(outlook, _)| awaiting.contains(outlook));
@@ -33,7 +33,7 @@ pub(crate) fn sync_reconnect_grace(
 /// The next grace period to come due. Every grace is the same length, so the
 /// one armed first is always the one that fires first and waiting on the front
 /// of the queue waits on all of them.
-pub(crate) async fn wait_for_reconnect_grace(grace: &mut [(Outlook, Pin<Box<Sleep>>)]) -> Outlook {
+pub(crate) async fn wait_for_reconnect_grace(grace: &mut [(Origin, Pin<Box<Sleep>>)]) -> Origin {
     match grace.first_mut() {
         Some((outlook, grace)) => {
             grace.as_mut().await;

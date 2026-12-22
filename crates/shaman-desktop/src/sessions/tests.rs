@@ -298,7 +298,7 @@ fn working_rail_respects_reduced_motion_and_restarts_with_each_working_stretch()
     let session_id = first.session_id;
     rt.update(move |window, _| {
         window.model.sidebar_mut().take_catalog_event(
-            &shaman_protocol::Outlook::Local,
+            &shaman_protocol::Origin::Local,
             &shaman_client_model::events::ManagedEvent::SessionWorkingChanged(
                 shaman_protocol::SessionWorkingChanged {
                     session_id,
@@ -323,7 +323,7 @@ fn working_rail_respects_reduced_motion_and_restarts_with_each_working_stretch()
     rt.frame(1.5);
     rt.update(move |window, _| {
         window.model.sidebar_mut().take_catalog_event(
-            &shaman_protocol::Outlook::Local,
+            &shaman_protocol::Origin::Local,
             &shaman_client_model::events::ManagedEvent::SessionWorkingChanged(
                 shaman_protocol::SessionWorkingChanged {
                     session_id,
@@ -354,10 +354,10 @@ fn working_rail_respects_reduced_motion_and_restarts_with_each_working_stretch()
 #[test]
 fn unreachable_remotes_working_rail_holds_steady_until_recovered() {
     use shaman_client_runtime::RuntimeEvent;
-    use shaman_protocol::Outlook;
+    use shaman_protocol::Origin;
 
     let (mut rt, _) = running_posed("sidebar-remote");
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let first = active(&rt)[0].clone();
     let rail_key = format!("{}-rail", key_of(&first));
     assert!(
@@ -905,7 +905,7 @@ fn live_work_arriving_by_an_event_starts_the_tick_with_no_other_input() {
     let session_id = first.session_id;
     rt.update(move |window, _| {
         window.model.sidebar_mut().take_catalog_event(
-            &shaman_protocol::Outlook::Local,
+            &shaman_protocol::Origin::Local,
             &shaman_client_model::events::ManagedEvent::SessionWorkingChanged(
                 shaman_protocol::SessionWorkingChanged {
                     session_id,
@@ -1020,14 +1020,14 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
         .find(|el| !el.exiting && el.text.as_deref() == Some(head::LOOK_INTO))
         .expect("the Look into group label stands in the menu");
     let all_workspaces = element(&rt, "scope-all-workspaces");
-    let local = element(&rt, &head::outlook_key(&shaman_protocol::Outlook::Local));
+    let local = element(&rt, &head::outlook_key(&shaman_protocol::Origin::Local));
     let studio = element(
         &rt,
-        &head::outlook_key(&shaman_protocol::Outlook::Remote("studio".to_owned())),
+        &head::outlook_key(&shaman_protocol::Origin::Remote("studio".to_owned())),
     );
     let laptop = element(
         &rt,
-        &head::outlook_key(&shaman_protocol::Outlook::Remote("laptop".to_owned())),
+        &head::outlook_key(&shaman_protocol::Origin::Remote("laptop".to_owned())),
     );
     let hint = element(&rt, "outlook-pair-hint");
 
@@ -1047,7 +1047,7 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
     assert!(
         crate::testing::said_by(
             &rt,
-            &head::outlook_key(&shaman_protocol::Outlook::Remote("laptop".to_owned()))
+            &head::outlook_key(&shaman_protocol::Origin::Remote("laptop".to_owned()))
         )
         .is_some_and(|text| text.contains(head::UNREACHABLE_BADGE)),
         "an Unreachable Remote carries its badge"
@@ -1071,10 +1071,10 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
 #[test]
 fn turning_the_outlook_from_look_into_updates_the_selector_and_lists_the_remotes_sessions() {
     use shaman_client_runtime::RuntimeRequest;
-    use shaman_protocol::{Outlook, RemoteStatus};
+    use shaman_protocol::{Origin, RemoteStatus};
 
     let (mut rt, mut replies) = running_posed("sidebar-detailed");
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     crate::testing::land(
         &mut rt,
         crate::testing::server(shaman_managed_client::ManagedEvent::Remotes(vec![
@@ -1130,9 +1130,9 @@ fn turning_the_outlook_from_look_into_updates_the_selector_and_lists_the_remotes
     // Turning back toward this machine drops the machine prefix.
     press(&mut rt, "sidebar-scope");
     settle(&mut rt);
-    press(&mut rt, &head::outlook_key(&Outlook::Local));
+    press(&mut rt, &head::outlook_key(&Origin::Local));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(text_of(&rt, "sidebar-scope-label"), "All workspaces");
 }
 
@@ -1146,7 +1146,7 @@ fn everywhere_lists_remote_rows_with_their_remotes_name_and_local_rows_without()
     let active_rows = active(&rt);
     let local_row = active_rows
         .iter()
-        .find(|reference| reference.origin == shaman_protocol::Outlook::Local)
+        .find(|reference| reference.origin == shaman_protocol::Origin::Local)
         .expect("a local active Session");
     let remote_row = active_rows
         .iter()
@@ -1167,7 +1167,7 @@ fn everywhere_lists_remote_rows_with_their_remotes_name_and_local_rows_without()
     let settled = rt.state.model.sidebar().settled(rt.state.settlement());
     let local_settled = settled
         .iter()
-        .find(|row| row.reference().origin == shaman_protocol::Outlook::Local)
+        .find(|row| row.reference().origin == shaman_protocol::Origin::Local)
         .expect("a local settled Session");
     let remote_settled = settled
         .iter()
@@ -1193,11 +1193,11 @@ fn everywhere_lists_remote_rows_with_their_remotes_name_and_local_rows_without()
 #[test]
 fn opening_a_remotes_session_from_everywhere_turns_the_outlook_toward_its_origin() {
     use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
-    use shaman_protocol::Outlook;
+    use shaman_protocol::Origin;
 
     let (mut rt, mut replies) = running_posed("sidebar-everywhere");
-    let studio = Outlook::Remote("studio".to_owned());
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    let studio = Origin::Remote("studio".to_owned());
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(
         rt.state.model.sidebar().scope(),
         &SidebarListingScope::Everywhere
@@ -1256,11 +1256,11 @@ fn opening_a_remotes_session_from_everywhere_turns_the_outlook_toward_its_origin
     // Opening a local Session from the same Everywhere listing turns back to this machine and drops the Remote tag.
     let local_ref = active(&rt)
         .into_iter()
-        .find(|reference| reference.origin == Outlook::Local)
+        .find(|reference| reference.origin == Origin::Local)
         .expect("a local row under Everywhere");
     press(&mut rt, &key_of(&local_ref));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     let mut local_session = crate::fixtures::session();
     local_session.id = local_ref.session_id;
     let local_snapshot = crate::fixtures::snapshot(&local_session, "Local desktop polish");
@@ -1281,15 +1281,15 @@ fn opening_a_remotes_session_from_everywhere_turns_the_outlook_toward_its_origin
 #[test]
 fn an_unreachable_remote_keeps_its_rows_dimmed_with_a_slim_unreachable_row_and_try_again() {
     use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
-    use shaman_protocol::Outlook;
+    use shaman_protocol::Origin;
 
     let (mut rt, mut replies) = running_posed("sidebar-unreachable");
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
 
     let active_rows = active(&rt);
     let local_row = active_rows
         .iter()
-        .find(|reference| reference.origin == Outlook::Local)
+        .find(|reference| reference.origin == Origin::Local)
         .expect("a local row");
     let remote_row = active_rows
         .iter()
@@ -1390,7 +1390,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
  {
     use shaman_client_runtime::RuntimeRequest;
     use shaman_managed_client::ManagedEvent;
-    use shaman_protocol::{Outlook, RemoteStatus};
+    use shaman_protocol::{Origin, RemoteStatus};
 
     let (mut rt, mut replies) = running_posed("sidebar-detailed");
     rt.update(|window, _| window.choose_scope(SidebarListingScope::Everywhere));
@@ -1406,7 +1406,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
             RemoteStatus::Available,
         )])),
     );
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let asks = asked(&mut replies);
     assert!(
         asks.iter().any(|ask| matches!(
@@ -1461,7 +1461,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
             RemoteStatus::Available,
         )])),
     );
-    let desk = Outlook::Remote("desk".to_owned());
+    let desk = Origin::Remote("desk".to_owned());
     assert_eq!(rt.state.model.outlook(), &desk);
     settle(&mut rt);
     assert!(find(&rt, &manage).is_some());
@@ -1502,11 +1502,11 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
 fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_recovery() {
     use shaman_client_runtime::RuntimeEvent;
     use shaman_managed_client::{ManagedEvent, RecoveryStatus};
-    use shaman_protocol::{Outlook, RemoteStatus};
+    use shaman_protocol::{Origin, RemoteStatus};
 
     let (mut rt, mut replies) = running_posed("sidebar-remote");
-    let studio = Outlook::Remote("studio".to_owned());
-    let laptop = Outlook::Remote("laptop".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let laptop = Origin::Remote("laptop".to_owned());
     crate::testing::land(
         &mut rt,
         crate::testing::server(ManagedEvent::Remotes(vec![
@@ -1537,7 +1537,7 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
         Some("studio, unreachable")
     );
     // An unfollowed Remote with RemoteStatus::Behind stays selectable without a bare "behind" badge.
-    let older = Outlook::Remote("older".to_owned());
+    let older = Origin::Remote("older".to_owned());
     assert_eq!(
         element(&rt, &head::outlook_key(&older)).label.as_deref(),
         Some("older")
@@ -1553,7 +1553,7 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
 
     // Turn back to This machine: because the desktop app always holds every paired Remote's catalog for Notifications,
     // `studio` remains followed in `catalog_origins()` and keeps reflecting live recovery until it answers again.
-    press(&mut rt, &head::outlook_key(&Outlook::Local));
+    press(&mut rt, &head::outlook_key(&Origin::Local));
     settle(&mut rt);
     assert!(rt.state.catalog_origins().contains(&studio));
     press(&mut rt, "sidebar-scope");
@@ -1590,7 +1590,7 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
 #[test]
 fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_reconnect() {
     use shaman_client_runtime::RuntimeRequest;
-    use shaman_protocol::{Outlook, RemoteStatus};
+    use shaman_protocol::{Origin, RemoteStatus};
 
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
@@ -1609,10 +1609,10 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 
     // Populate Everywhere with a local Session and a Remote Session.
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let local_session = crate::fixtures::session();
     let remote_session = crate::fixtures::session();
-    let local_ref = SessionReference::new(Outlook::Local, local_session.id);
+    let local_ref = SessionReference::new(Origin::Local, local_session.id);
     let remote_ref = SessionReference::new(studio.clone(), remote_session.id);
     rt.update({
         let local_session = local_session.clone();
@@ -1629,7 +1629,7 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
                 )],
                 vec![
                     (
-                        Outlook::Local,
+                        Origin::Local,
                         vec![crate::fixtures::listed_at(
                             &local_session,
                             "Local work",
@@ -1656,7 +1656,7 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
     assert_eq!(rt.state.model.outlook(), &studio);
     press(&mut rt, &key_of(&local_ref));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 
     // Reconnect the local run: the window must not ask where it opens again and clobber the remembered Workspace.
@@ -1713,7 +1713,7 @@ fn sidebar_listing_error_shows_in_danger_colour_and_clears_when_sessions_load() 
             window
                 .model
                 .sidebar_mut()
-                .catch_up_origin(Outlook::Local, true);
+                .catch_up_origin(Origin::Local, true);
             let request = window
                 .model
                 .sidebar_mut()
@@ -1735,7 +1735,7 @@ fn sidebar_listing_error_shows_in_danger_colour_and_clears_when_sessions_load() 
     assert!(
         find(
             &rt,
-            &key_of(&SessionReference::new(Outlook::Local, session.id))
+            &key_of(&SessionReference::new(Origin::Local, session.id))
         )
         .is_some()
     );
@@ -1746,7 +1746,7 @@ fn unreachable_remote_under_everywhere_suppresses_duplicate_listing_error() {
     use shaman_protocol::RemoteStatus;
 
     let mut rt = posed("sessions");
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let remote_session = crate::fixtures::session();
 
     rt.update({
@@ -2093,7 +2093,7 @@ fn remote_child_opens_its_own_machine_over_a_local_parent_even_during_an_outage(
     for scene in ["subagent-remote-open", "subagent-remote-unreachable"] {
         let mut rt = posed(scene);
         let route = rt.state.model.open().route().cloned();
-        assert_eq!(rt.state.model.outlook(), &shaman_protocol::Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &shaman_protocol::Origin::Local);
         assert_eq!(text_of(&rt, "band-remote"), "studio");
         press(&mut rt, "band-remote");
         settle(&mut rt);

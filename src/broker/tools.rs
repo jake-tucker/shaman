@@ -57,7 +57,7 @@ use crate::{
     protocol::{
         AgentSelection, BrokerForgeWrites, BrokeredDelegationDelivery, BrokeredDelegationOutcome,
         ModelAvailability, ModelCatalog, ModelDescriptor, ModelId, ModelOptionChoiceId,
-        ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionValue, Outlook,
+        ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionValue, Origin,
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderUnavailability, SessionId,
         SettingsSnapshot, TurnStatus,
     },
@@ -1445,8 +1445,8 @@ impl BrokerTools {
         }
         takes_only(tool, &call.arguments, &["origin"])?;
         let (catalog, origin) = match origins::origin(tool, &call.arguments)? {
-            Outlook::Local => (self.model_catalog.known().await, None),
-            Outlook::Remote(name) => (
+            Origin::Local => (self.model_catalog.known().await, None),
+            Origin::Remote(name) => (
                 self.operations
                     .remote_model_catalog(&name)
                     .await
@@ -2326,8 +2326,8 @@ impl SpawnArguments {
             }
         };
         let origin = match origins::origin(BrokerTool::SpawnSubagent, arguments)? {
-            Outlook::Local => None,
-            Outlook::Remote(name) => Some(name),
+            Origin::Local => None,
+            Origin::Remote(name) => Some(name),
         };
         if origin.is_some() && directory.is_none() {
             return Err(ToolRefusal::new(
@@ -3409,7 +3409,7 @@ mod tests {
                 assert_eq!(
                     origins::origins(tool, &named),
                     Ok(crate::server::operations::Origins::One(
-                        crate::protocol::Outlook::Remote("workstation".to_owned())
+                        crate::protocol::Origin::Remote("workstation".to_owned())
                     ))
                 );
             } else {
@@ -3864,11 +3864,11 @@ mod tests {
 
     #[test]
     fn a_sidekick_report_sends_its_sidekick_to_the_tools_that_read_and_answer_the_session() {
-        use crate::protocol::{Outlook, SessionReference};
+        use crate::protocol::{Origin, SessionReference};
         use crate::provider::{
             SidekickIntervention, SidekickReport, SidekickReportSubject, SidekickTurnOutcome,
         };
-        let session = SessionReference::new(Outlook::Local, SessionId::new());
+        let session = SessionReference::new(Origin::Local, SessionId::new());
         let subject = SidekickReportSubject {
             session: session.clone(),
             title: "Fix the flaky test".to_owned(),

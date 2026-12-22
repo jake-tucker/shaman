@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, CommandAutoExpand, CompactSessionRequest,
-    EffectiveSettings, ManualCompaction, MoveDestination, Outlook, PromptDelivery, PromptStatus,
+    EffectiveSettings, ManualCompaction, MoveDestination, Origin, PromptDelivery, PromptStatus,
     ProviderCapabilities, SessionCatalogRevision, SessionCatalogSnapshot, SessionDeleted,
     SessionId, SessionReference, SessionSnapshot, SettingsSnapshot, TranscriptItem, TurnStatus,
     WorkspacePaths,
@@ -321,10 +321,10 @@ fn turning_the_outlook_while_a_prompt_is_on_its_way_lets_it_go_and_leaves_the_se
 
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Outlook::Remote("studio".to_owned())),
+        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
     );
 
-    assert_eq!(model.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(model.outlook(), &Origin::Remote("studio".to_owned()));
     assert!(model.open().route().is_none());
     assert!(!model.submission_pending());
     assert!(
@@ -340,7 +340,7 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
     let mut model = model();
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Outlook::Remote("studio".to_owned())),
+        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
     );
     let session = snapshot();
     let reference = model.in_outlook(session.session.id);
@@ -362,7 +362,7 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
     let applied = apply(
         &mut model,
         ClientEvent::RemoteLeft {
-            origin: Outlook::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             message: "studio is gone".to_owned(),
         },
     );
@@ -405,7 +405,7 @@ fn a_compaction_is_refused_before_anything_is_sent_where_the_catalog_says_it_mus
     };
     hear_catalog(
         &mut model,
-        &Outlook::Local,
+        &Origin::Local,
         vec![acp(
             "gemini",
             "Gemini",
@@ -422,7 +422,7 @@ fn a_compaction_is_refused_before_anything_is_sent_where_the_catalog_says_it_mus
     // instructions it takes none of is refused.
     hear_catalog(
         &mut model,
-        &Outlook::Local,
+        &Origin::Local,
         vec![acp(
             "gemini",
             "Gemini",
@@ -455,7 +455,7 @@ fn a_native_provider_whose_catalog_names_no_capabilities_compacts_as_it_always_h
     let mut model = open_on(&session);
     hear_catalog(
         &mut model,
-        &Outlook::Local,
+        &Origin::Local,
         vec![listed("codex", "Codex", None, None)],
     );
     let applied = command(
@@ -840,7 +840,7 @@ fn a_groups_posture_is_left_alone_while_grouping_is_off() {
 #[test]
 fn an_origins_change_passed_over_says_it_is_newer() {
     let mut model = model();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
 
     let applied = crate::fixtures::catalog(&mut model, &studio, ManagedEvent::ChangeSkipped);
 
@@ -938,7 +938,7 @@ fn settling_a_session_asks_its_server_to_and_leaves_the_open_one_only_once_it_is
         );
     }
     // Another Session settled leaves the reader where they are.
-    let elsewhere = SessionReference::new(Outlook::Local, shaman_protocol::SessionId::new());
+    let elsewhere = SessionReference::new(Origin::Local, shaman_protocol::SessionId::new());
     let applied = crate::fixtures::apply(
         &mut model,
         ClientEvent::SessionSettled { session: elsewhere },

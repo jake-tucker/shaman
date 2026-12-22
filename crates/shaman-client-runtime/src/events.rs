@@ -24,7 +24,7 @@ use shaman_client_model::{
 use shaman_protocol::{
     ActivityId, AgentSelection, AgentSelectionOperationId, ApprovalId, AttachmentDescriptor,
     AttachmentId, ContextBreakdown, DirectoryListing, FileChangeDiffs, InsightsReport,
-    ModelCatalog, MoveOutcome, Outlook, PrepareCheckoutResult, PromptId, QuestionnaireId,
+    ModelCatalog, MoveOutcome, Origin, PrepareCheckoutResult, PromptId, QuestionnaireId,
     RemoveCheckoutResult, ResolvedWorkspace, SessionErrorCode, SessionListItem, SessionReference,
     SessionSnapshot, SettingsSnapshot, SkillCatalog, SkillCatalogRequest, UsageMetricsReport,
     WorkspaceId, WorkspaceListing,
@@ -113,7 +113,7 @@ pub enum RuntimeEvent {
     Lifecycle(ManagedEvent),
     /// An event of `origin`'s catalog stream.
     Catalog {
-        origin: Outlook,
+        origin: Origin,
         event: ManagedEvent,
     },
     /// The open Session's stream failed for good, saying why as `origin`'s
@@ -121,7 +121,7 @@ pub enum RuntimeEvent {
     /// was deleted. It lands as the catalog's news would, the catalog being
     /// behind it or never bringing it.
     SessionStreamFailed {
-        origin: Outlook,
+        origin: Origin,
         event: ManagedEvent,
     },
     /// An event of the open Session's stream.
@@ -201,7 +201,7 @@ pub enum RuntimeEvent {
         error: String,
     },
     WorkspaceResolved {
-        outlook: Outlook,
+        outlook: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
@@ -344,10 +344,10 @@ pub enum RuntimeEvent {
     },
     /// One Remote Origin's loss has outlived the 1-second silent window and
     /// shows subdued `"Reconnecting"`.
-    ReconnectingElapsed(Outlook),
+    ReconnectingElapsed(Origin),
     /// One Origin's loss has outlived its grace (3 s for Remotes, 1 s for
     /// Local).
-    GraceElapsed(Outlook),
+    GraceElapsed(Origin),
     /// An opening Session still loading is to say so.
     OpeningLoadingDelayElapsed,
     /// The Subagent tree still arriving is to say so.
@@ -363,12 +363,12 @@ pub enum RuntimeEvent {
     },
     /// A Workspace's Description landed on its Server.
     WorkspaceDescriptionSaved {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
     },
     /// A Workspace's Description did not land on its Server.
     WorkspaceDescriptionSetFailed {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
         error: String,
     },
@@ -452,12 +452,12 @@ pub enum RuntimeEvent {
     },
     /// The Server updated `workspace_id`'s Icon on `origin`.
     WorkspaceIconSet {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
     },
     /// The Server refused or failed updating `workspace_id`'s Icon on `origin`.
     WorkspaceIconSetFailed {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
         error: String,
     },

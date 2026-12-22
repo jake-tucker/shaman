@@ -348,7 +348,7 @@ async fn a_session_created_after_the_outlook_turned_away_lands_nowhere() {
         .await;
 
     client.act_ahead_of("created", |held| {
-        held.turn_outlook(shaman::protocol::Outlook::Remote("studio".to_owned()))
+        held.turn_outlook(shaman::protocol::Origin::Remote("studio".to_owned()))
     });
     let landing = workspace.clone();
     client
@@ -517,7 +517,7 @@ async fn an_attach_of_a_session_its_server_does_not_hold_says_it_was_not_found()
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let client = TestClient::start(server.connect().await, &workspace(&holder));
     let reference = shaman_protocol::SessionReference::new(
-        shaman_protocol::Outlook::Local,
+        shaman_protocol::Origin::Local,
         shaman_protocol::SessionId::new(),
     );
 
@@ -927,7 +927,7 @@ async fn a_client_fetches_a_forge_s_images_through_its_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_reads_a_paired_remote_s_redacted_forge_standing() {
     use shaman_client_model::integrations::RemoteForgeStatus;
-    use shaman_protocol::Outlook;
+    use shaman_protocol::Origin;
 
     let github = fake_github();
     let studio = TestServer::start_reaching(
@@ -940,7 +940,7 @@ async fn a_client_reads_a_paired_remote_s_redacted_forge_standing() {
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let client = TestClient::start(local.connect().await, &workspace(&holder));
 
-    let read = |origin: Outlook| {
+    let read = |origin: Origin| {
         move |held: &support::Held| match held.model.integrations().status(&origin) {
             Some(RemoteForgeStatus::Read(status)) => status
                 .hosts
@@ -954,21 +954,21 @@ async fn a_client_reads_a_paired_remote_s_redacted_forge_standing() {
     client
         .act(|held| {
             held.integrations(|tab| {
-                tab.read_status(Outlook::Remote("studio".to_owned()));
-                tab.read_status(Outlook::Local);
+                tab.read_status(Origin::Remote("studio".to_owned()));
+                tab.read_status(Origin::Local);
             })
         })
         .await;
     let remote = client
         .until(
             "studio's standing is read",
-            read(Outlook::Remote("studio".to_owned())),
+            read(Origin::Remote("studio".to_owned())),
         )
         .await;
     assert!(remote.enabled && remote.authenticated);
     assert_eq!(remote.viewer_login.as_deref(), Some("octocat"));
     let own = client
-        .until("this Server's standing is read", read(Outlook::Local))
+        .until("this Server's standing is read", read(Origin::Local))
         .await;
     assert!(
         own.enabled && !own.authenticated,
@@ -977,14 +977,14 @@ async fn a_client_reads_a_paired_remote_s_redacted_forge_standing() {
 
     // A Remote never paired is read as failing, not as unsigned.
     client
-        .act(|held| held.integrations(|tab| tab.read_status(Outlook::Remote("lab".to_owned()))))
+        .act(|held| held.integrations(|tab| tab.read_status(Origin::Remote("lab".to_owned()))))
         .await;
     client
         .until("a Remote not paired is not read", |held| {
             matches!(
                 held.model
                     .integrations()
-                    .status(&Outlook::Remote("lab".to_owned())),
+                    .status(&Origin::Remote("lab".to_owned())),
                 Some(RemoteForgeStatus::Failed(_))
             )
             .then_some(())
@@ -1093,7 +1093,7 @@ fn cloned(holder: &tempfile::TempDir, name: &str, remote: &str) -> std::path::Pa
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_browses_and_changes_issues_everywhere_through_the_runtime() {
     use shaman_client_model::issues::{InspectorItem, IssuesSheet};
-    use shaman_protocol::Outlook;
+    use shaman_protocol::Origin;
 
     let here = fake_github::FakeGithub::start(fake_github::Flavor::DotCom).await;
     holding_issues(&here, "acme/widgets", &[7]);
@@ -1136,9 +1136,9 @@ async fn a_client_browses_and_changes_issues_everywhere_through_the_runtime() {
             ))
             .collect::<Vec<_>>(),
         [
-            ("#9", "gears", Outlook::Remote("studio".to_owned())),
-            ("#8", "gears", Outlook::Remote("studio".to_owned())),
-            ("#7", "widgets", Outlook::Local),
+            ("#9", "gears", Origin::Remote("studio".to_owned())),
+            ("#8", "gears", Origin::Remote("studio".to_owned())),
+            ("#7", "widgets", Origin::Local),
         ]
     );
     client

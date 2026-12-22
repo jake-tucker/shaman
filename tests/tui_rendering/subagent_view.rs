@@ -231,7 +231,7 @@ fn pressing_a_working_subagent_row_opens_the_childs_session() {
             "Subagent: Explore: Map the provider seams"
         ),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             child_id,
         )),
         "pressing the row asks to open the child session it names"
@@ -258,7 +258,7 @@ fn a_settled_subagent_row_in_history_still_opens_the_child() {
     assert_eq!(
         press_text(&mut application, 80, 22, "Explore: Map the provider seams"),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             child_id,
         )),
         "a settled row in scrollback is still the way into the child"
@@ -279,7 +279,7 @@ fn escape_in_a_subagent_session_returns_to_the_parent() {
     assert_eq!(
         press_key(&mut application, KeyCode::Esc),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             parent_id,
         )),
         "Escape reports the root parent viewed while opening it, never interrupting the child"
@@ -348,7 +348,7 @@ fn returning_to_the_parent_restores_the_readers_view_state() {
     assert_eq!(
         press_key(&mut application, KeyCode::Esc),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             parent_id,
         )),
         "Escape reports the root parent viewed while asking for it back"
@@ -794,7 +794,7 @@ fn escape_clears_text_selection_before_leaving_a_subagent() {
     assert_eq!(
         press_key(&mut application, KeyCode::Esc),
         ApplicationTransition::ViewAndAttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             parent_id
         ))
     );
@@ -1146,7 +1146,7 @@ fn a_brokered_subagents_row_renders_like_a_native_one_and_opens_its_session() {
             "Subagent: Explore: Map the provider seams"
         ),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             child_id,
         )),
         "and pressing it opens the brokered subagent's own session"

@@ -40,7 +40,7 @@ use shaman_protocol::{
     DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedHistoryEvent,
     DisclosedPathKind, LiveConnectionRecord, LocalDiscoveryCorroborationKind,
     LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, Outlook, PathLatencyReading, Peer, PeerActivePath, PeerCapability,
+    LocalDiscoveryStanding, Origin, PathLatencyReading, Peer, PeerActivePath, PeerCapability,
     PeerGrant, RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
     RemoteDiagnosticReason, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
     ServingPathKind, SessionTimestamp, TailscaleStatusStanding, TrafficRateReading,
@@ -1110,8 +1110,8 @@ impl NetworkMapSnapshot {
             },
         };
         let selected_remote = match model.outlook() {
-            Outlook::Local => None,
-            Outlook::Remote(name) => Some(name.clone()),
+            Origin::Local => None,
+            Origin::Remote(name) => Some(name.clone()),
         };
         Self::from_parts(
             model.remotes().own_fingerprint().map(str::to_owned),

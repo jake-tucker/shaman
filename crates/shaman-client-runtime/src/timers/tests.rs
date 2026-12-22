@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use shaman_protocol::Outlook;
+use shaman_protocol::Origin;
 
 use super::{sync_reconnect_grace, wait_for_reconnect_grace};
 
@@ -11,8 +11,8 @@ use super::{sync_reconnect_grace, wait_for_reconnect_grace};
 #[tokio::test]
 async fn a_grace_is_armed_per_loss_and_given_up_when_the_origin_answers() {
     let grace = Duration::from_millis(5);
-    let studio = Outlook::Remote("studio".to_owned());
-    let laptop = Outlook::Remote("laptop".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let laptop = Origin::Remote("laptop".to_owned());
     let mut armed = Vec::new();
 
     sync_reconnect_grace(&mut armed, &BTreeSet::from([studio.clone()]), grace);
@@ -47,8 +47,8 @@ async fn a_grace_is_armed_per_loss_and_given_up_when_the_origin_answers() {
 /// waits on all of them.
 #[tokio::test]
 async fn each_origins_grace_comes_due_in_the_order_it_was_armed() {
-    let studio = Outlook::Remote("studio".to_owned());
-    let laptop = Outlook::Remote("laptop".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let laptop = Origin::Remote("laptop".to_owned());
     let mut armed = vec![
         (
             studio.clone(),

@@ -14,7 +14,7 @@ use crossterm::event::{
 use shaman::{
     managed_client::{ManagedEvent, SessionEvent},
     protocol::{
-        EffectiveSettings, Outlook, SessionId, SessionReference, SessionTitleChanged,
+        EffectiveSettings, Origin, SessionId, SessionReference, SessionTitleChanged,
         SidebarSettings, SidebarVisibility,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition},
@@ -173,7 +173,7 @@ fn renaming_from_the_sidebar_saves_what_was_written() {
     let session_id = SessionId::new();
     let mut application = sidebar_with_one_session(workspace.path(), session_id, "Wanted work");
     let (session, opening) = open_from_sidebar(&mut application);
-    assert_eq!(session, SessionReference::new(Outlook::Local, session_id));
+    assert_eq!(session, SessionReference::new(Origin::Local, session_id));
     offer(&mut application, opening, false);
     assert!(dialog_is_drawn(&application));
     assert!(
@@ -398,7 +398,7 @@ fn open_session(workspace: &Path) -> (Application, SessionReference) {
         .expect("show the titled session");
     (
         application,
-        SessionReference::new(Outlook::Local, session_id),
+        SessionReference::new(Origin::Local, session_id),
     )
 }
 

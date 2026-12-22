@@ -10,7 +10,7 @@ use std::{
 };
 
 use shaman_protocol::{
-    DRIVE_LIST, DirectoryListing, DirectorySourceControl, ListDirectoryRequest, Outlook, PathStyle,
+    DRIVE_LIST, DirectoryListing, DirectorySourceControl, ListDirectoryRequest, Origin, PathStyle,
     ResolveWorkspaceRequest,
 };
 
@@ -170,7 +170,7 @@ impl DirectoryBrowserRowKind {
 #[derive(Clone, Debug, Default)]
 pub struct DirectoryBrowser {
     provenance: Option<DirectoryBrowserProvenance>,
-    server: Outlook,
+    server: Origin,
     field: String,
     leading: String,
     resolved: HashMap<String, PathBuf>,
@@ -194,7 +194,7 @@ impl DirectoryBrowser {
     /// root's children.
     pub fn open(
         &mut self,
-        server: Outlook,
+        server: Origin,
         execution_directory: PathBuf,
         provenance: DirectoryBrowserProvenance,
     ) -> DirectoryListingAsk {
@@ -241,7 +241,7 @@ impl DirectoryBrowser {
             .and_then(DirectoryBrowserProvenance::purpose)
     }
 
-    pub fn server(&self) -> &Outlook {
+    pub fn server(&self) -> &Origin {
         &self.server
     }
 
@@ -1002,7 +1002,7 @@ mod tests {
             DirectoryBrowserProvenance::FromListEditor,
         ] {
             let mut browser = DirectoryBrowser::default();
-            browser.open(Outlook::Local, root(), provenance.clone());
+            browser.open(Origin::Local, root(), provenance.clone());
             let (answered, chosen) = browser.choose_focused().expect("the root is a directory");
             assert_eq!(answered, provenance);
             assert_eq!(chosen.path, root());
@@ -1014,7 +1014,7 @@ mod tests {
     fn go_up_and_set_field_and_toggle_hidden_work_as_specified() {
         let mut browser = DirectoryBrowser::default();
         let ask = browser.open(
-            Outlook::Local,
+            Origin::Local,
             root(),
             DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing),
         );

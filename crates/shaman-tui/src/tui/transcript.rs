@@ -59,7 +59,7 @@ use crate::{
     ansi::{AnsiScanner, FragmentRole},
     protocol::{
         Activity, AttachmentDescriptor, Author, ComposerReference, Delegator, FileChange, Message,
-        MessageId, MessageRole, MessageStatus, ModelAttribution, ModelId, Outlook, ProviderId,
+        MessageId, MessageRole, MessageStatus, ModelAttribution, ModelId, Origin, ProviderId,
         PublishVisualResult, RouteDecision, SessionId, SessionRevision, SessionSnapshot, VisualId,
     },
     theme::Theme,
@@ -312,7 +312,7 @@ impl InterventionRows {
 #[derive(Clone, Copy)]
 pub(super) struct TranscriptModelNames<'a> {
     pub(super) catalog: CatalogNames<'a>,
-    pub(super) outlook: &'a Outlook,
+    pub(super) outlook: &'a Origin,
     pub(super) revision: u64,
 }
 

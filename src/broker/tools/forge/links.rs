@@ -19,7 +19,7 @@ use crate::{
     forge::parse_pull_request_reference,
     protocol::{
         ForgeKind, IssueLinkRequest, IssueLinkSource, LinkPullRequestRequest,
-        LinkSessionIssueRequest, Outlook, PullRequestLinkSource, PullRequestRef, PullRequestState,
+        LinkSessionIssueRequest, Origin, PullRequestLinkSource, PullRequestRef, PullRequestState,
         PullRequestTarget, PullRequestWatchUntil, SessionId, SessionIssueLink, SessionIssueLinks,
         SessionPullRequestLink, SessionPullRequestLinks, SessionTimestamp,
         UnlinkPullRequestRequest, UnlinkSessionIssueRequest, WatchPullRequestRequest,
@@ -29,7 +29,7 @@ use crate::{
 
 /// The Session whose links a call is of, and where it lives.
 struct Linking {
-    origin: Outlook,
+    origin: Origin,
     session_id: SessionId,
 }
 
@@ -51,7 +51,7 @@ impl Asked<'_> {
     fn linking(&self) -> Result<Linking, ToolRefusal> {
         if !self.call.profile.is_sidekick() {
             return Ok(Linking {
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 session_id: self.call.caller.session_id(),
             });
         }
@@ -128,7 +128,7 @@ impl BrokerTools {
     /// hold no links, wherever it lives.
     async fn held(&self, linking: &Linking) -> Result<Held, ToolRefusal> {
         match &linking.origin {
-            Outlook::Local => {
+            Origin::Local => {
                 let pull_requests = self
                     .sessions
                     .pull_request_links(linking.session_id)
@@ -138,7 +138,7 @@ impl BrokerTools {
                     issues: self.sessions.issue_links(linking.session_id),
                 })
             }
-            Outlook::Remote(_) => {
+            Origin::Remote(_) => {
                 // A listing holds neither a Subagent's Session nor anything
                 // but what its Server lists, so one it does not hold has no
                 // links to speak of.
@@ -193,7 +193,7 @@ impl BrokerTools {
     ) -> Result<Vec<SessionPullRequestLink>, ToolRefusal> {
         let url = Some(pull_request.page());
         match &linking.origin {
-            Outlook::Local => self
+            Origin::Local => self
                 .sessions
                 .link_pull_request(
                     linking.session_id,
@@ -207,7 +207,7 @@ impl BrokerTools {
                     },
                 )
                 .map_err(telling::pull_request_link_refusal),
-            Outlook::Remote(remote) => self
+            Origin::Remote(remote) => self
                 .operations
                 .link_at::<SessionPullRequestLinks>(
                     remote,
@@ -236,7 +236,7 @@ impl BrokerTools {
         let pull_request = self.pull_request_meant(services, asked, &target).await?;
         let already = holds(&held.pull_requests, &pull_request);
         let links = self.link_one(&linking, pull_request.clone()).await?;
-        if linking.origin == Outlook::Local {
+        if linking.origin == Origin::Local {
             services.pull_requests.read_linked_behind(&links);
         }
         let mut told = telling::pull_request(&pull_request);
@@ -282,7 +282,7 @@ impl BrokerTools {
                 numbers.push(number);
             }
         }
-        if linking.origin == Outlook::Local {
+        if linking.origin == Origin::Local {
             services.pull_requests.read_linked_behind(&held);
         }
         let mut told = json!({
@@ -311,12 +311,12 @@ impl BrokerTools {
             return Ok(told);
         }
         match &linking.origin {
-            Outlook::Local => {
+            Origin::Local => {
                 self.sessions
                     .unlink_pull_request(linking.session_id, &pull_request)
                     .map_err(telling::pull_request_link_refusal)?;
             }
-            Outlook::Remote(remote) => {
+            Origin::Remote(remote) => {
                 self.operations
                     .link_at::<SessionPullRequestLinks>(
                         remote,
@@ -461,12 +461,12 @@ impl BrokerTools {
             source: IssueLinkSource::Agent,
         };
         let links = match &linking.origin {
-            Outlook::Local => self
+            Origin::Local => self
                 .operations
                 .link_session_issue(linking.session_id, request, AGENT)
                 .await
                 .map_err(telling::issue_link_refusal)?,
-            Outlook::Remote(remote) => {
+            Origin::Remote(remote) => {
                 self.operations
                     .link_at::<SessionIssueLinks>(
                         remote,
@@ -511,13 +511,13 @@ impl BrokerTools {
             return Ok(told);
         }
         match &linking.origin {
-            Outlook::Local => {
+            Origin::Local => {
                 self.operations
                     .unlink_session_issue(linking.session_id, &issue)
                     .await
                     .map_err(telling::issue_link_refusal)?;
             }
-            Outlook::Remote(remote) => {
+            Origin::Remote(remote) => {
                 self.operations
                     .link_at::<SessionIssueLinks>(
                         remote,

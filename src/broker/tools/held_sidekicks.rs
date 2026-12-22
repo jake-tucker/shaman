@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, origins};
 use crate::{
-    protocol::{Outlook, SessionId},
+    protocol::{Origin, SessionId},
     server::operations::Origins,
     sessions::{SidekickLimit, UsersAlone},
 };
@@ -119,11 +119,11 @@ impl BrokerTools {
             WhileHeld::Stays => true,
             WhileHeld::Refused(what) => return Err(ToolRefusal::new(limit.refuses(what))),
             WhileHeld::HereAlone => {
-                matches!(origins::origin(tool, &call.arguments)?, Outlook::Local)
+                matches!(origins::origin(tool, &call.arguments)?, Origin::Local)
             }
             WhileHeld::HereAndItsOwn => match origins::origin(tool, &call.arguments)? {
-                Outlook::Local => true,
-                Outlook::Remote(name) => match session_named(&call.arguments) {
+                Origin::Local => true,
+                Origin::Remote(name) => match session_named(&call.arguments) {
                     Some(session_id) => {
                         self.operations
                             .stands_in_own_remote_tree(sidekick, &name, session_id)
@@ -133,8 +133,8 @@ impl BrokerTools {
                 },
             },
             WhileHeld::ListsHereAlone => match origins::origins(tool, &call.arguments)? {
-                Origins::One(Outlook::Local) => true,
-                Origins::One(Outlook::Remote(_)) => false,
+                Origins::One(Origin::Local) => true,
+                Origins::One(Origin::Remote(_)) => false,
                 Origins::Everywhere => return Ok(HeldCall::ListingThisServerAlone(limit)),
             },
         };

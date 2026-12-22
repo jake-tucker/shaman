@@ -1702,10 +1702,7 @@ impl VisualStore {
 
     /// Clears transient (`Unanswered`) failures for every Session owned by
     /// `origin` once that Remote recovers.
-    pub(crate) fn clear_transient_failures_for_origin(
-        &mut self,
-        origin: &shaman_protocol::Outlook,
-    ) {
+    pub(crate) fn clear_transient_failures_for_origin(&mut self, origin: &shaman_protocol::Origin) {
         let retry_keys: Vec<VisualKey> = self
             .failures
             .iter()

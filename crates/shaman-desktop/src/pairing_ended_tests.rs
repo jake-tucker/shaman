@@ -6,7 +6,7 @@ use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::{draft::DraftKey, events::ManagedEvent, sidebar::SidebarListingScope};
 use shaman_client_runtime::RuntimeEvent;
 use shaman_protocol::{
-    ApprovalId, Outlook, RemoteStatus, SessionReference, SessionStandingInputs, TurnStatus,
+    ApprovalId, Origin, RemoteStatus, SessionReference, SessionStandingInputs, TurnStatus,
 };
 
 use crate::fixtures;
@@ -39,7 +39,7 @@ fn pairing_removed_from_this_machine_under_open_session_leaves_for_landing_moves
  {
     let Opened { mut rt, .. } = Opening::new().open();
     let mut replies = running(&mut rt);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
 
     land(
         &mut rt,
@@ -77,7 +77,7 @@ fn pairing_removed_from_this_machine_under_open_session_leaves_for_landing_moves
     land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
     settle(&mut rt);
 
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert!(
         rt.state.model.open().route().is_none(),
         "open Session closed when Pairing ended"
@@ -129,7 +129,7 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pai
     for via_session_stream in [false, true] {
         let Opened { mut rt, .. } = Opening::new().open();
         let mut replies = running(&mut rt);
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
 
         land(
             &mut rt,
@@ -183,7 +183,7 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pai
         }
         settle(&mut rt);
 
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
         assert!(rt.state.model.open().route().is_none());
         assert!(find(&rt, "landing").is_some());
 
@@ -243,7 +243,7 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pai
 fn revocation_before_the_listing_still_offers_to_pair_again() {
     let Opened { mut rt, .. } = Opening::new().open();
     let _replies = running(&mut rt);
-    let origin = Outlook::Remote("studio".into());
+    let origin = Origin::Remote("studio".into());
     rt.update(|w, _| fixtures::turned(w, origin.clone()));
     hand(
         &mut rt,
@@ -283,7 +283,7 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
     ] {
         let Opened { mut rt, .. } = Opening::new().open();
         let mut replies = running(&mut rt);
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
 
         land(
             &mut rt,
@@ -326,7 +326,7 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         );
         settle(&mut rt);
 
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
         assert!(rt.state.model.open().route().is_none());
         assert!(find(&rt, "landing").is_some());
         assert_eq!(text_of(&rt, "notice-strip-text"), expected);
@@ -384,7 +384,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
                 hand(
                     rt,
                     RuntimeEvent::Catalog {
-                        origin: Outlook::Remote("studio".to_owned()),
+                        origin: Origin::Remote("studio".to_owned()),
                         event: ManagedEvent::RemoteFailed {
                             status: RemoteStatus::Revoked,
                             message: "Remote revoked this pairing".to_owned(),
@@ -399,7 +399,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
                 hand(
                     rt,
                     RuntimeEvent::Catalog {
-                        origin: Outlook::Remote("studio".to_owned()),
+                        origin: Origin::Remote("studio".to_owned()),
                         event: ManagedEvent::RemoteFailed {
                             status: RemoteStatus::Behind,
                             message: "older".to_owned(),
@@ -414,7 +414,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
                 hand(
                     rt,
                     RuntimeEvent::Catalog {
-                        origin: Outlook::Remote("studio".to_owned()),
+                        origin: Origin::Remote("studio".to_owned()),
                         event: ManagedEvent::RemoteFailed {
                             status: RemoteStatus::Ahead,
                             message: "newer".to_owned(),
@@ -428,8 +428,8 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
             mut rt, recorded, ..
         } = Opening::new().open();
         let mut replies = running(&mut rt);
-        let studio = Outlook::Remote("studio".to_owned());
-        let laptop = Outlook::Remote("laptop".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
+        let laptop = Origin::Remote("laptop".to_owned());
 
         land(
             &mut rt,
@@ -470,7 +470,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
             }
         }
         for req in all_requests {
-            let items = if *req.outlook() == Outlook::Local {
+            let items = if *req.outlook() == Origin::Local {
                 vec![fixtures::listed_at(
                     &local_session,
                     "Local active work",
@@ -543,10 +543,10 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
             rt.state.model.composer_line().is_none(),
             "{case}: nothing is said on the composer line either"
         );
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
         assert_eq!(
             rt.state.model.open().reference(),
-            Some(&SessionReference::new(Outlook::Local, local_session.id)),
+            Some(&SessionReference::new(Origin::Local, local_session.id)),
             "{case}: Local Session stays open untouched"
         );
         assert!(
@@ -560,7 +560,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
 fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus() {
     let Opened { mut rt, .. } = Opening::new().open();
     let _replies = running(&mut rt);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
 
     land(
         &mut rt,
@@ -607,7 +607,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
     );
     settle(&mut rt);
 
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert!(rt.state.model.open().route().is_none());
     assert!(rt.state.model.diff_sheet().is_none());
     assert!(!rt.state.sidebar.choosing_scope);
@@ -643,7 +643,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
 
     land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert!(!rt.state.model.command_palette().is_open());
     assert!(!rt.state.overlay_open());
     assert!(rt.state.composer.focused);
@@ -660,8 +660,8 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
     //    leaves for Landing once, moves draft once, and does not stack a second Notice.
     let Opened { mut rt, .. } = Opening::new().open();
     let _replies = running(&mut rt);
-    let studio = Outlook::Remote("studio".to_owned());
-    let laptop = Outlook::Remote("laptop".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
+    let laptop = Origin::Remote("laptop".to_owned());
 
     land(
         &mut rt,
@@ -699,7 +699,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
         ])),
     );
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(rt.state.composer.text, "Studio draft before status push");
     assert_eq!(
         text_of(&rt, "notice-strip-text"),
@@ -773,7 +773,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
 
     land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert!(find(&rt, "band-unreachable").is_none());
     assert!(find(&rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_none());
     assert_eq!(

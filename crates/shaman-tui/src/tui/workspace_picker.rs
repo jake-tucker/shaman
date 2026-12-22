@@ -8,7 +8,7 @@ use std::{cell::RefCell, ops::Range};
 use ratatui::layout::Position;
 use unicode_width::UnicodeWidthStr;
 
-use crate::protocol::{Outlook, WorkspaceId};
+use crate::protocol::{Origin, WorkspaceId};
 pub(super) use shaman_client_model::workspace_picker::{
     WorkspaceOffer, WorkspacePicker, WorkspacePickerChoice, WorkspacePickerRow,
     WorkspacePickerRowKind, WorkspaceRow,
@@ -30,7 +30,7 @@ pub(super) struct WorkspacePickerView {
 
 #[derive(Clone, Debug)]
 struct WorkspacePickerMenu {
-    origin: Outlook,
+    origin: Origin,
     workspace_id: WorkspaceId,
     items: Vec<WorkspacePickerMenuItem>,
     selected: usize,
@@ -89,7 +89,7 @@ struct WorkspacePickerRowGeometry {
 enum RowTarget {
     Browse,
     Workspace {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
     },
 }
@@ -168,7 +168,7 @@ impl WorkspacePickerView {
         }
     }
 
-    pub(super) fn forget_origin(&mut self, outlook: &Outlook) {
+    pub(super) fn forget_origin(&mut self, outlook: &Origin) {
         if self
             .menu
             .as_ref()
@@ -285,7 +285,7 @@ impl WorkspacePickerView {
         true
     }
 
-    fn hit_row(&self, position: Position) -> Option<(Outlook, WorkspaceId)> {
+    fn hit_row(&self, position: Position) -> Option<(Origin, WorkspaceId)> {
         match self.target_at(position)? {
             RowTarget::Browse => None,
             RowTarget::Workspace {

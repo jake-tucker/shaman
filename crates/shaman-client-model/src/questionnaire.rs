@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use shaman_protocol::{
-    Activity, Answer, Author, Outlook, Question, QuestionAnswer, Questionnaire, QuestionnaireId,
+    Activity, Answer, Author, Origin, Question, QuestionAnswer, Questionnaire, QuestionnaireId,
     QuestionnaireOutcome, QuestionnaireSubmission, SessionReference, SessionSnapshot, TurnStatus,
 };
 
@@ -283,7 +283,7 @@ impl QuestionnairePanel {
 
     /// Drops drafts and closes the panel if owned by `origin`, returning
     /// whether the visible panel closed.
-    pub fn forget_origin(&mut self, origin: &Outlook) -> bool {
+    pub fn forget_origin(&mut self, origin: &Origin) -> bool {
         self.drafts
             .retain(|(session, _), _| &session.origin != origin);
         if self

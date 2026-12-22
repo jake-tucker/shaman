@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject,
     CommandAction, Decision, ExecutionDirectory, FileChange, FileChangeDiffSummary,
-    FileChangeDiffs, FileDiff, FileDiffSummary, ModelAvailability, Outlook, Remote, RemoteStatus,
+    FileChangeDiffs, FileDiff, FileDiffSummary, ModelAvailability, Origin, Remote, RemoteStatus,
     Session, SessionId, SessionReference, SessionRevision, SessionSnapshot, SessionStatus,
     SessionTimestamp, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
 };
@@ -97,7 +97,7 @@ fn open_model(snapshot: SessionSnapshot, at: Instant) -> (ClientModel, SessionRe
     model
         .apply(ClientEvent::SettingsReported(Box::default()))
         .unwrap();
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
@@ -489,7 +489,7 @@ fn open_remote_model(
             moment: now,
         })
         .unwrap();
-    let origin = Outlook::Remote(remote.to_owned());
+    let origin = Origin::Remote(remote.to_owned());
     model
         .apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())))
         .unwrap();
@@ -561,7 +561,7 @@ fn remote_rename_rekeys_approval_panel_dismissals_and_in_flight_reconciliation()
         .unwrap();
 
     let new_session =
-        SessionReference::new(Outlook::Remote("desk".to_owned()), old_session.session_id);
+        SessionReference::new(Origin::Remote("desk".to_owned()), old_session.session_id);
     assert_eq!(model.open().reference(), Some(&new_session));
     assert_eq!(model.approval_panel().owner(), Some(&new_session));
     assert_eq!(model.approval_panel().id(), Some(id_b));
@@ -657,7 +657,7 @@ fn a_decision_in_a_session_open_beside_the_outlook_goes_to_its_own_origin() {
             moment: now,
         })
         .unwrap();
-    let session = SessionReference::new(Outlook::Remote("studio".to_owned()), snapshot.session.id);
+    let session = SessionReference::new(Origin::Remote("studio".to_owned()), snapshot.session.id);
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session.clone(),
@@ -670,7 +670,7 @@ fn a_decision_in_a_session_open_beside_the_outlook_goes_to_its_own_origin() {
             moment: now,
         })
         .unwrap();
-    assert_eq!(model.outlook(), &Outlook::Local);
+    assert_eq!(model.outlook(), &Origin::Local);
 
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenIntervention))

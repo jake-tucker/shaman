@@ -26,7 +26,7 @@ use shaman_client_model::metrics::{MetricsMeasure, MetricsRange, MetricsReadRefu
 use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    InsightsQuery, InsightsReport, Outlook, SessionReference, SessionTimestamp,
+    InsightsQuery, InsightsReport, Origin, SessionReference, SessionTimestamp,
     UsageMetricsBreakdown, UsageMetricsKey, UsageMetricsModelView, UsageMetricsQuery,
     UsageMetricsReport,
 };
@@ -120,7 +120,7 @@ pub(crate) enum WorkspacesContent<'a> {
 /// Pre-loaded reports bundle handed to [`MetricsView::pose_reports`] by scenes and tests.
 #[cfg(any(debug_assertions, test))]
 pub(crate) struct PosedMetricsReports {
-    pub(crate) origin: Outlook,
+    pub(crate) origin: Origin,
     pub(crate) range: MetricsRange,
     pub(crate) buckets: RangeBuckets,
     pub(crate) usage: UsageMetricsReport,
@@ -165,7 +165,7 @@ impl From<Option<SessionTimestamp>> for EarliestWork {
 #[derive(Clone, Debug)]
 struct AskedRange<C> {
     request_id: Uuid,
-    origin: Outlook,
+    origin: Origin,
     range: MetricsRange,
     context: C,
 }
@@ -173,8 +173,8 @@ struct AskedRange<C> {
 #[derive(Clone, Debug)]
 struct RangeReads<T, C = ()> {
     asked: Option<AskedRange<C>>,
-    kept: HashMap<MetricsRange, (Outlook, T)>,
-    refused: Option<(Outlook, MetricsRange, MetricsReadRefusal)>,
+    kept: HashMap<MetricsRange, (Origin, T)>,
+    refused: Option<(Origin, MetricsRange, MetricsReadRefusal)>,
 }
 
 impl<T, C> Default for RangeReads<T, C> {
@@ -188,27 +188,27 @@ impl<T, C> Default for RangeReads<T, C> {
 }
 
 impl<T, C> RangeReads<T, C> {
-    fn kept(&self, origin: &Outlook, range: MetricsRange) -> Option<&T> {
+    fn kept(&self, origin: &Origin, range: MetricsRange) -> Option<&T> {
         self.kept
             .get(&range)
             .filter(|(read_from, _)| read_from == origin)
             .map(|(_, value)| value)
     }
 
-    fn is_reading(&self, origin: &Outlook, range: MetricsRange) -> bool {
+    fn is_reading(&self, origin: &Origin, range: MetricsRange) -> bool {
         self.asked
             .as_ref()
             .is_some_and(|a| a.origin == *origin && a.range == range)
     }
 
-    fn refusal(&self, origin: &Outlook, range: MetricsRange) -> Option<&MetricsReadRefusal> {
+    fn refusal(&self, origin: &Origin, range: MetricsRange) -> Option<&MetricsReadRefusal> {
         self.refused
             .as_ref()
             .filter(|(o, r, _)| o == origin && *r == range)
             .map(|(_, _, refusal)| refusal)
     }
 
-    fn ask(&mut self, origin: Outlook, range: MetricsRange, context: C) -> Uuid {
+    fn ask(&mut self, origin: Origin, range: MetricsRange, context: C) -> Uuid {
         let request_id = Uuid::new_v4();
         self.asked = Some(AskedRange {
             request_id,
@@ -263,7 +263,7 @@ impl<T, C> RangeReads<T, C> {
         self.refused = None;
     }
 
-    fn keep_only(&mut self, outlook: &Outlook) {
+    fn keep_only(&mut self, outlook: &Origin) {
         self.kept.retain(|_, (origin, _)| origin == outlook);
         if self.asked.as_ref().is_some_and(|a| a.origin != *outlook) {
             self.asked = None;
@@ -306,9 +306,9 @@ pub(crate) struct MetricsView {
     pub(crate) tools_sort: ToolsSort,
 
     // Usage report read state.
-    asked_usage: Option<(Uuid, Outlook, AskedUsage)>,
-    shown_usage: Option<(Outlook, RangeBuckets, UsageMetricsReport)>,
-    usage_refusal: Option<(Outlook, MetricsReadRefusal)>,
+    asked_usage: Option<(Uuid, Origin, AskedUsage)>,
+    shown_usage: Option<(Origin, RangeBuckets, UsageMetricsReport)>,
+    usage_refusal: Option<(Origin, MetricsReadRefusal)>,
     earliest: EarliestWork,
 
     // Insights + Workspaces cached per range.
@@ -342,13 +342,13 @@ impl MetricsView {
     }
 
     /// Whether nothing of `outlook`'s usage is held, refused or on its way.
-    pub(crate) fn holds_nothing_of(&self, outlook: &Outlook) -> bool {
+    pub(crate) fn holds_nothing_of(&self, outlook: &Origin) -> bool {
         !self.is_reading_usage(outlook)
             && matches!(self.usage_content(outlook), UsageContent::Reading)
     }
 
     /// Current Usage report standing for `outlook`.
-    pub(crate) fn usage_content(&self, outlook: &Outlook) -> UsageContent<'_> {
+    pub(crate) fn usage_content(&self, outlook: &Origin) -> UsageContent<'_> {
         if let Some((origin, buckets, report)) = &self.shown_usage
             && origin == outlook
         {
@@ -363,7 +363,7 @@ impl MetricsView {
     }
 
     /// Refusal of a refresh while an older Usage report is still displayed.
-    pub(crate) fn stale_usage_refusal(&self, outlook: &Outlook) -> Option<&MetricsReadRefusal> {
+    pub(crate) fn stale_usage_refusal(&self, outlook: &Origin) -> Option<&MetricsReadRefusal> {
         matches!(self.usage_content(outlook), UsageContent::Report { .. })
             .then(|| {
                 self.usage_refusal
@@ -374,14 +374,14 @@ impl MetricsView {
             .flatten()
     }
 
-    pub(crate) fn is_reading_usage(&self, outlook: &Outlook) -> bool {
+    pub(crate) fn is_reading_usage(&self, outlook: &Origin) -> bool {
         self.asked_usage
             .as_ref()
             .is_some_and(|(_, origin, _)| origin == outlook)
     }
 
     /// Current Insights standing for `outlook` and the active range.
-    pub(crate) fn insights_content(&self, outlook: &Outlook) -> InsightsContent<'_> {
+    pub(crate) fn insights_content(&self, outlook: &Origin) -> InsightsContent<'_> {
         if let Some(kept) = self.insights.kept(outlook, self.range) {
             return InsightsContent::Report(kept);
         }
@@ -391,18 +391,18 @@ impl MetricsView {
         InsightsContent::Reading
     }
 
-    pub(crate) fn stale_insights_refusal(&self, outlook: &Outlook) -> Option<&MetricsReadRefusal> {
+    pub(crate) fn stale_insights_refusal(&self, outlook: &Origin) -> Option<&MetricsReadRefusal> {
         self.insights
             .kept(outlook, self.range)
             .and_then(|_| self.insights.refusal(outlook, self.range))
     }
 
-    pub(crate) fn is_reading_insights(&self, outlook: &Outlook) -> bool {
+    pub(crate) fn is_reading_insights(&self, outlook: &Origin) -> bool {
         self.insights.is_reading(outlook, self.range)
     }
 
     /// Current Workspaces-by-cost standing for `outlook` and the active range.
-    pub(crate) fn workspaces_content(&self, outlook: &Outlook) -> WorkspacesContent<'_> {
+    pub(crate) fn workspaces_content(&self, outlook: &Origin) -> WorkspacesContent<'_> {
         if let Some(kept) = self.workspaces.kept(outlook, self.range) {
             return WorkspacesContent::Rows(&kept.rows);
         }
@@ -413,7 +413,7 @@ impl MetricsView {
     }
 
     /// Whether `AllTime` holds turns stored before Shaman timed turns (shown as a note).
-    pub(crate) fn has_untimed_turns(&self, outlook: &Outlook) -> bool {
+    pub(crate) fn has_untimed_turns(&self, outlook: &Origin) -> bool {
         if self.range != MetricsRange::AllTime {
             return false;
         }
@@ -465,7 +465,7 @@ impl MetricsView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_refusal(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         range: MetricsRange,
         refusal: MetricsReadRefusal,
     ) {
@@ -524,7 +524,7 @@ impl MetricsView {
         self.workspaces.stop_awaiting();
     }
 
-    pub(crate) fn turn_toward(&mut self, outlook: &Outlook) {
+    pub(crate) fn turn_toward(&mut self, outlook: &Origin) {
         let usage_elsewhere = self
             .shown_usage
             .as_ref()
@@ -559,12 +559,7 @@ impl MetricsView {
     }
 
     /// Builds a `ReadUsageMetrics` request for the current choices, updating awaited state.
-    fn ask_usage(
-        &mut self,
-        origin: Outlook,
-        now: SessionTimestamp,
-        zone: &TimeZone,
-    ) -> Option<Ask> {
+    fn ask_usage(&mut self, origin: Origin, now: SessionTimestamp, zone: &TimeZone) -> Option<Ask> {
         let earliest = match self.earliest {
             EarliestWork::Unknown if self.range == MetricsRange::AllTime => {
                 let request_id = Uuid::new_v4();
@@ -616,7 +611,7 @@ impl MetricsView {
     /// Builds a `ReadInsightsAndWorkspaces` request for the current range when missing or forced.
     fn ask_insights_and_workspaces(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         now: SessionTimestamp,
         zone: &TimeZone,
         force: bool,

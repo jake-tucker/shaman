@@ -35,7 +35,7 @@ use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
     ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
     CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ManualCompactionRefusal,
-    ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId,
+    ModelCatalog, MoveOutcome, MoveSessionRequest, Origin, PrepareCheckoutResult, PromptId,
     QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, RemoveCheckoutRequest,
     RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
     SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SkillCatalog,
@@ -54,12 +54,12 @@ pub(crate) enum Arrival {
     Skills(SkillCatalogResult),
     Workspace(WorkspaceResolutionResult),
     Catalog {
-        origin: Outlook,
+        origin: Origin,
         id: u64,
         event: ManagedEvent,
     },
     CatalogEnded {
-        origin: Outlook,
+        origin: Origin,
         id: u64,
     },
     Tree {
@@ -112,7 +112,7 @@ impl Arrivals {
     }
 
     /// Why `origin` did not do what was asked of it, as a reader is told.
-    fn said(&self, origin: &Outlook, error: &anyhow::Error) -> String {
+    fn said(&self, origin: &Origin, error: &anyhow::Error) -> String {
         self.refusals.said(origin, error)
     }
 
@@ -132,19 +132,19 @@ pub(crate) struct ThumbnailArrival<C: Client> {
 
 pub(crate) enum SubmissionResult {
     CheckoutPrepared {
-        outlook: Outlook,
+        outlook: Origin,
         attempt: PreparationAttempt,
         prompt_id: PromptId,
         result: Box<PrepareCheckoutResult>,
     },
     CheckoutPreparationFailed {
-        outlook: Outlook,
+        outlook: Origin,
         attempt: PreparationAttempt,
         prompt_id: PromptId,
         failure: PreparationFailure,
     },
     SessionCreated {
-        outlook: Outlook,
+        outlook: Origin,
         snapshot: Box<SessionSnapshot>,
     },
     PromptAdmitted {
@@ -152,7 +152,7 @@ pub(crate) enum SubmissionResult {
         prompt_id: PromptId,
     },
     PromptDeliveryFailed {
-        outlook: Outlook,
+        outlook: Origin,
         session: Option<SessionReference>,
         creation_attempt: Option<CreationAttempt>,
         prompt_id: PromptId,
@@ -190,11 +190,11 @@ pub(crate) enum SubmissionResult {
         error: String,
     },
     LandingAgentSelectionConfirmed {
-        outlook: Outlook,
+        outlook: Origin,
         selection: AgentSelection,
     },
     LandingAgentSelectionConfirmationFailed {
-        outlook: Outlook,
+        outlook: Origin,
         error: String,
     },
     AgentSelectionUpdated {
@@ -220,12 +220,12 @@ pub(crate) enum SubmissionResult {
         error: Option<String>,
     },
     WorkspaceDescriptionSetFailed {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
         error: String,
     },
     CheckoutRemoval {
-        outlook: Outlook,
+        outlook: Origin,
         request_id: CheckoutRemovalId,
         result: Result<Box<RemoveCheckoutResult>, String>,
     },
@@ -276,12 +276,12 @@ pub(crate) enum ListingOrAttach {
 
 pub(crate) enum SkillCatalogResult {
     Listed {
-        outlook: Outlook,
+        outlook: Origin,
         request: SkillCatalogRequest,
         catalog: SkillCatalog,
     },
     Failed {
-        outlook: Outlook,
+        outlook: Origin,
         request: SkillCatalogRequest,
         error: String,
     },
@@ -294,7 +294,7 @@ pub(crate) enum SkillCatalogOperation {
 }
 
 pub(crate) struct WorkspaceResolutionResult {
-    pub(crate) outlook: Outlook,
+    pub(crate) outlook: Origin,
     pub(crate) surface: WorkspaceResolutionSurface,
     pub(crate) request_id: u64,
     pub(crate) result: Result<ResolvedWorkspace, String>,
@@ -302,7 +302,7 @@ pub(crate) struct WorkspaceResolutionResult {
 
 pub(crate) fn spawn_origin_catalog_forwarder(
     mut subscription: SessionCatalogSubscription,
-    origin: Outlook,
+    origin: Origin,
     id: u64,
     arrivals: Arrivals,
 ) -> JoinHandle<()> {
@@ -331,13 +331,13 @@ pub(crate) fn spawn_origin_catalog_forwarder(
 pub(crate) fn spawn_origin_catalog_retry_forwarder(
     administration: Administration,
     outlook_client: shaman_managed_client::OutlookClient,
-    origin: Outlook,
+    origin: Origin,
     id: u64,
     wake_done: tokio::sync::oneshot::Sender<()>,
     arrivals: Arrivals,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if let Outlook::Remote(ref name) = origin {
+        if let Origin::Remote(ref name) = origin {
             let _ = administration.probe_remote_with_wake(name, true).await;
         }
         let _ = wake_done.send(());
@@ -359,7 +359,7 @@ pub(crate) fn spawn_origin_catalog_retry_forwarder(
 }
 
 pub(crate) fn spawn_workspace_resolution(
-    outlook: Outlook,
+    outlook: Origin,
     surface: WorkspaceResolutionSurface,
     request_id: u64,
     resolution: impl Future<Output = Result<ResolvedWorkspace>> + Send + 'static,
@@ -516,7 +516,7 @@ pub(crate) fn spawn_file_change_diffs_read(
     });
 }
 
-fn file_change_diff_failure(origin: &Outlook, error: &anyhow::Error) -> FileChangeDiffFailure {
+fn file_change_diff_failure(origin: &Origin, error: &anyhow::Error) -> FileChangeDiffFailure {
     if origin.remote_name().is_some()
         && error.downcast_ref::<SessionError>().is_some_and(|refusal| {
             matches!(
@@ -628,7 +628,7 @@ pub(crate) fn upload_failure_reason(error: &anyhow::Error) -> String {
 
 pub(crate) fn spawn_checkout_preparation(
     commands: SessionCommands,
-    outlook: Outlook,
+    outlook: Origin,
     attempt: PreparationAttempt,
     prompt_id: PromptId,
     request: shaman_protocol::PrepareCheckoutRequest,
@@ -663,7 +663,7 @@ pub(crate) fn spawn_checkout_preparation(
 
 pub(crate) fn spawn_session_creation(
     commands: SessionCommands,
-    outlook: Outlook,
+    outlook: Origin,
     attempt: CreationAttempt,
     request: CreateSessionRequest,
     arrivals: Arrivals,
@@ -712,7 +712,7 @@ pub(crate) fn spawn_prompt_admission(
 /// Delivers a Prompt, reporting any transport failure against `prompt_id` so
 /// the composer can restore the text the user submitted.
 fn spawn_prompt_delivery(
-    outlook: Outlook,
+    outlook: Origin,
     session: Option<SessionReference>,
     creation_attempt: Option<CreationAttempt>,
     prompt_id: PromptId,
@@ -740,7 +740,7 @@ fn spawn_prompt_delivery(
 
 pub(crate) fn spawn_skill_catalog_operation(
     commands: SessionCommands,
-    outlook: Outlook,
+    outlook: Origin,
     request: SkillCatalogRequest,
     arrivals: Arrivals,
     operation: SkillCatalogOperation,
@@ -768,7 +768,7 @@ pub(crate) fn spawn_skill_catalog_operation(
 
 pub(crate) fn spawn_landing_agent_selection_confirmation(
     commands: SessionCommands,
-    outlook: Outlook,
+    outlook: Origin,
     selection: AgentSelection,
     arrivals: Arrivals,
 ) {
@@ -1394,7 +1394,7 @@ pub(crate) fn spawn_identity_notice_dismissal(
 
 pub(crate) fn spawn_workspace_description_set(
     commands: SessionCommands,
-    origin: Outlook,
+    origin: Origin,
     workspace_id: WorkspaceId,
     path: PathBuf,
     description: String,
@@ -1421,7 +1421,7 @@ pub(crate) fn spawn_workspace_description_set(
 
 pub(crate) fn spawn_preview_checkout_removal(
     commands: SessionCommands,
-    outlook: Outlook,
+    outlook: Origin,
     request_id: CheckoutRemovalId,
     target: CheckoutRemovalTarget,
     arrivals: Arrivals,
@@ -1448,7 +1448,7 @@ pub(crate) fn spawn_preview_checkout_removal(
 
 pub(crate) fn spawn_remove_checkout(
     commands: SessionCommands,
-    outlook: Outlook,
+    outlook: Origin,
     request_id: CheckoutRemovalId,
     request: RemoveCheckoutRequest,
     arrivals: Arrivals,
@@ -1655,7 +1655,7 @@ pub(crate) fn spawn_session_icon_set(
 /// Sets `workspace_id`'s Icon on `origin`.
 pub(crate) fn spawn_workspace_icon_set(
     commands: SessionCommands,
-    origin: Outlook,
+    origin: Origin,
     workspace_id: WorkspaceId,
     icon: String,
     arrivals: Arrivals,

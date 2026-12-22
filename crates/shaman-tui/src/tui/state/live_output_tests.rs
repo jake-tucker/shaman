@@ -16,7 +16,7 @@ use crate::{
     managed_client::{ManagedEvent, SessionEvent},
     protocol::{
         Activity, ActivityId, ActivityStatus, CommandAutoExpand, EffectiveSettings, GroupPosture,
-        ModelAvailability, Outlook, Session, SessionChange, SessionId, SessionRevision,
+        ModelAvailability, Origin, Session, SessionChange, SessionId, SessionRevision,
         SessionSnapshot, SessionStatus, SessionUpdate, SettingsSnapshot, TranscriptItem,
         TranscriptSettings, Turn, TurnId, TurnStatus, Workspace,
     },
@@ -459,7 +459,7 @@ fn the_same_session_on_another_origin_is_read_afresh() {
     application
         .state
         .apply_reader(shaman_client_model::entrance::ReaderAct::TurnOutlook(
-            Outlook::Remote("elsewhere".to_owned()),
+            Origin::Remote("elsewhere".to_owned()),
         ));
     let elsewhere = command(turn_id, "cargo test", ActivityStatus::Active);
     let elsewhere_id = elsewhere.id();

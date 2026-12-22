@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use shaman_protocol::{
     Activity, ActivityId, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, CommandAction,
-    Decision, Outlook, QuestionnaireId, SessionReference, SessionSnapshot, TurnStatus,
+    Decision, Origin, QuestionnaireId, SessionReference, SessionSnapshot, TurnStatus,
 };
 
 use crate::commands::SemanticCommandId;
@@ -116,7 +116,7 @@ impl ApprovalPanel {
     }
 
     /// Closes the panel if it belongs to `origin`, returning whether it closed.
-    pub fn forget_origin(&mut self, origin: &Outlook) -> bool {
+    pub fn forget_origin(&mut self, origin: &Origin) -> bool {
         if self
             .visible
             .as_ref()

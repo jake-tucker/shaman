@@ -752,7 +752,7 @@ impl PullRequestWork {
         };
         let style = self
             .writing_style
-            .filter(|_| at.origin == shaman_protocol::Outlook::Local);
+            .filter(|_| at.origin == shaman_protocol::Origin::Local);
         let standing = |copy: &Wording, edited: bool, basis: Option<String>| CopyStanding {
             writing: copy.writing.is_some(),
             follows: if edited {

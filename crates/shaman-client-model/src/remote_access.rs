@@ -22,7 +22,7 @@ use std::{
 
 use shaman_protocol::{
     AgentSelection, ApprovalPosture, ModelDescriptor, ModelOptionDescriptor, ModelOptionRole,
-    Outlook, PeerCapability, PeerGrant, PeerRefusal, PostureCeiling, Remote, SessionErrorCode,
+    Origin, PeerCapability, PeerGrant, PeerRefusal, PostureCeiling, Remote, SessionErrorCode,
 };
 
 use crate::{model_picker::posture_plain_words, remotes::RemoteRenames};
@@ -49,18 +49,18 @@ static UNLIMITED: LazyLock<RemoteAccess> = LazyLock::new(|| RemoteAccess::unname
 /// What every paired Remote lets this side do there, settled once and handed
 /// to each part that keeps to it: a copy is the same one, not another.
 #[derive(Clone, Debug, Default)]
-pub struct KnownAccess(Arc<HashMap<Outlook, RemoteAccess>>);
+pub struct KnownAccess(Arc<HashMap<Origin, RemoteAccess>>);
 
 /// What moved between one [`KnownAccess`] and the next, for the parts that
 /// hold something of a Remote only while it allows it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AccessMoved {
     /// The Remotes that allow other than they did, in any way.
-    pub remotes: Vec<Outlook>,
+    pub remotes: Vec<Origin>,
     /// The Remotes whose Sessions may be read no longer.
-    pub unreadable: Vec<Outlook>,
+    pub unreadable: Vec<Origin>,
     /// The Remotes whose Sessions may be read again.
-    pub readable: Vec<Outlook>,
+    pub readable: Vec<Origin>,
     /// Whether the Sessions of some Remote may be worked with again.
     pub operable: bool,
     /// Whether those of some Remote may be worked with no longer.
@@ -115,9 +115,9 @@ impl KnownAccess {
 
     /// What each of `remotes` allows, those in `refused` having refused their
     /// Sessions to be read whatever their listing says.
-    pub(crate) fn refusing(remotes: &[Remote], refused: &HashSet<Outlook>) -> Self {
+    pub(crate) fn refusing(remotes: &[Remote], refused: &HashSet<Origin>) -> Self {
         let settled = remotes.iter().map(|remote| {
-            let origin = Outlook::Remote(remote.name.clone());
+            let origin = Origin::Remote(remote.name.clone());
             let access = RemoteAccess::of(remote);
             let access = if refused.contains(&origin) {
                 access.without_reading()
@@ -130,13 +130,13 @@ impl KnownAccess {
     }
 
     /// What `origin` lets this side do there.
-    pub fn on(&self, origin: &Outlook) -> &RemoteAccess {
+    pub fn on(&self, origin: &Origin) -> &RemoteAccess {
         self.0.get(origin).unwrap_or_else(|| &UNLIMITED)
     }
 
     /// What `origin` lets this side do there, for saying what it refused: a
     /// Remote nothing is known of is still called by its name.
-    pub fn naming(&self, origin: &Outlook) -> RemoteAccess {
+    pub fn naming(&self, origin: &Origin) -> RemoteAccess {
         self.0
             .get(origin)
             .cloned()

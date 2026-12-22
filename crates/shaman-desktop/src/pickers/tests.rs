@@ -12,7 +12,7 @@ use shaman_protocol::{
     AgentSelection, CheckoutBranchOutcome, CheckoutKind, CheckoutRemovalInspection,
     CheckoutRemovalPreview, CheckoutRemovalTarget, CheckoutRevision, CheckoutSummary,
     ChildDirectory, DirectoryListing, DirectorySourceControl, ExecutionDirectoryStatus, Health,
-    LifecycleState, Outlook, PathStyle, ProviderId, RemoveCheckoutResult, Repository, RepositoryId,
+    LifecycleState, Origin, PathStyle, ProviderId, RemoveCheckoutResult, Repository, RepositoryId,
     RepositoryLocation, ResolvedWorkspace, ServerIdentity, SourceControlAvailability,
     SourceControlCapabilities, SourceControlCapability, Workspace, WorkspaceListing,
     WorkspaceListingRevision, WorkspacePaths, WorkspaceUnavailability,
@@ -350,7 +350,7 @@ fn workspace_picker_description_editor_saves_handles_failure_and_cancels() {
             _ => None,
         })
         .expect("Return submits SetWorkspaceDescription");
-    assert_eq!(saved_ask.0, Outlook::Local);
+    assert_eq!(saved_ask.0, Origin::Local);
     assert_eq!(saved_ask.1, current.id);
     assert_eq!(saved_ask.2, "Main desktop repository updated");
 
@@ -372,7 +372,7 @@ fn workspace_picker_description_editor_saves_handles_failure_and_cancels() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceDescriptionSetFailed {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: current.id.clone(),
             error: "disk full".to_owned(),
         },
@@ -390,7 +390,7 @@ fn workspace_picker_description_editor_saves_handles_failure_and_cancels() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceDescriptionSaved {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             workspace_id: current.id,
         },
     );
@@ -553,7 +553,7 @@ fn choosing_a_workspace_shows_it_beside_spinner_keeps_send_waiting_and_recovers_
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::WorkspacePicker,
             request_id: resolve_id,
             result: Err("permission denied".to_owned()),
@@ -618,7 +618,7 @@ fn choosing_a_workspace_before_the_window_knows_where_it_opens_lets_go_of_that_a
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::Outlook,
             request_id: opening_id,
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
@@ -635,7 +635,7 @@ fn choosing_a_workspace_before_the_window_knows_where_it_opens_lets_go_of_that_a
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::WorkspacePicker,
             request_id: choice_id,
             result: Ok(ResolvedWorkspace::directory(alpha.clone())),
@@ -683,7 +683,7 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -748,7 +748,7 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -785,7 +785,7 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -1004,7 +1004,7 @@ fn new_worktree_refuses_inside_selector_when_server_names_no_agent() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -1322,7 +1322,7 @@ fn directory_browser_tab_completes_partial_path_and_subdirectory_reading_opens_b
 #[test]
 fn unreachable_remote_refuses_opening_pickers_on_the_composer_line() {
     let (mut rt, mut replies) = on_repository_landing();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     rt.update(|w, _| fixtures::turned(w, studio.clone()));
     rt.frame(0.0);
     // Mark Remote "studio" unreachable as its catalog stream failing does.
@@ -1494,7 +1494,7 @@ fn sidekick_landing_reads_sidekick_with_no_worktree_reading() {
 #[test]
 fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
     let (mut rt, mut replies) = on_repository_landing();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     rt.update(|w, _| fixtures::turned(w, studio.clone()));
     rt.frame(0.0);
 
@@ -1508,7 +1508,7 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
         .into_iter()
         .find_map(|ask| match ask {
             Ask::Runtime(RuntimeRequest::ListWorkspaces(req))
-                if *req.outlook() == Outlook::Remote("studio".to_owned()) =>
+                if *req.outlook() == Origin::Remote("studio".to_owned()) =>
             {
                 Some(req)
             }
@@ -1550,7 +1550,7 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
     assert_eq!(text_of(&rt, "directory-browser-outlook"), "on studio");
     assert!(asked(&mut replies).iter().any(|ask| matches!(
         ask,
-        Ask::Runtime(RuntimeRequest::ListDirectory { outlook, .. }) if *outlook == Outlook::Remote("studio".to_owned())
+        Ask::Runtime(RuntimeRequest::ListDirectory { outlook, .. }) if *outlook == Origin::Remote("studio".to_owned())
     )));
 
     // Worktree Selector toward Remote.
@@ -1565,7 +1565,7 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
             outlook,
             surface: WorkspaceResolutionSurface::WorktreeList,
             ..
-        }) if *outlook == Outlook::Remote("studio".to_owned())
+        }) if *outlook == Origin::Remote("studio".to_owned())
     )));
 }
 

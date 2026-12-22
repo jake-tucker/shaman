@@ -8,8 +8,8 @@ use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::palette::PaletteRow;
 use shaman_protocol::{
-    ActivityStatus, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
-    SessionId, SessionReference, SessionSnapshot, SubagentTreeRevision, SubagentTreeSnapshot,
+    ActivityStatus, Origin, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus, SessionId,
+    SessionReference, SessionSnapshot, SubagentTreeRevision, SubagentTreeSnapshot,
 };
 
 use super::*;
@@ -86,7 +86,7 @@ fn attached_window(platform: Platform) -> (Runtime<Window>, Recorded) {
 }
 
 fn open_session(rt: &mut Runtime<Window>, snapshot: SessionSnapshot) -> SessionReference {
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     let r = reference.clone();
     rt.update(move |w, _| w.open_session(r));
     rt.frame(0.0);
@@ -835,7 +835,7 @@ fn chord_for_unavailable_listed_command_is_refused_with_exact_palette_sentence_o
 
         // On an unreachable Remote, ⌘O (WorkspaceList) refuses with the exact unreachable sentence.
         let (mut rt, _) = attached_window(platform);
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         rt.update(move |w, _| {
             let _ = w.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(studio.clone())));
             let _ = w.apply(ClientEvent::Catalog {
@@ -884,10 +884,7 @@ fn look_into_returns_to_composer_on_escape_and_current_machine() {
         if cancel {
             send_key(&mut rt, RuneKey::Escape, BARE);
         } else {
-            press(
-                &mut rt,
-                &crate::sessions::head::outlook_key(&Outlook::Local),
-            );
+            press(&mut rt, &crate::sessions::head::outlook_key(&Origin::Local));
         }
         settled(&mut rt);
         assert!(!rt.state.sidebar.choosing_scope);

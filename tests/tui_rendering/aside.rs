@@ -15,7 +15,7 @@ use shaman::{
     managed_client::SubagentTreeEvent,
     protocol::{
         Activity, ActivityStatus, AsideSettings, AsideVisibility, EffectiveSettings, ModelId,
-        Outlook, PromptId, ProviderId, SessionId, SessionReference, SessionSnapshot, SessionStatus,
+        Origin, PromptId, ProviderId, SessionId, SessionReference, SessionSnapshot, SessionStatus,
         SessionTimestamp, SidebarVisibility, SubagentTreeChange, SubagentTreeEntry,
         SubagentTreeRevision, SubagentTreeSnapshot, SubagentTreeTopLevel, TurnStatus, Waiting,
     },
@@ -132,7 +132,7 @@ fn entry(
 }
 
 fn local(session_id: SessionId) -> SessionReference {
-    SessionReference::new(Outlook::Local, session_id)
+    SessionReference::new(Origin::Local, session_id)
 }
 
 /// A client whose first Settings snapshot has shown the Aside, with the
@@ -1496,7 +1496,7 @@ fn an_unreachable_remote_leaves_the_last_tree_standing() {
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("open the remote session");
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     deliver_tree_through(
         &mut application,
         SessionReference::new(studio.clone(), tree.top),

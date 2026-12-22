@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use shaman_client_model::checkouts_and_paths::CheckoutsAndPaths;
 use shaman_client_model::notifications::{NotificationCall, NotificationChange};
-use shaman_protocol::{Outlook, SessionReference};
+use shaman_protocol::{Origin, SessionReference};
 
 use crate::launch;
 use crate::os::{NotificationIdentity, OsNotification, OsNotifications};
@@ -60,8 +60,8 @@ pub(crate) fn identity(
 /// notification in place on macOS, Windows, and Linux.
 pub(crate) fn notification_id(session: &SessionReference) -> String {
     match &session.origin {
-        Outlook::Local => format!("local:{}", session.session_id.as_uuid()),
-        Outlook::Remote(remote) => format!("remote:{remote}:{}", session.session_id.as_uuid()),
+        Origin::Local => format!("local:{}", session.session_id.as_uuid()),
+        Origin::Remote(remote) => format!("remote:{remote}:{}", session.session_id.as_uuid()),
     }
 }
 

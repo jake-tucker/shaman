@@ -5,7 +5,7 @@
 
 use shaman::{
     managed_client::ManagedEvent,
-    protocol::{Outlook, RelayLoginOutcome, RelayState, RemoteStatus, Way},
+    protocol::{Origin, RelayLoginOutcome, RelayState, RemoteStatus, Way},
 };
 use shaman_relay::{AccountsCommand, Confirmation, LoginsCommand, OperatorCommand, Outcome};
 use tokio::time::Duration;
@@ -84,7 +84,7 @@ impl Paired {
         let mut catalog = self
             .laptop
             .client
-            .outlook(Outlook::Remote(REMOTE.to_owned()))
+            .outlook(Origin::Remote(REMOTE.to_owned()))
             .subscribe_catalog();
         assert!(matches!(
             next_catalog_event(&mut catalog).await,

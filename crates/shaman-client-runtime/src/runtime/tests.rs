@@ -5,7 +5,7 @@
 use shaman_client_model::{attachments::ClipboardRead, submission::PreparationAttempt};
 use shaman_managed_client::{ManagedClient, SessionSubscription};
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, ModelId, Outlook, PromptId, ProviderId, SessionId,
+    AgentSelection, AgentSelectionOperationId, ModelId, Origin, PromptId, ProviderId, SessionId,
     SessionReference,
 };
 
@@ -42,8 +42,8 @@ impl Client for Nothing {
     }
 }
 
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 /// A runtime of no Server whose Client is where `whereabouts` says.
@@ -75,7 +75,7 @@ fn selection_updated(session: &SessionReference) -> Arrival {
     })
 }
 
-fn preparation_failed(outlook: Outlook) -> Arrival {
+fn preparation_failed(outlook: Origin) -> Arrival {
     Arrival::Submission(SubmissionResult::CheckoutPreparationFailed {
         outlook,
         attempt: PreparationAttempt::from_count(1),
@@ -92,11 +92,11 @@ fn preparation_failed(outlook: Outlook) -> Arrival {
 #[tokio::test]
 async fn an_answer_for_a_session_left_is_dropped() {
     let (left, open) = (
-        SessionReference::new(Outlook::Local, SessionId::new()),
-        SessionReference::new(Outlook::Local, SessionId::new()),
+        SessionReference::new(Origin::Local, SessionId::new()),
+        SessionReference::new(Origin::Local, SessionId::new()),
     );
     let mut runtime = whereabouts_as(Whereabouts {
-        outlook: Outlook::Local,
+        outlook: Origin::Local,
         session: Some(open.clone()),
         held_posture: None,
     });
@@ -119,7 +119,7 @@ async fn an_answer_from_a_server_turned_away_from_is_dropped() {
         held_posture: None,
     });
 
-    assert!(handed(&mut runtime, preparation_failed(Outlook::Local)).is_none());
+    assert!(handed(&mut runtime, preparation_failed(Origin::Local)).is_none());
     assert!(matches!(
         handed(&mut runtime, preparation_failed(studio())),
         Some(RuntimeEvent::CheckoutPreparationFailed { .. })
@@ -131,7 +131,7 @@ async fn an_answer_from_a_server_turned_away_from_is_dropped() {
 /// meanwhile, whatever that one says is open.
 #[tokio::test]
 async fn an_attach_is_settled_by_its_own_reply_and_by_no_act() {
-    let session = SessionReference::new(Outlook::Local, SessionId::new());
+    let session = SessionReference::new(Origin::Local, SessionId::new());
     let mut runtime = whereabouts_as(Whereabouts::default());
     let (_feed, subscription) = SessionSubscription::fed_by(1);
     let operation = attach_awaited(&mut runtime, &session);
@@ -145,7 +145,7 @@ async fn an_attach_is_settled_by_its_own_reply_and_by_no_act() {
         .expect("the attach awaited is handed over");
     let ticket = runtime.hand_out(event).ticket;
     let open = Whereabouts {
-        outlook: Outlook::Local,
+        outlook: Origin::Local,
         session: Some(session),
         held_posture: None,
     };
@@ -276,7 +276,7 @@ async fn run_hands_out_the_next_event_only_once_the_one_before_is_answered() {
 /// held.
 #[tokio::test]
 async fn a_refused_attach_is_judged_again_as_it_goes_out_again() {
-    let session = SessionReference::new(Outlook::Local, SessionId::new());
+    let session = SessionReference::new(Origin::Local, SessionId::new());
     let (_lifecycle, managed) = ManagedClient::fed_by(1);
     let mut runtime = Runtime::new(
         managed,
@@ -288,7 +288,7 @@ async fn a_refused_attach_is_judged_again_as_it_goes_out_again() {
     let operation = attach_awaited(&mut runtime, &session);
     let (mut replier, mut replies) = crate::replies::<Nothing>();
     let open = Whereabouts {
-        outlook: Outlook::Local,
+        outlook: Origin::Local,
         session: Some(session.clone()),
         held_posture: None,
     };
@@ -332,7 +332,7 @@ async fn a_refused_attach_is_judged_again_as_it_goes_out_again() {
 
 #[tokio::test]
 async fn a_session_stream_hitting_remote_removed_ends_cleanly_without_failing_the_runtime() {
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let session = SessionReference::new(studio.clone(), SessionId::new());
     let (_lifecycle, managed) = ManagedClient::fed_by(1);
     let mut runtime = Runtime::new(
@@ -377,7 +377,7 @@ async fn a_session_stream_hitting_remote_removed_ends_cleanly_without_failing_th
 #[tokio::test]
 async fn revoked_or_incompatible_session_stream_ends_subscription_and_hands_out_failure() {
     let (_events, managed) = ManagedClient::fed_by(4);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let session = SessionReference::new(studio.clone(), SessionId::new());
     let mut runtime = Runtime::new(
         managed,
@@ -451,7 +451,7 @@ async fn a_lost_attachment_discards_both_queued_and_late_access_answers() {
 #[tokio::test]
 async fn pairing_rejects_a_late_result_from_a_previous_server_run() {
     let mut runtime = whereabouts_as(Whereabouts {
-        outlook: Outlook::Local,
+        outlook: Origin::Local,
         session: None,
         held_posture: None,
     });

@@ -7,7 +7,7 @@ use shaman_client_model::pictures::{
     PictureSource, descriptor_oversize, not_kept_words, omitted_parts_note, readable_dimensions,
     tool_call_not_kept_lines, tool_call_picture_name, unentered_omitted_parts,
 };
-use shaman_protocol::{Activity, Outlook};
+use shaman_protocol::{Activity, Origin};
 
 use super::markdown::{failed_inline_frame, loading_inline_frame, one_line_reason_frame};
 use super::{
@@ -28,7 +28,7 @@ use crate::window::Window;
 pub(crate) fn view_under_row(
     unit_key: &str,
     activity: &Activity,
-    origin: &Outlook,
+    origin: &Origin,
     kit: &Kit,
     window: &Window,
 ) -> Option<El> {

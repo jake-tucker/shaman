@@ -21,7 +21,7 @@ use crate::{
         AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalPosture,
         ApprovalPostureApplication, Author, ClaudePermissionMode, CodexApprovalPolicy,
         CodexSandboxMode, CreateSessionRequest, EffectiveSettings, ExecutionDirectory,
-        InheritedApprovalPosture, InitialPrompt, ModelId, Outlook, PeerCapability, PeerGrant,
+        InheritedApprovalPosture, InitialPrompt, ModelId, Origin, PeerCapability, PeerGrant,
         PostureCeiling, PromptDelivery, PromptId, ProviderId, RemoteParent, ResolvedWorkspace,
         SessionApprovalPosture, SessionId, SessionReference, SessionSnapshot, SettingsSnapshot,
         SpawnerForgeReach, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
@@ -1265,7 +1265,7 @@ async fn a_remotes_words_waiting_for_a_sidekick_are_withheld_by_the_ceiling_as_t
     // One of a Session here and one of a Remote's, waiting as no Provider
     // runs to take them, raised before any Peer wrote to it.
     let waiting = || {
-        for origin in [Outlook::Local, Outlook::Remote("attic".to_owned())] {
+        for origin in [Origin::Local, Origin::Remote("attic".to_owned())] {
             let report = SidekickReport::turn_settled(
                 SidekickReportSubject {
                     session: SessionReference::new(origin, SessionId::new()),

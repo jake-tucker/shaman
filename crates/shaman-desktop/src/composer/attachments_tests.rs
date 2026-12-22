@@ -11,7 +11,7 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     AdmitPromptRequest, AttachmentDescriptor, AttachmentId, AttachmentKind, MAX_ATTACHMENT_BYTES,
-    Message, MessageId, MessageRole, MessageStatus, Outlook, ProviderId, SessionReference,
+    Message, MessageId, MessageRole, MessageStatus, Origin, ProviderId, SessionReference,
     SessionSnapshot, TurnId, TurnStatus,
 };
 
@@ -78,7 +78,7 @@ fn idle_session(title: &str) -> SessionSnapshot {
 }
 
 fn reference(snapshot: &SessionSnapshot) -> SessionReference {
-    SessionReference::new(Outlook::Local, snapshot.session.id)
+    SessionReference::new(Origin::Local, snapshot.session.id)
 }
 
 fn open_session(
@@ -156,7 +156,7 @@ fn minimal_jpeg() -> Vec<u8> {
     ]
 }
 
-fn upload_asks(replies: &mut Replies) -> Vec<(PasteId, Outlook, Vec<u8>)> {
+fn upload_asks(replies: &mut Replies) -> Vec<(PasteId, Origin, Vec<u8>)> {
     asked(replies)
         .into_iter()
         .filter_map(|ask| match ask {
@@ -237,7 +237,7 @@ fn pasting_a_picture_attaches_uploading_pill_and_tray_blocks_submit_until_held_t
     let uploads = upload_asks(&mut replies);
     assert_eq!(uploads.len(), 1);
     let (paste, origin, uploaded_bytes) = uploads[0].clone();
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(uploaded_bytes, png);
 
     rt.key(key_event(Key::Enter, BARE));
@@ -505,7 +505,7 @@ fn non_image_file_writes_path_locally_and_file_manager_paste_matches_drop_and_re
     // Toward a reachable Remote: non-image file is refused with a notice; picture attaches.
     let (mut rt, mut replies, recorded_remote) = on_landing(Platform::Mac);
     rt.update(|window, _| {
-        fixtures::turned(window, Outlook::Remote("studio".to_owned()));
+        fixtures::turned(window, Origin::Remote("studio".to_owned()));
         fixtures::landing_in_repository(window);
         window.composer.focused = true;
     });
@@ -536,14 +536,14 @@ fn non_image_file_writes_path_locally_and_file_manager_paste_matches_drop_and_re
     settle(&mut rt);
     let uploads = upload_asks(&mut replies);
     assert_eq!(uploads.len(), 1);
-    assert_eq!(uploads[0].1, Outlook::Remote("studio".to_owned()));
+    assert_eq!(uploads[0].1, Origin::Remote("studio".to_owned()));
 }
 
 #[test]
 fn unreachable_remote_refuses_pictures_by_veil_words_and_ends_grace() {
     let (mut rt, mut replies, recorded) = on_landing(Platform::Mac);
     rt.update(|window, _| {
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         fixtures::turned(window, studio.clone());
         fixtures::landing_in_repository(window);
         // Inside 1-second grace: unreachable banner not yet shown.
@@ -1255,7 +1255,7 @@ fn undo_after_failed_upload_never_resurrects_zombie_uploading_pill() {
 fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploads() {
     let platform = Platform::Mac;
     let local_snap = idle_session("Local session");
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let remote_snap = {
         let mut s = idle_session("Remote session");
         s.session.id = shaman_protocol::SessionId::new();
@@ -1364,7 +1364,7 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
         ])),
     );
     settle(&mut rt);
-    assert_eq!(*rt.state.model.outlook(), Outlook::Local);
+    assert_eq!(*rt.state.model.outlook(), Origin::Local);
     assert!(
         find(&rt, TRAY_KEY).is_none(),
         "revoked Remote's Landing Attachment tray tile must clear on Local's Landing"
@@ -1600,7 +1600,7 @@ fn hear_codex_and_imageless_gemini(rt: &mut Runtime<Window>) {
     hand(
         rt,
         RuntimeEvent::Catalog {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             event: shaman_client_model::events::ManagedEvent::ModelCatalog(
                 shaman_protocol::ModelCatalog {
                     providers: vec![

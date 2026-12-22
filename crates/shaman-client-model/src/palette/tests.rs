@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use shaman_protocol::Outlook;
+use shaman_protocol::Origin;
 
 use super::*;
 use crate::{
@@ -334,7 +334,7 @@ fn toggle_titles_and_unreachable_remote_availability_reflect_live_state() {
     )));
 
     // Turn toward an unreachable Remote: Origin-reaching commands become dimmed.
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     act(&mut model, ReaderAct::TurnOutlook(studio.clone()));
     apply(
         &mut model,

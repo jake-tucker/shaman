@@ -5,7 +5,7 @@ use shaman_protocol::{
     ApprovalSubject, ClaudePermissionMode, ClientKind, EffectiveSettings, FoldPosture,
     GroupPosture, ModelAvailability, ModelDescriptor, ModelDetails, ModelId, ModelOptionChoice,
     ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole,
-    Outlook, PromptDelivery, ProviderCapabilities, ProviderId, Questionnaire, QuestionnaireId,
+    Origin, PromptDelivery, ProviderCapabilities, ProviderId, Questionnaire, QuestionnaireId,
     QuestionnaireOutcome, SessionApprovalPosture, SessionId, SessionListItem, SessionStatus,
     SessionSummary, SessionTimestamp, SettingsSnapshot, TurnId, TurnStatus, UnreachableReason,
 };
@@ -29,15 +29,15 @@ fn provisional_model() -> ClientModel {
     m
 }
 
-fn turn_to_remote(m: &mut ClientModel, name: &str) -> Outlook {
-    let remote = Outlook::Remote(name.to_owned());
+fn turn_to_remote(m: &mut ClientModel, name: &str) -> Origin {
+    let remote = Origin::Remote(name.to_owned());
     act(m, ReaderAct::TurnOutlook(remote.clone()));
     remote
 }
 
 fn make_remote_unreachable(
     m: &mut ClientModel,
-    remote: &Outlook,
+    remote: &Origin,
     reason: Option<UnreachableReason>,
 ) {
     apply(
@@ -268,7 +268,7 @@ fn move_compact_and_context_keep_the_tuis_exact_sentences() {
     let mut unsupported = open_on(&on_provider(snapshot(), "gemini"));
     hear_catalog(
         &mut unsupported,
-        &Outlook::Local,
+        &Origin::Local,
         vec![acp("gemini", "Gemini", ProviderCapabilities::default())],
     );
     assert_eq!(
@@ -365,14 +365,14 @@ fn delete_session_refusal_covers_listed_working_idle_and_unreadable_rows() {
 
     let ws = Workspace::directory(crate::fixtures::root().to_path_buf());
     let idle_session = Session::for_tests(ws.clone());
-    let idle_ref = SessionReference::new(Outlook::Local, idle_session.id);
+    let idle_ref = SessionReference::new(Origin::Local, idle_session.id);
 
     let mut working_session = Session::for_tests(ws.clone());
     working_session.working_since = Some(SessionTimestamp(42));
-    let working_ref = SessionReference::new(Outlook::Local, working_session.id);
+    let working_ref = SessionReference::new(Origin::Local, working_session.id);
 
     let unreadable_id = SessionId::new();
-    let unreadable_ref = SessionReference::new(Outlook::Local, unreadable_id);
+    let unreadable_ref = SessionReference::new(Origin::Local, unreadable_id);
 
     let make_summary = |session: Session, title: &str| {
         SessionListItem::Readable(Box::new(SessionSummary {
@@ -416,7 +416,7 @@ fn delete_session_refusal_covers_listed_working_idle_and_unreadable_rows() {
 
     // A Session that begins working via a catalog event becomes refused live.
     m.sidebar_mut().take_catalog_event(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::SessionWorkingChanged(shaman_protocol::SessionWorkingChanged {
             session_id: idle_ref.session_id,
             working_since: Some(SessionTimestamp(100)),
@@ -441,12 +441,12 @@ fn delete_session_refusal_clears_when_working_session_with_active_status_finishe
     let mut finishing = Session::for_tests(ws.clone());
     finishing.status = SessionStatus::Active;
     finishing.working_since = Some(SessionTimestamp(42));
-    let finishing_ref = SessionReference::new(Outlook::Local, finishing.id);
+    let finishing_ref = SessionReference::new(Origin::Local, finishing.id);
 
     let mut restarted = Session::for_tests(ws);
     restarted.status = SessionStatus::Active;
     restarted.working_since = Some(SessionTimestamp(43));
-    let restarted_ref = SessionReference::new(Outlook::Local, restarted.id);
+    let restarted_ref = SessionReference::new(Origin::Local, restarted.id);
 
     let make_summary = |session: Session, title: &str| {
         SessionListItem::Readable(Box::new(SessionSummary {
@@ -485,7 +485,7 @@ fn delete_session_refusal_clears_when_working_session_with_active_status_finishe
 
     // Settling via SessionWorkingChanged clears refusal even though cached session.status is still Active.
     m.sidebar_mut().take_catalog_event(
-        &Outlook::Local,
+        &Origin::Local,
         &ManagedEvent::SessionWorkingChanged(shaman_protocol::SessionWorkingChanged {
             session_id: finishing_ref.session_id,
             working_since: None,
@@ -495,7 +495,7 @@ fn delete_session_refusal_clears_when_working_session_with_active_status_finishe
     assert_eq!(m.delete_session_refusal(&finishing_ref), None);
 
     // Clearing working state on Server replacement clears refusal too.
-    m.sidebar_mut().clear_working(&Outlook::Local);
+    m.sidebar_mut().clear_working(&Origin::Local);
     assert_eq!(m.delete_session_refusal(&restarted_ref), None);
 }
 
@@ -835,7 +835,7 @@ fn folds_groups_paste_and_retry_remote_availability_cases() {
         remote_model.command_availability(SemanticCommandId::RemoteRetry, &desktop),
         CommandAvailability::Unavailable("No remote is unreachable".to_owned())
     );
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     make_remote_unreachable(&mut remote_model, &studio, None);
     assert_eq!(
         remote_model.command_availability(SemanticCommandId::RemoteRetry, &desktop),

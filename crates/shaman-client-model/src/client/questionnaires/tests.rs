@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use shaman_protocol::{
     Activity, ActivityId, Answer, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, Author,
-    ExecutionDirectory, ModelAvailability, Outlook, Question, QuestionAnswer, QuestionChoice,
+    ExecutionDirectory, ModelAvailability, Origin, Question, QuestionAnswer, QuestionChoice,
     Questionnaire, QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, Remote,
     RemoteStatus, Session, SessionId, SessionReference, SessionRevision, SessionSnapshot,
     SessionStatus, SessionTimestamp, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
@@ -216,7 +216,7 @@ fn make_snapshot(
 
 fn open_model(snapshot: SessionSnapshot, at: Instant) -> (ClientModel, SessionReference) {
     let mut model = ClientModel::new(Workspace::directory(workspace()));
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
@@ -551,7 +551,7 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
     snapshot.session.execution_directory = ExecutionDirectory { path: workspace() };
 
     let mut model = ClientModel::new(Workspace::directory(workspace()));
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     model
         .apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![Remote {

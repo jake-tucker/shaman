@@ -19,7 +19,7 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, SubagentTreeEvent},
     protocol::{
         ActivityStatus, AdmitPromptRequest, Approval, ApprovalId, ApprovalSubject,
-        CreateSessionRequest, Decision, InitialPrompt, ModelId, Outlook, PromptDelivery, PromptId,
+        CreateSessionRequest, Decision, InitialPrompt, ModelId, Origin, PromptDelivery, PromptId,
         ProviderId, Question, Questionnaire, QuestionnaireId, RuntimeDescriptor,
         SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT, SessionChange, SessionError,
         SessionErrorCode, SessionId, SessionTimestamp, SubagentTreeChange, SubagentTreeEntry,
@@ -719,7 +719,7 @@ async fn the_managed_client_surfaces_the_tree_and_its_changes() {
     let review = named(&known.subagents, "Review").clone();
 
     let mut subscription = client
-        .outlook(Outlook::Local)
+        .outlook(Origin::Local)
         .subscribe_subagent_tree(review.session_id);
     let SubagentTreeEvent::Snapshot(snapshot) = next_tree_event(&mut subscription).await else {
         panic!("the subscription opens with the tree");

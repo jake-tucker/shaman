@@ -21,7 +21,7 @@ use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::wsl::{
     WslDistroState, WslIdentityConsentKind, WslIdentityConsentTarget, WslSetupPhase,
 };
-use shaman_protocol::{Outlook, SoftwareFallbackTier};
+use shaman_protocol::{Origin, SoftwareFallbackTier};
 
 use crate::chords::{bare_chord, button_label_with_key, format_chord, tooltip_with_chord};
 use crate::platform::Platform;
@@ -1403,7 +1403,7 @@ impl Window {
                     .and_then(|entry| entry.remote_name.as_deref())
                     .map(|remote| {
                         self.model
-                            .working_sessions_on(&Outlook::Remote(remote.to_owned()))
+                            .working_sessions_on(&Origin::Remote(remote.to_owned()))
                     })
                     .unwrap_or(0);
                 if self.model.wsl_mut().request_update(distro, active_sessions) {
@@ -1480,7 +1480,7 @@ impl Window {
         if self.settings.is_open() {
             self.close_settings(tx);
         }
-        self.turn_outlook(Outlook::Remote(remote_name));
+        self.turn_outlook(Origin::Remote(remote_name));
         self.synced_surface = None;
         if !self.overlay_open() {
             self.focus_main_foot(tx);

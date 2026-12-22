@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap};
 use shaman_protocol::{
     ForgeAdministration, ForgeAuthSource, ForgeErrorKind, ForgeHostConfig, ForgeHostDiagnostics,
     ForgeHostStatus, ForgeKind, ForgeSavedToken, ForgeStatus, ForgeStorageTier, ForgeTokenCheck,
-    Outlook, SessionTimestamp, forge_host_name,
+    Origin, SessionTimestamp, forge_host_name,
 };
 use zeroize::Zeroizing;
 
@@ -180,7 +180,7 @@ pub enum ForgeAsk {
     RemoveToken { host: String },
     /// `GET /v1/forge/status` of the Server `origin` names: the redacted
     /// standing a Peer may read of a Remote's hosts.
-    Status { origin: Outlook },
+    Status { origin: Origin },
 }
 
 /// Why an ask failed: the Forge's own kind where it said one, and the
@@ -257,7 +257,7 @@ pub enum ForgeAnswer {
     },
     /// What [`ForgeAsk::Status`] read of `origin`.
     Status {
-        origin: Outlook,
+        origin: Origin,
         result: Result<ForgeStatus, ForgeFailure>,
     },
 }
@@ -661,7 +661,7 @@ pub struct IntegrationsSettings {
     busy: BTreeMap<String, HostBusy>,
     notice: Option<IntegrationsNotice>,
     asks: Vec<ForgeAsk>,
-    remotes: HashMap<Outlook, RemoteForgeStatus>,
+    remotes: HashMap<Origin, RemoteForgeStatus>,
     /// How many token checks have been asked, which numbers the next.
     checks: u64,
     /// What each host was answered as — or that it was removed — since the
@@ -1837,7 +1837,7 @@ impl IntegrationsSettings {
 
     /// Asks `origin`'s Server how its hosts stand, redacted as a Peer may
     /// read them.
-    pub fn read_status(&mut self, origin: Outlook) {
+    pub fn read_status(&mut self, origin: Origin) {
         if matches!(self.remotes.get(&origin), Some(RemoteForgeStatus::Reading)) {
             return;
         }
@@ -1847,7 +1847,7 @@ impl IntegrationsSettings {
     }
 
     /// What `origin`'s Server last said of its hosts.
-    pub fn status(&self, origin: &Outlook) -> Option<&RemoteForgeStatus> {
+    pub fn status(&self, origin: &Origin) -> Option<&RemoteForgeStatus> {
         self.remotes.get(origin)
     }
 
@@ -1856,7 +1856,7 @@ impl IntegrationsSettings {
     /// guidance words for any surface reaching it.
     pub fn status_problem(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         host: &str,
         now: SessionTimestamp,
     ) -> Option<ForgeErrorKind> {

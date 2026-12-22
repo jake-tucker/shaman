@@ -36,7 +36,7 @@ use shaman_client_model::attachments::{
 use shaman_client_model::draft::{DraftGeneration, DraftKey};
 use shaman_client_model::text_binding::{attachment_name, collapses, image_label, reference_paste};
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::{AttachmentDescriptor, AttachmentId, MAX_ATTACHMENT_BYTES, Outlook};
+use shaman_protocol::{AttachmentDescriptor, AttachmentId, MAX_ATTACHMENT_BYTES, Origin};
 
 use super::completion::{AttachmentPillState, PillKind};
 use crate::os::DroppedFileRead;
@@ -91,7 +91,7 @@ pub(crate) fn uploading_image_label(number: u32) -> String {
 #[derive(Clone)]
 pub(crate) struct PendingUpload {
     pub(crate) draft: DraftKey,
-    pub(crate) origin: Outlook,
+    pub(crate) origin: Origin,
     pub(crate) uploading_label: String,
     pub(crate) final_label: String,
     pub(crate) bytes: Arc<[u8]>,
@@ -245,7 +245,7 @@ impl ComposerAttachments {
 
     /// Abandons every in-flight upload targeting `origin` (for example when a
     /// Remote is removed, revoked, or marked incompatible).
-    pub(crate) fn abandon_origin(&mut self, origin: &Outlook) -> Vec<(PasteId, PendingUpload)> {
+    pub(crate) fn abandon_origin(&mut self, origin: &Origin) -> Vec<(PasteId, PendingUpload)> {
         let doomed: Vec<PasteId> = self
             .uploads
             .iter()
@@ -452,7 +452,7 @@ pub(crate) fn drop_veil(window: &Window, kit: &Kit) -> Option<El> {
 
 impl Window {
     /// The Origin a dropped or pasted Attachment in the current view targets.
-    pub(crate) fn target_origin(&self) -> Outlook {
+    pub(crate) fn target_origin(&self) -> Origin {
         self.model
             .open()
             .route()
@@ -930,7 +930,7 @@ impl Window {
 
     /// Abandons every in-flight upload belonging to `origin`, removing any
     /// unfinished uploading pills so the reader is not stuck with dead pills.
-    pub(crate) fn abandon_uploads_for_origin(&mut self, origin: &Outlook) {
+    pub(crate) fn abandon_uploads_for_origin(&mut self, origin: &Origin) {
         let abandoned = self.composer_attachments.abandon_origin(origin);
         self.strip_abandoned_uploads(abandoned);
     }

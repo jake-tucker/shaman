@@ -27,7 +27,7 @@ use shaman::{
         GIT_STACKED_ACTIONS_PATH, GitActionEvent, GitActionEventKind, GitHookStream,
         ISSUE_COMMENTS_PATH, ISSUE_DETAIL_PATH, ISSUE_LIST_PATH, ISSUE_SAVED_VIEWS_PATH,
         ISSUE_SCOPES_PATH, IssueDetail, IssueErrorKind, IssueLinkSource, IssueSavedView, ModelId,
-        MoveOutcome, Outlook, PROTOCOL_VERSION, PromptId, ProviderId, PullRequestCheckout,
+        MoveOutcome, Origin, PROTOCOL_VERSION, PromptId, ProviderId, PullRequestCheckout,
         PullRequestLinkSource, PullRequestState, PullRequestWatchUntil, ResolvedPullRequest,
         SETTINGS_SNAPSHOT_EVENT, SessionError, SessionErrorCode, SessionId, SessionListItem,
         SessionListing, SessionSnapshot, SessionSummary, StackedGitActionStarted, WatchKind,
@@ -206,14 +206,14 @@ impl Paired {
     /// Server, or by `origin`'s through the Pairing.
     async fn asks(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         method: Method,
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, String) {
         let answer = match origin {
-            Outlook::Local => self.desk.ask(method, path, body.as_ref()).await,
-            Outlook::Remote(name) => {
+            Origin::Local => self.desk.ask(method, path, body.as_ref()).await,
+            Origin::Remote(name) => {
                 self.desk
                     .ask_remote(name, method, path, body.as_ref())
                     .await
@@ -241,7 +241,7 @@ impl Paired {
             let asked = json!({ "path": directory });
             let path = "/v1/workspaces/resolve";
             let (status, said) = self
-                .asks(&Outlook::Local, Method::POST, path, Some(asked))
+                .asks(&Origin::Local, Method::POST, path, Some(asked))
                 .await;
             assert_eq!(status, StatusCode::OK, "{said}");
         }
@@ -385,7 +385,7 @@ impl Paired {
 
     async fn carries_out(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         request: IssuesRequest,
     ) -> Result<IssuesResponse, IssueFailure> {
         let (method, path, body) = match &request {
@@ -528,8 +528,8 @@ struct Woken {
     turn: TurnStart,
 }
 
-fn studio() -> Outlook {
-    Outlook::Remote(REMOTE.to_owned())
+fn studio() -> Origin {
+    Origin::Remote(REMOTE.to_owned())
 }
 
 #[track_caller]
@@ -690,7 +690,7 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
     // through a restart of the desk.
     let (status, view) = paired
         .asks(
-            &Outlook::Local,
+            &Origin::Local,
             Method::POST,
             ISSUE_SAVED_VIEWS_PATH,
             Some(json!({
@@ -897,7 +897,7 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
     );
     let (status, read) = paired
         .asks(
-            &Outlook::Local,
+            &Origin::Local,
             Method::POST,
             ISSUE_DETAIL_PATH,
             Some(unread),
@@ -906,7 +906,7 @@ async fn two_servers_issues_are_one_list_and_each_ones_github_is_its_own() {
     assert_eq!(status, StatusCode::OK, "{read}");
     let read: IssueDetail = decoded(&read);
     assert_eq!(read.summary.title, "Issue 40");
-    for (origin, limited) in [(studio(), true), (Outlook::Local, false)] {
+    for (origin, limited) in [(studio(), true), (Origin::Local, false)] {
         let (status, standing) = paired
             .asks(&origin, Method::GET, FORGE_STATUS_PATH, None)
             .await;

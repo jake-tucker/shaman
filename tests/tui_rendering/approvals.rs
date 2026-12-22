@@ -337,7 +337,7 @@ fn decision_number_and_focus_keys_only_submit_from_an_explicitly_open_approval()
 fn decision_retry_waits_for_authoritative_reconciliation_and_uncertainty_stays_terminal() {
     let (mut app, id, mut stale_pending) = pending_application();
     let session = shaman::protocol::SessionReference::new(
-        shaman::protocol::Outlook::Local,
+        shaman::protocol::Origin::Local,
         stale_pending.session.id,
     );
     invoke(&mut app, SemanticCommandId::ApprovalOpen);
@@ -436,7 +436,7 @@ fn decision_retry_waits_for_authoritative_reconciliation_and_uncertainty_stays_t
 fn delivered_decision_keeps_a_failed_interrupt_visible_after_reconciliation() {
     let (mut app, id, mut snapshot) = pending_application();
     let session = shaman::protocol::SessionReference::new(
-        shaman::protocol::Outlook::Local,
+        shaman::protocol::Origin::Local,
         snapshot.session.id,
     );
     let failure = "Provider post-Decision action failed: interrupt refused";

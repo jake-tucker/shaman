@@ -374,7 +374,7 @@ fn a_branch_with_no_pull_request_says_how_many_commits_nobody_else_has() {
             .model
             .sidebar()
             .listing()
-            .sessions_for(&shaman_protocol::Outlook::Local)
+            .sessions_for(&shaman_protocol::Origin::Local)
         {
             let mut summary = listed.readable().expect("it is readable").clone();
             summary.linked_pull_requests.clear();
@@ -1141,7 +1141,7 @@ const OVERLAYS: &[Over] = &[
         "a remote's menu",
         |w, _| {
             w.sidebar.unreachable_menu = Some(crate::sessions::UnreachableRowMenu {
-                origin: shaman_protocol::Outlook::Local,
+                origin: shaman_protocol::Origin::Local,
                 at: (10.0, 10.0),
             });
         },
@@ -1962,7 +1962,7 @@ fn turning_to_another_session_shuts_what_was_of_the_one_left() {
         .model
         .sidebar()
         .listing()
-        .sessions_for(&shaman_protocol::Outlook::Local)
+        .sessions_for(&shaman_protocol::Origin::Local)
         .iter()
         .map(|listed| listed.reference().clone())
         .find(|reference| crate::sessions::key_of(reference) == other)

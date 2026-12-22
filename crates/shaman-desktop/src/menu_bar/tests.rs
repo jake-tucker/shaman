@@ -6,7 +6,7 @@ use shaman_client_model::commands::{CommandGroup, SemanticCommandId, listed_comm
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_protocol::{
-    ActivityStatus, ApprovalSubject, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder,
+    ActivityStatus, ApprovalSubject, Origin, Prompt, PromptDelivery, PromptId, PromptOrder,
     PromptStatus, RemoteStatus, SessionReference, SessionSnapshot, SubagentTreeRevision,
     SubagentTreeSnapshot, TurnStatus,
 };
@@ -45,7 +45,7 @@ fn attached_mac_window() -> (Runtime<Window>, Recorded) {
 }
 
 fn open_session(rt: &mut Runtime<Window>, snapshot: SessionSnapshot) -> SessionReference {
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     let r = reference.clone();
     rt.update(move |w, _| w.open_session(r));
     rt.frame(0.0);
@@ -544,7 +544,7 @@ fn every_item_dims_in_whole_window_states_and_under_overlays_and_follows_availab
     );
     hand(
         &mut rt,
-        shaman_client_runtime::RuntimeEvent::GraceElapsed(Outlook::Local),
+        shaman_client_runtime::RuntimeEvent::GraceElapsed(Origin::Local),
     );
     rt.frame(0.0);
     assert!(rt.state.reconnect_overlay_open());
@@ -672,7 +672,7 @@ fn working_subagent_queued_approval_paste_and_unreachable_remote_availability_re
 
     // Turning the Outlook to an Unreachable Remote enables Retry remote and dims Origin-reach commands.
     let remote = fixtures::remote("studio", "fp-studio", RemoteStatus::Unavailable);
-    let remote_outlook = Outlook::Remote(remote.name.clone());
+    let remote_outlook = Origin::Remote(remote.name.clone());
     rt.update(move |w, _| {
         fixtures::remotes(w, vec![remote]);
         fixtures::turned(w, remote_outlook.clone());

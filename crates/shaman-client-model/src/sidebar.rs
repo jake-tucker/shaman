@@ -9,7 +9,7 @@
 use std::{collections::HashSet, path::Path};
 
 use shaman_protocol::{
-    Outlook, Remote, SessionListItem, SessionReference, SidebarScope as InitialSidebarScope,
+    Origin, Remote, SessionListItem, SessionReference, SidebarScope as InitialSidebarScope,
     Workspace, WorkspaceId,
 };
 
@@ -110,14 +110,14 @@ pub struct SidebarListing {
     listing: SessionListing,
     /// The Origins participating in Everywhere, local first and followed by
     /// each paired non-terminal Remote in the order the local Server named it.
-    everywhere_origins: Vec<Outlook>,
+    everywhere_origins: Vec<Origin>,
     /// Participating Remotes whose catalog streams are waiting for a fresh
     /// snapshot. Their last rows remain visible but stale in the meantime.
-    recovering_origins: HashSet<Outlook>,
+    recovering_origins: HashSet<Origin>,
     /// Remotes that stopped answering, whose rows are still only what they
     /// said before until a fresh listing or catalog replaces them: one that
     /// answers again is asked afresh.
-    unrefreshed_origins: HashSet<Outlook>,
+    unrefreshed_origins: HashSet<Origin>,
     /// What each Remote allows: no rows are held of one that does not let this
     /// side read its Sessions, and nothing is asked of it, until it does.
     access: KnownAccess,
@@ -190,25 +190,25 @@ impl SidebarListing {
     /// Updates `origin`'s tracked working Sessions for a catalog event
     /// (`SessionWorkingChanged`, `SessionDeleted`, `SessionCatalogReconciled`)
     /// without mutating cached rows or asking for a catch-up listing.
-    pub(crate) fn note_working_event(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn note_working_event(&mut self, origin: &Origin, event: &ManagedEvent) {
         self.listing.note_working_event(origin, event);
     }
 
     /// Clears all working state tracked for `origin` (both unlisted working
     /// Sessions and cached rows' `working_since`) once a replacement Server
     /// connects.
-    pub(crate) fn clear_working(&mut self, origin: &Outlook) {
+    pub(crate) fn clear_working(&mut self, origin: &Origin) {
         self.listing.clear_working(origin);
     }
 
     /// The Origins participating in Everywhere.
-    pub fn everywhere_origins(&self) -> &[Outlook] {
+    pub fn everywhere_origins(&self) -> &[Origin] {
         &self.everywhere_origins
     }
 
     /// Whether this Origin's catalog stream is waiting on a fresh snapshot,
     /// its last rows standing stale meanwhile.
-    pub fn is_recovering(&self, origin: &Outlook) -> bool {
+    pub fn is_recovering(&self, origin: &Origin) -> bool {
         self.recovering_origins.contains(origin)
     }
 
@@ -288,7 +288,7 @@ impl SidebarListing {
     /// until the answer arrives. Everywhere owns its interest independently
     /// of whether the Sidebar is shown, so a hidden Sidebar keeps the merged
     /// listing warm.
-    pub fn catch_up_origin(&mut self, outlook: Outlook, shown: bool) {
+    pub fn catch_up_origin(&mut self, outlook: Origin, shown: bool) {
         let participates = if self.scope == SidebarListingScope::Everywhere {
             self.everywhere_origins.contains(&outlook)
         } else {
@@ -316,7 +316,7 @@ impl SidebarListing {
     /// before the answer lands. Says what it did to the rows.
     pub fn take_catalog_event(
         &mut self,
-        outlook: &Outlook,
+        outlook: &Origin,
         event: &ManagedEvent,
         shown: bool,
     ) -> ListingChange {
@@ -350,7 +350,7 @@ impl SidebarListing {
     }
 
     /// What `origin` lets this side do there, as the model settled it.
-    pub fn access_on(&self, origin: &Outlook) -> &RemoteAccess {
+    pub fn access_on(&self, origin: &Origin) -> &RemoteAccess {
         self.access.on(origin)
     }
 
@@ -448,7 +448,7 @@ impl SidebarListing {
             let requests = self.listing.refresh_origins(&self.everywhere_origins);
             return self.let_go_of_unreadable(requests);
         }
-        let gained: Vec<Outlook> = remotes
+        let gained: Vec<Origin> = remotes
             .iter()
             .filter(|remote| {
                 matches!(
@@ -457,7 +457,7 @@ impl SidebarListing {
                         | shaman_protocol::RemoteStatus::Unavailable
                 )
             })
-            .map(|remote| Outlook::Remote(remote.name.clone()))
+            .map(|remote| Origin::Remote(remote.name.clone()))
             .filter(|origin| !self.everywhere_origins.contains(origin))
             .collect();
         self.everywhere_origins.extend(gained.iter().cloned());
@@ -499,7 +499,7 @@ impl SidebarListing {
 
     /// Keeps a Remote's last catalog visible but marks it stale while its
     /// stream follows the recovery schedule.
-    pub fn mark_origin_recovering(&mut self, outlook: Outlook) {
+    pub fn mark_origin_recovering(&mut self, outlook: Origin) {
         if self.includes_origin(&outlook) {
             self.unrefreshed_origins.insert(outlook.clone());
             self.recovering_origins.insert(outlook);
@@ -509,7 +509,7 @@ impl SidebarListing {
     /// A Remote answering again is no longer recovering, but what it last
     /// said stands as no more than that until it is read afresh, which is
     /// asked for here.
-    pub fn mark_origin_answering(&mut self, outlook: &Outlook, shown: bool) {
+    pub fn mark_origin_answering(&mut self, outlook: &Origin, shown: bool) {
         self.recovering_origins.remove(outlook);
         if self.unrefreshed_origins.contains(outlook) {
             self.catch_up_origin(outlook.clone(), shown);
@@ -521,19 +521,19 @@ impl SidebarListing {
     /// [`Self::mark_origin_answering`]'s to take, asking nothing more once
     /// the rows are current; a Client keeping the reader on a row reads where
     /// they stand between the two.
-    pub fn mark_origin_catalog_current(&mut self, outlook: &Outlook) {
+    pub fn mark_origin_catalog_current(&mut self, outlook: &Origin) {
         self.unrefreshed_origins.remove(outlook);
     }
 
     /// Clears recovery state for a Remote the local Server no longer holds,
     /// without asking for a refresh that cannot succeed.
-    pub fn end_origin_recovery(&mut self, outlook: &Outlook) {
+    pub fn end_origin_recovery(&mut self, outlook: &Origin) {
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
     }
 
     /// Ends one Remote's participation and removes every cached row it owned.
-    pub fn end_origin(&mut self, outlook: &Outlook) {
+    pub fn end_origin(&mut self, outlook: &Origin) {
         self.everywhere_origins.retain(|origin| origin != outlook);
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
@@ -542,7 +542,7 @@ impl SidebarListing {
 
     /// Begins one reader-requested retry while leaving the stale presentation
     /// in place until the replacement stream supplies a fresh snapshot.
-    pub fn retry_origin(&mut self, outlook: Outlook) -> SessionListRequest {
+    pub fn retry_origin(&mut self, outlook: Origin) -> SessionListRequest {
         self.asked_afresh = false;
         self.listing.clear_origin_error(&outlook);
         self.listing.clear_error();
@@ -551,18 +551,18 @@ impl SidebarListing {
 
     /// Remote streams the runtime must keep for the chosen scope. The local
     /// Server's catalog is already carried by the managed Client itself.
-    pub fn catalog_origins(&self) -> HashSet<Outlook> {
+    pub fn catalog_origins(&self) -> HashSet<Origin> {
         if self.scope == SidebarListingScope::Everywhere {
             return self
                 .everywhere_origins
                 .iter()
-                .filter(|outlook| matches!(outlook, Outlook::Remote(_)))
+                .filter(|outlook| matches!(outlook, Origin::Remote(_)))
                 .cloned()
                 .collect();
         }
         match self.listing.outlook() {
-            Outlook::Local => HashSet::new(),
-            outlook @ Outlook::Remote(_) => HashSet::from([outlook.clone()]),
+            Origin::Local => HashSet::new(),
+            outlook @ Origin::Remote(_) => HashSet::from([outlook.clone()]),
         }
     }
 
@@ -570,7 +570,7 @@ impl SidebarListing {
     /// ranges over every Server the Client can reach; every narrower scope
     /// ranges over the Outlook's own — which is still an Origin that can stop
     /// answering.
-    pub fn includes_origin(&self, outlook: &Outlook) -> bool {
+    pub fn includes_origin(&self, outlook: &Origin) -> bool {
         if self.scope == SidebarListingScope::Everywhere {
             return self.everywhere_origins.contains(outlook);
         }
@@ -730,7 +730,7 @@ impl SidebarListing {
     /// Everywhere has never included needs the paired Remotes listed afresh
     /// before it can be shown at all. Answers whether it asked, which is the
     /// reader looking again.
-    pub fn adopt_outlook(&mut self, outlook: Outlook, shown: bool) -> bool {
+    pub fn adopt_outlook(&mut self, outlook: Origin, shown: bool) -> bool {
         self.listing.adopt_outlook(outlook.clone());
         self.awaiting_dispatch.clear();
         self.everywhere_remote_dispatch_pending = false;
@@ -750,7 +750,7 @@ impl SidebarListing {
 
     /// Turns the listing toward another Outlook and nothing more, which is
     /// all Everywhere needs where it supplied the row that turned it.
-    pub fn turn_listing(&mut self, outlook: Outlook) {
+    pub fn turn_listing(&mut self, outlook: Origin) {
         self.listing.adopt_outlook(outlook);
     }
 

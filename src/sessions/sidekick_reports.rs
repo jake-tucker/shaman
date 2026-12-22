@@ -66,7 +66,7 @@
 //! Nothing here reaches a Transcript: a Report stands in none.
 
 use crate::protocol::{
-    Activity, ActivityId, ApprovalOutcome, Outlook, PromptId, PromptStatus, QuestionnaireId,
+    Activity, ActivityId, ApprovalOutcome, Origin, PromptId, PromptStatus, QuestionnaireId,
     QuestionnaireOutcome, SessionChange, SessionId, SessionReference, SessionSnapshot,
     SessionTimestamp, Turn, TurnId, TurnStatus,
 };
@@ -575,7 +575,7 @@ impl SessionStoreState {
     fn subject_of(&self, session_id: SessionId) -> SidekickReportSubject {
         let top_level = self.top_level_of(session_id).unwrap_or(session_id);
         SidekickReportSubject {
-            session: SessionReference::new(Outlook::Local, top_level),
+            session: SessionReference::new(Origin::Local, top_level),
             title: self
                 .sessions
                 .get(&top_level)

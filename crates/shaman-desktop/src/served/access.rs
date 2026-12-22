@@ -250,7 +250,7 @@ fn a_window_follows_what_a_remote_lets_it_do_as_its_owner_changes_it() {
     };
 
     let (mut served, _holder) = on_its_landing(&local);
-    let remote = shaman::protocol::Outlook::Remote("studio".to_owned());
+    let remote = shaman::protocol::Origin::Remote("studio".to_owned());
     let reference = SessionReference::new(remote.clone(), session);
     served.until("studio is listed", |rt| {
         rt.state.model.remotes().named("studio").map(|_| ())
@@ -941,7 +941,7 @@ fn review_real_invite(action: ReviewAction) {
             assert!(find(&window.rt, "invite-result-detail-1").is_none());
             assert_eq!(
                 window.rt.state.model.outlook(),
-                &shaman_protocol::Outlook::Local
+                &shaman_protocol::Origin::Local
             );
         }
         second.until("committed remote", |rt| {
@@ -955,7 +955,7 @@ fn review_real_invite(action: ReviewAction) {
         press(&mut window.rt, "invite-outlook.select-0");
         assert_eq!(
             window.rt.state.model.outlook(),
-            &shaman_protocol::Outlook::Remote(name)
+            &shaman_protocol::Origin::Remote(name)
         );
         assert_eq!(tokio.block_on(studio.user.list_peers()).unwrap().len(), 1);
         second.close();
@@ -1734,7 +1734,7 @@ fn desktop_qr_pairs_the_scanning_phone_until_its_access_is_removed() {
         };
         let remote = phone
             .user
-            .outlook(shaman_protocol::Outlook::Remote(saved.name));
+            .outlook(shaman_protocol::Origin::Remote(saved.name));
         assert_eq!(
             remote.read_session(session).await.unwrap().session.id,
             session

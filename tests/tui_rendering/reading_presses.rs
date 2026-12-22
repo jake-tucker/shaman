@@ -18,7 +18,7 @@ use shaman::{
         AgentSelection, AppearanceSettings, EffectiveSettings, ModelAvailability, ModelCatalog,
         ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor,
         ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue,
-        Outlook, ProviderCatalogStatus, ProviderId, ProviderModelCatalog, SessionId,
+        Origin, ProviderCatalogStatus, ProviderId, ProviderModelCatalog, SessionId,
         SessionReference,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
@@ -288,7 +288,7 @@ fn remote_session(workspace: &std::path::Path) -> Application {
     snapshot.title = "Remote work".to_owned();
     application
         .handle_event(ApplicationEvent::OriginSessionAttached {
-            reference: SessionReference::new(Outlook::Remote("studio".to_owned()), session_id),
+            reference: SessionReference::new(Origin::Remote("studio".to_owned()), session_id),
             snapshot,
         })
         .expect("open the remote's session");
@@ -430,7 +430,7 @@ fn the_workspaces_icon_in_the_session_header_chooses_the_workspaces_icon() {
     else {
         panic!("choosing over a workspace asks to set its icon");
     };
-    assert_eq!(origin, Outlook::Remote("studio".to_owned()));
+    assert_eq!(origin, Origin::Remote("studio".to_owned()));
 }
 
 /// With Icons hidden there is no Icon to press, and the Remote's name still
@@ -446,7 +446,7 @@ fn without_icons_the_header_offers_no_icon_picker() {
         snapshot.title = "Remote work".to_owned();
         application
             .handle_event(ApplicationEvent::OriginSessionAttached {
-                reference: SessionReference::new(Outlook::Remote("studio".to_owned()), session_id),
+                reference: SessionReference::new(Origin::Remote("studio".to_owned()), session_id),
                 snapshot,
             })
             .expect("open the remote's session");

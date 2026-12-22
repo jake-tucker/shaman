@@ -22,7 +22,7 @@
 use std::collections::HashSet;
 
 use shaman_client_model::entrance::{Applied, ClientTransition};
-use shaman_protocol::{Outlook, SessionReference};
+use shaman_protocol::{Origin, SessionReference};
 
 use crate::{Ask, Client, RuntimeRequest, Whereabouts};
 
@@ -88,7 +88,7 @@ pub fn opening_subagent<C: Client>(session: SessionReference) -> Ask<C> {
 }
 
 /// What turning the Outlook owes, the catalogs of `catalog_origins` kept.
-pub fn turning<C: Client>(catalog_origins: HashSet<Outlook>) -> Ask<C> {
+pub fn turning<C: Client>(catalog_origins: HashSet<Origin>) -> Ask<C> {
     Ask::Runtime(RuntimeRequest::TurnOutlook { catalog_origins })
 }
 
@@ -117,7 +117,7 @@ mod tests {
         attachments::ClipboardRead,
         entrance::{Applied, SteppedBack},
     };
-    use shaman_protocol::{Outlook, SessionId, SessionReference};
+    use shaman_protocol::{Origin, SessionId, SessionReference};
 
     use super::owed;
     use crate::{Ask, Client, OwnRequestContext, RuntimeRequest};
@@ -159,8 +159,8 @@ mod tests {
     /// Subagent's own.
     #[test]
     fn stepping_back_ends_the_subagents_stream_then_attaches_where_it_stepped() {
-        let ended = SessionReference::new(Outlook::Remote("studio".to_owned()), SessionId::new());
-        let parent = SessionReference::new(Outlook::Local, SessionId::new());
+        let ended = SessionReference::new(Origin::Remote("studio".to_owned()), SessionId::new());
+        let parent = SessionReference::new(Origin::Local, SessionId::new());
         for (subagent, attach) in [
             (false, RuntimeRequest::ViewAndAttach(parent.clone())),
             (true, RuntimeRequest::Attach(parent.clone())),

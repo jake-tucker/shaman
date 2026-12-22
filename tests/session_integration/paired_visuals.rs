@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use shaman::{
     protocol::{
         AgentId, AgentIdentity, AgentSelection, CreateSessionRequest, ExecutionDirectory,
-        InitialPrompt, MAX_PICTURE_BYTES, MAX_PUBLISHED_VISUAL_BYTES, Outlook, PREVIEW_VISUAL_TOOL,
+        InitialPrompt, MAX_PICTURE_BYTES, MAX_PUBLISHED_VISUAL_BYTES, Origin, PREVIEW_VISUAL_TOOL,
         PROTOCOL_FLOOR, PROTOCOL_VERSION, PUBLISH_VISUAL_TOOL, PeerCapability, PeerGrant,
         PostureCeiling, PreviewId, PreviewReadiness, PromptId, ProviderId, PublishVisualResult,
         SessionError, SessionErrorCode, SessionId, UpdatePeerRequest,
@@ -347,7 +347,7 @@ async fn paired_reader_reopens_visual_without_creator_filesystem_and_denies_cros
     let studio = studio.restart().await;
 
     let laptop_client = laptop.client().await;
-    let remote = laptop_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let remote = laptop_client.session_commands_for(Origin::Remote(REMOTE.to_owned()));
 
     // Verify transcript snapshot carries NO raw HTML, NO raw PNG bytes, and NO
     // creator filesystem path.
@@ -500,7 +500,7 @@ async fn paired_visual_reads_enforce_capability_and_recover_after_disconnect_and
     complete_turn_with_published_visual(&turn, &published, &published.markdown_reference).await;
 
     let laptop_client = laptop.client().await;
-    let remote = laptop_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let remote = laptop_client.session_commands_for(Origin::Remote(REMOTE.to_owned()));
 
     // Pause Peer access (withholding SessionsRead) -> all visual routes refused
     // with explicit PeerCapabilityDenied(SessionsRead).
@@ -628,7 +628,7 @@ async fn paired_visual_transfers_succeed_beyond_picture_limit_and_refuse_above_v
     complete_turn_with_published_visual(&turn, &published, &published.markdown_reference).await;
 
     let laptop_client = laptop.client().await;
-    let remote = laptop_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let remote = laptop_client.session_commands_for(Origin::Remote(REMOTE.to_owned()));
 
     let (still_mime, fetched_still) = remote
         .fetch_visual_still(session_id, &published.visual_id)
@@ -757,7 +757,7 @@ async fn paired_visuals_keep_bidirectional_compatibility_across_protocol_floor()
     .await;
 
     let laptop_client = laptop.client().await;
-    let remote = laptop_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let remote = laptop_client.session_commands_for(Origin::Remote(REMOTE.to_owned()));
     let (_, doc) = remote
         .fetch_visual_document(session_id, &published.visual_id)
         .await
@@ -770,7 +770,7 @@ async fn paired_visuals_keep_bidirectional_compatibility_across_protocol_floor()
     let laptop = laptop.restart_speaking(at_floor).await;
     let studio = studio.restart_speaking(PairingProtocol::CURRENT).await;
     let floor_client = laptop.client().await;
-    let floor_remote = floor_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let floor_remote = floor_client.session_commands_for(Origin::Remote(REMOTE.to_owned()));
     let snapshot = floor_remote
         .read_session(session_id)
         .await
@@ -790,7 +790,7 @@ async fn paired_visuals_keep_bidirectional_compatibility_across_protocol_floor()
     let laptop = laptop.restart_speaking(PairingProtocol::CURRENT).await;
     let studio = studio.restart_speaking(too_old).await;
     let current_client = laptop.client().await;
-    let current_remote = current_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let current_remote = current_client.session_commands_for(Origin::Remote(REMOTE.to_owned()));
     let behind = current_remote
         .fetch_visual_still(session_id, &published.visual_id)
         .await
@@ -860,7 +860,7 @@ async fn paired_remote_visual_export_saves_to_viewing_device_and_enforces_read_c
     // 1. Laptop (viewing device) with read-only Grant fetches standalone HTML over the
     //    Pairing proxy and saves it locally on Laptop without writing to Studio's workspace.
     let laptop_client = laptop.client().await;
-    let remote = laptop_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let remote = laptop_client.session_commands_for(Origin::Remote(REMOTE.to_owned()));
     let (mime, export_bytes) = remote
         .fetch_visual_export(session_id, &published.visual_id)
         .await

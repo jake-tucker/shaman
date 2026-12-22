@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use shaman_protocol::{
     CommentOnIssueRequest, IssueAssigneeCandidate, IssueCandidates, IssueCandidatesRequest,
     IssueCommentAudience, IssueLabel, IssueReactionKind, IssueReactionRequest, IssueScopeRef,
-    IssueStateOption, Outlook, SetIssueStateRequest, WorkspaceId,
+    IssueStateOption, Origin, SetIssueStateRequest, WorkspaceId,
 };
 
 use super::{
@@ -57,7 +57,7 @@ impl IssuesSheet {
     }
 
     /// The Server it changes something on, where it is open on one.
-    pub(super) fn origin(&self) -> Option<&Outlook> {
+    pub(super) fn origin(&self) -> Option<&Origin> {
         match self {
             Self::State(sheet) => Some(&sheet.at.origin),
             Self::Choices(sheet) => Some(&sheet.origin),
@@ -185,7 +185,7 @@ impl PickerKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChoicesSheet {
     pub kind: PickerKind,
-    origin: Outlook,
+    origin: Origin,
     scope: IssueScopeRef,
     /// The issue to change: none for the one being filed, whose form takes
     /// what is chosen.
@@ -222,7 +222,7 @@ pub struct ChoiceRow {
 impl ChoicesSheet {
     fn new(
         kind: PickerKind,
-        origin: Outlook,
+        origin: Origin,
         scope: IssueScopeRef,
         at: Option<IssueAt>,
         held: impl IntoIterator<Item = String>,
@@ -447,7 +447,7 @@ pub struct FilterRow {
 /// A Workspace the inbox may leave out.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceFilter {
-    pub origin: Outlook,
+    pub origin: Origin,
     pub id: WorkspaceId,
     /// Its name, and its Server's where that is a Remote.
     pub label: String,
@@ -464,7 +464,7 @@ pub enum FilterKind {
     Assignee,
     Sort,
     /// Whether one Workspace's issues are shown.
-    Workspace(Outlook, WorkspaceId),
+    Workspace(Origin, WorkspaceId),
 }
 
 /// The field that takes what is typed.

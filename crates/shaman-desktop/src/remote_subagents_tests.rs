@@ -7,7 +7,7 @@
 use rune::Runtime;
 use shaman_client_model::events::{ManagedEvent, SubagentTreeEvent};
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
-use shaman_protocol::{Outlook, RemoteStatus, SessionReference, SessionSnapshot, SessionTimestamp};
+use shaman_protocol::{Origin, RemoteStatus, SessionReference, SessionSnapshot, SessionTimestamp};
 
 use crate::fixtures;
 use crate::fixtures::remote_tree::{
@@ -106,7 +106,7 @@ fn opening_a_remote_subagent_from_the_aside_keeps_the_outlook_on_the_trees_origi
     press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
     settle(&mut rt);
 
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&tree.r_ref()));
     assert_eq!(attaches(&mut replies), vec![tree.r_ref()]);
 
@@ -115,7 +115,7 @@ fn opening_a_remote_subagent_from_the_aside_keeps_the_outlook_on_the_trees_origi
         tree.r_ref(),
         r_snapshot(&tree, SessionTimestamp(crate::testing::NOW)),
     );
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(rt.state.model.open().reference(), Some(&tree.r_ref()));
     assert_eq!(
         rt.state.model.sidebar_highlight(),
@@ -125,12 +125,12 @@ fn opening_a_remote_subagent_from_the_aside_keeps_the_outlook_on_the_trees_origi
 
     // Back walks to P, on this machine, where the Outlook already faces.
     press(&mut rt, crate::subagent::SUBAGENT_BAR_BACK_KEY);
-    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&tree.p_ref()));
 }
 
 mod aside {
-    use shaman_protocol::{Outlook, SessionReference};
+    use shaman_protocol::{Origin, SessionReference};
 
     use super::*;
     use crate::aside::{STOP_SUBAGENT, detail_key, entry_key, place_key};
@@ -148,10 +148,7 @@ mod aside {
         let mut tree = tree();
         tree.snapshot.top_level.model = Some(shaman_protocol::ModelId::new("claude-sonnet-4-6"));
         let (mut rt, _replies) = opened_on_p(&tree);
-        for (origin, name) in [
-            (Outlook::Local, "Local Sonnet"),
-            (studio(), "Studio Sonnet"),
-        ] {
+        for (origin, name) in [(Origin::Local, "Local Sonnet"), (studio(), "Studio Sonnet")] {
             let mut catalog = fixtures::sample_model_catalog();
             catalog.providers[0].models[0].display_name = name.to_owned();
             hand(
@@ -263,7 +260,7 @@ mod aside {
         let tree = tree();
         let (mut rt, _replies) = opened_on_p(&tree);
         // A Server this Client holds no Pairing with is named as the tree's Server names it.
-        let u = SessionReference::new(Outlook::Local, tree.u);
+        let u = SessionReference::new(Origin::Local, tree.u);
         assert_eq!(
             text_of(&rt, &detail_key(&u)).lines().next(),
             Some("Archivist · not paired with attic")
@@ -402,7 +399,7 @@ mod transcript {
             },
         });
         hand_attached(&mut rt, tree.r_ref(), working);
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
 
         let detail = text_of(
             &rt,
@@ -480,7 +477,7 @@ mod transcript {
 
         press(&mut rt, &tree.delegation_key(tree.r));
         assert_eq!(rt.state.model.open().route(), Some(&tree.r_ref()));
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
         assert_eq!(attaches(&mut replies), vec![tree.r_ref()]);
     }
 }
@@ -566,7 +563,7 @@ mod band_and_bar {
             r_snapshot(&tree, SessionTimestamp(crate::testing::NOW)),
         );
         let _ = asked(&mut replies);
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
         assert!(
             rt.state.catalog_origins().contains(&studio()),
             "the window keeps studio's catalog, which says how R's Worktree stands, while the Outlook faces this machine"
@@ -664,7 +661,7 @@ mod band_and_bar {
             "Stop stands disabled"
         );
         // P, on this machine, stays live: the Outlook and the Sidebar's row are this machine's.
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
     }
 
     #[test]
@@ -695,7 +692,7 @@ mod band_and_bar {
             TRYING,
             "the banner follows the retry of R's Remote, though the Outlook faces this machine"
         );
-        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
     }
 
     #[test]
@@ -740,7 +737,7 @@ mod band_and_bar {
         let Opened { mut rt, .. } = Opening::new().open();
         let mut replies = running(&mut rt);
         // On the Server serving it, studio's own window, R is a Session of this machine's.
-        let here = SessionReference::new(Outlook::Local, tree.r);
+        let here = SessionReference::new(Origin::Local, tree.r);
         rt.update({
             let here = here.clone();
             move |window, _| window.open_tree_entry(here)
@@ -853,7 +850,7 @@ mod picker {
     fn the_picker_says_an_unpaired_entry_cannot_be_reached_and_leaves_out_one_not_answering() {
         let tree = tree();
         let (mut rt, _replies) = picker_on_p(&tree);
-        let u = SessionReference::new(Outlook::Remote("attic".to_owned()), tree.u);
+        let u = SessionReference::new(Origin::Remote("attic".to_owned()), tree.u);
         let row = picker_row_key(&u);
         assert_eq!(
             text_of(&rt, &format!("{}-remote", picker_place_key(&u))),

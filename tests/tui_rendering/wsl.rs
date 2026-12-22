@@ -10,7 +10,7 @@ use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        EffectiveSettings, Outlook, SoftwareFallbackTier, UnreachableReason,
+        EffectiveSettings, Origin, SoftwareFallbackTier, UnreachableReason,
         wsl::{
             WslBrokenReason, WslDistroSnapshot, WslDistroState, WslHostState,
             WslIdentityConsentDecision, WslIdentityConsentKind, WslIdentityConsentPrompt,
@@ -369,7 +369,7 @@ fn wsl_identity_consent_confirmations_and_post_setup_handoff_work_end_to_end() {
     let transition = press(&mut app, KeyCode::Enter);
     match transition {
         ApplicationTransition::TurnOutlook { outlook, .. } => {
-            assert_eq!(outlook, Outlook::Remote("ubuntu".to_owned()));
+            assert_eq!(outlook, Origin::Remote("ubuntu".to_owned()));
         }
         other => panic!("expected TurnOutlook to ubuntu, got {other:?}"),
     }
@@ -665,7 +665,7 @@ fn unreachable_wsl_remote_shows_clear_copy_and_try_again_dispatches_explicit_ret
     for (reason, expected_fragment) in cases {
         let mut app = application_looking_at_studio().with_platform(Platform::Windows);
         studio_stops_answering_because(&mut app, 2, Duration::from_secs(5), Some(reason));
-        grace_elapses(&mut app, Outlook::Remote("studio".to_owned()));
+        grace_elapses(&mut app, Origin::Remote("studio".to_owned()));
 
         let rendered = screen(&app);
         assert!(
@@ -686,7 +686,7 @@ fn unreachable_wsl_remote_shows_clear_copy_and_try_again_dispatches_explicit_ret
             .expect("invoke RemoteRetry");
         match transition {
             ApplicationTransition::RetryCatalogOrigin(request) => {
-                assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+                assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
             }
             other => panic!("expected RetryCatalogOrigin for explicit wake retry, got {other:?}"),
         }
@@ -702,11 +702,11 @@ fn unreachable_wsl_remote_shows_clear_copy_and_try_again_dispatches_explicit_ret
             distro: "Ubuntu".to_owned(),
         }),
     );
-    grace_elapses(&mut app, Outlook::Remote("studio".to_owned()));
+    grace_elapses(&mut app, Origin::Remote("studio".to_owned()));
     press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
     let transition = key(&mut app, KeyCode::Char('r'));
     assert!(
-        matches!(transition, ApplicationTransition::RetryCatalogOrigin(ref req) if req.outlook() == &Outlook::Remote("studio".to_owned())),
+        matches!(transition, ApplicationTransition::RetryCatalogOrigin(ref req) if req.outlook() == &Origin::Remote("studio".to_owned())),
         "Ctrl+X R must dispatch RetryCatalogOrigin, got {transition:?}"
     );
 }

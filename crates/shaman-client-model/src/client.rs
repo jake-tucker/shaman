@@ -13,7 +13,7 @@ use std::{
 
 use shaman_protocol::{
     AgentSelection, ApprovalPosture, ApprovalPostureApplication, EffectiveSettings,
-    ModelDescriptor, Outlook, ProviderId, RemoteStatus, SessionChange, SessionId, SessionReference,
+    ModelDescriptor, Origin, ProviderId, RemoteStatus, SessionChange, SessionId, SessionReference,
     SettingsDiagnostic, SettingsSnapshot, TurnStatus, UpdateApprovalPostureRequest, Workspace,
 };
 
@@ -100,7 +100,7 @@ pub struct UnreachableRemote<'a> {
 pub struct ClientModel {
     /// The Server the Client is turned toward: its own, or a Remote it is
     /// paired with.
-    outlook: Outlook,
+    outlook: Origin,
     connection: Connection,
     open: OpenSession,
     /// The Sessions this Client has heard were deleted. A Sidekick whose
@@ -157,7 +157,7 @@ pub struct ClientModel {
     /// The Remotes whose catalog streams this Client followed as the last
     /// event was taken, so one it stops following is known to have gone
     /// unheard from.
-    remotes_followed: HashSet<Outlook>,
+    remotes_followed: HashSet<Origin>,
     /// Where the Sessions of every Server the Client reads work: each
     /// Worktree's Checkout State and each Server's path facts.
     checkouts_and_paths: CheckoutsAndPaths,
@@ -168,7 +168,7 @@ pub struct ClientModel {
     remotes: KnownRemotes,
     /// The Remotes that refused their Session catalog for what this side may
     /// not do there, until it is read again or they are said to allow it.
-    refused_catalogs: HashSet<Outlook>,
+    refused_catalogs: HashSet<Origin>,
     /// What each Remote lets this side do there, as was last settled.
     access: KnownAccess,
     /// The Peers the Client's own Server last said it has enrolled.
@@ -320,7 +320,7 @@ impl ClientModel {
             model_picker: ModelPicker::default(),
             posture_in_flight: None,
             posture_failed: None,
-            outlook: Outlook::default(),
+            outlook: Origin::default(),
             connection: Connection::default(),
             open: OpenSession::default(),
             departed: HashSet::new(),
@@ -534,10 +534,10 @@ impl ClientModel {
     /// for `provider`, when known: this machine's `EffectiveSettings` on Local,
     /// or the Remote's cached Model Catalog entry on a Remote.
     pub fn landing_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
-        if self.outlook == Outlook::Local {
+        if self.outlook == Origin::Local {
             ApprovalPosture::for_provider(
                 provider,
-                self.model_picker.kind_on(&Outlook::Local, provider),
+                self.model_picker.kind_on(&Origin::Local, provider),
                 &self.settings,
             )
         } else {
@@ -550,7 +550,7 @@ impl ClientModel {
     /// nothing across.
     pub(crate) fn clear_mismatched_landing_posture(
         &mut self,
-        outlook: &Outlook,
+        outlook: &Origin,
         selection: Option<&AgentSelection>,
     ) {
         if let Some(selection) = selection
@@ -856,7 +856,7 @@ impl ClientModel {
 
     /// Takes what an event of `origin`'s says of Workspaces and their Icons,
     /// Descriptions, and path facts.
-    pub(crate) fn take_workspace_news(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_workspace_news(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {
             ManagedEvent::ModelCatalog(catalog) => {
                 self.model_picker
@@ -907,12 +907,12 @@ impl ClientModel {
     }
 
     /// Takes what an event of `origin`'s says of where its Sessions work.
-    pub(crate) fn take_checkouts_and_paths(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_checkouts_and_paths(&mut self, origin: &Origin, event: &ManagedEvent) {
         self.checkouts_and_paths.take(origin, event);
     }
 
     /// Forgets where `origin`'s Sessions work, as its Pairing ends.
-    pub(crate) fn forget_checkouts_and_paths(&mut self, origin: &Outlook) {
+    pub(crate) fn forget_checkouts_and_paths(&mut self, origin: &Origin) {
         self.checkouts_and_paths.forget(origin);
         self.pull_request_work.keep_origins(|held| held != origin);
     }
@@ -977,7 +977,7 @@ impl ClientModel {
                 RemoteLeftReason::RemovedFromThisMachine => removed_from_this_machine(&name),
                 _ => reason.notice_text(&name),
             };
-            let origin = Outlook::Remote(name.clone());
+            let origin = Origin::Remote(name.clone());
             if self.origin_ended(
                 &origin,
                 &name,
@@ -993,10 +993,10 @@ impl ClientModel {
         for name in &changed.removed {
             applied
                 .notifications
-                .extend(self.purge_removed_origin(&Outlook::Remote(name.clone())));
+                .extend(self.purge_removed_origin(&Origin::Remote(name.clone())));
         }
         for (name, status) in &changed.status_failed {
-            let origin = Outlook::Remote(name.clone());
+            let origin = Origin::Remote(name.clone());
             if *status == RemoteStatus::Revoked {
                 applied
                     .notifications
@@ -1098,7 +1098,7 @@ impl ClientModel {
     )]
     pub(crate) fn origin_ended(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         name: &str,
         reason: RemoteLeftReason,
         message: String,
@@ -1131,7 +1131,7 @@ impl ClientModel {
     )]
     fn step_back_from_remote(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         name: &str,
         reason: RemoteLeftReason,
         message: &str,
@@ -1169,14 +1169,14 @@ impl ClientModel {
         );
     }
 
-    /// Leaves `origin` for this machine's Landing (`Outlook::Local`): closes
+    /// Leaves `origin` for this machine's Landing (`Origin::Local`): closes
     /// any open Session or Provisional Session, moves its draft to the Landing
     /// (pushing any prior Landing draft into Prompt history), demotes
     /// left-behind Attachments, raises the [`RemoteLeftReason`] Notice on top,
     /// and sets `applied.outlook_left_remote`.
     pub(crate) fn leave_remote_to_local(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         name: &str,
         reason: RemoteLeftReason,
         composer_message: String,
@@ -1186,7 +1186,7 @@ impl ClientModel {
         applied.ended = ended;
         applied.left = applied.ended.is_some();
         applied.released = released;
-        let turned = self.turn_outlook(Outlook::Local);
+        let turned = self.turn_outlook(Origin::Local);
         if applied.released.is_none() {
             applied.released = turned.released;
         }
@@ -1208,7 +1208,7 @@ impl ClientModel {
 
     /// Purges every model store entry belonging to a removed or revoked Remote,
     /// returning any Notification withdrawals owed for that Remote's Sessions.
-    pub(crate) fn purge_removed_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+    pub(crate) fn purge_removed_origin(&mut self, origin: &Origin) -> Vec<NotificationChange> {
         self.login_recovery.retries.retain(|(o, _)| o != origin);
         self.sidebar.end_origin(origin);
         self.landing.forget(origin);
@@ -1256,10 +1256,7 @@ impl ClientModel {
     /// for a Remote that cannot currently be spoken with (`Behind` or `Ahead`)
     /// while leaving its Pairing standing in `self.remotes` so updating either
     /// side heals it.
-    pub(crate) fn purge_incompatible_origin(
-        &mut self,
-        origin: &Outlook,
-    ) -> Vec<NotificationChange> {
+    pub(crate) fn purge_incompatible_origin(&mut self, origin: &Origin) -> Vec<NotificationChange> {
         self.login_recovery.retries.retain(|(o, _)| o != origin);
         self.sidebar.end_origin(origin);
         self.landing.clear_approval_posture(origin);
@@ -1382,7 +1379,7 @@ impl ClientModel {
     }
 
     /// The Server the Client is turned toward.
-    pub fn outlook(&self) -> &Outlook {
+    pub fn outlook(&self) -> &Origin {
         &self.outlook
     }
 
@@ -1476,7 +1473,7 @@ impl ClientModel {
     /// read names, stand in words, where anything is known of them.
     pub fn linked_checks(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         linked: &shaman_protocol::IssueLinkedPullRequest,
     ) -> Option<(&'static str, crate::status::StatusRole)> {
         let pull_request = shaman_protocol::PullRequestRef::of_page(&linked.url)?;
@@ -1487,7 +1484,7 @@ impl ClientModel {
     /// Has the Issues browser read the Remotes now paired, and no other.
     pub fn reconcile_issues(&mut self) {
         let remotes = self.paired_remotes();
-        let paired = |origin: &Outlook| {
+        let paired = |origin: &Origin| {
             origin
                 .remote_name()
                 .is_none_or(|name| remotes.iter().any(|remote| remote == name))
@@ -1498,7 +1495,7 @@ impl ClientModel {
 
     /// Has the Issues browser read which Sessions link an issue again where
     /// one of `origin`'s was linked to one or let go of one, or is gone.
-    pub(crate) fn take_issue_links(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_issue_links(&mut self, origin: &Origin, event: &ManagedEvent) {
         if matches!(
             event,
             ManagedEvent::SessionLinkedIssuesChanged(_) | ManagedEvent::SessionDeleted(_)
@@ -1570,7 +1567,7 @@ impl ClientModel {
     /// Remote catalog streams the runtime should keep open for notifications:
     /// empty until [`Self::hold_paired_remote_catalogs`] is enabled, and then
     /// every paired non-Revoked Remote.
-    pub fn notification_catalog_origins(&self) -> HashSet<Outlook> {
+    pub fn notification_catalog_origins(&self) -> HashSet<Origin> {
         self.notifications.catalog_origins(self.remotes.listed())
     }
 
@@ -1740,7 +1737,7 @@ impl ClientModel {
     /// Turns the Client toward another Server. What it had open on the one it
     /// turns from is let go of by whoever turns it, which knows what else
     /// leaving that Session gives up.
-    pub(crate) fn turn_to(&mut self, outlook: Outlook) {
+    pub(crate) fn turn_to(&mut self, outlook: Origin) {
         self.outlook = outlook.clone();
         self.workspace_picker.adopt_outlook(outlook.clone());
         self.model_picker.adopt_outlook(outlook.clone());
@@ -1879,19 +1876,19 @@ impl ClientModel {
 
     /// Takes one event of the Client's own Server's lifecycle, heard from
     /// `origin`; an event from any other Origin is not its to take.
-    pub(crate) fn take_lifecycle(&mut self, origin: &Outlook, event: &ManagedEvent) -> Lifecycle {
+    pub(crate) fn take_lifecycle(&mut self, origin: &Origin, event: &ManagedEvent) -> Lifecycle {
         self.connection.take_lifecycle(origin, event)
     }
 
     /// Takes what an Origin-stamped catalog event says of that Origin's
     /// reachability.
-    pub(crate) fn take_origin_reachability(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_origin_reachability(&mut self, origin: &Origin, event: &ManagedEvent) {
         self.connection.take_origin_reachability(origin, event);
     }
 
     /// Notes a Session `origin`'s catalog says was deleted, so nothing offers
     /// the way into it again.
-    pub(crate) fn take_departure(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_departure(&mut self, origin: &Origin, event: &ManagedEvent) {
         if let ManagedEvent::SessionDeleted(deleted) = event {
             self.departed
                 .insert(SessionReference::new(origin.clone(), deleted.session_id));
@@ -1904,26 +1901,26 @@ impl ClientModel {
     }
 
     /// An Origin answers again, or is past recovering.
-    pub(crate) fn end_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn end_recovery(&mut self, origin: &Origin) {
         self.login_recovery.retries.retain(|(o, _)| o != origin);
         self.connection.end_recovery(origin);
     }
 
     /// Advances a recovering Remote past the 1-second threshold to subdued
     /// `"Reconnecting"`.
-    pub(crate) fn present_reconnecting(&mut self, origin: &Outlook) {
+    pub(crate) fn present_reconnecting(&mut self, origin: &Origin) {
         self.connection.present_reconnecting(origin);
     }
 
     /// Marks or clears session-only refresh (`"Refreshing session"`) on a
     /// working connection.
-    pub fn set_session_refreshing(&mut self, origin: Outlook, refreshing: bool) {
+    pub fn set_session_refreshing(&mut self, origin: Origin, refreshing: bool) {
         self.connection.set_session_refreshing(origin, refreshing);
     }
 
     /// One Origin's loss has outlived its grace and becomes the reader's to
     /// see.
-    pub(crate) fn present_recovery(&mut self, origin: &Outlook) {
+    pub(crate) fn present_recovery(&mut self, origin: &Origin) {
         self.connection.present_recovery(origin);
     }
 
@@ -1952,7 +1949,7 @@ impl ClientModel {
     /// the names its Server's catalog gives its Provider and Model, and the
     /// word that its Server is newer than this Client. A remote Subagent
     /// opened inside a tree spanning Servers lives apart from the Outlook.
-    pub fn open_origin(&self) -> &Outlook {
+    pub fn open_origin(&self) -> &Origin {
         self.open
             .route()
             .map_or(&self.outlook, |route| &route.origin)
@@ -1969,18 +1966,18 @@ impl ClientModel {
     }
 
     /// Whether an explicit retry attempt for `origin` is currently in flight.
-    pub fn is_origin_retrying(&self, origin: &Outlook) -> bool {
+    pub fn is_origin_retrying(&self, origin: &Origin) -> bool {
         self.connection.is_retrying(origin)
     }
 
     /// Notes that the reader explicitly asked to retry reaching `origin` now.
-    pub fn begin_retry_origin(&mut self, origin: &Outlook) {
+    pub fn begin_retry_origin(&mut self, origin: &Origin) {
         self.connection.begin_retry(origin);
     }
 
     /// Immediately presents `origin`'s recovery if it is waiting out its
     /// 1-second grace period — as when an act is refused inside the grace.
-    pub fn present_recovery_now(&mut self, origin: &Outlook) {
+    pub fn present_recovery_now(&mut self, origin: &Origin) {
         self.connection.present_recovery_now(origin);
     }
 
@@ -1988,7 +1985,7 @@ impl ClientModel {
     /// ends any remaining 1-second grace so the standing unreachable line shows
     /// at once, records the refusal on the composer line (to clear silently
     /// when `origin` answers), and returns the refusal words.
-    pub fn refuse_origin_if_unreachable(&mut self, origin: &Outlook) -> Option<String> {
+    pub fn refuse_origin_if_unreachable(&mut self, origin: &Origin) -> Option<String> {
         let refusal = self.connection.unreachable_refusal(origin)?;
         self.connection.present_recovery_now(origin);
         self.submissions.say_unreachable(refusal.clone());

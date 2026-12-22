@@ -6,7 +6,7 @@
 //! represents only a Session or a Workspace.
 
 use shaman_icons::{IconEntry, IconGroup};
-use shaman_protocol::{Outlook, SessionReference, WorkspaceId};
+use shaman_protocol::{Origin, SessionReference, WorkspaceId};
 
 use crate::remotes::RemoteRenames;
 
@@ -17,14 +17,14 @@ use crate::remotes::RemoteRenames;
 pub enum IconPickerTarget {
     Session(SessionReference),
     Workspace {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
     },
 }
 
 impl IconPickerTarget {
     /// The Origin whose Server stores this target's Icon.
-    pub fn origin(&self) -> &Outlook {
+    pub fn origin(&self) -> &Origin {
         match self {
             Self::Session(session) => &session.origin,
             Self::Workspace { origin, .. } => origin,
@@ -241,7 +241,7 @@ mod tests {
     use super::*;
 
     fn target() -> IconPickerTarget {
-        IconPickerTarget::Session(SessionReference::new(Outlook::Local, SessionId::new()))
+        IconPickerTarget::Session(SessionReference::new(Origin::Local, SessionId::new()))
     }
 
     #[test]

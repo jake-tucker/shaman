@@ -8,7 +8,7 @@ use shaman_protocol::{
     IssueErrorKind, IssueLinkedSessions, IssueLinkedSessionsRequest, IssueListRequest,
     IssueListing, IssueReactionRequest, IssueReactions, IssueSavedView, IssueSavedViewInput,
     IssueSavedViews, IssueScopes, IssueTemplates, IssueTemplatesRequest, LinkSessionIssueRequest,
-    Outlook, ResolvedIssueUrl, SessionId, SessionIssueLinks, SessionSummary, SessionTimestamp,
+    Origin, ResolvedIssueUrl, SessionId, SessionIssueLinks, SessionSummary, SessionTimestamp,
     SetIssueStateRequest, UnlinkSessionIssueRequest, UpdateIssueRequest, Workspace,
 };
 
@@ -23,7 +23,7 @@ pub struct IssuesAsk {
     /// Which ask this is, the later the higher, which its answer carries
     /// back.
     pub id: u64,
-    pub origin: Outlook,
+    pub origin: Origin,
     pub request: IssuesRequest,
 }
 
@@ -144,7 +144,7 @@ impl IssueFailure {
     /// all — the Server's own words, naming the Remote where it is one.
     pub fn guidance(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         host: Option<&str>,
         now: SessionTimestamp,
         cached: bool,
@@ -185,13 +185,13 @@ impl IssueFailure {
 
 /// What an error from `host` on `origin`'s Server is worded against.
 pub(super) fn context<'a>(
-    origin: &'a Outlook,
+    origin: &'a Origin,
     host: Option<&'a str>,
     now: SessionTimestamp,
 ) -> GuidanceContext<'a> {
     match origin {
-        Outlook::Local => GuidanceContext::local(host, now),
-        Outlook::Remote(name) => GuidanceContext::remote(name, host, now),
+        Origin::Local => GuidanceContext::local(host, now),
+        Origin::Remote(name) => GuidanceContext::remote(name, host, now),
     }
 }
 

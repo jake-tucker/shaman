@@ -12,9 +12,9 @@ use shaman::{
     managed_client::{SessionEvent, SubagentTreeEvent},
     protocol::{
         ActivityStatus, ApprovalOutcome, ApprovalSubject, AsideSettings, AsideVisibility,
-        EffectiveSettings, Outlook, SessionId, SessionReference, SessionSnapshot,
-        SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot,
-        SubagentTreeTopLevel, TurnId,
+        EffectiveSettings, Origin, SessionId, SessionReference, SessionSnapshot, SidebarVisibility,
+        SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot, SubagentTreeTopLevel,
+        TurnId,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId},
 };
@@ -47,7 +47,7 @@ fn session_with_its_tree(
     let (session_id, snapshot, turn_id) = enter_active_session(application, workspace);
     application
         .handle_event(ApplicationEvent::SubagentTree {
-            through: SessionReference::new(Outlook::Local, session_id),
+            through: SessionReference::new(Origin::Local, session_id),
             event: SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
                 revision: SubagentTreeRevision::INITIAL,
                 top_level: SubagentTreeTopLevel {

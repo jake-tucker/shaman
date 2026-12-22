@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, origins, takes_only};
 use crate::protocol::{
-    AdmitPromptRequest, Answer, Author, InitialPrompt, InterruptOutcome, Outlook, PromptDelivery,
+    AdmitPromptRequest, Answer, Author, InitialPrompt, InterruptOutcome, Origin, PromptDelivery,
     PromptId, QuestionAnswer, QuestionnaireId, QuestionnaireSubmission, SessionId,
 };
 
@@ -367,7 +367,7 @@ impl BrokerTools {
 /// `answer`, what an act on a Session at `origin` answers, naming that
 /// Session as its row does: by its Remote beside its id, where it lives on
 /// one, since the id alone may name another Session on another Server.
-fn at_origin(mut answer: Value, origin: Outlook) -> Value {
+fn at_origin(mut answer: Value, origin: Origin) -> Value {
     if let (Value::Object(named), Some(origin)) = (&mut answer, origins::row_origin(origin)) {
         named.insert("origin".to_owned(), json!(origin));
     }
@@ -837,9 +837,9 @@ mod tests {
     fn an_act_names_a_remotes_session_by_its_remote_and_this_servers_by_its_id_alone() {
         let session_id = SessionId::new();
         let answer = json!({ "session_id": session_id, "settled": true });
-        assert_eq!(at_origin(answer.clone(), Outlook::Local), answer);
+        assert_eq!(at_origin(answer.clone(), Origin::Local), answer);
         assert_eq!(
-            at_origin(answer, Outlook::Remote("workstation".to_owned())),
+            at_origin(answer, Origin::Remote("workstation".to_owned())),
             json!({ "session_id": session_id, "origin": "workstation", "settled": true })
         );
     }

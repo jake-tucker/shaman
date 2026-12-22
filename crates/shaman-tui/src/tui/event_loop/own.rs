@@ -18,7 +18,7 @@ use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use crate::{
     managed_client::{Administration, SessionCommands},
     protocol::{
-        ModelCatalog, Outlook, SessionId, SessionReference, SessionSnapshot, SettingMutation,
+        ModelCatalog, Origin, SessionId, SessionReference, SessionSnapshot, SettingMutation,
         UpdateApprovalPostureRequest,
     },
 };
@@ -605,7 +605,7 @@ pub(super) enum OwnSubmissionResult {
     /// A user's chosen Workspace Icon was refused or could not be sent. A
     /// success carries no result of its own: it reaches every client,
     /// including this one, through the ordinary catalog stream instead.
-    WorkspaceIconSetFailed { origin: Outlook, error: String },
+    WorkspaceIconSetFailed { origin: Origin, error: String },
 }
 
 #[derive(Debug)]
@@ -1064,7 +1064,7 @@ impl OwnSessionOperation {
 /// failure gates on.
 fn spawn_workspace_icon_set(
     commands: SessionCommands,
-    origin: Outlook,
+    origin: Origin,
     workspace_id: crate::protocol::WorkspaceId,
     icon: String,
     refusals: Refusals,
@@ -1265,7 +1265,7 @@ mod remote_refusal_tests {
     /// asked, as the desktop app does, and not in the Server's.
     #[tokio::test]
     async fn what_a_remote_does_not_allow_is_refused_in_the_words_every_client_uses() {
-        let origin = Outlook::Remote("studio".to_owned());
+        let origin = Origin::Remote("studio".to_owned());
         let session = SessionReference::new(origin.clone(), SessionId::new());
         let session_id = session.session_id;
         let refusals = Refusals::default;

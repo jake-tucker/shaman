@@ -611,7 +611,7 @@ fn sheet_geometry_margin_responsive_stacking_and_modality() {
     let beta_row = rect(
         &rt,
         &crate::sessions::key_of(&shaman_protocol::SessionReference::new(
-            shaman_protocol::Outlook::Local,
+            shaman_protocol::Origin::Local,
             other.id,
         )),
     );
@@ -1212,7 +1212,7 @@ fn changing_sidebar_row_density_updates_sidebar_behind_sheet_at_once() {
     let _ = asked(&mut replies);
 
     let session_row_key = crate::sessions::key_of(&shaman_protocol::SessionReference::new(
-        shaman_protocol::Outlook::Local,
+        shaman_protocol::Origin::Local,
         session.id,
     ));
     let detailed_height = rect(&rt, &session_row_key).h;
@@ -1549,7 +1549,7 @@ fn open_sheet_stays_inert_beneath_reconnect_overlay_and_refills_on_reattach() {
     );
     land(
         &mut rt,
-        handed(RuntimeEvent::GraceElapsed(shaman_protocol::Outlook::Local)),
+        handed(RuntimeEvent::GraceElapsed(shaman_protocol::Origin::Local)),
     );
     assert!(rt.state.reconnect_overlay_open());
     assert!(rt.state.settings.is_open());
@@ -1656,7 +1656,7 @@ fn mac_menu_opens_settings_dims_while_open_and_appearance_mode_applies_at_once()
 
     // A standing notification click closes the settings sheet cleanly as Esc would.
     let target = shaman_protocol::SessionReference::new(
-        shaman_protocol::Outlook::Local,
+        shaman_protocol::Origin::Local,
         fixtures::session().id,
     );
     rt.update(move |window, _| window.notification_clicked(target));
@@ -1667,14 +1667,14 @@ fn mac_menu_opens_settings_dims_while_open_and_appearance_mode_applies_at_once()
 #[test]
 fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_parked_views() {
     use shaman_client_model::transcript::{FoldStep, UnitKey};
-    use shaman_protocol::{FoldPosture, GroupPosture, Outlook, SessionId, SessionReference};
+    use shaman_protocol::{FoldPosture, GroupPosture, Origin, SessionId, SessionReference};
 
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     let session = fixtures::session();
     let mut snapshot = fixtures::snapshot(&session, "Refold");
     let (working, [built, _]) = fixtures::still_working(&mut snapshot);
-    let open_ref = SessionReference::new(Outlook::Local, session.id);
-    let parked_ref = SessionReference::new(Outlook::Remote("studio".to_owned()), SessionId::new());
+    let open_ref = SessionReference::new(Origin::Local, session.id);
+    let parked_ref = SessionReference::new(Origin::Remote("studio".to_owned()), SessionId::new());
     let parked_activity = shaman_protocol::ActivityId::new();
     let parked_group = shaman_protocol::ActivityId::new();
 
@@ -2148,7 +2148,7 @@ fn pickers_stack_above_settings_in_overlay_layer_and_settings_chord_respects_ope
     // Open a picker while Settings remains open (as Setting-mode ModelPicker / DirectoryBrowser do).
     rt.update(|window, _| {
         let _ = window.model.directory_browser_mut().open(
-            shaman_protocol::Outlook::Local,
+            shaman_protocol::Origin::Local,
             crate::fixtures::workspace(),
             shaman_client_model::directory_browser::DirectoryBrowserProvenance::FromListEditor,
         );
@@ -3719,13 +3719,13 @@ fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuse
     };
     rt.update(|w, _| {
         w.model.stand_landing_in(resolved_dir(local_root.clone()));
-        fixtures::turned(w, Outlook::Remote("studio".to_owned()));
+        fixtures::turned(w, Origin::Remote("studio".to_owned()));
         w.model.stand_landing_in(resolved_dir(remote_dir.clone()));
     });
     rt.frame(0.0);
     assert_eq!(
         *rt.state.model.outlook(),
-        Outlook::Remote("studio".to_owned())
+        Origin::Remote("studio".to_owned())
     );
 
     rt.update(|w, tx| w.open_settings(tx));
@@ -3741,14 +3741,14 @@ fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuse
     rt.update(move |w, tx| w.focus_setting_row(roots_idx, true, tx));
     rt.frame(0.0);
 
-    // Clicking Browse… opens Directory Browser stacked above Settings targeting Outlook::Local at local_root.
+    // Clicking Browse… opens Directory Browser stacked above Settings targeting Origin::Local at local_root.
     press(&mut rt, &row_list_browse_key(roots_key));
     assert!(
         rt.state.settings.is_open(),
         "Settings stays open underneath"
     );
     assert!(rt.state.model.directory_browser().opened_from_list_editor());
-    assert_eq!(*rt.state.model.directory_browser().server(), Outlook::Local);
+    assert_eq!(*rt.state.model.directory_browser().server(), Origin::Local);
     assert_eq!(
         text_of(&rt, "directory-browser-title"),
         shaman_protocol::settings::WORKSPACE_ROOTS_LIST.label()
@@ -3769,7 +3769,7 @@ fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuse
             _ => None,
         })
         .expect("expected ListDirectory ask");
-    assert_eq!(list_outlook, Outlook::Local);
+    assert_eq!(list_outlook, Origin::Local);
     assert_eq!(
         list_path, local_root,
         "FromListEditor must start where the local Landing would start a Session"
@@ -4958,7 +4958,7 @@ fn agent_selection_derivation_errand_renders_segments_strip_fallback_and_picker_
     rt.update(|w, _| {
         w.model
             .model_picker_mut()
-            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+            .adopt_catalog(Origin::Local, agent_selection_test_catalog());
     });
     rt.update(|w, tx| w.open_settings(tx));
     rt.frame(0.0);
@@ -5149,7 +5149,7 @@ fn agent_selection_arrows_space_and_change_button_tab_gating() {
     rt.update(|w, _| {
         w.model
             .model_picker_mut()
-            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+            .adopt_catalog(Origin::Local, agent_selection_test_catalog());
     });
     let key = shaman_protocol::settings::keys::DERIVATION_ERRAND;
     let pinned_sel = AgentSelection {
@@ -5288,7 +5288,7 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
     };
 
     let (mut rt, mut replies) = attached_window(Platform::Mac);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let remote_catalog = ModelCatalog {
         providers: vec![ProviderModelCatalog {
             provider: ProviderId::new("claude"),
@@ -5312,7 +5312,7 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
     rt.update(|w, _| {
         w.model
             .model_picker_mut()
-            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+            .adopt_catalog(Origin::Local, agent_selection_test_catalog());
         fixtures::turned(w, remote.clone());
         w.model
             .model_picker_mut()
@@ -5353,7 +5353,7 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
             _ => None,
         })
         .expect("expected ListModels ask");
-    assert_eq!(list_outlook, Outlook::Local);
+    assert_eq!(list_outlook, Origin::Local);
 
     // Choose Local `Haiku 4.5` and click `Use` -> commits pin, restores focus, Remote Outlook untouched.
     press(&mut rt, "model-picker-model-claude-claude-haiku-4-5");
@@ -5375,7 +5375,7 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
     );
     assert!(
         text_of(&rt, &row_agent_strip_key(key)).contains("Haiku 4.5"),
-        "pinned-model strip must resolve against Outlook::Local while active Outlook is Remote"
+        "pinned-model strip must resolve against Origin::Local while active Outlook is Remote"
     );
     assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
 }
@@ -5433,7 +5433,7 @@ fn synthetic_novel_agent_selection_descriptor_renders_and_edits_with_zero_specia
     rt.update(|w, tx| {
         w.model
             .model_picker_mut()
-            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+            .adopt_catalog(Origin::Local, agent_selection_test_catalog());
         w.settings.set_schema(SYNTHETIC_AGENT_SELECTION_SCHEMA);
         w.open_settings(tx);
     });
@@ -5830,7 +5830,7 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
     rt.update(|w, _| {
         w.model
             .model_picker_mut()
-            .adopt_catalog(Outlook::Local, agent_selection_test_catalog());
+            .adopt_catalog(Origin::Local, agent_selection_test_catalog());
     });
     land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
     rt.update(|w, tx| {

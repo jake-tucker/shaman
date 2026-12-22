@@ -16,7 +16,7 @@ use shaman_protocol::{
     IssueLinkedSessionsEntry, IssueListError, IssueListState, IssueListing, IssueReactionGroup,
     IssueReactionKind, IssueReactions, IssueSavedView, IssueSavedViews, IssueScopeEntry,
     IssueScopeRef, IssueScopes, IssueState, IssueStateCategory, IssueStateOption, IssueSummary,
-    IssueTemplate, IssueTemplates, IssueTrackerKind, IssueUser, IssueViewerPermissions, Outlook,
+    IssueTemplate, IssueTemplates, IssueTrackerKind, IssueUser, IssueViewerPermissions, Origin,
     PullRequestChecksState, PullRequestMergeability, PullRequestReviewDecision,
     PullRequestSnapshot, PullRequestState, PullRequestStatus, PullRequestStatuses, SessionId,
     SessionIssueLink, SessionIssueLinks, SessionSummary, SessionTimestamp, Workspace,
@@ -41,11 +41,11 @@ type Tracked = Vec<(&'static str, bool)>;
 pub(crate) struct World {
     pub(crate) now: u64,
     /// The Workspaces of each Server, with the repositories each tracks issues in and whether each takes any.
-    pub(crate) workspaces: BTreeMap<Outlook, Vec<(Workspace, Tracked)>>,
+    pub(crate) workspaces: BTreeMap<Origin, Vec<(Workspace, Tracked)>>,
     /// The issues each Server reaches, whole.
-    pub(crate) issues: BTreeMap<Outlook, Vec<IssueDetail>>,
+    pub(crate) issues: BTreeMap<Origin, Vec<IssueDetail>>,
     /// What each Server could not list.
-    pub(crate) errors: BTreeMap<Outlook, Vec<IssueListError>>,
+    pub(crate) errors: BTreeMap<Origin, Vec<IssueListError>>,
     /// Whether more stands past what is listed.
     pub(crate) more: bool,
     pub(crate) views: Vec<IssueSavedView>,
@@ -198,8 +198,8 @@ pub(crate) fn workspace(name: &str) -> Workspace {
     Workspace::directory(super::workspace().with_file_name(name))
 }
 
-pub(crate) fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
+pub(crate) fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
 }
 
 /// What the first issue says.
@@ -311,7 +311,7 @@ impl World {
             now,
             workspaces: BTreeMap::from([
                 (
-                    Outlook::Local,
+                    Origin::Local,
                     vec![
                         (
                             workspace("widgets"),
@@ -327,7 +327,7 @@ impl World {
             ]),
             issues: BTreeMap::from([
                 (
-                    Outlook::Local,
+                    Origin::Local,
                     vec![
                         whole,
                         detail(planned, "A move empties the composer."),
@@ -360,7 +360,7 @@ impl World {
     }
 
     /// The whole issue `request` names as `origin` reaches it.
-    pub(crate) fn issue(&mut self, origin: &Outlook, key: &str) -> Option<&mut IssueDetail> {
+    pub(crate) fn issue(&mut self, origin: &Origin, key: &str) -> Option<&mut IssueDetail> {
         self.issues
             .get_mut(origin)?
             .iter_mut()
@@ -370,7 +370,7 @@ impl World {
     /// What `origin`'s Server answers `request`.
     pub(crate) fn answer(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         request: &IssuesRequest,
     ) -> Result<IssuesResponse, IssueFailure> {
         let missing = || IssueFailure::new(Some(IssueErrorKind::NotFound), "no such issue");
@@ -408,7 +408,7 @@ impl World {
             IssuesRequest::Speaks => {
                 IssuesResponse::Speaks(Some(shaman_protocol::ISSUE_MENTIONS_AND_SORT_SINCE))
             }
-            IssuesRequest::Sessions => IssuesResponse::Sessions(if *origin == Outlook::Local {
+            IssuesRequest::Sessions => IssuesResponse::Sessions(if *origin == Origin::Local {
                 self.sessions.clone()
             } else {
                 Vec::new()
@@ -448,7 +448,7 @@ impl World {
                         .cloned()
                         .collect(),
                     next_cursors: if self.more
-                        && *origin == Outlook::Local
+                        && *origin == Origin::Local
                         && asked.cursors.is_empty()
                     {
                         BTreeMap::from([("github.com".to_owned(), "next".to_owned())])
@@ -473,7 +473,7 @@ impl World {
                 cursor: None,
             }),
             IssuesRequest::LinkedSessions(asked) => {
-                let linked = *origin == Outlook::Local;
+                let linked = *origin == Origin::Local;
                 IssuesResponse::LinkedSessions(IssueLinkedSessions {
                     entries: asked
                         .issues

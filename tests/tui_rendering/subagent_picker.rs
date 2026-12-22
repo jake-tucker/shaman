@@ -603,7 +603,7 @@ fn arrows_choose_and_enter_opens_the_chosen_subagent() {
     assert_eq!(
         press_key(&mut application, KeyCode::Enter),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             spawned[1].child_id,
         )),
         "Enter opens the session of the subagent the arrows chose"
@@ -659,7 +659,7 @@ fn rows_answer_the_pointer_as_readily_as_the_keys() {
     assert_eq!(
         press_text(&mut application, 80, 22, "└ ⠋ Plan: Design the picker"),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             spawned[1].child_id,
         )),
         "pressing a picker row opens the subagent it names"
@@ -753,7 +753,7 @@ fn a_subagent_session_browses_its_own_working_subagents() {
     assert_eq!(
         press_key(&mut application, KeyCode::Enter),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             grandchild_id,
         )),
         "Enter steps into the grandchild's session"
@@ -798,7 +798,7 @@ fn x_stops_the_chosen_subagent_at_once_where_the_provider_allows() {
         press_key(&mut application, KeyCode::Char('x')),
         ApplicationTransition::InterruptSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 spawned[0].child_id,
             )
         },
@@ -851,7 +851,7 @@ fn x_stops_nothing_on_a_remote_whose_sessions_are_only_read() {
         press_key(&mut application, KeyCode::Char('x')),
         ApplicationTransition::InterruptSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Remote("studio".to_owned()),
+                shaman::protocol::Origin::Remote("studio".to_owned()),
                 spawned[0].child_id,
             )
         }
@@ -935,7 +935,7 @@ fn x_stops_a_brokered_subagent_whatever_its_parents_provider_offers() {
         press_key(&mut application, KeyCode::Char('x')),
         ApplicationTransition::InterruptSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 spawned[1].child_id,
             )
         },
@@ -977,7 +977,7 @@ fn escape_interrupts_the_session_when_only_subagents_keep_it_working() {
         press_key(&mut application, KeyCode::Esc),
         ApplicationTransition::InterruptSession {
             session: shaman::protocol::SessionReference::new(
-                shaman::protocol::Outlook::Local,
+                shaman::protocol::Origin::Local,
                 session_id,
             ),
         },
@@ -1010,7 +1010,7 @@ fn the_pointer_chooses_a_row_for_enter_as_the_arrows_do() {
     assert_eq!(
         press_key(&mut application, KeyCode::Enter),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             spawned[1].child_id,
         ))
     );

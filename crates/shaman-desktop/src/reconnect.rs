@@ -175,7 +175,7 @@ mod tests {
     use rune::{Key, KeyEvent, Mods, Runtime};
     use shaman_client_model::events::{ManagedEvent, RecoveryStatus, SessionEvent};
     use shaman_client_runtime::{RuntimeEvent, RuntimeRequest, RuntimeTimings};
-    use shaman_protocol::{AppearanceMode, Outlook, SessionId, SessionReference, SessionRevision};
+    use shaman_protocol::{AppearanceMode, Origin, SessionId, SessionReference, SessionRevision};
 
     use super::*;
     use crate::diff_sheet::{DIFF_SHEET_CLOSE_KEY, DIFF_SHEET_KEY, DIFF_SHEET_LAYOUT_KEY};
@@ -250,8 +250,8 @@ mod tests {
             last_reply
                 .wants
                 .as_ref()
-                .is_some_and(|w| w.awaiting_grace.contains(&Outlook::Local)),
-            "window asks the runtime to arm the 1-second grace for Outlook::Local"
+                .is_some_and(|w| w.awaiting_grace.contains(&Origin::Local)),
+            "window asks the runtime to arm the 1-second grace for Origin::Local"
         );
 
         // Reattaching before the grace elapses never flashes the overlay.
@@ -261,7 +261,7 @@ mod tests {
         // Losing the Server and letting the grace elapse puts the overlay over a scrim.
         land(&mut rt, server(recovering(1)));
         assert!(find(&rt, "reconnect-overlay").is_none());
-        hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
         assert!(find(&rt, "reconnect-scrim").is_some());
         let overlay = element(&rt, "reconnect-overlay");
         assert_eq!(overlay.role, "alertdialog");
@@ -292,7 +292,7 @@ mod tests {
         let _replies = running(&mut rt);
 
         land(&mut rt, server(recovering(1)));
-        hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
         assert!(find(&rt, "reconnect-error").is_none());
 
         // An attempt fails outright: the overlay grows to the sentence, "Show log" and "Quit".
@@ -339,7 +339,7 @@ mod tests {
         let _replies = running_as(&mut rt, first_instance);
 
         let session = fixtures::session();
-        let reference = SessionReference::new(Outlook::Local, session.id);
+        let reference = SessionReference::new(Origin::Local, session.id);
         let mut snapshot = fixtures::snapshot(&session, "Stay in session");
         fixtures::conversation(&mut snapshot, 1);
         rt.update({
@@ -359,7 +359,7 @@ mod tests {
 
         // Lose the Server past grace, then reattach to an unasked new instance.
         land(&mut rt, server(recovering(1)));
-        hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
         assert!(find(&rt, "reconnect-overlay").is_some());
 
         let second_instance = uuid::Uuid::new_v4();
@@ -400,7 +400,7 @@ mod tests {
         let mut replies = running_as(&mut rt, uuid::Uuid::new_v4());
 
         let session = fixtures::session();
-        let reference = SessionReference::new(Outlook::Local, session.id);
+        let reference = SessionReference::new(Origin::Local, session.id);
         let mut snapshot = fixtures::snapshot(&session, "Sheet under reconnect");
         let (_, [_, _, edit]) = fixtures::worked(&mut snapshot);
         rt.update(move |window, _| {
@@ -414,7 +414,7 @@ mod tests {
 
         // Lose the local Server while the Diff Sheet is open and still loading its diff.
         land(&mut rt, server(recovering(1)));
-        hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
         assert!(find(&rt, "reconnect-overlay").is_some());
         assert!(
             find(&rt, DIFF_SHEET_KEY).is_some(),
@@ -501,7 +501,7 @@ mod tests {
             rt.update(move |window, _| window.platform = platform);
 
             let first = fixtures::session();
-            let first_ref = SessionReference::new(Outlook::Local, first.id);
+            let first_ref = SessionReference::new(Origin::Local, first.id);
             let snapshot = fixtures::snapshot(&first, "First session");
             rt.update({
                 let first = first.clone();
@@ -517,7 +517,7 @@ mod tests {
 
             // Put up the reconnect overlay with no sheet and no picker open.
             land(&mut rt, server(recovering(1)));
-            hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+            hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
             let _ = asked(&mut replies);
 
             // Chords (New session, Open intervention, Open workspace picker) do nothing under the overlay.
@@ -551,7 +551,7 @@ mod tests {
         assert!(!element(&rt, "workspace-picker-search").inert);
 
         land(&mut rt, server(recovering(1)));
-        hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
 
         assert!(find(&rt, "reconnect-overlay").is_some());
         assert!(find(&rt, "workspace-picker-search").is_some());
@@ -575,8 +575,8 @@ mod tests {
 
             let first = fixtures::session();
             let second = fixtures::session();
-            let first_ref = SessionReference::new(Outlook::Local, first.id);
-            let second_ref = SessionReference::new(Outlook::Local, second.id);
+            let first_ref = SessionReference::new(Origin::Local, first.id);
+            let second_ref = SessionReference::new(Origin::Local, second.id);
             let mut snapshot = fixtures::snapshot(&first, "First session");
             let (_, [_, _, edit]) = fixtures::worked(&mut snapshot);
             rt.update({
@@ -599,7 +599,7 @@ mod tests {
 
             // Put up the reconnect overlay.
             land(&mut rt, server(recovering(1)));
-            hand(&mut rt, RuntimeEvent::GraceElapsed(Outlook::Local));
+            hand(&mut rt, RuntimeEvent::GraceElapsed(Origin::Local));
             let _ = asked(&mut replies);
 
             // Clicking a Notification brings the window forward and does nothing else.
@@ -663,7 +663,7 @@ mod tests {
         let Opened {
             mut rt, recorded, ..
         } = Opening::new().open();
-        let target = SessionReference::new(Outlook::Local, SessionId::new());
+        let target = SessionReference::new(Origin::Local, SessionId::new());
         rt.update(move |window, _| window.notification_clicked(target));
         rt.frame(0.0);
         assert_eq!(*recorded.brought_forward.borrow(), 1);

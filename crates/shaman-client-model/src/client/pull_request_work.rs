@@ -3,7 +3,7 @@
 //! Worktree it is of, and what a header and a listed Session's row say of it.
 
 use shaman_protocol::{
-    CheckoutAssociation, ComposerReference, GitStackedAction, Outlook, PullRequestLinkSource,
+    CheckoutAssociation, ComposerReference, GitStackedAction, Origin, PullRequestLinkSource,
     PullRequestWatchUntil, ReferenceSearchRequest, SessionPullRequestLink, SessionReference,
     SessionSummary, SessionTimestamp, WorkspaceId,
     settings::{SCHEMA, keys},
@@ -104,7 +104,7 @@ impl ClientModel {
         &mut self.pull_request_work
     }
 
-    fn reference_workspace(&self) -> Option<(&Outlook, &WorkspaceId)> {
+    fn reference_workspace(&self) -> Option<(&Origin, &WorkspaceId)> {
         if let Some(snapshot) = self.open.snapshot() {
             return Some((
                 &self.open.reference()?.origin,
@@ -170,7 +170,7 @@ impl ClientModel {
     /// Keep comment, review and file links at their exact destinations.
     pub fn reference_reader(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         target: &ComposerReference,
     ) -> Option<crate::issues::IssueAt> {
         if !self
@@ -188,7 +188,7 @@ impl ClientModel {
     }
 
     fn workplace_of(
-        origin: &Outlook,
+        origin: &Origin,
         checkout: &CheckoutAssociation,
         session: Option<shaman_protocol::SessionId>,
     ) -> Workplace {
@@ -257,7 +257,7 @@ impl ClientModel {
             .filter(|links| links.session == sheet.session)
     }
 
-    fn is_sidekicks(&self, origin: &Outlook, workspace: &std::path::Path) -> bool {
+    fn is_sidekicks(&self, origin: &Origin, workspace: &std::path::Path) -> bool {
         self.checkouts_and_paths()
             .paths_for(origin)
             .is_some_and(|paths| paths.is_sidekick_workspace(workspace))
@@ -420,7 +420,7 @@ impl ClientModel {
     /// Takes what an event of `origin`'s says of the branches and Worktrees
     /// the work is of: one whose Checkout State moved, or where a Session has
     /// just stopped working, is read again.
-    pub(crate) fn take_work_news(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    pub(crate) fn take_work_news(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {
             ManagedEvent::BranchPullRequestChanged(status) => {
                 self.pull_request_work
@@ -667,7 +667,7 @@ impl ClientModel {
 
     /// What the row of the Session `summary` is of, listed by `origin`, says
     /// of its work, where it says anything.
-    pub fn row_badge(&self, origin: &Outlook, summary: &SessionSummary) -> Option<RowBadge> {
+    pub fn row_badge(&self, origin: &Origin, summary: &SessionSummary) -> Option<RowBadge> {
         if let Some(primary) = primary_pull_request(&summary.linked_pull_requests) {
             let snapshot = primary.snapshot.as_ref();
             let look = PullRequestLook::of(snapshot);

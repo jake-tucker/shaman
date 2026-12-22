@@ -125,10 +125,10 @@ impl SubagentPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Outlook, SessionId};
+    use crate::protocol::{Origin, SessionId};
 
     fn entry() -> SessionReference {
-        SessionReference::new(Outlook::Local, SessionId::new())
+        SessionReference::new(Origin::Local, SessionId::new())
     }
 
     #[test]

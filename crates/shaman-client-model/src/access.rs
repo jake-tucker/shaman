@@ -10,7 +10,7 @@ use shaman_text::shown_text::short_fingerprint;
 pub enum AccessTarget<'a> {
     Machines,
     Inbound,
-    Session(&'a shaman_protocol::Outlook),
+    Session(&'a shaman_protocol::Origin),
 }
 
 pub const DISCARD_QUESTION: &str = "Discard unsaved remote access changes?";

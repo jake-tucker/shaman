@@ -43,7 +43,7 @@ use super::{
     text_binding::TextBindings,
 };
 use crate::{
-    protocol::{AttachmentDescriptor, AttachmentId, AttachmentKind, Outlook, SessionReference},
+    protocol::{AttachmentDescriptor, AttachmentId, AttachmentKind, Origin, SessionReference},
     terminal::{CellSize, GraphicsProtocol},
     theme::Theme,
 };
@@ -323,13 +323,13 @@ pub use shaman_client_model::attachments::ThumbnailRequest;
 /// another Session, or the Landing of one Outlook.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PreviewScope {
-    Landing(Outlook),
+    Landing(Origin),
     Session(SessionReference),
 }
 
 impl Default for PreviewScope {
     fn default() -> Self {
-        Self::Landing(Outlook::Local)
+        Self::Landing(Origin::Local)
     }
 }
 
@@ -1080,7 +1080,7 @@ mod tests {
         let id = strip.shown().next().cloned().expect("a slot");
         // The cache is dropped and filled again before the first reply lands.
         previews.hold_for(
-            PreviewScope::Landing(Outlook::Remote("studio".to_owned())),
+            PreviewScope::Landing(Origin::Remote("studio".to_owned())),
             STRIPS,
         );
         previews.hold_for(PreviewScope::default(), STRIPS);
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(asked_again.len(), 1);
         assert!(previews.awaits(asked_again[0]));
         previews.hold_for(
-            PreviewScope::Landing(Outlook::Remote("studio".to_owned())),
+            PreviewScope::Landing(Origin::Remote("studio".to_owned())),
             STRIPS,
         );
         assert!(
@@ -1132,7 +1132,7 @@ mod tests {
         let session_id = crate::protocol::SessionId::new();
         let mut previews = AttachmentPreviews::default();
         previews.hold_for(
-            PreviewScope::Session(SessionReference::new(Outlook::Local, session_id)),
+            PreviewScope::Session(SessionReference::new(Origin::Local, session_id)),
             STRIPS,
         );
         let strip = two_attachments(&previews);
@@ -1143,7 +1143,7 @@ mod tests {
 
         previews.hold_for(
             PreviewScope::Session(SessionReference::new(
-                Outlook::Remote("studio".to_owned()),
+                Origin::Remote("studio".to_owned()),
                 session_id,
             )),
             STRIPS,

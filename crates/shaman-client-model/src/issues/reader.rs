@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use shaman_protocol::{
     IssueComment, IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind,
-    IssueEvent, IssueEventKind, IssueLinkedPullRequest, IssueReactionKind, IssueSummary, Outlook,
+    IssueEvent, IssueEventKind, IssueLinkedPullRequest, IssueReactionKind, IssueSummary, Origin,
     PullRequestRef, SessionReference, SessionTimestamp, UpdateIssueRequest,
 };
 
@@ -40,7 +40,7 @@ pub(super) struct HeldIssue {
     older: Option<u64>,
     older_failure: Option<IssueFailure>,
     /// The Sessions linking it, by the Server each lives on.
-    pub(super) linked: BTreeMap<Outlook, LinkedSessions>,
+    pub(super) linked: BTreeMap<Origin, LinkedSessions>,
 }
 
 impl Default for HeldIssue {

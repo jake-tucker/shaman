@@ -8,7 +8,7 @@ use crossterm::event::KeyCode;
 use shaman::{
     protocol::{
         AgentSelection, ContextBreakdown, ContextFill, ContextItem, ContextPart, ContextSource,
-        ModelId, Outlook, PromptId, ProviderId, SessionId, SessionReference,
+        ModelId, Origin, PromptId, ProviderId, SessionId, SessionReference,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, ContextBreakdownRefusal,
@@ -43,7 +43,7 @@ fn ask(application: &mut Application, session_id: SessionId) -> Uuid {
             session,
             request_id,
         } => {
-            assert_eq!(session, SessionReference::new(Outlook::Local, session_id));
+            assert_eq!(session, SessionReference::new(Origin::Local, session_id));
             request_id
         }
         other => panic!("`/context` asks the open session's provider, not {other:?}"),

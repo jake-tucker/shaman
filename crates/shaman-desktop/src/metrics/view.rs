@@ -299,7 +299,7 @@ fn status_banner(window: &Window, kit: &Kit) -> Option<El> {
     None
 }
 
-fn spending_lens(window: &Window, outlook: &shaman_protocol::Outlook, styles: &Styles) -> El {
+fn spending_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &Styles) -> El {
     let kit = &styles.kit;
     let state = &window.metrics;
 
@@ -645,7 +645,7 @@ fn spending_report_view(
     stack
 }
 
-fn cadence_lens(window: &Window, outlook: &shaman_protocol::Outlook, styles: &Styles) -> El {
+fn cadence_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &Styles) -> El {
     let kit = &styles.kit;
     let c = &kit.c;
     let state = &window.metrics;
@@ -921,7 +921,7 @@ fn workspaces_card(rows: &[WorkspaceRow], range: MetricsRange, styles: &Styles) 
     card
 }
 
-fn reliability_lens(window: &Window, outlook: &shaman_protocol::Outlook, styles: &Styles) -> El {
+fn reliability_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &Styles) -> El {
     let kit = &styles.kit;
     match window.metrics.insights_content(outlook) {
         InsightsContent::Reading => loading_card("Reading insights…", kit),

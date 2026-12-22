@@ -21,7 +21,7 @@ use shaman_client_model::listing::ListedSession;
 use shaman_client_model::sidebar::shelves::{SettledShelf, Settlement, title_carries};
 use shaman_client_model::sidebar::{SidebarListingScope, words};
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::{Outlook, SessionListItem, SessionReference, SessionTimestamp};
+use shaman_protocol::{Origin, SessionListItem, SessionReference, SessionTimestamp};
 
 use crate::run::Ask;
 use crate::whole_window::ServerStanding;
@@ -137,7 +137,7 @@ pub(crate) struct RowMenu {
 /// The menu a secondary press opened on an `[unreachable]` Remote row.
 #[derive(Clone, Debug)]
 pub(crate) struct UnreachableRowMenu {
-    pub(crate) origin: Outlook,
+    pub(crate) origin: Origin,
     pub(crate) at: (f32, f32),
 }
 
@@ -193,7 +193,7 @@ pub(crate) fn remote_icon(window: &Window, remote: &str) -> char {
 }
 
 /// Whether `origin` is a paired Remote that has stopped answering as the Sidebar draws it.
-pub(crate) fn is_origin_unreachable(window: &Window, origin: &Outlook) -> bool {
+pub(crate) fn is_origin_unreachable(window: &Window, origin: &Origin) -> bool {
     origin.remote_name().is_some()
         && (window.model.sidebar().is_recovering(origin)
             || window.model.connection().is_unreachable(origin))
@@ -219,10 +219,10 @@ pub(crate) enum Entry<'a> {
     Active(&'a ListedSession),
     /// A slim `[unreachable]` row at the foot of the active list for a Remote that stopped answering, offering
     /// "Try again".
-    Unreachable(Outlook),
+    Unreachable(Origin),
     /// A slim row in place of the Sessions of a Remote that does not let this side read them, offering nothing: only its
     /// owner can.
-    Withheld(Outlook),
+    Withheld(Origin),
     /// The heading closing the active rows and opening the settled shelf, which stands only where something is settled.
     Heading(usize),
     /// A Session set aside, drawn slim.
@@ -233,7 +233,7 @@ pub(crate) enum Entry<'a> {
 
 /// The one slim row that stands for `origin` at the foot of the active list, where it does not answer or does not let
 /// its Sessions be read.
-fn standing_for<'a>(window: &Window, origin: &Outlook) -> Option<Entry<'a>> {
+fn standing_for<'a>(window: &Window, origin: &Origin) -> Option<Entry<'a>> {
     if is_origin_unreachable(window, origin) {
         Some(Entry::Unreachable(origin.clone()))
     } else if !window.model.access_on(origin).reads() {
@@ -586,7 +586,7 @@ impl Window {
 
     /// Retries an Unreachable Remote's catalog stream and listing immediately, as "Try again" on its `[unreachable]`
     /// row or the composer line (or `⌘R` / `Ctrl+R`) asks.
-    pub(crate) fn retry_unreachable_origin(&mut self, outlook: Outlook) {
+    pub(crate) fn retry_unreachable_origin(&mut self, outlook: Origin) {
         self.sidebar.unreachable_menu = None;
         self.model.begin_retry_origin(&outlook);
         let request = self.model.sidebar_mut().retry_origin(outlook);
@@ -596,7 +596,7 @@ impl Window {
     }
 
     /// Opens the context menu on an `[unreachable]` Remote row.
-    pub(crate) fn open_unreachable_row_menu(&mut self, origin: Outlook, press: PointerPress) {
+    pub(crate) fn open_unreachable_row_menu(&mut self, origin: Origin, press: PointerPress) {
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = Some(UnreachableRowMenu {
             origin,

@@ -3,7 +3,7 @@
 //! reads out.
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, ModelId, Outlook, ProviderId, SessionReference,
+    AgentSelection, AgentSelectionOperationId, ModelId, Origin, ProviderId, SessionReference,
     SessionRevision,
 };
 
@@ -184,11 +184,11 @@ fn each_outlook_keeps_its_own_landing_selection() {
 
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Outlook::Remote("studio".to_owned())),
+        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
     );
     assert_eq!(model.landing_agent_selection(), None);
 
-    act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
     assert_eq!(model.landing_agent_selection(), Some(&selection("local")));
 }
 
@@ -199,7 +199,7 @@ fn turning_the_outlook_lets_go_of_what_was_asked_of_the_session_left() {
 
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Outlook::Remote("studio".to_owned())),
+        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
     );
 
     assert!(!model.selection_update_pending());

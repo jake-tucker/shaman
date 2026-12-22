@@ -1,8 +1,8 @@
 use shaman_protocol::{
     AcpPermissions, Activity, ActivityId, AgentSelection, Approval, ApprovalId, ApprovalOutcome,
     ApprovalPosture, ApprovalPostureApplication, ApprovalSubject, ClaudePermissionMode,
-    CodexApprovalPolicy, CodexSandboxMode, CopilotPermissions, ModelId, NotificationEvents,
-    Outlook, PathStyle, PeerCapability, PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling,
+    CodexApprovalPolicy, CodexSandboxMode, CopilotPermissions, ModelId, NotificationEvents, Origin,
+    PathStyle, PeerCapability, PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling,
     PromptDelivery, ProviderId, Remote, SessionApprovalPosture, SessionCatalogRevision,
     SessionCatalogSnapshot, SessionErrorCode, SessionId, SessionListItem, SessionReference,
     SessionSnapshot, SessionStandingInputs, SessionSummary, SessionTimestamp, TurnStatus,
@@ -895,7 +895,7 @@ fn a_session_a_remote_refuses_to_begin_offers_no_retry_and_gives_its_prompt_back
 fn this_machines_own_sessions_are_limited_by_nothing() {
     let mut model = crate::fixtures::open_on(&waiting_on_an_approval());
     grants(&mut model, PeerGrant::new([], PostureCeiling::Ask));
-    assert_eq!(model.outlook(), &Outlook::Local);
+    assert_eq!(model.outlook(), &Origin::Local);
     assert!(!model.interventions_are_read_only());
     assert_eq!(model.pending_intervention_count(), 1);
     assert_eq!(unavailable(&model, SemanticCommandId::SessionNew), None);
@@ -908,7 +908,7 @@ fn this_machines_own_sessions_are_limited_by_nothing() {
 fn a_session_that_may_only_be_read_is_neither_settled_stopped_moved_nor_deleted() {
     let mut model = toward_studio(PeerGrantPreset::Observe.grant());
     let there = SessionReference::new(studio(), SessionId::new());
-    let here = SessionReference::new(Outlook::Local, SessionId::new());
+    let here = SessionReference::new(Origin::Local, SessionId::new());
     for refused in [
         ReaderAct::Settle {
             session: there.clone(),
@@ -956,7 +956,7 @@ fn what_a_remote_allows_goes_with_it_as_it_is_renamed() {
         ..granting(PeerGrant::new([], PostureCeiling::Ask))
     };
     own_lifecycle(&mut model, ManagedEvent::Remotes(vec![renamed]));
-    let atelier = Outlook::Remote("atelier".to_owned());
+    let atelier = Origin::Remote("atelier".to_owned());
     assert_eq!(model.outlook(), &atelier);
     assert_eq!(
         model.access_in_view().why_unreadable().as_deref(),

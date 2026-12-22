@@ -24,7 +24,7 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         Activity, ActivityId, Answer, Author, EffectiveSettings, Message, MessageId, MessageRole,
-        MessageStatus, Outlook, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
+        MessageStatus, Origin, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
         Question, QuestionAnswer, QuestionChoice, Questionnaire, QuestionnaireId,
         QuestionnaireOutcome, ResolvedWorkspace, SessionDeleted, SessionId, SessionReference,
         SessionSnapshot, SessionStatus, SessionTimestamp, SettingsSnapshot, SidebarVisibility,
@@ -152,7 +152,7 @@ fn the_sidekick_command_is_semantic_and_typed_as_a_slash_with_no_arguments() {
     else {
         panic!("/sidekick asks the outlook's server for its sidekick workspace: {transition:?}");
     };
-    assert_eq!(outlook, Outlook::Local);
+    assert_eq!(outlook, Origin::Local);
     assert_eq!(
         landing_location(&application),
         label(&["Projects", "shaman"]),
@@ -210,7 +210,7 @@ fn turned_toward_a_remote_the_sidekick_command_asks_that_remote() {
         matches!(
             &transition,
             ApplicationTransition::ResolveSidekickWorkspace { outlook, .. }
-                if outlook == &Outlook::Remote("studio".to_owned())
+                if outlook == &Origin::Remote("studio".to_owned())
         ),
         "a remote's own sidekick is reached the way everything else on it is: {transition:?}"
     );
@@ -284,7 +284,7 @@ fn an_answer_to_a_superseded_sidekick_command_is_ignored() {
 fn answer_late(
     application: &mut Application,
     home: &Home,
-    outlook: Outlook,
+    outlook: Origin,
     request_id: u64,
 ) -> ApplicationTransition {
     application
@@ -514,10 +514,9 @@ fn pressing_the_sidekicks_name_opens_the_sidekicks_session() {
     );
     assert_eq!(
         press_text(&mut application, 80, 22, "Sent by sidekick"),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
-            sidekick,
-        )),
+        ApplicationTransition::ViewAndAttachSession(
+            SessionReference::new(Origin::Local, sidekick,)
+        ),
         "the sidekick's name leads into its session"
     );
 }
@@ -634,10 +633,9 @@ fn a_prompt_a_sidekick_sent_is_drawn_apart_while_the_providers_startup_is_held()
     );
     assert_eq!(
         press_text(&mut application, 80, 22, "Sent by sidekick"),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
-            sidekick,
-        )),
+        ApplicationTransition::ViewAndAttachSession(
+            SessionReference::new(Origin::Local, sidekick,)
+        ),
         "its heading already leads into the sidekick's session"
     );
 }
@@ -664,10 +662,9 @@ fn a_queued_prompt_a_sidekick_sent_names_the_sidekick_among_the_pending() {
     );
     assert_eq!(
         press_text(&mut application, 100, 24, "Sidekick · Tidy the listing"),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
-            sidekick,
-        )),
+        ApplicationTransition::ViewAndAttachSession(
+            SessionReference::new(Origin::Local, sidekick,)
+        ),
         "the name leads into the sidekick's session"
     );
 }
@@ -738,7 +735,7 @@ fn a_sidekicks_session_that_cannot_be_opened_leaves_the_reader_where_they_were_s
         )))
         .expect("attach the session a sidekick prompted");
 
-    let reference = SessionReference::new(Outlook::Local, sidekick);
+    let reference = SessionReference::new(Origin::Local, sidekick);
     assert_eq!(
         press_text(&mut application, 80, 22, "Sent by sidekick"),
         ApplicationTransition::ViewAndAttachSession(reference.clone()),
@@ -794,10 +791,9 @@ fn a_sidekick_title_too_long_for_its_row_is_cut_short_and_still_leads_in() {
     );
     assert_eq!(
         press_text(&mut application, 80, 22, "Sent by sidekick"),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
-            sidekick,
-        )),
+        ApplicationTransition::ViewAndAttachSession(
+            SessionReference::new(Origin::Local, sidekick,)
+        ),
     );
 }
 
@@ -985,10 +981,9 @@ fn pressing_the_sidekick_that_answered_opens_its_session_and_the_questionnaire_s
 
     assert_eq!(
         press_text(&mut application, 80, 24, "Answered by sidekick"),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
-            sidekick,
-        )),
+        ApplicationTransition::ViewAndAttachSession(
+            SessionReference::new(Origin::Local, sidekick,)
+        ),
         "the Sidekick's name leads into its Session"
     );
     let mut application = attached(
@@ -1007,10 +1002,9 @@ fn pressing_the_sidekick_that_answered_opens_its_session_and_the_questionnaire_s
     );
     assert_eq!(
         press_text(&mut application, 80, 24, "Answered by sidekick"),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Outlook::Local,
-            sidekick,
-        )),
+        ApplicationTransition::ViewAndAttachSession(
+            SessionReference::new(Origin::Local, sidekick,)
+        ),
         "opened, the Sidekick's name still leads into its Session"
     );
 }

@@ -6,7 +6,7 @@ use shaman_client_model::events::ManagedEvent;
 use shaman_client_model::sidebar::words;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    MAX_TITLE_CHARS, Outlook, SessionErrorCode, SessionReference, SessionTimestamp,
+    MAX_TITLE_CHARS, Origin, SessionErrorCode, SessionReference, SessionTimestamp,
     SessionWorkingChanged,
 };
 
@@ -523,7 +523,7 @@ fn workspace_picker_secondary_press_offers_choose_icon_and_edit_description() {
         asks.iter().any(|ask| matches!(
             ask,
             Ask::Runtime(RuntimeRequest::SetWorkspaceIcon {
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 workspace_id: id,
                 icon,
             }) if id == &workspace_id && icon == "md-flask"
@@ -773,7 +773,7 @@ fn rename_untitled_session_prefills_empty_field_while_delete_falls_back_to_sessi
 
     // Open an untitled idle Session (empty title on snapshot).
     let open_sess = crate::fixtures::session();
-    let open_ref = SessionReference::new(Outlook::Local, open_sess.id);
+    let open_ref = SessionReference::new(Origin::Local, open_sess.id);
     rt.update(move |w, _| {
         let mut snap = crate::fixtures::snapshot(&open_sess, "");
         snap.session.status = shaman_protocol::SessionStatus::Idle;

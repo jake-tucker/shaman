@@ -23,7 +23,7 @@ use ratatui::layout::{Position, Rect};
 use uuid::Uuid;
 
 use crate::protocol::{
-    Outlook, SessionId, SessionReference, SessionTimestamp, UsageMetricsBreakdown,
+    Origin, SessionId, SessionReference, SessionTimestamp, UsageMetricsBreakdown,
     UsageMetricsInterval, UsageMetricsKey, UsageMetricsModelView, UsageMetricsQuery,
     UsageMetricsReport,
 };
@@ -169,10 +169,10 @@ pub(super) struct MetricsView {
     /// with the Model breakdown.
     model_view: UsageMetricsModelView,
     /// The read the view awaits, the Outlook it asked, and what it asked for.
-    asked: Option<(Uuid, Outlook, Asked)>,
+    asked: Option<(Uuid, Origin, Asked)>,
     /// The last report read, with the Outlook it was read from and the
     /// buckets it answers: shown only while the Outlook names that Server.
-    shown: Option<(Outlook, RangeBuckets, UsageMetricsReport)>,
+    shown: Option<(Origin, RangeBuckets, UsageMetricsReport)>,
     /// Why the last read gave no report.
     refusal: Option<MetricsReadRefusal>,
     /// The bucket whose figures the legend shows in place of the range's,
@@ -393,7 +393,7 @@ impl MetricsView {
     /// the tabs describe one Server, and figures of the one turned from must
     /// not stand under the other's name. When All time begins is that
     /// Server's to say again.
-    pub(super) fn turn_toward(&mut self, outlook: &Outlook) {
+    pub(super) fn turn_toward(&mut self, outlook: &Origin) {
         let elsewhere = self
             .shown
             .as_ref()
@@ -444,7 +444,7 @@ impl MetricsView {
     /// Whether the Overview has no report from `outlook` to show nor one
     /// on its way, so showing it must read: a read that was refused is read
     /// again, as Insights reads a refused range again.
-    pub(super) fn overview_lacks_report(&self, outlook: &Outlook) -> bool {
+    pub(super) fn overview_lacks_report(&self, outlook: &Origin) -> bool {
         let shown = self
             .shown
             .as_ref()
@@ -473,7 +473,7 @@ impl MetricsView {
     }
 
     /// Says why the tab showing has no fresh figures from `origin`.
-    pub(super) fn refuse_showing(&mut self, origin: Outlook, refusal: MetricsReadRefusal) {
+    pub(super) fn refuse_showing(&mut self, origin: Origin, refusal: MetricsReadRefusal) {
         match self.tab {
             MetricsTab::Overview => self.refuse(refusal),
             MetricsTab::Insights => self.insights.refuse(origin, self.range, refusal),
@@ -783,7 +783,7 @@ impl MetricsView {
     /// [`Self::receive`] has the view read again.
     pub(super) fn ask(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         now: SessionTimestamp,
         zone: &TimeZone,
     ) -> Option<(Uuid, UsageMetricsQuery)> {
@@ -811,7 +811,7 @@ impl MetricsView {
 
     fn await_answer(
         &mut self,
-        origin: Outlook,
+        origin: Origin,
         asked: Asked,
         buckets: Vec<UsageMetricsInterval>,
         comparison: Option<UsageMetricsInterval>,
@@ -929,7 +929,7 @@ impl MetricsView {
 
     /// What the Overview shows of the Server `outlook` names: never a
     /// report read from another.
-    pub(super) fn content(&self, outlook: &Outlook) -> MetricsContent<'_> {
+    pub(super) fn content(&self, outlook: &Origin) -> MetricsContent<'_> {
         let shown = self
             .shown
             .as_ref()

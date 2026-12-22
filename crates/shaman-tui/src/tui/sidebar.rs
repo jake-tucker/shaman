@@ -11,7 +11,7 @@ use std::{
 use ratatui::layout::Position;
 
 use crate::protocol::{
-    AutoSettle, EffectiveSettings, Outlook, SessionListItem, SessionReference, SessionTimestamp,
+    AutoSettle, EffectiveSettings, Origin, SessionListItem, SessionReference, SessionTimestamp,
     SidebarRowDensity, SidebarVisibility, StandingReading, WorkspaceId,
 };
 
@@ -71,7 +71,7 @@ pub(super) struct Sidebar {
     selector_open: bool,
     /// Recovering Remotes whose offer to try again leads to a login at a
     /// Relay, which their row says beneath its mark.
-    logins_needed: HashSet<Outlook>,
+    logins_needed: HashSet<Origin>,
     shelf: SettledShelf,
     /// A single frame brings the newly revealed rows into view, even on a pointer press.
     reveal_shelf: Cell<bool>,
@@ -155,8 +155,8 @@ enum SidebarFocus {
     /// Landing from rather than attaching anything.
     NewSession,
     Session(SessionReference),
-    Unreachable(Outlook),
-    Withheld(Outlook),
+    Unreachable(Origin),
+    Withheld(Origin),
     Heading,
     ShowMore,
 }
@@ -204,7 +204,7 @@ pub(super) struct SidebarRow<'a> {
 /// what it waits on.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SidebarUnreachable<'a> {
-    pub(super) outlook: &'a Outlook,
+    pub(super) outlook: &'a Origin,
     pub(super) name: &'a str,
     pub(super) focused: bool,
     pub(super) login_needed: bool,
@@ -214,7 +214,7 @@ pub(super) struct SidebarUnreachable<'a> {
 /// row in their place: it answers, so there is nothing to try again.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SidebarWithheld<'a> {
-    pub(super) outlook: &'a Outlook,
+    pub(super) outlook: &'a Origin,
     pub(super) name: &'a str,
     pub(super) focused: bool,
 }
@@ -468,8 +468,8 @@ pub(super) struct SidebarSpan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SidebarTarget {
     Session(SessionReference),
-    Unreachable(Outlook),
-    Withheld(Outlook),
+    Unreachable(Origin),
+    Withheld(Origin),
     Heading,
     ShowMore,
     Selector,
@@ -563,10 +563,10 @@ pub(super) enum SidebarActivation {
     CatalogOriginsChanged,
     /// The reader asked to try an Unreachable Origin again from its row,
     /// which the Application answers as the banner's offer is answered.
-    RetryOrigin(Outlook),
+    RetryOrigin(Origin),
     /// The reader went to a Remote from the row standing in place of Sessions
     /// it does not let this side read.
-    TurnOutlook(Outlook),
+    TurnOutlook(Origin),
     Attach {
         session: SessionReference,
         /// Where the row says the Session works, which the Landing of an
@@ -627,14 +627,14 @@ enum SidebarMenuSubject {
         settled: bool,
         unreadable: bool,
     },
-    Unreachable(Outlook),
+    Unreachable(Origin),
     /// One Workspace the selector offers, named by the Origin it stands on
     /// and its own identity — the same pair [`SemanticSubject::Workspace`]
     /// carries, since a selector entry names no Session to carry it through.
     ///
     /// [`SemanticSubject::Workspace`]: super::commands::SemanticSubject::Workspace
     Workspace {
-        origin: Outlook,
+        origin: Origin,
         workspace_id: WorkspaceId,
     },
 }
@@ -716,7 +716,7 @@ impl SidebarMenu {
         }
     }
 
-    fn unreachable_origin(&self) -> Option<&Outlook> {
+    fn unreachable_origin(&self) -> Option<&Origin> {
         match &self.subject {
             SidebarMenuSubject::Unreachable(outlook) => Some(outlook),
             SidebarMenuSubject::Session { .. } | SidebarMenuSubject::Workspace { .. } => None,
@@ -732,7 +732,7 @@ pub(super) struct SidebarMenuView {
     pub(super) items: Vec<SidebarMenuEntry>,
     /// The Unreachable Origin the menu was opened on, where it was opened on
     /// an `[unreachable]` row.
-    pub(super) unreachable: Option<Outlook>,
+    pub(super) unreachable: Option<Origin>,
 }
 
 /// One menu item as a frame draws it.
@@ -1350,7 +1350,7 @@ impl Sidebar {
     pub(super) fn take_catalog_event(
         &mut self,
         listed: &mut SidebarListing,
-        outlook: &Outlook,
+        outlook: &Origin,
         event: &ManagedEvent,
     ) {
         if !event.moves_the_session_catalog() {
@@ -1420,14 +1420,14 @@ impl Sidebar {
 
     /// Which recovering Remotes' offer to try again leads to a login at a
     /// Relay, so their rows say so.
-    pub(super) fn set_logins_needed(&mut self, outlooks: HashSet<Outlook>) {
+    pub(super) fn set_logins_needed(&mut self, outlooks: HashSet<Origin>) {
         self.logins_needed = outlooks;
     }
 
     /// A Remote answering again is no longer drawn as unreachable, but what
     /// it last said stands as no more than that until it is read afresh,
     /// which is asked for here.
-    pub(super) fn mark_origin_answering(&mut self, listed: &mut SidebarListing, outlook: &Outlook) {
+    pub(super) fn mark_origin_answering(&mut self, listed: &mut SidebarListing, outlook: &Origin) {
         let before = self.focus_order_before_change(listed);
         listed.mark_origin_answering(outlook, self.column.is_revealed());
         self.mark_unreachable_cleared(listed, outlook, &before);
@@ -1437,7 +1437,7 @@ impl Sidebar {
     pub(super) fn mark_origin_catalog_current(
         &mut self,
         listed: &mut SidebarListing,
-        outlook: &Outlook,
+        outlook: &Origin,
     ) {
         // The rows are current before where the reader stands is read, and the
         // Remote answers again after, as the column has always taken them.
@@ -1449,7 +1449,7 @@ impl Sidebar {
 
     /// Clears recovery state for a Remote the local Server no longer holds,
     /// without asking for a refresh that cannot succeed.
-    pub(super) fn end_origin_recovery(&mut self, listed: &mut SidebarListing, outlook: &Outlook) {
+    pub(super) fn end_origin_recovery(&mut self, listed: &mut SidebarListing, outlook: &Origin) {
         let before = self.focus_order_before_change(listed);
         listed.end_origin_recovery(outlook);
         self.mark_unreachable_cleared(listed, outlook, &before);
@@ -1459,7 +1459,7 @@ impl Sidebar {
     fn mark_unreachable_cleared(
         &mut self,
         listed: &SidebarListing,
-        outlook: &Outlook,
+        outlook: &Origin,
         before: &[SidebarFocus],
     ) {
         if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(outlook) {
@@ -1469,7 +1469,7 @@ impl Sidebar {
     }
 
     /// Ends one Remote's participation and removes every cached row it owned.
-    pub(super) fn end_origin(&mut self, listed: &mut SidebarListing, outlook: &Outlook) {
+    pub(super) fn end_origin(&mut self, listed: &mut SidebarListing, outlook: &Origin) {
         let before = self.focus_order_before_change(listed);
         listed.end_origin(outlook);
         if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(outlook) {
@@ -1481,7 +1481,7 @@ impl Sidebar {
     /// Drops Sidebar UI references (focus, menu, login hints, in-flight
     /// attach/delete) for a removed Remote without modifying `SidebarListing`
     /// (which the model already purged before re-keying renamed Remotes).
-    pub(super) fn forget_tui_origin(&mut self, outlook: &Outlook) {
+    pub(super) fn forget_tui_origin(&mut self, outlook: &Origin) {
         self.logins_needed.remove(outlook);
         if matches!(
             &self.focus,
@@ -1731,7 +1731,7 @@ impl Sidebar {
     /// Remote sees the listing they left rather than a blank column that
     /// refills; only an Origin the Everywhere view has never included needs
     /// the paired Remotes listed afresh before it can be shown at all.
-    pub(super) fn adopt_outlook(&mut self, listed: &mut SidebarListing, outlook: Outlook) {
+    pub(super) fn adopt_outlook(&mut self, listed: &mut SidebarListing, outlook: Origin) {
         self.query.clear();
         self.focus = None;
         self.window.open();
@@ -1749,7 +1749,7 @@ impl Sidebar {
     /// describes the new Outlook and remains untouched. A row chosen in
     /// another surface leaves this Sidebar's own scope intact while refreshing
     /// that scope against the new Outlook.
-    pub(super) fn adopt_outlook_from_row(&mut self, listed: &mut SidebarListing, outlook: Outlook) {
+    pub(super) fn adopt_outlook_from_row(&mut self, listed: &mut SidebarListing, outlook: Origin) {
         if *listed.scope() == SidebarListingScope::Everywhere {
             listed.turn_listing(outlook);
         } else {
@@ -2351,9 +2351,9 @@ impl Sidebar {
 enum BodyEntry<'a> {
     Session(&'a ListedSession, Standing),
     Spacer,
-    Unreachable(&'a Outlook),
+    Unreachable(&'a Origin),
     /// A Remote that does not let this side read its Sessions.
-    Withheld(&'a Outlook),
+    Withheld(&'a Origin),
     /// One Workspace the open selector offers.
     Scope(SidebarListingScope),
     Heading(usize),
@@ -2514,7 +2514,7 @@ mod tests {
 
     use crate::{
         protocol::{
-            AutoSettle, EffectiveSettings, ModelAvailability, Outlook, Session, SessionId,
+            AutoSettle, EffectiveSettings, ModelAvailability, Origin, Session, SessionId,
             SessionListItem, SessionReference, SessionStatus, SessionSummary, SessionTimestamp,
             SidebarSettings, SidebarVisibility, Workspace,
         },
@@ -2568,9 +2568,9 @@ mod tests {
     #[test]
     fn a_row_highlights_and_acts_on_its_own_origin() {
         let session_id = SessionId::new();
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let reference = SessionReference::new(studio.clone(), session_id);
-        let local_twin = SessionReference::new(Outlook::Local, session_id);
+        let local_twin = SessionReference::new(Origin::Local, session_id);
         let (mut sidebar, _) = driven();
         sidebar.ui.adopt_outlook(&mut sidebar.listed, studio);
         let request = sidebar
@@ -2823,7 +2823,7 @@ mod tests {
 
         sidebar.ui.toggle(&mut sidebar.listed, None);
         let request = sidebar.take_listing_request().expect("ask for sessions");
-        let open = SessionReference::new(Outlook::Local, open);
+        let open = SessionReference::new(Origin::Local, open);
         sidebar
             .ui
             .load(&mut sidebar.listed, &request, listing, Some(&open));
@@ -2885,7 +2885,7 @@ mod tests {
 
         sidebar.ui.take_catalog_event(
             &mut sidebar.listed,
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::SessionDeleted(crate::protocol::SessionDeleted { session_id: doomed }),
         );
 
@@ -2903,7 +2903,7 @@ mod tests {
 
         sidebar.ui.toggle(&mut sidebar.listed, None);
         let request = sidebar.take_listing_request().expect("ask for sessions");
-        let reference = SessionReference::new(Outlook::Local, open);
+        let reference = SessionReference::new(Origin::Local, open);
         sidebar.ui.load(
             &mut sidebar.listed,
             &request,
@@ -3148,7 +3148,7 @@ mod tests {
 
         let (mut sidebar, request) = driven();
         sidebar.shelf.toggle();
-        let deep = SessionReference::new(Outlook::Local, deep);
+        let deep = SessionReference::new(Origin::Local, deep);
         sidebar
             .ui
             .load(&mut sidebar.listed, &request, shallower, Some(&deep));
@@ -3181,7 +3181,7 @@ mod tests {
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 11, deep);
         let mut sidebar = showing_on(shelf, Some(deep));
-        let open = SessionReference::new(Outlook::Local, deep);
+        let open = SessionReference::new(Origin::Local, deep);
         assert_eq!(
             drawn_opening_on(&sidebar, 20, &open),
             [HEADING, "Settled 11"]
@@ -3204,7 +3204,7 @@ mod tests {
         sidebar.ui.toggle(&mut sidebar.listed, None);
         sidebar
             .ui
-            .adopt_outlook(&mut sidebar.listed, Outlook::Remote("studio".into()));
+            .adopt_outlook(&mut sidebar.listed, Origin::Remote("studio".into()));
         let page = sidebar.ui.shelf.project((0..12).collect(), |_| false);
         assert_eq!(page.rows.len(), 10);
         assert_eq!(page.more, Some(2));
@@ -3345,7 +3345,7 @@ mod tests {
 
     #[test]
     fn a_catch_up_leaves_the_window_where_the_wheel_left_it() {
-        let open = SessionReference::new(Outlook::Local, SessionId::new());
+        let open = SessionReference::new(Origin::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, open.session_id);
         let mut sidebar = browsing_on(shelf.clone(), Some(open.session_id));
@@ -3373,7 +3373,7 @@ mod tests {
 
     #[test]
     fn row_focus_moving_carries_the_window_back_to_it() {
-        let open = SessionReference::new(Outlook::Local, SessionId::new());
+        let open = SessionReference::new(Origin::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, open.session_id);
         let mut sidebar = browsing_on(shelf, Some(open.session_id));
@@ -3394,8 +3394,8 @@ mod tests {
 
     #[test]
     fn another_session_opening_carries_the_window_back_to_its_row() {
-        let first = SessionReference::new(Outlook::Local, SessionId::new());
-        let second = SessionReference::new(Outlook::Local, SessionId::new());
+        let first = SessionReference::new(Origin::Local, SessionId::new());
+        let second = SessionReference::new(Origin::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, first.session_id);
         identify(&mut shelf, 1, second.session_id);
@@ -3498,7 +3498,7 @@ mod tests {
 
     #[test]
     fn a_session_opened_by_a_press_opens_where_its_row_stands() {
-        let pressed = SessionReference::new(Outlook::Local, SessionId::new());
+        let pressed = SessionReference::new(Origin::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 3, pressed.session_id);
         let mut sidebar = browsing(shelf);
@@ -3585,7 +3585,7 @@ mod tests {
 
     #[test]
     fn the_wheel_is_spent_on_nothing_while_a_menu_stands() {
-        let wanted = SessionReference::new(Outlook::Local, SessionId::new());
+        let wanted = SessionReference::new(Origin::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, wanted.session_id);
         let mut sidebar = browsing(shelf);
@@ -3690,7 +3690,7 @@ mod tests {
 
     #[test]
     fn a_new_query_opens_its_results_where_the_anchor_says_rather_than_where_the_wheel_was() {
-        let open = SessionReference::new(Outlook::Local, SessionId::new());
+        let open = SessionReference::new(Origin::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, open.session_id);
         let mut sidebar = browsing_on(shelf, Some(open.session_id));
@@ -3814,7 +3814,7 @@ mod tests {
 
         sidebar.ui.take_catalog_event(
             &mut sidebar.listed,
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::SessionWorkingChanged(crate::protocol::SessionWorkingChanged {
                 session_id: idle,
                 working_since: Some(SessionTimestamp(5)),
@@ -3828,7 +3828,7 @@ mod tests {
 
         sidebar.ui.take_catalog_event(
             &mut sidebar.listed,
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::SessionWorkingChanged(crate::protocol::SessionWorkingChanged {
                 session_id: idle,
                 working_since: None,
@@ -3852,7 +3852,7 @@ mod tests {
 
         sidebar.ui.take_catalog_event(
             &mut sidebar.listed,
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::SessionMonitoringChanged(crate::protocol::SessionMonitoringChanged {
                 session_id: idle,
                 monitoring_since: Some(SessionTimestamp(5)),
@@ -3866,7 +3866,7 @@ mod tests {
 
         sidebar.ui.take_catalog_event(
             &mut sidebar.listed,
-            &Outlook::Local,
+            &Origin::Local,
             &ManagedEvent::SessionMonitoringChanged(crate::protocol::SessionMonitoringChanged {
                 session_id: idle,
                 monitoring_since: None,
@@ -3895,7 +3895,7 @@ mod tests {
     /// The same, for a reader who has one of those Sessions open.
     fn showing_on(sessions: Vec<SessionListItem>, open: Option<SessionId>) -> Held {
         let (mut sidebar, request) = driven();
-        let open = open.map(|session_id| SessionReference::new(Outlook::Local, session_id));
+        let open = open.map(|session_id| SessionReference::new(Origin::Local, session_id));
         sidebar
             .ui
             .load(&mut sidebar.listed, &request, sessions, open.as_ref());
@@ -3909,7 +3909,7 @@ mod tests {
     fn caught_up(sidebar: &mut Held) -> SessionListRequest {
         sidebar
             .listed
-            .catch_up_origin(Outlook::Local, sidebar.ui.is_revealed());
+            .catch_up_origin(Origin::Local, sidebar.ui.is_revealed());
         sidebar
             .take_listing_request()
             .expect("a revealed sidebar catching up asks again")
@@ -3921,7 +3921,7 @@ mod tests {
     /// the arrows is asked of.
     #[test]
     fn turning_toward_an_origin_keeps_the_rows_it_holds_until_the_answer_lands() {
-        let studio = Outlook::Remote("studio".to_owned());
+        let studio = Origin::Remote("studio".to_owned());
         let (mut sidebar, request) = driven();
         sidebar.ui.load(
             &mut sidebar.listed,
@@ -3948,9 +3948,7 @@ mod tests {
         );
         assert_eq!(drawn(&sidebar), vec![BLANK, "Remote work", BLANK]);
 
-        sidebar
-            .ui
-            .adopt_outlook(&mut sidebar.listed, Outlook::Local);
+        sidebar.ui.adopt_outlook(&mut sidebar.listed, Origin::Local);
         let request = sidebar
             .take_listing_request()
             .expect("turning back asks the origin again");

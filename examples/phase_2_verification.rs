@@ -119,7 +119,7 @@ use shaman_pairing::{
 };
 use shaman_pairing_wire::baselines::scan_public_safe_text;
 use shaman_protocol::{
-    ACT_HEADER, ActId, ConnectivityHistory, ConnectivityTransitionKind, InterruptionPhase, Outlook,
+    ACT_HEADER, ActId, ConnectivityHistory, ConnectivityTransitionKind, InterruptionPhase, Origin,
     PROTOCOL_FLOOR, PROTOCOL_VERSION, PeerCapability, PeerGrant, PostureCeiling,
     RemoteDiagnosticReason, ServingPathKind, UDP_DID_NOT_ANSWER, Workspace,
 };
@@ -3585,8 +3585,8 @@ async fn run_seeded_10k_virtual_clock_simulation(
             let mut markers = MarkerSummary::default();
             let proxies = DirectProxies::given("", "");
             let secret = DiscoverySecret::from_bytes([0x66; 32]);
-            let origin_primary = Outlook::Remote("synthetic-desk".to_owned());
-            let origin_sibling = Outlook::Remote("synthetic-lab".to_owned());
+            let origin_primary = Origin::Remote("synthetic-desk".to_owned());
+            let origin_sibling = Origin::Remote("synthetic-lab".to_owned());
 
             for seed in 1..=(sim_seeds as u64) {
                 let wall_start = Instant::now();

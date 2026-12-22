@@ -4,7 +4,7 @@ use std::{
 };
 
 use shaman_protocol::{
-    ApprovalId, EffectiveSettings, LatestTurnStatus, NotificationEvents, Outlook, QuestionnaireId,
+    ApprovalId, EffectiveSettings, LatestTurnStatus, NotificationEvents, Origin, QuestionnaireId,
     RemoteStatus, Session, SessionCatalogSnapshot, SessionChange, SessionCreated, SessionDeleted,
     SessionId, SessionListItem, SessionMonitoringChanged, SessionReference, SessionRevision,
     SessionSettlementChanged, SessionStandingInputs, SessionStandingInputsChanged, SessionSummary,
@@ -53,11 +53,11 @@ fn item(summary: SessionSummary) -> SessionListItem {
 }
 
 fn local_ref(id: SessionId) -> SessionReference {
-    SessionReference::new(Outlook::Local, id)
+    SessionReference::new(Origin::Local, id)
 }
 
 fn remote_ref(name: &str, id: SessionId) -> SessionReference {
-    SessionReference::new(Outlook::Remote(name.to_owned()), id)
+    SessionReference::new(Origin::Remote(name.to_owned()), id)
 }
 
 fn connected_model(initial: Vec<SessionSummary>, now: Instant) -> ClientModel {
@@ -74,7 +74,7 @@ fn connected_model(initial: Vec<SessionSummary>, now: Instant) -> ClientModel {
     assert!(applied.notifications.is_empty());
     let requests = model.take_notification_listing_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].outlook(), &Outlook::Local);
+    assert_eq!(requests[0].outlook(), &Origin::Local);
     assert_eq!(requests[0].surface(), SessionListSurface::Notifications);
     let applied = apply(
         &mut model,
@@ -108,7 +108,7 @@ fn lifecycle(
 
 fn catalog(
     model: &mut ClientModel,
-    origin: Outlook,
+    origin: Origin,
     event: ManagedEvent,
     now: Instant,
 ) -> Vec<NotificationChange> {
@@ -129,7 +129,7 @@ fn flush(model: &mut ClientModel, now: Instant) -> Vec<NotificationChange> {
 
 fn deliver_all_listings(
     model: &mut ClientModel,
-    by_origin: &[(Outlook, Vec<SessionSummary>)],
+    by_origin: &[(Origin, Vec<SessionSummary>)],
     now: Instant,
 ) -> Vec<NotificationChange> {
     let mut out = Vec::new();
@@ -597,7 +597,7 @@ fn failed_and_finished_are_held_for_injectable_duration_and_respect_working_and_
     assert!(
         deliver_all_listings(
             &mut model,
-            &[(Outlook::Local, listed.to_vec())],
+            &[(Origin::Local, listed.to_vec())],
             now + HOLD + Duration::from_millis(50),
         )
         .is_empty()
@@ -750,7 +750,7 @@ fn nothing_is_called_for_interrupted_turn_queued_prompt_set_aside_or_remote_reac
 
     // Remote going Unreachable and answering again -> nothing.
     model.hold_paired_remote_catalogs(true);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let remote_id = SessionId::new();
     lifecycle(
         &mut model,
@@ -1275,7 +1275,7 @@ fn at_start_nothing_is_called_and_after_reattach_only_newly_needing_reader_raise
     let reconciled = deliver_all_listings(
         &mut model,
         &[(
-            Outlook::Local,
+            Origin::Local,
             vec![
                 s_already,
                 s_newly,
@@ -1332,7 +1332,7 @@ fn at_start_nothing_is_called_and_after_reattach_only_newly_needing_reader_raise
 #[test]
 fn after_remote_answers_again_only_session_newly_needing_reader_raises() {
     let now = start();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let s_needs = SessionId::new();
     let s_failed = SessionId::new();
 
@@ -1459,7 +1459,7 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
     // Turn Outlook to studio: Local's whole listing (including ws-b!) is STILL held and calls!
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Outlook::Remote("studio".to_owned())),
+        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
     );
     let local_call = lifecycle(
         &mut model,
@@ -1490,36 +1490,36 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
     // And Local queued a catch-up listing request despite Outlook being on studio and Sidebar narrowed!
     let local_reqs = model.take_notification_listing_requests();
     assert_eq!(local_reqs.len(), 1);
-    assert_eq!(local_reqs[0].outlook(), &Outlook::Local);
-    assert_eq!(model.notifications().sessions_for(&Outlook::Local).len(), 2);
+    assert_eq!(local_reqs[0].outlook(), &Origin::Local);
+    assert_eq!(model.notifications().sessions_for(&Origin::Local).len(), 2);
 
     // Now ask the model to hold every paired Remote's catalog (desktop app).
     model.hold_paired_remote_catalogs(true);
     assert_eq!(
         model.notification_catalog_origins(),
         HashSet::from([
-            Outlook::Remote("studio".to_owned()),
-            Outlook::Remote("laptop".to_owned()),
+            Origin::Remote("studio".to_owned()),
+            Origin::Remote("laptop".to_owned()),
         ]),
         "every paired non-Revoked Remote is held"
     );
     let remote_reqs = model.take_notification_listing_requests();
-    let requested_origins: HashSet<Outlook> = remote_reqs
+    let requested_origins: HashSet<Origin> = remote_reqs
         .iter()
         .map(|req| req.outlook().clone())
         .collect();
     assert_eq!(
         requested_origins,
         HashSet::from([
-            Outlook::Remote("studio".to_owned()),
-            Outlook::Remote("laptop".to_owned()),
+            Origin::Remote("studio".to_owned()),
+            Origin::Remote("laptop".to_owned()),
         ])
     );
 
     // Deliver initial listing for laptop, then trigger an event on laptop while Outlook is studio.
     let laptop_id = SessionId::new();
     for req in remote_reqs {
-        let sessions = if req.outlook() == &Outlook::Remote("laptop".to_owned()) {
+        let sessions = if req.outlook() == &Origin::Remote("laptop".to_owned()) {
             vec![item(summary(laptop_id, "Laptop job", "l"))]
         } else {
             Vec::new()
@@ -1539,7 +1539,7 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
     }
     let laptop_call = catalog(
         &mut model,
-        Outlook::Remote("laptop".to_owned()),
+        Origin::Remote("laptop".to_owned()),
         ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
             session_id: laptop_id,
             inputs: SessionStandingInputs {
@@ -1609,7 +1609,7 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
     assert!(
         model
             .notifications()
-            .sessions_for(&Outlook::Remote("desk".to_owned()))
+            .sessions_for(&Origin::Remote("desk".to_owned()))
             .is_empty()
     );
 }
@@ -1725,7 +1725,7 @@ fn notifications_events_setting_filters_and_withdraws_standing_notifications() {
     s_new_summary.standing_inputs.pending_approvals = vec![ApprovalId::new()];
     s_new_summary.standing_inputs.pending_approvals_revision = SessionRevision(1);
     assert!(
-        deliver_all_listings(&mut model, &[(Outlook::Local, vec![s_new_summary])], t2).is_empty()
+        deliver_all_listings(&mut model, &[(Origin::Local, vec![s_new_summary])], t2).is_empty()
     );
 }
 
@@ -1750,7 +1750,7 @@ fn note_run_ended_reconciles_on_next_attach_and_withdraw_all_clears_standing() {
         settled_at: Some(SessionTimestamp(25)),
     });
     assert!(
-        deliver_all_listings(&mut model, &[(Outlook::Local, vec![s_done])], now + HOLD).is_empty()
+        deliver_all_listings(&mut model, &[(Origin::Local, vec![s_done])], now + HOLD).is_empty()
     );
     assert!(model.next_notification_deadline().is_none());
 
@@ -1915,7 +1915,7 @@ fn listing_confirming_subagent_still_working_cancels_finished_before_subagent_se
     assert!(
         deliver_all_listings(
             &mut model,
-            &[(Outlook::Local, vec![s])],
+            &[(Origin::Local, vec![s])],
             now + Duration::from_millis(5),
         )
         .is_empty()
@@ -2040,8 +2040,8 @@ fn coalesced_remote_swap_withdraws_all_old_keys_before_raising_new_keys() {
     let shared_id = SessionId::new();
     let mut model = connected_model(Vec::new(), now);
     model.hold_paired_remote_catalogs(true);
-    let a = Outlook::Remote("a".to_owned());
-    let b = Outlook::Remote("b".to_owned());
+    let a = Origin::Remote("a".to_owned());
+    let b = Origin::Remote("b".to_owned());
     lifecycle(
         &mut model,
         ManagedEvent::Remotes(vec![
@@ -2122,7 +2122,7 @@ fn pairing_ended_and_catalog_reconcile_deletion_withdraw_standing_notifications(
     let now = start();
     let local_id = SessionId::new();
     let remote_id = SessionId::new();
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let mut model = connected_model(vec![summary(local_id, "Local", "app")], now);
     model.hold_paired_remote_catalogs(true);
     lifecycle(
@@ -2337,7 +2337,7 @@ fn reconcile_after_outage_withdraws_viewed_failed_when_intervention_also_clears_
 
     let reconciled = deliver_all_listings(
         &mut model,
-        &[(Outlook::Local, vec![c1_after, c2_after])],
+        &[(Origin::Local, vec![c1_after, c2_after])],
         now + HOLD,
     );
     assert_eq!(reconciled.len(), 2);
@@ -2416,7 +2416,7 @@ fn own_unfocused_view_cleared_on_outage_does_not_swallow_other_clients_viewed_af
         status: TurnStatus::Completed,
         settled_at: Some(SessionTimestamp(20)),
     });
-    deliver_all_listings(&mut model, &[(Outlook::Local, vec![s])], now);
+    deliver_all_listings(&mut model, &[(Origin::Local, vec![s])], now);
 
     // After recovery (still unfocused), a new Turn fails and ANOTHER Client Views it
     // during the hold. Because the stale pre-outage `own_unfocused_views` was cleared,
@@ -2478,7 +2478,7 @@ fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new
     );
     let reqs = model.take_notification_listing_requests();
     assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].outlook(), &Outlook::Remote("desk".to_owned()));
+    assert_eq!(reqs[0].outlook(), &Origin::Remote("desk".to_owned()));
 
     // 2. Now `desk` is dispatched (in flight, NOT in `awaiting_dispatch`) when renamed
     //    `desk -> study` before the reply lands!
@@ -2491,7 +2491,7 @@ fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new
     assert_eq!(reqs_after_inflight_rename.len(), 1);
     assert_eq!(
         reqs_after_inflight_rename[0].outlook(),
-        &Outlook::Remote("study".to_owned())
+        &Origin::Remote("study".to_owned())
     );
 
     // Deliver the re-queued initial listing under `study`: transitions `study` to Live
@@ -2511,7 +2511,7 @@ fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new
     );
     let raised = catalog(
         &mut model,
-        Outlook::Remote("study".to_owned()),
+        Origin::Remote("study".to_owned()),
         ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
             session_id: remote_id,
             inputs: SessionStandingInputs {
@@ -2612,12 +2612,12 @@ fn a_remote_subagents_intervention_targets_it_where_this_client_reaches_it() {
     };
     assert_eq!(changes, vec![NotificationChange::raise(call.clone())]);
     assert_eq!(call.body(), "A subagent needs approval");
-    assert_eq!(call.outlook(), &Outlook::Local);
+    assert_eq!(call.outlook(), &Origin::Local);
 
     // Choosing it opens the remote Subagent inside its parent's tree, the
     // Outlook staying on the parent's Origin.
     let applied = act(&mut model, call.open_act(now));
-    assert_eq!(model.outlook(), &Outlook::Local);
+    assert_eq!(model.outlook(), &Origin::Local);
     assert_eq!(model.open().route(), Some(&remote_ref("atelier", subagent)));
     assert_eq!(model.subagent_tree_request(), Some(local_ref(parent)));
     assert_eq!(
@@ -2673,7 +2673,7 @@ fn a_remote_subagents_intervention_is_withdrawn_while_its_remote_is_unreachable(
     let inputs = remote_subagent_approval(subagent, "studio", "studio-fp");
     assert_eq!(owes(&mut model, parent, inputs.clone(), now).len(), 1);
 
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let changes = catalog(
         &mut model,
         studio.clone(),
@@ -2758,7 +2758,7 @@ fn a_remote_going_quiet_hands_the_call_to_what_else_the_tree_still_owes() {
 
     let changes = catalog(
         &mut model,
-        Outlook::Remote("studio".to_owned()),
+        Origin::Remote("studio".to_owned()),
         ManagedEvent::Recovering(recovering(1)),
         now,
     );
@@ -2837,7 +2837,7 @@ fn finished_is_raised_though_its_session_is_heard_to_go_idle_after_the_hold() {
     let (mut model, mut listed) = finished_before_heard_to_go_idle(now);
     let id = listed.session.id;
     listed.session.working_since = None;
-    assert!(deliver_all_listings(&mut model, &[(Outlook::Local, vec![listed])], late).is_empty());
+    assert!(deliver_all_listings(&mut model, &[(Origin::Local, vec![listed])], late).is_empty());
     assert_eq!(model.next_notification_deadline(), Some(late + HOLD));
     assert!(lifecycle(&mut model, goes_idle(id), late).is_empty());
     let calls = flush(&mut model, late + HOLD);
@@ -2858,7 +2858,7 @@ fn finished_waiting_past_its_hold_is_dropped_by_what_says_the_session_goes_on() 
     // A listing says a Subagent is at work.
     let (mut model, listed) = finished_before_heard_to_go_idle(now);
     let id = listed.session.id;
-    assert!(deliver_all_listings(&mut model, &[(Outlook::Local, vec![listed])], late).is_empty());
+    assert!(deliver_all_listings(&mut model, &[(Origin::Local, vec![listed])], late).is_empty());
     assert!(lifecycle(&mut model, goes_idle(id), late).is_empty());
     assert!(model.next_notification_deadline().is_none());
 

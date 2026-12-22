@@ -755,7 +755,7 @@ fn header_line(header: &SectionHeader, width: u16, theme: &Theme) -> Line<'stati
 mod tests {
     use super::*;
     use crate::protocol::{
-        ActivityStatus, Outlook, SessionId, SubagentTreeChange, SubagentTreeEntry,
+        ActivityStatus, Origin, SessionId, SubagentTreeChange, SubagentTreeEntry,
         SubagentTreeSnapshot, SubagentTreeTopLevel,
     };
 
@@ -792,7 +792,7 @@ mod tests {
         let second = SessionId::new();
         let nested = SessionId::new();
         let mut reading = SubagentTreeReading::new(
-            Outlook::Local,
+            Origin::Local,
             SubagentTreeSnapshot {
                 revision: crate::protocol::SubagentTreeRevision::INITIAL,
                 top_level: SubagentTreeTopLevel {
@@ -852,7 +852,7 @@ mod tests {
             entry
         };
         let reading = SubagentTreeReading::new(
-            Outlook::Local,
+            Origin::Local,
             SubagentTreeSnapshot {
                 revision: crate::protocol::SubagentTreeRevision::INITIAL,
                 top_level: SubagentTreeTopLevel {

@@ -11,7 +11,7 @@ use shaman_client_model::model_picker::ProviderModels;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
     AgentSelection, DerivationErrand, ModelDescriptor, ModelOptionId, ModelOptionKind,
-    ModelOptionSelection, ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId,
+    ModelOptionSelection, ModelOptionValue, Origin, ProviderCatalogStatus, ProviderId,
     ProviderSource, SettingMutation,
 };
 
@@ -78,7 +78,7 @@ pub(crate) fn usable_providers(window: &Window) -> Vec<&ProviderModels> {
     window
         .model
         .model_picker()
-        .catalog_for(&Outlook::Local)
+        .catalog_for(&Origin::Local)
         .iter()
         .filter(|provider| {
             settings.provider_enabled(

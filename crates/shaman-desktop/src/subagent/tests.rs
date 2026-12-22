@@ -8,7 +8,7 @@ use shaman_client_model::events::SubagentTreeEvent;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    ActivityStatus, ApprovalSubject, Outlook, SessionReference, SessionSnapshot, SessionStanding,
+    ActivityStatus, ApprovalSubject, Origin, SessionReference, SessionSnapshot, SessionStanding,
     SessionStatus, SessionTimestamp, SubagentTreeChange, SubagentTreeRevision,
     SubagentTreeSnapshot, Waiting,
 };
@@ -114,10 +114,10 @@ fn nested_tree_fixture() -> TreeFixture {
     let scout = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
     let tracer = fixtures::subagent_session(scout.id, "claude", Some("claude-haiku-4-5"));
     let verifier = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
-    let top_ref = SessionReference::new(Outlook::Local, top.id);
-    let scout_ref = SessionReference::new(Outlook::Local, scout.id);
-    let tracer_ref = SessionReference::new(Outlook::Local, tracer.id);
-    let verifier_ref = SessionReference::new(Outlook::Local, verifier.id);
+    let top_ref = SessionReference::new(Origin::Local, top.id);
+    let scout_ref = SessionReference::new(Origin::Local, scout.id);
+    let tracer_ref = SessionReference::new(Origin::Local, tracer.id);
+    let verifier_ref = SessionReference::new(Origin::Local, verifier.id);
     let mut tracer_entry = fixtures::tree_entry(
         tracer.id,
         scout.id,
@@ -188,7 +188,7 @@ fn attach_window(
         fixtures::listing(w, listed);
     });
     rt.frame(0.0);
-    let open_ref = SessionReference::new(Outlook::Local, open_snapshot.session.id);
+    let open_ref = SessionReference::new(Origin::Local, open_snapshot.session.id);
     let open_as_subagent = open_snapshot.session.parent.is_some();
     let route_ref = open_ref.clone();
     rt.update(move |w, _| {
@@ -255,7 +255,7 @@ fn trail_sidebar_and_aside_highlight_follow_nested_subagents() {
     let top_row = element(&rt, &sessions::key_of(&f.top_ref));
     let other_row = element(
         &rt,
-        &sessions::key_of(&SessionReference::new(Outlook::Local, other.id)),
+        &sessions::key_of(&SessionReference::new(Origin::Local, other.id)),
     );
     assert_ne!(
         top_row.fill, other_row.fill,
@@ -290,7 +290,7 @@ fn trail_sidebar_and_aside_highlight_follow_nested_subagents() {
         element(&rt, &sessions::key_of(&f.top_ref)).fill,
         element(
             &rt,
-            &sessions::key_of(&SessionReference::new(Outlook::Local, other.id)),
+            &sessions::key_of(&SessionReference::new(Origin::Local, other.id)),
         )
         .fill,
     );
@@ -371,7 +371,7 @@ fn subagent_bar_reads_fields_hides_composer_and_esc_returns_to_spawner() {
 
     // A native Copilot Subagent is not stoppable alone, so its bar hides "Stop".
     let copilot_sub = fixtures::subagent_session(f.top.id, "copilot", Some("gpt-5"));
-    let copilot_ref = SessionReference::new(Outlook::Local, copilot_sub.id);
+    let copilot_ref = SessionReference::new(Origin::Local, copilot_sub.id);
     let mut copilot_tree = f.tree.clone();
     copilot_tree.top_level.provider = Some(shaman_protocol::ProviderId::new("copilot"));
     copilot_tree.subagents.push(fixtures::tree_entry(
@@ -798,10 +798,10 @@ fn a_sidekicks_session_presents_its_subagents_as_any_session_does() {
     let began = fixtures::session();
     let acted_on = fixtures::session();
 
-    let sidekick_ref = SessionReference::new(Outlook::Local, sidekick.id);
-    let subagent_ref = SessionReference::new(Outlook::Local, subagent.id);
-    let began_ref = SessionReference::new(Outlook::Local, began.id);
-    let acted_on_ref = SessionReference::new(Outlook::Local, acted_on.id);
+    let sidekick_ref = SessionReference::new(Origin::Local, sidekick.id);
+    let subagent_ref = SessionReference::new(Origin::Local, subagent.id);
+    let began_ref = SessionReference::new(Origin::Local, began.id);
+    let acted_on_ref = SessionReference::new(Origin::Local, acted_on.id);
 
     let tree = SubagentTreeSnapshot {
         revision: SubagentTreeRevision::INITIAL,
@@ -1240,7 +1240,7 @@ fn closing_overlay_over_open_subagent_picker_restores_picker_focus() {
 #[test]
 fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landing() {
     let now = SessionTimestamp(crate::testing::NOW);
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let top = fixtures::session();
     let scout = fixtures::subagent_session(top.id, "claude", Some("claude-sonnet-4-6"));
     let top_ref = SessionReference::new(studio.clone(), top.id);
@@ -1305,7 +1305,7 @@ fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landi
     );
     rt.frame(0.0);
 
-    assert_eq!(*rt.state.model.outlook(), Outlook::Local);
+    assert_eq!(*rt.state.model.outlook(), Origin::Local);
     assert!(rt.state.model.open().route().is_none());
     assert!(
         !rt.state.aside_focused,

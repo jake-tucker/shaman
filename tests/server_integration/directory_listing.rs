@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 /// asked through a Pairing as the connecting side's Remote.
 fn both_ways(pair: &PairedServers) -> [(&'static str, OutlookClient); 2] {
     [
-        ("locally", pair.serving_client.outlook(Outlook::Local)),
+        ("locally", pair.serving_client.outlook(Origin::Local)),
         (
             "through a Remote",
             pair.connecting_client
-                .outlook(Outlook::Remote("workstation".to_owned())),
+                .outlook(Origin::Remote("workstation".to_owned())),
         ),
     ]
 }

@@ -5,7 +5,7 @@
 
 use std::{collections::HashSet, time::Instant};
 
-use shaman_protocol::{Outlook, RemoteStatus, SessionReference, SessionStatus};
+use shaman_protocol::{Origin, RemoteStatus, SessionReference, SessionStatus};
 
 use super::ClientModel;
 use crate::{
@@ -42,7 +42,7 @@ impl ClientModel {
     }
 
     /// How many Sessions on `origin` currently have a working Turn.
-    pub fn working_sessions_on(&self, origin: &Outlook) -> usize {
+    pub fn working_sessions_on(&self, origin: &Origin) -> usize {
         let mut working = self.sidebar.listing().working_session_ids(origin);
         if let Some(reference) = self.open.reference()
             && &reference.origin == origin
@@ -65,12 +65,12 @@ impl ClientModel {
         working.len()
     }
 
-    /// How many Sessions on this machine's own Server (`Outlook::Local`)
+    /// How many Sessions on this machine's own Server (`Origin::Local`)
     /// currently have a working Turn that a Restart would interrupt, whatever
     /// the Outlook is turned to. Sessions working on paired Remotes are never
     /// counted.
     pub fn local_working_sessions(&self) -> usize {
-        self.working_sessions_on(&Outlook::Local)
+        self.working_sessions_on(&Origin::Local)
     }
 
     /// Takes an event of the Client's own Server's lifecycle stream.
@@ -133,25 +133,25 @@ impl ClientModel {
             self.know_own_fingerprint(fingerprint.clone());
             return Applied::default();
         }
-        self.sidebar.note_working_event(&Outlook::Local, event);
-        self.take_departure(&Outlook::Local, event);
-        self.take_server_loss(&Outlook::Local, event);
+        self.sidebar.note_working_event(&Origin::Local, event);
+        self.take_departure(&Origin::Local, event);
+        self.take_server_loss(&Origin::Local, event);
         // The stream belongs to the local Server; a Remote Outlook keeps only
         // what the Sidebar lists of it and what Notifications track of its
         // whole catalog.
-        let mut news = if self.outlook != Outlook::Local
+        let mut news = if self.outlook != Origin::Local
             && (event.moves_the_session_catalog()
                 || matches!(event, ManagedEvent::SkillCatalogUpdated(_)))
         {
             Applied::default()
         } else {
-            self.take_news(&Outlook::Local, event)
+            self.take_news(&Origin::Local, event)
         };
         let open_route = self.open.route().cloned();
         let setting = self.settings.notifications.events;
         news.notifications
             .extend(self.notifications_mut().take_origin_event(
-                &Outlook::Local,
+                &Origin::Local,
                 event,
                 open_route.as_ref(),
                 setting,
@@ -163,7 +163,7 @@ impl ClientModel {
     /// Takes an event of `origin`'s catalog stream.
     pub(crate) fn take_catalog_event(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         event: &ManagedEvent,
         now: Instant,
     ) -> Applied {
@@ -172,11 +172,11 @@ impl ClientModel {
             // A change passed over is the Origin's own news, whichever Outlook
             // the reader is turned toward.
             ManagedEvent::ChangeSkipped => {
-                if let Outlook::Remote(name) = origin {
+                if let Origin::Remote(name) = origin {
                     self.notices.receive_newer_remote(name);
                 }
                 return Applied {
-                    newer: Some(origin.clone()).filter(|origin| *origin != Outlook::Local),
+                    newer: Some(origin.clone()).filter(|origin| *origin != Origin::Local),
                     ..Applied::default()
                 };
             }
@@ -376,14 +376,14 @@ impl ClientModel {
     /// It is noted once for each loss: this machine's own Server's by the
     /// record of its loss, and a Remote's where it was not unreachable
     /// already, before its reachability is taken.
-    fn take_server_loss(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    fn take_server_loss(&mut self, origin: &Origin, event: &ManagedEvent) {
         if !matches!(
             event,
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_)
         ) {
             return;
         }
-        if *origin == Outlook::Local {
+        if *origin == Origin::Local {
             self.lose_own_server();
         } else if !self.connection.is_unreachable(origin) {
             self.submissions.note_server_gone(origin);
@@ -394,19 +394,19 @@ impl ClientModel {
     /// under Everywhere, every Remote taking part, and otherwise the
     /// Outlook's own where it is a Remote. A Client may follow more for a
     /// surface of its own, which only makes this ask too little of them.
-    fn remotes_followed_now(&self) -> HashSet<Outlook> {
+    fn remotes_followed_now(&self) -> HashSet<Origin> {
         if *self.sidebar.scope() == SidebarListingScope::Everywhere {
             return self
                 .sidebar
                 .everywhere_origins()
                 .iter()
-                .filter(|origin| matches!(origin, Outlook::Remote(_)))
+                .filter(|origin| matches!(origin, Origin::Remote(_)))
                 .cloned()
                 .collect();
         }
         match &self.outlook {
-            Outlook::Local => HashSet::new(),
-            remote @ Outlook::Remote(_) => HashSet::from([remote.clone()]),
+            Origin::Local => HashSet::new(),
+            remote @ Origin::Remote(_) => HashSet::from([remote.clone()]),
         }
     }
 
@@ -428,7 +428,7 @@ impl ClientModel {
 
     /// What an event of the Server the Outlook is turned toward says of the
     /// Client's own Server, its Settings and the open Session.
-    fn take_news(&mut self, origin: &Outlook, event: &ManagedEvent) -> Applied {
+    fn take_news(&mut self, origin: &Origin, event: &ManagedEvent) -> Applied {
         // A fatal error, and a Server of another release, are the managed
         // Client's own, whichever way they reached the Client, so they are the
         // Client's own Server's to take.
@@ -436,13 +436,13 @@ impl ClientModel {
             event,
             ManagedEvent::Fatal(_) | ManagedEvent::AnotherRelease(_)
         ) {
-            &Outlook::Local
+            &Origin::Local
         } else {
             origin
         };
         // While this Client watches an apply, the Server going and another
         // answering is what it asked for or heard asked, never news.
-        if lifecycle_origin == &Outlook::Local
+        if lifecycle_origin == &Origin::Local
             && matches!(event, ManagedEvent::Connected(_))
             && self.update.apply().is_some()
         {
@@ -455,10 +455,10 @@ impl ClientModel {
         };
         match event {
             ManagedEvent::Connected(health) => {
-                if lifecycle_origin == &Outlook::Local {
+                if lifecycle_origin == &Origin::Local {
                     self.local_onboarded = Some(health.onboarded);
                     if matches!(news.lifecycle, Some(Lifecycle::Replaced { .. })) {
-                        self.sidebar.clear_working(&Outlook::Local);
+                        self.sidebar.clear_working(&Origin::Local);
                     }
                     if matches!(news.lifecycle, Some(Lifecycle::Replaced { asked: false })) {
                         self.notices
@@ -474,7 +474,7 @@ impl ClientModel {
                     self.take_server_landing_selection(health.landing_agent_selection.clone());
             }
             ManagedEvent::Onboarded(onboarded) => {
-                if lifecycle_origin == &Outlook::Local
+                if lifecycle_origin == &Origin::Local
                     && (*onboarded || self.local_onboarded != Some(true))
                 {
                     self.local_onboarded = Some(*onboarded);
@@ -514,7 +514,7 @@ impl ClientModel {
             ManagedEvent::WslStatus(snapshot) => self.wsl.hear(snapshot.as_ref().clone()),
             // An update's helper may be what stopped it, which its journal
             // says.
-            ManagedEvent::Recovering(_) if lifecycle_origin == &Outlook::Local => {
+            ManagedEvent::Recovering(_) if lifecycle_origin == &Origin::Local => {
                 self.update.server_lost();
             }
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
@@ -545,7 +545,7 @@ impl ClientModel {
             // The instance last heard answers again, or the first to answer,
             // with nothing an earlier replacement cut off still to judge:
             // whatever its stream lost, nothing stopped.
-            self.submissions.forget_loss(&Outlook::Local);
+            self.submissions.forget_loss(&Origin::Local);
         }
         if let Some(reference) = owed
             .missing
@@ -609,7 +609,7 @@ impl ClientModel {
         self.note_own_server_lost();
         if let Some(reference) = self.open.reference().cloned() {
             self.selections.forget_selections_of(&reference);
-            if reference.origin == Outlook::Local {
+            if reference.origin == Origin::Local {
                 self.keys.disarm_interrupt();
             }
         }
@@ -657,7 +657,7 @@ impl ClientModel {
         else {
             return Ending::default();
         };
-        if reference.origin == Outlook::Local && self.own_server_away() {
+        if reference.origin == Origin::Local && self.own_server_away() {
             self.hold_missing_until_answer(reference);
             return Ending::default();
         }
@@ -717,7 +717,7 @@ impl ClientModel {
     /// past, and the Landing's selection remembered there and the Prompts
     /// held waiting in its Sessions are forgotten, since none will be read
     /// again.
-    pub(crate) fn end_pairing(&mut self, outlook: &Outlook) {
+    pub(crate) fn end_pairing(&mut self, outlook: &Origin) {
         self.end_recovery(outlook);
         self.forget_landing_selection(outlook);
         self.submissions.forget_origin(outlook);
@@ -727,12 +727,12 @@ impl ClientModel {
     /// either that Remote's catalog stream or its open Session's stream.
     fn take_remote_failed(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         status: RemoteStatus,
         message: &str,
         now: Instant,
     ) -> Applied {
-        let Outlook::Remote(name) = origin else {
+        let Origin::Remote(name) = origin else {
             return Applied::default();
         };
         let Some(reason) = RemoteLeftReason::from_terminal_status(status) else {

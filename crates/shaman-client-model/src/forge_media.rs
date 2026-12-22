@@ -5,7 +5,7 @@
 
 use std::{fmt, sync::Arc};
 
-use shaman_protocol::{ForgeErrorKind, ForgeMediaQuery, Outlook, SessionTimestamp};
+use shaman_protocol::{ForgeErrorKind, ForgeMediaQuery, Origin, SessionTimestamp};
 
 use crate::pictures::percent_decode_utf8;
 
@@ -14,7 +14,7 @@ use crate::pictures::percent_decode_utf8;
 /// image, since that Server may see what this one may not.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct ForgeMedia {
-    pub origin: Outlook,
+    pub origin: Origin,
     /// The URL as the Forge wrote it.
     pub url: String,
     /// The repository whose issue or pull request names it, `owner/name`,
@@ -185,7 +185,7 @@ mod tests {
 
     fn media(url: &str) -> ForgeMedia {
         ForgeMedia {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             url: url.to_owned(),
             repo: None,
         }

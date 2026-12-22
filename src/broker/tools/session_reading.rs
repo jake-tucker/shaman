@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     protocol::{
-        Outlook, QuestionnaireId, SessionId, SessionListItem, SessionStatus, SessionSummary,
+        Origin, QuestionnaireId, SessionId, SessionListItem, SessionStatus, SessionSummary,
     },
     questionnaire::Question,
     server::operations::SessionReadRefusal,
@@ -161,7 +161,7 @@ pub(super) fn input_schema() -> Value {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct ReadArguments {
     session_id: SessionId,
-    origin: Outlook,
+    origin: Origin,
     request: ReadRequest,
 }
 
@@ -417,13 +417,13 @@ impl BrokerTools {
 /// in words the Sidekick can act on.
 fn read_refusal(
     refusal: SessionReadRefusal,
-    origin: &Outlook,
+    origin: &Origin,
     session_id: SessionId,
     request: &ReadRequest,
 ) -> ToolRefusal {
     let at = match origin {
-        Outlook::Local => "on this server".to_owned(),
-        Outlook::Remote(name) => format!("on the Remote `{name}`"),
+        Origin::Local => "on this server".to_owned(),
+        Origin::Remote(name) => format!("on the Remote `{name}`"),
     };
     match refusal {
         SessionReadRefusal::Origin(refusal) => {
@@ -618,7 +618,7 @@ mod tests {
             arguments(json!({ "session_id": session_id })),
             Ok(ReadArguments {
                 session_id,
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 request: ReadRequest::Window(Window::default()),
             })
         );
@@ -648,7 +648,7 @@ mod tests {
             })),
             Ok(ReadArguments {
                 session_id,
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 request: ReadRequest::Window(Window {
                     turns: 3,
                     max_chars: 9_000,
@@ -674,7 +674,7 @@ mod tests {
             arguments(json!({ "session_id": session_id, "item": "4.7" })),
             Ok(ReadArguments {
                 session_id,
-                origin: Outlook::Local,
+                origin: Origin::Local,
                 request: ReadRequest::Entry("4.7".parse().expect("a number")),
             })
         );
@@ -685,7 +685,7 @@ mod tests {
                 "item": "4.7",
             }))
             .map(|read| read.origin),
-            Ok(Outlook::Remote("workstation".to_owned())),
+            Ok(Origin::Remote("workstation".to_owned())),
             "an entry is read whole at the Session's own Origin"
         );
     }

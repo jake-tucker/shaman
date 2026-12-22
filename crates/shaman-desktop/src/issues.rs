@@ -601,7 +601,7 @@ impl Window {
     }
 
     /// Says in the browser that `origin` is out of reach, answering whether it is.
-    fn refuse_unreachable_for_issues(&mut self, origin: &shaman_protocol::Outlook) -> bool {
+    fn refuse_unreachable_for_issues(&mut self, origin: &shaman_protocol::Origin) -> bool {
         let Some(refusal) = self.model.connection().unreachable_refusal(origin) else {
             return false;
         };

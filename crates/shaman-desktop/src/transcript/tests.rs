@@ -403,7 +403,7 @@ fn working_indicator_stays_at_the_foot_while_reading_earlier_messages() {
     snapshot.session.status = shaman_protocol::SessionStatus::Active;
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
     let (mut rt, _replies) = reading(&snapshot);
-    let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let viewport = viewport_key(&SessionReference::new(Origin::Local, snapshot.session.id));
     let (x, y) = rt.find(&viewport).unwrap();
     let initial = element(&rt, WORKING_INDICATOR).rect;
     for frame in 0..100 {
@@ -451,7 +451,7 @@ fn latest_shares_the_working_line_and_returns_to_following_without_taking_focus(
     let (mut snapshot, answer) = conversation("Follow latest", 40);
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
     let (mut rt, _replies) = reading(&snapshot);
-    let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let viewport = viewport_key(&SessionReference::new(Origin::Local, snapshot.session.id));
     let (x, y) = rt.find(&viewport).unwrap();
     assert!(element(&rt, "composer").focused);
     assert!(find(&rt, LATEST).is_none());
@@ -485,7 +485,7 @@ fn latest_outlives_work_then_gives_the_whole_view_back_at_the_bottom() {
     let (mut snapshot, answer) = conversation("Finishing while reading", 30);
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
     let (mut rt, _replies) = reading(&snapshot);
-    let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let viewport = viewport_key(&SessionReference::new(Origin::Local, snapshot.session.id));
     // A wheel over either part of the pinned line still scrolls the transcript beneath it.
     let (x, y) = rt.find(WORKING_INDICATOR).unwrap();
     rt.wheel(x, y, 300.0);
@@ -670,7 +670,7 @@ fn a_collapsing_fold_brings_the_same_working_indicator_back_under_the_answer() {
     let (mut snapshot, turn, _) = reading::worked();
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
     let (mut rt, _) = reading(&snapshot);
-    let view = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let view = viewport_key(&SessionReference::new(Origin::Local, snapshot.session.id));
     let bottom = |rt: &Runtime<Window>, key: &str| crate::testing::rect(rt, key).bottom();
     let room = bottom(&rt, &view) - bottom(&rt, WORKING_INDICATOR);
     let (width, height) = rt.viewport();

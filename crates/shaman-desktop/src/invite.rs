@@ -97,7 +97,7 @@ impl Window {
                     self.close_invite();
                     self.open_remote_access(
                         shaman_client_model::access::AccessTarget::Session(
-                            &shaman_protocol::Outlook::Remote(name),
+                            &shaman_protocol::Origin::Remote(name),
                         ),
                         crate::settings::AccessOpener::Surface(self.model.key_surface()),
                         tx,
@@ -169,7 +169,7 @@ impl Window {
                         .iter()
                         .find(|r| r.fingerprint == saved.fingerprint)
                 {
-                    let outlook = shaman_protocol::Outlook::Remote(target.name.clone());
+                    let outlook = shaman_protocol::Origin::Remote(target.name.clone());
                     self.close_invite();
                     if self.settings.is_open() {
                         self.close_settings(tx);

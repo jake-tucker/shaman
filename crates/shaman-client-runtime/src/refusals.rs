@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use shaman_client_model::remote_access::KnownAccess;
 use shaman_managed_client::SessionStreamError;
-use shaman_protocol::{ApprovalPosture, Outlook, PeerRefusal, SessionError, SessionReference};
+use shaman_protocol::{ApprovalPosture, Origin, PeerRefusal, SessionError, SessionReference};
 
 use crate::Whereabouts;
 
@@ -51,7 +51,7 @@ impl Refusals {
     /// said by the posture that Session holds.
     pub(crate) fn not_allowed(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         worked_on: Option<&SessionReference>,
         error: &anyhow::Error,
     ) -> Option<String> {
@@ -67,14 +67,14 @@ impl Refusals {
     }
 
     /// Why `origin` did not do what was asked of it, as a reader is told.
-    pub fn said(&self, origin: &Outlook, error: &anyhow::Error) -> String {
+    pub fn said(&self, origin: &Origin, error: &anyhow::Error) -> String {
         self.not_allowed(origin, None, error)
             .unwrap_or_else(|| error.to_string())
     }
 
     /// As [`Self::said`], but that what is no refusal of the Server's is said
     /// with all that led to it.
-    pub fn said_at_length(&self, origin: &Outlook, error: &anyhow::Error) -> String {
+    pub fn said_at_length(&self, origin: &Origin, error: &anyhow::Error) -> String {
         self.not_allowed(origin, None, error).unwrap_or_else(|| {
             error
                 .downcast_ref::<SessionError>()
@@ -86,7 +86,7 @@ impl Refusals {
     /// be read before that, where `listing` says it could not.
     pub fn catalog_said(
         &self,
-        origin: &Outlook,
+        origin: &Origin,
         listing: Option<&anyhow::Error>,
         refresh: &anyhow::Error,
     ) -> String {

@@ -8,7 +8,7 @@ use shaman_client_model::issues::plain;
 use shaman_client_model::sidebar::words::compact_age;
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
-    IssueLabel, IssueState, IssueStateCategory, IssueUser, Outlook, SessionTimestamp,
+    IssueLabel, IssueState, IssueStateCategory, IssueUser, Origin, SessionTimestamp,
 };
 
 use super::{IssuesAct, does};
@@ -125,7 +125,7 @@ pub(crate) fn label_pill(label: &IssueLabel, kit: &Kit) -> El {
 }
 
 /// The Remote an issue is reached through, or nothing where that is this machine.
-pub(crate) fn origin_pill(origin: &Outlook, kit: &Kit) -> Option<El> {
+pub(crate) fn origin_pill(origin: &Origin, kit: &Kit) -> Option<El> {
     origin
         .remote_name()
         .map(|remote| pill(None, plain::one_line(remote), kit))

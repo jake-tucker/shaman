@@ -771,7 +771,7 @@ impl Window {
 
     /// Closes the Description editor over a Workspace of `origin`, which no longer lets this side change one, unless
     /// something was written in it: that stays, saying why it cannot be saved.
-    pub(crate) fn let_go_of_description_on(&mut self, origin: &shaman_protocol::Outlook) {
+    pub(crate) fn let_go_of_description_on(&mut self, origin: &shaman_protocol::Origin) {
         if self
             .model
             .workspace_picker_mut()

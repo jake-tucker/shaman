@@ -135,10 +135,10 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::{AttachOperationId, AttachOutcome, SessionAttach};
-    use shaman_protocol::{Outlook, SessionId, SessionReference};
+    use shaman_protocol::{Origin, SessionId, SessionReference};
 
     fn session() -> SessionReference {
-        SessionReference::new(Outlook::Local, SessionId::new())
+        SessionReference::new(Origin::Local, SessionId::new())
     }
 
     /// Attach work that never answers by itself, so the only way a test

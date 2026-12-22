@@ -50,7 +50,7 @@ use std::{path::PathBuf, time::Instant};
 use shaman_protocol::{
     ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
     CompactSessionRequest, CreateSessionRequest, Decision, FileChangeDiffs, MoveDestination,
-    MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutRequest, PromptDelivery, PromptId,
+    MoveOutcome, MoveSessionRequest, Origin, PrepareCheckoutRequest, PromptDelivery, PromptId,
     QuestionnaireId, QuestionnaireSubmission, SessionErrorCode, SessionListItem, SessionReference,
     SessionSnapshot, SettingsDiagnostic, TurnId, UpdateAgentSelectionRequest,
 };
@@ -148,7 +148,7 @@ pub enum ClientEvent {
     },
     /// An event of `origin`'s catalog stream.
     Catalog {
-        origin: Outlook,
+        origin: Origin,
         event: Box<ManagedEvent>,
         moment: Instant,
     },
@@ -157,21 +157,21 @@ pub enum ClientEvent {
     SettingsReported(Box<shaman_protocol::SettingsSnapshot>),
     /// One Remote Origin's loss has outlived the 1-second silent window and
     /// shows subdued `"Reconnecting"` (ADR-0123, ADR-0124).
-    ReconnectingElapsed(Outlook),
+    ReconnectingElapsed(Origin),
     /// One Origin's loss has outlived its grace (3 s for Remotes, 1 s for
     /// Local) and is `"Unreachable"`.
-    GraceElapsed(Outlook),
+    GraceElapsed(Origin),
     /// A single visible session stream stalled on an otherwise working
     /// connection (`"Refreshing session"`), or recovered cleanly.
-    SessionRefreshing { origin: Outlook, refreshing: bool },
+    SessionRefreshing { origin: Origin, refreshing: bool },
     /// An Origin is past recovering, its Pairing gone or its rows dropped.
-    OriginGone(Outlook),
+    OriginGone(Origin),
     /// A Remote's Pairing ended.
-    PairingEnded(Outlook),
+    PairingEnded(Origin),
     /// The Remote the Outlook is turned toward can no longer be worked in:
     /// what was about to be submitted there fails with `message`, and an open
     /// Session's draft comes home to the Landing.
-    RemoteLeft { origin: Outlook, message: String },
+    RemoteLeft { origin: Origin, message: String },
     /// The Remote the Outlook is turned toward failed for good, for `message`.
     RemoteFailed(String),
     /// `session` admitted the Prompt `prompt_id` this Client asked it to.
@@ -361,7 +361,7 @@ pub enum ReaderAct {
         moment: Instant,
     },
     /// Turn the Client toward another Server.
-    TurnOutlook(Outlook),
+    TurnOutlook(Origin),
     /// The Landing's Worktree intent was left behind by where the reader now
     /// works.
     LeaveWorktreeIntent,
@@ -674,7 +674,7 @@ pub struct Applied {
     /// Whether the Landing in view took the Agent Selection a Server said.
     pub landing_selection_taken: bool,
     /// The Origin an event says is newer than this Client.
-    pub newer: Option<Outlook>,
+    pub newer: Option<Origin>,
     /// The Attachments the Landing no longer binds, where turning the
     /// Outlook left them behind.
     pub left_behind: LeftBehind,
@@ -696,7 +696,7 @@ pub struct Applied {
     /// The Remote the Outlook was turned toward when its Pairing ended or it
     /// could not be spoken with: the model has already closed any open
     /// Session, moved its draft to the Landing, turned the Outlook to
-    /// `Outlook::Local`, and raised the Notice.
+    /// `Origin::Local`, and raised the Notice.
     pub outlook_left_remote: Option<crate::remotes::OutlookLeftRemote>,
     /// Where this machine's Server answered as another build than before:
     /// Shaman was updated under this Client, which hands over to the new one.
@@ -847,7 +847,7 @@ impl ClientModel {
                 // unknown change says that Server is newer than this build,
                 // whether or not the rest of it lands.
                 if taken.passed_over_a_change
-                    && let Outlook::Remote(name) = self.open_origin().clone()
+                    && let Origin::Remote(name) = self.open_origin().clone()
                 {
                     self.notices_mut().receive_newer_remote(&name);
                 }
@@ -984,10 +984,10 @@ impl ClientModel {
                 if matches!(*event, ManagedEvent::ServerShutdown(_)) {
                     self.open_mut().stop_loading();
                 }
-                self.take_checkouts_and_paths(&Outlook::Local, &event);
-                self.take_workspace_news(&Outlook::Local, &event);
-                self.take_issue_links(&Outlook::Local, &event);
-                self.take_work_news(&Outlook::Local, &event);
+                self.take_checkouts_and_paths(&Origin::Local, &event);
+                self.take_workspace_news(&Origin::Local, &event);
+                self.take_issue_links(&Origin::Local, &event);
+                self.take_work_news(&Origin::Local, &event);
                 let news = self.take_lifecycle_event(&event, moment);
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();

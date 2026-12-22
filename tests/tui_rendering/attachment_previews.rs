@@ -17,7 +17,7 @@ use shaman::{
     managed_client::SessionEvent,
     protocol::{
         AttachmentBinding, AttachmentDescriptor, AttachmentId, AttachmentKind, EffectiveSettings,
-        MessageRole, Outlook, SessionId, SessionRevision, SessionSnapshot, TextSpan,
+        MessageRole, Origin, SessionId, SessionRevision, SessionSnapshot, TextSpan,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CellSize, ClipboardRead,
@@ -1134,7 +1134,7 @@ fn a_thumbnail_fetch_goes_to_the_open_sessions_origin_for_the_selected_protocol(
     else {
         panic!("the frame asks for a thumbnail");
     };
-    assert_eq!(origin, Outlook::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(attachment_id, screenshot().id);
     assert_eq!(cell_size, CELL);
     assert_eq!(asked, protocol);

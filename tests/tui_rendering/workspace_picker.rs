@@ -22,7 +22,7 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AgentSelection, AutoSettle, ChildDirectory, DirectoryListing, DirectorySourceControl,
-        EffectiveSettings, ListDirectoryRequest, ModelAvailability, ModelCatalog, ModelId, Outlook,
+        EffectiveSettings, ListDirectoryRequest, ModelAvailability, ModelCatalog, ModelId, Origin,
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog, RepositoryId, ResolvedWorkspace,
         Session, SessionId, SessionListItem, SessionStatus, SessionSummary, SessionTimestamp,
         SidebarSettings, SidebarVisibility, SkillCatalog, SkillCatalogCapabilities,
@@ -2671,7 +2671,7 @@ fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
     let mut application = application_looking_at_studio();
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             event: ManagedEvent::WorkspaceListing(
                 crate::tui_rendering::support::workspace_listing(vec![registered(&workspace(&[
                     "local", "notes",
@@ -2681,7 +2681,7 @@ fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
         .expect("hear the local server's listing");
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Outlook::Remote("studio".to_owned()),
+            outlook: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::WorkspaceListing(
                 crate::tui_rendering::support::workspace_listing(vec![registered(&studio_work)]),
             ),
@@ -2696,7 +2696,7 @@ fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
             .expect("open the workspace picker"),
     );
 
-    assert_eq!(request.outlook(), &Outlook::Remote("studio".to_owned()));
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
     let rows = picker_rows(&application);
     assert!(
         rows.iter().any(|row| row.contains("work"))

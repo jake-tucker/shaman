@@ -8,7 +8,7 @@ use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AppearanceMode, CheckoutAssociation, CheckoutId,
     CheckoutKind, CheckoutRevision, CheckoutStateChanged, CheckoutSummary, EffectiveSettings,
     ExecutionDirectory, FileChange, FileChangeDiffSummary, FileChangeDiffs, FileDiff,
-    FileDiffSummary, Message, MessageId, MessageRole, MessageStatus, ModelAvailability, Outlook,
+    FileDiffSummary, Message, MessageId, MessageRole, MessageStatus, ModelAvailability, Origin,
     RepositoryId, Session, SessionId, SessionListItem, SessionReference, SessionRevision,
     SessionSnapshot, SessionStatus, SessionSummary, SessionTimestamp, SettingsSnapshot,
     SourceControlAvailability, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
@@ -691,7 +691,7 @@ pub(crate) fn worktree(root: PathBuf, kind: CheckoutKind) -> CheckoutAssociation
 /// `origin`'s Server reads the Worktree `association` names as standing on `branch`, as its Session catalog says.
 pub(crate) fn reads_branch(
     window: &mut Window,
-    origin: &Outlook,
+    origin: &Origin,
     association: &CheckoutAssociation,
     branch: &str,
 ) {
@@ -708,8 +708,8 @@ pub(crate) fn reads_branch(
     }));
     let moment = std::time::Instant::now();
     let _ = window.model.apply(match origin {
-        Outlook::Local => ClientEvent::Lifecycle { event, moment },
-        Outlook::Remote(_) => ClientEvent::Catalog {
+        Origin::Local => ClientEvent::Lifecycle { event, moment },
+        Origin::Remote(_) => ClientEvent::Catalog {
             origin: origin.clone(),
             event,
             moment,
@@ -718,7 +718,7 @@ pub(crate) fn reads_branch(
 }
 
 /// The window's Outlook turned toward `outlook`, as the reader turning it does.
-pub(crate) fn turned(window: &mut Window, outlook: Outlook) {
+pub(crate) fn turned(window: &mut Window, outlook: Origin) {
     let _ = window.model.apply(ClientEvent::Reader(
         shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook.clone()),
     ));
@@ -827,7 +827,7 @@ pub(crate) fn identity_standing() -> ManagedEvent {
 pub(crate) fn everywhere_listing(
     window: &mut Window,
     remotes_list: Vec<shaman_protocol::Remote>,
-    by_origin: Vec<(Outlook, Vec<SessionListItem>)>,
+    by_origin: Vec<(Origin, Vec<SessionListItem>)>,
 ) {
     remotes(window, remotes_list.clone());
     let sidebar = window.model.sidebar_mut();
@@ -848,7 +848,7 @@ pub(crate) fn everywhere_listing(
 }
 
 /// Marks `origin` as Unreachable (recovering), as its catalog stream reporting recovery does.
-pub(crate) fn mark_unreachable(window: &mut Window, origin: Outlook) {
+pub(crate) fn mark_unreachable(window: &mut Window, origin: Origin) {
     let recovering = ManagedEvent::Recovering(shaman_managed_client::RecoveryStatus {
         attempt: 1,
         retry_in: std::time::Duration::from_millis(50),

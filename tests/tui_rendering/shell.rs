@@ -92,7 +92,7 @@ fn headless_application_handles_terminal_and_managed_events_through_the_producti
     assert!(matches!(
         &managed_transition,
         ApplicationTransition::ResolveWorkspace {
-            outlook: shaman::protocol::Outlook::Local,
+            outlook: shaman::protocol::Origin::Local,
             ..
         }
     ));
@@ -919,7 +919,7 @@ fn recovering_view_retains_the_landing_composer_and_last_server_identity() {
 
     state
         .handle_event(ApplicationEvent::ReconnectGraceElapsed(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
         ))
         .expect("elapse the grace period");
     let screen = rendered_state_rows(&state).join("\n");
@@ -932,7 +932,7 @@ fn recovering_view_retains_the_landing_composer_and_last_server_identity() {
 #[test]
 fn palette_yields_ctrl_c_to_the_reconnect_overlay() {
     use super::support::{grace_elapses, invoke};
-    use shaman::{protocol::Outlook, tui::SemanticCommandId};
+    use shaman::{protocol::Origin, tui::SemanticCommandId};
     let workspace = workspace_dir();
     let mut app = connected_application(workspace.path());
     invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
@@ -949,7 +949,7 @@ fn palette_yields_ctrl_c_to_the_reconnect_overlay() {
         },
     )))
     .unwrap();
-    grace_elapses(&mut app, Outlook::Local);
+    grace_elapses(&mut app, Origin::Local);
     assert!(
         rendered_application_rows(&app)
             .join("\n")
@@ -1004,7 +1004,7 @@ fn reconnect_overlay_waits_for_the_grace_period_and_blocks_composer_input() {
 
     application
         .handle_event(ApplicationEvent::ReconnectGraceElapsed(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
         ))
         .expect("show delayed reconnect overlay");
     let prolonged = rendered_application_rows_at(&application, 80, 15).join("\n");
@@ -1089,7 +1089,7 @@ fn ended_session_subscription_requests_a_fresh_snapshot_for_reconciliation() {
             .handle_event(ApplicationEvent::SessionSubscriptionEnded)
             .expect("handle ended session subscription"),
         ApplicationTransition::SubscribeSession(shaman::protocol::SessionReference::new(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
             session_id,
         ))
     );
@@ -1161,7 +1161,7 @@ async fn headless_slash_settle_sets_the_open_session_aside_on_a_real_server() {
         named.session_id, session_id,
         "the command names the session the reader is in"
     );
-    assert_eq!(named.origin, shaman::protocol::Outlook::Local);
+    assert_eq!(named.origin, shaman::protocol::Origin::Local);
     assert!(
         set_aside,
         "and asks for it to be set aside rather than brought back"

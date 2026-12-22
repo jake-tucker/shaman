@@ -11,7 +11,7 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     Activity, ActivityStatus, DiffNotKept, FileChange, FileChangeDiffSummary, FileChangeDiffs,
-    FileDiff, FileDiffSummary, GroupPosture, MessageRole, MessageStatus, Outlook, SessionReference,
+    FileDiff, FileDiffSummary, GroupPosture, MessageRole, MessageStatus, Origin, SessionReference,
     SessionRevision, SessionSnapshot, SessionStatus, SessionTimestamp, SubagentTreeRevision,
     SubagentTreeSnapshot, TurnStatus,
 };
@@ -136,7 +136,7 @@ fn open_with_snapshot(
     );
     let _ = asked(&mut replies);
 
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
+    let reference = SessionReference::new(Origin::Local, snapshot.session.id);
     rt.update({
         let reference = reference.clone();
         move |window, _| window.open_session(reference)
@@ -197,7 +197,7 @@ fn header_is_blank_while_awaiting_transcript_and_entries_reorder_while_a_turn_wo
 
     // 1. Opening a Session before the Transcript is in hand: header has no count, body is blank.
     let session = fixtures::session();
-    let reference = SessionReference::new(Outlook::Local, session.id);
+    let reference = SessionReference::new(Origin::Local, session.id);
     rt.update({
         let reference = reference.clone();
         move |window, _| window.open_session(reference)
@@ -1061,8 +1061,8 @@ fn subagents_changes_are_listed_where_that_subagents_session_is_open() {
 
     let parent = fixtures::session();
     let child = fixtures::subagent_session(parent.id, "claude", Some("claude-sonnet-4-6"));
-    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
-    let child_ref = SessionReference::new(Outlook::Local, child.id);
+    let parent_ref = SessionReference::new(Origin::Local, parent.id);
+    let child_ref = SessionReference::new(Origin::Local, child.id);
 
     let mut parent_snap = fixtures::snapshot(&parent, "Parent session");
     let pt = fixtures::turn(TurnStatus::Completed);
@@ -1176,7 +1176,7 @@ fn two_sections_share_a_short_aside_by_need_and_neither_collapses() {
     let ws = fixtures::workspace();
     let build_case = |subagent_count: usize, file_count: usize| -> Runtime<Window> {
         let parent = fixtures::session();
-        let parent_ref = SessionReference::new(Outlook::Local, parent.id);
+        let parent_ref = SessionReference::new(Origin::Local, parent.id);
         let mut snapshot = fixtures::snapshot(&parent, "Short aside");
         let turn = fixtures::turn(TurnStatus::Completed);
         let turn_id = turn.id;
@@ -1293,7 +1293,7 @@ fn two_sections_share_a_short_aside_by_need_and_neither_collapses() {
 /// Provider the Remote lists by the plug and its own name, as one on this machine is.
 #[test]
 fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_in_the_aside() {
-    let studio = Outlook::Remote("studio".to_owned());
+    let studio = Origin::Remote("studio".to_owned());
     let mut session = fixtures::session();
     session.agent_selection = Some(shaman_protocol::AgentSelection {
         provider: shaman_protocol::ProviderId::new("gemini"),
@@ -1392,7 +1392,7 @@ fn switching_sessions_keeps_aside_changes_mounted_and_restores_visited_sessions(
 
     // 1. Hydrate Session A with one changed file.
     let session_a = fixtures::session();
-    let ref_a = SessionReference::new(Outlook::Local, session_a.id);
+    let ref_a = SessionReference::new(Origin::Local, session_a.id);
     let mut snap_a = fixtures::snapshot(&session_a, "Session A");
     let turn_a = fixtures::turn(shaman_protocol::TurnStatus::Completed);
     let turn_a_id = turn_a.id;
@@ -1420,7 +1420,7 @@ fn switching_sessions_keeps_aside_changes_mounted_and_restores_visited_sessions(
 
     // 2. Switch to an unvisited Session B — before SessionAttached arrives, Changes stays mounted.
     let session_b = fixtures::session();
-    let ref_b = SessionReference::new(Outlook::Local, session_b.id);
+    let ref_b = SessionReference::new(Origin::Local, session_b.id);
     rt.update({
         let ref_b = ref_b.clone();
         move |w, _| w.open_session(ref_b)

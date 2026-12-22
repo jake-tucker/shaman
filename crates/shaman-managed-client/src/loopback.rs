@@ -8,7 +8,7 @@ use shaman_client::{Transport, TransportResponse, TryNow};
 use tokio::sync::watch;
 
 use crate::protocol::{
-    AwaitAllowedQuery, Outlook, PeerCapability, RuntimeDescriptor, SessionError, SessionErrorCode,
+    AwaitAllowedQuery, Origin, PeerCapability, RuntimeDescriptor, SessionError, SessionErrorCode,
 };
 
 /// Reaches one Outlook's work through the local Server the descriptor names
@@ -17,7 +17,7 @@ use crate::protocol::{
 pub(crate) struct LoopbackTransport {
     http: reqwest::Client,
     descriptor: watch::Receiver<RuntimeDescriptor>,
-    outlook: Outlook,
+    outlook: Origin,
     /// The local Server instance this transport is bound to, where it is:
     /// once another replaces it, every request fails terminally.
     pinned: Option<uuid::Uuid>,
@@ -27,7 +27,7 @@ impl LoopbackTransport {
     pub(crate) fn new(
         http: reqwest::Client,
         descriptor: watch::Receiver<RuntimeDescriptor>,
-        outlook: Outlook,
+        outlook: Origin,
     ) -> Self {
         Self {
             http,
@@ -60,7 +60,7 @@ impl LoopbackTransport {
                 unreachable("the local server's address cannot hold a path".to_owned())
             })?;
             segments.clear();
-            if let Outlook::Remote(name) = &self.outlook {
+            if let Origin::Remote(name) = &self.outlook {
                 // The name is one segment, whatever it holds.
                 segments.extend(["v1", "remotes", name]);
             }
@@ -117,7 +117,7 @@ impl Transport for LoopbackTransport {
     /// new one.
     async fn allowed_again(&self, wanted: Option<PeerCapability>) {
         let descriptor = self.descriptor.borrow().clone();
-        let Outlook::Remote(name) = &self.outlook else {
+        let Origin::Remote(name) = &self.outlook else {
             return self.try_now().heard().await;
         };
         let Ok(mut url) = reqwest::Url::parse(&descriptor.base_url) else {
@@ -255,12 +255,12 @@ mod tests {
         let local = LoopbackTransport::new(
             crate::loopback_http_client(),
             watched.clone(),
-            Outlook::Local,
+            Origin::Local,
         );
         let remote = LoopbackTransport::new(
             crate::loopback_http_client(),
             watched,
-            Outlook::Remote("lab/east?#".into()),
+            Origin::Remote("lab/east?#".into()),
         );
         let request = || get("/v1/session-events?warm_models=true");
 
@@ -287,7 +287,7 @@ mod tests {
     async fn a_local_server_not_answering_is_a_failure_to_reach_in_the_wires_terms() {
         let (_source, watched) = watch::channel(descriptor("http://127.0.0.1:9".to_owned()));
         let transport =
-            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Origin::Local);
 
         let Err(error) = transport.send(get("/v1/session-events")).await else {
             panic!("nothing answers on the discard port");
@@ -311,7 +311,7 @@ mod tests {
     async fn a_new_local_server_found_says_to_try_now() {
         let (source, watched) = watch::channel(descriptor("http://127.0.0.1:9".to_owned()));
         let transport =
-            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Origin::Local);
         let mut try_now = transport.try_now();
 
         source.send_replace(descriptor("http://127.0.0.1:10".to_owned()));
@@ -328,7 +328,7 @@ mod tests {
         let found = descriptor(base_url.clone());
         let (source, watched) = watch::channel(found.clone());
         let transport =
-            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Origin::Local);
         let pinned = transport.pinned();
         let request = || get("/v1/sessions/one/events");
 
@@ -398,7 +398,7 @@ mod tests {
         let (base_url, server) = ending_server(session_id).await;
         let (found, watched) = tokio::sync::watch::channel(descriptor(base_url.clone()));
         let transport =
-            LoopbackTransport::new(crate::loopback_http_client(), watched, Outlook::Local);
+            LoopbackTransport::new(crate::loopback_http_client(), watched, Origin::Local);
         let hour = std::time::Duration::from_secs(3600);
         // Attached as a Client attaches, through the commands over a loopback
         // transport, which pins the attached stream itself.
@@ -465,7 +465,7 @@ mod tests {
             std::sync::Arc::new(LoopbackTransport::new(
                 crate::loopback_http_client(),
                 descriptor,
-                Outlook::Remote("workstation".into()),
+                Origin::Remote("workstation".into()),
             )),
             timings(),
         );

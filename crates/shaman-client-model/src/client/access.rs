@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use shaman_protocol::{
-    ApprovalPosture, ExecutionDirectory, ExecutionDirectoryStatus, Outlook, PeerCapability, Remote,
+    ApprovalPosture, ExecutionDirectory, ExecutionDirectoryStatus, Origin, PeerCapability, Remote,
     RepositoryLocation, ResolvedWorkspace, SessionReference, UpdateApprovalPostureRequest,
     Workspace,
 };
@@ -44,19 +44,19 @@ impl ClientModel {
 
     /// What `origin` lets this side do there. This machine's own Server, and
     /// a Remote that says nothing of it, limit nothing.
-    pub fn access_on(&self, origin: &Outlook) -> &RemoteAccess {
+    pub fn access_on(&self, origin: &Origin) -> &RemoteAccess {
         self.access.on(origin)
     }
 
     /// Why the directories of `origin`'s machine may not be browsed, nor
     /// asked after, where they may not.
-    pub fn why_browsing_not_allowed(&self, origin: &Outlook) -> Option<String> {
+    pub fn why_browsing_not_allowed(&self, origin: &Origin) -> Option<String> {
         self.access_on(origin)
             .why_not_allowed(PeerCapability::FilesystemRead)
     }
 
     /// Why `origin`'s usage metrics may not be read, where they may not.
-    pub fn why_metrics_not_allowed(&self, origin: &Outlook) -> Option<String> {
+    pub fn why_metrics_not_allowed(&self, origin: &Origin) -> Option<String> {
         self.access_on(origin)
             .why_not_allowed(PeerCapability::UsageRead)
     }
@@ -119,14 +119,14 @@ impl ClientModel {
     /// Whether what is done to a Session on `origin` goes nowhere as things
     /// stand: its Remote does not answer, or does not let this side operate
     /// Sessions.
-    pub fn acts_on_origin_are_refused(&self, origin: &Outlook) -> bool {
+    pub fn acts_on_origin_are_refused(&self, origin: &Origin) -> bool {
         self.connection.is_unreachable(origin) || !self.access_on(origin).operates()
     }
 
     /// Refuses an act on a Session of `origin` where that is an Unreachable
     /// Remote or one that does not let this side operate Sessions, saying why
     /// on the composer line; answers whether it did.
-    pub fn refuse_act_on(&mut self, origin: &Outlook) -> bool {
+    pub fn refuse_act_on(&mut self, origin: &Origin) -> bool {
         if self.refuse_origin_if_unreachable(origin).is_some() {
             return true;
         }
@@ -241,7 +241,7 @@ impl ClientModel {
     /// Notes what an event of `origin`'s catalog says of its Sessions being
     /// read: it may refuse them before this machine's Server has said it
     /// does, and reading them whole ends that.
-    pub(crate) fn note_catalog_access(&mut self, origin: &Outlook, event: &ManagedEvent) -> bool {
+    pub(crate) fn note_catalog_access(&mut self, origin: &Origin, event: &ManagedEvent) -> bool {
         match event {
             ManagedEvent::RemoteForbidden(_) => self.refused_catalogs.insert(origin.clone()),
             ManagedEvent::SessionCatalogReconciled(_) => self.refused_catalogs.remove(origin),
@@ -283,7 +283,7 @@ impl ClientModel {
         self.share_access();
 
         for remote in self.remotes.listed() {
-            let origin = Outlook::Remote(remote.name.clone());
+            let origin = Origin::Remote(remote.name.clone());
             if let Some(chosen) = self.landing.approval_posture(&origin)
                 && self
                     .access

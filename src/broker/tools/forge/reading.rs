@@ -16,7 +16,7 @@ use crate::{
         pull_request_reading::{BODY_BYTES, DIFF_BYTES},
     },
     protocol::{
-        Outlook, PULL_REQUEST_CI_LOGS_PATH, PULL_REQUEST_LIST_PATH, PULL_REQUEST_READ_PATH,
+        Origin, PULL_REQUEST_CI_LOGS_PATH, PULL_REQUEST_LIST_PATH, PULL_REQUEST_READ_PATH,
         PullRequestCiLogs, PullRequestCiLogsRequest, PullRequestListRequest, PullRequestListState,
         PullRequestListing, PullRequestReading, PullRequestSection, ReadPullRequestRequest,
     },
@@ -31,11 +31,11 @@ pub(super) const AGENT: Priority = Priority::Broker;
 impl Asked<'_> {
     /// The Server the call reaches: this one, but where a Sidekick names
     /// another.
-    pub(super) fn origin(&self) -> Result<Outlook, ToolRefusal> {
+    pub(super) fn origin(&self) -> Result<Origin, ToolRefusal> {
         if self.call.profile.is_sidekick() {
             origins::origin(self.tool.into(), &self.call.arguments)
         } else {
-            Ok(Outlook::Local)
+            Ok(Origin::Local)
         }
     }
 }
@@ -95,12 +95,12 @@ impl BrokerTools {
             ));
         }
         let reading = match asked.origin()? {
-            Outlook::Remote(remote) => self
+            Origin::Remote(remote) => self
                 .operations
                 .ask_forge_at(&remote, PULL_REQUEST_READ_PATH, &request)
                 .await
                 .map_err(telling::remote_refusal)?,
-            Outlook::Local => {
+            Origin::Local => {
                 let stand = self.own_stand(asked)?;
                 services
                     .pull_requests
@@ -138,12 +138,12 @@ impl BrokerTools {
             cursor: given.reference("cursor")?,
         };
         let listing: PullRequestListing = match asked.origin()? {
-            Outlook::Remote(remote) => self
+            Origin::Remote(remote) => self
                 .operations
                 .ask_forge_at(&remote, PULL_REQUEST_LIST_PATH, &request)
                 .await
                 .map_err(telling::remote_refusal)?,
-            Outlook::Local => {
+            Origin::Local => {
                 let stand = self.own_stand(asked)?;
                 services
                     .pull_requests
@@ -188,12 +188,12 @@ impl BrokerTools {
                 .and_then(|lines| u32::try_from(lines).ok()),
         };
         let logs: PullRequestCiLogs = match asked.origin()? {
-            Outlook::Remote(remote) => self
+            Origin::Remote(remote) => self
                 .operations
                 .ask_forge_at(&remote, PULL_REQUEST_CI_LOGS_PATH, &request)
                 .await
                 .map_err(telling::remote_refusal)?,
-            Outlook::Local => {
+            Origin::Local => {
                 let stand = self.own_stand(asked)?;
                 services
                     .pull_requests

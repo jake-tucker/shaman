@@ -43,7 +43,7 @@ use shaman_client_model::{
 };
 use shaman_managed_client::{ManagedClient, SessionStreamError, SessionSubscription};
 use shaman_protocol::{
-    ExecutionDirectoryStatus, Outlook, PromptDelivery, PromptId, SessionId, SessionReference,
+    ExecutionDirectoryStatus, Origin, PromptDelivery, PromptId, SessionId, SessionReference,
     SessionRevision, SessionUpdate,
 };
 use tokio::sync::mpsc::Sender;
@@ -174,8 +174,8 @@ impl Schedule {
             inbox: VecDeque::new(),
             asked: Asked::Landing,
             sessions: [
-                SessionReference::new(Outlook::Local, SessionId::new()),
-                SessionReference::new(Outlook::Local, SessionId::new()),
+                SessionReference::new(Origin::Local, SessionId::new()),
+                SessionReference::new(Origin::Local, SessionId::new()),
             ],
             feeds: Vec::new(),
             revisions: HashMap::new(),
@@ -354,7 +354,7 @@ impl Schedule {
             refused_in: None,
         });
         self.arrive(Arrival::Submission(SubmissionResult::SessionCreated {
-            outlook: Outlook::Local,
+            outlook: Origin::Local,
             snapshot: Box::new(snapshot),
         }));
         true
@@ -451,7 +451,7 @@ impl Schedule {
         };
         self.log.push("the catalog speaks".to_owned());
         self.arrive(Arrival::Catalog {
-            origin: Outlook::Local,
+            origin: Origin::Local,
             id: 0,
             event,
         });
@@ -549,9 +549,9 @@ impl Schedule {
             }
             4 | 5 => {
                 let outlook = if act == 4 {
-                    Outlook::Remote("studio".to_owned())
+                    Origin::Remote("studio".to_owned())
                 } else {
-                    Outlook::Local
+                    Origin::Local
                 };
                 if self.model.outlook() == &outlook {
                     return Vec::new();
@@ -585,7 +585,7 @@ impl Schedule {
             _ => {
                 let on_landing = self.model.open().route().is_none()
                     && self.model.provisional().is_none()
-                    && self.model.outlook() == &Outlook::Local;
+                    && self.model.outlook() == &Origin::Local;
                 if !on_landing {
                     return Vec::new();
                 }

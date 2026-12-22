@@ -28,9 +28,9 @@ use std::{
 };
 
 use shaman_protocol::{
-    LatestTurnStatus, NotificationEvents, Outlook, Remote, RemoteStatus, SessionId,
-    SessionListItem, SessionReference, SessionStandingInputs, SessionSummary, SessionTimestamp,
-    TurnStatus, Workspace,
+    LatestTurnStatus, NotificationEvents, Origin, Remote, RemoteStatus, SessionId, SessionListItem,
+    SessionReference, SessionStandingInputs, SessionSummary, SessionTimestamp, TurnStatus,
+    Workspace,
 };
 
 use crate::{
@@ -125,7 +125,7 @@ impl NotificationCall {
 
     /// The Outlook choosing this call looks from: the top-level Session's
     /// Origin, whose tree holds the Session it opens, wherever that lives.
-    pub const fn outlook(&self) -> &Outlook {
+    pub const fn outlook(&self) -> &Origin {
         &self.session.origin
     }
 
@@ -252,23 +252,23 @@ pub struct Notifications {
     hold_paired_remote_catalogs: bool,
     has_attention: bool,
     outcome_hold_delay: Duration,
-    origin_sync: HashMap<Outlook, OriginSync>,
+    origin_sync: HashMap<Origin, OriginSync>,
     tracked: HashMap<SessionReference, TrackedSession>,
     standing: HashMap<SessionReference, StandingNotification>,
     held: HashMap<SessionReference, HeldOutcome>,
-    awaiting_dispatch: HashMap<Outlook, SessionListRequest>,
+    awaiting_dispatch: HashMap<Origin, SessionListRequest>,
     own_unfocused_views: HashMap<SessionReference, u32>,
     /// Remotes whose catalog stream or status failed as incompatible
     /// (`Behind` or `Ahead`) in this run: excluded from background
     /// notification polling until they heal or are removed, preventing
     /// reconnect loops while keeping the Pairing standing on the Server.
-    incompatible_origins: HashSet<Outlook>,
+    incompatible_origins: HashSet<Origin>,
     /// The Client's own Pairings, which a remote Subagent's Intervention is
     /// targeted through.
     pairings: Pairings,
     /// The Remotes that do not answer now: what their Subagents owe stands
     /// withdrawn until they do.
-    unreachable: HashSet<Outlook>,
+    unreachable: HashSet<Origin>,
     /// What each Remote allows: of one that does not let this side read its
     /// Sessions nothing is held or asked, and the Interventions of one that
     /// does not let it answer them call nobody here.
@@ -281,7 +281,7 @@ impl Notifications {
     /// until asked.
     pub fn new(current_workspace: impl Into<Workspace>) -> Self {
         let mut origin_sync = HashMap::new();
-        origin_sync.insert(Outlook::Local, OriginSync::AwaitingInitial);
+        origin_sync.insert(Origin::Local, OriginSync::AwaitingInitial);
         Self {
             listing: SessionListing::scoped(
                 SessionListSurface::Notifications,
@@ -314,7 +314,7 @@ impl Notifications {
     /// for nothing until it answers again, so every Notification standing for
     /// one is handed to what else its tree still owes — raised again for
     /// that — or withdrawn where nothing else is owed.
-    pub(crate) fn note_unreachable(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+    pub(crate) fn note_unreachable(&mut self, origin: &Origin) -> Vec<NotificationChange> {
         if !self.unreachable.insert(origin.clone()) {
             return Vec::new();
         }
@@ -370,7 +370,7 @@ impl Notifications {
     /// raised again, as owing anew.
     pub(crate) fn note_reachable(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         open_route: Option<&SessionReference>,
         setting: NotificationEvents,
         now: Instant,
@@ -505,7 +505,7 @@ impl Notifications {
     }
 
     /// The Sessions currently held for `origin`.
-    pub fn sessions_for(&self, origin: &Outlook) -> &[ListedSession] {
+    pub fn sessions_for(&self, origin: &Origin) -> &[ListedSession] {
         self.listing.sessions_for(origin)
     }
 
@@ -532,7 +532,7 @@ impl Notifications {
     /// Hands over every pending `ListSessions` ask queued for the model's
     /// whole-Server catalog, once each, in deterministic Origin order.
     pub fn take_listing_requests(&mut self) -> Vec<SessionListRequest> {
-        let mut requests: Vec<(Outlook, SessionListRequest)> =
+        let mut requests: Vec<(Origin, SessionListRequest)> =
             self.awaiting_dispatch.drain().collect();
         requests.sort_by(|(left, _), (right, _)| left.cmp(right));
         requests.into_iter().map(|(_, request)| request).collect()
@@ -560,7 +560,7 @@ impl Notifications {
                 if remote.status == RemoteStatus::Revoked {
                     continue;
                 }
-                let origin = Outlook::Remote(remote.name.clone());
+                let origin = Origin::Remote(remote.name.clone());
                 if !self.origin_sync.contains_key(&origin) {
                     self.origin_sync
                         .insert(origin.clone(), OriginSync::AwaitingInitial);
@@ -569,14 +569,14 @@ impl Notifications {
             }
         } else {
             self.awaiting_dispatch
-                .retain(|origin, _| *origin == Outlook::Local);
+                .retain(|origin, _| *origin == Origin::Local);
         }
     }
 
     /// Remote catalog streams the runtime should keep open for notifications:
     /// empty unless `hold_paired_remote_catalogs` is enabled, in which case
     /// every paired non-Revoked Remote not currently known to be incompatible.
-    pub(crate) fn catalog_origins(&self, known_remotes: &[Remote]) -> HashSet<Outlook> {
+    pub(crate) fn catalog_origins(&self, known_remotes: &[Remote]) -> HashSet<Origin> {
         if !self.hold_paired_remote_catalogs {
             return HashSet::new();
         }
@@ -586,9 +586,9 @@ impl Notifications {
                 remote.status != RemoteStatus::Revoked
                     && !self
                         .incompatible_origins
-                        .contains(&Outlook::Remote(remote.name.clone()))
+                        .contains(&Origin::Remote(remote.name.clone()))
             })
-            .map(|remote| Outlook::Remote(remote.name.clone()))
+            .map(|remote| Origin::Remote(remote.name.clone()))
             .collect()
     }
 
@@ -662,7 +662,7 @@ impl Notifications {
     /// Takes an event of `origin`'s lifecycle or catalog stream.
     pub(crate) fn take_origin_event(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         event: &ManagedEvent,
         open_route: Option<&SessionReference>,
         setting: NotificationEvents,
@@ -670,18 +670,18 @@ impl Notifications {
     ) -> Vec<NotificationChange> {
         let mut out = Vec::new();
         match event {
-            ManagedEvent::Connected(_) if *origin == Outlook::Local => {
-                let sync = self.origin_sync.entry(Outlook::Local).or_default();
+            ManagedEvent::Connected(_) if *origin == Origin::Local => {
+                let sync = self.origin_sync.entry(Origin::Local).or_default();
                 if *sync == OriginSync::Live {
                     *sync = OriginSync::Reconciling;
                     self.held.retain(|session, _| session.origin != *origin);
                     self.own_unfocused_views
                         .retain(|session, _| session.origin != *origin);
                 }
-                self.queue_listing(Outlook::Local);
+                self.queue_listing(Origin::Local);
             }
-            ManagedEvent::Connecting if *origin == Outlook::Local => {
-                if let Some(sync) = self.origin_sync.get_mut(&Outlook::Local)
+            ManagedEvent::Connecting if *origin == Origin::Local => {
+                if let Some(sync) = self.origin_sync.get_mut(&Origin::Local)
                     && *sync == OriginSync::Live
                 {
                     *sync = OriginSync::Reconciling;
@@ -968,7 +968,7 @@ impl Notifications {
     ) -> Vec<NotificationChange> {
         let mut out = Vec::new();
         for remote in remotes {
-            let origin = Outlook::Remote(remote.name.clone());
+            let origin = Origin::Remote(remote.name.clone());
             match remote.status {
                 RemoteStatus::Revoked => {
                     out.extend(self.purge_origin(&origin));
@@ -1003,7 +1003,7 @@ impl Notifications {
     /// Marks `origin` as incompatible (`Behind` or `Ahead`) for this run,
     /// purging its cached catalog and standing Notifications without dropping
     /// the Pairing itself.
-    pub(crate) fn mark_incompatible(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+    pub(crate) fn mark_incompatible(&mut self, origin: &Origin) -> Vec<NotificationChange> {
         let out = self.purge_origin(origin);
         self.incompatible_origins.insert(origin.clone());
         out
@@ -1011,7 +1011,7 @@ impl Notifications {
 
     /// Purges every listing, baseline, held outcome, and standing Notification
     /// for a removed or failed Remote, withdrawing each standing Notification.
-    pub(crate) fn purge_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+    pub(crate) fn purge_origin(&mut self, origin: &Origin) -> Vec<NotificationChange> {
         self.incompatible_origins.remove(origin);
         self.unreachable.remove(origin);
         self.listing.remove_origin_catalog(origin);
@@ -1060,7 +1060,7 @@ impl Notifications {
         if renames.is_empty() {
             return Vec::new();
         }
-        let mut requeue: Vec<Outlook> = self
+        let mut requeue: Vec<Origin> = self
             .origin_sync
             .iter()
             .filter_map(|(origin, sync)| {
@@ -1116,12 +1116,12 @@ impl Notifications {
         out
     }
 
-    fn tracks_origin_for_listing(&self, origin: &Outlook) -> bool {
-        *origin == Outlook::Local
+    fn tracks_origin_for_listing(&self, origin: &Origin) -> bool {
+        *origin == Origin::Local
             || (self.hold_paired_remote_catalogs && self.access.on(origin).reads())
     }
 
-    fn queue_listing(&mut self, origin: Outlook) {
+    fn queue_listing(&mut self, origin: Origin) {
         let request = self.listing.catch_up_origin(origin.clone());
         self.awaiting_dispatch.insert(origin, request);
     }
@@ -1173,7 +1173,7 @@ impl Notifications {
 
     fn reconcile_origin_listing(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         open_route: Option<&SessionReference>,
         setting: NotificationEvents,
         now: Instant,
@@ -1237,7 +1237,7 @@ impl Notifications {
 
     fn remove_missing_sessions(
         &mut self,
-        origin: &Outlook,
+        origin: &Origin,
         present: &HashSet<SessionReference>,
         out: &mut Vec<NotificationChange>,
     ) {
@@ -1555,7 +1555,7 @@ fn first_owed_intervention(
     heading: &SessionReference,
     inputs: &SessionStandingInputs,
     pairings: &Pairings,
-    unreachable: &HashSet<Outlook>,
+    unreachable: &HashSet<Origin>,
     access: &KnownAccess,
 ) -> Option<OwedIntervention> {
     let own = |intervention| OwedIntervention {

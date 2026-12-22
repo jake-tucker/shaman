@@ -54,7 +54,7 @@ impl ApprovalPanel {
     }
 
     /// Closes the visible Approval panel if it belongs to `origin`.
-    pub(super) fn forget_origin(&mut self, origin: &crate::protocol::Outlook) {
+    pub(super) fn forget_origin(&mut self, origin: &crate::protocol::Origin) {
         self.inner.forget_origin(origin);
     }
 

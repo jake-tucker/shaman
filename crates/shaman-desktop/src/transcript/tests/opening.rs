@@ -217,9 +217,9 @@ fn drawing_in(styles: &crate::theme::Styles) -> Drawing {
         syntax: styles.syntax,
         ansi: styles.ansi,
         workspace: fixtures::workspace(),
-        origin: shaman_protocol::Outlook::Local,
+        origin: shaman_protocol::Origin::Local,
         session: SessionReference::new(
-            shaman_protocol::Outlook::Local,
+            shaman_protocol::Origin::Local,
             shaman_protocol::SessionId::new(),
         ),
         pairings: shaman_client_model::pairings::Pairings::default(),

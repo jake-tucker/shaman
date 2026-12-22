@@ -10,7 +10,7 @@ use shaman_client_model::events::SessionEvent;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     AgentSelection, CacheWritePrice, ContextBreakdown, ContextFill, ContextItem, ContextPart,
-    ContextSource, Cost, CostTotal, LapsePenalty, ModelId, Outlook, PromptCache, ProviderId,
+    ContextSource, Cost, CostTotal, LapsePenalty, ModelId, Origin, PromptCache, ProviderId,
     SessionReference, SessionSnapshot, SessionTimestamp,
 };
 
@@ -45,7 +45,7 @@ fn open_session(
         w.session_clock = SessionClock::at(now_cell);
     });
     let session = fixtures::session();
-    let reference = SessionReference::new(Outlook::Local, session.id);
+    let reference = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Draw the context view");
     build(&mut snapshot);
     rt.update({
@@ -999,7 +999,7 @@ fn shut_aside_defers_eager_breakdown_fetch_until_aside_reopens() {
         w.panes.aside.set_open(false);
     });
     let session = fixtures::session();
-    let reference = SessionReference::new(Outlook::Local, session.id);
+    let reference = SessionReference::new(Origin::Local, session.id);
     let mut snapshot = fixtures::snapshot(&session, "Shut aside test");
     snapshot.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
     snapshot.session.context_fill = Some(ContextFill {
@@ -1179,7 +1179,7 @@ fn switching_to_unvisited_session_holds_previous_context_and_position_while_load
 
     // Switch to an unvisited session without delivering its snapshot yet.
     let next_session = fixtures::session();
-    let next_ref = SessionReference::new(Outlook::Local, next_session.id);
+    let next_ref = SessionReference::new(Origin::Local, next_session.id);
     switch_to(&mut rt, &next_ref);
     rt.frame(1.0 / 60.0);
 
@@ -1237,7 +1237,7 @@ fn switching_to_unvisited_session_holds_previous_context_and_position_while_load
 
     // Switching to a session that hydrates with empty telemetry hides Context once it lands.
     let empty_session = fixtures::session();
-    let empty_ref = SessionReference::new(Outlook::Local, empty_session.id);
+    let empty_ref = SessionReference::new(Origin::Local, empty_session.id);
     switch_to(&mut rt, &empty_ref);
     assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
 
@@ -1310,7 +1310,7 @@ fn switching_back_to_visited_session_restores_cached_telemetry_and_breakdown_imm
 
     // Visit session B and load its breakdown.
     let session_b = fixtures::session();
-    let ref_b = SessionReference::new(Outlook::Local, session_b.id);
+    let ref_b = SessionReference::new(Origin::Local, session_b.id);
     switch_to(&mut rt, &ref_b);
     let mut snap_b = fixtures::snapshot(&session_b, "Subagent B");
     snap_b.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
@@ -1433,7 +1433,7 @@ fn landing_and_attach_error_clear_held_context_while_band_pill_and_dividers_stay
     assert!(find(&rt, BAND_CONTEXT_PILL_KEY).is_some());
 
     let next_session = fixtures::session();
-    let next_ref = SessionReference::new(Outlook::Local, next_session.id);
+    let next_ref = SessionReference::new(Origin::Local, next_session.id);
     switch_to(&mut rt, &next_ref);
     assert!(
         find(&rt, BAND_CONTEXT_PILL_KEY).is_some(),
@@ -1455,7 +1455,7 @@ fn landing_and_attach_error_clear_held_context_while_band_pill_and_dividers_stay
     // waiting_for_remote clears held context immediately rather than keeping stale numbers on screen.
     rt.update(|w, _| w.panes.aside.set_open(true));
     let third = fixtures::session();
-    let third_ref = SessionReference::new(Outlook::Local, third.id);
+    let third_ref = SessionReference::new(Origin::Local, third.id);
     let mut third_snap = fixtures::snapshot(&third, "Third");
     third_snap.session.context_fill = Some(ContextFill {
         occupied_tokens: 40_000,
@@ -1473,7 +1473,7 @@ fn landing_and_attach_error_clear_held_context_while_band_pill_and_dividers_stay
     assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
 
     let remote_session = fixtures::session();
-    let remote_ref = SessionReference::new(Outlook::Remote("studio".to_owned()), remote_session.id);
+    let remote_ref = SessionReference::new(Origin::Remote("studio".to_owned()), remote_session.id);
     switch_to(&mut rt, &remote_ref);
     hand(
         &mut rt,

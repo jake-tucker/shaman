@@ -502,7 +502,7 @@ mod tests {
     use shaman_client_model::events::ManagedEvent;
     use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
     use shaman_protocol::{
-        AppearanceMode, Outlook, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
+        AppearanceMode, Origin, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
     };
 
     use super::*;
@@ -736,7 +736,7 @@ mod tests {
         hand(
             &mut rt,
             RuntimeEvent::Catalog {
-                origin: Outlook::Remote("studio".to_owned()),
+                origin: Origin::Remote("studio".to_owned()),
                 event: ManagedEvent::ChangeSkipped,
             },
         );

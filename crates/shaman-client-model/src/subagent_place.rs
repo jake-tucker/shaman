@@ -8,7 +8,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
-use shaman_protocol::{Activity, Outlook, SessionId, SessionReference};
+use shaman_protocol::{Activity, Origin, SessionId, SessionReference};
 
 use crate::checkouts_and_paths::CheckoutsAndPaths;
 use crate::pairings::{Named, Pairings, Reach};
@@ -94,7 +94,7 @@ pub fn entry_place(paths: &CheckoutsAndPaths, location: &EntryLocation, reach: &
 fn place(
     paths: &CheckoutsAndPaths,
     remote: Option<String>,
-    lives_on: Option<&Outlook>,
+    lives_on: Option<&Origin>,
     workspace_path: &Path,
 ) -> Place {
     Place {
@@ -117,7 +117,7 @@ fn place(
 /// and naming its Workspace through `paths`.
 #[derive(Clone, Copy)]
 pub struct SpawnPlaces<'a> {
-    pub heading: &'a Outlook,
+    pub heading: &'a Origin,
     pub pairings: &'a Pairings,
     pub paths: &'a CheckoutsAndPaths,
 }

@@ -50,7 +50,7 @@ use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
 };
 use shaman_protocol::{
-    Message, MessageRole, MessageStatus, Outlook, PromptDelivery, SessionChange, SessionReference,
+    Message, MessageRole, MessageStatus, Origin, PromptDelivery, SessionChange, SessionReference,
     Workspace,
 };
 
@@ -133,9 +133,9 @@ impl Window {
     /// Remote catalog streams the runtime must keep open for the window: every Remote the Sidebar's scope follows,
     /// the current Outlook where it is a Remote, any Remote carrying Sessions in the followed Subagent tree, and every
     /// paired non-Revoked Remote held for Notifications.
-    pub(crate) fn catalog_origins(&self) -> HashSet<Outlook> {
+    pub(crate) fn catalog_origins(&self) -> HashSet<Origin> {
         let mut origins = self.model.sidebar().catalog_origins();
-        if matches!(self.model.outlook(), Outlook::Remote(_)) {
+        if matches!(self.model.outlook(), Origin::Remote(_)) {
             origins.insert(self.model.outlook().clone());
         }
         origins.extend(self.model.subagent_tree().catalog_origins());
@@ -340,8 +340,8 @@ impl Window {
             }
             Event::Own(answer) => return self.take_own(tx, answer),
         };
-        let mut catalog_was_unreachable: Option<Outlook> = None;
-        let mut remote_failed_origin: Option<Outlook> = None;
+        let mut catalog_was_unreachable: Option<Origin> = None;
+        let mut remote_failed_origin: Option<Origin> = None;
         let event = match event {
             RuntimeEvent::Lifecycle(event) => return self.take_lifecycle(tx, event),
             RuntimeEvent::SessionStreamEnded => {
@@ -844,7 +844,7 @@ impl Window {
     }
 
     /// Updates the Sidebar's listing and reachability tracking for one Origin's catalog event.
-    fn take_sidebar_catalog_event(&mut self, origin: &Outlook, event: &ManagedEvent) {
+    fn take_sidebar_catalog_event(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {
             ManagedEvent::SessionTitleChanged(changed) => {
                 self.note_session_title_changed(
@@ -949,24 +949,24 @@ impl Window {
         match &event {
             ManagedEvent::SessionTitleChanged(changed) => {
                 self.note_session_title_changed(
-                    &SessionReference::new(Outlook::Local, changed.session_id),
+                    &SessionReference::new(Origin::Local, changed.session_id),
                     &changed.title,
                 );
             }
             ManagedEvent::SessionDeleted(deleted) => {
                 self.note_session_deleted_in_dialogs(&SessionReference::new(
-                    Outlook::Local,
+                    Origin::Local,
                     deleted.session_id,
                 ));
             }
             ManagedEvent::SkillCatalogUpdated(catalog) => {
-                self.take_skill_catalog_updated(Outlook::Local, catalog);
+                self.take_skill_catalog_updated(Origin::Local, catalog);
             }
             _ => {}
         }
         self.model
             .sidebar_mut()
-            .take_catalog_event(&Outlook::Local, &event, true);
+            .take_catalog_event(&Origin::Local, &event, true);
         let settings_landed = matches!(event, ManagedEvent::SettingsSnapshot(_));
         let mut applied = match taking::model_event(RuntimeEvent::Lifecycle(event), Instant::now())
         {
@@ -1068,7 +1068,7 @@ impl Window {
 
     /// Clears desktop-only UI state referencing `origin` once that Remote has
     /// been removed, revoked, or marked incompatible.
-    fn cleanup_desktop_remote_origin(&mut self, origin: &Outlook) {
+    fn cleanup_desktop_remote_origin(&mut self, origin: &Origin) {
         if self
             .sidebar
             .resting_on
@@ -1115,7 +1115,7 @@ impl Window {
 
     /// Completes leaving a Remote for this machine's Landing after the model
     /// closed any open Session, moved its draft to the Landing, turned the
-    /// Outlook to `Outlook::Local`, and raised the Notice for the strip: shuts
+    /// Outlook to `Origin::Local`, and raised the Notice for the strip: shuts
     /// any standing overlays, pickers, menus, and palette, clears the composer
     /// line so the Notice stands in the strip alone, reconciles Sidebar and
     /// Landing surfaces, and returns focus to the Landing's composer.
@@ -1147,7 +1147,7 @@ impl Window {
         // on the composer line.
         self.model.clear_composer_line();
         self.finish_turning_outlook_surfaces(
-            Outlook::Local,
+            Origin::Local,
             (
                 Workspace::directory(PathBuf::from(".")),
                 Some(PathBuf::from(".")),
@@ -1158,7 +1158,7 @@ impl Window {
         self.composing = None;
         self.hand_draft_over(crate::composer::Caret::End);
         asks.push(owed::turning(self.catalog_origins()));
-        asks.push(self.resolve_outlook_landing(Outlook::Local));
+        asks.push(self.resolve_outlook_landing(Origin::Local));
         if self.metrics.is_open() {
             asks.extend(self.ask_metrics_reads(true));
         }
@@ -1185,14 +1185,14 @@ impl Window {
         tx: &mut Tx,
         changed: RemotesChanged,
         outlook_left_remote: Option<OutlookLeftRemote>,
-        before_origins: &HashSet<Outlook>,
+        before_origins: &HashSet<Origin>,
         asks: &mut Vec<Ask>,
     ) {
         for name in &changed.removed {
-            self.cleanup_desktop_remote_origin(&Outlook::Remote(name.clone()));
+            self.cleanup_desktop_remote_origin(&Origin::Remote(name.clone()));
         }
         for (name, _) in &changed.status_failed {
-            self.cleanup_desktop_remote_origin(&Outlook::Remote(name.clone()));
+            self.cleanup_desktop_remote_origin(&Origin::Remote(name.clone()));
         }
         if let Some(left_remote) = outlook_left_remote {
             self.finish_leaving_remote_to_local(tx, &left_remote, asks);
@@ -1286,7 +1286,7 @@ impl Window {
     /// the model's Outlook has moved there.
     fn finish_turning_outlook_surfaces(
         &mut self,
-        outlook: Outlook,
+        outlook: Origin,
         fallback: (Workspace, Option<PathBuf>),
         remember_checkout: Option<ResolvedCheckout>,
         scope_update: OutlookScopeUpdate,
@@ -1457,7 +1457,7 @@ impl Window {
     /// Turns the Outlook deliberately toward `outlook`, as the Sidebar's "Look into" menu asks: leaves the open
     /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory),
     /// shows `outlook`'s listing under "All workspaces", reconciles Remote catalog streams, and lists its Sessions.
-    pub(crate) fn turn_outlook(&mut self, outlook: Outlook) {
+    pub(crate) fn turn_outlook(&mut self, outlook: Origin) {
         self.leave_look_into();
         if *self.model.outlook() == outlook {
             return;

@@ -11,7 +11,7 @@ use shaman_protocol::{
     ForgeErrorKind, GenerateCommitMessageRequest, GeneratePullRequestDraftRequest,
     GeneratedCommitMessage, GeneratedPullRequestDraft, GitActionError, GitActionEvent, GitActionId,
     IssueErrorKind, IssueScopes, IssueStatuses, IssueStatusesRequest, LinkPullRequestRequest,
-    LinkSessionIssueRequest, Outlook, PullRequestCheckout, PullRequestRef, PullRequestStatuses,
+    LinkSessionIssueRequest, Origin, PullRequestCheckout, PullRequestRef, PullRequestStatuses,
     ResolvePullRequestRequest, ResolveWorkspaceRequest, ResolvedIssueUrl, ResolvedPullRequest,
     ResolvedWorkspace, SessionId, SessionIssueLinks, SessionPullRequestLinks, SessionTimestamp,
     StackedGitActionRequest, UnlinkPullRequestRequest, UnlinkSessionIssueRequest,
@@ -30,7 +30,7 @@ pub struct WorkAsk {
     /// Which ask this is, the later the higher, which its answer carries
     /// back.
     pub id: u64,
-    pub origin: Outlook,
+    pub origin: Origin,
     pub request: WorkRequest,
 }
 
@@ -173,15 +173,10 @@ impl WorkFailure {
     /// The failure as its reader is told it, of `origin`'s Server: the
     /// centralized guidance where a Forge said why, and otherwise the Server's
     /// own words, naming the Remote where it is one.
-    pub fn guidance(
-        &self,
-        origin: &Outlook,
-        host: Option<&str>,
-        now: SessionTimestamp,
-    ) -> Guidance {
+    pub fn guidance(&self, origin: &Origin, host: Option<&str>, now: SessionTimestamp) -> Guidance {
         let context = match origin {
-            Outlook::Local => GuidanceContext::local(host, now),
-            Outlook::Remote(name) => GuidanceContext::remote(name, host, now),
+            Origin::Local => GuidanceContext::local(host, now),
+            Origin::Remote(name) => GuidanceContext::remote(name, host, now),
         }
         .with_said(&self.message);
         if let Some(kind) = &self.forge {

@@ -31,8 +31,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use shaman_protocol::{
-    IssueDetail, IssueLinkRequest, IssueRef, IssueScopeRef, IssueSummary, IssueTrackerKind,
-    Outlook, PullRequestRef, SessionReference, SessionTimestamp, Workspace,
+    IssueDetail, IssueLinkRequest, IssueRef, IssueScopeRef, IssueSummary, IssueTrackerKind, Origin,
+    PullRequestRef, SessionReference, SessionTimestamp, Workspace,
 };
 
 use crate::{
@@ -128,13 +128,13 @@ pub const fn tracker_name(tracker: IssueTrackerKind) -> &'static str {
 /// An issue as the Server `origin` names reaches it.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct IssueAt {
-    pub origin: Outlook,
+    pub origin: Origin,
     /// The issue, as every comparison reads it.
     pub issue: IssueRef,
 }
 
 impl IssueAt {
-    pub fn new(origin: Outlook, issue: &IssueRef) -> Self {
+    pub fn new(origin: Origin, issue: &IssueRef) -> Self {
         Self {
             origin,
             issue: issue.normalized(),
@@ -193,7 +193,7 @@ pub enum IssuesOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StartFromIssue {
     /// The Server to begin it on.
-    pub origin: Outlook,
+    pub origin: Origin,
     pub link: IssueLinkRequest,
     /// The Workspace the issue belongs to, where it plainly belongs to one:
     /// none where no Workspace holds its scope or several do alike, which the
@@ -216,18 +216,18 @@ struct Changed {
 /// What an ask not yet answered is for.
 #[derive(Clone, Debug)]
 enum Pending {
-    Scopes(Outlook),
-    Workspaces(Outlook),
-    Sessions(Outlook),
-    Listing(Outlook),
-    MoreListing(Outlook),
-    Url(Outlook),
+    Scopes(Origin),
+    Workspaces(Origin),
+    Sessions(Origin),
+    Listing(Origin),
+    MoreListing(Origin),
+    Url(Origin),
     /// Which protocol a Remote speaks.
-    Speaks(Outlook),
+    Speaks(Origin),
     Detail(IssueAt),
     OlderComments(IssueAt),
     /// The Sessions of one Server linking an issue.
-    Linked(IssueAt, Outlook),
+    Linked(IssueAt, Origin),
     Candidates,
     Templates(CreateTarget),
     Create(CreateTarget),
@@ -239,7 +239,7 @@ enum Pending {
 
 impl Pending {
     /// The Server asked.
-    fn origin(&self) -> Option<&Outlook> {
+    fn origin(&self) -> Option<&Origin> {
         match self {
             Self::Scopes(origin)
             | Self::Workspaces(origin)
@@ -263,12 +263,12 @@ pub struct IssuesBrowser {
     open: bool,
     now: u64,
     /// This machine first, then each Remote, by name.
-    origins: Vec<Outlook>,
+    origins: Vec<Origin>,
     /// How many asks have been made, which numbers the next.
     asked: u64,
     asks: Vec<IssuesAsk>,
     pending: BTreeMap<u64, Pending>,
-    servers: BTreeMap<Outlook, inbox::ServerIssues>,
+    servers: BTreeMap<Origin, inbox::ServerIssues>,
     scope: OriginScope,
     filter: InboxFilter,
     /// The search being typed, where one is.
@@ -290,13 +290,13 @@ pub struct IssuesBrowser {
     /// The pull requests the issues read since this was last taken name, by
     /// the Server each was read through: how they stand is asked once a
     /// reading.
-    pull_requests_read: Vec<(Outlook, Vec<PullRequestRef>)>,
+    pull_requests_read: Vec<(Origin, Vec<PullRequestRef>)>,
     /// The changes under way, one to an issue.
     changing: BTreeMap<IssueAt, (u64, IssueChange)>,
     changed: BTreeMap<IssueAt, Changed>,
     /// The Sessions whose links are being changed, one change to each.
     linking: HashMap<SessionReference, u64>,
-    sessions: BTreeMap<Outlook, linking::ServerSessions>,
+    sessions: BTreeMap<Origin, linking::ServerSessions>,
     timeline_hidden: bool,
     sheet: Option<IssuesSheet>,
     /// Sheets closed as what they asked was under way, by the ask: what was
@@ -346,15 +346,15 @@ impl IssuesBrowser {
     pub fn set_remotes(&mut self, remotes: impl IntoIterator<Item = String>) {
         let remotes = remotes
             .into_iter()
-            .map(Outlook::Remote)
+            .map(Origin::Remote)
             .collect::<BTreeSet<_>>();
-        let origins = std::iter::once(Outlook::Local)
+        let origins = std::iter::once(Origin::Local)
             .chain(remotes)
             .collect::<Vec<_>>();
         if origins == self.origins {
             return;
         }
-        let kept = |origin: &Outlook| origins.contains(origin);
+        let kept = |origin: &Origin| origins.contains(origin);
         self.servers.retain(|origin, _| kept(origin));
         self.sessions.retain(|origin, _| kept(origin));
         self.details.retain(|at, _| kept(&at.origin));
@@ -372,7 +372,7 @@ impl IssuesBrowser {
             .as_ref()
             .and_then(IssuesSheet::origin)
             .filter(|origin| !kept(origin))
-            .and_then(Outlook::remote_name)
+            .and_then(Origin::remote_name)
             .map(str::to_owned)
         {
             self.sheet = None;
@@ -402,7 +402,7 @@ impl IssuesBrowser {
     }
 
     /// The Servers read, this machine's first.
-    pub fn origins(&self) -> &[Outlook] {
+    pub fn origins(&self) -> &[Origin] {
         &self.origins
     }
 
@@ -431,7 +431,7 @@ impl IssuesBrowser {
         self.read_what_is_shown();
     }
 
-    fn read_server(&mut self, origin: &Outlook) {
+    fn read_server(&mut self, origin: &Origin) {
         for (pending, request) in [
             (Pending::Scopes(origin.clone()), IssuesRequest::Scopes),
             (
@@ -442,7 +442,7 @@ impl IssuesBrowser {
             self.ask(origin, pending, request);
         }
         // This machine's own Server speaks as this Client does.
-        if matches!(origin, Outlook::Remote(_)) {
+        if matches!(origin, Origin::Remote(_)) {
             let id = self.ask(
                 origin,
                 Pending::Speaks(origin.clone()),
@@ -458,7 +458,7 @@ impl IssuesBrowser {
     /// The Client stands in `workspace` on `origin`'s Server, which lists a
     /// Workspace only once something was done there: it is known by this
     /// until then.
-    pub fn stand_in(&mut self, origin: Outlook, workspace: Workspace) {
+    pub fn stand_in(&mut self, origin: Origin, workspace: Workspace) {
         self.servers.entry(origin).or_default().stood_in = Some(workspace);
     }
 
@@ -504,7 +504,7 @@ impl IssuesBrowser {
     }
 
     /// The pull requests the issues read since this was last asked name.
-    pub(crate) fn take_pull_requests_read(&mut self) -> Vec<(Outlook, Vec<PullRequestRef>)> {
+    pub(crate) fn take_pull_requests_read(&mut self) -> Vec<(Origin, Vec<PullRequestRef>)> {
         std::mem::take(&mut self.pull_requests_read)
     }
 
@@ -512,7 +512,7 @@ impl IssuesBrowser {
         std::mem::take(&mut self.asks)
     }
 
-    fn ask(&mut self, origin: &Outlook, pending: Pending, request: IssuesRequest) -> u64 {
+    fn ask(&mut self, origin: &Origin, pending: Pending, request: IssuesRequest) -> u64 {
         self.asked += 1;
         self.pending.insert(self.asked, pending);
         self.asks.push(IssuesAsk {

@@ -941,7 +941,7 @@ fn a_helper_that_died_lets_the_reconnect_overlay_stand() {
     server_goes(&mut application);
     application
         .handle_event(ApplicationEvent::ReconnectGraceElapsed(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
         ))
         .expect("the grace elapses");
     assert!(screen(&application, 120, 30).contains("Updating Shaman to v0.6.0"));

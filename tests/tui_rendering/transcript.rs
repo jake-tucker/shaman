@@ -27,7 +27,7 @@ use shaman::{
         Activity, ActivityId, ActivityStatus, AppearanceSettings, CommandAutoExpand,
         CompactionTrigger, Cost, CostBasis, CreateSessionRequest, EffectiveSettings, FileChange,
         FoldPosture, GroupPosture, InitialPrompt, Message, MessageId, MessageRole, MessageStatus,
-        ModelAttribution, ModelAvailability, ModelCatalog, ModelId, NativeMeter, Outlook, Prompt,
+        ModelAttribution, ModelAvailability, ModelCatalog, ModelId, NativeMeter, Origin, Prompt,
         PromptDelivery, PromptId, PromptOrder, PromptStatus, ProviderCatalogStatus, ProviderId,
         ProviderModelCatalog, ReasoningVisibility, Remote, RemoteHealth, RemoteStatus,
         SessionChange, SessionId, SessionReference, SessionRevision, SessionStatus,
@@ -2445,7 +2445,7 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
         activity_id: calls.id(),
     });
     snapshot.activities.push(calls);
-    let remote = Outlook::Remote("studio".to_owned());
+    let remote = Origin::Remote("studio".to_owned());
     let mut application = connected_application(workspace.path());
     crate::support::drawn::access_snapshot(&mut application);
     deliver_auto_catalog(&mut application, "Local Model", "Local Second");
@@ -11132,7 +11132,7 @@ fn reconnecting_cancels_a_held_transcript_edge_drag() {
         .unwrap();
     application
         .handle_event(ApplicationEvent::ReconnectGraceElapsed(
-            shaman::protocol::Outlook::Local,
+            shaman::protocol::Origin::Local,
         ))
         .unwrap();
     application

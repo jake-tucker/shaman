@@ -232,7 +232,7 @@ fn redeem(window: &mut Served, invite: String, again: bool, reverse: bool) {
     );
     assert_eq!(
         window.rt.state.model.outlook(),
-        &shaman_protocol::Outlook::Local
+        &shaman_protocol::Origin::Local
     );
     if again {
         let name = window.rt.state.model.paired_remote().unwrap().name.clone();
@@ -246,7 +246,7 @@ fn redeem(window: &mut Served, invite: String, again: bool, reverse: bool) {
         );
         assert_eq!(
             window.rt.state.model.outlook(),
-            &shaman_protocol::Outlook::Remote(name)
+            &shaman_protocol::Origin::Remote(name)
         );
     } else {
         button(window, "invite-connect.close-0", "Done");

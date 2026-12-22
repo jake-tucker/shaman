@@ -252,7 +252,7 @@ fn looking_into_a_paused_remote_says_why_there_is_nothing_and_asks_it_nothing() 
     let (Opened { mut rt, .. }, mut replies) = asking("landing");
     grants(&mut rt, paused());
     let _ = asked(&mut replies);
-    rt.update(|window, _| window.turn_outlook(Outlook::Remote("studio".to_owned())));
+    rt.update(|window, _| window.turn_outlook(Origin::Remote("studio".to_owned())));
     settled(&mut rt);
     assert_eq!(
         text_of(&rt, BAR_TEXT_KEY),
@@ -417,7 +417,7 @@ fn where_browsing_is_not_allowed_a_listed_workspace_is_begun_in_without_asking()
         rt.state
             .model
             .landing()
-            .remembers(&Outlook::Remote("studio".to_owned()))
+            .remembers(&Origin::Remote("studio".to_owned()))
     );
     assert!(find(&rt, "reading-workspace").is_some());
 }
@@ -435,7 +435,7 @@ fn a_landing_that_stands_nowhere_there_says_to_choose_a_workspace() {
             PostureCeiling::Unrestricted,
         ),
     );
-    rt.update(|window, _| window.turn_outlook(Outlook::Remote("studio".to_owned())));
+    rt.update(|window, _| window.turn_outlook(Origin::Remote("studio".to_owned())));
     settled(&mut rt);
     assert!(!runtime(&mut replies).iter().any(|request| matches!(
         request,
@@ -470,7 +470,7 @@ fn metrics_open_as_they_are_disallowed_say_so_and_are_read_once_they_are_allowed
     let (Opened { mut rt, .. }, mut replies) = asking("landing");
     grants(&mut rt, PeerGrantPreset::Operate.grant());
     rt.update(|window, _| {
-        window.turn_outlook(Outlook::Remote("studio".to_owned()));
+        window.turn_outlook(Origin::Remote("studio".to_owned()));
         window.open_metrics();
     });
     settled(&mut rt);
