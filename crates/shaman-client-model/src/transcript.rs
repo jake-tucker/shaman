@@ -1148,11 +1148,14 @@ impl TurnFolding {
                     if let Some(TranscriptEntry::Activity(_, activity)) =
                         content.entry(&snapshot.transcript[position])
                     {
-                        // Interventions, errors, subagent links and status updates remain
-                        // actionable while the agent is working.
+                        // Interventions, errors and status updates remain in view while
+                        // the agent is working.
                         if template.is_live() {
                             if WorkKind::of(activity).is_none()
-                                && !matches!(activity, Activity::Reasoning { .. })
+                                && !matches!(
+                                    activity,
+                                    Activity::Reasoning { .. } | Activity::Subagent { .. }
+                                )
                             {
                                 continue;
                             }

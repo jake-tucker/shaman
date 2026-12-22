@@ -67,6 +67,25 @@ fn opened_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::Desktop>) {
     (rt, replies)
 }
 
+/// Opens the fold a working Turn's delegations stand behind.
+fn open_turn_folds(rt: &mut Runtime<Window>) {
+    rt.update(|window, _| {
+        let turns = window
+            .model
+            .open()
+            .snapshot()
+            .expect("a Session is open")
+            .turns
+            .iter()
+            .map(|turn| turn.id)
+            .collect::<Vec<_>>();
+        for turn in turns {
+            window.toggle_turn(turn);
+        }
+    });
+    settle(rt);
+}
+
 fn attaches(replies: &mut Replies<crate::run::Desktop>) -> Vec<SessionReference> {
     asked(replies)
         .into_iter()
@@ -317,7 +336,8 @@ mod transcript {
     #[test]
     fn a_delegation_names_where_its_subagent_was_spawned_where_that_differs() {
         let tree = tree();
-        let (rt, _replies) = opened_on_p(&tree);
+        let (mut rt, _replies) = opened_on_p(&tree);
+        super::open_turn_folds(&mut rt);
         let said = |subagent| text_of(&rt, &text_key(&tree.delegation_key(subagent)));
 
         assert_eq!(said(tree.r), "Scout · studio › ledger: Survey the ledger");
@@ -419,6 +439,7 @@ mod transcript {
             }
         }
         hand_attached(&mut rt, tree.p_ref(), snapshot);
+        super::open_turn_folds(&mut rt);
         let said = |subagent| text_of(&rt, &text_key(&tree.delegation_key(subagent)));
         assert_eq!(said(tree.r), "Scout · studio › ledger");
         assert_eq!(said(tree.l), "Builder · api: Build the api · 24s");
@@ -428,6 +449,7 @@ mod transcript {
     fn a_delegation_opens_its_subagent_where_this_client_reaches_it_and_not_where_it_does_not() {
         let tree = tree();
         let (mut rt, mut replies) = opened_on_p(&tree);
+        super::open_turn_folds(&mut rt);
 
         let role = |rt: &Runtime<Window>, subagent| {
             element(rt, &line_key(&tree.delegation_key(subagent))).role

@@ -4176,7 +4176,7 @@ fn subagent_rows_render_working_settled_failed_and_stopped_states() {
             "Map the provider seams",
             duration_ms,
         );
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach session with a subagent activity");
@@ -4864,7 +4864,7 @@ fn a_subagent_row_shows_at_most_a_hundred_cells_of_its_description() {
             description,
             Some(12_000),
         );
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach session with a subagent activity");
@@ -4900,7 +4900,7 @@ fn a_subagent_row_draws_a_description_that_breaks_lines_as_one_line() {
         "Address the review:\n\n  - grace\n  - deletions",
         Some(12_000),
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach session with a subagent activity");
@@ -5713,7 +5713,7 @@ fn a_working_subagent_row_settles_in_place_when_its_outcome_arrives() {
     );
     let session_id = snapshot.session.id;
     let revision = snapshot.revision;
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a working subagent");
@@ -5786,7 +5786,7 @@ fn each_row_of_a_resumed_subagent_reads_and_settles_as_its_own_stretch() {
     });
     let session_id = snapshot.session.id;
     let revision = snapshot.revision;
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a resumed subagent");
@@ -5833,7 +5833,7 @@ fn a_subagent_asked_without_a_description_heads_with_its_prefixed_name() {
     let workspace = workspace_dir();
     let (snapshot, _) =
         subagent_activity_session(workspace.path(), ActivityStatus::Active, "", None);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with an undescribed subagent");

@@ -434,10 +434,9 @@ impl LiveProgress {
         // Keep the last result between calls in the past tense.
         let action = running_member(work)
             .or_else(|| {
-                work.iter()
-                    .rev()
-                    .copied()
-                    .find(|item| WorkKind::of(item).is_some())
+                work.iter().rev().copied().find(|item| {
+                    WorkKind::of(item).is_some() || matches!(item, Activity::Subagent { .. })
+                })
             })
             .or_else(|| work.last().copied())
             .and_then(|member| live_action(member, workspace))
@@ -474,6 +473,17 @@ fn live_action(member: &Activity, workspace: &Path) -> Option<String> {
             MemberSummary::of(member, workspace).line(),
         ),
         Activity::ToolCall { name, .. } => ("Calling", "Called", name.clone()),
+        Activity::Subagent {
+            name, description, ..
+        } => {
+            let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+            let detail = if description.is_empty() {
+                format!("subagent {name}")
+            } else {
+                format!("subagent {name}: {description}")
+            };
+            ("Running", "Ran", detail)
+        }
         _ => return None,
     };
     let verb = match status {

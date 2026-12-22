@@ -465,6 +465,8 @@ fn stopping_working_subagent_from_aside_bar_and_picker_never_asks_and_transcript
         session_id: f.scout.id,
     }
     .to_string();
+    rt.update(move |w, _| w.toggle_turn(turn_id));
+    rt.frame(0.0);
     let row_text = said_by(&rt, &row_key).unwrap_or_default();
     assert!(
         !row_text.contains("Stop"),
@@ -735,6 +737,8 @@ fn subagent_intervention_marks_aside_and_transcript_row_and_presents_in_bars_pla
         text_of(&rt, &aside::intervention_key(&f.tracer_ref)),
         "Needs approval"
     );
+    rt.update(move |w, _| w.toggle_turn(turn_id));
+    rt.frame(0.0);
     let transcript_row_key = UnitKey::Subagent {
         row: tracer_act_id,
         session_id: f.tracer.id,

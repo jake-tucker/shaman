@@ -5077,9 +5077,15 @@ fn pose_remote_tree(window: &mut Window, pose: RemoteTreePose) {
             listed,
         )],
     );
-    fixtures::open(window, p_snapshot(&tree));
+    let p = p_snapshot(&tree);
+    let turns = p.turns.iter().map(|turn| turn.id).collect::<Vec<_>>();
+    fixtures::open(window, p);
     fixtures::subagent_tree(window, tree.p_ref(), tree.snapshot.clone());
     if let RemoteTreePose::TopLevelPicker = pose {
+        // The delegations stand behind their Turn's fold.
+        for turn in turns {
+            window.toggle_turn(turn);
+        }
         window.open_subagent_picker();
         return;
     }

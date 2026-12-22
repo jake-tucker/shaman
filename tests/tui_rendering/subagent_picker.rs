@@ -566,8 +566,8 @@ fn the_picker_updates_live_and_closes_when_the_last_subagent_settles() {
     );
     assert_eq!(
         text.matches("Explore: Map the provider seams").count(),
-        1,
-        "a settled subagent leaves the picker — only its transcript row remains: {text}"
+        0,
+        "a settled subagent leaves the picker, and its row stands behind the turn fold: {text}"
     );
 
     settle_subagent(

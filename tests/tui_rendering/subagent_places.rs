@@ -19,7 +19,7 @@ use shaman::{
         SessionSnapshot, SessionStatus, SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision,
         SubagentTreeSnapshot, SubagentTreeTopLevel, TurnStatus,
     },
-    tui::{Application, ApplicationEvent, ApplicationTransition},
+    tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
 };
 use shaman_icons::{FOLDER, MONITOR};
 use std::path::{Path, PathBuf};
@@ -525,6 +525,17 @@ fn delegating_session(
     snapshot
 }
 
+/// Opens the Turn Folds, which a Subagent's row stands behind while its Turn
+/// works as well as once it settles.
+fn with_turn_folds_open(mut application: Application) -> Application {
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::TranscriptTurnsToggle,
+        )))
+        .expect("open the turn folds");
+    application
+}
+
 fn attached(mut application: Application, snapshot: SessionSnapshot) -> Application {
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
@@ -552,7 +563,7 @@ fn a_delegation_row_names_inline_and_subdued_the_workspace_its_subagent_was_spaw
     let workspace = workspace_dir();
     let here = workspace.path();
     let child = SessionId::new();
-    let application = attached(
+    let application = with_turn_folds_open(attached(
         client(here, false, None),
         delegating_session(
             here,
@@ -563,7 +574,7 @@ fn a_delegation_row_names_inline_and_subdued_the_workspace_its_subagent_was_spaw
                 workspace_path: Some(here.join("api")),
             },
         ),
-    );
+    ));
 
     let buffer = rendered_application_buffer(&application, WIDTH, HEIGHT);
     let text = buffer_rows(&buffer).join("\n");
@@ -605,14 +616,14 @@ fn a_delegation_to_a_remote_names_it_by_this_clients_name_and_opens_nothing_wher
         )
     };
 
-    let paired = attached(client(here, false, Some(None)), remote());
+    let paired = with_turn_folds_open(attached(client(here, false, Some(None)), remote()));
     let text = rendered_application_rows_at(&paired, WIDTH, HEIGHT).join("\n");
     assert!(
         text.contains("✓ Subagent: Explore · studio › ledger: Map the provider seams · 12s"),
         "a remote this client is paired with is named as this client knows it: {text}"
     );
 
-    let mut unpaired = attached(client(here, false, None), remote());
+    let mut unpaired = with_turn_folds_open(attached(client(here, false, None), remote()));
     let text = rendered_application_rows_at(&unpaired, WIDTH, HEIGHT).join("\n");
     assert!(
         text.contains("✓ Subagent: Explore · workstation › ledger: Map the provider seams · 12s"),
@@ -1134,7 +1145,7 @@ fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
 fn a_delegation_row_is_drawn_again_once_its_remote_says_how_it_spells_its_paths() {
     let workspace = workspace_dir();
     let here = workspace.path();
-    let mut application = attached(
+    let mut application = with_turn_folds_open(attached(
         client(here, false, Some(None)),
         delegating_session(
             here,
@@ -1145,7 +1156,7 @@ fn a_delegation_row_is_drawn_again_once_its_remote_says_how_it_spells_its_paths(
                 workspace_path: Some(remote_workspace("assistant")),
             },
         ),
-    );
+    ));
     let drawn = |application: &Application| {
         rendered_application_rows_at(application, WIDTH, HEIGHT).join("\n")
     };

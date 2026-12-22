@@ -202,6 +202,16 @@ fn press_key(application: &mut Application, code: KeyCode) -> ApplicationTransit
         .expect("press the key")
 }
 
+/// Opens the Turn Folds, which a Subagent's row stands behind while its Turn
+/// works as well as once it settles.
+fn open_turn_folds(application: &mut Application) {
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::TranscriptTurnsToggle,
+        )))
+        .expect("open the turn folds");
+}
+
 #[test]
 fn pressing_a_working_subagent_row_opens_the_childs_session() {
     let workspace = workspace_dir();
@@ -211,9 +221,15 @@ fn pressing_a_working_subagent_row_opens_the_childs_session() {
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a working subagent");
+    open_turn_folds(&mut application);
 
     assert_eq!(
-        press_text(&mut application, 80, 22, "Explore: Map the provider seams"),
+        press_text(
+            &mut application,
+            80,
+            22,
+            "Subagent: Explore: Map the provider seams"
+        ),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
             shaman::protocol::Outlook::Local,
             child_id,
@@ -237,11 +253,7 @@ fn a_settled_subagent_row_in_history_still_opens_the_child() {
         .expect("attach a session whose subagent settled");
     // The settled Turn folds to its marker, so the reader opens the Turn
     // Folds before the row is theirs to press.
-    application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            SemanticCommandId::TranscriptTurnsToggle,
-        )))
-        .expect("open the settled turn folds");
+    open_turn_folds(&mut application);
 
     assert_eq!(
         press_text(&mut application, 80, 22, "Explore: Map the provider seams"),
@@ -1092,10 +1104,11 @@ fn a_brokered_subagents_row_renders_like_a_native_one_and_opens_its_session() {
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach a session with a subagent row");
+        open_turn_folds(&mut application);
         let rows = rendered_application_rows_at(&application, 80, 22);
         let line = rows
             .iter()
-            .find(|row| row.contains("Explore: Map the provider seams"))
+            .find(|row| row.contains("Subagent: Explore: Map the provider seams"))
             .unwrap_or_else(|| panic!("the row renders: {}", rows.join("\n")))
             .clone();
         (application, line)
@@ -1126,7 +1139,12 @@ fn a_brokered_subagents_row_renders_like_a_native_one_and_opens_its_session() {
         "a brokered row renders exactly as a native one"
     );
     assert_eq!(
-        press_text(&mut application, 80, 22, "Explore: Map the provider seams"),
+        press_text(
+            &mut application,
+            80,
+            22,
+            "Subagent: Explore: Map the provider seams"
+        ),
         ApplicationTransition::AttachSession(shaman::protocol::SessionReference::new(
             shaman::protocol::Outlook::Local,
             child_id,

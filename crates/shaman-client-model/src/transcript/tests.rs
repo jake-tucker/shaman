@@ -631,6 +631,53 @@ fn compact_progress_keeps_failed_work_in_the_fold_and_standalone_errors_in_view(
 }
 
 #[test]
+fn compact_progress_folds_subagents_and_names_them_on_the_marker() {
+    let mut snapshot = session(
+        TurnStatus::Active,
+        vec![
+            Entry::Command("cargo build", ActivityStatus::Completed),
+            Entry::Subagent(SessionId::new()),
+        ],
+    );
+    let mut view = View::opening_at(GroupPosture::Off);
+    view.settings.compact_progress = true;
+    let turn = snapshot.turns[0].id;
+
+    for (settled_as, reads) in [
+        (
+            ActivityStatus::Active,
+            "Running subagent explorer: Look around · 1 command",
+        ),
+        (
+            ActivityStatus::Completed,
+            "Ran subagent explorer: Look around · 1 command",
+        ),
+        (
+            ActivityStatus::Failed,
+            "Failed subagent explorer: Look around · 1 failed · 1 command",
+        ),
+    ] {
+        let Activity::Subagent { status, .. } = &mut snapshot.activities[1] else {
+            unreachable!("the second activity is the subagent")
+        };
+        *status = settled_as;
+        let planner = TranscriptPlanner::default();
+        let units = planner.units(0, &snapshot, &[], view.disclosure());
+        assert_eq!(keys(&units), vec![UnitKey::TurnFold(turn)]);
+        let TranscriptUnit::TurnFold(marker) = &units[0] else {
+            unreachable!("the only unit is the live marker")
+        };
+        assert_eq!(marker.counted(), reads);
+    }
+
+    view.turns.toggle(turn);
+    let planner = TranscriptPlanner::default();
+    let opened = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(opened.len(), 3, "opened, the subagent's row is there again");
+    assert!(matches!(opened[2].key(), UnitKey::Subagent { .. }));
+}
+
+#[test]
 fn an_active_turn_has_no_fold_with_compact_progress_off() {
     let snapshot = session(
         TurnStatus::Active,
