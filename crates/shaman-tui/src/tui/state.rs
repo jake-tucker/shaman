@@ -5298,8 +5298,8 @@ pub enum ApplicationTransition {
     },
     /// Turn to one Server and land in a Workspace of its already chosen:
     /// [`Self::MoveLanding`] with the resolution
-    /// [`Self::DetachSessionAndResolveWorkspace`] asks for in place of where
-    /// the Landing last stood there.
+    /// [`Self::DetachSessionAndResolveWorkspace`] asks for, in place of
+    /// finding where the Landing stands there.
     MoveLandingAndResolveWorkspace {
         origin: Origin,
         catalog_origins: HashSet<Origin>,

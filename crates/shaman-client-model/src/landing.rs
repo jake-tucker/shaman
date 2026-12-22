@@ -469,8 +469,8 @@ impl Landing {
         self.checkouts.get(origin)
     }
 
-    /// Whether the Landing has yet to stand anywhere on this machine since a
-    /// Client with no directory of its own opened, and is finding where.
+    /// Whether a Client with no directory of its own is finding where to open,
+    /// the reader having chosen nowhere since.
     pub fn is_opening(&self) -> bool {
         self.opens_in.is_some()
             && self

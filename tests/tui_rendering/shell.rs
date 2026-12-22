@@ -5,7 +5,7 @@ use crate::tui_rendering::{
     support::{
         PANDA, connected_application, connected_application_with_terminal_facts, enter_session,
         failed_session_snapshot, fixture_instance_id, model_descriptor, navigable_session_snapshot,
-        ready_health, rendered_application_buffer, rendered_application_rows,
+        ready_health, remote_granting, rendered_application_buffer, rendered_application_rows,
         rendered_application_rows_at, rendered_row, rendered_rows, settled, text_position,
         type_terminal_text, workspace_dir,
     },
@@ -16,10 +16,11 @@ use shaman::{
         ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus, SessionEvent,
     },
     protocol::{
-        Activity, AgentSelection, CreateSessionRequest, InitialPrompt, LandingMemory,
-        ModelAvailability, ModelCatalog, ModelId, PromptId, ProviderCatalogStatus, ProviderId,
-        ProviderModelCatalog, ServerShutdown, SessionId, SessionStatus, SessionTimestamp,
-        ShutdownReason, TurnStatus,
+        Activity, AgentSelection, CreateSessionRequest, InitialPrompt, LandingChoice,
+        LandingMachine, LandingMemory, LandingWorkspace, ModelAvailability, ModelCatalog, ModelId,
+        Origin, PeerGrantPreset, PromptId, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
+        Remote, RemoteStatus, ServerShutdown, SessionId, SessionStatus, SessionTimestamp,
+        ShutdownReason, TurnStatus, Workspace,
     },
     server::ServerConfig,
     tui::{
@@ -218,6 +219,80 @@ fn a_client_opening_begins_with_the_agent_remembered_once_its_models_are_known()
         panic!("landing prompt should create a session");
     };
     assert_eq!(request.agent_selection, Some(selected));
+}
+
+/// Whatever was last chosen on the landing, and however a remote chosen there
+/// stands now, a TUI begins in the directory it was launched in and says
+/// nothing of them.
+#[test]
+fn a_client_opens_in_its_launch_directory_whatever_was_last_chosen() {
+    let launched = workspace_dir();
+    let elsewhere = workspace_dir();
+    let studio = LandingMachine::Remote {
+        fingerprint: "aa".to_owned(),
+    };
+    let chosen_on = |machine: &LandingMachine| {
+        vec![
+            LandingChoice::Machine(machine.clone()),
+            LandingChoice::Workspace(LandingWorkspace {
+                machine: machine.clone(),
+                workspace_id: Workspace::directory(elsewhere.path().to_path_buf()).id,
+                path: elsewhere.path().to_path_buf(),
+            }),
+        ]
+    };
+    let paired = |status| {
+        vec![Remote {
+            fingerprint: "aa".to_owned(),
+            status,
+            ..remote_granting("studio", Some(PeerGrantPreset::Full.grant()))
+        }]
+    };
+    for (what, choices, remotes) in [
+        ("nothing", Vec::new(), Vec::new()),
+        (
+            "a workspace here",
+            chosen_on(&LandingMachine::ThisMachine),
+            Vec::new(),
+        ),
+        (
+            "a remote that answers",
+            chosen_on(&studio),
+            paired(RemoteStatus::Available),
+        ),
+        (
+            "a remote out of reach",
+            chosen_on(&studio),
+            paired(RemoteStatus::Unavailable),
+        ),
+        ("a remote no longer paired", chosen_on(&studio), Vec::new()),
+    ] {
+        let mut memory = LandingMemory::default();
+        for choice in choices {
+            memory.remember(choice);
+        }
+        let mut application = connected_application(launched.path());
+        for event in [
+            ManagedEvent::Remotes(remotes),
+            ManagedEvent::LandingMemory(Box::new(memory)),
+        ] {
+            let transition = application
+                .handle_event(ApplicationEvent::Managed(event))
+                .expect("hear what was chosen");
+            assert!(
+                !matches!(transition, ApplicationTransition::MoveLanding { .. }),
+                "{what}: {transition:?}"
+            );
+        }
+        let model = application.client_model();
+        assert_eq!(*model.landing_origin(), Origin::Local, "{what}");
+        assert_eq!(
+            model.landing().source_directory(),
+            shaman::paths::canonical(launched.path()).expect("read the launch directory"),
+            "{what}"
+        );
+        assert_eq!(model.composer_line(), None, "{what}");
+    }
 }
 
 #[tokio::test]

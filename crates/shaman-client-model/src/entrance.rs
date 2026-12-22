@@ -684,6 +684,9 @@ pub struct Applied {
     /// longer be spoken with: the model has stood the Landing on this machine
     /// and raised the Notice, whatever Session is open staying as it is.
     pub landing_sent_home: Option<crate::remotes::LandingSentHome>,
+    /// Whether the Landing opened on another machine, the one last chosen,
+    /// for a Client to follow there as where the reader moves it.
+    pub landing_opened_elsewhere: bool,
     /// Where this machine's Server answered as another build than before:
     /// Shaman was updated under this Client, which hands over to the new one.
     pub update_handoff: Option<crate::update::UpdateHandoff>,

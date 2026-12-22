@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::entrance::ClientTransition;
+use shaman_client_model::events::ManagedEvent;
 use shaman_client_model::working::WorkingState;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
@@ -19,8 +20,8 @@ use shaman_protocol::{
 use super::*;
 use crate::fixtures;
 use crate::testing::{
-    Opened, asked, element, find, hand, land, opened, opens_in, press, rect, running, settings_as,
-    text_of,
+    Opened, asked, element, find, hand, land, opened, opens_in, press, rect, running, server,
+    settings_as, text_of,
 };
 use crate::transcript::LATEST;
 
@@ -153,6 +154,7 @@ fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
         if settings_first {
             land(&mut rt, current_workspace());
         }
+        land(&mut rt, server(ManagedEvent::LandingMemory(Box::default())));
         opens_in(&mut rt, resolved.clone());
         if !settings_first {
             land(&mut rt, current_workspace());
@@ -165,6 +167,137 @@ fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
             },
             "Settings first: {settings_first}"
         );
+    }
+}
+
+/// A window opening with `remotes` paired, its Server telling it that the Workspace at `directory` was the last chosen
+/// on the Remote called studio, which was the machine last chosen; what it asked once told.
+fn opening_on_studio(
+    remotes: Vec<shaman_protocol::Remote>,
+    directory: &Path,
+) -> (Runtime<Window>, Replies, Vec<crate::run::Ask>) {
+    use shaman_protocol::{LandingChoice, LandingMachine, LandingMemory, LandingWorkspace};
+    let Opened { mut rt, .. } = opened();
+    let (replier, mut replies) = shaman_client_runtime::replies();
+    let machine = LandingMachine::Remote {
+        fingerprint: "aa".to_owned(),
+    };
+    let mut memory = LandingMemory::default();
+    memory.remember(LandingChoice::Machine(machine.clone()));
+    memory.remember(LandingChoice::Workspace(LandingWorkspace {
+        machine,
+        workspace_id: Workspace::directory(directory.to_path_buf()).id,
+        path: directory.to_path_buf(),
+    }));
+    memory.follow_remotes(&[studio_that_is(shaman_protocol::RemoteStatus::Available)]);
+    land(&mut rt, crate::start::StartEvent::Running(replier));
+    land(&mut rt, crate::testing::answered());
+    land(
+        &mut rt,
+        crate::testing::settings(shaman_protocol::AppearanceMode::System),
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(remotes)));
+    asked(&mut replies);
+    land(
+        &mut rt,
+        server(ManagedEvent::LandingMemory(Box::new(memory))),
+    );
+    settled(&mut rt);
+    let asks = asked(&mut replies);
+    (rt, replies, asks)
+}
+
+fn studio_that_is(status: shaman_protocol::RemoteStatus) -> shaman_protocol::Remote {
+    fixtures::remote("studio", "aa", status)
+}
+
+/// The number of the ask in `asks` for the Workspace at `directory` on `origin`, for the Landing to stand in.
+fn asked_to_stand_in(asks: &[crate::run::Ask], origin: &Origin, directory: &Path) -> Option<u64> {
+    asks.iter().find_map(|ask| match ask {
+        Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+            origin: asked_of,
+            surface: WorkspaceResolutionSurface::Landing,
+            request_id,
+            request,
+        }) if asked_of == origin && request.path == directory => Some(*request_id),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_window_opens_on_the_remote_last_chosen_in_the_workspace_last_chosen_there() {
+    let root = repository_root();
+    let studio = Origin::Remote("studio".to_owned());
+    let (mut rt, mut replies, asks) = opening_on_studio(
+        vec![studio_that_is(shaman_protocol::RemoteStatus::Available)],
+        &root,
+    );
+    assert_eq!(said(&rt, "reading-machine-text"), "On studio");
+    assert!(shown(&rt, "reading-resolving"));
+    let request_id = asked_to_stand_in(&asks, &studio, &root).expect("studio is asked");
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspaceResolved {
+            origin: studio.clone(),
+            surface: WorkspaceResolutionSurface::Landing,
+            request_id,
+            result: Ok(fixtures::in_a_repository(&root, &root, "main")),
+        },
+    );
+    settled(&mut rt);
+    assert!(!shown(&rt, "reading-resolving"));
+    assert_eq!(*rt.state.model.landing_origin(), studio);
+    assert_eq!(rt.state.model.landing().workspace().path, root);
+    assert_eq!(crate::testing::remembered(&mut replies), [], "nobody chose");
+}
+
+/// Out of reach, the machine is still the one opened on, which the window says, and no Session begins meanwhile.
+#[test]
+fn the_window_opens_on_the_remote_last_chosen_though_it_is_out_of_reach() {
+    let (mut rt, mut replies, _) = opening_on_studio(
+        vec![studio_that_is(shaman_protocol::RemoteStatus::Unavailable)],
+        &repository_root(),
+    );
+    let studio = Origin::Remote("studio".to_owned());
+    rt.update({
+        let studio = studio.clone();
+        move |window, _| fixtures::mark_unreachable(window, studio)
+    });
+    hand(&mut rt, RuntimeEvent::GraceElapsed(studio.clone()));
+    settled(&mut rt);
+    assert_eq!(*rt.state.model.landing_origin(), studio);
+    assert_eq!(said(&rt, "reading-machine-text"), "On studio");
+    assert!(shown(&rt, "band-unreachable"));
+    sends(&mut rt, "Chart the atlas");
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|ask| matches!(ask, Ask::Model(ClientTransition::CreateSession { .. })))
+    );
+    assert_eq!(rt.state.composer.text, "Chart the atlas");
+}
+
+/// A machine that may not be begun on leaves the window opening here, saying why; nothing is chosen by that.
+#[test]
+fn the_window_opens_here_saying_why_where_the_remote_last_chosen_is_gone_or_too_old() {
+    let root = repository_root();
+    for (remotes, why) in [
+        (vec![], "studio was removed from this machine."),
+        (
+            vec![studio_that_is(shaman_protocol::RemoteStatus::Behind)],
+            "studio runs an older Shaman. Update it there to reach it.",
+        ),
+    ] {
+        let (mut rt, mut replies, asks) = opening_on_studio(remotes, &root);
+        assert_eq!(*rt.state.model.landing_origin(), Origin::Local);
+        assert!(asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
+        )));
+        opens_in(&mut rt, fixtures::in_a_repository(&root, &root, "main"));
+        settled(&mut rt);
+        assert_eq!(said(&rt, "composer-line"), why);
+        assert_eq!(crate::testing::remembered(&mut replies), []);
     }
 }
 

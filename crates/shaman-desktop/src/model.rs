@@ -956,7 +956,13 @@ impl Window {
             self.follow_update(tx, handoff);
         }
         self.adopt_settings_effects(tx, had_settings, was, settings_landed);
+        let opened_elsewhere = applied.landing_opened_elsewhere;
         let mut asks = owed::owed(applied);
+        if opened_elsewhere {
+            // The Sidebar follows once it stands somewhere there.
+            asks.extend(self.let_go_of_the_landing_left());
+            asks.push(owed::moving_landing(self.catalog_origins()));
+        }
         if let Some(changed) = remotes_changed {
             self.finish_remotes_changed(tx, changed, ending, &before_origins, &mut asks);
         }
@@ -1244,13 +1250,17 @@ impl Window {
     /// what the runtime no longer need resolve: pictures on their way into its draft go to the Server it left. What is
     /// open over a Session is left alone.
     fn follow_moved_landing(&mut self) -> Vec<Ask> {
+        let workspace = self.model.landing().workspace().clone();
+        let origin = self.model.landing_origin().clone();
+        self.model.sidebar_mut().adopt_workspace(origin, workspace);
+        self.let_go_of_the_landing_left()
+    }
+
+    fn let_go_of_the_landing_left(&mut self) -> Vec<Ask> {
         self.abandon_uploads_for_draft(&DraftKey::Landing);
         if !self.model.workspace_picker().is_open() {
             self.pickers.workspace_menu = None;
         }
-        let workspace = self.model.landing().workspace().clone();
-        let origin = self.model.landing_origin().clone();
-        self.model.sidebar_mut().adopt_workspace(origin, workspace);
         self.resolution
             .landing_moved()
             .into_iter()

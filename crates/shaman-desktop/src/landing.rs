@@ -4,10 +4,11 @@
 //! the Execution Directory and whether it can be worked in, the Worktree it is in, and a pending Worktree intent, with
 //! the rules that move it into a Worktree made for the Prompt and back once the claim is let go, as
 //! `worktree.afterCreation` says. A window opened from the operating system has no directory of its own to begin in,
-//! so as its first run attaches it asks its Server where it opens: in the Workspace most recently worked in there, or in
-//! its user's home where none can be opened. That, and where it stands on a machine it is moved to, is found by the
-//! model's rule, whose steps the window carries out (`Window::find_where_the_landing_stands`); until it is, the Landing
-//! names no Workspace beside its Spinner and begins no Session.
+//! so it opens on the machine last chosen, in the Workspace last chosen there, as its Server tells it as its first run
+//! attaches. With neither remembered it asks that Server where work last was, and opens in its user's home where none
+//! can be opened. That, and where it stands on a machine it is moved to, is found by the model's rule, whose steps the
+//! window carries out (`Window::find_where_the_landing_stands`); until it is, the Landing names no Workspace beside its
+//! Spinner and begins no Session.
 //!
 //! **The Landing** stands the composer in the middle of the main view, [`WIDTH`] wide, the same box as at a Session's
 //! foot, with the readings the model gives in one line beneath it: the machine the Landing stands on while there is

@@ -94,7 +94,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("landing-opening", |w| {
         attached(w, Platform::current());
         listed(w);
-        w.model.open_where_last_worked();
+        w.model.open_where_it_was_left();
     }),
     // The Sidekick's Landing: reading "Sidekick" with its robot glyph and no Worktree reading.
     ("landing-sidekick", |w| {

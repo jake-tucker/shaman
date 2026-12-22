@@ -479,23 +479,61 @@ fn what_is_remembered_from_before_this_client_opened_is_where_a_machine_is_stood
     finds(&mut model, &notes);
 }
 
-#[test]
-fn a_client_with_no_directory_of_its_own_opens_where_work_was_last() {
+/// A model opening with no directory of its own, paired with `remotes`, told
+/// that `machine` was last chosen, called studio then, and `workspaces`.
+fn opening(
+    remotes: Vec<Remote>,
+    machine: LandingMachine,
+    workspaces: &[(LandingMachine, &Workspace)],
+) -> (ClientModel, bool) {
     let mut model = model();
-    model.open_where_last_worked();
+    model.open_where_it_was_left();
+    hear_remotes(&mut model, vec![paired("studio", &key("studio"))]);
+    assert!(model.next_landing_step().is_none(), "it waits to be told");
+    let mut memory = LandingMemory::default();
+    memory.remember(LandingChoice::Machine(machine));
+    for (machine, workspace) in workspaces {
+        memory.remember(LandingChoice::Workspace(LandingWorkspace {
+            machine: machine.clone(),
+            workspace_id: workspace.id.clone(),
+            path: workspace.path.clone(),
+        }));
+    }
+    memory.follow_remotes(&[paired("studio", &key("studio"))]);
+    memory.follow_remotes(&remotes);
+    hear_remotes(&mut model, remotes);
+    let told = own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::new(memory)));
+    (model, told.landing_opened_elsewhere)
+}
+
+fn on_studio() -> LandingMachine {
+    LandingMachine::Remote {
+        fingerprint: key("studio"),
+    }
+}
+
+#[track_caller]
+fn opens_where_work_was(model: &mut ClientModel) {
     assert!(model.landing().is_opening());
+    assert_eq!(*model.landing_origin(), Origin::Local);
     let Some(LandingStep::Recent(request)) = model.next_landing_step() else {
         panic!("this machine's Server says where work was last");
     };
     assert_eq!(request.fallback, root());
+}
+
+#[test]
+fn a_client_with_no_directory_of_its_own_opens_where_work_was_last() {
+    let (mut model, moved) = opening(Vec::new(), LandingMachine::ThisMachine, &[]);
+    assert!(!moved);
+    opens_where_work_was(&mut model);
     let found = model.answer_landing_step(Ok(resolved(directory("atlas"))));
     model.adopt_landing(found.expect("it opens there").expect("it is no refusal"));
     assert!(!model.landing().is_opening());
 
     // Refused, it stands where it would have fallen back to.
-    let mut model = crate::fixtures::model();
-    model.open_where_last_worked();
-    model.next_landing_step();
+    let (mut model, _) = opening(Vec::new(), LandingMachine::ThisMachine, &[]);
+    opens_where_work_was(&mut model);
     assert_eq!(
         model
             .answer_landing_step(Err("no".to_owned()))
@@ -504,6 +542,137 @@ fn a_client_with_no_directory_of_its_own_opens_where_work_was_last() {
     );
     assert_eq!(model.landing().execution_directory(), Some(root()));
     assert!(model.landing_place(None).resolving.is_none());
+}
+
+#[test]
+fn a_client_opens_on_this_machine_in_the_workspace_last_chosen_there_or_where_work_was() {
+    let notes = directory("notes");
+    let chosen = [(LandingMachine::ThisMachine, &notes)];
+    let (mut model, moved) = opening(Vec::new(), LandingMachine::ThisMachine, &chosen);
+    assert!(!moved);
+    finds(&mut model, &notes);
+
+    // It is gone, which is no error.
+    let (mut model, _) = opening(Vec::new(), LandingMachine::ThisMachine, &chosen);
+    asks(&mut model);
+    assert!(model.answer_landing_step(Err("gone".to_owned())).is_none());
+    opens_where_work_was(&mut model);
+    assert_eq!(model.composer_line(), None);
+}
+
+#[test]
+fn a_client_opens_on_the_remote_last_chosen_whatever_it_is_called_now() {
+    let notes = directory("notes");
+    let chosen = [(on_studio(), &notes)];
+    let (mut model, moved) = opening(
+        vec![paired("atelier", &key("studio"))],
+        on_studio(),
+        &chosen,
+    );
+    assert!(moved);
+    assert_eq!(
+        *model.landing_origin(),
+        Origin::Remote("atelier".to_owned())
+    );
+    assert!(model.landing().is_opening());
+    finds(&mut model, &notes);
+
+    // Its Workspace gone, or none chosen there, it goes on by the rule.
+    let (mut model, _) = opening(vec![paired("studio", &key("studio"))], on_studio(), &chosen);
+    asks(&mut model);
+    assert!(model.answer_landing_step(Err("gone".to_owned())).is_none());
+    list(&mut model, &studio(), Vec::new());
+    list_sessions(&mut model, &studio(), vec!["atlas"]);
+    finds(&mut model, &directory("atlas"));
+}
+
+#[test]
+fn a_client_opens_on_a_remote_out_of_reach_and_stands_there_as_it_answers() {
+    let notes = directory("notes");
+    let unavailable = Remote {
+        status: RemoteStatus::Unavailable,
+        ..paired("studio", &key("studio"))
+    };
+    let (mut model, moved) = opening(vec![unavailable], on_studio(), &[(on_studio(), &notes)]);
+    assert!(moved);
+    catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::Recovering(recovering(1)),
+    );
+    assert_eq!(*model.landing_origin(), studio());
+    waits(&mut model);
+    catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
+    finds(&mut model, &notes);
+}
+
+#[test]
+fn a_remote_last_chosen_that_may_not_be_begun_on_is_named_and_stays_remembered() {
+    let standing = |status| Remote {
+        status,
+        ..paired("studio", &key("studio"))
+    };
+    for (remotes, said) in [
+        (Vec::new(), "studio was removed from this machine."),
+        // The name alone is another machine.
+        (
+            vec![paired("studio", "another")],
+            "studio was removed from this machine.",
+        ),
+        (
+            vec![standing(RemoteStatus::Revoked)],
+            "studio removed this machine. Pair again with a fresh invite using `/pair`.",
+        ),
+        (
+            vec![standing(RemoteStatus::Behind)],
+            "studio runs an older Shaman. Update it there to reach it.",
+        ),
+        (
+            vec![standing(RemoteStatus::Ahead)],
+            "Update Shaman on this machine to reach studio.",
+        ),
+    ] {
+        let notes = directory("notes");
+        let (mut model, moved) = opening(
+            remotes,
+            on_studio(),
+            &[(LandingMachine::ThisMachine, &notes)],
+        );
+        assert!(!moved);
+        assert_eq!(model.composer_line(), Some(said));
+        assert_eq!(*model.landing_origin(), Origin::Local);
+        finds(&mut model, &notes);
+        assert_eq!(model.composer_line(), Some(said), "it is still said");
+    }
+}
+
+#[test]
+fn what_the_reader_does_before_the_client_is_told_stands() {
+    let mut model = model();
+    model.open_where_it_was_left();
+    hear_remotes(
+        &mut model,
+        ["studio", "laptop"]
+            .map(|name| paired(name, &key(name)))
+            .to_vec(),
+    );
+    choose_machine(&mut model, laptop());
+    let mut memory = LandingMemory::default();
+    memory.remember(LandingChoice::Machine(on_studio()));
+    let told = own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::new(memory)));
+    assert!(!told.landing_opened_elsewhere);
+    assert_eq!(*model.landing_origin(), laptop());
+}
+
+#[test]
+fn a_client_launched_in_a_directory_opens_on_this_machine_whatever_was_chosen() {
+    let mut model = standing_in(directory("launched"));
+    let mut memory = LandingMemory::default();
+    memory.remember(LandingChoice::Machine(on_studio()));
+    let told = own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::new(memory)));
+    assert!(!told.landing_opened_elsewhere);
+    assert_eq!(*model.landing_origin(), Origin::Local);
+    assert_eq!(model.landing().workspace().path, root().join("launched"));
 }
 
 #[test]

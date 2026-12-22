@@ -1172,6 +1172,77 @@ fn the_window_opens_in_the_workspace_most_recently_worked_in_on_its_server() {
     drop(server);
 }
 
+/// The machine and the Workspace a reader chooses on the Landing are where the next window opens, this machine's Server
+/// started again meanwhile; a window open as they choose stays where it stands.
+#[test]
+fn the_next_window_opens_where_a_reader_last_chose_to_work_and_one_already_open_stays() {
+    use shaman::protocol::Origin;
+
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("desktop-remembers-local"));
+    let remote = tokio.block_on(TestServer::start("desktop-remembers-remote"));
+    let address = tokio.block_on(remote.enable_serving());
+    tokio.block_on(local.pair_with("studio", &remote, address));
+    let studio = Origin::Remote("studio".to_owned());
+    let holder = tempfile::tempdir().expect("a directory for the Workspaces");
+    let [here, chosen, latest] = ["here", "chosen", "latest"].map(|name| {
+        let directory = holder.path().join(name);
+        std::fs::create_dir_all(&directory).expect("make a Workspace");
+        shaman::paths::canonical(&directory).expect("read the Workspace canonically")
+    });
+    tokio.block_on(local.begin(&here, "Work here"));
+    tokio.block_on(remote.begin(&chosen, "Work there"));
+    tokio.block_on(remote.begin(&latest, "Work there last"));
+
+    let stands_in = |served: &mut Served, origin: &Origin, directory: &Path| {
+        served.until(&format!("the Landing stands in {directory:?}"), |rt| {
+            let model = &rt.state.model;
+            (model.landing_origin() == origin
+                && !model.landing_is_being_found()
+                && model.landing().execution_directory() == Some(directory))
+            .then_some(())
+        });
+    };
+    let mut choosing = Served::on(&local);
+    let mut bystander = Served::on(&local);
+    for served in [&mut choosing, &mut bystander] {
+        stands_in(served, &Origin::Local, &here);
+        served.until("studio may be chosen", |rt| find(rt, "reading-machine"));
+    }
+
+    press(&mut choosing.rt, "reading-machine");
+    choosing.until("the machines are listed", |rt| {
+        find(rt, "machine-remote-studio")
+    });
+    press(&mut choosing.rt, "machine-remote-studio");
+    stands_in(&mut choosing, &studio, &latest);
+    press(&mut choosing.rt, "reading-workspace");
+    let row = choosing.until("its Workspaces are listed", |rt| {
+        (0..4)
+            .map(|index| format!("workspace-picker-row-{index}"))
+            .find(|row| {
+                find(rt, row).is_some()
+                    && crate::testing::within(rt, row)
+                        .iter()
+                        .any(|part| part.text.as_deref() == Some("chosen"))
+            })
+    });
+    press(&mut choosing.rt, &row);
+    stands_in(&mut choosing, &studio, &chosen);
+    choosing.close();
+
+    stands_in(&mut bystander, &Origin::Local, &here);
+    bystander.close();
+
+    let (state, config_root, data_dir, channel) = tokio.block_on(local.stop_for_replacement());
+    let local = tokio.block_on(TestServer::start_in(state, config_root, data_dir, channel));
+    let mut next = Served::on(&local);
+    stands_in(&mut next, &studio, &chosen);
+    next.close();
+    drop(local);
+    drop(remote);
+}
+
 /// Stands the Landing in `directory`, as a Client launched there would, its Server asked what stands there.
 fn stand_in(window: &mut Window, directory: PathBuf) {
     *window.model.landing_mut() = shaman_client_model::landing::Landing::at(directory);

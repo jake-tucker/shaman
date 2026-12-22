@@ -371,7 +371,7 @@ impl Window {
         // back on then: its user's home, as a window opened from the OS has no other place of its own.
         let home = paths.home().unwrap_or_default();
         let mut model = Box::new(ClientModel::new(Workspace::directory(home)));
-        model.open_where_last_worked();
+        model.open_where_it_was_left();
         model.hold_paired_remote_catalogs(true);
         model.sidebar_mut().seed_scope(opening.scope);
         Window {

@@ -33,6 +33,16 @@ impl RememberedLanding {
         true
     }
 
+    /// Whether the Client's own Server has said what it remembers.
+    pub(crate) fn is_heard(&self) -> bool {
+        self.heard
+    }
+
+    /// The machine last chosen, and the name a Remote last went by.
+    pub(crate) fn machine(&self) -> (&LandingMachine, Option<&str>) {
+        (&self.memory.machine, self.memory.remote_name.as_deref())
+    }
+
     /// The reader chose `choice` here.
     pub(crate) fn choose(&mut self, choice: LandingChoice) {
         if !self.heard {

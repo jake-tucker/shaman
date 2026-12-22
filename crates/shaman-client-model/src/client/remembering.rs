@@ -4,6 +4,7 @@
 use shaman_protocol::{LandingChoice, LandingMachine, LandingMemory, LandingWorkspace, Origin};
 
 use super::ClientModel;
+use crate::{landing::finding::Way, remotes::RemoteLeftReason};
 
 impl ClientModel {
     /// `origin` as a machine the Landing is remembered on. `None` for a Remote
@@ -18,6 +19,11 @@ impl ClientModel {
                     fingerprint: remote.fingerprint.clone(),
                 }),
         }
+    }
+
+    /// Whether the Client's own Server has said what was chosen on the Landing.
+    pub(crate) fn knows_what_was_chosen(&self) -> bool {
+        self.remembered.is_heard()
     }
 
     /// The Workspace last chosen on `origin`.
@@ -51,11 +57,45 @@ impl ClientModel {
     }
 
     /// Takes what the Client's own Server remembers was chosen on the Landing.
-    /// It is read once, as the Client opens.
-    pub(crate) fn hear_landing_memory(&mut self, memory: LandingMemory) {
-        if self.remembered.hear(memory) {
-            self.clear_mismatched_landing_posture();
+    /// It is read once, as the Client opens: one with no directory of its own
+    /// opens on the machine last chosen, and whether the Landing moved to a
+    /// Remote for that is answered.
+    pub(crate) fn hear_landing_memory(&mut self, memory: LandingMemory) -> bool {
+        if !self.remembered.hear(memory) {
+            return false;
         }
+        let moved = self.landing().is_opening() && self.open_on_the_machine_last_chosen();
+        self.clear_mismatched_landing_posture();
+        moved
+    }
+
+    /// Opens the Landing on the machine last chosen, where that is another
+    /// this one may still begin on. Where it isn't, the Landing opens on this
+    /// machine and says why, what is remembered standing: the reader chose no
+    /// other, and a side too old may be updated yet.
+    fn open_on_the_machine_last_chosen(&mut self) -> bool {
+        let (LandingMachine::Remote { fingerprint }, name) = self.remembered.machine() else {
+            return false;
+        };
+        let remote = self
+            .remotes
+            .listed()
+            .iter()
+            .find(|remote| remote.fingerprint == *fingerprint);
+        let (name, left) = match remote {
+            Some(remote) => (
+                Some(remote.name.as_str()),
+                RemoteLeftReason::from_terminal_status(remote.status),
+            ),
+            None => (name, Some(RemoteLeftReason::RemovedFromThisMachine)),
+        };
+        let name = name.unwrap_or("The machine last chosen").to_owned();
+        if let Some(reason) = left {
+            self.say_at_landing(reason.notice_text(&name));
+            return false;
+        }
+        self.stand_landing_on(Origin::Remote(name), Way::Home);
+        true
     }
 
     /// The Client's own Server could not remember what was chosen on the

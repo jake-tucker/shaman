@@ -9,8 +9,9 @@
 //! 3. that of the Session most recently active there;
 //! 4. none, until the reader chooses one ([`CHOOSE_WORKSPACE`]).
 //!
-//! A Landing nobody moved, sent to this machine or opening on it, looks for
-//! neither the first nor the third: it stands where it stood.
+//! A Landing nobody moved leaves nothing, so it begins at the second: one
+//! opening, and one sent to this machine as its Remote ended. Here it stands
+//! where it stood, or opens where work last was, in place of the third.
 //!
 //! A Workspace its Server refuses is passed over for the next. Nothing is
 //! decided before what it depends on is heard, nor while that Server is out of
@@ -53,7 +54,8 @@ pub(crate) enum Way {
     /// The reader chose the machine, the Landing leaving a Workspace Cloned
     /// from `leaving`.
     Chosen { leaving: Option<RepositoryAddress> },
-    /// It stands on this machine without anyone having moved it there.
+    /// It stands there without the reader having moved it: on the machine it
+    /// opens on, or on this one, sent there.
     Home,
     /// The Client was launched in the directory it already stands in.
     Launched,
@@ -124,9 +126,12 @@ impl ClientModel {
     }
 
     /// The Client has no directory of its own to begin in: the Landing opens
-    /// on this machine where work last was or, where nowhere worked in can be
-    /// opened, in the directory it stands in meanwhile.
-    pub fn open_where_last_worked(&mut self) {
+    /// on the machine last chosen, in the Workspace last chosen there. With
+    /// none chosen on this machine it opens where work last was or, where
+    /// nowhere worked in can be opened, in the directory it stands in
+    /// meanwhile. It waits to be told what was chosen
+    /// ([`ManagedEvent::LandingMemory`](crate::events::ManagedEvent::LandingMemory)).
+    pub fn open_where_it_was_left(&mut self) {
         self.landing.opens_in = self.landing.execution_directory.clone();
         self.landing.finding = Some(Finding::new(Way::Home));
     }
@@ -265,6 +270,9 @@ impl ClientModel {
         let Some(finding) = &self.landing.finding else {
             return Found::NotYet;
         };
+        if self.landing.is_opening() && !self.knows_what_was_chosen() {
+            return Found::NotYet;
+        }
         let origin = self.landing_origin();
         let reads = self.access_on(origin).reads();
         let listed = self.workspace_picker().heard(origin);

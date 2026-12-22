@@ -378,6 +378,7 @@ pub(crate) fn running_as(
     land(rt, server(ManagedEvent::Connecting));
     land(rt, answered_as(instance));
     land(rt, settings(AppearanceMode::System));
+    land(rt, server(ManagedEvent::LandingMemory(Box::default())));
     replies
 }
 
