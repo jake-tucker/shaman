@@ -1,8 +1,8 @@
 //! Directory Browser state: the tree of one Server's directories a Client
-//! chooses a directory from — the Outlook's, to work in, or the Client's own,
-//! for a Setting naming directories there — read one directory at a time as
-//! the reader opens it, and never from the Client's own disk. Shared between
-//! the TUI and the desktop app (ADR-0084).
+//! chooses a directory from — the Landing's, to work in, or the Client's own,
+//! for a Setting naming directories there — read one directory at a time as the
+//! reader opens it, and never from the Client's own disk. Shared between the
+//! TUI and the desktop app (ADR-0084).
 
 use std::{
     collections::{HashMap, HashSet},

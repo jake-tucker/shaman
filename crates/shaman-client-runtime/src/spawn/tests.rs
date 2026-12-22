@@ -157,7 +157,7 @@ fn a_refusal_for_the_posture_ceiling_is_said_by_the_posture_the_session_holds() 
     let arrivals = arrivals();
     let open_under = |posture| {
         arrivals.refusals().know_whereabouts(&Whereabouts {
-            outlook: desk.clone(),
+            landing_origin: desk.clone(),
             session: Some(session.clone()),
             held_posture: Some(posture),
         });
@@ -425,7 +425,7 @@ fn a_remote_session_failure_says_the_remote_failed_for_good() {
         RemoteStatus::Revoked,
         "Remote revoked this pairing",
     ))
-    .expect("a Remote's refusal of the Pairing fails its Outlook");
+    .expect("a Remote's refusal of the Pairing fails its client");
 
     assert!(matches!(
         event,

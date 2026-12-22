@@ -92,7 +92,7 @@ fn refuse(
 }
 
 fn draft_key(model: &ClientModel, session: &SessionSnapshot) -> DraftKey {
-    DraftKey::Session(model.in_outlook(session.session.id))
+    DraftKey::Session(model.on_landing_origin(session.session.id))
 }
 
 /// The texts `key`'s Prompt history recalls, newest first.
@@ -161,7 +161,7 @@ fn a_refused_steer_is_taken_back_from_the_queue_and_never_promoted() {
     assert_eq!(
         act(&mut model, ReaderAct::CancelSelectedPrompt).transition,
         ClientTransition::CancelPrompt {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             prompt_id: steer.id,
         },
         "its writer takes it back as a queued Prompt is taken back"
@@ -570,7 +570,7 @@ fn editing_a_refused_steer_restores_it_on_cancel_and_moves_prior_draft_to_histor
     assert_eq!(
         applied.transition,
         ClientTransition::CancelPrompt {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             prompt_id: steer.id,
         }
     );
@@ -602,7 +602,7 @@ fn a_failed_edit_leaves_draft_history_card_and_followed_tracking_intact() {
     let key = draft_key(&model, &session);
     let (queued, held) = admit(&mut model, &session, "Queued work", PromptDelivery::Queue);
     write(&mut model, "Current draft");
-    let session_ref = model.in_outlook(session.session.id);
+    let session_ref = model.on_landing_origin(session.session.id);
 
     let applied = act(&mut model, ReaderAct::EditQueuedPrompt(queued.id));
     assert_eq!(
@@ -650,7 +650,7 @@ fn a_failed_edit_preserves_followed_tracking_across_a_later_server_stop() {
     let mut model = open_on(&session);
     let key = draft_key(&model, &session);
     let (queued, held) = admit(&mut model, &session, "Still queued", PromptDelivery::Queue);
-    let session_ref = model.in_outlook(session.session.id);
+    let session_ref = model.on_landing_origin(session.session.id);
 
     act(&mut model, ReaderAct::EditQueuedPrompt(queued.id));
     crate::fixtures::apply(
@@ -680,7 +680,7 @@ fn double_clicked_edit_sends_no_second_cancel_and_concurrent_failures_stay_scope
     let (first, held) = admit(&mut model, &session, "First queued", PromptDelivery::Queue);
     let (second, held) = admit(&mut model, &held, "Second queued", PromptDelivery::Queue);
     write(&mut model, "Current draft");
-    let session_ref = model.in_outlook(session.session.id);
+    let session_ref = model.on_landing_origin(session.session.id);
 
     // Double-clicking Edit on `first` sends only one CancelPrompt.
     assert_eq!(

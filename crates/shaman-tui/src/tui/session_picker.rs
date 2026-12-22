@@ -160,8 +160,8 @@ impl SessionPicker {
         }
         // An answer to an ask made after the Remote answered again is what it
         // holds now.
-        if !self.recovering_origins.contains(request.outlook()) {
-            self.unrefreshed_origins.remove(request.outlook());
+        if !self.recovering_origins.contains(request.origin()) {
+            self.unrefreshed_origins.remove(request.origin());
         }
         self.attaching = None;
         self.confirming_delete = None;
@@ -171,13 +171,13 @@ impl SessionPicker {
             .or_else(|| self.visible_references().first().cloned());
     }
 
-    /// Takes what an event of `outlook`'s Session catalog says of the rows
-    /// the picker holds there, asking for that Origin's listing again where
-    /// the change moves the catalog. Working and Monitoring are not drawn by
-    /// this picker, so neither is taken into its rows.
-    pub(super) fn take_catalog_event(&mut self, outlook: &Origin, event: &ManagedEvent) {
+    /// Takes what an event of `origin`'s Session catalog says of the rows the
+    /// picker holds there, asking for that Origin's listing again where the
+    /// change moves the catalog. Working and Monitoring are not drawn by this
+    /// picker, so neither is taken into its rows.
+    pub(super) fn take_catalog_event(&mut self, origin: &Origin, event: &ManagedEvent) {
         if event.moves_the_session_catalog() {
-            self.catch_up_origin(outlook.clone());
+            self.catch_up_origin(origin.clone());
         }
         if matches!(
             event,
@@ -185,7 +185,7 @@ impl SessionPicker {
         ) {
             return;
         }
-        if self.listing.take_catalog_event(outlook, event) == ListingChange::Dropped {
+        if self.listing.take_catalog_event(origin, event) == ListingChange::Dropped {
             self.forget_absent();
         }
     }
@@ -293,7 +293,7 @@ impl SessionPicker {
         renames.rekey_origin_set(&mut self.recovering_origins);
         renames.rekey_origin_set(&mut self.unrefreshed_origins);
         self.awaiting_dispatch
-            .retain(|request| renames.renamed_origin(request.outlook()).is_none());
+            .retain(|request| renames.renamed_origin(request.origin()).is_none());
         for session in [
             &mut self.selected,
             &mut self.attaching,
@@ -307,8 +307,8 @@ impl SessionPicker {
         }
     }
 
-    pub(super) fn includes_origin(&self, outlook: &Origin) -> bool {
-        self.origins.contains(outlook)
+    pub(super) fn includes_origin(&self, origin: &Origin) -> bool {
+        self.origins.contains(origin)
     }
 
     /// Those of `asks` worth making, `reads` saying which Servers let their
@@ -327,57 +327,57 @@ impl SessionPicker {
 
     /// Re-asks only the Origin whose catalog moved, keeping the rows already
     /// held until its replacement arrives.
-    pub(super) fn catch_up_origin(&mut self, outlook: Origin) {
-        if self.open && self.origins.contains(&outlook) && self.scope.takes_in(&outlook) {
+    pub(super) fn catch_up_origin(&mut self, origin: Origin) {
+        if self.open && self.origins.contains(&origin) && self.scope.takes_in(&origin) {
             // Another Origin's ask may still wait to be dispatched beside
             // this one.
             self.awaiting_dispatch
-                .retain(|request| request.outlook() != &outlook);
+                .retain(|request| request.origin() != &origin);
             self.awaiting_dispatch
-                .push(self.listing.catch_up_origin(outlook));
+                .push(self.listing.catch_up_origin(origin));
         }
     }
 
     /// Keeps a Remote's rows on offer but takes what it last said as no
     /// longer current while it does not answer.
-    pub(super) fn mark_origin_recovering(&mut self, outlook: Origin) {
-        if self.includes_origin(&outlook) {
-            self.unrefreshed_origins.insert(outlook.clone());
-            self.recovering_origins.insert(outlook);
+    pub(super) fn mark_origin_recovering(&mut self, origin: Origin) {
+        if self.includes_origin(&origin) {
+            self.unrefreshed_origins.insert(origin.clone());
+            self.recovering_origins.insert(origin);
         }
     }
 
     /// A Remote answering again is no longer unreachable, but what the
     /// picker holds of it is still only what it said before, until it is read
     /// afresh, which is asked for here.
-    pub(super) fn mark_origin_answering(&mut self, outlook: &Origin) {
-        self.recovering_origins.remove(outlook);
-        if self.unrefreshed_origins.contains(outlook) {
-            self.catch_up_origin(outlook.clone());
+    pub(super) fn mark_origin_answering(&mut self, origin: &Origin) {
+        self.recovering_origins.remove(origin);
+        if self.unrefreshed_origins.contains(origin) {
+            self.catch_up_origin(origin.clone());
         }
     }
 
     /// A fresh catalog snapshot makes what the picker holds of a Remote
     /// current again.
-    pub(super) fn mark_origin_catalog_current(&mut self, outlook: &Origin) {
-        self.recovering_origins.remove(outlook);
-        self.unrefreshed_origins.remove(outlook);
+    pub(super) fn mark_origin_catalog_current(&mut self, origin: &Origin) {
+        self.recovering_origins.remove(origin);
+        self.unrefreshed_origins.remove(origin);
     }
 
     /// Clears recovery state for a Remote the local Server no longer holds,
     /// without asking for a refresh that cannot succeed.
-    pub(super) fn end_origin_recovery(&mut self, outlook: &Origin) {
-        self.recovering_origins.remove(outlook);
-        self.unrefreshed_origins.remove(outlook);
+    pub(super) fn end_origin_recovery(&mut self, origin: &Origin) {
+        self.recovering_origins.remove(origin);
+        self.unrefreshed_origins.remove(origin);
     }
 
     /// Ends one Remote's participation and takes all of its rows away without
     /// allowing a delayed reply from that membership to validate if the same
     /// Remote name is paired again later. A picker that widens, per
     /// [`ListedOrigins::end`], lists afresh.
-    pub(super) fn end_origin(&mut self, outlook: &Origin) {
-        let widened = self.origins.end(outlook, &mut self.scope);
-        self.listing.remove_origin_catalog(outlook);
+    pub(super) fn end_origin(&mut self, origin: &Origin) {
+        let widened = self.origins.end(origin, &mut self.scope);
+        self.listing.remove_origin_catalog(origin);
         if widened && self.open {
             self.awaiting_dispatch = self.begin_listing();
         }

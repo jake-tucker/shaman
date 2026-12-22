@@ -1730,7 +1730,7 @@ fn pairing_success_offers_an_explicit_switch_or_done() {
     for platform in Platform::ALL {
         let (mut rt, _, _) = open_session(&session("Studio", 1, false), platform);
         crate::testing::pose(&mut rt, "invite-offer-available");
-        let origin = rt.state.model.outlook().clone();
+        let origin = rt.state.model.landing_origin().clone();
         let session_key = rt.state.model.draft_in_view();
         rt.update(|w, _| {
             let key = w.model.draft_in_view();
@@ -1757,7 +1757,7 @@ fn pairing_success_offers_an_explicit_switch_or_done() {
         });
         rt.frame(0.0);
         for (key, label) in [
-            ("invite-outlook.select-0", "Look into studio"),
+            ("invite-landing.move-0", "Look into studio"),
             ("invite-connect.close-0", "Done"),
         ] {
             let control = find(&rt, key).unwrap();
@@ -1768,7 +1768,7 @@ fn pairing_success_offers_an_explicit_switch_or_done() {
         press(&mut rt, "invite-connect.close-0");
         assert_eq!(draft(&rt), before);
         assert_eq!(rt.state.model.draft_in_view(), session_key);
-        assert_eq!(rt.state.model.outlook(), &origin);
+        assert_eq!(rt.state.model.landing_origin(), &origin);
         assert!(rt.state.model.invite_review().is_none());
     }
 }

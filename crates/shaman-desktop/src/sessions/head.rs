@@ -1,6 +1,6 @@
-//! The Sidebar's head: the search box by Title, and under it the selector naming what the Sidebar answers for —
-//! all workspaces, one machine, or one Workspace — with the new-Session affordance beside it. `/connect` opens the same
-//! menu on the machines to look into instead, which turns the Outlook.
+//! The Sidebar's head: the search box by Title, and under it the selector naming what the Sidebar answers for — all
+//! workspaces, one machine, or one Workspace — with the new-Session affordance beside it. `/connect` opens the same
+//! menu on the machines to look into instead, which moves the Landing.
 
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
@@ -33,7 +33,7 @@ impl Window {
             self.panes.sidebar.peek();
         }
         self.sidebar.choosing_scope = true;
-        tx.focus_when_shown(outlook_key(self.model.outlook()), true);
+        tx.focus_when_shown(machine_key(self.model.landing_origin()), true);
     }
 
     pub(crate) fn leave_look_into(&mut self) -> Option<KeySurface> {
@@ -51,11 +51,11 @@ impl Window {
         }
     }
 
-    fn choose_machine(&mut self, outlook: Origin, tx: &mut Tx) {
-        if self.model.outlook() == &outlook && self.model.open().route().is_none() {
+    fn choose_machine(&mut self, origin: Origin, tx: &mut Tx) {
+        if self.model.landing_origin() == &origin && self.model.open().route().is_none() {
             self.dismiss_look_into(tx);
         } else {
-            self.turn_outlook(outlook);
+            self.move_landing(origin);
         }
     }
 }
@@ -80,7 +80,7 @@ pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
 pub(crate) const PAIR_HINT: &str = "Pair with a machine…";
 
 /// Element key of the Windows-only WSL item in the selector's menu.
-pub(crate) const OUTLOOK_WSL_KEY: &str = "outlook-wsl";
+pub(crate) const MACHINE_WSL_KEY: &str = "machine-wsl";
 
 /// The key of the selector's entry for `scope`.
 pub(crate) fn scope_key(scope: &ListingScope) -> String {
@@ -99,11 +99,11 @@ pub(crate) fn scope_key(scope: &ListingScope) -> String {
     }
 }
 
-/// The key of the "Look into" entry for `outlook`.
-pub(crate) fn outlook_key(outlook: &Origin) -> String {
-    match outlook {
-        Origin::Local => "outlook-local".to_owned(),
-        Origin::Remote(name) => format!("outlook-remote-{name}"),
+/// The key of the "Look into" entry for `origin`.
+pub(crate) fn machine_key(origin: &Origin) -> String {
+    match origin {
+        Origin::Local => "machine-local".to_owned(),
+        Origin::Remote(name) => format!("machine-remote-{name}"),
     }
 }
 
@@ -169,7 +169,12 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let mut new = IconButton::new(&rune_kit::glyphs::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .label(NEW_SESSION)
-        .disabled(!window.model.access_on(window.model.outlook()).operates())
+        .disabled(
+            !window
+                .model
+                .access_on(window.model.landing_origin())
+                .operates(),
+        )
         .on_press(|window: &mut Window, tx: &mut Tx| {
             window.new_session();
             window.focus_main_foot(tx);
@@ -179,7 +184,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .preserve_focus_on_press(true);
     let not_allowed = window
         .model
-        .access_on(window.model.outlook())
+        .access_on(window.model.landing_origin())
         .why_not_operated();
     if let Some(why) = not_allowed {
         new = new.help(why);
@@ -325,7 +330,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         // The menu dismissed, by Escape or a press outside it; the window's own close is nothing of this.
         .on_close_tx(Window::dismiss_look_into);
     if window.sidebar.look_into.is_some() {
-        let outlook = window.model.outlook();
+        let landing_origin = window.model.landing_origin();
         let remotes = window
             .model
             .remotes()
@@ -337,8 +342,8 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         for origin in std::iter::once(Origin::Local).chain(remotes) {
             menu = menu.item(
                 machine_item(window, &origin, kit)
-                    .key(outlook_key(&origin))
-                    .checked(*outlook == origin)
+                    .key(machine_key(&origin))
+                    .checked(*landing_origin == origin)
                     .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
                         window.choose_machine(origin.clone(), tx)
                     }),
@@ -371,7 +376,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         let label = format!("Review offer from {}", machine.label());
         menu = menu.item(
             MenuItem::new(label.clone())
-                .key(format!("outlook-offer-{id}"))
+                .key(format!("machine-offer-{id}"))
                 .a11y_label(label)
                 .on_select_tx(move |w: &mut Window, tx: &mut Tx| {
                     w.manage_from_sidebar(tx);
@@ -381,12 +386,12 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     }
     menu = menu.item(
         MenuItem::new("Manage remote access…")
-            .key("outlook-manage")
+            .key("machine-manage")
             .on_select_tx(Window::manage_from_sidebar),
     );
     if window.platform == crate::platform::Platform::Windows {
         let wsl_label = window.model.wsl().entry_label();
-        menu = menu.item(MenuItem::new(wsl_label).key(OUTLOOK_WSL_KEY).on_select_tx(
+        menu = menu.item(MenuItem::new(wsl_label).key(MACHINE_WSL_KEY).on_select_tx(
             |window: &mut Window, tx: &mut Tx| {
                 let _ = window.run_command(SemanticCommandId::WslOpen, tx);
             },
@@ -394,7 +399,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     }
     menu = menu.item(
         MenuItem::new(PAIR_HINT)
-            .key("outlook-pair-hint")
+            .key("machine-pair-hint")
             .on_select_tx(|window: &mut Window, tx: &mut Tx| {
                 window.run_command(SemanticCommandId::PairOpen, tx);
             }),

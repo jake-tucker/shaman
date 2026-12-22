@@ -83,7 +83,7 @@ fn as_restored(session: &SessionSnapshot) -> SessionSnapshot {
 }
 
 fn draft_key(model: &ClientModel, session: &SessionSnapshot) -> DraftKey {
-    DraftKey::Session(model.in_outlook(session.session.id))
+    DraftKey::Session(model.on_landing_origin(session.session.id))
 }
 
 /// How many times the model has handed `key`'s draft something back.
@@ -626,7 +626,7 @@ fn a_session_left_before_its_server_stopped_gives_its_prompts_back_when_next_rea
     crate::fixtures::open_landing(&mut model);
 
     lose_local_server(&mut model);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
@@ -648,10 +648,10 @@ fn a_remote_that_stopped_gives_back_what_it_withdrew_to_the_client_that_stayed()
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio()),
+        crate::entrance::ReaderAct::MoveLanding(studio()),
     );
     let session = working();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     assert_eq!(reference.origin, studio());
     crate::fixtures::act(
         &mut model,
@@ -737,7 +737,7 @@ fn a_prompt_refused_at_the_loss_and_withdrawn_stays_in_the_composer() {
         ClientTransition::AdmitPrompt { request, .. } => request.prompt,
         other => panic!("expected an admission, got {other:?}"),
     };
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     apply(
         &mut model,
         ClientEvent::PromptAdmissionFailed {
@@ -790,18 +790,18 @@ fn a_prompt_interrupted_during_the_outage_and_lost_comes_back_once() {
     assert_eq!(handed_back(&model, &key), before + 1, "once, not twice");
 }
 
-/// Turning the Outlook away and back is leaving the Session as going to the
+/// Moving the Landing away and back is leaving the Session as going to the
 /// Landing is: what this Client followed there settles when it is next read.
 #[test]
-fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next_read() {
+fn a_remote_session_left_by_moving_the_landing_gives_its_prompts_back_when_next_read() {
     let mut model = crate::fixtures::model();
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio()),
+        crate::entrance::ReaderAct::MoveLanding(studio()),
     );
     let session = working();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
@@ -822,11 +822,11 @@ fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next
     );
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(shaman_protocol::Origin::Local),
+        crate::entrance::ReaderAct::MoveLanding(shaman_protocol::Origin::Local),
     );
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio()),
+        crate::entrance::ReaderAct::MoveLanding(studio()),
     );
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
     crate::fixtures::act(
@@ -847,15 +847,15 @@ fn a_remote_session_left_by_turning_the_outlook_gives_its_prompts_back_when_next
     );
 }
 
-/// The reader turns to `outlook`.
-fn turn_to(model: &mut ClientModel, outlook: shaman_protocol::Origin) {
-    crate::fixtures::act(model, crate::entrance::ReaderAct::TurnOutlook(outlook));
+/// The reader moves the Landing to `origin`.
+fn turn_to(model: &mut ClientModel, origin: shaman_protocol::Origin) {
+    crate::fixtures::act(model, crate::entrance::ReaderAct::MoveLanding(origin));
 }
 
-/// The reader opens `session` where the Outlook is turned, and it attaches
-/// as `read`.
+/// The reader opens `session` where the Landing is turned, and it attaches as
+/// `read`.
 fn open_as(model: &mut ClientModel, session: &SessionSnapshot, read: &SessionSnapshot) {
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         model,
         crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
@@ -879,11 +879,11 @@ fn open_on_studio(session: &SessionSnapshot) -> ClientModel {
 }
 
 /// Nothing follows the catalog of a Remote the listing does not range over
-/// while the Outlook is turned away from it, so its Server may stop and start again unheard:
-/// the next fresh reading of its Session judges what this Client holds there
-/// as after a loss.
+/// while the Landing stands elsewhere, so its Server may stop and start
+/// again unheard: the next fresh reading of its Session judges what this Client
+/// holds there as after a loss.
 #[test]
-fn a_remote_that_stops_unheard_while_the_outlook_is_turned_away_gives_back_when_next_read() {
+fn a_remote_that_stops_unheard_while_the_landing_stands_away_gives_back_when_next_read() {
     let session = working();
     let mut model = open_on_studio(&session);
     let key = draft_key(&model, &session);

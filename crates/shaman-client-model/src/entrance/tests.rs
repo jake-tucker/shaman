@@ -86,7 +86,7 @@ fn a_reader_begins_a_session_sends_steers_queues_and_interrupts() {
     );
     assert!(applied.released.is_some(), "the claim is let go of");
     assert_eq!(applied.transition, ClientTransition::Continue);
-    let session = model.in_outlook(made.session.id);
+    let session = model.on_landing_origin(made.session.id);
     assert!(model.provisional().is_none());
     assert_eq!(model.open().reference(), Some(&session));
     assert_eq!(model.draft_in_view(), DraftKey::Session(session.clone()));
@@ -192,7 +192,7 @@ fn an_interrupt_confirmed_while_the_session_is_claimed_is_sent_once_it_arrives()
             moment: moment(),
         },
     );
-    let session = model.in_outlook(made.session.id);
+    let session = model.on_landing_origin(made.session.id);
     assert_eq!(
         applied.transition,
         ClientTransition::InterruptSession {
@@ -239,7 +239,7 @@ fn a_root_session_whose_turn_settles_while_open_is_reported_viewed() {
 
     assert_eq!(
         settled.transition,
-        ClientTransition::ViewSession(model.in_outlook(session.session.id))
+        ClientTransition::ViewSession(model.on_landing_origin(session.session.id))
     );
 }
 
@@ -247,7 +247,7 @@ fn a_root_session_whose_turn_settles_while_open_is_reported_viewed() {
 fn a_deleted_open_session_ends_with_its_draft_and_what_was_asked_of_it() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "Never sent");
     let (_, steer) = admitted(&submit(&mut model, PromptDelivery::Steer));
     // The Leader would stand across anything that leaves the keys alone.
@@ -293,7 +293,10 @@ fn a_reconciled_catalog_without_the_open_session_ends_it_too() {
         }),
     );
 
-    assert_eq!(applied.ended, Some(model.in_outlook(session.session.id)));
+    assert_eq!(
+        applied.ended,
+        Some(model.on_landing_origin(session.session.id))
+    );
 }
 
 #[test]
@@ -321,10 +324,10 @@ fn moving_the_landing_leaves_a_prompt_on_its_way_to_the_session_it_was_written_i
 
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
+        ReaderAct::MoveLanding(Origin::Remote("studio".to_owned())),
     );
 
-    assert_eq!(model.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(model.landing_origin(), &Origin::Remote("studio".to_owned()));
     assert!(model.open().route().is_none());
     assert!(model.pending_prompts(session.session.id).is_empty());
 
@@ -348,10 +351,10 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
     let mut model = model();
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
+        ReaderAct::MoveLanding(Origin::Remote("studio".to_owned())),
     );
     let session = snapshot();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
@@ -452,7 +455,7 @@ fn a_compaction_is_refused_before_anything_is_sent_where_the_catalog_says_it_mus
     assert_eq!(
         compact(&mut model, None),
         ClientTransition::CompactSession {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             request: CompactSessionRequest { instructions: None },
         }
     );
@@ -487,7 +490,7 @@ fn a_native_provider_whose_catalog_names_no_capabilities_compacts_as_it_always_h
 fn a_move_is_asked_of_the_open_session_and_its_answer_said_beneath_its_composer() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
 
     let refused = command(
         &mut model,
@@ -586,7 +589,7 @@ fn a_command_shown_long_enough_grows_on_the_tick_and_lets_its_growth_go_once_it_
     let command = ActivityId::new();
     let session = running_command(command);
     let opened = crate::fixtures::start();
-    let target = model.in_outlook(session.session.id);
+    let target = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
@@ -640,7 +643,7 @@ fn growing_under(session: &SessionSnapshot, groups: shaman_protocol::GroupPostur
             diagnostics: Vec::new(),
         })),
     );
-    let target = model.in_outlook(session.session.id);
+    let target = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(target, crate::fixtures::moment()),
@@ -710,7 +713,7 @@ fn a_hydrating_session_renews_what_a_client_draws_from() {
     let before = model.transcript_generation();
 
     let model = {
-        let target = model.in_outlook(session.session.id);
+        let target = model.on_landing_origin(session.session.id);
         act(
             &mut model,
             ReaderAct::OpenSession(target, crate::fixtures::moment()),
@@ -735,7 +738,7 @@ fn pressing_a_unit_opens_and_folds_it_by_the_steps_its_fold_was_drawn_with() {
     let mut model = open_on(&session);
     let view_of = |model: &ClientModel| {
         model
-            .view(&model.in_outlook(session.session.id))
+            .view(&model.on_landing_origin(session.session.id))
             .expect("the open Session's view")
             .fold_step(command, FoldStep::Folded)
     };
@@ -801,7 +804,7 @@ fn a_groups_posture_is_left_alone_while_grouping_is_off() {
             diagnostics: Vec::new(),
         })),
     );
-    let target = model.in_outlook(session.session.id);
+    let target = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
@@ -870,7 +873,7 @@ fn attaching_a_root_session_asks_to_view_it_and_a_subagents_asks_nothing() {
 
     assert_eq!(
         attach(&mut model, &root_session).transition,
-        ClientTransition::ViewSession(model.in_outlook(root_session.session.id))
+        ClientTransition::ViewSession(model.on_landing_origin(root_session.session.id))
     );
 
     let mut child = snapshot();
@@ -889,7 +892,7 @@ fn attaching_one_session_over_another_asks_to_view_the_one_attached() {
 
     assert_eq!(
         attach(&mut model, &second).transition,
-        ClientTransition::ViewSession(model.in_outlook(second.session.id))
+        ClientTransition::ViewSession(model.on_landing_origin(second.session.id))
     );
 }
 
@@ -960,7 +963,7 @@ fn settling_a_session_asks_its_server_to_and_leaves_the_open_one_only_once_it_is
 #[test]
 fn a_session_settled_while_it_is_on_its_way_open_is_left_too() {
     let mut model = crate::fixtures::model();
-    let opening = model.in_outlook(shaman_protocol::SessionId::new());
+    let opening = model.on_landing_origin(shaman_protocol::SessionId::new());
     crate::fixtures::act(
         &mut model,
         ReaderAct::OpenSession(opening.clone(), crate::fixtures::moment()),

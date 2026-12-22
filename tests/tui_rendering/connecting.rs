@@ -64,8 +64,8 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
     press(&mut application, KeyCode::Down);
     assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Remote("studio".to_owned()),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Remote("studio".to_owned()),
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
@@ -73,7 +73,6 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
     let landing = rendered_application_rows(&application).join("\n");
     assert!(!landing.contains("Paired remotes"));
     assert!(landing.contains("studio · ."), "{landing}");
-    assert!(!landing.contains("Outlook "), "{landing}");
     let rows = landing.lines().collect::<Vec<_>>();
     let composer_bottom = rows.iter().position(|row| row.contains('└')).unwrap();
     assert_eq!(rows[composer_bottom + 1].trim(), "studio · .");
@@ -104,7 +103,6 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
         "{session}"
     );
     assert!(!session.contains("Shaman"), "{session}");
-    assert!(!session.contains("Outlook "), "{session}");
     for width in [28, 43] {
         let narrow = rendered_application_rows_at(&application, width, 20);
         assert!(narrow[0].contains("studio"), "width {width}: {narrow:?}");
@@ -128,7 +126,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
     else {
         panic!("opening the model picker asks the remote for its models");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
 }
 
 #[test]
@@ -144,7 +142,7 @@ fn a_transient_remote_drop_reconnects_over_the_existing_view_and_preserves_its_c
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
                 attempt: 1,
                 retry_in: std::time::Duration::from_millis(5),
@@ -166,7 +164,7 @@ fn a_transient_remote_drop_reconnects_over_the_existing_view_and_preserves_its_c
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::RemoteRecovered,
         })
         .unwrap();
@@ -194,15 +192,15 @@ fn a_revoked_remote_returns_to_the_local_landing_with_the_session_composer_recov
     assert_eq!(
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Origin::Remote("studio".to_owned()),
+                origin: Origin::Remote("studio".to_owned()),
                 event: ManagedEvent::RemoteFailed {
                     status: RemoteStatus::Revoked,
                     message: "Remote revoked this pairing".to_owned(),
                 },
             })
             .unwrap(),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Local,
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -214,7 +212,7 @@ fn a_revoked_remote_returns_to_the_local_landing_with_the_session_composer_recov
 }
 
 #[test]
-fn choosing_local_again_restores_the_local_outlook_and_workspace() {
+fn choosing_local_again_restores_the_local_landing_and_workspace() {
     let local_workspace = std::env::current_dir().expect("read local workspace");
     let mut application =
         super::support::access_ready(Application::new(&local_workspace, Default::default()));
@@ -281,8 +279,8 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
 
     assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Local,
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -300,7 +298,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
     else {
         panic!("the local picker asks the local server for its sessions");
     };
-    assert_eq!(request.outlook(), &Origin::Local);
+    assert_eq!(request.origin(), &Origin::Local);
     assert_eq!(
         request.scope(),
         &shaman::tui::SessionListScope::CurrentWorkspace((local_workspace).into())
@@ -359,7 +357,7 @@ fn a_pushed_catalog_names_the_landing_model_without_opening_the_picker() {
 }
 
 #[test]
-fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
+fn a_model_is_called_what_the_latest_catalog_calls_it_across_landing_moves() {
     let selection = AgentSelection {
         provider: ProviderId::new("generic-provider"),
         model: ModelId::new("native-model-id"),
@@ -425,8 +423,8 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
     press(&mut application, KeyCode::Up);
     assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Local,
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Local,
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
@@ -434,13 +432,13 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
     let local_again = rendered_application_rows_at(&application, 100, 16).join("\n");
     assert!(
         local_again.contains("Friendly model"),
-        "returning to the outlook keeps the name its catalog gave the model: {local_again}"
+        "returning to the landing keeps the name its catalog gave the model: {local_again}"
     );
     assert!(!local_again.contains("native-model-id"));
 }
 
 #[test]
-fn choosing_the_current_outlook_only_closes_the_picker() {
+fn choosing_the_current_landing_only_closes_the_picker() {
     let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
@@ -472,7 +470,7 @@ fn choosing_the_current_outlook_only_closes_the_picker() {
 }
 
 #[test]
-fn equal_session_ids_in_different_outlooks_keep_separate_drafts() {
+fn equal_session_ids_in_different_origins_keep_separate_drafts() {
     let session_id = SessionId::new();
     let mut application = super::support::access_application();
     application
@@ -505,8 +503,8 @@ fn equal_session_ids_in_different_outlooks_keep_separate_drafts() {
     press(&mut application, KeyCode::Up);
     assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Local,
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Local,
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
@@ -534,7 +532,7 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
 
     let ApplicationTransition::ListSessions(refresh) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -543,7 +541,7 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
     else {
         panic!("a remote catalog change refreshes the visible sidebar");
     };
-    assert_eq!(refresh.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(refresh.origin(), &Origin::Remote("studio".to_owned()));
 }
 
 /// A Workspace chosen on a Remote resolves there, and a fresh Landing is a
@@ -572,9 +570,7 @@ fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
         .unwrap();
     press(&mut application, KeyCode::Down);
     let ApplicationTransition::DetachSessionAndResolveWorkspace {
-        outlook,
-        request_id,
-        ..
+        origin, request_id, ..
     } = press(&mut application, KeyCode::Enter)
     else {
         panic!("choosing a workspace asks its server to resolve it");
@@ -590,7 +586,7 @@ fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::WorkspaceResolved {
-                outlook,
+                origin,
                 surface: WorkspaceResolutionSurface::WorkspacePicker,
                 request_id,
                 result: Ok(shaman::protocol::ResolvedWorkspace::directory(
@@ -628,7 +624,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
     else {
         panic!("opening the picker asks the remote for its sessions");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
     let session_id = SessionId::new();
     application
         .handle_event(ApplicationEvent::SessionsListed {
@@ -734,7 +730,7 @@ fn a_remote_workspace_pick_is_validated_by_that_remote() {
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::DetachSessionAndResolveWorkspace {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             request_id: 2,
             request: shaman::protocol::ResolveWorkspaceRequest {
                 checkout_id: None,
@@ -774,8 +770,8 @@ fn application_looking_at_studio() -> Application {
     press(&mut application, KeyCode::Down);
     assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Remote("studio".to_owned()),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Remote("studio".to_owned()),
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
@@ -829,8 +825,8 @@ pub(super) fn turn_to_studio(application: &mut Application) {
     press(application, KeyCode::Down);
     assert_eq!(
         press(application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Remote("studio".to_owned()),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Remote("studio".to_owned()),
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
@@ -1889,7 +1885,7 @@ fn moving_the_selection_disarms_a_removal_and_local_can_never_be_removed() {
 }
 
 #[test]
-fn removing_the_remote_the_outlook_is_turned_toward_turns_back_to_local() {
+fn removing_the_remote_the_landing_stands_on_turns_back_to_local() {
     let mut application = application_looking_at_studio();
     hear_remotes(&mut application, vec![studio_remote()]);
     open_connect(&mut application);
@@ -1913,8 +1909,8 @@ fn removing_the_remote_the_outlook_is_turned_toward_turns_back_to_local() {
         .unwrap();
     assert!(matches!(
         hear_remotes(&mut application, vec![]),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Local,
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Local,
             ..
         }
     ));
@@ -1930,10 +1926,10 @@ fn removing_the_remote_the_outlook_is_turned_toward_turns_back_to_local() {
     assert!(!landing.contains("studio ·"), "{landing}");
 }
 
-/// Removing the Remote the Outlook is turned toward from `/connect` always
-/// returns to this machine's Landing showing "<name> was removed from this
-/// machine", whether the TUI's own removal response lands before or after the
-/// Server's pushed Remotes listing.
+/// Removing the Remote the Landing stands on from `/connect` always returns to
+/// this machine's Landing showing "<name> was removed from this machine",
+/// whether the TUI's own removal response lands before or after the Server's
+/// pushed Remotes listing.
 #[test]
 fn removing_the_current_remote_shows_removal_words_regardless_of_arrival_order() {
     for push_first in [false, true] {
@@ -1966,8 +1962,8 @@ fn removing_the_current_remote_shows_removal_words_regardless_of_arrival_order()
         }
         assert!(matches!(
             hear_remotes(&mut application, vec![]),
-            ApplicationTransition::TurnOutlook {
-                outlook: Origin::Local,
+            ApplicationTransition::MoveLanding {
+                origin: Origin::Local,
                 ..
             }
         ));
@@ -2162,11 +2158,11 @@ fn hear_remotes(application: &mut Application, remotes: Vec<Remote>) -> Applicat
         .expect("take the Server's Remotes")
 }
 
-/// Another Client, or a command, removing the Remote the Outlook is turned
-/// toward closes the Session open there and turns the Outlook to this
-/// machine's Landing, with the draft, saying which Remote was removed.
+/// Another Client, or a command, removing the Remote the Landing stands on
+/// closes the Session open there and moves the Landing to this machine's
+/// Landing, with the draft, saying which Remote was removed.
 #[test]
-fn a_remote_removed_by_another_hand_under_the_outlook_returns_to_the_landing_saying_so() {
+fn a_remote_removed_by_another_hand_under_the_landing_returns_to_the_landing_saying_so() {
     let mut application = application_looking_at_studio();
     hear_remotes(&mut application, vec![studio_remote()]);
     let session_id = SessionId::new();
@@ -2179,8 +2175,8 @@ fn a_remote_removed_by_another_hand_under_the_outlook_returns_to_the_landing_say
 
     assert_eq!(
         hear_remotes(&mut application, Vec::new()),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Local,
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -2202,16 +2198,16 @@ fn a_remote_removed_by_another_hand_under_the_outlook_returns_to_the_landing_say
     assert!(!landing.contains("studio ·"), "{landing}");
 }
 
-/// A Remote renamed by another hand is followed under its new name: the
-/// Outlook and open Session stay in place under it — keeping typed draft text
-/// and any Prompt on its way — with nothing said.
+/// A Remote renamed by another hand is followed under its new name: the Landing
+/// and open Session stay in place under it — keeping typed draft text and any
+/// Prompt on its way — with nothing said.
 #[test]
-fn a_remote_renamed_by_another_hand_under_the_outlook_is_followed_under_its_new_name() {
+fn a_remote_renamed_by_another_hand_under_the_landing_is_followed_under_its_new_name() {
     let mut application = application_looking_at_studio();
     hear_remotes(&mut application, vec![studio_remote()]);
     let session_id = SessionId::new();
-    let studio_outlook = Origin::Remote("studio".to_owned());
-    let studio_ref = SessionReference::new(studio_outlook, session_id);
+    let studio_origin = Origin::Remote("studio".to_owned());
+    let studio_ref = SessionReference::new(studio_origin, session_id);
     application
         .handle_event(ApplicationEvent::SessionAttached(
             navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
@@ -2232,13 +2228,13 @@ fn a_remote_renamed_by_another_hand_under_the_outlook_is_followed_under_its_new_
 
     let mut desk = studio_remote();
     desk.name = "desk".to_owned();
-    let desk_outlook = Origin::Remote("desk".to_owned());
+    let desk_origin = Origin::Remote("desk".to_owned());
 
     assert_eq!(
         hear_remotes(&mut application, vec![desk]),
         ApplicationTransition::FollowRenamedSession {
-            session: SessionReference::new(desk_outlook.clone(), session_id),
-            catalog_origins: HashSet::from([desk_outlook.clone()]),
+            session: SessionReference::new(desk_origin.clone(), session_id),
+            catalog_origins: HashSet::from([desk_origin.clone()]),
         }
     );
     // Even before the fresh subscription delivers its snapshot, the open
@@ -2303,10 +2299,7 @@ fn a_remote_renamed_by_another_hand_under_the_outlook_is_followed_under_its_new_
     else {
         panic!("expected AdmitPrompt on the renamed Remote");
     };
-    assert_eq!(
-        next_session,
-        SessionReference::new(desk_outlook, session_id)
-    );
+    assert_eq!(next_session, SessionReference::new(desk_origin, session_id));
     assert_eq!(next_request.prompt.text, "draft kept across rename");
 }
 
@@ -2319,7 +2312,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
     let mut application = application_looking_at_studio();
     hear_remotes(&mut application, vec![studio_remote()]);
     let session_id = SessionId::new();
-    let studio_outlook = Origin::Remote("studio".to_owned());
+    let studio_origin = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::SessionAttached(
             navigable_session_snapshot(session_id, std::path::Path::new("."), 1),
@@ -2329,7 +2322,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
     // The Remote becomes Unreachable before the rename.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio_outlook.clone(),
+            origin: studio_origin.clone(),
             event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
                 attempt: 1,
                 retry_in: std::time::Duration::from_millis(250),
@@ -2338,7 +2331,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
         })
         .unwrap();
     application
-        .handle_event(ApplicationEvent::ReconnectGraceElapsed(studio_outlook))
+        .handle_event(ApplicationEvent::ReconnectGraceElapsed(studio_origin))
         .unwrap();
     let unreachable_before = rendered_application_rows(&application).join("\n");
     assert!(
@@ -2351,12 +2344,12 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
     // one-shot `ViewAndAttach`).
     let mut desk = studio_remote();
     desk.name = "desk".to_owned();
-    let desk_outlook = Origin::Remote("desk".to_owned());
+    let desk_origin = Origin::Remote("desk".to_owned());
     assert_eq!(
         hear_remotes(&mut application, vec![desk]),
         ApplicationTransition::FollowRenamedSession {
-            session: SessionReference::new(desk_outlook.clone(), session_id),
-            catalog_origins: HashSet::from([desk_outlook.clone()]),
+            session: SessionReference::new(desk_origin.clone(), session_id),
+            catalog_origins: HashSet::from([desk_origin.clone()]),
         }
     );
     let unreachable_after = rendered_application_rows(&application).join("\n");
@@ -2370,7 +2363,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
     // subscription delivers a fresh snapshot seamlessly.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: desk_outlook,
+            origin: desk_origin,
             event: ManagedEvent::RemoteRecovered,
         })
         .unwrap();
@@ -2396,7 +2389,7 @@ fn renaming_an_unreachable_remote_keeps_a_retrying_subscription_that_recovers() 
 
 /// An open `/connect` overlay refreshes in place when the Server pushes a
 /// changed Remotes listing, so a renamed or removed row never strands the
-/// Outlook and a newly paired Remote appears immediately.
+/// Landing and a newly paired Remote appears immediately.
 #[test]
 fn an_open_connect_overlay_refreshes_when_remotes_change() {
     let mut application = super::support::access_application();
@@ -2450,8 +2443,8 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
     // Selection followed the renamed Remote by fingerprint; Enter turns to `desk`.
     assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Remote("desk".to_owned()),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Remote("desk".to_owned()),
             catalog_origins: HashSet::from([
                 Origin::Remote("desk".to_owned()),
                 Origin::Remote("laptop".to_owned()),
@@ -2473,7 +2466,7 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
     assert!(after_removal.contains("laptop"), "{after_removal}");
 }
 
-/// A Remote the Outlook is not turned toward goes with nothing said.
+/// A Remote the Landing does not stand on goes with nothing said.
 #[test]
 fn a_remote_removed_by_another_hand_elsewhere_says_nothing() {
     let mut application = super::support::access_application();
@@ -2491,10 +2484,10 @@ fn a_remote_removed_by_another_hand_elsewhere_says_nothing() {
 }
 
 /// Coalesced `remove("studio", fp-1) + rename("laptop" -> "studio", fp-2)` in
-/// one pushed `ManagedEvent::Remotes` handles both Outlook positions cleanly:
-/// - Outlook on `"laptop"` stays on fp-2 under `"studio"` with its open
+/// one pushed `ManagedEvent::Remotes` handles both Landing positions cleanly:
+/// - Landing on `"laptop"` stays on fp-2 under `"studio"` with its open
 ///   Session, typed draft, and `/connect` probe status intact;
-/// - Outlook on `"studio"` returns to Local Landing saying `"studio was removed
+/// - Landing on `"studio"` returns to Local Landing saying `"studio was removed
 ///   from this machine"`, while fp-2 survives under `"studio"`.
 #[test]
 fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_intact() {
@@ -2511,7 +2504,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         network_sharing: Default::default(),
     };
 
-    // Case 1: Outlook on `laptop` (fp-2) with an open hydrated Session + draft.
+    // Case 1: Landing on `laptop` (fp-2) with an open hydrated Session + draft.
     {
         let mut application = super::support::access_application();
         let studio = remote("studio", "fp-1");
@@ -2546,7 +2539,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         press(&mut application, KeyCode::Down);
         press(&mut application, KeyCode::Enter);
 
-        let studio_outlook = Origin::Remote("studio".to_owned());
+        let studio_origin = Origin::Remote("studio".to_owned());
         let session_id = SessionId::new();
         application
             .handle_event(ApplicationEvent::SessionAttached(
@@ -2561,10 +2554,10 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         assert_eq!(
             transition,
             ApplicationTransition::FollowRenamedSession {
-                catalog_origins: HashSet::from([studio_outlook.clone()]),
-                session: SessionReference::new(studio_outlook, session_id),
+                catalog_origins: HashSet::from([studio_origin.clone()]),
+                session: SessionReference::new(studio_origin, session_id),
             },
-            "Outlook on laptop follows fp-2 onto studio instead of being wiped by studio's removal"
+            "Landing on laptop follows fp-2 onto studio instead of being wiped by studio's removal"
         );
         let screen = rendered_application_rows(&application).join("\n");
         assert!(screen.contains("keep my laptop draft"), "{screen}");
@@ -2581,7 +2574,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         assert!(!picker.contains("unreachable"), "{picker}");
     }
 
-    // Case 2: Outlook on `studio` (fp-1) while `studio` (fp-1) is removed and
+    // Case 2: Landing on `studio` (fp-1) while `studio` (fp-1) is removed and
     // `laptop` (fp-2) takes the name `studio`.
     {
         let mut application = super::support::access_application();
@@ -2608,8 +2601,8 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         press(&mut application, KeyCode::Down);
         assert_eq!(
             press(&mut application, KeyCode::Enter),
-            ApplicationTransition::TurnOutlook {
-                outlook: Origin::Remote("studio".to_owned()),
+            ApplicationTransition::MoveLanding {
+                origin: Origin::Remote("studio".to_owned()),
                 catalog_origins: HashSet::from([
                     Origin::Remote("studio".to_owned()),
                     Origin::Remote("laptop".to_owned())
@@ -2620,11 +2613,11 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         let transition = hear_remotes(&mut application, vec![remote("studio", "fp-2")]);
         assert_eq!(
             transition,
-            ApplicationTransition::TurnOutlook {
-                outlook: Origin::Local,
+            ApplicationTransition::MoveLanding {
+                origin: Origin::Local,
                 catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
             },
-            "Outlook on removed studio returns to Local Landing"
+            "Landing on removed studio returns to Local Landing"
         );
         let landing = rendered_application_rows(&application).join("\n");
         assert!(

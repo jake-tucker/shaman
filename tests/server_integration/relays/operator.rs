@@ -84,7 +84,7 @@ impl Paired {
         let mut catalog = self
             .laptop
             .client
-            .outlook(Origin::Remote(REMOTE.to_owned()))
+            .for_origin(Origin::Remote(REMOTE.to_owned()))
             .subscribe_catalog();
         assert!(matches!(
             next_catalog_event(&mut catalog).await,

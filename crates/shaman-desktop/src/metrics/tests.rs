@@ -496,9 +496,9 @@ fn the_machines_are_offered_only_beside_a_paired_remote_and_start_on_this_one() 
 
     paired_with(&mut rt, &["studio"]);
     assert_eq!(text_of(&rt, "metrics-machine-label"), "This machine");
-    // The Outlook does not choose for the view.
+    // The Landing does not choose for the view.
     let _ = asked(&mut replies);
-    rt.update(|w, _| w.turn_outlook(studio()));
+    rt.update(|w, _| w.move_landing(studio()));
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "metrics-machine-label"), "This machine");
     assert_eq!(machines_read(&mut replies), []);

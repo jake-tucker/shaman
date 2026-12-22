@@ -14,36 +14,35 @@
 //!
 //! What has moved here so far: the events a Client is handed of its Servers,
 //! which are the model's input; the [`client::ClientModel`] a Client holds of
-//! them, with the Outlook, how each Server stands, the open Session as it
+//! them, with the Landing, how each Server stands, the open Session as it
 //! lands, each Session view's disclosure of its Transcript with the live
-//! outputs growing in it, and the listing the Sidebar draws with the asks
-//! that keep it true; the listing of Sessions; the plan of a Transcript with
-//! its units, their keys and each one's disclosure, and the rows a Client
-//! draws it as, one a unit, each with a revision that moves when what the
-//! unit draws from does; the command catalog, with
-//! the keys that reach each command in the model's own chord; each composer's
-//! draft, with the things bound to spans of its text and its Prompt history,
-//! which a Client edits key by key with a caret of its own; what the reader
-//! asks of a Session — the Prompt on its way, the Prompts it follows, the
-//! Prompts given back, the Provisional Session, a Compaction, a Move — with
-//! the composer line that says what became of it; the Agent Selection; which
-//! of the composer's modes holds the keys, and the interrupt; completion
-//! filtering with the matching it ranks by; the live Checkout State of each
-//! Worktree and how each Server names its paths, with the words a Checkout
-//! State is said in ([`checkouts_and_paths`]), and the header that names the
-//! open Session ([`header`]); and what names the asks the
+//! outputs growing in it, and the listing the Sidebar draws with the asks that
+//! keep it true; the listing of Sessions; the plan of a Transcript with its
+//! units, their keys and each one's disclosure, and the rows a Client draws it
+//! as, one a unit, each with a revision that moves when what the unit draws
+//! from does; the command catalog, with the keys that reach each command in the
+//! model's own chord; each composer's draft, with the things bound to spans of
+//! its text and its Prompt history, which a Client edits key by key with a
+//! caret of its own; what the reader asks of a Session — the Prompt on its way,
+//! the Prompts it follows, the Prompts given back, the Provisional Session, a
+//! Compaction, a Move — with the composer line that says what became of it; the
+//! Agent Selection; which of the composer's modes holds the keys, and the
+//! interrupt; completion filtering with the matching it ranks by; the live
+//! Checkout State of each Worktree and how each Server names its paths, with
+//! the words a Checkout State is said in ([`checkouts_and_paths`]), and the
+//! header that names the open Session ([`header`]); and what names the asks the
 //! runtime carries out for a Client about Attachments ([`attachments`]),
 //! Workspaces ([`workspaces`]), a Session's context ([`context`]) and a
 //! Server's metrics ([`metrics`]), so each answer reaches what asked for it.
-//! Beside them, new here rather than
-//! moved: which side to update where a Server is of another release, with the
-//! words each Client says it in ([`another_release`]), what a Remote lets this side do
-//! there, with the words it is said in ([`remote_access`]), the Peers of this
-//! machine's Server as a Client lists, edits and removes them
-//! ([`paired_peers`]), why a promotion to steer was refused ([`promotion`]),
-//! and the Remotes the Client's own Server is paired with, with what each
-//! listing it pushes changed ([`remotes`]), and which Server a Session
-//! another Server names lives on, as this Client reaches it ([`pairings`]).
+//! Beside them, new here rather than moved: which side to update where a Server
+//! is of another release, with the words each Client says it in
+//! ([`another_release`]), what a Remote lets this side do there, with the words
+//! it is said in ([`remote_access`]), the Peers of this machine's Server as a
+//! Client lists, edits and removes them ([`paired_peers`]), why a promotion to
+//! steer was refused ([`promotion`]), and the Remotes the Client's own Server
+//! is paired with, with what each listing it pushes changed ([`remotes`]), and
+//! which Server a Session another Server names lives on, as this Client reaches
+//! it ([`pairings`]).
 //!
 //! What a Server says, and what a reader does to a Session or to where the
 //! main view stands, comes in through one entrance,

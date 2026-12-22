@@ -59,10 +59,9 @@ impl DraftKey {
         }
     }
 
-    /// The Server what is written there is for, the Landing's being
-    /// `outlook`'s.
-    pub fn origin<'a>(&'a self, outlook: &'a Origin) -> &'a Origin {
-        self.session().map_or(outlook, |session| &session.origin)
+    /// The Server what is written there is for, the Landing's being `origin`'s.
+    pub fn origin<'a>(&'a self, origin: &'a Origin) -> &'a Origin {
+        self.session().map_or(origin, |session| &session.origin)
     }
 }
 

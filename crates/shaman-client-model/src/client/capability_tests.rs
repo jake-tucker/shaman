@@ -249,7 +249,7 @@ fn a_session_still_loading_takes_its_draft_for_no_providers_but_its_own() {
     assert!(model.image_attachment_refusal().is_some());
 
     let session = on_provider(snapshot(), "codex");
-    let target = model.in_outlook(session.session.id);
+    let target = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(target, crate::fixtures::moment()),

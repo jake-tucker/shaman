@@ -1470,8 +1470,8 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
         Vec::new(),
     );
     assert_shows(&desk.frame(WIDE), &["#3 gears [studio]"]);
-    let ApplicationTransition::TurnOutlookAndResolveWorkspace {
-        outlook,
+    let ApplicationTransition::MoveLandingAndResolveWorkspace {
+        origin,
         request_id,
         request,
         catalog_origins,
@@ -1479,14 +1479,14 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
     else {
         panic!("the Client turns to the Remote as it lands")
     };
-    assert_eq!(outlook, studio);
+    assert_eq!(origin, studio);
     assert!(catalog_origins.contains(&studio));
     assert_eq!(request.workspace_id.as_ref(), Some(&gears.id));
     let mut resolved = ResolvedWorkspace::directory(gears.path.clone());
     resolved.workspace = gears;
     desk.app
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface: WorkspaceResolutionSurface::WorkspacePicker,
             request_id,
             result: Ok(resolved),
@@ -1496,7 +1496,7 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
     // worktree waits to know whom it is made for.
     desk.app
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio,
+            origin: studio,
             event: ManagedEvent::Connected(
                 ready_health(uuid::Uuid::new_v4(), 7).with_new_session_agent_selection(Some(
                     AgentSelection {
@@ -1861,13 +1861,13 @@ fn linked_sessions_are_listed_opened_and_let_go_of() {
 
 /// Answers what the Landing asked to be resolved with `workspace`.
 fn resolve(app: &mut Application, transition: &ApplicationTransition, workspace: Workspace) {
-    let (outlook, surface, request_id, _) =
+    let (origin, surface, request_id, _) =
         workspace_resolution(transition).expect("the Landing is resolved");
     let path = workspace.path.clone();
     let mut resolved = ResolvedWorkspace::directory(path);
     resolved.workspace = workspace;
     app.handle_event(ApplicationEvent::WorkspaceResolved {
-        outlook,
+        origin,
         surface,
         request_id,
         result: Ok(resolved),

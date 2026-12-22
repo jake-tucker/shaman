@@ -159,9 +159,9 @@ impl SessionTasks {
     }
 
     /// The reader left the Session they were on — for the Landing, another
-    /// Workspace, or another Outlook. Nothing that was being loaded for them
-    /// is still an answer to where they are, so the Session attach goes with
-    /// the subscription.
+    /// Workspace, or another Origin. Nothing that was being loaded for them is
+    /// still an answer to where they are, so the Session attach goes with the
+    /// subscription.
     pub(crate) fn leave_session(&mut self) {
         self.detach();
         self.session_attach.abandon();
@@ -228,8 +228,8 @@ impl SessionTasks {
         self.fetching_thumbnails.insert(request, task);
     }
 
-    /// Aborts every thumbnail fetch whose answer nothing waits on any longer
-    /// — its Session left, its Outlook turned, the Setting or the Client's
+    /// Aborts every thumbnail fetch whose answer nothing waits on any longer —
+    /// its Session left, its Landing moved, the Setting or the Client's
     /// drawing changed, the label that bound it deleted — and forgets those
     /// already answered. An answer sent before the abort is still dropped by
     /// its request.
@@ -290,26 +290,26 @@ impl SessionTasks {
         wanted: HashSet<Origin>,
         arrivals: &Arrivals,
     ) {
-        self.catalog_origins.retain(|outlook, (_, task)| {
-            let keep = wanted.contains(outlook) && !task.is_finished();
+        self.catalog_origins.retain(|origin, (_, task)| {
+            let keep = wanted.contains(origin) && !task.is_finished();
             if !keep {
                 task.abort();
             }
             keep
         });
-        for outlook in wanted {
-            if self.catalog_origins.contains_key(&outlook) {
+        for origin in wanted {
+            if self.catalog_origins.contains_key(&origin) {
                 continue;
             }
             self.catalog_sequence = self.catalog_sequence.wrapping_add(1).max(1);
             let id = self.catalog_sequence;
             let task = spawn_origin_catalog_forwarder(
-                client.outlook(outlook.clone()).subscribe_catalog(),
-                outlook.clone(),
+                client.for_origin(origin.clone()).subscribe_catalog(),
+                origin.clone(),
                 id,
                 arrivals.clone(),
             );
-            self.catalog_origins.insert(outlook, (id, task));
+            self.catalog_origins.insert(origin, (id, task));
         }
     }
 
@@ -340,8 +340,8 @@ impl SessionTasks {
         request: SessionListRequest,
         arrivals: &Arrivals,
     ) {
-        let outlook = request.outlook().clone();
-        if let Some((_, task)) = self.catalog_origins.remove(&outlook) {
+        let origin = request.origin().clone();
+        if let Some((_, task)) = self.catalog_origins.remove(&origin) {
             task.abort();
         }
         self.catalog_sequence = self.catalog_sequence.wrapping_add(1).max(1);
@@ -349,15 +349,15 @@ impl SessionTasks {
         let (wake_done_tx, wake_done_rx) = tokio::sync::oneshot::channel();
         let task = spawn_origin_catalog_retry_forwarder(
             client.administration(),
-            client.outlook(outlook.clone()),
-            outlook.clone(),
+            client.for_origin(origin.clone()),
+            origin.clone(),
             id,
             wake_done_tx,
             arrivals.clone(),
         );
-        self.catalog_origins.insert(outlook, (id, task));
+        self.catalog_origins.insert(origin, (id, task));
 
-        let key = (request.surface(), request.outlook().clone());
+        let key = (request.surface(), request.origin().clone());
         if let Some((_, superseded)) = self.listing_sessions.remove(&key) {
             superseded.abort();
         }
@@ -373,14 +373,14 @@ impl SessionTasks {
     pub(crate) fn resolve_workspace(
         &mut self,
         commands: SessionCommands,
-        outlook: Origin,
+        origin: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         request: ResolveWorkspaceRequest,
         arrivals: &Arrivals,
     ) {
         self.schedule_workspace_resolution(
-            outlook,
+            origin,
             surface,
             request_id,
             async move { commands.resolve_workspace(request).await },
@@ -388,10 +388,10 @@ impl SessionTasks {
         );
     }
 
-    /// Asks the Client's own Server where a Client with no directory of its
-    /// own to begin in opens, answering as the Outlook resolution
-    /// `request_id`: it is where the Landing stands as the Client opens, as
-    /// resolving the directory a Client was run in is for one that has one.
+    /// Asks the Client's own Server where a Client with no directory of its own
+    /// to begin in opens, answering as the Landing resolution `request_id`: it
+    /// is where the Landing stands as the Client opens, as resolving the
+    /// directory a Client was run in is for one that has one.
     pub(crate) fn resolve_recent_workspace(
         &mut self,
         commands: Administration,
@@ -401,24 +401,24 @@ impl SessionTasks {
     ) {
         self.schedule_workspace_resolution(
             Origin::Local,
-            WorkspaceResolutionSurface::Outlook,
+            WorkspaceResolutionSurface::Landing,
             request_id,
             async move { commands.recent_workspace(request).await },
             arrivals,
         );
     }
 
-    /// Asks `outlook`'s Server for its Sidekick Workspace, answering as the
+    /// Asks `origin`'s Server for its Sidekick Workspace, answering as the
     /// Sidekick resolution `request_id`; a later `/sidekick` supersedes it.
     pub(crate) fn resolve_sidekick_workspace(
         &mut self,
         commands: SessionCommands,
-        outlook: Origin,
+        origin: Origin,
         request_id: u64,
         arrivals: &Arrivals,
     ) {
         self.schedule_workspace_resolution(
-            outlook,
+            origin,
             WorkspaceResolutionSurface::Sidekick,
             request_id,
             async move { commands.sidekick_workspace().await },
@@ -431,14 +431,14 @@ impl SessionTasks {
     /// its latest request is answered.
     fn schedule_workspace_resolution(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         resolution: impl Future<Output = Result<ResolvedWorkspace>> + Send + 'static,
         arrivals: &Arrivals,
     ) {
         let task =
-            spawn_workspace_resolution(outlook, surface, request_id, resolution, arrivals.clone());
+            spawn_workspace_resolution(origin, surface, request_id, resolution, arrivals.clone());
         if let Some((_, superseded)) = self
             .resolving_workspaces
             .insert(surface, (request_id, task))
@@ -583,7 +583,7 @@ impl SessionTasks {
     }
 
     pub(crate) fn finish_listing_sessions(&mut self, request: &SessionListRequest) {
-        let key = (request.surface(), request.outlook().clone());
+        let key = (request.surface(), request.origin().clone());
         if self
             .listing_sessions
             .get(&key)
@@ -632,7 +632,7 @@ impl SessionTasks {
         arrivals: &Arrivals,
     ) {
         let arrivals = arrivals.clone();
-        let key = (request.surface(), request.outlook().clone());
+        let key = (request.surface(), request.origin().clone());
         if let Some((_, superseded)) = self.listing_sessions.remove(&key) {
             superseded.abort();
         }
@@ -643,11 +643,11 @@ impl SessionTasks {
     pub(crate) fn list_skills_if_needed(
         &mut self,
         commands: SessionCommands,
-        outlook: Origin,
+        origin: Origin,
         request: SkillCatalogRequest,
         arrivals: &Arrivals,
     ) {
-        let qualified_request = (outlook, request);
+        let qualified_request = (origin, request);
         if self
             .listing_skills
             .as_ref()
@@ -659,10 +659,10 @@ impl SessionTasks {
         replace_listing(
             &mut self.listing_skills,
             qualified_request,
-            |(outlook, request)| {
+            |(origin, request)| {
                 spawn_skill_catalog_operation(
                     commands,
-                    outlook,
+                    origin,
                     request,
                     arrivals,
                     SkillCatalogOperation::List,
@@ -674,18 +674,18 @@ impl SessionTasks {
     pub(crate) fn refresh_skills(
         &mut self,
         commands: SessionCommands,
-        outlook: Origin,
+        origin: Origin,
         request: SkillCatalogRequest,
         arrivals: &Arrivals,
     ) {
         let arrivals = arrivals.clone();
         replace_listing(
             &mut self.listing_skills,
-            (outlook, request),
-            |(outlook, request)| {
+            (origin, request),
+            |(origin, request)| {
                 spawn_skill_catalog_operation(
                     commands,
-                    outlook,
+                    origin,
                     request,
                     arrivals,
                     SkillCatalogOperation::Refresh,

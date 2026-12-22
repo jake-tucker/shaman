@@ -75,16 +75,16 @@ pub enum SessionListSurface {
 pub struct SessionListRequest {
     surface: SessionListSurface,
     id: u64,
-    outlook: Origin,
+    origin: Origin,
     scope: SessionListScope,
 }
 
 impl SessionListRequest {
-    fn new(surface: SessionListSurface, id: u64, outlook: Origin, scope: SessionListScope) -> Self {
+    fn new(surface: SessionListSurface, id: u64, origin: Origin, scope: SessionListScope) -> Self {
         Self {
             surface,
             id,
-            outlook,
+            origin,
             scope,
         }
     }
@@ -97,8 +97,8 @@ impl SessionListRequest {
         self.surface
     }
 
-    pub fn outlook(&self) -> &Origin {
-        &self.outlook
+    pub fn origin(&self) -> &Origin {
+        &self.origin
     }
 }
 
@@ -385,12 +385,12 @@ impl SessionListing {
     /// `fail` when the answer arrives. Every other Origin's request
     /// conversation and rows are left alone, and so is a failure reported
     /// beside the rows (such as a refused attach).
-    pub fn refresh_origin(&mut self, outlook: Origin) -> SessionListRequest {
-        let request = self.catch_up_origin(outlook);
-        let origin = self.origin_mut(request.outlook().clone());
-        origin.sessions.clear();
-        origin.loading = true;
-        origin.error = None;
+    pub fn refresh_origin(&mut self, origin: Origin) -> SessionListRequest {
+        let request = self.catch_up_origin(origin);
+        let listing = self.origin_mut(request.origin().clone());
+        listing.sessions.clear();
+        listing.loading = true;
+        listing.error = None;
         request
     }
 
@@ -399,13 +399,13 @@ impl SessionListing {
     /// another client moved: the rows the reader is reading stand until the
     /// answer arrives, and the answer replaces them whole. Numbering the
     /// request is what supersedes whatever this listing was waiting for before.
-    pub fn catch_up_origin(&mut self, outlook: Origin) -> SessionListRequest {
+    pub fn catch_up_origin(&mut self, origin: Origin) -> SessionListRequest {
         let surface = self.surface;
         let scope = self.scope.clone();
-        let origin = self.origin_mut(outlook.clone());
-        origin.request_sequence = origin.request_sequence.wrapping_add(1);
-        let request = SessionListRequest::new(surface, origin.request_sequence, outlook, scope);
-        origin.pending_request = Some(request.clone());
+        let listing = self.origin_mut(origin.clone());
+        listing.request_sequence = listing.request_sequence.wrapping_add(1);
+        let request = SessionListRequest::new(surface, listing.request_sequence, origin, scope);
+        listing.pending_request = Some(request.clone());
         request
     }
 
@@ -447,9 +447,9 @@ impl SessionListing {
     ) -> Vec<SessionListRequest> {
         let (readable, unreadable) = requests
             .into_iter()
-            .partition::<Vec<_>, _>(|request| reads(request.outlook()));
+            .partition::<Vec<_>, _>(|request| reads(request.origin()));
         for request in unreadable {
-            self.remove_origin_catalog(request.outlook());
+            self.remove_origin_catalog(request.origin());
         }
         readable
     }
@@ -472,7 +472,7 @@ impl SessionListing {
         };
         Self::preserve_newer_availability(&origin.sessions, &mut sessions);
         Self::order(&mut sessions);
-        origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
+        origin.sessions = ListedSession::stamp_all(request.origin(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
         origin.error = None;
@@ -492,7 +492,7 @@ impl SessionListing {
             return false;
         };
         Self::order(&mut sessions);
-        origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
+        origin.sessions = ListedSession::stamp_all(request.origin(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
         origin.error = None;
@@ -508,7 +508,7 @@ impl SessionListing {
         if !self.awaits(request) {
             return false;
         }
-        let origin = self.origins.get(request.outlook());
+        let origin = self.origins.get(request.origin());
         // A listing still on its way, or one whose own request failed, says so
         // on screen, so the answer moves the frame whatever Sessions it
         // carries.
@@ -520,7 +520,7 @@ impl SessionListing {
             Self::preserve_newer_availability(&origin.sessions, &mut arriving);
         }
         Self::order(&mut arriving);
-        let arriving = ListedSession::stamp_all(request.outlook(), arriving);
+        let arriving = ListedSession::stamp_all(request.origin(), arriving);
         origin.is_none_or(|origin| arriving != origin.sessions)
     }
 
@@ -561,13 +561,13 @@ impl SessionListing {
 
     fn retitle_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         session_id: SessionId,
         title: String,
         icon: Option<String>,
         title_pending: bool,
     ) {
-        if let Some(summary) = self.readable_mut(&outlook, session_id) {
+        if let Some(summary) = self.readable_mut(&origin, session_id) {
             summary.title = title;
             summary.icon = icon;
             summary.title_pending = title_pending;
@@ -576,11 +576,11 @@ impl SessionListing {
 
     fn set_title_pending_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         session_id: SessionId,
         title_pending: bool,
     ) {
-        if let Some(summary) = self.readable_mut(&outlook, session_id) {
+        if let Some(summary) = self.readable_mut(&origin, session_id) {
             summary.title_pending = title_pending;
         }
     }
@@ -594,15 +594,15 @@ impl SessionListing {
     /// listed for it.
     fn set_workspace_icon_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         workspace_id: &shaman_protocol::WorkspaceId,
         icon: Option<String>,
     ) {
         let (current_origin, current) = &mut self.current_workspace;
-        if outlook == *current_origin && &current.id == workspace_id {
+        if origin == *current_origin && &current.id == workspace_id {
             current.icon = icon.clone();
         }
-        for session in &mut self.origin_mut(outlook).sessions {
+        for session in &mut self.origin_mut(origin).sessions {
             if let SessionListItem::Readable(summary) = &mut session.item
                 && &summary.session.workspace.id == workspace_id
             {
@@ -613,11 +613,11 @@ impl SessionListing {
 
     fn settle_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         session_id: SessionId,
         settled_at: Option<SessionTimestamp>,
     ) {
-        if let Some(summary) = self.readable_mut(&outlook, session_id) {
+        if let Some(summary) = self.readable_mut(&origin, session_id) {
             summary.settled_at = settled_at;
         }
     }
@@ -630,13 +630,13 @@ impl SessionListing {
     /// next listing lands.
     fn set_working_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         session_id: SessionId,
         working_since: Option<SessionTimestamp>,
     ) {
-        let origin = self.origin_mut(outlook);
+        let listing = self.origin_mut(origin);
         if let Some(summary) =
-            origin
+            listing
                 .sessions
                 .iter_mut()
                 .find_map(|listed| match &mut listed.item {
@@ -647,11 +647,11 @@ impl SessionListing {
                 })
         {
             summary.session.working_since = working_since;
-            origin.working_overrides.remove(&session_id);
+            listing.working_overrides.remove(&session_id);
         } else if working_since.is_some() {
-            origin.working_overrides.insert(session_id, true);
+            listing.working_overrides.insert(session_id, true);
         } else {
-            origin.working_overrides.remove(&session_id);
+            listing.working_overrides.remove(&session_id);
         }
     }
 
@@ -660,11 +660,11 @@ impl SessionListing {
     /// keeps, and unlike one it never moves when the Session was last active.
     fn set_monitoring_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         session_id: SessionId,
         monitoring_since: Option<SessionTimestamp>,
     ) {
-        if let Some(summary) = self.readable_mut(&outlook, session_id) {
+        if let Some(summary) = self.readable_mut(&origin, session_id) {
             summary.session.monitoring_since = monitoring_since;
         }
     }
@@ -674,11 +674,11 @@ impl SessionListing {
     /// Rail and right slot before the catch-up listing arrives.
     fn set_standing_inputs_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         session_id: SessionId,
         mut standing_inputs: SessionStandingInputs,
     ) {
-        if let Some(summary) = self.readable_mut(&outlook, session_id) {
+        if let Some(summary) = self.readable_mut(&origin, session_id) {
             Self::preserve_newer_standing_inputs(&summary.standing_inputs, &mut standing_inputs);
             summary.standing_inputs = standing_inputs;
         }
@@ -831,10 +831,10 @@ impl SessionListing {
     /// to revise, so it is passed over rather than reported missing.
     fn readable_mut(
         &mut self,
-        outlook: &Origin,
+        origin: &Origin,
         session_id: SessionId,
     ) -> Option<&mut SessionSummary> {
-        self.origin_mut(outlook.clone())
+        self.origin_mut(origin.clone())
             .sessions
             .iter_mut()
             .find_map(|session| match &mut session.item {
@@ -845,18 +845,20 @@ impl SessionListing {
             })
     }
 
-    fn remove_origin(&mut self, outlook: Origin, session_id: SessionId) {
-        let origin = self.origin_mut(outlook);
-        origin.sessions.retain(|summary| summary.id() != session_id);
-        origin.working_overrides.remove(&session_id);
+    fn remove_origin(&mut self, origin: Origin, session_id: SessionId) {
+        let listing = self.origin_mut(origin);
+        listing
+            .sessions
+            .retain(|summary| summary.id() != session_id);
+        listing.working_overrides.remove(&session_id);
     }
 
-    fn retain_origin(&mut self, outlook: Origin, session_ids: &[SessionId]) {
-        let origin = self.origin_mut(outlook);
-        origin
+    fn retain_origin(&mut self, origin: Origin, session_ids: &[SessionId]) {
+        let listing = self.origin_mut(origin);
+        listing
             .sessions
             .retain(|summary| session_ids.contains(&summary.id()));
-        origin
+        listing
             .working_overrides
             .retain(|session_id, _| session_ids.contains(session_id));
     }
@@ -982,10 +984,10 @@ impl SessionListing {
     /// retaining its monotonically increasing request sequence. A Remote can
     /// leave and later rejoin; its next ask must not reuse an id that a delayed
     /// reply from its previous membership still carries.
-    pub fn remove_origin_catalog(&mut self, outlook: &Origin) {
-        if let Some(origin) = self.origins.get_mut(outlook) {
-            *origin = OriginListing {
-                request_sequence: origin.request_sequence,
+    pub fn remove_origin_catalog(&mut self, origin: &Origin) {
+        if let Some(listing) = self.origins.get_mut(origin) {
+            *listing = OriginListing {
+                request_sequence: listing.request_sequence,
                 ..OriginListing::default()
             };
         }
@@ -1002,15 +1004,15 @@ impl SessionListing {
         renames.apply_origin(&mut self.current_workspace.0);
         self.origins = std::mem::take(&mut self.origins)
             .into_iter()
-            .map(|(mut outlook, mut origin)| {
-                if renames.apply_origin(&mut outlook) {
-                    origin.pending_request = None;
-                    origin.loading = false;
-                    for session in &mut origin.sessions {
-                        session.reference.origin = outlook.clone();
+            .map(|(mut origin, mut listing)| {
+                if renames.apply_origin(&mut origin) {
+                    listing.pending_request = None;
+                    listing.loading = false;
+                    for session in &mut listing.sessions {
+                        session.reference.origin = origin.clone();
                     }
                 }
-                (outlook, origin)
+                (origin, listing)
             })
             .collect();
     }
@@ -1115,7 +1117,7 @@ impl SessionListing {
     /// other reply is a straggler from a listing the reader has moved past.
     pub fn awaits(&self, request: &SessionListRequest) -> bool {
         self.origins
-            .get(request.outlook())
+            .get(request.origin())
             .and_then(|origin| origin.pending_request.as_ref())
             == Some(request)
     }
@@ -1129,12 +1131,12 @@ impl SessionListing {
 
     fn awaited_origin_mut(&mut self, request: &SessionListRequest) -> Option<&mut OriginListing> {
         self.origins
-            .get_mut(request.outlook())
+            .get_mut(request.origin())
             .filter(|origin| origin.pending_request.as_ref() == Some(request))
     }
 
-    fn origin_mut(&mut self, outlook: Origin) -> &mut OriginListing {
-        self.origins.entry(outlook).or_default()
+    fn origin_mut(&mut self, origin: Origin) -> &mut OriginListing {
+        self.origins.entry(origin).or_default()
     }
 }
 

@@ -26,7 +26,7 @@ use crate::palette::{PALETTE_SEARCH_KEY, palette_row_key};
 use crate::platform::Platform;
 use crate::run::own::OwnRequest;
 use crate::run::{Ask, Desktop};
-use crate::sessions::head::{OUTLOOK_WSL_KEY, PAIR_HINT};
+use crate::sessions::head::{MACHINE_WSL_KEY, PAIR_HINT};
 use crate::sessions::{unreachable_reason_key, unreachable_retry_key};
 use crate::testing::{
     Opened, Opening, answered_with_onboarding, asked, element, find, hand, land, press, rect,
@@ -178,28 +178,28 @@ fn scope_menu_places_active_wsl_item_directly_above_pair_hint_on_windows() {
     );
 
     press(&mut rt, "sidebar-scope");
-    let _ = element(&rt, OUTLOOK_WSL_KEY);
-    let _ = element(&rt, "outlook-pair-hint");
-    assert_eq!(text_of(&rt, OUTLOOK_WSL_KEY), "Set up WSL…");
+    let _ = element(&rt, MACHINE_WSL_KEY);
+    let _ = element(&rt, "machine-pair-hint");
+    assert_eq!(text_of(&rt, MACHINE_WSL_KEY), "Set up WSL…");
     assert!(
-        !is_a11y_disabled(&rt, OUTLOOK_WSL_KEY),
+        !is_a11y_disabled(&rt, MACHINE_WSL_KEY),
         "Set up WSL… must be active"
     );
-    assert_eq!(text_of(&rt, "outlook-pair-hint"), PAIR_HINT);
+    assert_eq!(text_of(&rt, "machine-pair-hint"), PAIR_HINT);
     assert!(
-        !is_a11y_disabled(&rt, "outlook-pair-hint"),
+        !is_a11y_disabled(&rt, "machine-pair-hint"),
         "pairing must be available"
     );
 
-    let wsl_rect = rect(&rt, OUTLOOK_WSL_KEY);
-    let hint_rect = rect(&rt, "outlook-pair-hint");
+    let wsl_rect = rect(&rt, MACHINE_WSL_KEY);
+    let hint_rect = rect(&rt, "machine-pair-hint");
     assert!(
         wsl_rect.y < hint_rect.y && (hint_rect.y - wsl_rect.bottom()).abs() < 12.0,
         "WSL item must sit directly above PAIR_HINT: wsl={wsl_rect:?}, hint={hint_rect:?}"
     );
 
     // Selecting "Set up WSL…" closes the menu and opens the WSL modal dialog.
-    press(&mut rt, OUTLOOK_WSL_KEY);
+    press(&mut rt, MACHINE_WSL_KEY);
     assert!(find(&rt, WSL_DIALOG_KEY).is_some(), "WSL dialog opened");
     assert!(
         wsl_asks_from(&mut replies).contains(&WslAsk::Read { refresh: true }),
@@ -217,8 +217,8 @@ fn scope_menu_switches_to_wsl_distros_when_paired_and_is_absent_on_mac_and_linux
     let (mut rt, _, _) = attached_on(Platform::Windows);
     feed_wsl_snapshot(&mut rt, snap.clone());
     press(&mut rt, "sidebar-scope");
-    assert_eq!(text_of(&rt, OUTLOOK_WSL_KEY), "WSL distros…");
-    assert!(rect(&rt, OUTLOOK_WSL_KEY).y < rect(&rt, "outlook-pair-hint").y);
+    assert_eq!(text_of(&rt, MACHINE_WSL_KEY), "WSL distros…");
+    assert!(rect(&rt, MACHINE_WSL_KEY).y < rect(&rt, "machine-pair-hint").y);
 
     // macOS and Linux completely hide the WSL item even if a snapshot were present.
     for platform in [Platform::Mac, Platform::Linux] {
@@ -227,11 +227,11 @@ fn scope_menu_switches_to_wsl_distros_when_paired_and_is_absent_on_mac_and_linux
         rt.frame(0.0);
         press(&mut rt, "sidebar-scope");
         assert!(
-            find(&rt, OUTLOOK_WSL_KEY).is_none(),
+            find(&rt, MACHINE_WSL_KEY).is_none(),
             "{platform:?} must not render WSL item in the scope selector"
         );
         assert!(
-            find(&rt, "outlook-pair-hint").is_some(),
+            find(&rt, "machine-pair-hint").is_some(),
             "{platform:?} keeps PAIR_HINT"
         );
     }
@@ -830,7 +830,7 @@ fn wsl_dialog_guarded_confirmations_default_to_cancel_and_cover_all_distro_state
 }
 
 #[test]
-fn wsl_dialog_post_setup_handoff_copies_command_switches_outlook_and_dismisses() {
+fn wsl_dialog_post_setup_handoff_copies_command_switches_landing_and_dismisses() {
     let (mut rt, mut replies, recorded) = attached_on(Platform::Windows);
     rt.update(|w, tx| {
         assert!(w.open_wsl_dialog(tx));
@@ -866,7 +866,7 @@ fn wsl_dialog_post_setup_handoff_copies_command_switches_outlook_and_dismisses()
             provider_probe_error: None,
         },
     });
-    // Also register the remote in the model so turning outlook works cleanly.
+    // Also register the remote in the model so moving the landing works cleanly.
     hand(
         &mut rt,
         shaman_client_runtime::RuntimeEvent::Lifecycle(ManagedEvent::Remotes(vec![
@@ -880,10 +880,7 @@ fn wsl_dialog_post_setup_handoff_copies_command_switches_outlook_and_dismisses()
     assert!(text_of(&rt, WSL_HANDOFF_SUMMARY_KEY).contains("No enabled available providers"));
     assert!(text_of(&rt, WSL_HANDOFF_PATH_HINT_KEY).contains("login PATH"));
     assert!(text_of(&rt, WSL_HANDOFF_PAIR_BACK_WARNING_KEY).contains("windows listener busy"));
-    assert_eq!(
-        text_of(&rt, WSL_HANDOFF_SWITCH_OUTLOOK_KEY),
-        "Switch outlook to Ubuntu"
-    );
+    assert_eq!(text_of(&rt, WSL_HANDOFF_BEGIN_THERE_KEY), "Begin on Ubuntu");
 
     // Copy command uses os::Clipboard and shows notice.
     press(&mut rt, WSL_HANDOFF_COPY_KEY);
@@ -893,11 +890,11 @@ fn wsl_dialog_post_setup_handoff_copies_command_switches_outlook_and_dismisses()
     );
     assert!(text_of(&rt, WSL_DIALOG_NOTICE_KEY).contains("Copied WSL command to clipboard."));
 
-    // Switch outlook closes dialog and turns Outlook to Ubuntu.
-    press(&mut rt, WSL_HANDOFF_SWITCH_OUTLOOK_KEY);
+    // Begin there closes dialog and moves the Landing to Ubuntu.
+    press(&mut rt, WSL_HANDOFF_BEGIN_THERE_KEY);
     assert!(find(&rt, WSL_DIALOG_KEY).is_none());
     assert_eq!(
-        rt.state.model.outlook(),
+        rt.state.model.landing_origin(),
         &Origin::Remote("Ubuntu".to_owned())
     );
 }
@@ -1022,7 +1019,7 @@ fn unreachable_sidebar_rows_surface_all_four_wsl_reasons_and_send_wake_intent_on
         assert!(
             sent.iter().any(|ask| matches!(
                 ask,
-                Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(req)) if req.outlook() == &remote
+                Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(req)) if req.origin() == &remote
             )),
             "Try again must send explicit wake retry for {remote:?}: {sent:?}"
         );
@@ -1089,7 +1086,7 @@ fn wsl_dialog_renders_updating_distro_progress_without_actions() {
             WslDistroAction::SetUp,
             WslDistroAction::ToggleOptions,
             WslDistroAction::CancelSetup,
-            WslDistroAction::SwitchOutlook,
+            WslDistroAction::BeginThere,
             WslDistroAction::Start,
             WslDistroAction::PairBack,
             WslDistroAction::Update,
@@ -1114,11 +1111,11 @@ fn removing_currently_viewed_wsl_remote_does_not_steal_focus_behind_open_wsl_mod
         ])),
     );
     rt.update(|w, _| {
-        w.turn_outlook(Origin::Remote("Ubuntu".to_owned()));
+        w.move_landing(Origin::Remote("Ubuntu".to_owned()));
     });
     rt.frame(0.0);
     assert_eq!(
-        rt.state.model.outlook(),
+        rt.state.model.landing_origin(),
         &Origin::Remote("Ubuntu".to_owned())
     );
 
@@ -1140,11 +1137,11 @@ fn removing_currently_viewed_wsl_remote_does_not_steal_focus_behind_open_wsl_mod
         shaman_client_runtime::RuntimeEvent::Lifecycle(ManagedEvent::Remotes(Vec::new())),
     );
 
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert!(find(&rt, WSL_DIALOG_KEY).is_some());
     assert!(
         !rt.state.composer.focused,
-        "finish_outlook_left_remote must not focus composer behind the open WSL modal"
+        "a remote ending must not focus composer behind the open WSL modal"
     );
     assert_ne!(
         focused_key(&rt).as_deref(),

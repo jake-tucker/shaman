@@ -1305,11 +1305,11 @@ fn a_list_editor_closes_with_its_panel_and_takes_no_input_while_another_overlay_
     );
 }
 
-/// The listing a Directory Browser asked the Outlook's Server for, out of the
+/// The listing a Directory Browser asked the Landing's Server for, out of the
 /// transition its opening or a step through it answered with.
 fn expect_listing(transition: ApplicationTransition) -> (DirectoryListingId, PathBuf) {
     let ApplicationTransition::ListDirectory {
-        outlook,
+        origin,
         listing_id,
         request,
     } = transition
@@ -1317,7 +1317,7 @@ fn expect_listing(transition: ApplicationTransition) -> (DirectoryListingId, Pat
         panic!("the browser asks the server for a directory's children, not {transition:?}");
     };
     assert_eq!(
-        outlook,
+        origin,
         Origin::Local,
         "the server whose settings are edited is the one browsed"
     );
@@ -1507,9 +1507,9 @@ fn the_list_editor_browses_through_a_semantic_command() {
 }
 
 /// The panel's Settings are the Client's own Server's, so browsing for a Root
-/// lists that Server's directories however the Outlook is turned — even
-/// toward a Remote that has stopped answering, which neither the browsing nor
-/// the choice waits on.
+/// lists that Server's directories wherever the Landing stands — even toward a
+/// Remote that has stopped answering, which neither the browsing nor the choice
+/// waits on.
 #[test]
 fn browsing_for_a_root_lists_the_client_s_own_server_while_looking_at_a_remote() {
     let mut application = application_looking_at_studio();
@@ -6291,7 +6291,7 @@ fn a_diagnostic_names_its_config_document_from_the_readers_home() {
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             event: ManagedEvent::SessionCatalogReconciled(
                 shaman::protocol::SessionCatalogSnapshot {
                     workspace_paths: shaman::protocol::WorkspacePaths {

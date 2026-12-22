@@ -76,7 +76,7 @@ fn attached_window(initial: Vec<SessionListItem>) -> (Runtime<Window>, Replies<D
     let (requests, _) = drain_notification_listings(&mut replies);
     let local_request = requests
         .into_iter()
-        .find(|request| *request.outlook() == Origin::Local)
+        .find(|request| *request.origin() == Origin::Local)
         .expect("initial local Notifications listing requested on connect");
     hand(
         &mut rt,
@@ -701,7 +701,7 @@ fn monitoring_suppresses_finished_but_not_failed_and_viewed_during_hold_suppress
 }
 
 #[test]
-fn paired_remotes_are_always_held_and_raise_under_local_outlook_and_rename() {
+fn paired_remotes_are_always_held_and_raise_under_local_landing_and_rename() {
     let (mut rt, mut replies, recorded) = attached_window(Vec::new());
     assert!(
         rt.state
@@ -711,7 +711,7 @@ fn paired_remotes_are_always_held_and_raise_under_local_outlook_and_rename() {
         "desktop always holds every paired Remote's catalog"
     );
 
-    // Pair two Remotes while Outlook stays Local and Sidebar stays in a local scope.
+    // Pair two Remotes while Landing stays Local and Sidebar stays in a local scope.
     land(
         &mut rt,
         server(ManagedEvent::Remotes(vec![
@@ -727,7 +727,7 @@ fn paired_remotes_are_always_held_and_raise_under_local_outlook_and_rename() {
     let (requests, _) = drain_notification_listings(&mut replies);
     let studio_req = requests
         .into_iter()
-        .find(|req| *req.outlook() == studio)
+        .find(|req| *req.origin() == studio)
         .expect("initial Notifications listing asked for paired Remote");
 
     let remote_session = session_in("backend");
@@ -745,7 +745,7 @@ fn paired_remotes_are_always_held_and_raise_under_local_outlook_and_rename() {
     );
     assert!(recorded.notifications.standing().is_empty());
 
-    // Live catalog event on `studio` raises even while Outlook is `Local`.
+    // Live catalog event on `studio` raises even while Landing is `Local`.
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
@@ -920,7 +920,7 @@ fn press_opens_subagent_or_top_level_leaves_the_landing_closes_overlays_and_igno
     let (requests, _) = drain_notification_listings(&mut replies);
     let studio_req = requests
         .into_iter()
-        .find(|req| *req.outlook() == studio)
+        .find(|req| *req.origin() == studio)
         .expect("studio baseline requested");
     let remote_root = session_in("api");
     let remote_sub_id = SessionId::new();
@@ -963,13 +963,13 @@ fn press_opens_subagent_or_top_level_leaves_the_landing_closes_overlays_and_igno
         });
     });
     rt.frame(0.0);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&remote_sub_ref));
     let asks = asked(&mut replies);
     assert!(
         !asks
             .iter()
-            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::TurnOutlook { .. }))),
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::MoveLanding { .. }))),
         "{asks:?}"
     );
     assert!(asks.iter().any(|ask| matches!(
@@ -1141,7 +1141,7 @@ fn two_models_sharing_one_poster_hold_one_notification_for_the_same_session() {
         let (requests, _) = drain_notification_listings(&mut replies);
         let local_req = requests
             .into_iter()
-            .find(|r| *r.outlook() == Origin::Local)
+            .find(|r| *r.origin() == Origin::Local)
             .unwrap();
         hand(
             &mut rt,
@@ -1362,7 +1362,7 @@ fn revoking_the_last_paired_remote_emits_empty_reconcile_catalog_origins() {
     let (requests, _) = drain_notification_listings(&mut replies);
     let studio_req = requests
         .into_iter()
-        .find(|req| *req.outlook() == studio)
+        .find(|req| *req.origin() == studio)
         .expect("initial listing requested for studio");
     let remote_session = session_in("api");
     hand(
@@ -1540,7 +1540,7 @@ fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_and_leaves_t
     // The reader looks into studio, away from the parent's Origin.
     rt.update({
         let studio = studio.clone();
-        move |window, _| window.turn_outlook(studio)
+        move |window, _| window.move_landing(studio)
     });
     rt.frame(0.0);
     let _ = asked(&mut replies);
@@ -1564,7 +1564,7 @@ fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_and_leaves_t
     press_notification(&mut rt, id);
 
     assert_eq!(
-        rt.state.model.outlook(),
+        rt.state.model.landing_origin(),
         &Origin::Remote("studio".to_owned()),
         "opening it leaves the landing where the reader put it"
     );
@@ -1611,7 +1611,7 @@ fn an_unpaired_remote_subagents_intervention_opens_its_parent() {
 
     press_notification(&mut rt, id);
 
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&parent_ref));
     let asks = asked(&mut replies);
     assert!(

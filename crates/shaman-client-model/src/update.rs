@@ -4,12 +4,12 @@
 //! an update moves to, the rollback a Notice is claimed of, and an apply as a
 //! Client watches it through, phase by phase, to the new Server or back.
 //!
-//! An update is only ever this machine's: whichever way the Outlook is
-//! turned, the updater a Client speaks of is its own Server's, and the
-//! Sessions an apply interrupts are those working here. Nothing an update
-//! does raises a Notice save a rollback: an update available or ready is told
-//! quietly, by the indicator a Client draws where it keeps its own status,
-//! and nowhere at all once its reader snoozed that release.
+//! An update is only ever this machine's: wherever the Landing stands, the
+//! updater a Client speaks of is its own Server's, and the Sessions an apply
+//! interrupts are those working here. Nothing an update does raises a Notice
+//! save a rollback: an update available or ready is told quietly, by the
+//! indicator a Client draws where it keeps its own status, and nowhere at all
+//! once its reader snoozed that release.
 //!
 //! What a Client reads to say all this is here — which passive indicator
 //! stands, what `/update` says of itself, which step an apply is at, the
@@ -1256,10 +1256,10 @@ pub fn rollback_notice_text(notice: &RollbackNotice) -> String {
     )
 }
 
-/// What a confirmation says of where an apply reaches, the Outlook turned as
-/// `outlook` is: this machine alone, and never a Remote's Sessions.
-pub fn scope_sentence(outlook: &Origin) -> String {
-    match outlook.remote_name() {
+/// What a confirmation says of where an apply reaches, `origin` being in
+/// view: this machine alone, and never a Remote's Sessions.
+pub fn scope_sentence(origin: &Origin) -> String {
+    match origin.remote_name() {
         None => {
             "This updates and restarts Shaman on this machine. Every session is kept.".to_owned()
         }

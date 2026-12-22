@@ -312,7 +312,7 @@ impl InterventionRows {
 #[derive(Clone, Copy)]
 pub(super) struct TranscriptModelNames<'a> {
     pub(super) catalog: CatalogNames<'a>,
-    pub(super) outlook: &'a Origin,
+    pub(super) origin: &'a Origin,
     pub(super) revision: u64,
 }
 
@@ -322,7 +322,7 @@ fn model_name<'a>(
     model: &'a ModelId,
 ) -> &'a str {
     names
-        .and_then(|names| names.catalog.model(names.outlook, Some(provider), model))
+        .and_then(|names| names.catalog.model(names.origin, Some(provider), model))
         .unwrap_or_else(|| shaman_client_model::working::model_named(model))
 }
 
@@ -331,7 +331,7 @@ fn model_name<'a>(
 /// names a Provider no catalog in hand lists.
 fn provider_display_name(names: Option<TranscriptModelNames<'_>>, provider: &ProviderId) -> String {
     names
-        .and_then(|names| names.catalog.provider(names.outlook, provider))
+        .and_then(|names| names.catalog.provider(names.origin, provider))
         .unwrap_or_else(|| shaman_client_model::providers::name_without_catalog(provider))
         .to_owned()
 }

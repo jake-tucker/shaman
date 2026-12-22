@@ -185,22 +185,22 @@ impl SidebarListing {
         // Another Origin's ask may still wait to be dispatched beside this
         // one.
         self.awaiting_dispatch
-            .retain(|request| request.outlook() != &origin);
+            .retain(|request| request.origin() != &origin);
         self.awaiting_dispatch
             .push(self.listing.catch_up_origin(origin));
     }
 
-    /// Takes what an event of `outlook`'s Session catalog says of the rows
+    /// Takes what an event of `origin`'s Session catalog says of the rows
     /// listed there. Every change it reports leaves the Sidebar asking the
     /// server for that Origin's listing again, for everything the change does
     /// not say; what it does say is taken in place, so the frame is right
     /// before the answer lands. Says what it did to the rows.
-    pub fn take_catalog_event(&mut self, outlook: &Origin, event: &ManagedEvent) -> ListingChange {
+    pub fn take_catalog_event(&mut self, origin: &Origin, event: &ManagedEvent) -> ListingChange {
         if !event.moves_the_session_catalog() {
             return ListingChange::Unmoved;
         }
-        self.catch_up_origin(outlook.clone());
-        self.listing.take_catalog_event(outlook, event)
+        self.catch_up_origin(origin.clone());
+        self.listing.take_catalog_event(origin, event)
     }
 
     /// Whether a listing the server answered with would move anything the
@@ -268,25 +268,25 @@ impl SidebarListing {
         renames.rekey_origin_set(&mut self.recovering_origins);
         renames.rekey_origin_set(&mut self.unrefreshed_origins);
         self.awaiting_dispatch
-            .retain(|request| renames.renamed_origin(request.outlook()).is_none());
+            .retain(|request| renames.renamed_origin(request.origin()).is_none());
     }
 
     /// Keeps a Remote's last catalog visible but marks it stale while its
     /// stream follows the recovery schedule.
-    pub fn mark_origin_recovering(&mut self, outlook: Origin) {
-        if self.includes_origin(&outlook) {
-            self.unrefreshed_origins.insert(outlook.clone());
-            self.recovering_origins.insert(outlook);
+    pub fn mark_origin_recovering(&mut self, origin: Origin) {
+        if self.includes_origin(&origin) {
+            self.unrefreshed_origins.insert(origin.clone());
+            self.recovering_origins.insert(origin);
         }
     }
 
     /// A Remote answering again is no longer recovering, but what it last
     /// said stands as no more than that until it is read afresh, which is
     /// asked for here.
-    pub fn mark_origin_answering(&mut self, outlook: &Origin) {
-        self.recovering_origins.remove(outlook);
-        if self.unrefreshed_origins.contains(outlook) {
-            self.catch_up_origin(outlook.clone());
+    pub fn mark_origin_answering(&mut self, origin: &Origin) {
+        self.recovering_origins.remove(origin);
+        if self.unrefreshed_origins.contains(origin) {
+            self.catch_up_origin(origin.clone());
         }
     }
 
@@ -295,32 +295,32 @@ impl SidebarListing {
     /// [`Self::mark_origin_answering`]'s to take, asking nothing more once
     /// the rows are current; a Client keeping the reader on a row reads where
     /// they stand between the two.
-    pub fn mark_origin_catalog_current(&mut self, outlook: &Origin) {
-        self.unrefreshed_origins.remove(outlook);
+    pub fn mark_origin_catalog_current(&mut self, origin: &Origin) {
+        self.unrefreshed_origins.remove(origin);
     }
 
     /// Clears recovery state for a Remote the local Server no longer holds,
     /// without asking for a refresh that cannot succeed.
-    pub fn end_origin_recovery(&mut self, outlook: &Origin) {
-        self.recovering_origins.remove(outlook);
-        self.unrefreshed_origins.remove(outlook);
+    pub fn end_origin_recovery(&mut self, origin: &Origin) {
+        self.recovering_origins.remove(origin);
+        self.unrefreshed_origins.remove(origin);
     }
 
     /// Ends one Remote's participation, per [`ListedOrigins::end`], and
     /// removes every cached row it owned.
-    pub fn end_origin(&mut self, outlook: &Origin) {
-        self.origins.end(outlook, &mut self.scope);
-        self.recovering_origins.remove(outlook);
-        self.unrefreshed_origins.remove(outlook);
-        self.listing.remove_origin_catalog(outlook);
+    pub fn end_origin(&mut self, origin: &Origin) {
+        self.origins.end(origin, &mut self.scope);
+        self.recovering_origins.remove(origin);
+        self.unrefreshed_origins.remove(origin);
+        self.listing.remove_origin_catalog(origin);
     }
 
     /// Begins one reader-requested retry while leaving the stale presentation
     /// in place until the replacement stream supplies a fresh snapshot.
-    pub fn retry_origin(&mut self, outlook: Origin) -> SessionListRequest {
+    pub fn retry_origin(&mut self, origin: Origin) -> SessionListRequest {
         self.asked_afresh = false;
         self.listing.clear_error();
-        self.listing.catch_up_origin(outlook)
+        self.listing.catch_up_origin(origin)
     }
 
     /// Remote streams the runtime must keep for the listing. The local
@@ -330,8 +330,8 @@ impl SidebarListing {
     }
 
     /// Whether this Origin's rows are part of the listing.
-    pub fn includes_origin(&self, outlook: &Origin) -> bool {
-        self.origins.contains(outlook)
+    pub fn includes_origin(&self, origin: &Origin) -> bool {
+        self.origins.contains(origin)
     }
 
     /// Takes the Sessions the server answered with, and says how the answer
@@ -342,7 +342,7 @@ impl SidebarListing {
         request: &SessionListRequest,
         sessions: Vec<SessionListItem>,
     ) -> Option<ListingLanded> {
-        if !self.access.on(request.outlook()).reads() {
+        if !self.access.on(request.origin()).reads() {
             return None;
         }
         if !self.listing.load(request, sessions) {
@@ -350,8 +350,8 @@ impl SidebarListing {
         }
         // An answer to an ask made after the Remote answered again is what it
         // holds now.
-        if !self.recovering_origins.contains(request.outlook()) {
-            self.unrefreshed_origins.remove(request.outlook());
+        if !self.recovering_origins.contains(request.origin()) {
+            self.unrefreshed_origins.remove(request.origin());
         }
         Some(if std::mem::take(&mut self.asked_afresh) {
             ListingLanded::AskedAfresh
@@ -362,7 +362,7 @@ impl SidebarListing {
 
     /// Takes the server's refusal to list.
     pub fn fail_listing(&mut self, request: &SessionListRequest, error: String) {
-        if !self.access.on(request.outlook()).reads() {
+        if !self.access.on(request.origin()).reads() {
             return;
         }
         self.listing.fail(request, error);

@@ -4866,7 +4866,7 @@ async fn probe_remote(
 
 /// Classifies a proxied Client request beneath `/v1/remotes/{name}` as either
 /// passive background streaming/listing (suppressed after `wsl --shutdown` or
-/// `Manual stop`) or targeted user demand (Outlook switch, opening/prompting a
+/// `Manual stop`) or targeted user demand (a Landing move, opening/prompting a
 /// Session, etc., which wakes `ExternallyStopped` distros, ADR-0104).
 fn proxy_wake_demand(method: &axum::http::Method, path: &str) -> crate::wsl::WakeDemand {
     let is_sse_stream = path == "/v1/session-events"

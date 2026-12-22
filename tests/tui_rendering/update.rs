@@ -703,7 +703,7 @@ fn the_confirmation_names_the_working_sessions_it_interrupts() {
 }
 
 #[test]
-fn the_confirmation_says_a_remote_outlook_is_untouched() {
+fn the_confirmation_says_a_remote_landing_is_untouched() {
     let mut application = application_looking_at_studio();
     push(&mut application, snapshot(ready()));
     open_update(&mut application);

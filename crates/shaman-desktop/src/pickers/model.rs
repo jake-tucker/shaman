@@ -62,9 +62,9 @@ pub(crate) enum ModelPickerFocus {
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let c = &kit.c;
     let picker = window.model.model_picker();
-    let outlook = picker.active_outlook();
-    let remote_name = outlook.remote_name();
-    let target_unreachable = window.model.connection().is_unreachable(outlook);
+    let origin = picker.active_origin();
+    let remote_name = origin.remote_name();
+    let target_unreachable = window.model.connection().is_unreachable(origin);
 
     #[cfg(any(debug_assertions, test))]
     let narrow_preview = window.narrow_picker_preview;
@@ -147,7 +147,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if let Some(remote) = remote_name {
         head_left = head_left.child(
             text(format!("{} {remote}", crate::band::ON))
-                .key("model-picker-outlook")
+                .key("model-picker-origin")
                 .font(kit.ty.small)
                 .color(c.text_muted)
                 .truncate()
@@ -224,7 +224,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .child(header)
         .children(crate::unreachable::dialog_banner(
             window,
-            outlook,
+            origin,
             "model-picker",
             kit,
         ))
@@ -1539,10 +1539,9 @@ impl Window {
         self.reply(vec![Ask::Runtime(RuntimeRequest::ListModels(request))]);
     }
 
-    /// Opens the shared Model Picker stacked above Settings in Setting mode for
-    /// an `AgentSelection` Open Setting (such as `derivation.errand`), always
-    /// browsing and refreshing `Origin::Local` without altering an active
-    /// Remote Outlook.
+    /// Opens the shared Model Picker stacked above Settings in Setting mode for an `AgentSelection` Open Setting (such
+    /// as `derivation.errand`), always browsing and refreshing `Origin::Local` without altering an active Remote
+    /// Landing.
     pub(crate) fn open_setting_model_picker(&mut self, current: Option<&AgentSelection>) {
         self.leave_aside();
         self.sidebar.search.focused = false;

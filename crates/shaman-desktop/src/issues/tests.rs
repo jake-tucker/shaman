@@ -1269,7 +1269,7 @@ fn a_session_begins_on_a_landing_that_shows_exactly_what_it_sends() {
     hand(
         &mut desk.rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: shaman_client_model::workspaces::WorkspaceResolutionSurface::WorkspacePicker,
             request_id,
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
@@ -1304,19 +1304,19 @@ fn a_remotes_issue_begins_on_the_remote() {
     let mut desk = Desk::open();
     desk.press(&desk.row("9"));
     desk.press(&inspector::item_key(&InspectorItem::Start));
-    assert_eq!(*desk.rt.state.model.outlook(), studio());
+    assert_eq!(*desk.rt.state.model.landing_origin(), studio());
     assert!(
         desk.text("landing-issue-words")
             .starts_with("#9 The render")
     );
     let resolved = desk.others.iter().rev().find_map(|other| match other {
         RuntimeRequest::ResolveWorkspace {
-            outlook, request, ..
-        } => Some((outlook.clone(), format!("{request:?}"))),
+            origin, request, ..
+        } => Some((origin.clone(), format!("{request:?}"))),
         _ => None,
     });
-    let (outlook, request) = resolved.expect("the Landing's Workspace is resolved there");
-    assert_eq!(outlook, studio());
+    let (origin, request) = resolved.expect("the Landing's Workspace is resolved there");
+    assert_eq!(origin, studio());
     assert!(request.contains("studio-tools"), "{request}");
 }
 

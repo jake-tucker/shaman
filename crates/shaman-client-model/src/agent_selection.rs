@@ -1,9 +1,9 @@
 //! The Agent Selection a Client holds: the Landing's, which a Session begun
-//! there begins from, remembered for each Outlook; and the one a reader asked
-//! of the open Session, from the moment they chose it until its Server
-//! confirmed it. Each is sent one at a time, a newer choice made meanwhile
-//! waiting for the answer to the one in flight, so transport stays
-//! serialized and only the newest complete choice is sent.
+//! there begins from, remembered for each Origin; and the one a reader asked of
+//! the open Session, from the moment they chose it until its Server confirmed
+//! it. Each is sent one at a time, a newer choice made meanwhile waiting for
+//! the answer to the one in flight, so transport stays serialized and only the
+//! newest complete choice is sent.
 
 use std::collections::HashMap;
 
@@ -51,8 +51,8 @@ struct PendingAgentSelection {
 /// The Agent Selections a Client holds.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgentSelections {
-    /// The Landing's selection on each Outlook this Client has turned from.
-    by_outlook: HashMap<Origin, Option<AgentSelection>>,
+    /// The Landing's selection on each Origin it has moved from.
+    by_origin: HashMap<Origin, Option<AgentSelection>>,
     /// The Provider a new Worktree is prepared for on each Server, as that
     /// Server's latest `Health` said it (`new_session_agent`), when the user
     /// has not pinned a Landing selection of their own.
@@ -165,11 +165,11 @@ impl AgentSelections {
     }
 
     /// The Client's own Server confirmed `selection` for the Landing, which
-    /// `outlook` is the Landing of. Stale where no confirmation was awaited.
+    /// `origin` is the Landing of. Stale where no confirmation was awaited.
     pub(crate) fn take_landing_confirmation(
         &mut self,
         selection: AgentSelection,
-        outlook: &Origin,
+        origin: &Origin,
     ) -> SelectionTaken {
         if self.pending_landing.take().is_none() {
             return SelectionTaken::Stale;
@@ -181,8 +181,7 @@ impl AgentSelections {
             return SelectionTaken::Asks(self.begin_landing_confirmation(queued));
         }
         self.landing = Some(selection);
-        self.by_outlook
-            .insert(outlook.clone(), self.landing.clone());
+        self.by_origin.insert(origin.clone(), self.landing.clone());
         SelectionTaken::Settled
     }
 
@@ -293,23 +292,22 @@ impl AgentSelections {
         }
     }
 
-    /// Remembers the Landing's selection as `outlook`'s.
-    pub(crate) fn remember_landing_for(&mut self, outlook: &Origin) {
-        self.by_outlook
-            .insert(outlook.clone(), self.landing.clone());
+    /// Remembers the Landing's selection as `origin`'s.
+    pub(crate) fn remember_landing_for(&mut self, origin: &Origin) {
+        self.by_origin.insert(origin.clone(), self.landing.clone());
     }
 
-    /// Takes up the Landing's selection remembered for `outlook`.
-    pub(crate) fn resume_landing_for(&mut self, outlook: &Origin) {
-        self.landing = self.by_outlook.get(outlook).cloned().flatten();
+    /// Takes up the Landing's selection remembered for `origin`.
+    pub(crate) fn resume_landing_for(&mut self, origin: &Origin) {
+        self.landing = self.by_origin.get(origin).cloned().flatten();
         self.confirmed_landing = self.landing.clone();
         self.pending_landing = None;
         self.queued_landing = None;
     }
 
-    pub(crate) fn forget_landing_for(&mut self, outlook: &Origin) {
-        self.by_outlook.remove(outlook);
-        self.server_worktree_provider.remove(outlook);
+    pub(crate) fn forget_landing_for(&mut self, origin: &Origin) {
+        self.by_origin.remove(origin);
+        self.server_worktree_provider.remove(origin);
     }
 
     /// Records the Provider a Server's `Health` says a new Session would get,
@@ -333,7 +331,7 @@ impl AgentSelections {
     /// begins from; the Landing stands on that Server and takes it where
     /// `taken`.
     pub(crate) fn take_server_landing(&mut self, selection: Option<AgentSelection>, taken: bool) {
-        self.by_outlook.insert(Origin::Local, selection.clone());
+        self.by_origin.insert(Origin::Local, selection.clone());
         if taken {
             self.landing = selection.clone();
             self.confirmed_landing = selection;
@@ -354,7 +352,7 @@ impl AgentSelections {
         if renames.is_empty() {
             return;
         }
-        renames.rekey_origin_map(&mut self.by_outlook);
+        renames.rekey_origin_map(&mut self.by_origin);
         renames.rekey_origin_map(&mut self.server_worktree_provider);
         if let Some(pending) = &mut self.pending {
             renames.apply_reference(&mut pending.session);

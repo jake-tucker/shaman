@@ -112,18 +112,14 @@ fn available(remotes: &[&str]) -> Vec<Remote> {
 }
 
 fn asked_of(requests: &[SessionListRequest]) -> Vec<&Origin> {
-    requests.iter().map(SessionListRequest::outlook).collect()
+    requests.iter().map(SessionListRequest::origin).collect()
 }
 
 /// Answers every ask the listing owes with one Session of each Origin's own,
 /// named after it.
 fn answer_all(listed: &mut SidebarListing) {
     for request in listed.take_listing_requests() {
-        let name = request
-            .outlook()
-            .remote_name()
-            .unwrap_or("local")
-            .to_owned();
+        let name = request.origin().remote_name().unwrap_or("local").to_owned();
         listed.load(&request, vec![summary(SessionId::new(), &name, &name)]);
     }
 }
@@ -206,7 +202,7 @@ fn a_remote_recovering_stands_stale_until_it_is_read_afresh() {
     let request = listed
         .take_listing_requests()
         .into_iter()
-        .find(|request| request.outlook() == &studio())
+        .find(|request| request.origin() == &studio())
         .expect("the Remote is asked again");
 
     // The answer to that ask is what it holds now, so answering again asks
@@ -217,7 +213,7 @@ fn a_remote_recovering_stands_stale_until_it_is_read_afresh() {
         listed
             .take_listing_requests()
             .iter()
-            .all(|request| request.outlook() != &studio()),
+            .all(|request| request.origin() != &studio()),
         "rows read afresh ask nothing more"
     );
 }
@@ -228,7 +224,7 @@ fn a_reconciled_catalog_makes_a_remote_current_and_its_end_takes_its_rows() {
     let requests = listed.take_remotes(&available(&["studio"]));
     let remote_ask = requests
         .into_iter()
-        .find(|request| request.outlook() == &studio())
+        .find(|request| request.origin() == &studio())
         .expect("one listing per Origin");
     listed.load(
         &remote_ask,
@@ -532,7 +528,7 @@ fn a_retry_clears_the_complaint_and_asks_the_origin_again() {
     let request = listed.retry_origin(Origin::Local);
 
     assert!(listed.error().is_none());
-    assert_eq!(request.outlook(), &Origin::Local);
+    assert_eq!(request.origin(), &Origin::Local);
 }
 
 // ---- The shelves ----
@@ -689,11 +685,7 @@ mod shelves {
         let mut listed = super::paired_with(&["studio"]);
         listed.ask_for_sessions();
         for request in listed.take_listing_requests() {
-            let title = request
-                .outlook()
-                .remote_name()
-                .unwrap_or("local")
-                .to_owned();
+            let title = request.origin().remote_name().unwrap_or("local").to_owned();
             listed.load(&request, vec![dated(&title, "shaman", 1, 1, None)]);
         }
         let settlement = Settlement::new(AutoSettle::Off, SessionTimestamp(10));
@@ -718,7 +710,7 @@ fn asking_afresh_keeps_the_rows_held_until_each_server_answers() {
     listed.ask_for_sessions();
     let requests = listed.take_listing_requests();
     for request in &requests[..2] {
-        let name = request.outlook().remote_name().unwrap_or("local");
+        let name = request.origin().remote_name().unwrap_or("local");
         listed.load(request, vec![summary(SessionId::new(), name, name)]);
     }
     listed.fail_listing(&requests[2], "attic failed".to_owned());

@@ -1,9 +1,9 @@
-//! The Directory Browser reads the Outlook's Server's directories one at a
-//! time through that Server's listing route, and a Client turned toward a
-//! Remote is answered by the Remote exactly as its own Server answers it.
+//! The Directory Browser reads the Landing's Server's directories one at a time
+//! through that Server's listing route, and a Client asking a Remote is
+//! answered by the Remote exactly as its own Server answers it.
 use super::*;
 use shaman::{
-    managed_client::OutlookClient,
+    managed_client::OriginClient,
     protocol::{
         CheckoutRevision, DRIVE_LIST, DirectoryListing, DirectorySourceControl,
         ListDirectoryRequest,
@@ -11,21 +11,21 @@ use shaman::{
 };
 use std::path::{Path, PathBuf};
 
-/// The Serving Server asked as a Client's own Outlook, and the same Server
+/// The Serving Server asked as a Client's own, and the same Server
 /// asked through a Pairing as the connecting side's Remote.
-fn both_ways(pair: &PairedServers) -> [(&'static str, OutlookClient); 2] {
+fn both_ways(pair: &PairedServers) -> [(&'static str, OriginClient); 2] {
     [
-        ("locally", pair.serving_client.outlook(Origin::Local)),
+        ("locally", pair.serving_client.for_origin(Origin::Local)),
         (
             "through a Remote",
             pair.connecting_client
-                .outlook(Origin::Remote("workstation".to_owned())),
+                .for_origin(Origin::Remote("workstation".to_owned())),
         ),
     ]
 }
 
 async fn listed(
-    client: &OutlookClient,
+    client: &OriginClient,
     path: impl Into<PathBuf>,
     base: Option<&Path>,
 ) -> DirectoryListing {
@@ -39,7 +39,7 @@ async fn listed(
         .unwrap_or_else(|error| panic!("list {}: {error:#}", path.display()))
 }
 
-async fn refused(client: &OutlookClient, path: impl Into<PathBuf>) -> SessionError {
+async fn refused(client: &OriginClient, path: impl Into<PathBuf>) -> SessionError {
     let path = path.into();
     let error = client
         .list_directory(ListDirectoryRequest {

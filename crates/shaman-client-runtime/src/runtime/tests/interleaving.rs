@@ -15,21 +15,21 @@
 //! twice; no handed event was one the model could not take; and the run
 //! settled rather than going round for ever.
 //!
-//! What a schedule does: the reader opens either of two Sessions, begins a
-//! new Session, turns the Outlook away and back (from the Landing sometimes
-//! telling the runtime only where it now is, a reply that asks nothing),
-//! begins a Session from the Landing and follows a link; the Server answers
-//! an attach or fails it, answers a creation, connects a subscription asked
-//! for, sends a change on every open stream of a Session or ends one, says
-//! how it stands on the lifecycle stream and something of its catalog; and
-//! one of the Client's own requests is answered.
+//! What a schedule does: the reader opens either of two Sessions, begins a new
+//! Session, moves the Landing away and back (from the Landing sometimes telling
+//! the runtime only where it now is, a reply that asks nothing), begins a
+//! Session from the Landing and follows a link; the Server answers an attach or
+//! fails it, answers a creation, connects a subscription asked for, sends a
+//! change on every open stream of a Session or ends one, says how it stands on
+//! the lifecycle stream and something of its catalog; and one of the Client's
+//! own requests is answered.
 //!
 //! What it does not do, and so does not hold: say what is wanted kept on a
-//! reply, and so no tick, grace or loading delay; fail a stream with an
-//! error, or delete a Session; answer for a Session judged by the Session
-//! (an Agent Selection's); answer a creation from the second Outlook; list
-//! Sessions or Workspaces; or take a run of a stream's events at once
-//! through `ready_session_event`.
+//! reply, and so no tick, grace or loading delay; fail a stream with an error,
+//! or delete a Session; answer for a Session judged by the Session (an Agent
+//! Selection's); answer a creation from the second Origin; list Sessions or
+//! Workspaces; or take a run of a stream's events at once through
+//! `ready_session_event`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -137,10 +137,10 @@ struct Schedule {
     answered_subscribing: HashSet<SessionReference>,
     creations: Vec<shaman_protocol::InitialPrompt>,
     created: HashMap<PromptId, SessionId>,
-    /// How many times the Outlook had turned when each creation was asked.
+    /// How many times the Landing had turned when each creation was asked.
     creation_asked_at: HashMap<PromptId, usize>,
-    /// How many times the reader has turned the Outlook.
-    outlook_turns: usize,
+    /// How many times the reader has moved the Landing.
+    landing_moves: usize,
     answers: usize,
     // What happened.
     taken_answers: HashSet<String>,
@@ -184,7 +184,7 @@ impl Schedule {
             creations: Vec::new(),
             created: HashMap::new(),
             creation_asked_at: HashMap::new(),
-            outlook_turns: 0,
+            landing_moves: 0,
             answers: 0,
             taken_answers: HashSet::new(),
             acts: 0,
@@ -354,7 +354,7 @@ impl Schedule {
             refused_in: None,
         });
         self.arrive(Arrival::Submission(SubmissionResult::SessionCreated {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             snapshot: Box::new(snapshot),
         }));
         true
@@ -551,29 +551,31 @@ impl Schedule {
                 ))))
             }
             4 | 5 => {
-                let outlook = if act == 4 {
+                let origin = if act == 4 {
                     Origin::Remote("studio".to_owned())
                 } else {
                     Origin::Local
                 };
-                if self.model.outlook() == &outlook {
+                if self.model.landing_origin() == &origin {
                     return Vec::new();
                 }
                 self.asked = Asked::Landing;
-                self.outlook_turns += 1;
+                self.landing_moves += 1;
                 // On the Landing with nothing to leave, a Client may tell the
                 // runtime only where it now is: a reply that moves what an
                 // answer is judged by and asks nothing.
                 if self.model.open().route().is_none() && self.choices.below(2) == 0 {
-                    self.log
-                        .push(format!("reader turns to {outlook:?}, saying only so"));
+                    self.log.push(format!(
+                        "reader moves the landing to {origin:?}, saying only so"
+                    ));
                     return owed::owed(
-                        self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))),
+                        self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin))),
                     );
                 }
-                self.log.push(format!("reader turns to {outlook:?}"));
+                self.log
+                    .push(format!("reader moves the landing to {origin:?}"));
                 let mut asks =
-                    owed::owed(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
+                    owed::owed(self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin))));
                 asks.push(owed::turning(HashSet::new()));
                 asks
             }
@@ -588,7 +590,7 @@ impl Schedule {
             _ => {
                 let on_landing = self.model.open().route().is_none()
                     && self.model.provisional().is_none()
-                    && self.model.outlook() == &Origin::Local;
+                    && self.model.landing_origin() == &Origin::Local;
                 if !on_landing {
                     return Vec::new();
                 }
@@ -610,7 +612,7 @@ impl Schedule {
                         .push("reader begins a Session from the Landing".to_owned());
                     self.asked = Asked::Created(request.prompt.id);
                     self.creation_asked_at
-                        .insert(request.prompt.id, self.outlook_turns);
+                        .insert(request.prompt.id, self.landing_moves);
                     self.creations.push(request.prompt.clone());
                 }
                 let _ = moment;
@@ -689,7 +691,7 @@ impl Schedule {
 
     fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
-            outlook: self.model.outlook().clone(),
+            landing_origin: self.model.landing_origin().clone(),
             session: self.model.open().reference().cloned(),
             held_posture: self.model.held_posture().cloned(),
         }
@@ -746,13 +748,13 @@ impl Schedule {
             .attaching()
             .map(|(_, reference)| reference.clone());
         if let Some(open) = &open {
-            // Open only as the reader's last act asked, but for one rule of
-            // the model's own, which predates the runtime: turning the
-            // Outlook forgets the creation on its way (`turn_outlook`), so
+            // Open only as the reader's last act asked, but for one rule of the
+            // model's own, which predates the runtime: moving the Landing
+            // forgets the creation on its way (`move_landing`), so
             // `take_created_session` takes its late answer as a creation no
-            // claim waits on and opens it, whatever the reader has done
-            // since. A Session the reader began is excused that alone, and
-            // only where the Outlook has turned since it was asked for.
+            // claim waits on and opens it, whatever the reader has done since.
+            // A Session the reader began is excused that alone, and only where
+            // the Landing has turned since it was asked for.
             let asked = match &self.asked {
                 Asked::Session(asked) => asked == open,
                 Asked::Created(prompt) => self.created.get(prompt) == Some(&open.session_id),
@@ -830,15 +832,15 @@ impl Schedule {
         Ok(())
     }
 
-    /// Whether `open` is a Session the reader began from the Landing, opened
-    /// by its late answer after the Outlook turned since it was asked for.
+    /// Whether `open` is a Session the reader began from the Landing, opened by
+    /// its late answer after the Landing moved since it was asked for.
     fn opened_by_late_creation(&self, open: &SessionReference) -> bool {
         self.created.iter().any(|(prompt, made)| {
             *made == open.session_id
                 && self
                     .creation_asked_at
                     .get(prompt)
-                    .is_some_and(|turns| *turns < self.outlook_turns)
+                    .is_some_and(|turns| *turns < self.landing_moves)
         })
     }
 

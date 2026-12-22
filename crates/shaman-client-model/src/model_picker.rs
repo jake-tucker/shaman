@@ -114,28 +114,29 @@ fn native_provider_has_approval_posture(provider: &ProviderId) -> bool {
         .is_some()
 }
 
-/// One catalog listing request issued by the Model Picker for a specific Outlook.
+/// One catalog listing request issued by the Model Picker for a specific
+/// Origin.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelListRequest {
     sequence: u64,
-    outlook: Origin,
+    origin: Origin,
 }
 
 impl ModelListRequest {
-    pub fn new(sequence: u64, outlook: Origin) -> Self {
-        Self { sequence, outlook }
+    pub fn new(sequence: u64, origin: Origin) -> Self {
+        Self { sequence, origin }
     }
 
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
 
-    pub fn outlook(&self) -> &Origin {
-        &self.outlook
+    pub fn origin(&self) -> &Origin {
+        &self.origin
     }
 
     pub fn rename_origins(&mut self, renames: &RemoteRenames) {
-        renames.apply_origin(&mut self.outlook);
+        renames.apply_origin(&mut self.origin);
     }
 }
 
@@ -366,11 +367,11 @@ pub struct OptionRowView {
     pub why_not_allowed: Option<String>,
 }
 
-/// How pressing `"Use"` on the Landing changes that Outlook's one-Session
+/// How pressing `"Use"` on the Landing changes that Origin's one-Session
 /// Approval Posture override.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LandingPostureChange {
-    /// Pin this posture as the current Outlook's one-Session override.
+    /// Pin this posture as the Landing's one-Session override.
     Override(ApprovalPosture),
     /// Clear any Landing override and follow the Provider's Setting again.
     FollowSetting,
@@ -402,7 +403,7 @@ pub struct ModelPickerApplied {
 /// in an open Session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PostureCycle {
-    /// Pin this posture as the current Outlook's one-Session Landing override.
+    /// Pin this posture as the Landing's one-Session Landing override.
     Landing(ApprovalPosture),
     /// Ask `session`'s Server to apply `request` as its Approval Posture.
     Session {
@@ -438,7 +439,7 @@ pub struct PriceTableRow {
 
 #[derive(Clone, Debug)]
 struct SelectionPresentation {
-    outlook: Origin,
+    origin: Origin,
     selection: AgentSelection,
     provider_display_name: String,
     model: Option<ModelDescriptor>,
@@ -473,10 +474,10 @@ impl ModelPickerPurpose {
     }
 }
 
-/// Shared Model Picker state, per-Outlook catalog cache, and staged edits.
+/// Shared Model Picker state, per-Origin catalog cache, and staged edits.
 #[derive(Clone, Debug, Default)]
 pub struct ModelPicker {
-    outlook: Origin,
+    origin: Origin,
     open: bool,
     purpose: ModelPickerPurpose,
     request_sequence: u64,
@@ -512,21 +513,23 @@ impl ModelPicker {
         self.catalog_revision
     }
 
-    /// Cached Providers and Models last heard for `outlook`, or empty if none has arrived yet.
-    pub fn catalog_for(&self, outlook: &Origin) -> &[ProviderModels] {
+    /// Cached Providers and Models last heard for `origin`, or empty if none
+    /// has arrived yet.
+    pub fn catalog_for(&self, origin: &Origin) -> &[ProviderModels] {
         self.cached_providers
-            .get(outlook)
+            .get(origin)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
-    /// Last heard availability status for `provider` on `outlook`, if catalogued.
+    /// Last heard availability status for `provider` on `origin`, if
+    /// catalogued.
     pub fn status_for(
         &self,
-        outlook: &Origin,
+        origin: &Origin,
         provider: &ProviderId,
     ) -> Option<&ProviderCatalogStatus> {
-        self.catalog_for(outlook)
+        self.catalog_for(origin)
             .iter()
             .find(|entry| &entry.provider == provider)
             .map(|entry| &entry.status)
@@ -552,15 +555,15 @@ impl ModelPicker {
         self.purpose == ModelPickerPurpose::Session
     }
 
-    /// The Outlook the Model Picker currently browses and refreshes: `Origin::Local`
-    /// while open in Setting mode (Settings always belong to the local Server even
-    /// while the Client's active Outlook is turned to a Remote), and otherwise the
-    /// Client's active Outlook.
-    pub fn active_outlook(&self) -> &Origin {
+    /// The Origin the Model Picker currently browses and refreshes:
+    /// `Origin::Local` while open in Setting mode (Settings always belong to
+    /// the local Server even while the Landing stands on a Remote), and
+    /// otherwise the Server in view.
+    pub fn active_origin(&self) -> &Origin {
         if self.open && self.purpose == ModelPickerPurpose::Setting {
             &Origin::Local
         } else {
-            &self.outlook
+            &self.origin
         }
     }
 
@@ -572,10 +575,10 @@ impl ModelPicker {
     /// listed another Server's for whoever was in view. One open for a Setting
     /// lists this machine's whatever is in view, and stands.
     pub(crate) fn look_at(&mut self, origin: Origin) {
-        if self.outlook == origin {
+        if self.origin == origin {
             return;
         }
-        self.outlook = origin;
+        self.origin = origin;
         if self.open && self.purpose == ModelPickerPurpose::Setting {
             return;
         }
@@ -589,13 +592,13 @@ impl ModelPicker {
         if renames.is_empty() {
             return;
         }
-        renames.apply_origin(&mut self.outlook);
+        renames.apply_origin(&mut self.origin);
         if let Some(active) = &mut self.active_request {
             active.rename_origins(renames);
         }
         renames.rekey_origin_map(&mut self.cached_providers);
         for presentation in &mut self.selection_presentations {
-            renames.apply_origin(&mut presentation.outlook);
+            renames.apply_origin(&mut presentation.origin);
         }
     }
 
@@ -608,7 +611,7 @@ impl ModelPicker {
     /// Why `posture` may not be chosen on the Server the picker looks at.
     fn why_posture_not_allowed(&self, posture: &ApprovalPosture) -> Option<String> {
         self.access
-            .on(self.active_outlook())
+            .on(self.active_origin())
             .why_posture_not_allowed(posture)
     }
 
@@ -616,20 +619,20 @@ impl ModelPicker {
     /// mode, whose every value may relax what a Provider asks for.
     pub fn why_option_not_allowed(&self, option: &ModelOptionDescriptor) -> Option<String> {
         self.access
-            .on(self.active_outlook())
+            .on(self.active_origin())
             .why_option_not_allowed(option)
     }
 
-    pub fn forget_origin(&mut self, outlook: &Origin) {
-        self.cached_providers.remove(outlook);
+    pub fn forget_origin(&mut self, origin: &Origin) {
+        self.cached_providers.remove(origin);
         self.selection_presentations
-            .retain(|presentation| &presentation.outlook != outlook);
+            .retain(|presentation| &presentation.origin != origin);
     }
 
-    /// Takes in a catalog pushed unasked by `outlook`'s Server.
-    pub fn adopt_catalog(&mut self, outlook: Origin, catalog: ModelCatalog) {
+    /// Takes in a catalog pushed unasked by `origin`'s Server.
+    pub fn adopt_catalog(&mut self, origin: Origin, catalog: ModelCatalog) {
         let providers = normalize_catalog(catalog.providers);
-        let sync_open = self.open && outlook == *self.active_outlook();
+        let sync_open = self.open && origin == *self.active_origin();
         if sync_open {
             if self.providers.is_empty() {
                 self.providers = providers.clone();
@@ -637,7 +640,7 @@ impl ModelPicker {
                 merge_providers(&mut self.providers, providers.clone());
             }
         }
-        self.cached_providers.insert(outlook, providers);
+        self.cached_providers.insert(origin, providers);
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
         if sync_open {
             let target = self.opened_selection.clone();
@@ -646,9 +649,9 @@ impl ModelPicker {
         }
     }
 
-    /// Opens the Model Picker over the current Outlook's cached catalog, staging
-    /// `current_selection` and `session_posture` without applying anything until
-    /// `"Use"`, and returns a listing request to refresh the catalog.
+    /// Opens the Model Picker over the Landing's cached catalog, staging
+    /// `current_selection` and `session_posture` without applying anything
+    /// until `"Use"`, and returns a listing request to refresh the catalog.
     pub fn open(
         &mut self,
         current_selection: Option<&AgentSelection>,
@@ -668,8 +671,8 @@ impl ModelPicker {
         )
     }
 
-    /// Opens the Model Picker on the Landing over the current Outlook's cached
-    /// catalog, staging `current_selection` and this Outlook's one-Session
+    /// Opens the Model Picker on the Landing over the Landing's cached catalog,
+    /// staging `current_selection` and this Origin's one-Session
     /// `landing_posture` override (if any) without applying anything until
     /// `"Use"`, and returns a listing request to refresh the catalog.
     pub fn open_landing(
@@ -688,8 +691,8 @@ impl ModelPicker {
 
     /// Opens the Model Picker in Setting mode for an `AgentSelection` Setting
     /// (such as `derivation.errand`), pre-focused on `current` if any. Always
-    /// browses and refreshes `Origin::Local` without changing the Client's
-    /// active Outlook, strips user-only Model Options, retains only explicit
+    /// browses and refreshes `Origin::Local` without changing the Landing's
+    /// Origin, strips user-only Model Options, retains only explicit
     /// non-default option overrides, and hides Approval Posture.
     pub fn open_setting(&mut self, current: Option<&AgentSelection>) -> ModelListRequest {
         self.open_internal(current, None, None, None, ModelPickerPurpose::Setting)
@@ -758,7 +761,7 @@ impl ModelPicker {
 
     /// Closes the Model Picker, discarding all staged edits with nothing applied.
     pub fn close(&mut self) {
-        if self.active_outlook() != &self.outlook {
+        if self.active_origin() != &self.origin {
             self.providers.clear();
         }
         self.open = false;
@@ -773,16 +776,17 @@ impl ModelPicker {
         self.staged_postures.clear();
     }
 
-    /// Begins a catalog refresh request for the active Outlook (`Origin::Local`
-    /// while open in Setting mode, otherwise the Client's current Outlook).
+    /// Begins a catalog refresh request for the Landing's Origin
+    /// (`Origin::Local` while open in Setting mode, otherwise the Landing's
+    /// Origin).
     pub fn begin_refresh(&mut self) -> ModelListRequest {
         self.request_sequence = self.request_sequence.wrapping_add(1);
-        let request = ModelListRequest::new(self.request_sequence, self.active_outlook().clone());
+        let request = ModelListRequest::new(self.request_sequence, self.active_origin().clone());
         self.active_request = Some(request.clone());
         request
     }
 
-    /// Retries catalog loading for the active Outlook (e.g., from a Retry row
+    /// Retries catalog loading for the Landing's Origin (e.g., from a Retry row
     /// or unavailable Provider row).
     pub fn begin_retry(&mut self) -> ModelListRequest {
         self.begin_refresh()
@@ -800,9 +804,9 @@ impl ModelPicker {
         }
         let providers = normalize_catalog(catalog.providers);
         self.cached_providers
-            .insert(request.outlook().clone(), providers.clone());
+            .insert(request.origin().clone(), providers.clone());
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
-        if request.outlook() != self.active_outlook() {
+        if request.origin() != self.active_origin() {
             return;
         }
         if self.providers.is_empty() {
@@ -849,7 +853,7 @@ impl ModelPicker {
         if self.active_request.as_ref() != Some(request) {
             return;
         }
-        if request.outlook() == self.active_outlook() {
+        if request.origin() == self.active_origin() {
             let providers = std::mem::take(&mut self.providers);
             self.providers = failed_listing(providers, self.provider_scope.as_ref(), error);
             self.focus(None, true);
@@ -1153,7 +1157,7 @@ impl ModelPicker {
         let setting_posture = self.effective_setting_posture(&provider, settings);
         let setting_words_fallback = if setting_posture.is_none() {
             if self
-                .catalog_setting_posture(self.active_outlook(), &provider)
+                .catalog_setting_posture(self.active_origin(), &provider)
                 .is_some_and(|posture| !posture.is_known())
             {
                 Some(UNKNOWN_POSTURE.to_owned())
@@ -1203,7 +1207,7 @@ impl ModelPicker {
     /// the Posture Ceiling brings that other down with it, so neither holds the
     /// other there.
     fn hold_to_ceiling(&self, groups: &mut [PostureDimensionGroup], provider: &ProviderId) {
-        let access = self.access.on(self.active_outlook());
+        let access = self.access.on(self.active_origin());
         for (dimension, group) in groups.iter_mut().enumerate() {
             for row in &mut group.rows {
                 match posture_held_to(access, &row.value, dimension) {
@@ -1253,10 +1257,10 @@ impl ModelPicker {
     /// the picker looks at.
     fn why_setting_not_allowed(&self, provider: &ProviderId) -> Option<String> {
         self.access
-            .on(self.active_outlook())
+            .on(self.active_origin())
             .why_setting_not_allowed(
                 self.told_setting_posture(
-                    self.active_outlook(),
+                    self.active_origin(),
                     provider,
                     self.opened_posture.as_ref(),
                 )
@@ -1414,7 +1418,7 @@ impl ModelPicker {
         model: &ModelDescriptor,
     ) -> AgentSelection {
         self.access
-            .on(self.active_outlook())
+            .on(self.active_origin())
             .without_refused_modes(selection, model)
     }
 
@@ -1513,10 +1517,10 @@ impl ModelPicker {
     }
 
     /// The catalog `origin`'s Server last gave for `provider`, if one is in
-    /// hand. For the Outlook the picker looks at, the list it shows stands
-    /// in front of the cache while it is open, since it holds what the
-    /// listing it asked for merged in, and behind it while closed; any other
-    /// Origin has only its cache.
+    /// hand. For the Origin the picker looks at, the list it shows stands in
+    /// front of the cache while it is open, since it holds what the listing it
+    /// asked for merged in, and behind it while closed; any other Origin has
+    /// only its cache.
     fn listed_on(&self, origin: &Origin, provider: &ProviderId) -> Option<&ProviderModels> {
         fn find<'p>(
             providers: &'p [ProviderModels],
@@ -1527,7 +1531,7 @@ impl ModelPicker {
                 .find(|candidate| &candidate.provider == provider)
         }
         let shown = || {
-            (self.active_outlook() == origin)
+            (self.active_origin() == origin)
                 .then(|| find(&self.providers, provider))
                 .flatten()
         };
@@ -1565,10 +1569,10 @@ impl ModelPicker {
         shaman_icons::provider_glyph_for(provider, self.kind_on(origin, provider))
     }
 
-    /// The Nerd Font glyph naming `provider` on the active Outlook the picker
+    /// The Nerd Font glyph naming `provider` on the Landing's Origin the picker
     /// looks at, as [`Self::glyph_on`] resolves it.
     pub fn provider_glyph(&self, provider: &ProviderId) -> Option<char> {
-        self.glyph_on(self.active_outlook(), provider)
+        self.glyph_on(self.active_origin(), provider)
     }
 
     /// What `provider` on `origin` is called: its catalog's name for it, else
@@ -1667,10 +1671,10 @@ impl ModelPicker {
         defaults.next().is_none().then_some(model)
     }
 
-    /// What `provider` is called on the active Outlook the picker looks at, as
-    /// [`Self::display_name_on`] names it.
+    /// What `provider` is called on the Landing's Origin the picker looks at,
+    /// as [`Self::display_name_on`] names it.
     pub fn provider_display_name<'a>(&'a self, provider: &'a ProviderId) -> &'a str {
-        self.display_name_on(self.active_outlook(), provider)
+        self.display_name_on(self.active_origin(), provider)
     }
 
     /// What `origin`'s catalog calls `model` of `provider`, else its
@@ -1715,20 +1719,20 @@ impl ModelPicker {
     /// catalog names it.
     pub fn remember_selection(&mut self, selection: Option<&AgentSelection>) {
         let Some(selection) = selection else {
-            let outlook = self.outlook.clone();
+            let origin = self.origin.clone();
             self.selection_presentations
-                .retain(|presentation| presentation.outlook != outlook);
+                .retain(|presentation| presentation.origin != origin);
             return;
         };
         let existing = self
             .selection_presentations
             .iter()
-            .position(|presentation| presentation.outlook == self.outlook);
+            .position(|presentation| presentation.origin == self.origin);
         if existing.is_some_and(|index| self.selection_presentations[index].selection == *selection)
         {
             return;
         }
-        let provider = self.listed_on(&self.outlook, &selection.provider);
+        let provider = self.listed_on(&self.origin, &selection.provider);
         let provider_display_name = provider.map_or_else(
             || selection.provider.to_string(),
             |provider| provider.display_name.clone(),
@@ -1741,7 +1745,7 @@ impl ModelPicker {
                 .cloned()
         });
         let presentation = SelectionPresentation {
-            outlook: self.outlook.clone(),
+            origin: self.origin.clone(),
             selection: selection.clone(),
             provider_display_name,
             model,
@@ -1765,7 +1769,7 @@ impl ModelPicker {
         detailed: bool,
     ) -> Vec<SelectionReading> {
         let presentation = self.selection_presentations.iter().find(|presentation| {
-            presentation.outlook == *origin && presentation.selection == *selection
+            presentation.origin == *origin && presentation.selection == *selection
         });
         let listed = self.listed_on(origin, &selection.provider);
         let provider_display_name = listed
@@ -1874,12 +1878,12 @@ impl ModelPicker {
 
     fn cache(&self) -> &[ProviderModels] {
         self.cached_providers
-            .get(self.active_outlook())
+            .get(self.active_origin())
             .map_or(&[], Vec::as_slice)
     }
 
     fn listed_provider(&self, provider: &ProviderId) -> Option<&ProviderModels> {
-        self.listed_on(self.active_outlook(), provider)
+        self.listed_on(self.active_origin(), provider)
     }
 
     fn listed_model(&self, key: &ModelKey) -> Option<&ModelDescriptor> {
@@ -1990,14 +1994,12 @@ impl ModelPicker {
         provider: &ProviderId,
         settings: &EffectiveSettings,
     ) -> Option<ApprovalPosture> {
-        if let Some(told) = self.told_setting_posture(
-            self.active_outlook(),
-            provider,
-            self.opened_posture.as_ref(),
-        ) {
+        if let Some(told) =
+            self.told_setting_posture(self.active_origin(), provider, self.opened_posture.as_ref())
+        {
             return Some(told);
         }
-        if self.outlook == Origin::Local {
+        if self.origin == Origin::Local {
             ApprovalPosture::for_provider(
                 provider,
                 self.kind_on(&Origin::Local, provider),

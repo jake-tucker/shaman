@@ -124,7 +124,7 @@ fn attaching_an_existing_session_announces_nothing() {
     session.pending_approvals.push(approval_id);
 
     let mut m = model();
-    let target = m.in_outlook(session.session.id);
+    let target = m.on_landing_origin(session.session.id);
     let _ = act(&mut m, ReaderAct::OpenSession(target, moment()));
     let applied = apply(
         &mut m,
@@ -405,7 +405,7 @@ fn leaving_and_reopening_a_session_resets_baseline_silently() {
     let mut settled = session.clone();
     settled.turns[0].status = TurnStatus::Completed;
     settled.turns[0].settled_at = Some(SessionTimestamp(2_000));
-    let target = m.in_outlook(settled.session.id);
+    let target = m.on_landing_origin(settled.session.id);
     let _ = act(&mut m, ReaderAct::OpenSession(target, moment()));
     let reattached = apply(
         &mut m,

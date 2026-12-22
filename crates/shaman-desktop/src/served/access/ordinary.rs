@@ -231,7 +231,7 @@ fn redeem(window: &mut Served, invite: String, again: bool, reverse: bool) {
         !reverse
     );
     assert_eq!(
-        window.rt.state.model.outlook(),
+        window.rt.state.model.landing_origin(),
         &shaman_protocol::Origin::Local
     );
     if again {
@@ -241,11 +241,11 @@ fn redeem(window: &mut Served, invite: String, again: bool, reverse: bool) {
         });
         button(
             window,
-            "invite-outlook.select-0",
+            "invite-landing.move-0",
             &format!("Look into {name}"),
         );
         assert_eq!(
-            window.rt.state.model.outlook(),
+            window.rt.state.model.landing_origin(),
             &shaman_protocol::Origin::Remote(name)
         );
     } else {

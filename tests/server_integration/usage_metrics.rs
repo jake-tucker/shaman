@@ -1,30 +1,30 @@
-//! A Client reads the Usage Metrics and the Insights of the Server its
-//! Outlook names, and one turned toward a Remote is answered by the Remote
-//! exactly as its own Server answers it. What each read adds up is the
-//! Session store's to show.
+//! A Client reads the Usage Metrics and the Insights of the Server it asks,
+//! and one asking a Remote is answered by the Remote exactly as
+//! its own Server answers it. What each read adds up is the Session store's to
+//! show.
 use super::*;
 use shaman::{
-    managed_client::OutlookClient,
+    managed_client::OriginClient,
     protocol::{
         InsightsQuery, InsightsReport, SessionError, SessionErrorCode, SessionTimestamp,
         UsageMetricsBreakdown, UsageMetricsBucket, UsageMetricsInterval, UsageMetricsQuery,
     },
 };
 
-fn both_ways(pair: &PairedServers) -> [(&'static str, OutlookClient); 2] {
+fn both_ways(pair: &PairedServers) -> [(&'static str, OriginClient); 2] {
     [
-        ("locally", pair.serving_client.outlook(Origin::Local)),
+        ("locally", pair.serving_client.for_origin(Origin::Local)),
         (
             "through a Remote",
             pair.connecting_client
-                .outlook(Origin::Remote("workstation".to_owned())),
+                .for_origin(Origin::Remote("workstation".to_owned())),
         ),
     ]
 }
 
 #[tokio::test]
-async fn usage_metrics_are_read_from_the_server_the_outlook_names() {
-    let pair = paired_servers("usage-metrics-outlook").await;
+async fn usage_metrics_are_read_from_the_server_a_client_names() {
+    let pair = paired_servers("usage-metrics-origin").await;
     let day = UsageMetricsInterval {
         start: SessionTimestamp(1_000),
         end: SessionTimestamp(86_401_000),
@@ -58,8 +58,8 @@ async fn usage_metrics_are_read_from_the_server_the_outlook_names() {
 }
 
 #[tokio::test]
-async fn insights_are_read_from_the_server_the_outlook_names() {
-    let pair = paired_servers("insights-outlook").await;
+async fn insights_are_read_from_the_server_a_client_names() {
+    let pair = paired_servers("insights-origin").await;
     let day = UsageMetricsInterval {
         start: SessionTimestamp(1_000),
         end: SessionTimestamp(86_401_000),

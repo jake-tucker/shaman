@@ -59,7 +59,7 @@ fn afternoon() -> SessionTimestamp {
     in_new_york(date(2026, 10, 28).at(14, 30, 0, 0))
 }
 
-/// A reader whose machine is paired with `studio`, the Outlook on their own.
+/// A reader whose machine is paired with `studio`, the Landing on their own.
 pub(super) fn reader_beside_studio() -> Application {
     let mut application = reader_in(NEW_YORK, afternoon());
     super::support::deliver_remotes(
@@ -4004,7 +4004,7 @@ fn a_chosen_machine_that_revokes_the_pairing_gives_way_to_this_one() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: shaman::managed_client::ManagedEvent::RemoteFailed {
                 status: shaman::protocol::RemoteStatus::Revoked,
                 message: "studio removed this machine".to_owned(),
@@ -4036,7 +4036,7 @@ fn the_machines_are_offered_only_beside_a_paired_remote_and_start_on_this_one() 
     assert!(!screen(&alone)[0].contains("This machine"));
     assert_eq!(press(&mut alone, 'O'), ApplicationTransition::Continue);
 
-    // The Outlook does not choose for the view.
+    // The Landing does not choose for the view.
     let mut looking = application_looking_at_studio()
         .with_session_clock(afternoon)
         .with_time_zone(zone(NEW_YORK));
@@ -4123,7 +4123,7 @@ fn a_chosen_machine_out_of_reach_is_read_again_as_it_answers() {
 
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: studio(),
+                origin: studio(),
                 event: shaman::managed_client::ManagedEvent::RemoteRecovered,
             })
             .expect("hear studio answer");

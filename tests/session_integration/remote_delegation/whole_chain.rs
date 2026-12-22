@@ -336,14 +336,14 @@ struct Reading {
 impl Reading {
     async fn of(laptop: &HostedServer, session: SessionId) -> Self {
         let client = laptop.client().await;
-        let outlook = client.outlook(Origin::Remote(REMOTE.to_owned()));
+        let origin = client.for_origin(Origin::Remote(REMOTE.to_owned()));
         let mut reading = Self {
-            catalog: outlook.subscribe_catalog(),
-            session: outlook
+            catalog: origin.subscribe_catalog(),
+            session: origin
                 .attach_session(session)
                 .await
                 .expect("the laptop may read it"),
-            tree: outlook.subscribe_subagent_tree(session),
+            tree: origin.subscribe_subagent_tree(session),
             _client: client,
         };
         reading.reads_everything_afresh().await;

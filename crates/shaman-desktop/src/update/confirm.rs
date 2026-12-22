@@ -1,6 +1,6 @@
 //! The confirmation an apply is asked through, as the "Restart server" dialog asks a restart (`src/restart.rs`): `460
-//! pt` wide, saying it updates and restarts this machine's Shaman whatever the Outlook is turned to, and how many
-//! Sessions working here it interrupts, its button Danger where any are.
+//! pt` wide, saying it updates and restarts this machine's Shaman wherever the Landing stands, and how many Sessions
+//! working here it interrupts, its button Danger where any are.
 
 use rune::{El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};

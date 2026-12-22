@@ -74,7 +74,7 @@ fn apart(landing: &Origin) -> (Application, SessionReference, WorkspaceDir) {
 fn studio_ends(application: &mut Application) {
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteFailed {
                 status: RemoteStatus::Behind,
                 message: "studio is older than this Shaman".to_owned(),
@@ -93,7 +93,7 @@ fn a_new_session_begins_where_the_landing_was_left() {
         invoke(&mut application, SemanticCommandId::SessionNew);
 
         assert!(said(&application, ROOM).contains("Half a thought"));
-        assert_eq!(*application.client_model().outlook(), landing);
+        assert_eq!(*application.client_model().landing_origin(), landing);
     }
 }
 
@@ -124,7 +124,7 @@ fn each_picker_asks_the_server_it_chooses_on() {
         else {
             panic!("the workspace picker lists the landing's workspaces");
         };
-        assert_eq!(*request.outlook(), landing);
+        assert_eq!(*request.origin(), landing);
 
         let (mut application, open_again, _workspace) = apart(&landing);
         assert_eq!(open_again.origin, open.origin);
@@ -133,14 +133,14 @@ fn each_picker_asks_the_server_it_chooses_on() {
         else {
             panic!("the model picker lists the session's models");
         };
-        assert_eq!(*request.outlook(), open.origin);
+        assert_eq!(*request.origin(), open.origin);
 
         let (mut application, _, _workspace) = apart(&landing);
         let reading = invoke(&mut application, SemanticCommandId::SessionMove);
-        let ApplicationTransition::ResolveWorkspace { outlook, .. } = reading else {
+        let ApplicationTransition::ResolveWorkspace { origin, .. } = reading else {
             panic!("moving reads where the session stands, not {reading:?}");
         };
-        assert_eq!(outlook, open.origin);
+        assert_eq!(origin, open.origin);
     }
 }
 

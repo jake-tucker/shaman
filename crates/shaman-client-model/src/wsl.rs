@@ -154,7 +154,7 @@ pub enum WslDistroAction {
     SetUp,
     ToggleOptions,
     CancelSetup,
-    SwitchOutlook,
+    BeginThere,
     Start,
     PairBack,
     Update,
@@ -169,7 +169,7 @@ impl WslDistroAction {
             Self::SetUp => "Set up",
             Self::ToggleOptions => "Options",
             Self::CancelSetup => "Cancel",
-            Self::SwitchOutlook => "Switch outlook",
+            Self::BeginThere => "Begin there",
             Self::Start => "Start",
             Self::PairBack => "Pair back",
             Self::Update => "Update",
@@ -404,7 +404,7 @@ pub struct WslConfirmationView {
 /// Actions offered on the post-setup handoff screen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WslHandoffAction {
-    SwitchOutlook,
+    BeginThere,
     CopyCommand,
     Done,
 }
@@ -423,7 +423,7 @@ pub struct WslHandoffReading {
     pub show_command: bool,
     pub path_hint: Option<String>,
     pub pair_back_warning: Option<String>,
-    pub switch_outlook_label: String,
+    pub begin_there_label: String,
     pub actions: Vec<WslHandoffAction>,
 }
 
@@ -1433,7 +1433,7 @@ fn distro_reading(distro: &WslDistroSnapshot) -> WslDistroReading {
         WslDistroState::PairedRunning => {
             let mut actions = Vec::new();
             if distro.remote_name.is_some() {
-                actions.push(WslDistroAction::SwitchOutlook);
+                actions.push(WslDistroAction::BeginThere);
             }
             actions.push(WslDistroAction::Update);
             if !distro.paired_back {
@@ -1827,7 +1827,7 @@ fn handoff_reading(handoff: &WslPostSetupHandoff) -> WslHandoffReading {
             Some(count) => format!("{count} enabled providers are ready"),
             None => "Providers are ready".to_owned(),
         };
-        let mut actions = vec![WslHandoffAction::SwitchOutlook];
+        let mut actions = vec![WslHandoffAction::BeginThere];
         if !handoff.on_login_path {
             actions.push(WslHandoffAction::CopyCommand);
         }
@@ -1835,7 +1835,7 @@ fn handoff_reading(handoff: &WslPostSetupHandoff) -> WslHandoffReading {
         (
             format!("{} is ready", handoff.remote_name),
             format!(
-                "{count_phrase} in {}. Switch outlook to {} to start working there.",
+                "{count_phrase} in {}. Begin on {} to work there.",
                 handoff.distro, handoff.remote_name
             ),
             !handoff.on_login_path,
@@ -1858,7 +1858,7 @@ fn handoff_reading(handoff: &WslPostSetupHandoff) -> WslHandoffReading {
             intro,
             true,
             vec![
-                WslHandoffAction::SwitchOutlook,
+                WslHandoffAction::BeginThere,
                 WslHandoffAction::CopyCommand,
                 WslHandoffAction::Done,
             ],
@@ -1876,7 +1876,7 @@ fn handoff_reading(handoff: &WslPostSetupHandoff) -> WslHandoffReading {
         show_command,
         path_hint,
         pair_back_warning,
-        switch_outlook_label: format!("Switch outlook to {}", handoff.remote_name),
+        begin_there_label: format!("Begin on {}", handoff.remote_name),
         actions,
     }
 }

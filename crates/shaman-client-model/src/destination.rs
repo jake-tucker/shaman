@@ -1,10 +1,9 @@
-//! Where the destination pickers conclude. The Worktree Selector, the
-//! Workspace Picker and the Directory Browser each choose somewhere on the
-//! Outlook's Server; none of them decides what choosing it does. Each is
-//! opened for a [`DestinationPurpose`] and answers the [`Destination`] the
-//! reader chose, which the purpose then acts on, so a picker opened for
-//! another purpose draws and behaves as it always does and only concludes
-//! differently.
+//! Where the destination pickers conclude. The Worktree Selector, the Workspace
+//! Picker and the Directory Browser each choose somewhere on the Landing's
+//! Server; none of them decides what choosing it does. Each is opened for a
+//! [`DestinationPurpose`] and answers the [`Destination`] the reader chose,
+//! which the purpose then acts on, so a picker opened for another purpose draws
+//! and behaves as it always does and only concludes differently.
 
 use shaman_protocol::{SessionReference, Workspace};
 

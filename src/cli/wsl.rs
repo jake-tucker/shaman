@@ -1432,7 +1432,7 @@ fn format_setup_handoff(handoff: &WslPostSetupHandoff, skipped_pair_back: bool) 
         };
         lines.push(ready);
         lines.push(format!(
-            "Switch outlook to `{}` in Shaman, or open WSL2 with:\n  {}",
+            "Choose `{}` with /connect in Shaman, or open WSL2 with:\n  {}",
             handoff.remote_name, handoff.wsl_command
         ));
     } else {
@@ -1804,7 +1804,10 @@ mod tests {
         };
         let ready_text = format_setup_handoff(&ready, false);
         assert!(ready_text.contains("Ready: 2 providers"), "{ready_text}");
-        assert!(ready_text.contains("Switch outlook"), "{ready_text}");
+        assert!(
+            ready_text.contains("with /connect in Shaman"),
+            "{ready_text}"
+        );
         assert!(!ready_text.contains("--update-path"), "{ready_text}");
 
         // linux_parent_dir edge cases

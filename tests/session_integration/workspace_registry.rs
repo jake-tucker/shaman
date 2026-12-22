@@ -67,7 +67,7 @@ pub(super) async fn connected_client(state_dir: &Path, channel: &str) -> Managed
 /// before any Session has begun there.
 pub(super) async fn landing_workspace(client: &ManagedClient, directory: &Path) -> Workspace {
     client
-        .outlook(Origin::Local)
+        .for_origin(Origin::Local)
         .resolve_workspace(ResolveWorkspaceRequest {
             checkout_id: None,
             remembered_execution_directory: None,

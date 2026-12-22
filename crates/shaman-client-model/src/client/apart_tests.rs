@@ -42,7 +42,7 @@ fn standing_on(landing: &Origin) -> ClientModel {
         ManagedEvent::Remotes(vec![paired("studio", "studio-fp")]),
     );
     if landing.remote_name().is_some() {
-        act(&mut model, ReaderAct::TurnOutlook(landing.clone()));
+        act(&mut model, ReaderAct::MoveLanding(landing.clone()));
     }
     model.stand_landing_in(ResolvedWorkspace::directory(root().to_path_buf()));
     model
@@ -98,13 +98,13 @@ fn opening_a_session_and_going_back_leaves_the_landing_as_it_was() {
         let mut session = snapshot();
         session.session.agent_selection = Some(selection("fast"));
         open_at(&mut model, elsewhere.clone(), &session);
-        assert_eq!(model.outlook(), &landing);
+        assert_eq!(model.landing_origin(), &landing);
         assert_eq!(model.open_origin(), &elsewhere);
         write(&mut model, "said to the session");
 
         open_landing(&mut model);
 
-        assert_eq!(model.outlook(), &landing);
+        assert_eq!(model.landing_origin(), &landing);
         assert_eq!(model.open_origin(), &landing);
         assert_eq!(model.landing().workspace().path, root());
         assert_eq!(model.landing().execution_directory(), Some(root()));
@@ -149,7 +149,7 @@ fn a_session_whose_server_is_no_longer_spoken_with_goes_with_its_draft_and_the_l
         assert!(applied.left);
         assert_eq!(applied.landing_sent_home, None, "{status:?}");
         assert_eq!(model.open().route(), None);
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert_eq!(model.landing().workspace().path, root());
         assert_eq!(model.drafts().text(&DraftKey::Landing), "unsent");
         assert_eq!(model.composer_line(), Some("studio cannot be spoken with"));
@@ -187,7 +187,7 @@ fn a_landing_sent_home_leaves_a_session_open_elsewhere_undisturbed() {
         assert_eq!(applied.ended, None);
         assert!(!applied.left);
         assert_eq!(model.open().reference(), Some(&open));
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert_eq!(
             model.drafts().text(&DraftKey::Session(open.clone())),
             "unsent"
@@ -240,7 +240,7 @@ fn a_server_out_of_reach_is_said_of_whichever_stands_there_and_moves_nothing() {
         ClientTransition::AdmitPrompt { .. }
     ));
     open_landing(&mut model);
-    assert_eq!(model.outlook(), &studio());
+    assert_eq!(model.landing_origin(), &studio());
     assert!(model.unreachable_remote().is_some());
 }
 
@@ -305,7 +305,7 @@ fn a_remote_renamed_carries_the_landing_and_the_session_each_where_it_stands() {
             }
         };
         let open = SessionReference::new(renamed(&elsewhere), session.session.id);
-        assert_eq!(model.outlook(), &renamed(&landing));
+        assert_eq!(model.landing_origin(), &renamed(&landing));
         assert_eq!(model.open().reference(), Some(&open));
         assert_eq!(
             applied.remotes.expect("a rename").open_renamed,
@@ -352,7 +352,7 @@ fn a_catalog_ends_only_the_session_that_lives_in_it() {
             heard(&mut model, &elsewhere).ended,
             Some(SessionReference::new(elsewhere, session.session.id))
         );
-        assert_eq!(model.outlook(), &landing);
+        assert_eq!(model.landing_origin(), &landing);
     }
 }
 

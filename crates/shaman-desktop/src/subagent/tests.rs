@@ -1238,7 +1238,7 @@ fn closing_overlay_over_open_subagent_picker_restores_picker_focus() {
 }
 
 #[test]
-fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landing() {
+fn removing_remote_landing_while_aside_focused_clears_aside_focus_on_local_landing() {
     let now = SessionTimestamp(crate::testing::NOW);
     let studio = Origin::Remote("studio".to_owned());
     let top = fixtures::session();
@@ -1254,7 +1254,7 @@ fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landi
         ])),
     );
     rt.update(|w, _| {
-        w.turn_outlook(studio.clone());
+        w.move_landing(studio.clone());
     });
     rt.frame(0.0);
     let top_item = fixtures::listed_at(&top, "Studio work", now);
@@ -1305,15 +1305,15 @@ fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landi
     );
     rt.frame(0.0);
 
-    assert_eq!(*rt.state.model.outlook(), Origin::Local);
+    assert_eq!(*rt.state.model.landing_origin(), Origin::Local);
     assert!(rt.state.model.open().route().is_none());
     assert!(
         !rt.state.aside_focused,
-        "removing the active Remote Outlook clears aside_focused on Local Landing"
+        "removing a Landing on a Remote clears aside_focused on Local Landing"
     );
     assert!(
         rt.state.composer.focused,
-        "composer gains focus on Local Landing after Remote Outlook removal"
+        "composer gains focus on this machine's landing after its remote is removed"
     );
 }
 

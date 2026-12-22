@@ -335,7 +335,7 @@ fn toggle_titles_and_unreachable_remote_availability_reflect_live_state() {
 
     // Turn toward an unreachable Remote: Origin-reaching commands become dimmed.
     let studio = Origin::Remote("studio".to_owned());
-    act(&mut model, ReaderAct::TurnOutlook(studio.clone()));
+    act(&mut model, ReaderAct::MoveLanding(studio.clone()));
     apply(
         &mut model,
         ClientEvent::Catalog {

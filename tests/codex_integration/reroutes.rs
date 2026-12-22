@@ -189,7 +189,7 @@ async fn by_model(client: &ManagedClient, model_view: UsageMetricsModelView) -> 
         end: SessionTimestamp(i64::MAX as u64),
     };
     let report = client
-        .outlook(Origin::Local)
+        .for_origin(Origin::Local)
         .usage_metrics(&UsageMetricsQuery {
             buckets: vec![all],
             breakdown: UsageMetricsBreakdown::Model,

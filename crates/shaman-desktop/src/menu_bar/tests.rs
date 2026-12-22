@@ -670,13 +670,13 @@ fn working_subagent_queued_approval_paste_and_unreachable_remote_availability_re
     assert!(!find_item(&subagent_menu, SemanticCommandId::ComposerPasteExpand).enabled);
     assert!(find_item(&subagent_menu, SemanticCommandId::CommandPaletteOpen).enabled);
 
-    // Turning the Outlook to an Unreachable Remote enables Retry remote and dims Origin-reach commands.
+    // Moving the Landing to an Unreachable Remote enables Retry remote and dims Origin-reach commands.
     let remote = fixtures::remote("studio", "fp-studio", RemoteStatus::Unavailable);
-    let remote_outlook = Origin::Remote(remote.name.clone());
+    let remote_origin = Origin::Remote(remote.name.clone());
     rt.update(move |w, _| {
         fixtures::remotes(w, vec![remote]);
-        fixtures::turned(w, remote_outlook.clone());
-        fixtures::mark_unreachable(w, remote_outlook);
+        fixtures::turned(w, remote_origin.clone());
+        fixtures::mark_unreachable(w, remote_origin);
     });
     rt.frame(0.0);
     let unreachable_menu = latest_menu(&recorded);

@@ -427,11 +427,11 @@ impl OpenSession {
     }
 
     /// Takes `event` from the open Session's stream, which lives where its
-    /// route says, or on the Server the Outlook `outlook` names where a
-    /// Session arrives with no route of its own, and says what it came to.
+    /// route says, or on the Server the Landing `landing` names where a Session
+    /// arrives with no route of its own, and says what it came to.
     pub(crate) fn take_event(
         &mut self,
-        outlook: &Origin,
+        origin: &Origin,
         event: SessionEvent,
     ) -> Result<SessionEventTaken, UpdateRefused> {
         if self.events_blocked {
@@ -454,16 +454,15 @@ impl OpenSession {
                                 || open.execution_directory != snapshot.session.execution_directory)
                     })
                     .map(|open| open.workspace.id.clone());
-                // The route says where the Session lives, which may be a
-                // Server other than the one the Outlook is turned toward: a
-                // remote Subagent opened from its parent's tree. A Session
-                // arriving with no route of its own, as a claim's does, is
-                // the Outlook's.
+                // The route says where the Session lives, which may be a Server
+                // other than the one the Landing stands on: a remote Subagent
+                // opened from its parent's tree. A Session arriving with no
+                // route of its own, as a claim's does, is the Landing's.
                 let origin = self
                     .route
                     .as_ref()
                     .filter(|route| route.session_id == snapshot.session.id)
-                    .map_or(outlook, |route| &route.origin);
+                    .map_or(origin, |route| &route.origin);
                 let reference = SessionReference::new(origin.clone(), snapshot.session.id);
                 let replaced_another = self.projection().map(SessionProjection::session_id)
                     != Some(snapshot.session.id);

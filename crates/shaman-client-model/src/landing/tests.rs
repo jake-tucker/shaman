@@ -1,5 +1,6 @@
-//! Where the Landing stands and what it reads as, with no Server and no runtime: what a resolution, a Worktree made for
-//! the Provisional Session, the claim's end and a turned Outlook do to it.
+//! Where the Landing stands and what it reads as, with no Server and no
+//! runtime: what a resolution, a Worktree made for the Provisional Session, the
+//! claim's end and the Landing's move do to it.
 
 use shaman_protocol::{
     CheckoutKind, CheckoutPreparationPlan, CheckoutRevision, PreparedCheckout, PromptDelivery,
@@ -190,17 +191,17 @@ fn following_a_session_that_moved_keeps_the_worktree_intent() {
 }
 
 #[test]
-fn each_outlook_keeps_where_its_landing_last_stood() {
+fn each_origin_keeps_where_its_landing_last_stood() {
     let mut model = model();
     model.adopt_landing(in_a_repository(root(), root(), "main"));
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     let far = PathBuf::from("/studio/work");
     model.landing_mut().turn_to(
         &studio(),
         (Workspace::directory(far.clone()), Some(far.clone())),
     );
     assert_eq!(model.landing().execution_directory(), Some(far.as_path()));
-    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
     model.landing_mut().turn_to(
         &Origin::Local,
         (Workspace::directory(PathBuf::from(".")), None),
@@ -249,7 +250,7 @@ fn the_readings_are_the_workspace_then_its_checkout_state_then_a_pending_intent(
 #[test]
 fn a_remote_leads_and_a_workspace_resolving_is_named_alone() {
     let mut model = model();
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     let chosen = Workspace::directory(PathBuf::from("/studio/chosen"));
     let readings = model.landing_readings(Some(LandingWait::Chosen(&chosen)));
     assert!(matches!(readings[0], LandingReading::Remote("studio")));

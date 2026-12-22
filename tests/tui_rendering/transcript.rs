@@ -2483,11 +2483,11 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
     for key in [KeyCode::Down, KeyCode::Enter] {
         application
             .handle_terminal_event(InputEvent::Key(KeyEvent::new(key, KeyModifiers::NONE)))
-            .expect("turn the Outlook toward the remote");
+            .expect("move the Landing to the remote");
     }
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: remote.clone(),
+            origin: remote.clone(),
             event: ManagedEvent::ModelCatalog(auto_catalog("Remote Model", "Remote Second")),
         })
         .expect("cache the remote catalog");
@@ -2506,7 +2506,7 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: remote,
+            origin: remote,
             event: ManagedEvent::ModelCatalog(auto_catalog("Remote Renamed", "Remote Second")),
         })
         .expect("refresh the remote catalog");

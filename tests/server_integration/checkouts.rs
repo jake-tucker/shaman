@@ -2,7 +2,7 @@
 use super::*;
 use crate::support::PROGRESS_DEADLINE;
 use shaman::{
-    managed_client::{OutlookClient, SessionCatalogSubscription},
+    managed_client::{OriginClient, SessionCatalogSubscription},
     protocol::{
         AgentId, AgentIdentity, AgentSelection, CheckoutRevision, CheckoutSummary, ModelId,
         ProviderId, SessionId, SessionListItem, SessionStatus, SessionSummary,
@@ -28,7 +28,7 @@ fn git(root: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-async fn create(client: &OutlookClient, path: &Path) -> SessionId {
+async fn create(client: &OriginClient, path: &Path) -> SessionId {
     client
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
@@ -53,7 +53,7 @@ async fn create(client: &OutlookClient, path: &Path) -> SessionId {
         .session
         .id
 }
-async fn summaries(client: &OutlookClient) -> Vec<SessionSummary> {
+async fn summaries(client: &OriginClient) -> Vec<SessionSummary> {
     client
         .list_sessions(None)
         .await
@@ -68,7 +68,7 @@ async fn summaries(client: &OutlookClient) -> Vec<SessionSummary> {
         .collect()
 }
 async fn observed(
-    client: &OutlookClient,
+    client: &OriginClient,
     subscription: &mut SessionCatalogSubscription,
     count: usize,
     expected: impl Fn(&CheckoutSummary) -> bool,
@@ -91,7 +91,7 @@ async fn observed(
 }
 /// Waits until every listed Session is Idle after settling its latest Turn, so two later
 /// readings of the list can differ only in what the test itself changes.
-async fn settled(client: &OutlookClient, subscription: &mut SessionCatalogSubscription) {
+async fn settled(client: &OriginClient, subscription: &mut SessionCatalogSubscription) {
     timeout(PROGRESS_DEADLINE, async {
         loop {
             if summaries(client).await.iter().all(|summary| {
@@ -170,8 +170,8 @@ async fn shared_checkout_streams_external_changes_to_two_clients_and_recovers_fa
         ManagedClient::connect(ManagedClientConfig::new(state.path(), "checkout-stream").unwrap())
             .await
             .unwrap();
-    let local = first.outlook(Origin::Local);
-    let other = second.outlook(Origin::Local);
+    let local = first.for_origin(Origin::Local);
+    let other = second.for_origin(Origin::Local);
     let mut one = local.subscribe_catalog();
     let mut two = other.subscribe_catalog();
     let identity = || AgentIdentity {
@@ -312,7 +312,7 @@ async fn shared_checkout_streams_external_changes_to_two_clients_and_recovers_fa
         ManagedClient::connect(ManagedClientConfig::new(state.path(), "checkout-stream").unwrap())
             .await
             .unwrap();
-    let local = client.outlook(Origin::Local);
+    let local = client.for_origin(Origin::Local);
     let initial = summaries(&local).await;
     assert_eq!(initial.len(), 2);
     assert!(initial.iter().all(|s| [a, b].contains(&s.session.id)
@@ -365,8 +365,8 @@ async fn remote_checkout_observation_is_owned_and_streamed_by_the_origin() {
     git(root.path(), &["init", "-b", "unborn"]);
     let remote = pair
         .connecting_client
-        .outlook(Origin::Remote("workstation".into()));
-    let owner = pair.serving_client.outlook(Origin::Local);
+        .for_origin(Origin::Remote("workstation".into()));
+    let owner = pair.serving_client.for_origin(Origin::Local);
     let mut subscription = remote.subscribe_catalog();
     let mut owned = owner.subscribe_catalog();
     create(&remote, root.path()).await;
@@ -547,8 +547,8 @@ async fn checkout_observation_is_shared_and_stops_when_catalog_interest_ends() {
     )
     .await
     .unwrap();
-    let local = first.outlook(Origin::Local);
-    let other = second.outlook(Origin::Local);
+    let local = first.for_origin(Origin::Local);
+    let other = second.for_origin(Origin::Local);
     let mut one = local.subscribe_catalog();
     let mut two = other.subscribe_catalog();
     timeout(PROGRESS_DEADLINE, one.next())
@@ -712,7 +712,7 @@ async fn discovery_persists_branch_and_detached_recovery_before_any_catalog_inte
     )
     .await
     .unwrap();
-    let local = client.outlook(Origin::Local);
+    let local = client.for_origin(Origin::Local);
     let mut subscription = local.subscribe_catalog();
     let unavailable = observed(&local, &mut subscription, 2, |reading| {
         matches!(
@@ -766,7 +766,7 @@ async fn remote_concurrent_prompts_recover_one_checkout_on_the_owning_server() {
     );
     let remote = pair
         .connecting_client
-        .outlook(Origin::Remote("workstation".into()));
+        .for_origin(Origin::Remote("workstation".into()));
     let mut catalog = remote.subscribe_catalog();
     let mut originals = Vec::new();
     let mut old_connections = Vec::new();
@@ -896,8 +896,8 @@ async fn remote_removal_routes_to_owner_counts_its_catalog_and_streams_missing()
     );
     let remote = pair
         .connecting_client
-        .outlook(Origin::Remote("workstation".into()));
-    let local = pair.connecting_client.outlook(Origin::Local);
+        .for_origin(Origin::Remote("workstation".into()));
+    let local = pair.connecting_client.for_origin(Origin::Local);
     let mut subscription = remote.subscribe_catalog();
     let id = create(&remote, &linked).await;
     let start = timeout(PROGRESS_DEADLINE, provider.next_start())

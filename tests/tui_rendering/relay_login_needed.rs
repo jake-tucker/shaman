@@ -740,8 +740,8 @@ fn everything_else_stays_live_while_a_relay_needs_a_login_or_is_unreachable() {
             .expect("the sidebar stays live");
     }
 
-    // Turning the Outlook back to this machine's own Server, work begins
-    // there as ever.
+    // Moving the Landing back to this machine's own Server, work begins there
+    // as ever.
     application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::ConnectOpen,

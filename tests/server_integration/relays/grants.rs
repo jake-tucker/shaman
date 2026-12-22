@@ -830,7 +830,7 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
     let mut catalog = servers
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     next_catalog_event(&mut catalog).await;
 
@@ -1182,7 +1182,7 @@ async fn a_client_refused_a_remotes_sessions_waits_in_silence_and_reads_on_once_
     let mut catalog = servers
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,

@@ -87,7 +87,7 @@ pub(crate) const WSL_HANDOFF_COMMAND_KEY: &str = "wsl-handoff-command";
 pub(crate) const WSL_HANDOFF_COPY_KEY: &str = "wsl-handoff-copy";
 pub(crate) const WSL_HANDOFF_PATH_HINT_KEY: &str = "wsl-handoff-path-hint";
 pub(crate) const WSL_HANDOFF_PAIR_BACK_WARNING_KEY: &str = "wsl-handoff-pair-back-warning";
-pub(crate) const WSL_HANDOFF_SWITCH_OUTLOOK_KEY: &str = "wsl-handoff-switch-outlook";
+pub(crate) const WSL_HANDOFF_BEGIN_THERE_KEY: &str = "wsl-handoff-begin-there";
 pub(crate) const WSL_HANDOFF_DONE_KEY: &str = "wsl-handoff-done";
 
 /// Element key for one distro card.
@@ -126,7 +126,7 @@ pub(crate) fn distro_action_key(name: &str, action: WslDistroAction) -> String {
         WslDistroAction::SetUp => "setup",
         WslDistroAction::ToggleOptions => "options",
         WslDistroAction::CancelSetup => "cancel",
-        WslDistroAction::SwitchOutlook => "switch-outlook",
+        WslDistroAction::BeginThere => "begin-there",
         WslDistroAction::Start => "start",
         WslDistroAction::PairBack => "pair-back",
         WslDistroAction::Update => "update",
@@ -690,7 +690,7 @@ fn distro_card(window: &Window, distro: &WslDistroReading, selected: bool, kit: 
             let distro_name = distro.name.clone();
             let variant = match action {
                 WslDistroAction::SetUp
-                | WslDistroAction::SwitchOutlook
+                | WslDistroAction::BeginThere
                 | WslDistroAction::Start
                 | WslDistroAction::SetUpAgain => ButtonVariant::Contrast,
                 WslDistroAction::Remove => ButtonVariant::Danger,
@@ -1105,7 +1105,7 @@ fn handoff_view(handoff: &WslHandoffReading, kit: &Kit) -> El {
     }
 
     let remote_name = handoff.remote_name.clone();
-    let switch_label = handoff.switch_outlook_label.clone();
+    let switch_label = handoff.begin_there_label.clone();
 
     let mut footer = row()
         .w_full()
@@ -1127,16 +1127,16 @@ fn handoff_view(handoff: &WslHandoffReading, kit: &Kit) -> El {
         );
     }
 
-    if handoff.actions.contains(&WslHandoffAction::SwitchOutlook) {
+    if handoff.actions.contains(&WslHandoffAction::BeginThere) {
         footer = footer.child(
             Button::new(switch_label)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(move |window: &mut Window, tx: &mut Tx| {
-                    window.wsl_switch_outlook(remote_name.clone(), tx);
+                    window.wsl_begin_there(remote_name.clone(), tx);
                 })
                 .build(kit)
-                .key(WSL_HANDOFF_SWITCH_OUTLOOK_KEY)
+                .key(WSL_HANDOFF_BEGIN_THERE_KEY)
                 .autofocus()
                 .press_on_return(),
         );
@@ -1373,7 +1373,7 @@ impl Window {
                     self.reply(Vec::new());
                 }
             }
-            WslDistroAction::SwitchOutlook => {
+            WslDistroAction::BeginThere => {
                 if let Some(remote_name) = self
                     .model
                     .wsl()
@@ -1381,7 +1381,7 @@ impl Window {
                     .and_then(|snap| snap.distro(distro))
                     .and_then(|entry| entry.remote_name.clone())
                 {
-                    self.wsl_switch_outlook(remote_name, tx);
+                    self.wsl_begin_there(remote_name, tx);
                 }
             }
             WslDistroAction::Start => {
@@ -1473,14 +1473,14 @@ impl Window {
         self.wsl.announced_handoff = None;
     }
 
-    /// Switches Outlook to the paired WSL2 Remote and closes the WSL modal dialog.
-    pub(crate) fn wsl_switch_outlook(&mut self, remote_name: String, tx: &mut Tx) {
+    /// Moves the Landing to the paired WSL2 Remote and closes the WSL modal dialog.
+    pub(crate) fn wsl_begin_there(&mut self, remote_name: String, tx: &mut Tx) {
         self.model.wsl_mut().dismiss_handoff();
         self.close_wsl_quietly();
         if self.settings.is_open() {
             self.close_settings(tx);
         }
-        self.turn_outlook(Origin::Remote(remote_name));
+        self.move_landing(Origin::Remote(remote_name));
         self.synced_surface = None;
         if !self.overlay_open() {
             self.focus_main_foot(tx);

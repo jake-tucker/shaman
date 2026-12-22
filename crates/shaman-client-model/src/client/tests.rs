@@ -56,7 +56,7 @@ fn model() -> ClientModel {
 fn open_on(session: &SessionSnapshot) -> ClientModel {
     let mut model = model();
     model.open_route(
-        model.in_outlook(session.session.id),
+        model.on_landing_origin(session.session.id),
         std::time::Instant::now(),
     );
     model.unblock_session_events();
@@ -212,7 +212,7 @@ fn an_update_before_any_snapshot_is_refused() {
     let session = snapshot();
     let mut model = model();
     model.open_route(
-        model.in_outlook(session.session.id),
+        model.on_landing_origin(session.session.id),
         std::time::Instant::now(),
     );
     model.unblock_session_events();
@@ -563,7 +563,7 @@ fn a_session_landing_as_the_main_views_is_held_as_a_view_at_the_posture_in_force
     settings.settings.transcript.groups = GroupPosture::Expanded;
     model.take_settings(settings);
     let session = snapshot();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     assert!(model.view(&reference).is_none());
 
     model.open_route(reference.clone(), std::time::Instant::now());
@@ -584,7 +584,7 @@ fn a_session_landing_as_the_main_views_is_held_as_a_view_at_the_posture_in_force
 fn a_turn_beginning_refolds_the_open_views_turns_and_no_other_views() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let open = model.in_outlook(session.session.id);
+    let open = model.on_landing_origin(session.session.id);
     let held = another_on(Origin::Local);
     let elsewhere = another_on(Origin::Remote("studio".to_owned()));
     let opened_turn = TurnId::new();
@@ -711,7 +711,7 @@ fn changing_default_fold_posture_refolds_every_held_view_and_drops_manual_folds(
         .apply(ClientEvent::SettingsReported(Box::new(ungrouped.clone())))
         .expect("apply ungrouped settings");
 
-    let open = model.in_outlook(session.session.id);
+    let open = model.on_landing_origin(session.session.id);
     let parked_local = another_on(Origin::Local);
     let parked_remote = another_on(Origin::Remote("studio".to_owned()));
     let all_views = [open.clone(), parked_local.clone(), parked_remote.clone()];
@@ -868,7 +868,7 @@ fn changing_transcript_groups_refolds_every_held_view_and_moves_the_plan_stamp()
     model
         .apply(ClientEvent::SettingsReported(Box::new(detailed.clone())))
         .unwrap();
-    let open = model.in_outlook(session.session.id);
+    let open = model.on_landing_origin(session.session.id);
     let parked_local = another_on(Origin::Local);
     let parked_remote = another_on(Origin::Remote("studio".to_owned()));
     let all_views = [open.clone(), parked_local.clone(), parked_remote.clone()];
@@ -1001,7 +1001,7 @@ fn unchanged_fold_settings_leave_manual_folds_and_groups_intact() {
 
     let session = snapshot();
     let mut model = open_on(&session);
-    let open = model.in_outlook(session.session.id);
+    let open = model.on_landing_origin(session.session.id);
     let parked_local = another_on(Origin::Local);
     let parked_remote = another_on(Origin::Remote("studio".to_owned()));
     let all_views = [open, parked_local, parked_remote];
@@ -1093,7 +1093,7 @@ fn settings_reported_expanding_default_fold_posture_requests_newly_displayed_fil
 fn a_snapshot_landing_again_keeps_what_the_reader_opened_in_its_view() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     let (activity, group) = (ActivityId::new(), ActivityId::new());
     let view = model.view(&reference).expect("the open Session is held");
     view.expand_activity(activity);
@@ -1115,7 +1115,7 @@ fn a_snapshot_landing_again_keeps_what_the_reader_opened_in_its_view() {
 /// The model with the Session `session` on its way open at the tests' moment.
 fn opening(session: &SessionSnapshot) -> (ClientModel, SessionReference) {
     let mut model = crate::fixtures::model();
-    let target = model.in_outlook(session.session.id);
+    let target = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
@@ -1227,7 +1227,7 @@ fn a_session_that_fails_to_open_is_left_or_whose_server_shuts_down_says_nothing_
     // Set to wait out nothing, as a test of a Client's asks.
     let mut model = crate::fixtures::model();
     model.set_opening_loading_delay(std::time::Duration::ZERO);
-    let target = model.in_outlook(session.session.id);
+    let target = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(target, crate::fixtures::moment()),
@@ -1333,13 +1333,13 @@ fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreach
     );
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
     let mut session = snapshot();
     session.session.status = SessionStatus::Active;
     session.session.working_since = Some(SessionTimestamp(5_000));
     session.turns.push(turn(TurnStatus::Active));
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
@@ -1450,7 +1450,7 @@ fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_re
     let mut model = crate::fixtures::model();
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
     let mut session = snapshot();
     let child_id = SessionId::new();
@@ -1466,7 +1466,7 @@ fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_re
         origin_fingerprint: None,
         via_origin: None,
     }];
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
@@ -1511,13 +1511,13 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_opens_on_recover
     let mut model = crate::fixtures::model();
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
     studio_recovering(&mut model);
 
     // Opening a Session we do not hold while studio is Unreachable waits instead of showing Loading.
     let session = snapshot();
-    let target = model.in_outlook(session.session.id);
+    let target = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
@@ -1580,9 +1580,9 @@ fn leaving_a_waiting_session_before_its_remote_answers_does_not_open_it_on_recov
     let mut model = crate::fixtures::model();
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
-    let target = model.in_outlook(SessionId::new());
+    let target = model.on_landing_origin(SessionId::new());
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(target, crate::fixtures::moment()),
@@ -1619,9 +1619,9 @@ fn a_waiting_session_that_the_remote_reports_missing_fails_normally_instead_of_w
     let mut model = crate::fixtures::model();
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
-    let target = model.in_outlook(SessionId::new());
+    let target = model.on_landing_origin(SessionId::new());
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
@@ -1650,10 +1650,10 @@ fn a_non_recoverable_attach_failure_while_remote_is_unreachable_fails_instead_of
     let mut model = crate::fixtures::model();
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
     studio_recovering(&mut model);
-    let target = model.in_outlook(SessionId::new());
+    let target = model.on_landing_origin(SessionId::new());
     crate::fixtures::act(
         &mut model,
         crate::entrance::ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
@@ -1678,7 +1678,7 @@ fn a_non_recoverable_attach_failure_while_remote_is_unreachable_fails_instead_of
 }
 
 #[test]
-fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_the_outlook() {
+fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_the_landing() {
     use shaman_protocol::{SessionListItem, SessionStatus, SessionSummary};
 
     let mut model = crate::fixtures::model();
@@ -1720,10 +1720,11 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
     );
     assert_eq!(model.local_working_sessions(), 2);
 
-    // Turn Outlook to a Remote with its own working Sessions: count stays at Local's 2.
+    // Move the Landing to a Remote with its own working Sessions: count stays
+    // at Local's 2.
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
     let remote_requests = model
         .sidebar_mut()
@@ -1740,7 +1741,7 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
     // Open one of the local working Sessions with a settled snapshot: the fresher snapshot wins.
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(Origin::Local),
+        crate::entrance::ReaderAct::MoveLanding(Origin::Local),
     );
     let mut settled_snapshot = snapshot();
     settled_snapshot.session.id = local_working_a_id;
@@ -1762,7 +1763,7 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
 }
 
 #[test]
-fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while_outlook_is_remote()
+fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while_landing_is_remote()
 {
     use shaman_protocol::{SessionListItem, SessionStatus, SessionSummary, SessionWorkingChanged};
 
@@ -1794,10 +1795,10 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
     );
     assert_eq!(model.local_working_sessions(), 1);
 
-    // Turn Outlook to a Remote.
+    // Move the Landing to a Remote.
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
 
     // c1: The listed local Session finishes via SessionWorkingChanged { working_since: None }.
@@ -1818,7 +1819,8 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
         "a listed local Session whose working_since cleared is no longer counted"
     );
 
-    // c4: A brand-new (unlisted) local Session starts working while Outlook is turned to a Remote.
+    // c4: A brand-new (unlisted) local Session starts working while the Landing
+    // stands on a Remote.
     let newly_created = SessionId::new();
     crate::fixtures::apply(
         &mut model,
@@ -1833,7 +1835,7 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
     assert_eq!(
         model.local_working_sessions(),
         1,
-        "a newly created local Session working while Outlook is Remote must be counted"
+        "a newly created local Session working while the landing is Remote must be counted"
     );
 
     // When that unlisted local Session finishes, the count drops back to 0.
@@ -1875,7 +1877,7 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
 }
 
 #[test]
-fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_server_is_replaced_under_remote_outlook()
+fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_server_is_replaced_under_remote_landing()
  {
     use shaman_protocol::{SessionListItem, SessionStatus, SessionSummary, SessionWorkingChanged};
 
@@ -1917,10 +1919,11 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
         }))],
     );
 
-    // Turn Outlook to a Remote and also have a brand-new unlisted local Session working.
+    // Move the Landing to a Remote and also have a brand-new unlisted local
+    // Session working.
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
     crate::fixtures::apply(
         &mut model,
@@ -1934,8 +1937,9 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
     );
     assert_eq!(model.local_working_sessions(), 2);
 
-    // Local Server is replaced (restarted or crashed) while Outlook remains Remote:
-    // neither the cached listed row nor the unlisted working Session survives a Server stop.
+    // Local Server is replaced (restarted or crashed) while Landing remains
+    // Remote: neither the cached listed row nor the unlisted working Session
+    // survives a Server stop.
     let second_instance = SessionId::new();
     crate::fixtures::apply(
         &mut model,
@@ -1949,7 +1953,7 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
     assert_eq!(
         model.local_working_sessions(),
         0,
-        "replacing the local Server under a Remote Outlook must clear both listed and unlisted local working Sessions"
+        "replacing the local Server under a Landing on a Remote must clear both listed and unlisted local working Sessions"
     );
 }
 
@@ -1963,7 +1967,7 @@ fn refused_act_inside_grace_presents_recovery_keeps_draft_and_clears_silently_on
     let mut model = crate::fixtures::model();
     crate::fixtures::act(
         &mut model,
-        crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
+        crate::entrance::ReaderAct::MoveLanding(studio_origin()),
     );
     studio_recovering(&mut model);
     assert!(
@@ -2006,7 +2010,8 @@ fn refused_act_inside_grace_presents_recovery_keeps_draft_and_clears_silently_on
         None,
         "TUI-only /connect is skipped by Desktop unreachable refusal"
     );
-    // The Usage Metrics view reads a machine of its own choosing, so the Outlook's silence refuses nothing of it.
+    // The Usage Metrics view reads a machine of its own choosing, so the
+    // Landing's silence refuses nothing of it.
     assert_eq!(
         model.refuse_command_if_unreachable(
             SemanticCommandId::MetricsShow,
@@ -2060,7 +2065,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
             moment: crate::fixtures::moment(),
         },
     );
-    crate::fixtures::act(&mut model, ReaderAct::TurnOutlook(studio_origin()));
+    crate::fixtures::act(&mut model, ReaderAct::MoveLanding(studio_origin()));
     crate::fixtures::write(&mut model, "Begin on studio");
     let submitted = crate::fixtures::submit(&mut model, PromptDelivery::Steer);
     let (first_attempt, first_request) = match submitted.transition {
@@ -2223,9 +2228,9 @@ fn hydrated_open_remote_session_requests_resubscribe_when_its_remote_answers() {
     use crate::entrance::{ClientEvent, ReaderAct};
 
     let mut model = crate::fixtures::model();
-    crate::fixtures::act(&mut model, ReaderAct::TurnOutlook(studio_origin()));
+    crate::fixtures::act(&mut model, ReaderAct::MoveLanding(studio_origin()));
     let session = snapshot();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
         &mut model,
         ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
@@ -2601,7 +2606,7 @@ fn reverse_offer_requires_a_current_way_and_a_deliberate_choice() {
     let result = offered.composer_line().unwrap();
     assert!(result.starts_with("Paired with studio"));
     assert!(result.contains("Waiting for an answer"));
-    assert_eq!(offered.outlook(), &shaman_protocol::Origin::Local);
+    assert_eq!(offered.landing_origin(), &shaman_protocol::Origin::Local);
 }
 #[test]
 fn paused_inbound_access_suppresses_an_offer_even_under_another_name() {

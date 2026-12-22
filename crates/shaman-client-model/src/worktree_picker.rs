@@ -45,7 +45,7 @@ pub enum WorktreePickerRow {
     Browse,
 }
 
-/// What a Worktree removal command asks of the Outlook's Server.
+/// What a Worktree removal command asks of the Landing's Server.
 #[derive(Clone, Debug)]
 pub enum WorktreeRemovalAsk {
     /// Inspect the linked Worktree and return its removal preview.
@@ -104,11 +104,11 @@ pub struct CheckoutRemovalReading {
 impl CheckoutRemovalReading {
     pub fn of(
         preview: &CheckoutRemovalPreview,
-        outlook: &Origin,
+        origin: &Origin,
         paths: Option<&WorkspacePaths>,
         removing: bool,
     ) -> Self {
-        let server = match outlook {
+        let server = match origin {
             Origin::Local => "Local server",
             Origin::Remote(alias) => alias.as_str(),
         };
@@ -468,7 +468,7 @@ impl WorktreePicker {
 
     /// The heading naming the current location above the list (or the question
     /// for a bare Repository in a Move).
-    pub fn current_heading(&self, outlook: &Origin, known: &CheckoutsAndPaths) -> Option<String> {
+    pub fn current_heading(&self, origin: &Origin, known: &CheckoutsAndPaths) -> Option<String> {
         let context = self.context.as_ref()?;
         let presentation = context
             .workspace
@@ -478,20 +478,20 @@ impl WorktreePicker {
         if self.asks_which() {
             Some(format!(
                 "Which worktree of {}?",
-                known.workspace_name(outlook, &context.workspace.path)
+                known.workspace_name(origin, &context.workspace.path)
             ))
         } else {
             let current = context
                 .execution_directory
                 .as_ref()
-                .map(|directory| known.worktree_location(outlook, &directory.path, presentation))
+                .map(|directory| known.worktree_location(origin, &directory.path, presentation))
                 .unwrap_or_else(|| "No working copy selected".to_owned());
             Some(format!("Current: {current}{}", self.current_status()))
         }
     }
 
     /// Every row the selector presents, in order.
-    pub fn rows(&self, outlook: &Origin, known: &CheckoutsAndPaths) -> Vec<WorktreeRowReading> {
+    pub fn rows(&self, origin: &Origin, known: &CheckoutsAndPaths) -> Vec<WorktreeRowReading> {
         let mut rows = Vec::new();
         if let Some(context) = &self.context
             && self.offers_worktrees()
@@ -523,7 +523,7 @@ impl WorktreePicker {
             for checkout in &context.checkouts {
                 let current = self.current_checkout() == Some(&checkout.association.id);
                 let location =
-                    known.worktree_location(outlook, &checkout.association.root, presentation);
+                    known.worktree_location(origin, &checkout.association.root, presentation);
                 let reading = CheckoutStateReading::of(checkout);
                 let state = reading
                     .map(|reading| CheckoutStateLabel::spell(reading, CheckoutStateForm::Choosing));
@@ -653,7 +653,7 @@ impl WorktreePicker {
         request_id: CheckoutRemovalId,
         result: Result<RemoveCheckoutResult, String>,
         landing: &mut Landing,
-        outlook: &Origin,
+        origin: &Origin,
     ) -> bool {
         if self.removal_request != Some(request_id) {
             return false;
@@ -667,8 +667,8 @@ impl WorktreePicker {
                     reason: "Worktree removed; prompt a retained session to recover it".into(),
                 };
                 landing.mark_removed(
-                    outlook,
-                    outlook,
+                    origin,
+                    origin,
                     &checkout.repository.workspace_id(),
                     &checkout.root,
                     &status,

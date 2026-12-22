@@ -208,7 +208,7 @@ fn a_change_a_newer_remote_sent_is_passed_over_and_said_once_quietly() {
     );
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::ChangeSkipped,
         })
         .expect("take the catalog's skipped change");
@@ -243,7 +243,7 @@ fn each_newer_remote_is_said_of_in_its_own_right() {
     // and its trees.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("attic".to_owned()),
+            origin: Origin::Remote("attic".to_owned()),
             event: ManagedEvent::ChangeSkipped,
         })
         .expect("take attic's skipped change");

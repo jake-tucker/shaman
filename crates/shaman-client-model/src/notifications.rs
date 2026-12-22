@@ -123,15 +123,15 @@ impl NotificationCall {
         self.target() != &self.session
     }
 
-    /// The Outlook choosing this call looks from: the top-level Session's
+    /// The Landing choosing this call looks from: the top-level Session's
     /// Origin, whose tree holds the Session it opens, wherever that lives.
-    pub const fn outlook(&self) -> &Origin {
+    pub const fn origin(&self) -> &Origin {
         &self.session.origin
     }
 
-    /// What choosing this call asks of the model, once the Outlook faces
-    /// [`Self::outlook`]: opening the Session it targets, a Subagent's
-    /// inside the top-level Session's tree.
+    /// What choosing this call asks of the model, once the Landing stands on
+    /// [`Self::origin`]: opening the Session it targets, a Subagent's inside
+    /// the top-level Session's tree.
     pub fn open_act(&self, moment: Instant) -> ReaderAct {
         if self.is_subagent() {
             ReaderAct::OpenInTree {
@@ -630,7 +630,7 @@ impl Notifications {
     }
 
     /// Called when the reader leaves the open Session (for the Landing or
-    /// another Outlook).
+    /// another Origin).
     pub(crate) fn on_leave_session(&mut self, left: &SessionReference) {
         self.own_unfocused_views.remove(left);
     }
@@ -833,7 +833,7 @@ impl Notifications {
         if request.surface() != SessionListSurface::Notifications || !self.listing.awaits(request) {
             return Vec::new();
         }
-        let origin = request.outlook().clone();
+        let origin = request.origin().clone();
         if self.origin_sync.get(&origin) == Some(&OriginSync::Reconciling) {
             self.listing.load_authoritative(request, sessions);
         } else {

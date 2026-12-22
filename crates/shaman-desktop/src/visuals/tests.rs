@@ -4956,8 +4956,8 @@ fn live_visual_inline_and_expanded_actions_copy_and_save_live_png_never_substitu
     assert_ne!(still_png, live_inline_png);
     assert_ne!(live_inline_png, live_expanded_png);
 
-    // Use a remote Outlook to confirm live capture stays strictly local to this window
-    // and never issues any server/runtime request.
+    // Use a Landing on a Remote to confirm live capture stays strictly local to this window and never issues any
+    // server/runtime request.
     let (mut opened, mut replies, _session_ref, card_key, _published, mount_id) =
         open_with_live_visual(Origin::Remote("studio".to_owned()), &still_png);
     opened

@@ -647,11 +647,11 @@ pub(crate) fn settings_snapshot_event(edit: impl FnOnce(&mut SettingsSnapshot)) 
 /// The listing the window's model holds is `sessions`, as the Server the reader is working on answered the window's ask
 /// for them, and none of any other's.
 pub(crate) fn listing(window: &mut Window, sessions: Vec<SessionListItem>) {
-    let there = window.model.outlook().clone();
+    let there = window.model.landing_origin().clone();
     let sidebar = window.model.sidebar_mut();
     sidebar.ask_for_sessions();
     for request in sidebar.take_listing_requests() {
-        let held = if *request.outlook() == there {
+        let held = if *request.origin() == there {
             sessions.clone()
         } else {
             Vec::new()
@@ -663,7 +663,7 @@ pub(crate) fn listing(window: &mut Window, sessions: Vec<SessionListItem>) {
 /// The window's model carried into the Session `session_id`, as the reader opening it does, nothing of it read yet;
 /// answers where it is carried.
 pub(crate) fn on_its_way(window: &mut Window, session_id: SessionId) -> SessionReference {
-    let reference = window.model.in_outlook(session_id);
+    let reference = window.model.on_landing_origin(session_id);
     let _ = window.model.apply(ClientEvent::Reader(
         shaman_client_model::entrance::ReaderAct::OpenSession(
             reference.clone(),
@@ -724,10 +724,10 @@ pub(crate) fn reads_branch(
     });
 }
 
-/// The window's Outlook turned toward `outlook`, as the reader turning it does.
-pub(crate) fn turned(window: &mut Window, outlook: Origin) {
+/// The window's Landing standing on `origin`, as the reader turning it does.
+pub(crate) fn turned(window: &mut Window, origin: Origin) {
     let _ = window.model.apply(ClientEvent::Reader(
-        shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook),
+        shaman_client_model::entrance::ReaderAct::MoveLanding(origin),
     ));
 }
 
@@ -843,7 +843,7 @@ pub(crate) fn listing_across(
     for request in sidebar.take_listing_requests() {
         let sessions = by_origin
             .iter()
-            .find(|(origin, _)| origin == request.outlook())
+            .find(|(origin, _)| origin == request.origin())
             .map(|(_, sessions)| sessions.clone())
             .unwrap_or_default();
         sidebar.load(&request, sessions);
@@ -921,7 +921,7 @@ pub(crate) fn landing_in_repository(window: &mut Window) {
 pub(crate) fn landing_in(window: &mut Window, root: &std::path::Path, branch: &str) {
     window
         .resolution
-        .cancel(shaman_client_model::workspaces::WorkspaceResolutionSurface::Outlook);
+        .cancel(shaman_client_model::workspaces::WorkspaceResolutionSurface::Landing);
     window
         .model
         .adopt_landing(in_a_repository(root, root, branch));

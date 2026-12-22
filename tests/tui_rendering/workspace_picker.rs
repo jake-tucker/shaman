@@ -245,14 +245,14 @@ fn a_repository_discovered_within_a_root_is_offered_and_opens_the_landing_in_it(
     };
     assert_eq!(request.path, atlas);
     assert_eq!(request.workspace_id.as_ref(), Some(&discovered.id));
-    let Some((outlook, surface, request_id, _)) = workspace_resolution(&transition) else {
+    let Some((origin, surface, request_id, _)) = workspace_resolution(&transition) else {
         unreachable!("a workspace picker choice is a resolution");
     };
     let mut resolved = ResolvedWorkspace::directory(atlas.clone());
     resolved.workspace = discovered;
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result: Ok(resolved),
@@ -913,9 +913,9 @@ fn a_left_press_on_a_row_waits_out_a_pending_agent_selection_as_enter_does() {
     }
 }
 
-/// A Workspace the picker offers is resolved on the Server the Outlook is
-/// turned toward, so once that Remote stops answering Enter on a row is
-/// refused, saying why, and a press on the row is refused exactly as Enter is.
+/// A Workspace the picker offers is resolved on the Landing's Server, so once
+/// that Remote stops answering Enter on a row is refused, saying why, and a
+/// press on the row is refused exactly as Enter is.
 #[test]
 fn a_left_press_on_a_row_is_refused_for_an_unreachable_remote_as_enter_is() {
     for frame in PICKER_FRAMES {
@@ -1416,7 +1416,7 @@ fn a_late_refusal_for_a_workspace_let_go_of_moves_nothing() {
     open_picker_with(&mut application, vec![registered(&atlas)]);
     press(&mut application, KeyCode::Down);
     let resolution = choose_unanswered(&mut application);
-    let (outlook, surface, request_id, _) =
+    let (origin, surface, request_id, _) =
         crate::tui_rendering::support::workspace_resolution(&resolution)
             .expect("choosing a workspace asks its server to resolve it");
     application
@@ -1430,7 +1430,7 @@ fn a_late_refusal_for_a_workspace_let_go_of_moves_nothing() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::WorkspaceResolved {
-                outlook,
+                origin,
                 surface,
                 request_id,
                 result: Err("the disk is full".to_owned()),
@@ -1469,10 +1469,7 @@ fn a_workspace_asked_for_elsewhere_supersedes_one_still_resolving() {
     press(&mut application, KeyCode::Down);
     let resolution = choose_unanswered(&mut application);
 
-    let ApplicationTransition::ResolveSidekickWorkspace {
-        outlook,
-        request_id,
-    } = application
+    let ApplicationTransition::ResolveSidekickWorkspace { origin, request_id } = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::SessionSidekick,
         )))
@@ -1482,7 +1479,7 @@ fn a_workspace_asked_for_elsewhere_supersedes_one_still_resolving() {
     };
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface: shaman::tui::WorkspaceResolutionSurface::Sidekick,
             request_id,
             result: Ok(shaman::protocol::ResolvedWorkspace::directory(
@@ -2298,11 +2295,11 @@ fn the_browse_row_has_no_menu_and_no_description_to_edit() {
     );
 }
 
-/// The browser reads the Outlook's Server, so once that Remote stops
-/// answering, Ctrl+O, Enter on the Browse row, and a press on it are refused
-/// as any other start is: nothing is asked, and the picker stands as the
-/// reader left it, saying why inside it — where they are looking, since it
-/// covers the Landing, which goes on saying it once the picker is put away.
+/// The browser reads the Landing's Server, so once that Remote stops answering,
+/// Ctrl+O, Enter on the Browse row, and a press on it are refused as any other
+/// start is: nothing is asked, and the picker stands as the reader left it,
+/// saying why inside it — where they are looking, since it covers the Landing,
+/// which goes on saying it once the picker is put away.
 #[test]
 fn opening_the_browser_from_the_picker_is_refused_for_an_unreachable_remote() {
     type WayIn = fn(&mut Application) -> ApplicationTransition;
@@ -2672,7 +2669,7 @@ fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
     let mut application = application_looking_at_studio();
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             event: ManagedEvent::WorkspaceListing(
                 crate::tui_rendering::support::workspace_listing(vec![registered(&workspace(&[
                     "local", "notes",
@@ -2682,7 +2679,7 @@ fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
         .expect("hear the local server's listing");
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::WorkspaceListing(
                 crate::tui_rendering::support::workspace_listing(vec![registered(&studio_work)]),
             ),
@@ -2697,7 +2694,7 @@ fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
             .expect("open the workspace picker"),
     );
 
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
     let rows = picker_rows(&application);
     assert!(
         rows.iter().any(|row| row.contains("work"))
@@ -3109,7 +3106,7 @@ fn ctrl_o(application: &mut Application) -> ApplicationTransition {
         .expect("press Ctrl+O")
 }
 
-/// The listing a Directory Browser opening asks the Outlook's Server for.
+/// The listing a Directory Browser opening asks the Landing's Server for.
 fn expect_directory_listing(
     transition: ApplicationTransition,
 ) -> (DirectoryListingId, ListDirectoryRequest) {
@@ -3143,11 +3140,11 @@ fn landing_in_subdirectory(workspace: &Path, subdirectory: &Path) -> Application
             ready_health(fixture_instance_id(), 42_424),
         )))
         .expect("connect the application");
-    let (outlook, surface, request_id, _) =
+    let (origin, surface, request_id, _) =
         workspace_resolution(&launch).expect("connecting resolves where the client launched");
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result: Ok(ResolvedWorkspace {
@@ -3405,7 +3402,7 @@ fn repository_rows_deduplicate_by_metadata_identity_and_preserve_execution_conte
     known.repository.as_mut().unwrap().location = RepositoryLocation::Main { root: main.clone() };
     let mut application = Application::new(&execution, Default::default());
     let ApplicationTransition::ResolveWorkspace {
-        outlook,
+        origin,
         surface,
         request_id,
         request,
@@ -3420,7 +3417,7 @@ fn repository_rows_deduplicate_by_metadata_identity_and_preserve_execution_conte
     assert_eq!(request.path, execution);
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result: Ok(ResolvedWorkspace {
@@ -3503,7 +3500,7 @@ fn bare_repository_landing(root: &Path) -> Application {
     };
     let mut application = Application::new(&root, Default::default());
     let ApplicationTransition::ResolveWorkspace {
-        outlook,
+        origin,
         surface,
         request_id,
         ..
@@ -3517,7 +3514,7 @@ fn bare_repository_landing(root: &Path) -> Application {
     };
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result: Ok(ResolvedWorkspace {

@@ -127,7 +127,7 @@ fn attach_with_pairings(
 }
 
 #[test]
-fn enter_from_sidebar_footer_preserves_outlook_session_and_restores_focus_without_probes() {
+fn enter_from_sidebar_footer_preserves_landing_session_and_restores_focus_without_probes() {
     let studio = make_remote(
         "Studio",
         STUDIO_FP,
@@ -141,7 +141,7 @@ fn enter_from_sidebar_footer_preserves_outlook_session_and_restores_focus_withou
         w.focus_main_foot(tx);
     });
     rt.frame(1.0 / 60.0);
-    let outlook_before = rt.state.model.outlook().clone();
+    let landing_before = rt.state.model.landing_origin().clone();
     let open_before = rt.state.model.open().route().cloned();
 
     // Enter from the sidebar footer button.
@@ -151,18 +151,18 @@ fn enter_from_sidebar_footer_preserves_outlook_session_and_restores_focus_withou
     assert!(rt.find(view::MAP_GRAPH_KEY).is_some());
     assert!(rt.find(view::MAP_INSPECTOR_KEY).is_some());
 
-    // Outlook and session are preserved; opening the map may only read the passive loopback
-    // snapshot and must never trigger probes, dials, or discovery.
-    assert_eq!(rt.state.model.outlook(), &outlook_before);
+    // Landing and session are preserved; opening the map may only read the passive loopback snapshot and must never
+    // trigger probes, dials, or discovery.
+    assert_eq!(rt.state.model.landing_origin(), &landing_before);
     assert_eq!(rt.state.model.open().route().cloned(), open_before);
     let asks = asked(&mut replies);
     assert!(!asks.is_empty());
     assert_only_passive_local_reads(&asks);
 
-    // Close the network map and verify outlook, session, and return focus are restored.
+    // Close the network map and verify landing, session, and return focus are restored.
     press(&mut rt, view::MAP_CLOSE_KEY);
     assert!(!rt.state.network_map_open());
-    assert_eq!(rt.state.model.outlook(), &outlook_before);
+    assert_eq!(rt.state.model.landing_origin(), &landing_before);
     assert_eq!(rt.state.model.open().route().cloned(), open_before);
     let close_asks = asked(&mut replies);
     assert!(
@@ -3510,8 +3510,8 @@ fn remote_topology_scenes_display_attributed_identities_directions_coverage_and_
         "discovered machine must not offer connectivity checks: {inspector_text}"
     );
     assert!(
-        !inspector_text.contains("Switch outlook"),
-        "discovered machine must not offer session/outlook access: {inspector_text}"
+        !inspector_text.contains("New sessions"),
+        "discovered machine must not offer session/landing access: {inspector_text}"
     );
 }
 

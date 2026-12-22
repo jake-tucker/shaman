@@ -365,7 +365,7 @@ fn opening_the_picker_finds_a_new_file_and_restores_its_fallen_back_pin() {
 }
 
 #[test]
-fn a_remote_outlook_keeps_reading_the_clients_config_root() {
+fn a_remote_landing_keeps_reading_the_clients_config_root() {
     let workspace = workspace_dir();
     let config_root = tempfile::tempdir().expect("create config root");
     let local_themes = config_root.path().join("themes");
@@ -420,8 +420,8 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
     press(&mut application, KeyCode::Down, KeyModifiers::NONE);
     assert!(matches!(
         press(&mut application, KeyCode::Enter, KeyModifiers::NONE),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Remote(name),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Remote(name),
             ..
         } if name == "studio"
     ));

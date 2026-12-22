@@ -564,7 +564,7 @@ impl Held {
 
     pub fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
-            outlook: self.model.outlook().clone(),
+            landing_origin: self.model.landing_origin().clone(),
             session: self.model.open().reference().cloned(),
             held_posture: self.model.held_posture().cloned(),
         }
@@ -843,9 +843,9 @@ impl Held {
         ))))
     }
 
-    /// Turns the Client toward `outlook`, following no Remote's catalog.
-    pub fn turn_outlook(&mut self, outlook: shaman::protocol::Origin) -> Vec<TestAsk> {
-        let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook))));
+    /// Turns the Client toward `origin`, following no Remote's catalog.
+    pub fn move_landing(&mut self, origin: shaman::protocol::Origin) -> Vec<TestAsk> {
+        let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin))));
         asks.push(owed::turning(Default::default()));
         asks
     }

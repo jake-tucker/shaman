@@ -1214,7 +1214,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
 }
 
 #[test]
-fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() {
+fn landing_posture_lifecycle_across_location_landing_rename_quit_and_creation() {
     use shaman_protocol::{
         ExecutionDirectory, ExecutionDirectoryStatus, PromptDelivery, PromptOrder, Remote,
         RemoteStatus, ResolvedWorkspace,
@@ -1300,8 +1300,9 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         );
     }
 
-    // 2. Turning Outlook to studio shows studio's own Landing (None, reading studio's Setting).
-    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(fixtures::studio()));
+    // 2. Moving the Landing to studio shows studio's own Landing (None, reading
+    //    studio's Setting).
+    let _ = fixtures::act(&mut model, ReaderAct::MoveLanding(fixtures::studio()));
     let _ = fixtures::act(
         &mut model,
         ReaderAct::ChooseAgentSelection(claude_sel.clone()),
@@ -1337,17 +1338,17 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
             moment: fixtures::moment(),
         },
     );
-    assert_eq!(model.outlook(), &Origin::Remote("lab".to_owned()));
+    assert_eq!(model.landing_origin(), &Origin::Remote("lab".to_owned()));
     assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
 
     // Turning back to Local restores Local's AcceptEdits!
-    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
+    let _ = fixtures::act(&mut model, ReaderAct::MoveLanding(Origin::Local));
     assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
 
     // Turning back to lab restores lab's BypassPermissions!
     let _ = fixtures::act(
         &mut model,
-        ReaderAct::TurnOutlook(Origin::Remote("lab".to_owned())),
+        ReaderAct::MoveLanding(Origin::Remote("lab".to_owned())),
     );
     assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
 
@@ -1391,7 +1392,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
 
     // Back to Local: Worktree preparation carries approval_posture into CreateSessionRequest,
     // NOT spent until SessionCreated!
-    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
+    let _ = fixtures::act(&mut model, ReaderAct::MoveLanding(Origin::Local));
     assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
     let intent = fixtures::intent();
     model.landing_mut().set_new_worktree(Some(intent.clone()));
@@ -1473,7 +1474,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     );
 
     // Meanwhile lab's own Landing override was NOT touched!
-    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(lab));
+    let _ = fixtures::act(&mut model, ReaderAct::MoveLanding(lab));
     assert_eq!(model.landing_approval_posture(), Some(bypass));
 
     // Quitting drops it: a fresh ClientModel has no Landing posture override.
@@ -1628,7 +1629,8 @@ fn adopt_catalog_while_picker_is_open_focuses_and_stages_model() {
     let _ = picker.open_landing(Some(&claude_sel), None);
     assert!(picker.focused_model().is_none());
 
-    // A pushed catalog arrives for the open Outlook: focus & staged selection populate immediately.
+    // A pushed catalog arrives for the open Landing: focus & staged selection
+    // populate immediately.
     let catalog = fresh_all_providers_catalog(
         Some(ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::Default,
@@ -1937,7 +1939,7 @@ fn an_acp_providers_mode_leads_the_options_the_picker_lists() {
 }
 
 #[test]
-fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
+fn setting_mode_browses_and_refreshes_local_without_mutating_remote_landing() {
     let remote = Origin::Remote("studio".to_owned());
     let mut picker = ModelPicker::default();
 
@@ -1981,8 +1983,8 @@ fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
 
     let req = picker.open_setting(None);
     assert_eq!(picker.purpose(), ModelPickerPurpose::Setting);
-    assert_eq!(req.outlook(), &Origin::Local);
-    assert_eq!(picker.active_outlook(), &Origin::Local);
+    assert_eq!(req.origin(), &Origin::Local);
+    assert_eq!(picker.active_origin(), &Origin::Local);
     assert_eq!(
         picker.focused_model().map(|m| &m.id),
         Some(&local_model.id),
@@ -2032,14 +2034,15 @@ fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
 
     // Retry also targets Origin::Local.
     let retry_req = picker.begin_retry();
-    assert_eq!(retry_req.outlook(), &Origin::Local);
+    assert_eq!(retry_req.origin(), &Origin::Local);
 
-    // Closing restores the picker's active_outlook to the untouched Remote Outlook.
+    // Closing restores the picker's active_origin to the untouched Remote
+    // Landing.
     picker.close();
     assert_eq!(picker.purpose(), ModelPickerPurpose::Landing);
-    assert_eq!(picker.active_outlook(), &remote);
+    assert_eq!(picker.active_origin(), &remote);
     let landing_req = picker.open_landing(None, None);
-    assert_eq!(landing_req.outlook(), &remote);
+    assert_eq!(landing_req.origin(), &remote);
     assert_eq!(picker.focused_model().map(|m| &m.id), Some(&remote_only.id));
 }
 
@@ -2228,7 +2231,7 @@ fn setting_mode_rows_mark_setting_pin_and_selection_readings_resolve_against_loc
             }],
         },
     );
-    // Turn active Outlook to a Remote whose catalog is empty.
+    // Turn Landing's Origin to a Remote whose catalog is empty.
     picker.look_at(Origin::Remote("studio".to_owned()));
 
     // Setting selection readings always read Origin::Local, ignore RoutingTier default,
@@ -2388,7 +2391,7 @@ fn an_open_session_reads_its_own_servers_catalog_and_the_landing_its_own() {
         (studio.clone(), Origin::Local),
     ] {
         let mut model = fixtures::model();
-        fixtures::act(&mut model, ReaderAct::TurnOutlook(landing.clone()));
+        fixtures::act(&mut model, ReaderAct::MoveLanding(landing.clone()));
         let named = |name: &str| {
             let mut catalog = sample_catalog();
             for provider in &mut catalog.providers {
@@ -2412,7 +2415,7 @@ fn an_open_session_reads_its_own_servers_catalog_and_the_landing_its_own() {
             let provider = ProviderId::new("claude");
             let listed = model
                 .model_picker()
-                .catalog_for(model.model_picker().active_outlook());
+                .catalog_for(model.model_picker().active_origin());
             listed
                 .iter()
                 .find(|listed| listed.provider == provider)
@@ -2428,7 +2431,7 @@ fn an_open_session_reads_its_own_servers_catalog_and_the_landing_its_own() {
         let mut session = fixtures::snapshot();
         session.session.agent_selection = Some(sonnet);
         fixtures::open_at(&mut model, elsewhere.clone(), &session);
-        assert_eq!(model.model_picker().active_outlook(), &elsewhere);
+        assert_eq!(model.model_picker().active_origin(), &elsewhere);
         assert_eq!(read(&model).as_deref(), Some("Session's Sonnet"));
         assert!(
             model

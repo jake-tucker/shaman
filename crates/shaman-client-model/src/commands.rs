@@ -126,9 +126,8 @@ pub enum SemanticCommandId {
     SessionList,
     SessionDelete,
     SessionNew,
-    /// Opens the Landing in the Sidekick Workspace of the Server the Outlook
-    /// is turned toward, asking that Server for it — and so having it made
-    /// there — first.
+    /// Opens the Landing in the Sidekick Workspace of the Landing's Server,
+    /// asking that Server for it — and so having it made there — first.
     SessionSidekick,
     /// Opens the Session of the Sidekick that sent a Message, or gave a
     /// Questionnaire its Answer, on the user's behalf, from what names it.
@@ -428,7 +427,7 @@ pub enum SemanticCommandId {
     ConnectFocusNext,
     ConnectPrevious,
     ConnectNext,
-    OutlookSelect,
+    LandingMove,
     ConnectMoveAddressUp,
     ConnectMoveAddressDown,
     ConnectRestoreOrder,
@@ -674,8 +673,7 @@ pub enum SemanticCommandId {
     /// Gives a shown Sidebar the keys without ever hiding it, which a press on
     /// its search box asks for.
     SidebarFocus,
-    /// Opens the Sidebar or its peek and puts the keys in its scope selector,
-    /// where the Outlook is turned too.
+    /// Opens the Sidebar or its peek and puts the keys in its scope selector.
     SidebarScopeChoose,
     SidebarMenuPrevious,
     SidebarMenuNext,
@@ -838,7 +836,7 @@ pub enum SemanticCommandId {
     /// its rows by key.
     TranscriptFocus,
     WorkspaceList,
-    /// Opens the Directory Browser over the Outlook's Server's directories,
+    /// Opens the Directory Browser over the Landing's Server's directories,
     /// rooted at the Landing's Execution Directory.
     WorkspaceBrowse,
     DirectoryBrowserPrevious,
@@ -1205,7 +1203,7 @@ impl SemanticCommandId {
             Self::ConnectFocusNext => "connect.focus.next",
             Self::ConnectPrevious => "connect.previous",
             Self::ConnectNext => "connect.next",
-            Self::OutlookSelect => "outlook.select",
+            Self::LandingMove => "landing.move",
             Self::ConnectRestoreOrder => "connect.address.restore",
             Self::ConnectMoveAddressUp => "connect.address.move-up",
             Self::ConnectMoveAddressDown => "connect.address.move-down",
@@ -1732,7 +1730,7 @@ impl SemanticCommandDescriptor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticReach {
     /// Moves only what the Client already holds: reading, scrolling, opening
-    /// and closing surfaces, choosing a Theme, turning the Outlook, leaving.
+    /// and closing surfaces, choosing a Theme, moving the Landing, leaving.
     /// Nothing has to answer for it.
     Client,
     /// Goes to a Server — a Prompt, an Intervention answered, a Session

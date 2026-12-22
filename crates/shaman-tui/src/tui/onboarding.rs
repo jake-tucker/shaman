@@ -157,9 +157,8 @@ pub(super) enum Advance {
 
 /// What the flow reads of the Client's own Server, of which it keeps no copy:
 /// the Settings in force there, the Model Catalog last heard from it, and the
-/// inventory of the Providers it hosts, as last told.
-/// Onboarding is that Server's whichever Outlook is turned, so the catalog is
-/// the Local Outlook's.
+/// inventory of the Providers it hosts, as last told. Onboarding is that
+/// Server's wherever the Landing stands, so the catalog is this machine's.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OwnServer<'a> {
     settings: &'a EffectiveSettings,
@@ -401,8 +400,8 @@ impl Saving {
 /// the window however few there are. A screen with no room left for the row
 /// under the cursor is one Space and Enter act on nothing from.
 ///
-/// `r` asks the Client's own Server to re-read every Provider, whichever
-/// Outlook is on screen, as a request of the flow's own.
+/// `r` asks the Client's own Server to re-read every Provider, wherever the
+/// Landing stands, as a request of the flow's own.
 ///
 /// A toggle not yet settled holds Next, so the step is never passed on the
 /// strength of a Provider about to be turned off: its row says the Provider

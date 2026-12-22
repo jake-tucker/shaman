@@ -1391,9 +1391,9 @@ pub struct ExecutionDirectory {
     pub path: PathBuf,
 }
 
-/// A path a Client asks its Outlook Server to interpret as a Workspace. A
-/// relative path is read from `base`, or from the Server process's current
-/// directory when no base is supplied.
+/// A path a Client asks its Server to interpret as a Workspace. A relative path
+/// is read from `base`, or from the Server process's current directory when no
+/// base is supplied.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResolveWorkspaceRequest {
@@ -1419,10 +1419,10 @@ pub struct RecentWorkspaceRequest {
     pub fallback: PathBuf,
 }
 
-/// A directory a Client asks its Outlook Server to list for the Directory
-/// Browser. A relative path is read from `base`, or from the Server process's
-/// current directory when no base is supplied, and one beginning with `~` from
-/// the Server's home; on Windows the empty path is the [`DRIVE_LIST`].
+/// A directory a Client asks its Server to list for the Directory Browser. A
+/// relative path is read from `base`, or from the Server process's current
+/// directory when no base is supplied, and one beginning with `~` from the
+/// Server's home; on Windows the empty path is the [`DRIVE_LIST`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListDirectoryRequest {
@@ -4128,7 +4128,7 @@ impl Origin {
 
 /// A Client-side reference to one Session together with the Server that owns
 /// it. Session IDs are only unique within an origin Server, so callers must
-/// retain both even while the current UI presents one Outlook at a time.
+/// retain both even while the current UI presents one Origin at a time.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SessionReference {
     pub origin: Origin,

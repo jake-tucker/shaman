@@ -837,7 +837,7 @@ fn chord_for_unavailable_listed_command_is_refused_with_exact_palette_sentence_o
         let (mut rt, _) = attached_window(platform);
         let studio = Origin::Remote("studio".to_owned());
         rt.update(move |w, _| {
-            let _ = w.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(studio.clone())));
+            let _ = w.apply(ClientEvent::Reader(ReaderAct::MoveLanding(studio.clone())));
             let _ = w.apply(ClientEvent::Catalog {
                 origin: studio,
                 event: Box::new(ManagedEvent::Recovering(RecoveryStatus {
@@ -884,7 +884,7 @@ fn look_into_returns_to_composer_on_escape_and_current_machine() {
         if cancel {
             send_key(&mut rt, RuneKey::Escape, BARE);
         } else {
-            press(&mut rt, &crate::sessions::head::outlook_key(&Origin::Local));
+            press(&mut rt, &crate::sessions::head::machine_key(&Origin::Local));
         }
         settled(&mut rt);
         assert!(!rt.state.sidebar.choosing_scope);

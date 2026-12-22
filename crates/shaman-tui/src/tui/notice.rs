@@ -524,7 +524,7 @@ pub(super) enum AttachmentDemotion {
     /// The Server the draft goes to no longer stores them: a Prompt recalled
     /// from history bound them, and they were reclaimed since.
     NoLongerStored,
-    /// They were pasted to the Server the Outlook has since turned away from.
+    /// They were pasted to the Server the Landing has moved away from.
     LeftBehind,
 }
 

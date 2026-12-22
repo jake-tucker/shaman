@@ -108,7 +108,7 @@ pub(crate) struct Window {
     pub(crate) composer_pills: crate::composer::ComposerPills,
     /// Pending Attachment uploads, recalled Attachment storage checks, and main-view drop veil state.
     pub(crate) composer_attachments: crate::composer::ComposerAttachments,
-    /// Loaded Skill Catalog for the active Outlook and `(provider, execution_directory)` request.
+    /// Loaded Skill Catalog for the Landing's Origin and `(provider, execution_directory)` request.
     pub(crate) skill_catalog: crate::composer::SkillCatalogState,
     /// Top Y coordinate of `composer-box` in window points from its latest layout pass, used to clamp the completion
     /// list's height in short windows.
@@ -1609,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn two_windows_in_one_process_each_hold_their_own_outlook_scope_open_session_and_widths() {
+    fn two_windows_in_one_process_each_hold_their_own_landing_scope_open_session_and_widths() {
         let mut one = drawn(Platform::current(), Form::Light);
         let other = drawn(Platform::current(), Form::Light);
         let dragged = SIDEBAR.opens_at + 40.0;
@@ -1632,11 +1632,14 @@ mod tests {
         assert_eq!(other.panes.sidebar.width(), SIDEBAR.opens_at);
         assert!(other.panes.aside.is_open());
         assert_eq!(other.model.sidebar().scope(), &ListingScope::AllWorkspaces);
-        assert_eq!(other.model.outlook(), &shaman_protocol::Origin::Local);
+        assert_eq!(
+            other.model.landing_origin(),
+            &shaman_protocol::Origin::Local
+        );
         assert!(other.model.open().route().is_some());
         assert_eq!(one.panes.sidebar.width(), dragged);
         assert!(!one.panes.aside.is_open());
-        assert_ne!(one.model.outlook(), other.model.outlook());
+        assert_ne!(one.model.landing_origin(), other.model.landing_origin());
     }
 
     #[test]

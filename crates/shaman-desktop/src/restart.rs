@@ -1,12 +1,10 @@
 //! The "Restart server" confirmation dialog and its transition into the
 //! "Restarting Shaman…" overlay (spec E13; `CONTEXT.md`: **Restart**).
 //!
-//! Reached from the shell-environment notice strip's "Restart server" action
-//! and from `SemanticCommandId::ServerRestart` among the listed commands.
-//! Counts the Sessions on this machine's own Server with a working Turn that
-//! will be interrupted, states that it restarts this machine's own Server
-//! whatever the Outlook is turned to, keeps its button busy while the shell's
-//! environment is read, and hands off to the reconnect overlay reading
+//! Reached from the shell-environment notice strip's "Restart server" action and from
+//! `SemanticCommandId::ServerRestart` among the listed commands. Counts the Sessions on this machine's own Server with
+//! a working Turn that will be interrupted, states that it restarts this machine's own Server wherever the Landing
+//! stands, keeps its button busy while the shell's environment is read, and hands off to the reconnect overlay reading
 //! "Restarting Shaman…" with no grace once the replacement begins.
 
 use rune::{El, Key, KeyEvent, Mods, Tx, col, el, rich, row, text};
@@ -72,10 +70,9 @@ pub(crate) struct RestartDialog {
     pub(crate) error: Option<StartFailure>,
 }
 
-/// Plain sentence stating that Restart replaces this machine's own server
-/// whatever the Outlook is turned to.
-pub(crate) fn scope_sentence(outlook: &Origin) -> String {
-    match outlook {
+/// Plain sentence stating that Restart replaces this machine's own server wherever the Landing stands.
+pub(crate) fn scope_sentence(origin: &Origin) -> String {
+    match origin {
         Origin::Local => {
             "This restarts Shaman's server on this machine. Every session is kept.".to_owned()
         }
@@ -530,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn dialog_counts_local_working_sessions_and_names_this_machine_even_on_a_remote_outlook() {
+    fn dialog_counts_local_working_sessions_and_names_this_machine_even_on_a_remote_landing() {
         let Opened { mut rt, .. } = Opening::new().open();
         let _replies = running(&mut rt);
 
@@ -576,8 +573,8 @@ mod tests {
             "1 session has a working turn and will be interrupted."
         );
 
-        // Turn Outlook to a Remote with working Remote sessions: dialog still counts Local's 1 and
-        // says it restarts this machine's own server.
+        // Move the Landing to a Remote with working Remote sessions: dialog still counts Local's 1 and says it restarts
+        // this machine's own server.
         let r1 = fixtures::session();
         rt.update({
             let r1 = r1.clone();
@@ -587,7 +584,7 @@ mod tests {
                     window,
                     vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
                 );
-                window.turn_outlook(Origin::Remote("studio".to_owned()));
+                window.move_landing(Origin::Remote("studio".to_owned()));
                 let remote_reqs = window.model.sidebar_mut().take_listing_requests();
                 if let Some(req) = remote_reqs.first() {
                     window.model.sidebar_mut().load(
@@ -617,7 +614,7 @@ mod tests {
             let s1 = s1.clone();
             let s2 = s2.clone();
             move |window, _| {
-                window.turn_outlook(Origin::Local);
+                window.move_landing(Origin::Local);
                 fixtures::listing(
                     window,
                     vec![

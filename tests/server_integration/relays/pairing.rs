@@ -642,7 +642,7 @@ async fn a_remote_out_of_reach_for_want_of_a_login_reads_unreachable_saying_a_lo
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -791,7 +791,7 @@ async fn a_remote_whose_server_logs_in_under_another_account_reads_unreachable_s
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     let recovering = timeout(PROGRESS_DEADLINE, async {
         loop {
@@ -1051,7 +1051,7 @@ async fn a_remote_its_relay_joins_nothing_more_for_reads_unreachable_naming_the_
     // And a Client keeping the Remote in view recovers from it saying why.
     let mut catalog = laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     let Some(ManagedEvent::Recovering(recovering)) = next_catalog_event(&mut catalog).await else {
         panic!("the Remote's catalog recovers");
@@ -1435,7 +1435,7 @@ async fn removing_the_peer_ends_the_pairing_and_closes_what_the_relay_carried() 
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -1494,7 +1494,7 @@ async fn a_join_is_asked_only_while_a_client_holds_interest_in_the_remote() {
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -1521,7 +1521,7 @@ async fn a_remote_reached_only_through_a_relay_that_stops_answering_answers_agai
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -1618,7 +1618,7 @@ async fn a_lapsed_account_cuts_a_live_stream_through_its_relay_and_one_fresh_log
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -1938,7 +1938,7 @@ async fn a_stream_through_a_relay_that_falls_silent_ends_and_the_remote_answers_
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -2264,7 +2264,7 @@ async fn no_join_is_asked_for_interest_let_go_while_the_relay_takes_the_proof() 
     let catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     timeout(PROGRESS_DEADLINE, interception.holding_proof.notified())
         .await
@@ -2658,7 +2658,7 @@ async fn everything_open_to_a_remote_through_a_relay_shares_one_joined_connectio
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     let (reconciled, burst) = tokio::join!(
         next_catalog_event(&mut catalog),
@@ -2712,7 +2712,7 @@ async fn the_joined_connection_ends_with_the_last_interest_in_the_remote() {
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -2759,7 +2759,7 @@ async fn a_joined_connection_that_drops_fails_all_it_carried_and_the_remote_answ
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -2833,7 +2833,7 @@ async fn attachments_left_unread_hold_up_no_session_stream_through_the_relay() {
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -2914,7 +2914,7 @@ async fn a_relay_carries_nothing_of_a_remote_in_view_but_the_pinned_tls() {
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -3047,7 +3047,7 @@ async fn a_remote_silent_behind_a_relay_that_answers_reads_unreachable_and_answe
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     until_reconciled(&mut catalog).await;
 
@@ -3137,7 +3137,7 @@ async fn a_relay_carrying_only_empty_frames_and_taking_in_nothing_is_found_silen
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     until_reconciled(&mut catalog).await;
 
@@ -3570,7 +3570,7 @@ async fn a_remote_reached_through_a_relay_alone_refuses_its_peers_server_adminis
     // join.
     let mut catalog = laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,

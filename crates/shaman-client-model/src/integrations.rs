@@ -153,7 +153,7 @@ impl TokenText {
     }
 }
 
-/// What the model asks of this machine's Server's Forge, or of an Outlook's.
+/// What the model asks of this machine's Server's Forge, or of an Origin's.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForgeAsk {
     /// `GET /v1/forge/hosts`: every host and how `gh` stands.

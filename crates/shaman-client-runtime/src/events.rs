@@ -201,7 +201,7 @@ pub enum RuntimeEvent {
         error: String,
     },
     WorkspaceResolved {
-        outlook: Origin,
+        origin: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,

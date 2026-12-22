@@ -312,7 +312,7 @@ fn a_listing_asked_for_earlier_lands_nowhere() {
 }
 
 #[test]
-fn relay_lists_the_clients_own_server_whichever_way_the_outlook_is_turned() {
+fn relay_lists_the_clients_own_server_whichever_way_the_landing_stands() {
     let mut application = application_looking_at_studio();
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     grace_elapses(&mut application, Origin::Remote("studio".to_owned()));

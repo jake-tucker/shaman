@@ -1,8 +1,8 @@
-//! What moved into the model besides the walk through it, each held through
-//! the entrance: Server events answered with errors, the Server's word on a
-//! Move, an Origin's loss and its end, the lines a landing says beneath the
-//! composer, what leaving a Session or turning the Outlook lets go of, the
-//! composer's mode lapsing on a Server's event, and the Transcript's Folds.
+//! What moved into the model besides the walk through it, each held through the
+//! entrance: Server events answered with errors, the Server's word on a Move,
+//! an Origin's loss and its end, the lines a landing says beneath the composer,
+//! what leaving a Session or moving the Landing lets go of, the composer's mode
+//! lapsing on a Server's event, and the Transcript's Folds.
 
 use std::time::{Duration, Instant};
 
@@ -138,7 +138,7 @@ fn a_creation_refusal_not_awaited_leaves_a_standing_claim_and_its_drawing_alone(
 fn a_move_asked_from_a_picker_is_followed_until_its_server_answers() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
 
     let asked = act(
         &mut model,
@@ -252,7 +252,7 @@ fn a_move_that_settled_takes_back_what_was_said_of_it_waiting() {
 #[test]
 fn a_remote_lost_past_its_grace_is_drawn_and_one_gone_is_not() {
     let mut model = model();
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
 
     catalog(
         &mut model,
@@ -274,7 +274,7 @@ fn a_remote_lost_past_its_grace_is_drawn_and_one_gone_is_not() {
 #[test]
 fn a_remote_that_failed_for_good_says_why() {
     let mut model = model();
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     catalog(
         &mut model,
         &studio(),
@@ -298,7 +298,7 @@ fn a_remote_that_failed_for_good_says_why() {
 #[test]
 fn a_remote_the_server_no_longer_holds_waits_on_nothing_as_unreachable() {
     let mut model = model();
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     catalog(
         &mut model,
         &studio(),
@@ -320,9 +320,9 @@ fn a_remote_the_server_no_longer_holds_waits_on_nothing_as_unreachable() {
 }
 
 #[test]
-fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_turned_to() {
+fn the_servers_listing_of_its_remotes_says_what_it_changed_wherever_the_landing_stands() {
     let mut model = model();
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     let studio_remote = shaman_protocol::Remote {
         edit_revision: Default::default(),
         name: "studio".to_owned(),
@@ -355,9 +355,9 @@ fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_
     );
     assert!(model.remotes().listed().is_empty());
     assert_eq!(
-        model.outlook(),
+        model.landing_origin(),
         &Origin::Local,
-        "removing the Outlook's Remote returns the model to Local"
+        "removing the Landing's Remote returns the model to Local"
     );
     assert_eq!(
         model.composer_line(),
@@ -368,7 +368,7 @@ fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_
 #[test]
 fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
     let mut model = model();
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     let studio_remote = shaman_protocol::Remote {
         edit_revision: Default::default(),
         name: "studio".to_owned(),
@@ -448,7 +448,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
             hydrated: true,
         })
     );
-    assert_eq!(model.outlook(), &desk);
+    assert_eq!(model.landing_origin(), &desk);
     assert_eq!(model.open().route(), Some(&desk_ref));
     assert_eq!(model.open().reference(), Some(&desk_ref));
     assert_eq!(
@@ -609,11 +609,11 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         .replace(0..0, "draft on fp-2");
     let fp1_path = std::env::temp_dir().join("fp1");
     let fp2_path = std::env::temp_dir().join("fp2");
-    act(&mut model, ReaderAct::TurnOutlook(a.clone()));
+    act(&mut model, ReaderAct::MoveLanding(a.clone()));
     model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
         fp1_path.clone(),
     ));
-    act(&mut model, ReaderAct::TurnOutlook(b.clone()));
+    act(&mut model, ReaderAct::MoveLanding(b.clone()));
     model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(fp2_path));
 
     // Coalesced chain: fp-1 moves `a -> c` while fp-2 moves `b -> a` in one push.
@@ -623,7 +623,11 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         moment(),
     );
     assert_eq!(chain.remotes.expect("changed Remotes").open_renamed, None);
-    assert_eq!(model.outlook(), &a, "Outlook followed fp-2 from `b` to `a`");
+    assert_eq!(
+        model.landing_origin(),
+        &a,
+        "Landing followed fp-2 from `b` to `a`"
+    );
     assert_eq!(
         model
             .drafts()
@@ -645,7 +649,7 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         "fp-2's draft moved `b -> a` without clobbering `a -> c`"
     );
     // Turning to `c` restores fp-1's Landing workspace from `ClientModel::landing`.
-    act(&mut model, ReaderAct::TurnOutlook(c.clone()));
+    act(&mut model, ReaderAct::MoveLanding(c.clone()));
     assert_eq!(model.landing().workspace().path, fp1_path);
 
     // Coalesced swap: fp-1 (`c`) and fp-2 (`a`) swap names in one push!
@@ -655,7 +659,11 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         moment(),
     );
     assert_eq!(swap.remotes.expect("changed Remotes").open_renamed, None);
-    assert_eq!(model.outlook(), &a, "Outlook stayed on fp-1 under `a`");
+    assert_eq!(
+        model.landing_origin(),
+        &a,
+        "Landing stayed on fp-1 under `a`"
+    );
     assert_eq!(
         model
             .drafts()
@@ -700,9 +708,10 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
     let session_studio = SessionId::new();
     let session_laptop = SessionId::new();
 
-    // Case 1: Outlook is on `laptop` (fp-2) with an open Session & draft while
+    // Case 1: Landing is on `laptop` (fp-2) with an open Session & draft while
     // `studio` (fp-1) is removed and `laptop` (fp-2) is renamed to `studio` in
-    // one coalesced push. `laptop` MUST survive under `studio` with nothing wiped.
+    // one coalesced push. `laptop` MUST survive under `studio` with nothing
+    // wiped.
     {
         let mut model = model();
         lifecycle_at(
@@ -710,7 +719,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             ManagedEvent::Remotes(vec![remote("studio", "fp-1"), remote("laptop", "fp-2")]),
             moment(),
         );
-        act(&mut model, ReaderAct::TurnOutlook(studio_origin.clone()));
+        act(&mut model, ReaderAct::MoveLanding(studio_origin.clone()));
         model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
             fp1_path.clone(),
         ));
@@ -722,7 +731,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             )))
             .replace(0..0, "dead fp-1 draft");
 
-        act(&mut model, ReaderAct::TurnOutlook(laptop_origin.clone()));
+        act(&mut model, ReaderAct::MoveLanding(laptop_origin.clone()));
         model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
             fp2_path.clone(),
         ));
@@ -767,7 +776,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
                 hydrated: true,
             })
         );
-        assert_eq!(model.outlook(), &studio_origin);
+        assert_eq!(model.landing_origin(), &studio_origin);
         assert_eq!(
             model.open().reference(),
             Some(&SessionReference::new(
@@ -798,9 +807,10 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
         assert_eq!(model.landing().workspace().path, fp2_path);
     }
 
-    // Case 2: Outlook is on `studio` (fp-1) while `studio` (fp-1) is removed
-    // and `laptop` (fp-2) is renamed to `studio` in one coalesced push.
-    // Outlook MUST return to Local with removal words, while fp-2 survives under `studio`.
+    // Case 2: Landing is on `studio` (fp-1) while `studio` (fp-1) is removed
+    // and `laptop` (fp-2) is renamed to `studio` in one coalesced push. Landing
+    // MUST return to Local with removal words, while fp-2 survives under
+    // `studio`.
     {
         let mut model = model();
         lifecycle_at(
@@ -808,7 +818,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             ManagedEvent::Remotes(vec![remote("studio", "fp-1"), remote("laptop", "fp-2")]),
             moment(),
         );
-        act(&mut model, ReaderAct::TurnOutlook(laptop_origin.clone()));
+        act(&mut model, ReaderAct::MoveLanding(laptop_origin.clone()));
         model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
             fp2_path.clone(),
         ));
@@ -820,7 +830,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             )))
             .replace(0..0, "live fp-2 draft");
 
-        act(&mut model, ReaderAct::TurnOutlook(studio_origin.clone()));
+        act(&mut model, ReaderAct::MoveLanding(studio_origin.clone()));
         let studio_ref = SessionReference::new(studio_origin.clone(), session_studio);
         let mut studio_snap = snapshot();
         studio_snap.session.id = session_studio;
@@ -854,7 +864,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             })
         );
         assert!(changed.open_renamed.is_none());
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert!(model.open().reference().is_none());
         assert_eq!(
             model.composer_line(),
@@ -875,7 +885,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             "live fp-2 draft",
             "fp-2's Session draft survived under its new name `studio`"
         );
-        act(&mut model, ReaderAct::TurnOutlook(studio_origin.clone()));
+        act(&mut model, ReaderAct::MoveLanding(studio_origin.clone()));
         assert_eq!(
             model.landing().workspace().path,
             fp2_path,
@@ -887,7 +897,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
 #[test]
 fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
     let mut model = model();
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     act(
         &mut model,
         ReaderAct::ChooseAgentSelection(selection("codex")),
@@ -896,7 +906,7 @@ fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
         &mut model,
         ClientEvent::LandingAgentSelectionConfirmed(selection("codex")),
     );
-    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
 
     catalog(
         &mut model,
@@ -906,7 +916,7 @@ fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
             message: "studio ended the pairing".to_owned(),
         },
     );
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
 
     assert_eq!(model.landing_agent_selection(), None);
 }
@@ -914,7 +924,7 @@ fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
 #[test]
 fn an_attach_that_failed_keeps_the_route_and_says_why() {
     let mut model = model();
-    let target = model.in_outlook(SessionId::new());
+    let target = model.on_landing_origin(SessionId::new());
     act(
         &mut model,
         ReaderAct::OpenSession(target.clone(), crate::fixtures::moment()),
@@ -937,14 +947,14 @@ fn an_attach_that_failed_keeps_the_route_and_says_why() {
 }
 
 #[test]
-fn turning_the_outlook_leaves_the_landings_attachments_behind_as_plain_labels() {
+fn moving_the_landing_leaves_the_landings_attachments_behind_as_plain_labels() {
     let mut model = model();
     let draft = model.drafts_mut().draft_mut(DraftKey::Landing);
     draft
         .insert_attachment(0..0, shaman_protocol::AttachmentId::new("picture"))
         .expect("an empty span");
 
-    let turned = act(&mut model, ReaderAct::TurnOutlook(studio()));
+    let turned = act(&mut model, ReaderAct::MoveLanding(studio()));
 
     assert_eq!(turned.left_behind.in_draft.len(), 1);
     assert!(turned.left_behind.elsewhere.is_empty());
@@ -1005,7 +1015,7 @@ fn a_replaced_server_lets_go_of_the_selection_asked_and_its_reading_settles_the_
  {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::own_server_answers(&mut model, SessionId::new());
     write(&mut model, "A steer");
     let ClientTransition::AdmitPrompt { request: steer, .. } =
@@ -1074,7 +1084,7 @@ fn a_replaced_server_lets_go_of_the_selection_asked_and_its_reading_settles_the_
 fn a_deleted_session_lets_go_of_every_steer_and_refusal_asked_of_it() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "A steer");
     let ClientTransition::AdmitPrompt { request: steer, .. } =
         submit(&mut model, PromptDelivery::Steer).transition
@@ -1116,11 +1126,11 @@ fn a_deleted_session_lets_go_of_every_steer_and_refusal_asked_of_it() {
     assert!(!model.drafts().holds(&DraftKey::Session(reference)));
 }
 
-/// Turning the Outlook away and back leaves the Session as going to the
-/// Landing does, and keeps the steers followed there, as that does, to settle
-/// when the Session is next read.
+/// Moving the Landing away and back leaves the Session as going to the Landing
+/// does, and keeps the steers followed there, as that does, to settle when the
+/// Session is next read.
 #[test]
-fn turning_the_outlook_keeps_the_steers_followed_on_the_server_turned_from() {
+fn moving_the_landing_keeps_the_steers_followed_on_the_server_turned_from() {
     let session = snapshot();
     let mut model = open_on(&session);
     write(&mut model, "A steer");
@@ -1139,8 +1149,8 @@ fn turning_the_outlook_keeps_the_steers_followed_on_the_server_turned_from() {
         ),
     );
 
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
-    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
 
     assert_eq!(
         model
@@ -1181,7 +1191,7 @@ fn a_binary_fold_opens_where_it_holds_content_back_and_folds_at_its_open_header(
     let id = ActivityId::new();
     let (session, _) = finished_command(id);
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     let press = |model: &mut ClientModel, folded, on_header, hides_content| {
         act(
             model,
@@ -1219,7 +1229,7 @@ fn a_binary_fold_opens_where_it_holds_content_back_and_folds_at_its_open_header(
 fn a_group_pressed_opens_where_it_holds_members_back_and_collapses_at_its_open_header() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     let group = ActivityId::new();
     let press = |model: &mut ClientModel, on_header, hides_content| {
         act(
@@ -1253,7 +1263,7 @@ fn a_turn_toggled_and_the_fold_and_turn_postures_flipped_move_the_open_view() {
     let id = ActivityId::new();
     let (session, turn_id) = finished_command(id);
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     act(&mut model, ReaderAct::BeginLeader);
 
     command(
@@ -1380,7 +1390,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
 
         // Turn to studio, open a Session, type a draft (and walk history so stale
         // history_position is also cleared on recovery).
-        act(&mut model, ReaderAct::TurnOutlook(studio()));
+        act(&mut model, ReaderAct::MoveLanding(studio()));
         let snap = snapshot();
         let reference = SessionReference::new(studio(), snap.session.id);
         act(
@@ -1417,7 +1427,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
         );
         assert_eq!(applied.ended, Some(reference));
         assert!(applied.left);
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert!(model.open().route().is_none());
         assert_eq!(
             model.notices().showing().map(|n| n.text.as_str()),
@@ -1477,7 +1487,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
 }
 
 #[test]
-fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_update() {
+fn remote_failed_while_landing_is_elsewhere_drops_rows_silently_and_heals_on_update() {
     use shaman_protocol::{Remote, RemoteStatus};
 
     let mut model = model();
@@ -1515,8 +1525,8 @@ fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_upd
         },
     );
 
-    // studio becomes Behind while Outlook is Local: nothing is said, Local stays open,
-    // and studio stops background polling until it heals.
+    // studio becomes Behind while the Landing is Local: nothing is said, Local
+    // stays open, and studio stops background polling until it heals.
     let applied = catalog(
         &mut model,
         &studio(),
@@ -1528,7 +1538,7 @@ fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_upd
     assert!(applied.landing_sent_home.is_none());
     assert!(model.notices().showing().is_none());
     assert_eq!(model.open().reference(), Some(&local_ref));
-    assert_eq!(model.outlook(), &Origin::Local);
+    assert_eq!(model.landing_origin(), &Origin::Local);
     assert!(!model.notification_catalog_origins().contains(&studio()));
 
     // Once studio is updated and answers Available again, background notification tracking resumes.

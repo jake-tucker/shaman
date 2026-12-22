@@ -2183,11 +2183,11 @@ fn answer_with(
     transition: &ApplicationTransition,
     result: Result<ResolvedWorkspace, String>,
 ) -> ApplicationTransition {
-    let (outlook, surface, request_id, _) = workspace_resolution(transition)
+    let (origin, surface, request_id, _) = workspace_resolution(transition)
         .unwrap_or_else(|| panic!("expected a workspace resolution, not {transition:?}"));
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result,
@@ -2255,7 +2255,7 @@ fn another_workspace(path: &Path) -> Workspace {
 /// `workspaces`, leaving the reader on the Workspace Picker.
 fn open_workspace_picker(
     application: &mut Application,
-    outlook: &Origin,
+    origin: &Origin,
     workspaces: Vec<Workspace>,
 ) {
     walk_to(application, "Another workspace…");
@@ -2263,7 +2263,7 @@ fn open_workspace_picker(
     let ApplicationTransition::ListWorkspaces(request) = listing else {
         panic!("the row asks for the workspaces, not {listing:?}");
     };
-    assert_eq!(request.outlook(), outlook, "of the session's server");
+    assert_eq!(request.origin(), origin, "of the session's server");
     application
         .handle_event(ApplicationEvent::WorkspacesListed {
             request,
@@ -2347,9 +2347,9 @@ fn bare_slash_move_opens_the_picker_on_the_sessions_own_repository() {
 
     let reading = slash_move(&mut application);
 
-    let (outlook, _, _, request) = workspace_resolution(&reading)
+    let (origin, _, _, request) = workspace_resolution(&reading)
         .unwrap_or_else(|| panic!("the picker reads the repository, not {reading:?}"));
-    assert_eq!(outlook, Origin::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(
         request.workspace_id,
         Some(fixture.context.workspace.id.clone())
@@ -2830,12 +2830,12 @@ fn browse_opens_the_directory_browser_where_the_session_stands_and_concludes_in_
     walk_to(&mut application, "Browse…");
     let listing = press_enter(&mut application);
     let ApplicationTransition::ListDirectory {
-        outlook, request, ..
+        origin, request, ..
     } = &listing
     else {
         panic!("the row lists the session's directory, not {listing:?}");
     };
-    assert_eq!(*outlook, Origin::Local);
+    assert_eq!(*origin, Origin::Local);
     assert_eq!(
         *request,
         ListDirectoryRequest {
@@ -2918,9 +2918,9 @@ fn browsing_to_a_bare_repository_asks_which_worktree_and_concludes_in_a_move() {
 
     let resolution = press_enter(&mut application);
 
-    let (outlook, _, _, request) = workspace_resolution(&resolution)
+    let (origin, _, _, request) = workspace_resolution(&resolution)
         .unwrap_or_else(|| panic!("the repository is read first, not {resolution:?}"));
-    assert_eq!(outlook, Origin::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(request.path, fixture.nested.join("vault.git"));
     assert_eq!(request.base.as_ref(), Some(&fixture.nested));
     assert_eq!(request.workspace_id, None);
@@ -3094,8 +3094,8 @@ fn a_remote_sessions_picker_reads_that_remote_and_its_move_goes_there() {
     let session = SessionReference::new(studio.clone(), session_id);
 
     let reading = slash_move(&mut application);
-    let (outlook, _, _, _) = workspace_resolution(&reading).expect("the remote is asked");
-    assert_eq!(outlook, studio);
+    let (origin, _, _, _) = workspace_resolution(&reading).expect("the remote is asked");
+    assert_eq!(origin, studio);
     answer_with(&mut application, &reading, Ok(fixture.at(&fixture.linked)));
 
     open_workspace_picker(
@@ -3104,16 +3104,16 @@ fn a_remote_sessions_picker_reads_that_remote_and_its_move_goes_there() {
         vec![another_workspace(&named_workspace_path("ledger"))],
     );
     let listing = invoke(&mut application, SemanticCommandId::WorkspaceBrowse);
-    let ApplicationTransition::ListDirectory { outlook, .. } = &listing else {
+    let ApplicationTransition::ListDirectory { origin, .. } = &listing else {
         panic!("the browser lists the remote's directories, not {listing:?}");
     };
-    assert_eq!(*outlook, studio);
+    assert_eq!(*origin, studio);
     key(&mut application, KeyCode::Esc);
 
     type_terminal_text(&mut application, "ledger");
     let resolution = press_enter(&mut application);
-    let (outlook, _, _, _) = workspace_resolution(&resolution).expect("the remote resolves it");
-    assert_eq!(outlook, studio);
+    let (origin, _, _, _) = workspace_resolution(&resolution).expect("the remote resolves it");
+    assert_eq!(origin, studio);
     assert_eq!(
         answer_with(
             &mut application,

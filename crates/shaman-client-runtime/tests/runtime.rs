@@ -336,12 +336,12 @@ async fn an_attach_answered_after_the_reader_left_lands_nowhere() {
     client.stop().await;
 }
 
-/// An answer from a Server the reader turned the Outlook away from before
-/// the model took it is no answer to them: the Session its Server made is
-/// never taken, and nothing opens.
+/// An answer from a Server the reader moved the Landing away from before the
+/// model took it is no answer to them: the Session its Server made is never
+/// taken, and nothing opens.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_created_after_the_outlook_turned_away_lands_nowhere() {
-    let server = TestServer::start("runtime-outlook-turned").await;
+async fn a_session_created_after_the_landing_turned_away_lands_nowhere() {
+    let server = TestServer::start("runtime-origin-turned").await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let workspace = workspace(&holder);
     let client = TestClient::start(server.connect().await, &workspace);
@@ -352,7 +352,7 @@ async fn a_session_created_after_the_outlook_turned_away_lands_nowhere() {
         .await;
 
     client.act_ahead_of("created", |held| {
-        held.turn_outlook(shaman::protocol::Origin::Remote("studio".to_owned()))
+        held.move_landing(shaman::protocol::Origin::Remote("studio".to_owned()))
     });
     let landing = workspace.clone();
     client

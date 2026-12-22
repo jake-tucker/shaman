@@ -162,7 +162,7 @@ pub(crate) const SCENES: &[Scene] = &[
             });
         }
     }),
-    // A Session of a Remote's open, the Outlook turned toward it: the band names the Remote before the Workspace.
+    // A Session of a Remote's open, the Landing standing on it: the band names the Remote before the Workspace.
     ("band-remote", |w| {
         attached(w, Platform::current());
         let studio = Origin::Remote("studio".to_owned());
@@ -1697,7 +1697,7 @@ pub(crate) const SCENES: &[Scene] = &[
         );
         w.open_restart_dialog();
     }),
-    // "Restart server" confirmation dialog while the Outlook is turned to a Remote.
+    // "Restart server" confirmation dialog while the Landing stands on a Remote.
     ("restart-confirm-remote", |w| {
         attached(w, Platform::current());
         let local = fixtures::session();
@@ -1718,7 +1718,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        w.turn_outlook(Origin::Remote("studio".to_owned()));
+        w.move_landing(Origin::Remote("studio".to_owned()));
         w.open_restart_dialog();
     }),
     // "Restart server" confirmation dialog with its button busy while reading the shell's environment.
@@ -1796,7 +1796,7 @@ pub(crate) const SCENES: &[Scene] = &[
             ],
         )));
     }),
-    // The confirmation while the Outlook is turned to a Remote, whose Sessions it leaves be.
+    // The confirmation while the Landing stands on a Remote, whose Sessions it leaves be.
     ("update-confirm-remote", |w| {
         attached(w, Platform::current());
         fixtures::remotes(
@@ -1807,7 +1807,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        w.turn_outlook(Origin::Remote("studio".to_owned()));
+        w.move_landing(Origin::Remote("studio".to_owned()));
         fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
         w.open_update_confirm();
         w.take_update_answer(shaman_client_model::update::UpdateAnswer::LocalWork(Some(
@@ -1968,7 +1968,7 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::landing_in_repository(w);
         pose_remote_unreachable_past_grace(w, &remote, None);
     }),
-    // The Workspace Picker standing open when the Outlook's Remote stops answering: inline dialog banner, rows kept.
+    // The Workspace Picker standing open when the Landing's Remote stops answering: inline dialog banner, rows kept.
     ("unreachable-dialog", |w| {
         attached(w, Platform::current());
         let remote = Origin::Remote("studio".to_owned());
@@ -3133,7 +3133,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("wsl-sheet-confirm", |w| {
         pose_wsl_sheet_confirm(w);
     }),
-    // Windows WSL modal dialog showing the post-setup handoff with copyable WSL command, PATH hint, and Switch outlook.
+    // Windows WSL modal dialog showing the post-setup handoff with copyable WSL command, PATH hint, and Begin there.
     ("wsl-sheet-handoff", |w| {
         pose_wsl_sheet_handoff(w);
     }),
@@ -3980,8 +3980,8 @@ fn working(window: &mut Window, platform: Platform) {
     );
 }
 
-/// Lists a Session for each of [`TITLES`] on `origin`, the Outlook turned toward it, and opens the first, which works
-/// in a Worktree of the kind `kind` that its Server reads as standing on `branch`, with an Icon beside its Title.
+/// Lists a Session for each of [`TITLES`] on `origin`, the Landing standing on it, and opens the first, which works in
+/// a Worktree of the kind `kind` that its Server reads as standing on `branch`, with an Icon beside its Title.
 fn open_on_a_branch(window: &mut Window, origin: &Origin, kind: CheckoutKind, branch: &str) {
     let mut open = listed(window);
     let association = fixtures::worktree(fixtures::workspace(), kind);
@@ -4464,7 +4464,7 @@ fn sidebar(window: &mut Window, density: SidebarRowDensity) -> Vec<SessionRefere
     );
     sessions[..=SIDEBAR_ACTIVE.len()]
         .iter()
-        .map(|session| window.model.in_outlook(session.id))
+        .map(|session| window.model.on_landing_origin(session.id))
         .collect()
 }
 
@@ -4539,16 +4539,16 @@ fn pose_sidekick(window: &mut Window) {
         workspace_paths: paths.clone(),
         workspaces: Vec::new(),
     };
-    let outlook = window.model.outlook().clone();
+    let origin = window.model.landing_origin().clone();
     let _ = window.model.apply(ClientEvent::Lifecycle {
         event: Box::new(shaman_managed_client::ManagedEvent::WorkspaceListing(
             listing,
         )),
         moment: std::time::Instant::now(),
     });
-    if outlook != Origin::Local {
+    if origin != Origin::Local {
         let _ = window.model.apply(ClientEvent::Catalog {
-            origin: outlook,
+            origin,
             event: Box::new(shaman_managed_client::ManagedEvent::WorkspaceListing(
                 shaman_protocol::WorkspaceListing {
                     revision: shaman_protocol::WorkspaceListingRevision {
@@ -4688,9 +4688,9 @@ fn pose_worktree_picker(window: &mut Window, with_removal_preview: bool) {
 /// Opens the Directory Browser with sample child directories loaded.
 fn pose_directory_browser(window: &mut Window) {
     let root = fixtures::workspace();
-    let outlook = window.model.outlook().clone();
+    let origin = window.model.landing_origin().clone();
     let ask = window.model.directory_browser_mut().open(
-        outlook,
+        origin,
         root.clone(),
         shaman_client_model::directory_browser::DirectoryBrowserProvenance::Standalone(
             shaman_client_model::destination::DestinationPurpose::Landing,

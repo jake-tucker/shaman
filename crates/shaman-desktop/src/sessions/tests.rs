@@ -559,7 +559,7 @@ fn narrowing_to_a_workspace_lists_only_its_sessions() {
         crate::fixtures::listing(window, listed);
     });
     settle(&mut rt);
-    let key = key_of(&rt.state.model.in_outlook(elsewhere.id));
+    let key = key_of(&rt.state.model.on_landing_origin(elsewhere.id));
     assert!(find(&rt, &key).is_some());
     let work = work(&rt);
     rt.update(move |window, _| window.choose_scope(work));
@@ -1005,7 +1005,7 @@ fn settling_the_open_session_from_its_rows_menu_leaves_it_for_the_landing_once_s
     );
 }
 
-// ---- Outlook, Remotes, and Unreachable ----
+// ---- Landing, Remotes, and Unreachable ----
 
 #[test]
 fn the_selector_offers_all_workspaces_then_each_machine_then_the_workspaces_and_the_pair_hint() {
@@ -1015,7 +1015,7 @@ fn the_selector_offers_all_workspaces_then_each_machine_then_the_workspaces_and_
     let studio = element(&rt, "scope-remote-studio");
     let laptop = element(&rt, "scope-remote-laptop");
     let workspace = element(&rt, &head::scope_key(&work(&rt)));
-    let hint = element(&rt, "outlook-pair-hint");
+    let hint = element(&rt, "machine-pair-hint");
 
     assert!(all_workspaces.rect[1] < local.rect[1]);
     assert!(local.rect[1] < studio.rect[1]);
@@ -1041,11 +1041,11 @@ fn the_selector_offers_all_workspaces_then_each_machine_then_the_workspaces_and_
         rt.accessibility_tree()
             .nodes
             .iter()
-            .find(|(_, node)| node.author_id() == Some("outlook-pair-hint"))
+            .find(|(_, node)| node.author_id() == Some("machine-pair-hint"))
             .is_some_and(|(_, node)| !node.is_disabled()),
         "pairing is available from the selector"
     );
-    press(&mut rt, "outlook-pair-hint");
+    press(&mut rt, "machine-pair-hint");
     settle(&mut rt);
     assert!(!rt.state.sidebar.choosing_scope);
     assert!(find(&rt, "invite-retry").is_some());
@@ -1074,7 +1074,7 @@ fn choosing_a_machine_in_the_selector_filters_the_sidebar_and_nothing_more() {
         settle(&mut rt);
         assert_eq!(text_of(&rt, "sidebar-scope-label"), said);
         assert_eq!(listed(&rt), std::slice::from_ref(origin));
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         assert_eq!(rt.state.model.open().route(), open.as_ref());
     }
     assert!(
@@ -1144,17 +1144,17 @@ fn looking_into_a_remote_leaves_what_the_sidebar_is_narrowed_to() {
         find(&rt, "scope-all-workspaces").is_none(),
         "the machines stand in place of the scopes"
     );
-    press(&mut rt, &head::outlook_key(&studio));
+    press(&mut rt, &head::machine_key(&studio));
     settle(&mut rt);
 
-    assert_eq!(rt.state.model.outlook(), &studio);
+    assert_eq!(rt.state.model.landing_origin(), &studio);
     assert_eq!(rt.state.model.sidebar().scope(), &local_work);
     assert_eq!(text_of(&rt, "sidebar-scope-label"), "work");
     let asks = asked(&mut replies);
     assert!(
         asks.iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::ResolveWorkspace { outlook, .. }) if outlook == &studio
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace { origin, .. }) if origin == &studio
         )),
         "turning resolves studio's Landing workspace: {asks:?}"
     );
@@ -1227,7 +1227,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
 
     let (mut rt, mut replies) = running_posed("sidebar-machines");
     let studio = Origin::Remote("studio".to_owned());
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     rt.update({
         let studio = studio.clone();
         move |window, _| window.choose_scope(ListingScope::Origin(studio))
@@ -1243,7 +1243,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     settle(&mut rt);
 
     assert_eq!(
-        rt.state.model.outlook(),
+        rt.state.model.landing_origin(),
         &Origin::Local,
         "opening a Remote's Session leaves the landing where it is"
     );
@@ -1267,7 +1267,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     assert!(
         !asks
             .iter()
-            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::TurnOutlook { .. }))),
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::MoveLanding { .. }))),
         "{asks:?}"
     );
     assert!(
@@ -1300,7 +1300,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
         .expect("a local row");
     press(&mut rt, &key_of(&local_ref));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     let mut local_session = crate::fixtures::session();
     local_session.id = local_ref.session_id;
     let local_snapshot = crate::fixtures::snapshot(&local_session, "Local desktop polish");
@@ -1374,7 +1374,7 @@ fn an_unreachable_remote_keeps_its_rows_dimmed_with_a_slim_unreachable_row_and_t
     assert!(
         asks.iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(request)) if request.outlook() == &studio
+            Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(request)) if request.origin() == &studio
         )),
         "Try again retries studio's catalog origin: {asks:?}"
     );
@@ -1394,7 +1394,7 @@ fn an_unreachable_remote_keeps_its_rows_dimmed_with_a_slim_unreachable_row_and_t
         "studio's row is no longer dimmed"
     );
 
-    // The same holds when turned toward studio's own Outlook.
+    // The same holds when the Landing stands on studio.
     let (mut rt_remote, _) = running_posed("sidebar-remote");
     let first_remote = active(&rt_remote)[0].clone();
     crate::testing::hand(
@@ -1413,7 +1413,7 @@ fn an_unreachable_remote_keeps_its_rows_dimmed_with_a_slim_unreachable_row_and_t
     settle(&mut rt_remote);
     assert!(
         element(&rt_remote, &key_of(&first_remote)).opacity < 0.8,
-        "studio's row is dimmed under its own Outlook"
+        "studio's row is dimmed while the landing stands on it"
     );
     assert_eq!(
         text_of(&rt_remote, "unreachable-studio-marker"),
@@ -1450,7 +1450,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_the_sidebar_and_band_wit
             ask,
             Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins { catalog_origins, requests })
                 if catalog_origins.contains(&studio)
-                    && requests.iter().any(|req| req.outlook() == &studio)
+                    && requests.iter().any(|req| req.origin() == &studio)
         )),
         "the newly paired Remote is listed: {asks:?}"
     );
@@ -1468,7 +1468,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_the_sidebar_and_band_wit
     // Turn toward studio and open a studio Session.
     rt.update(|window, tx| window.look_into(tx));
     settle(&mut rt);
-    press(&mut rt, &head::outlook_key(&studio));
+    press(&mut rt, &head::machine_key(&studio));
     settle(&mut rt);
     let remote_session = crate::fixtures::session();
     let remote_ref = SessionReference::new(studio.clone(), remote_session.id);
@@ -1500,7 +1500,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_the_sidebar_and_band_wit
         )])),
     );
     let desk = Origin::Remote("desk".to_owned());
-    assert_eq!(rt.state.model.outlook(), &desk);
+    assert_eq!(rt.state.model.landing_origin(), &desk);
     settle(&mut rt);
     assert!(find(&rt, &manage).is_some());
     rt.update(|w, tx| w.close_settings(tx));
@@ -1555,7 +1555,7 @@ fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_i
     );
     let _ = asked(&mut replies);
 
-    // While studio is followed (current Outlook), a live Recovering event marks it unreachable in "Look into".
+    // While studio is followed (Landing's Origin), a live Recovering event marks it unreachable in "Look into".
     crate::testing::hand(
         &mut rt,
         RuntimeEvent::Catalog {
@@ -1571,38 +1571,38 @@ fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_i
     rt.update(|window, tx| window.look_into(tx));
     settle(&mut rt);
     assert_eq!(
-        element(&rt, &head::outlook_key(&studio)).label.as_deref(),
+        element(&rt, &head::machine_key(&studio)).label.as_deref(),
         Some("studio, unreachable")
     );
     // An unfollowed Remote with RemoteStatus::Behind stays selectable without a bare "behind" badge.
     let older = Origin::Remote("older".to_owned());
     assert_eq!(
-        element(&rt, &head::outlook_key(&older)).label.as_deref(),
+        element(&rt, &head::machine_key(&older)).label.as_deref(),
         Some("older")
     );
     assert!(
         !rt.accessibility_tree()
             .nodes
             .iter()
-            .find(|(_, node)| node.author_id() == Some("outlook-remote-older"))
+            .find(|(_, node)| node.author_id() == Some("machine-remote-older"))
             .is_some_and(|(_, node)| node.is_disabled()),
         "a paired Remote stays selectable in Look into"
     );
 
     // Turn back to This machine: because the desktop app always holds every paired Remote's catalog for Notifications,
     // `studio` remains followed in `catalog_origins()` and keeps reflecting live recovery until it answers again.
-    press(&mut rt, &head::outlook_key(&Origin::Local));
+    press(&mut rt, &head::machine_key(&Origin::Local));
     settle(&mut rt);
     assert!(rt.state.catalog_origins().contains(&studio));
     rt.update(|window, tx| window.look_into(tx));
     settle(&mut rt);
     assert_eq!(
-        element(&rt, &head::outlook_key(&studio)).label.as_deref(),
+        element(&rt, &head::machine_key(&studio)).label.as_deref(),
         Some("studio, unreachable"),
-        "a followed Remote keeps showing live recovery even when Outlook turns back to This machine"
+        "a followed Remote keeps showing live recovery even when the landing moves back to this machine"
     );
     assert_eq!(
-        element(&rt, &head::outlook_key(&laptop)).label.as_deref(),
+        element(&rt, &head::machine_key(&laptop)).label.as_deref(),
         Some("laptop, unreachable")
     );
 }
@@ -1674,11 +1674,11 @@ fn opening_rows_elsewhere_preserves_the_landing_and_its_answered_opening_across_
     press(&mut rt, &key_of(&remote_ref));
     settle(&mut rt);
     assert_eq!(rt.state.model.open().route(), Some(&remote_ref));
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
     press(&mut rt, &key_of(&local_ref));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 
     // Reconnect the local run: the window must not ask where it opens again and clobber the remembered Workspace.
@@ -1910,7 +1910,7 @@ fn hover_settle_appears_only_on_idle_standings_and_never_on_live_waiting_or_unre
 
     // Done Standing (idle, unviewed) also offers Settle on hover.
     let done = crate::fixtures::session();
-    let done_ref = rt.state.model.in_outlook(done.id);
+    let done_ref = rt.state.model.on_landing_origin(done.id);
     rt.update(move |window, _| {
         let now = window.sidebar.clock.now();
         let item = crate::fixtures::standing(
@@ -2096,7 +2096,7 @@ fn keyboard_highlight_alone_does_not_swap_the_right_slot_to_settle() {
 fn managing_from_the_sidebar_leaves_the_listing_alone() {
     let mut rt = posed("sidebar-scope-menu");
     let scope = rt.state.model.sidebar().scope().clone();
-    press(&mut rt, "outlook-manage");
+    press(&mut rt, "machine-manage");
     settle(&mut rt);
     assert!(rt.state.settings.is_open());
     assert!(!rt.state.sidebar.choosing_scope);
@@ -2111,7 +2111,10 @@ fn remote_child_opens_its_own_machine_over_a_local_parent_even_during_an_outage(
     for scene in ["subagent-remote-open", "subagent-remote-unreachable"] {
         let mut rt = posed(scene);
         let route = rt.state.model.open().route().cloned();
-        assert_eq!(rt.state.model.outlook(), &shaman_protocol::Origin::Local);
+        assert_eq!(
+            rt.state.model.landing_origin(),
+            &shaman_protocol::Origin::Local
+        );
         assert_eq!(text_of(&rt, "band-remote"), "studio");
         press(&mut rt, "band-remote");
         settle(&mut rt);
@@ -2136,7 +2139,7 @@ fn vanished_access_openers_fall_back_to_the_composer() {
         press(
             &mut rt,
             if sidebar {
-                "outlook-manage"
+                "machine-manage"
             } else {
                 "band-remote"
             },

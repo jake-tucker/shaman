@@ -5905,7 +5905,7 @@ fn listing_with_studio(
     let mut local_sessions = Some(local_sessions);
     let mut studio_sessions = Some(studio_sessions);
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => local_sessions
                 .take()
                 .expect("the local origin is asked once"),
@@ -6065,7 +6065,7 @@ fn the_sidebar_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported
     );
     let origins = requests
         .iter()
-        .map(|request| request.outlook().clone())
+        .map(|request| request.origin().clone())
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(
         origins,
@@ -6095,7 +6095,7 @@ fn the_sidebar_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported
     }));
 
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => vec![
                 listed("Local newest", workspace.path(), 40, minutes_ago(1)),
                 settled(
@@ -6187,7 +6187,7 @@ fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_opening_nothing() {
             press_line(&mut application, MouseButton::Left, marker),
             ApplicationTransition::Continue
         );
-        assert_eq!(*application.client_model().outlook(), Origin::Local);
+        assert_eq!(*application.client_model().landing_origin(), Origin::Local);
 
         // Allowed again, they are listed anew by themselves.
         crate::tui_rendering::support::deliver_remotes(
@@ -6208,7 +6208,7 @@ fn the_sidebar_prefixes_foreign_workspaces_independently_of_title_truncation() {
         vec![remote("studio", RemoteStatus::Available)],
     );
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => vec![listed("Local work", workspace.path(), 2, now())],
             Origin::Remote(_) => vec![listed(
                 "A foreign title long enough that the sidebar must truncate it",
@@ -6402,7 +6402,7 @@ fn a_transient_remote_drop_dims_only_its_rows_and_marks_it_unreachable() {
         ],
     );
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => vec![settled(
                 "Local history",
                 workspace.path(),
@@ -6430,7 +6430,7 @@ fn a_transient_remote_drop_dims_only_its_rows_and_marks_it_unreachable() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Origin::Remote("studio".to_owned()),
+                origin: Origin::Remote("studio".to_owned()),
                 event: ManagedEvent::Recovering(RecoveryStatus {
                     attempt: 1,
                     retry_in: Duration::from_secs(5),
@@ -6473,7 +6473,7 @@ fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
         vec![remote("studio", RemoteStatus::Available)],
     );
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => Vec::new(),
             Origin::Remote(_) => vec![listed(
                 "Studio work",
@@ -6488,7 +6488,7 @@ fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
     }
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6509,7 +6509,7 @@ fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
     else {
         panic!("Enter should retry the unreachable remote immediately");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
     assert_eq!(request.surface(), SessionListSurface::Sidebar);
     assert_eq!(request.scope(), &SessionListScope::AllWorkspaces);
 }
@@ -6532,7 +6532,7 @@ fn an_unreachable_remotes_context_menu_retries_it_now() {
     }
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6553,7 +6553,7 @@ fn an_unreachable_remotes_context_menu_retries_it_now() {
     else {
         panic!("the menu should retry the unreachable remote immediately");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
 }
 
 /// A Sidebar listing `remote`, which has stopped answering because the
@@ -6589,7 +6589,7 @@ fn listing_a_remote_unreachable_for(
     }
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote(remote_name.to_owned()),
+            origin: Origin::Remote(remote_name.to_owned()),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6732,7 +6732,7 @@ fn workspace_names_use_each_rows_origin_path_style() {
     let mut application = sidebar_focused(workspace.path(), Vec::new());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".into()),
+            origin: Origin::Remote("studio".into()),
             event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                 workspace_paths: WorkspacePaths {
                     home: Some(r"C:\Users\Remote".into()),
@@ -6752,7 +6752,7 @@ fn workspace_names_use_each_rows_origin_path_style() {
     // A wire path, interpreted by the Remote's syntax on every test platform.
     let remote_path = Path::new(r"C:\Users\Remote\shaman");
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => Vec::new(),
             Origin::Remote(_) => vec![listed_as(remote_id, "Remote work", remote_path, 1)],
         };
@@ -6780,7 +6780,7 @@ fn a_fresh_remote_snapshot_clears_its_unreachable_presentation() {
         vec![remote("studio", RemoteStatus::Available)],
     );
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => Vec::new(),
             Origin::Remote(_) => vec![listed_as(
                 remote_session,
@@ -6796,7 +6796,7 @@ fn a_fresh_remote_snapshot_clears_its_unreachable_presentation() {
     let remote = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: remote.clone(),
+            origin: remote.clone(),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6809,7 +6809,7 @@ fn a_fresh_remote_snapshot_clears_its_unreachable_presentation() {
     assert!(matches!(
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: remote,
+                origin: remote,
                 event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                     workspace_paths: Default::default(),
                     revision: SessionCatalogRevision(2),
@@ -6914,7 +6914,7 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
         ],
     );
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => vec![listed("Local work", workspace.path(), 3, now())],
             Origin::Remote(name) if name == "studio" => vec![listed(
                 "Studio work",
@@ -6937,7 +6937,7 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
     let failed = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: failed.clone(),
+            origin: failed.clone(),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -6951,7 +6951,7 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
         requests,
     } = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: failed,
+            origin: failed,
             event: ManagedEvent::RemoteFailed {
                 status: RemoteStatus::Revoked,
                 message: "Studio revoked this pairing".to_owned(),
@@ -6973,7 +6973,7 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
     assert!(!rows.iter().any(|row| row.contains("[unreachable]")));
     assert!(
         !rows.iter().any(|row| row.contains("Studio revoked")),
-        "a background failure does not put an error in the current outlook: {rows:?}"
+        "a background failure does not put an error in the landing's origin: {rows:?}"
     );
 }
 
@@ -6986,7 +6986,7 @@ fn a_search_is_one_flat_tagged_list_and_a_workspace_narrows_it_to_one_server() {
         vec![remote("studio", RemoteStatus::Available)],
     );
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => vec![
                 listed("Matching local", workspace.path(), 4, now()),
                 listed("Other local", workspace.path(), 2, now()),
@@ -7074,7 +7074,7 @@ fn reopening_the_sidebar_asks_every_origin_again() {
     );
     let ApplicationTransition::ListSessions(hidden_refresh) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -7084,7 +7084,7 @@ fn reopening_the_sidebar_asks_every_origin_again() {
         panic!("hiding the sidebar must not release or stop its catalog interests");
     };
     assert_eq!(
-        hidden_refresh.outlook(),
+        hidden_refresh.origin(),
         &Origin::Remote("studio".to_owned())
     );
     let ApplicationTransition::ReconcileCatalogOrigins {
@@ -7117,7 +7117,7 @@ fn revealing_the_sidebar_keeps_every_row_until_its_server_answers() {
     );
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_secs(5),
@@ -7142,7 +7142,7 @@ fn revealing_the_sidebar_keeps_every_row_until_its_server_answers() {
 
     let studio = requests
         .into_iter()
-        .find(|request| request.outlook() == &Origin::Remote("studio".to_owned()))
+        .find(|request| request.origin() == &Origin::Remote("studio".to_owned()))
         .expect("studio is asked too");
     application
         .handle_event(ApplicationEvent::SessionListingFailed {
@@ -7173,7 +7173,7 @@ fn a_remote_catalog_change_catches_up_only_its_origin() {
 
     let ApplicationTransition::ListSessions(request) = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCreated(SessionCreated {
                 session_id: SessionId::new(),
             }),
@@ -7183,7 +7183,7 @@ fn a_remote_catalog_change_catches_up_only_its_origin() {
         panic!("a remote catalog change should re-ask only that origin");
     };
     assert_eq!(
-        request.outlook(),
+        request.origin(),
         &Origin::Remote("studio".to_owned()),
         "the unrelated local origin is undisturbed"
     );
@@ -7199,7 +7199,7 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
         vec![remote("studio", RemoteStatus::Available)],
     );
     for request in requests {
-        let title = match request.outlook() {
+        let title = match request.origin() {
             Origin::Local => "Local title",
             Origin::Remote(_) => "Remote title",
         };
@@ -7213,7 +7213,7 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
 
     let transition = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionTitleChanged(SessionTitleChanged {
                 session_id: shared_id,
                 title: "Retitled remotely".to_owned(),
@@ -7231,7 +7231,7 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
 }
 
 #[test]
-fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
+fn a_remote_turn_outcome_lights_that_landings_row_in_place() {
     let workspace = workspace_dir();
     let shared_id = SessionId::new();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
@@ -7240,7 +7240,7 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
         vec![remote("studio", RemoteStatus::Available)],
     );
     for request in requests {
-        let title = match request.outlook() {
+        let title = match request.origin() {
             Origin::Local => "Local work",
             Origin::Remote(_) => "Remote work",
         };
@@ -7254,7 +7254,7 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
 
     let transition = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
                 session_id: shared_id,
                 inputs: SessionStandingInputs {
@@ -7278,7 +7278,7 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
     let ApplicationTransition::ListSessions(request) = transition else {
         panic!("the remote outcome catches up its origin");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
     let buffer = rendered_application_buffer(&application, WIDE, 20);
     let rows = crate::tui_rendering::support::buffer_rows(&buffer);
     let remote = u16::try_from(rendered_row(&rows, "Remote work")).expect("screen row");
@@ -7482,7 +7482,7 @@ fn pair_studio(application: &mut Application, sessions: Vec<SessionListItem>) {
     let [request] = requests.as_slice() else {
         panic!("only the remote gained is asked: {requests:?}");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
     application
         .handle_event(ApplicationEvent::SessionsListed {
             request: request.clone(),
@@ -7999,9 +7999,9 @@ fn no_path_entry_opens_from_the_sidebar_by_any_key_or_press() {
     }
 }
 
-/// A Sidebar the reader is driving, beside a Remote Outlook that has stopped
-/// answering: the keys in the column, row focus on the selector, and two
-/// Sessions of that Remote listed.
+/// A Sidebar the reader is driving, beside a Landing on a Remote that has
+/// stopped answering: the keys in the column, row focus on the selector, and
+/// two Sessions of that Remote listed.
 fn driving_the_sidebar_of_an_unreachable_studio() -> Application {
     let mut application = application_looking_at_studio();
     let studio = crate::tui_rendering::support::named_workspace_path("studio");
@@ -8035,10 +8035,10 @@ fn assert_refused_as_unreachable(application: &Application) {
 }
 
 /// The affordance invokes `/new` itself rather than something like it, so an
-/// Outlook whose Remote has stopped answering refuses it as it refuses the
+/// Origin whose Remote has stopped answering refuses it as it refuses the
 /// command, saying so where the reader can see it.
 #[test]
-fn the_new_session_affordance_is_refused_like_new_while_the_outlook_is_unreachable() {
+fn the_new_session_affordance_is_refused_like_new_while_the_landing_is_unreachable() {
     let mut application = driving_the_sidebar_of_an_unreachable_studio();
 
     assert_eq!(
@@ -10986,7 +10986,7 @@ fn hear_remotes(application: &mut Application, remotes: Vec<Remote>) -> Applicat
 
 /// A Remote another Client pairs joins the Sidebar with no relaunch and is
 /// asked for its Sessions, and one another Client removes takes its rows and
-/// its catalog stream with it; nothing is said of either, the Outlook being
+/// its catalog stream with it; nothing is said of either, the Landing being
 /// this machine's own.
 #[test]
 fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_the_sidebar_unsaid() {
@@ -11025,7 +11025,7 @@ fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_the_sidebar_unsa
     let [request] = requests.as_slice() else {
         panic!("only the Remote gained is asked for its Sessions: {requests:?}");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("laptop".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("laptop".to_owned()));
     application
         .handle_event(ApplicationEvent::SessionsListed {
             request: request.clone(),
@@ -11097,10 +11097,10 @@ fn a_background_remote_removed_event_clears_recovery_before_remotes_push() {
         Vec::new(),
         vec![listed("Studio work", &foreign_workspace, 2, now())],
     );
-    let studio_outlook = Origin::Remote("studio".to_owned());
+    let studio_origin = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio_outlook.clone(),
+            origin: studio_origin.clone(),
             event: ManagedEvent::Recovering(RecoveryStatus {
                 attempt: 1,
                 retry_in: Duration::from_millis(250),
@@ -11110,7 +11110,7 @@ fn a_background_remote_removed_event_clears_recovery_before_remotes_push() {
         .unwrap();
     application
         .handle_event(ApplicationEvent::ReconnectGraceElapsed(
-            studio_outlook.clone(),
+            studio_origin.clone(),
         ))
         .unwrap();
     assert!(
@@ -11122,7 +11122,7 @@ fn a_background_remote_removed_event_clears_recovery_before_remotes_push() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio_outlook,
+            origin: studio_origin,
             event: ManagedEvent::RemoteRemoved,
         })
         .unwrap();

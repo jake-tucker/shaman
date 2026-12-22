@@ -46,7 +46,7 @@ pub enum WslWakeState {
     /// suppressed; targeted or explicit user demand wakes it.
     ExternallyStopped,
     /// `__wsl-keep` exited with manual-stop status (`Manual stop` inside WSL2).
-    /// Passive retries, `Everywhere`, Outlook switches, and Broker calls are
+    /// Passive retries, `Everywhere`, Landing moves, and Broker calls are
     /// suppressed; only explicit user wake or manual WSL restart re-anchors it.
     ManuallyStopped,
     /// Distro is absent from `wsl.exe --list --verbose`. Never spawns
@@ -79,7 +79,7 @@ pub enum WakeDemand {
     /// and `Missing`.
     Passive,
 
-    /// Targeted demand naming this specific Remote: turning Outlook to it,
+    /// Targeted demand naming this specific Remote: moving the Landing to it,
     /// opening/prompting a Session on it, or a Sidekick/Broker tool naming this
     /// `origin` explicitly (excluding `origin: "everywhere"`).
     ///
@@ -2388,7 +2388,8 @@ mod tests {
             "passive retry must not spawn wsl.exe"
         );
 
-        // Targeted demand (Outlook switch / Prompt / Broker tool naming origin) wakes it with vm2.
+        // Targeted demand (a Landing move / Prompt / Broker tool naming origin)
+        // wakes it with vm2.
         expect_ok(
             supervisor
                 .ensure_remote_ready("Ubuntu-24.04", WakeDemand::Targeted)

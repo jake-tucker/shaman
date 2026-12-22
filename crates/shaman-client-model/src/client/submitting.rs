@@ -85,7 +85,7 @@ impl ClientModel {
     /// The origin-qualified reference a standing claim is keyed by. It names
     /// nothing on any Server: the identity is this client's own.
     pub fn provisional_reference(&self) -> Option<SessionReference> {
-        Some(self.in_outlook(self.provisional()?.session_id()))
+        Some(self.on_landing_origin(self.provisional()?.session_id()))
     }
 
     /// Whether a Prompt is on its way and not yet answered.
@@ -140,7 +140,7 @@ impl ClientModel {
         if self.submissions.pending_prompt_id().is_some() {
             return nothing;
         }
-        let target_origin = self.draft_in_view().origin(&self.outlook).clone();
+        let target_origin = self.draft_in_view().origin(&self.landing_origin).clone();
         if self.connection.is_unreachable(&target_origin) {
             // An act refused inside the 1-second grace reveals the standing
             // unreachable line at once; the draft stays intact and nothing is
@@ -352,12 +352,12 @@ impl ClientModel {
         if self.submissions.pending_prompt_id().is_some() {
             return nothing;
         }
-        let outlook = self.outlook.clone();
-        if self.connection.is_unreachable(&outlook) {
-            self.connection.present_recovery(&outlook);
+        let origin = self.landing_origin.clone();
+        if self.connection.is_unreachable(&origin) {
+            self.connection.present_recovery(&origin);
             return nothing;
         }
-        if !self.access_on(&outlook).operates() {
+        if !self.access_on(&origin).operates() {
             return nothing;
         }
         let Some(prompt) = self
@@ -440,8 +440,11 @@ impl ClientModel {
             // The Session begun in the Worktree is the claim's, by its identity.
             request.intended_session = self.claimed_session_id();
             let attempt = PreparationAttempt::fresh();
-            self.submissions
-                .await_preparation(attempt, request.clone(), self.outlook.clone());
+            self.submissions.await_preparation(
+                attempt,
+                request.clone(),
+                self.landing_origin.clone(),
+            );
             return ClientTransition::PrepareCheckout {
                 attempt,
                 prompt_id: prompt.id,
@@ -490,15 +493,15 @@ impl ClientModel {
             .unwrap_or_default()
     }
 
-    /// Asks for the Session `request` asks for, of the Server the Client is
-    /// turned toward, remembering it to ask again where the run asking it
+    /// Asks for the Session `request` asks for, of the Landing's
+    /// Origin, remembering it to ask again where the run asking it
     /// ends before it is answered.
     fn ask_creation(
         &mut self,
         request: CreateSessionRequest,
     ) -> (CreationAttempt, CreateSessionRequest) {
-        let outlook = self.outlook.clone();
-        self.submissions.ask_creation(request, &outlook)
+        let origin = self.landing_origin.clone();
+        self.submissions.ask_creation(request, &origin)
     }
 
     /// The identity the Session a claim asks for is to have: the claim's own,
@@ -592,12 +595,12 @@ impl ClientModel {
                 ..Applied::default()
             };
         }
-        let outlook = self.outlook.clone();
-        if outlook.remote_name().is_some()
-            && self.connection.is_unreachable(&outlook)
+        let origin = self.landing_origin.clone();
+        if origin.remote_name().is_some()
+            && self.connection.is_unreachable(&origin)
             && self
                 .submissions
-                .catch_remote_beginning(&outlook, Some(prompt_id))
+                .catch_remote_beginning(&origin, Some(prompt_id))
         {
             self.renew_transcript();
             return Applied {
@@ -633,12 +636,12 @@ impl ClientModel {
         if !self.submissions.awaits_creation(attempt, prompt_id) {
             return Applied::default();
         }
-        let outlook = self.outlook.clone();
-        if outlook.remote_name().is_some()
-            && (is_remote_unreachable_code(code) || self.connection.is_unreachable(&outlook))
+        let origin = self.landing_origin.clone();
+        if origin.remote_name().is_some()
+            && (is_remote_unreachable_code(code) || self.connection.is_unreachable(&origin))
             && self
                 .submissions
-                .catch_remote_beginning(&outlook, Some(prompt_id))
+                .catch_remote_beginning(&origin, Some(prompt_id))
         {
             self.renew_transcript();
             return Applied {
@@ -852,7 +855,7 @@ impl ClientModel {
         self.landing.spend_beginning(snapshot);
         // The Landing's one-Session posture override is spent only now that the
         // Server has answered with the Session.
-        self.landing.clear_approval_posture(&self.outlook);
+        self.landing.clear_approval_posture(&self.landing_origin);
         // Without a claim, the only creation this client could have walked away
         // from is the submission still waiting on an answer. A Session arriving
         // for anything else — a client that never drew a claim for it — is
@@ -860,7 +863,7 @@ impl ClientModel {
         if released.is_none()
             && let Some(pending) = self
                 .submissions
-                .take_creation_made(&self.in_outlook(snapshot.session.id), snapshot)
+                .take_creation_made(&self.on_landing_origin(snapshot.session.id), snapshot)
         {
             // The Session is theirs and reaches the Sidebar through the
             // catalog, but the submission that made it settles where its draft
@@ -1359,7 +1362,7 @@ impl ClientModel {
 
     /// The Prompt on its way to `origin`, to a Session there or to begin one.
     pub(crate) fn submission_pending_to(&self, origin: &Origin) -> Option<PromptId> {
-        self.submissions.pending_to(origin, &self.outlook)
+        self.submissions.pending_to(origin, &self.landing_origin)
     }
 
     /// The Prompt on its way, where one is.

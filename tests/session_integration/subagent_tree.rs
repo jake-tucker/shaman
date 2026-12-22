@@ -719,7 +719,7 @@ async fn the_managed_client_surfaces_the_tree_and_its_changes() {
     let review = named(&known.subagents, "Review").clone();
 
     let mut subscription = client
-        .outlook(Origin::Local)
+        .for_origin(Origin::Local)
         .subscribe_subagent_tree(review.session_id);
     let SubagentTreeEvent::Snapshot(snapshot) = next_tree_event(&mut subscription).await else {
         panic!("the subscription opens with the tree");

@@ -4,23 +4,23 @@
 
 use shaman_protocol::Origin;
 
-/// The Workspace Picker's request for the Workspaces its Outlook's Server
-/// lists from its Workspace Registry. Each opening of the picker numbers a
-/// new one, so only the reply to the latest lands.
+/// The Workspace Picker's request for the Workspaces its Server lists from its
+/// Workspace Registry. Each opening of the picker numbers a new one, so only
+/// the reply to the latest lands.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceListRequest {
     id: u64,
-    outlook: Origin,
+    origin: Origin,
 }
 
 impl WorkspaceListRequest {
-    /// The `id`th listing asked of `outlook`'s Server.
-    pub const fn new(id: u64, outlook: Origin) -> Self {
-        Self { id, outlook }
+    /// The `id`th listing asked of `origin`'s Server.
+    pub const fn new(id: u64, origin: Origin) -> Self {
+        Self { id, origin }
     }
 
-    pub fn outlook(&self) -> &Origin {
-        &self.outlook
+    pub fn origin(&self) -> &Origin {
+        &self.origin
     }
 }
 
@@ -30,13 +30,13 @@ impl WorkspaceListRequest {
 pub enum WorkspaceResolutionSurface {
     WorktreeList,
     WorktreeSelection,
-    Outlook,
+    Landing,
     /// A Workspace chosen in the Workspace Picker, or a directory chosen in
     /// the Directory Browser, whose Landing the reader already stands on
     /// while its Server answers.
     WorkspacePicker,
-    /// `/sidekick`, which opens the Landing in the Sidekick Workspace once
-    /// the Outlook's Server has answered with it.
+    /// `/sidekick`, which opens the Landing in the Sidekick Workspace once the
+    /// Landing's Server has answered with it.
     Sidekick,
     /// The open Session's Repository, read for the Move picker to list. Nothing
     /// of the Client's own location adopts the answer.

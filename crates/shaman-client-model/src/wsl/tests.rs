@@ -258,7 +258,7 @@ fn every_per_distro_state_projects_expected_actions_badges_and_details() {
     assert_eq!(
         fed.actions,
         vec![
-            WslDistroAction::SwitchOutlook,
+            WslDistroAction::BeginThere,
             WslDistroAction::Update,
             WslDistroAction::PairBack,
             WslDistroAction::Remove,
@@ -270,7 +270,7 @@ fn every_per_distro_state_projects_expected_actions_badges_and_details() {
     assert_eq!(
         arch.actions,
         vec![
-            WslDistroAction::SwitchOutlook,
+            WslDistroAction::BeginThere,
             WslDistroAction::Update,
             WslDistroAction::Remove,
         ]
@@ -779,11 +779,11 @@ fn post_setup_handoff_renders_provider_inventory_and_path_guidance() {
             .as_deref()
             .is_some_and(|h| h.contains("PATH") && h.contains("~/.local/bin"))
     );
-    assert_eq!(handoff.switch_outlook_label, "Switch outlook to ubuntu");
+    assert_eq!(handoff.begin_there_label, "Begin on ubuntu");
     assert_eq!(
         handoff.actions,
         vec![
-            WslHandoffAction::SwitchOutlook,
+            WslHandoffAction::BeginThere,
             WslHandoffAction::CopyCommand,
             WslHandoffAction::Done,
         ]
@@ -835,10 +835,7 @@ fn post_setup_handoff_renders_provider_inventory_and_path_guidance() {
     assert!(!ready_handoff.show_command);
     assert!(ready_handoff.path_hint.is_none());
     assert!(ready_handoff.summary.contains("2 enabled providers"));
-    assert_eq!(
-        ready_handoff.switch_outlook_label,
-        "Switch outlook to debian"
-    );
+    assert_eq!(ready_handoff.begin_there_label, "Begin on debian");
     assert!(
         ready_handoff
             .pair_back_warning
@@ -847,7 +844,7 @@ fn post_setup_handoff_renders_provider_inventory_and_path_guidance() {
     );
     assert_eq!(
         ready_handoff.actions,
-        vec![WslHandoffAction::SwitchOutlook, WslHandoffAction::Done]
+        vec![WslHandoffAction::BeginThere, WslHandoffAction::Done]
     );
 }
 

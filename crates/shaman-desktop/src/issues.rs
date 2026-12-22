@@ -629,15 +629,15 @@ impl Window {
             return;
         }
         self.close_issues_quietly();
-        if start.origin != *self.model.outlook() {
-            self.turn_outlook(start.origin.clone());
+        if start.origin != *self.model.landing_origin() {
+            self.move_landing(start.origin.clone());
         }
         match &start.workspace {
             Some(workspace) => {
                 let request = self
                     .model
                     .landing()
-                    .workspace_request(self.model.outlook(), workspace);
+                    .workspace_request(self.model.landing_origin(), workspace);
                 self.land_in_chosen_workspace(workspace.clone(), request);
                 self.model.begin_from_issue(start);
                 self.show_draft();

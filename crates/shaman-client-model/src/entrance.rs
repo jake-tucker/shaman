@@ -346,7 +346,7 @@ pub enum ReaderAct {
         moment: Instant,
     },
     /// Turn the Client toward another Server.
-    TurnOutlook(Origin),
+    MoveLanding(Origin),
     /// The Landing's Worktree intent was left behind by where the reader now
     /// works.
     LeaveWorktreeIntent,
@@ -1298,9 +1298,9 @@ impl ClientModel {
                 tree,
                 moment,
             } => self.open_from_reader(session, Some(tree), moment),
-            ReaderAct::TurnOutlook(outlook) => {
+            ReaderAct::MoveLanding(origin) => {
                 self.subagent_picker.close();
-                let applied = self.turn_outlook(outlook);
+                let applied = self.move_landing(origin);
                 self.note_left_behind_attachments(&applied.left_behind.in_draft);
                 applied
             }

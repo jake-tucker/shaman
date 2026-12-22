@@ -1,5 +1,5 @@
-//! The model one Client holds of the Servers it reads: which Server it is
-//! turned toward, how each it reads stands, the Session the main view has
+//! The model one Client holds of the Servers it reads: which Server its
+//! Landing stands on, how each it reads stands, the Session the main view has
 //! open as it lands, and the Sessions it has heard are gone. It takes a
 //! Server's answers and gives readings back; a Client draws from those in its
 //! own way, and does what a transition asks of a Server itself.
@@ -88,8 +88,7 @@ pub use availability::{AvailabilityContext, CANNOT_MOVE, CommandAvailability, Pa
 pub use pull_request_work::{GitPill, LinksPill, RowBadge, RowPullRequest};
 pub use working::SubagentInterventionCounts;
 
-/// The Remote the Outlook is turned toward while the reader is shown its
-/// loss.
+/// The Remote the Landing stands on while the reader is shown its loss.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnreachableRemote<'a> {
     /// The Remote's name.
@@ -101,9 +100,9 @@ pub struct UnreachableRemote<'a> {
 /// What one Client holds of the Servers it reads.
 #[derive(Clone, Debug)]
 pub struct ClientModel {
-    /// The Server the Client is turned toward: its own, or a Remote it is
-    /// paired with.
-    outlook: Origin,
+    /// The Landing's Origin, the Server a Session begun from it lives on: the
+    /// Client's own, or a Remote it is paired with.
+    landing_origin: Origin,
     connection: Connection,
     open: OpenSession,
     /// The Sessions this Client has heard were deleted. A Sidekick whose
@@ -183,7 +182,7 @@ pub struct ClientModel {
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
     opening_loading_delay: Duration,
-    /// Where the Landing stands, on each Server the Client is turned toward.
+    /// Where the Landing stands, on its Origin and on each it has left.
     pub(crate) landing: crate::landing::Landing,
     /// File Change diffs fetched for the open Session, kept for as long as
     /// the Client holds it.
@@ -217,15 +216,14 @@ pub struct ClientModel {
     pub(crate) directory_browser: DirectoryBrowser,
     /// Shared Notices raised by the model about Shaman's own behavior.
     notices: ModelNotices,
-    /// How this machine's Server's updater stands, whichever way the Outlook
-    /// is turned.
+    /// How this machine's Server's updater stands, wherever the Landing stands.
     pub(crate) update: crate::update::UpdateStanding,
     pub(crate) pairing: crate::invite::PairingProgress,
     pub(crate) verification: Option<crate::invite::Verification>,
     pub discovery: crate::discovery::FoundMachines,
     pub(crate) invite_review: Option<crate::invite::Review>,
-    /// Shared pure Windows WSL2 management and bootstrap flow state, whichever
-    /// way the Outlook is turned.
+    /// Shared pure Windows WSL2 management and bootstrap flow state, wherever
+    /// the Landing stands.
     pub(crate) wsl: crate::wsl::WslFlow,
     /// Settings → Integrations, and the standing of Remotes' Forge Hosts.
     pub(crate) integrations: crate::integrations::IntegrationsSettings,
@@ -264,7 +262,7 @@ pub struct ClientModel {
     pub(crate) aside_focus: AsideFocusState,
     /// The Command Palette's open state, search query, and highlight.
     pub(crate) command_palette: CommandPalette,
-    /// The Model Picker's state, per-Outlook catalog cache, and staged edits.
+    /// The Model Picker's state, per-Origin catalog cache, and staged edits.
     pub(crate) model_picker: ModelPicker,
     /// The Session and request whose Approval Posture update is currently in flight.
     posture_in_flight: Option<(SessionReference, UpdateApprovalPostureRequest)>,
@@ -307,7 +305,7 @@ impl WayBack {
 }
 
 impl ClientModel {
-    /// The model of a Client turned toward its own Server and standing in
+    /// The model of a Client whose Landing stands on its own Server, in
     /// `current_workspace`, which has heard nothing from it yet.
     pub fn new(current_workspace: impl Into<Workspace>) -> Self {
         let current_workspace = current_workspace.into();
@@ -323,7 +321,7 @@ impl ClientModel {
             model_picker: ModelPicker::default(),
             posture_in_flight: None,
             posture_failed: None,
-            outlook: Origin::default(),
+            landing_origin: Origin::default(),
             connection: Connection::default(),
             open: OpenSession::default(),
             departed: HashSet::new(),
@@ -473,7 +471,7 @@ impl ClientModel {
             request_id,
             result,
             &mut self.landing,
-            &self.outlook,
+            &self.landing_origin,
         )
     }
 
@@ -487,7 +485,7 @@ impl ClientModel {
         &mut self.directory_browser
     }
 
-    /// The Model Picker's state and per-Outlook Model Catalog cache.
+    /// The Model Picker's state and per-Origin Model Catalog cache.
     pub fn model_picker(&self) -> &ModelPicker {
         &self.model_picker
     }
@@ -499,45 +497,44 @@ impl ClientModel {
 
     /// The concrete `ModelDescriptor` for the current Agent Selection (or the
     /// unique default Model when none is chosen yet), from the catalog cached
-    /// for the Origin the open Session lives on, else the Outlook's.
+    /// for the Origin the open Session lives on, else the Landing's.
     pub fn current_model_descriptor(&self) -> Option<&ModelDescriptor> {
         self.model_picker
             .current_model_descriptor_on(self.open_origin(), self.agent_selection())
     }
 
-    /// The one-Session Approval Posture override chosen on the current
-    /// Outlook's Landing, or `None` when the next Session follows its
-    /// Provider's Setting.
+    /// The one-Session Approval Posture override chosen on the Landing, or
+    /// `None` when the next Session follows its Provider's Setting.
     pub fn landing_approval_posture(&self) -> Option<ApprovalPosture> {
-        self.landing.approval_posture(&self.outlook)
+        self.landing.approval_posture(&self.landing_origin)
     }
 
-    /// Sets or clears the one-Session Approval Posture override on the current
-    /// Outlook's Landing.
+    /// Sets or clears the one-Session Approval Posture override on the Landing.
     pub fn set_landing_approval_posture(&mut self, posture: Option<ApprovalPosture>) {
-        self.landing.set_approval_posture(&self.outlook, posture);
+        self.landing
+            .set_approval_posture(&self.landing_origin, posture);
     }
 
-    /// The Provider whose Approval Posture applies on the current Outlook's
-    /// Landing: the Landing's chosen Agent Selection's Provider, else the
-    /// Server's `new_session_agent` Provider from `Health`, else the unique
-    /// default Model's Provider in the cached catalog.
+    /// The Provider whose Approval Posture applies on the Landing: the
+    /// Landing's chosen Agent Selection's Provider, else the Server's
+    /// `new_session_agent` Provider from `Health`, else the unique default
+    /// Model's Provider in the cached catalog.
     pub fn landing_posture_provider(&self) -> Option<ProviderId> {
         self.landing_agent_selection()
             .map(|selection| selection.provider.clone())
             .or_else(|| self.worktree_provider())
             .or_else(|| {
                 self.model_picker
-                    .current_model_descriptor_on(&self.outlook, None)
+                    .current_model_descriptor_on(&self.landing_origin, None)
                     .map(|model| model.provider.clone())
             })
     }
 
-    /// The Approval Posture that the current Outlook Server's Setting gives
-    /// for `provider`, when known: this machine's `EffectiveSettings` on Local,
-    /// or the Remote's cached Model Catalog entry on a Remote.
+    /// The Approval Posture that the Landing's Server's Setting gives for
+    /// `provider`, when known: this machine's `EffectiveSettings` on Local, or
+    /// the Remote's cached Model Catalog entry on a Remote.
     pub fn landing_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
-        if self.outlook == Origin::Local {
+        if self.landing_origin == Origin::Local {
             ApprovalPosture::for_provider(
                 provider,
                 self.model_picker.kind_on(&Origin::Local, provider),
@@ -545,23 +542,23 @@ impl ClientModel {
             )
         } else {
             self.model_picker
-                .catalog_setting_posture(&self.outlook, provider)
+                .catalog_setting_posture(&self.landing_origin, provider)
         }
     }
 
-    /// Clears `outlook`'s Landing Approval Posture override if it belongs to a
+    /// Clears `origin`'s Landing Approval Posture override if it belongs to a
     /// different Provider than `selection`: a change of Provider carries
     /// nothing across.
     pub(crate) fn clear_mismatched_landing_posture(
         &mut self,
-        outlook: &Origin,
+        origin: &Origin,
         selection: Option<&AgentSelection>,
     ) {
         if let Some(selection) = selection
-            && let Some(posture) = self.landing.approval_posture(outlook)
+            && let Some(posture) = self.landing.approval_posture(origin)
             && !posture.governs(&selection.provider)
         {
-            self.landing.clear_approval_posture(outlook);
+            self.landing.clear_approval_posture(origin);
         }
     }
 
@@ -616,7 +613,7 @@ impl ClientModel {
                 "This provider does not report an approval posture".to_owned(),
             );
         };
-        match self.next_posture(&current, self.access_on(&self.outlook)) {
+        match self.next_posture(&current, self.access_on(&self.landing_origin)) {
             Ok(next) => PostureCycle::Landing(next),
             Err(why) => PostureCycle::Unavailable(why),
         }
@@ -775,12 +772,15 @@ impl ClientModel {
         };
         if self.open.route().is_none() {
             // Provisional Session or Landing.
-            let interactive =
-                self.provisional().is_none() && !self.acts_on_origin_are_refused(&self.outlook);
+            let interactive = self.provisional().is_none()
+                && !self.acts_on_origin_are_refused(&self.landing_origin);
             let posture = self
                 .provisional()
                 .and_then(|claim| claim.approval_posture())
-                .map(|chosen| self.access_on(&self.outlook).landing_posture(&chosen))
+                .map(|chosen| {
+                    self.access_on(&self.landing_origin)
+                        .landing_posture(&chosen)
+                })
                 .or_else(|| self.landing_posture());
             let posture_unknown = posture
                 .as_ref()
@@ -876,7 +876,9 @@ impl ClientModel {
                     &changed.workspace_id,
                     changed.icon.clone(),
                 );
-                if origin == &self.outlook && self.landing.workspace().id == changed.workspace_id {
+                if origin == &self.landing_origin
+                    && self.landing.workspace().id == changed.workspace_id
+                {
                     self.landing.workspace_mut().icon = changed.icon.clone();
                 }
             }
@@ -886,18 +888,20 @@ impl ClientModel {
                     &changed.workspace_id,
                     changed.description.clone(),
                 );
-                if origin == &self.outlook && self.landing.workspace().id == changed.workspace_id {
+                if origin == &self.landing_origin
+                    && self.landing.workspace().id == changed.workspace_id
+                {
                     self.landing.workspace_mut().description = changed.description.clone();
                 }
             }
             ManagedEvent::Connected(health) => {
                 self.selections.note_server_health(origin, health);
-                if origin == &self.outlook {
+                if origin == &self.landing_origin {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());
                 }
             }
-            ManagedEvent::SessionCatalogReconciled(snapshot) if origin == &self.outlook => {
+            ManagedEvent::SessionCatalogReconciled(snapshot) if origin == &self.landing_origin => {
                 self.workspace_picker
                     .adopt_workspace_paths(snapshot.workspace_paths.clone());
             }
@@ -1106,7 +1110,7 @@ impl ClientModel {
         let Some(name) = origin.remote_name() else {
             return;
         };
-        let landing_there = self.outlook == *origin;
+        let landing_there = self.landing_origin == *origin;
         let ended = self
             .open
             .route()
@@ -1246,12 +1250,12 @@ impl ClientModel {
         self.notifications.mark_incompatible(origin)
     }
 
-    /// Re-keys every model state held under renamed Remotes in one atomic
-    /// pass, preserving the Outlook, Landing memories, open Session, drafts,
+    /// Re-keys every model state held under renamed Remotes in one atomic pass,
+    /// preserving the Landing, Landing memories, open Session, drafts,
     /// submissions, views, selections, moves, recovery state, Checkout States,
     /// Sidebar listing, and Notifications in place.
     fn rename_origins(&mut self, renames: &RemoteRenames) -> Vec<NotificationChange> {
-        renames.apply_origin(&mut self.outlook);
+        renames.apply_origin(&mut self.landing_origin);
         self.connection.rename_origins(renames);
         for (origin, _) in &mut self.login_recovery.retries {
             renames.apply_origin(origin);
@@ -1341,9 +1345,11 @@ impl ClientModel {
         &mut self.drafts
     }
 
-    /// The Server the Client is turned toward.
-    pub fn outlook(&self) -> &Origin {
-        &self.outlook
+    /// The Landing's Origin, which only a deliberate choice of where to begin,
+    /// or its Pairing ending, moves. What is open may live on another:
+    /// [`Self::open_origin`].
+    pub fn landing_origin(&self) -> &Origin {
+        &self.landing_origin
     }
 
     /// How the Client's own Server and every Origin it reads stand.
@@ -1405,8 +1411,10 @@ impl ClientModel {
     /// Opens the Issues browser, reading the Remotes paired as they now are.
     pub fn arrive_at_issues(&mut self) {
         let remotes = self.paired_remotes();
-        self.issues
-            .stand_in(self.outlook.clone(), self.landing.workspace().clone());
+        self.issues.stand_in(
+            self.landing_origin.clone(),
+            self.landing.workspace().clone(),
+        );
         self.issues.arrive(remotes);
     }
 
@@ -1552,7 +1560,7 @@ impl ClientModel {
         self.notifications.withdraw_all()
     }
 
-    /// Records a Notice when turning the Outlook demoted Attachment labels in
+    /// Records a Notice when moving the Landing demoted Attachment labels in
     /// the current draft to plain text.
     pub(crate) fn note_left_behind_attachments(
         &mut self,
@@ -1700,10 +1708,10 @@ impl ClientModel {
     /// Turns the Client toward another Server. What it had open on the one it
     /// turns from is let go of by whoever turns it, which knows what else
     /// leaving that Session gives up.
-    pub(crate) fn turn_to(&mut self, outlook: Origin) {
-        self.outlook = outlook.clone();
-        self.workspace_picker.adopt_outlook(outlook.clone());
-        if let Some(paths) = self.checkouts_and_paths.paths_for(&outlook) {
+    pub(crate) fn turn_to(&mut self, origin: Origin) {
+        self.landing_origin = origin.clone();
+        self.workspace_picker.adopt_origin(origin.clone());
+        if let Some(paths) = self.checkouts_and_paths.paths_for(&origin) {
             self.workspace_picker.adopt_workspace_paths(paths);
         }
         self.workspace_picker
@@ -1741,7 +1749,7 @@ impl ClientModel {
     pub fn worktree_picker_origin(&self) -> &Origin {
         match self.worktree_picker.purpose() {
             Some(DestinationPurpose::Move { session }) => &session.origin,
-            _ => &self.outlook,
+            _ => &self.landing_origin,
         }
     }
 
@@ -1755,9 +1763,8 @@ impl ClientModel {
                 .projection()
                 .filter(|_| self.open.reference() == Some(session))
                 .map(|open| &open.snapshot().session.workspace),
-            _ => {
-                (*self.directory_browser.server() == self.outlook).then(|| self.landing.workspace())
-            }
+            _ => (*self.directory_browser.server() == self.landing_origin)
+                .then(|| self.landing.workspace()),
         }
     }
 
@@ -1939,17 +1946,16 @@ impl ClientModel {
         self.connection.present_recovery(origin);
     }
 
-    /// The Remote the open Session lives on — or, where none is open, the
-    /// one the Outlook is turned toward — once its loss is the reader's to
-    /// see — outlived its grace — with the schedule its recovery is on. A
-    /// remote Subagent opened inside a tree spanning Servers lives apart from
-    /// the Outlook, which stays live beside it, so the banner answers for
-    /// where the open Session lives. That is narrower than the glossary's
-    /// Unreachable, which [`Connection::is_unreachable`] answers from the
-    /// first failed attempt: this is what a banner draws, so a momentary drop
-    /// draws nothing. Nothing is answered for a Remote the client has left,
-    /// nor for the Client's own Server, whose loss stands the whole frame
-    /// down instead.
+    /// The Remote the open Session lives on — or, where none is open, the one
+    /// the Landing stands on — once its loss is the reader's to see — outlived
+    /// its grace — with the schedule its recovery is on. A remote Subagent
+    /// opened inside a tree spanning Servers lives apart from the Landing,
+    /// which stays live beside it, so the banner answers for where the open
+    /// Session lives. That is narrower than the glossary's Unreachable, which
+    /// [`Connection::is_unreachable`] answers from the first failed attempt:
+    /// this is what a banner draws, so a momentary drop draws nothing. Nothing
+    /// is answered for a Remote the client has left, nor for the Client's own
+    /// Server, whose loss stands the whole frame down instead.
     pub fn unreachable_remote(&self) -> Option<UnreachableRemote<'_>> {
         let origin = self.open_origin();
         let recovery = self.connection.presented_recovery(origin)?;
@@ -1959,20 +1965,20 @@ impl ClientModel {
         })
     }
 
-    /// Where the open Session lives, and otherwise the Outlook: the Origin
+    /// Where the open Session lives, and otherwise the Landing: the Origin
     /// whatever a Client reads of the open Session answers for — its banner,
     /// the names its Server's catalog gives its Provider and Model, and the
-    /// word that its Server is newer than this Client. A remote Subagent
-    /// opened inside a tree spanning Servers lives apart from the Outlook.
+    /// word that its Server is newer than this Client. A remote Subagent opened
+    /// inside a tree spanning Servers lives apart from the Landing.
     pub fn open_origin(&self) -> &Origin {
         self.open
             .route()
-            .map_or(&self.outlook, |route| &route.origin)
+            .map_or(&self.landing_origin, |route| &route.origin)
     }
 
-    /// Whether the Remote the Outlook is currently turned toward is Unreachable.
-    pub fn outlook_is_unreachable(&self) -> bool {
-        self.connection.is_unreachable(&self.outlook)
+    /// Whether the Remote the Landing stands on is Unreachable.
+    pub fn landing_is_unreachable(&self) -> bool {
+        self.connection.is_unreachable(&self.landing_origin)
     }
 
     /// Whether the open Session's Origin is an Unreachable Remote.
@@ -2007,11 +2013,11 @@ impl ClientModel {
         Some(refusal)
     }
 
-    /// Refuses an act bound for the current Outlook if it is an Unreachable
+    /// Refuses an act bound for the Landing's Origin if it is an Unreachable
     /// Remote; see [`Self::refuse_origin_if_unreachable`].
-    pub fn refuse_outlook_if_unreachable(&mut self) -> Option<String> {
-        let outlook = self.outlook.clone();
-        self.refuse_origin_if_unreachable(&outlook)
+    pub fn refuse_landing_if_unreachable(&mut self) -> Option<String> {
+        let origin = self.landing_origin.clone();
+        self.refuse_origin_if_unreachable(&origin)
     }
 
     /// Refuses an act bound for the open Session when its Origin is an
@@ -2024,10 +2030,10 @@ impl ClientModel {
 
     /// Refuses a Semantic Command offered to `client` whose reach is
     /// [`crate::commands::SemanticReach::Origin`] when the Server its work
-    /// travels to — the open Session's for what acts on it, the Outlook's
-    /// otherwise — is an Unreachable Remote. Commands owned by another Client (such as a
-    /// TUI-only command asked of the desktop app) are skipped so they keep
-    /// their client-ownership sentence instead.
+    /// travels to — the open Session's for what acts on it, the Landing's
+    /// otherwise — is an Unreachable Remote. Commands owned by another Client
+    /// (such as a TUI-only command asked of the desktop app) are skipped so
+    /// they keep their client-ownership sentence instead.
     pub fn refuse_command_if_unreachable(
         &mut self,
         id: crate::commands::SemanticCommandId,
@@ -2042,7 +2048,7 @@ impl ClientModel {
 
     /// Refuses a submitted composer draft naming a slash command offered to
     /// `client` whose reach is [`crate::commands::SemanticReach::Origin`] when
-    /// the current Outlook is an Unreachable Remote, reusing the catalog's
+    /// the Landing's Origin is an Unreachable Remote, reusing the catalog's
     /// canonical slash-command matcher (ADR-0084).
     pub fn refuse_slash_if_unreachable(
         &mut self,
@@ -2061,7 +2067,7 @@ impl ClientModel {
             .open
             .route()
             .map(|route| route.origin.clone())
-            .unwrap_or_else(|| self.outlook.clone());
+            .unwrap_or_else(|| self.landing_origin.clone());
         let refusal = self.connection.unreachable_picture_refusal(&target)?;
         self.connection.present_recovery_now(&target);
         self.submissions.say_unreachable(refusal.clone());
@@ -2076,13 +2082,12 @@ impl ClientModel {
             .route()
             .filter(|open| open.session_id == session_id)
             .cloned()
-            .unwrap_or_else(|| self.in_outlook(session_id))
+            .unwrap_or_else(|| self.on_landing_origin(session_id))
     }
 
-    /// The Session `session_id` names on the Server the Outlook is turned
-    /// toward.
-    pub fn in_outlook(&self, session_id: SessionId) -> SessionReference {
-        SessionReference::new(self.outlook.clone(), session_id)
+    /// The Session `session_id` names on the Landing's Server.
+    pub fn on_landing_origin(&self, session_id: SessionId) -> SessionReference {
+        SessionReference::new(self.landing_origin.clone(), session_id)
     }
 
     /// Carries the main view into `target` at once, before anything of it
@@ -2143,8 +2148,8 @@ impl ClientModel {
         self.open.fail_opening(error);
     }
 
-    /// Takes an event from the open Session's stream, on the Server the
-    /// Outlook names, and says what it came to.
+    /// Takes an event from the open Session's stream, on the Server the Landing
+    /// names, and says what it came to.
     pub(crate) fn take_session_event(
         &mut self,
         event: SessionEvent,
@@ -2164,7 +2169,7 @@ impl ClientModel {
                 .any(|change| matches!(change, SessionChange::ApprovalPostureChanged { .. })),
             SessionEvent::Refreshing => false,
         };
-        let taken = self.open.take_event(&self.outlook, event)?;
+        let taken = self.open.take_event(&self.landing_origin, event)?;
         self.look_from_view();
         if posture_landed && let Some(reference) = self.open.reference() {
             if self
@@ -2222,7 +2227,7 @@ impl ClientModel {
     }
 
     /// Resolve the opener against saved local pairings, including a child
-    /// session on a different machine than the sidebar's outlook.
+    /// session on a different machine than the landing's.
     pub fn access_target(
         &self,
         target: crate::access::AccessTarget<'_>,

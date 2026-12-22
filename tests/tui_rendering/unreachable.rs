@@ -1,4 +1,4 @@
-//! A Remote that stops answering while the Outlook is turned toward it.
+//! A Remote that stops answering while the Landing stands on it.
 //!
 //! Losing a Remote is scoped to that Remote: everything the Client offers that
 //! does not touch it stays as live as it ever was, and only the local Server's
@@ -114,7 +114,7 @@ fn the_banner_names_the_remote_above_the_composer_and_leaves_when_it_answers() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take the remote answering again");
@@ -215,7 +215,7 @@ fn a_remote_its_relay_joins_nothing_more_for_says_which_cap_and_what_to_do_until
     );
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take the remote answering again");
@@ -316,7 +316,7 @@ fn a_remote_its_relay_joins_under_another_account_says_so_and_what_to_do_until_i
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take the remote answering again");
@@ -598,7 +598,7 @@ fn a_login_the_offer_led_to_has_the_remote_tried_again_at_once_once_done() {
     let [ApplicationTransition::RetryCatalogOrigin(retry)] = retries.as_slice() else {
         panic!("the remote waiting on the relay is tried again at once: {retries:?}");
     };
-    assert_eq!(retry.outlook(), &studio());
+    assert_eq!(retry.origin(), &studio());
     assert!(application.take_relay_retries().is_empty(), "and once only");
 }
 
@@ -648,7 +648,7 @@ fn once_its_relay_is_logged_in_at_again_the_remote_offers_to_try_again() {
     else {
         panic!("with the login standing again, the offer tries the remote again at once");
     };
-    assert_eq!(request.outlook(), &studio());
+    assert_eq!(request.origin(), &studio());
 }
 
 #[test]
@@ -860,7 +860,7 @@ fn exit_passes_even_under_the_local_servers_own_modal() {
 }
 
 #[test]
-fn turning_the_outlook_away_from_an_unreachable_remote_still_works() {
+fn moving_the_landing_away_from_an_unreachable_remote_still_works() {
     let mut application = application_looking_at_studio();
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     grace_elapses(&mut application, studio());
@@ -896,8 +896,8 @@ fn turning_the_outlook_away_from_an_unreachable_remote_still_works() {
     crate::tui_rendering::support::key(&mut application, KeyCode::Up);
     let transition = crate::tui_rendering::support::key(&mut application, KeyCode::Enter);
     assert!(
-        matches!(transition, ApplicationTransition::TurnOutlook { .. }),
-        "turning the outlook back to Local is the reader's own to do: {transition:?}"
+        matches!(transition, ApplicationTransition::MoveLanding { .. }),
+        "moving the landing back to Local is the reader's own to do: {transition:?}"
     );
 }
 
@@ -907,7 +907,7 @@ fn the_banners_try_again_invokes_the_command_the_sidebar_row_invokes() {
     studio_stops_answering(&mut application, 2, Duration::from_secs(3));
     grace_elapses(&mut application, studio());
 
-    // A key naming no Remote means the one the Outlook is turned toward.
+    // A key naming no Remote means the one the Landing stands on.
     let ApplicationTransition::RetryCatalogOrigin(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::RemoteRetry,
@@ -916,7 +916,7 @@ fn the_banners_try_again_invokes_the_command_the_sidebar_row_invokes() {
     else {
         panic!("a retry restarts the remote's catalog stream and asks it afresh");
     };
-    assert_eq!(request.outlook(), &studio());
+    assert_eq!(request.origin(), &studio());
 
     studio_stops_answering(&mut application, 3, Duration::from_secs(3));
     grace_elapses(&mut application, studio());
@@ -936,7 +936,7 @@ fn the_banners_try_again_invokes_the_command_the_sidebar_row_invokes() {
     else {
         panic!("a press on the banner's affordance retries the same remote");
     };
-    assert_eq!(clicked.outlook(), &studio());
+    assert_eq!(clicked.origin(), &studio());
 }
 
 #[test]
@@ -1052,7 +1052,7 @@ fn an_intervention_waits_out_of_sight_until_its_remote_answers() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take the remote answering again");
@@ -1064,7 +1064,7 @@ fn an_intervention_waits_out_of_sight_until_its_remote_answers() {
 }
 
 #[test]
-fn the_outlook_stays_turned_toward_a_remote_that_merely_stops_answering() {
+fn the_landing_stays_on_a_remote_that_merely_stops_answering() {
     let mut application = application_looking_at_studio();
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     grace_elapses(&mut application, studio());
@@ -1072,7 +1072,7 @@ fn the_outlook_stays_turned_toward_a_remote_that_merely_stops_answering() {
     let landing = rendered_application_rows(&application).join("\n");
     assert!(
         landing.contains("studio · ."),
-        "a remote that becomes unreachable does not turn the outlook: {landing}"
+        "a remote that becomes unreachable does not move the landing: {landing}"
     );
 }
 
@@ -1136,7 +1136,7 @@ fn a_held_intervention_does_not_advertise_a_key_that_would_be_refused() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take the remote answering again");
@@ -1161,16 +1161,16 @@ fn the_banners_retry_works_with_the_sidebar_narrowed_away_from_the_remote() {
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::RemoteRetry,
         )))
-        .expect("retry the remote the outlook is turned toward")
+        .expect("retry the remote the landing stands on")
     else {
         panic!("the banner's retry does not depend on the sidebar listing the remote");
     };
-    assert_eq!(request.outlook(), &studio());
+    assert_eq!(request.origin(), &studio());
 
     // A Remote that is answering has nothing to retry.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take the remote answering again");
@@ -1247,7 +1247,7 @@ fn a_fatal_error_that_lowers_the_modal_is_not_overruled_by_a_later_grace() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::Fatal("the connection cannot be made".to_owned()),
         })
         .expect("take the fatal error");
@@ -1274,12 +1274,12 @@ fn a_fatal_error_that_lowers_the_modal_is_not_overruled_by_a_later_grace() {
 #[test]
 fn a_remote_whose_pairing_ends_stops_being_merely_unreachable() {
     let mut application = shaman::tui::Application::default();
-    // The Outlook is Local throughout; studio is reached only as a background
+    // The Landing is Local throughout; studio is reached only as a background
     // Origin, the way All workspaces keeps it.
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteFailed {
                 status: shaman::protocol::RemoteStatus::Revoked,
                 message: "the pairing was ended".to_owned(),
@@ -1339,7 +1339,7 @@ fn an_open_panel_leaves_the_frame_when_its_origin_stops_answering() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take the remote answering again");
@@ -1351,8 +1351,8 @@ fn an_open_panel_leaves_the_frame_when_its_origin_stops_answering() {
     );
 }
 
-/// Turns the Outlook toward `studio` through the Connect picker, the way a
-/// reader does.
+/// Moves the Landing to `studio` through the Connect picker, the way a reader
+/// does.
 fn turn_toward_studio(application: &mut Application) {
     if !application.client_model().access_reading().ready {
         crate::support::drawn::access_snapshot(application);
@@ -1397,12 +1397,12 @@ fn turn_toward_studio(application: &mut Application) {
     assert!(
         matches!(
             turned,
-            ApplicationTransition::TurnOutlook {
-                outlook: Origin::Remote(_),
+            ApplicationTransition::MoveLanding {
+                origin: Origin::Remote(_),
                 ..
             }
         ),
-        "the fixture turns the outlook toward studio: {turned:?}"
+        "the fixture moves the landing to studio: {turned:?}"
     );
 }
 
@@ -1505,7 +1505,7 @@ fn a_working_turn_is_stilled_with_no_interrupt_while_keeping_the_tui_banner_and_
     // When studio answers again, counting and interrupt guidance return and the banner leaves.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take studio answering again");
@@ -1564,7 +1564,7 @@ fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_re
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take studio answering again");
@@ -1623,7 +1623,7 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
     // When studio answers, the TUI queues AttachSession to open the Session automatically.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::SessionCatalogReconciled(
                 shaman::protocol::SessionCatalogSnapshot {
                     session_ids: vec![target.session_id],
@@ -1640,8 +1640,8 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
         "recovering studio reattaches the waiting Session automatically"
     );
 
-    // If the reader leaves (turns Outlook back to Local) before studio answers,
-    // recovery does not pull them back.
+    // If the reader leaves (moves the Landing back to Local) before studio
+    // answers, recovery does not pull them back.
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     application
         .handle_event(ApplicationEvent::OriginSessionAttachFailed {
@@ -1679,16 +1679,16 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
     assert!(
         matches!(
             turned,
-            ApplicationTransition::TurnOutlook {
-                outlook: Origin::Local,
+            ApplicationTransition::MoveLanding {
+                origin: Origin::Local,
                 ..
             }
         ),
-        "reader turns Outlook back to Local: {turned:?}"
+        "reader moves the Landing back to Local: {turned:?}"
     );
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take studio answering after reader left");
@@ -1823,7 +1823,7 @@ fn subagent_picker_holds_intervention_suffixes_and_subagent_open_waits_while_unr
         .expect("take unreachable attach failure on subagent");
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("take studio answering again");

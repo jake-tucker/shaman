@@ -168,11 +168,11 @@ impl WorkspacePickerView {
         }
     }
 
-    pub(super) fn forget_origin(&mut self, outlook: &Origin) {
+    pub(super) fn forget_origin(&mut self, origin: &Origin) {
         if self
             .menu
             .as_ref()
-            .is_some_and(|menu| menu.origin == *outlook)
+            .is_some_and(|menu| menu.origin == *origin)
         {
             self.menu = None;
         }

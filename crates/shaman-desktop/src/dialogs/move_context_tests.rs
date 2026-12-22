@@ -152,7 +152,7 @@ fn move_picker_opens_swaps_to_workspace_and_directory_browser_and_esc_steps_back
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::MovePicker,
             request_id: req_id,
             result: Ok(resolved),
@@ -301,7 +301,7 @@ fn move_bare_repository_asks_which_worktree_and_esc_withdraws_question() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::MovePicker,
             request_id: move_req,
             result: Ok(resolved),
@@ -349,7 +349,7 @@ fn move_bare_repository_asks_which_worktree_and_esc_withdraws_question() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::MoveWorkspace,
             request_id: ws_req,
             result: Ok(bare_resolved),
@@ -397,7 +397,7 @@ fn move_refusals_appear_in_the_picker_that_asked_and_sidekick_session_cannot_be_
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::MovePicker,
             request_id: req_id,
             result: Ok(resolved),
@@ -497,7 +497,7 @@ fn move_refusals_appear_in_the_picker_that_asked_and_sidekick_session_cannot_be_
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::MoveWorkspace,
             request_id: resolve_id,
             result: Err("Cannot inspect bare repository".to_owned()),
@@ -608,7 +608,7 @@ fn move_under_way_readings_composer_line_answers_failure_stop_and_band_update() 
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::MovePicker,
             request_id: req_id,
             result: Ok(resolved),

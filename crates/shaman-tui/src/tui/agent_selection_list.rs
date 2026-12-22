@@ -264,7 +264,7 @@ impl AgentSelectionList {
     }
 
     /// Forgets the rows and the scope along with them, for a list that will
-    /// next be about another Outlook.
+    /// next be about another Origin.
     pub(super) fn clear(&mut self) {
         self.providers.clear();
         self.provider_scope = None;

@@ -176,7 +176,7 @@ fn remote_landing_paths_and_session_names_follow_the_remote_path_style() {
         let session_id = SessionId::new();
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Origin::Remote("studio".into()),
+                origin: Origin::Remote("studio".into()),
                 event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                     workspace_paths: WorkspacePaths {
                         home: home.map(str::to_owned),
@@ -232,7 +232,7 @@ fn the_workspace_picker_offers_no_remotes_sidekick_workspace() {
     let ids = [SessionId::new(), SessionId::new()];
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".into()),
+            origin: Origin::Remote("studio".into()),
             event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                 workspace_paths: WorkspacePaths {
                     home: Some("/home/Remote".into()),
@@ -310,7 +310,7 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
             let id = SessionId::new();
             application
                 .handle_event(ApplicationEvent::OriginCatalog {
-                    outlook: Origin::Remote("studio".into()),
+                    origin: Origin::Remote("studio".into()),
                     event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                         workspace_paths: WorkspacePaths {
                             home: Some(home.into()),
@@ -398,7 +398,7 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
                 // in, which the Sidebar's selector offers by the name the
                 // Remote's own path style gives it.
                 let ApplicationTransition::DetachSessionAndResolveWorkspace {
-                    outlook,
+                    origin,
                     request_id,
                     request,
                 } = application
@@ -413,7 +413,7 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
                 assert_eq!(request.path, std::path::Path::new(path));
                 application
                     .handle_event(ApplicationEvent::WorkspaceResolved {
-                        outlook,
+                        origin,
                         surface: shaman::tui::WorkspaceResolutionSurface::WorkspacePicker,
                         request_id,
                         result: Ok(shaman::protocol::ResolvedWorkspace::directory(request.path)),

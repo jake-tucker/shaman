@@ -160,7 +160,7 @@ impl Window {
                 tx.focus_when_shown("invite-retry", true);
             }
             Command::ConnectReviewBack => self.model.leave_verification(),
-            Command::OutlookSelect => {
+            Command::LandingMove => {
                 if let Some(saved) = self.model.paired_remote()
                     && let Some(target) = self
                         .model
@@ -169,12 +169,12 @@ impl Window {
                         .iter()
                         .find(|r| r.fingerprint == saved.fingerprint)
                 {
-                    let outlook = shaman_protocol::Origin::Remote(target.name.clone());
+                    let origin = shaman_protocol::Origin::Remote(target.name.clone());
                     self.close_invite();
                     if self.settings.is_open() {
                         self.close_settings(tx);
                     }
-                    self.turn_outlook(outlook);
+                    self.move_landing(origin);
                 }
             }
             Command::ConnectConfirm if self.model.has_retarget_warning() => {
@@ -691,7 +691,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
         panel.child(action(
             kit,
             format!("Look into {}", saved.name),
-            Command::OutlookSelect,
+            Command::LandingMove,
             0,
         ))
     } else if w.model.pairing().needs_save() {

@@ -180,7 +180,7 @@ async fn a_pairing_formed_directly_gains_a_relay_way_and_is_reached_through_it_o
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -253,7 +253,7 @@ async fn closing_the_listener_suspends_invite_only_dual_ports_without_unpairing(
     laptop.log_in(&relay, "583231", "octocat").await;
     let mut catalog = laptop
         .client
-        .outlook(Origin::Remote(REMOTE.into()))
+        .for_origin(Origin::Remote(REMOTE.into()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -302,7 +302,7 @@ async fn a_remote_whose_listener_is_turned_off_is_carried_through_a_relay_it_lea
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -349,7 +349,7 @@ async fn a_relay_way_no_longer_offered_is_dropped_and_no_longer_dialled() {
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -533,7 +533,7 @@ async fn the_telling_ends_with_the_pairing_on_either_side() {
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -581,7 +581,7 @@ async fn a_login_needing_renewal_withdraws_no_relay_way_and_the_remote_recovers_
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -737,7 +737,7 @@ async fn a_lapse_told_before_the_join_is_cut_leaves_a_relay_only_remote_its_way(
     let relayed = Way::Relay(relay.address.clone());
     let mut catalog = laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,
@@ -854,7 +854,7 @@ async fn what_a_remote_tells_is_stored_no_more_often_than_the_store_interval() {
     let mut catalog = paired
         .laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut catalog).await,

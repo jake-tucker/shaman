@@ -671,7 +671,7 @@ async fn the_tui_prepares_a_worktree_named_from_its_prompt_and_starts_its_sessio
                 .unwrap();
         }
         let ApplicationTransition::ResolveWorkspace {
-            outlook,
+            origin,
             surface,
             request_id,
             request,
@@ -681,7 +681,7 @@ async fn the_tui_prepares_a_worktree_named_from_its_prompt_and_starts_its_sessio
         };
         let resolved = answered(post("/v1/workspaces/resolve").json(&request)).await;
         app.handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result: Ok(resolved),

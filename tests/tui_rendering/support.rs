@@ -493,9 +493,9 @@ pub fn reveal_sidebar_listing(
         ApplicationTransition::ReconcileCatalogOrigins { requests, .. } => requests,
         other => panic!("revealing the sidebar asks for its sessions, not {other:?}"),
     };
-    assert!(requests.iter().any(|request| request.outlook() == origin));
+    assert!(requests.iter().any(|request| request.origin() == origin));
     for request in requests {
-        let sessions = if request.outlook() == origin {
+        let sessions = if request.origin() == origin {
             std::mem::take(&mut sessions)
         } else {
             Vec::new()
@@ -600,10 +600,10 @@ pub fn press_new_session(application: &mut Application) -> ApplicationTransition
     .expect("press the new-session affordance")
 }
 
-/// The Workspace resolution `transition` asks of a Server, if it asks one:
-/// the Outlook asked, the surface its answer is delivered to, the request's
-/// id, and the request. A Workspace chosen in the picker, which lets go of the
-/// open Session, is answered as the picker's.
+/// The Workspace resolution `transition` asks of a Server, if it asks one: the Origin
+/// asked, the surface its answer is delivered to, the request's id, and
+/// the request. A Workspace chosen in the picker, which lets go of the open
+/// Session, is answered as the picker's.
 pub fn workspace_resolution(
     transition: &ApplicationTransition,
 ) -> Option<(
@@ -614,17 +614,17 @@ pub fn workspace_resolution(
 )> {
     match transition {
         ApplicationTransition::ResolveWorkspace {
-            outlook,
+            origin,
             surface,
             request_id,
             request,
-        } => Some((outlook.clone(), *surface, *request_id, request.clone())),
+        } => Some((origin.clone(), *surface, *request_id, request.clone())),
         ApplicationTransition::DetachSessionAndResolveWorkspace {
-            outlook,
+            origin,
             request_id,
             request,
         } => Some((
-            outlook.clone(),
+            origin.clone(),
             WorkspaceResolutionSurface::WorkspacePicker,
             *request_id,
             request.clone(),
@@ -640,7 +640,7 @@ pub fn answer_workspace_resolution(
     application: &mut Application,
     transition: ApplicationTransition,
 ) -> ApplicationTransition {
-    let Some((outlook, surface, request_id, request)) = workspace_resolution(&transition) else {
+    let Some((origin, surface, request_id, request)) = workspace_resolution(&transition) else {
         return transition;
     };
     let base = request
@@ -656,7 +656,7 @@ pub fn answer_workspace_resolution(
         });
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result,
@@ -1241,7 +1241,7 @@ pub fn listed_session(
     }))
 }
 
-/// An Application whose Outlook the reader has turned toward the Remote named
+/// An Application whose Landing the reader has moved to the Remote named
 /// `studio`, reached the way they reach it: through the Connect picker.
 pub fn application_looking_at_studio() -> Application {
     let mut application = super::support::access_application();
@@ -1294,7 +1294,7 @@ pub fn studio_stops_answering_because(
 ) {
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: shaman::protocol::Origin::Remote("studio".to_owned()),
+            origin: shaman::protocol::Origin::Remote("studio".to_owned()),
             event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
                 attempt,
                 retry_in,
@@ -1341,9 +1341,9 @@ pub fn own_server_replaced(application: &mut Application) -> ApplicationTransiti
 
 /// The grace period for one Origin's loss runs out, which is what lets the
 /// loss be drawn at all.
-pub fn grace_elapses(application: &mut Application, outlook: shaman::protocol::Origin) {
+pub fn grace_elapses(application: &mut Application, origin: shaman::protocol::Origin) {
     application
-        .handle_event(ApplicationEvent::ReconnectGraceElapsed(outlook))
+        .handle_event(ApplicationEvent::ReconnectGraceElapsed(origin))
         .expect("elapse the reconnect grace period");
 }
 

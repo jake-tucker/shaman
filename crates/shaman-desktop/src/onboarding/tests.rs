@@ -580,10 +580,8 @@ fn roots_step_validates_browses_with_directory_browser_saves_and_marks_onboarded
         .into_iter()
         .find_map(|ask| match ask {
             Ask::Runtime(RuntimeRequest::ListDirectory {
-                outlook,
-                listing_id,
-                ..
-            }) => Some((outlook, listing_id)),
+                origin, listing_id, ..
+            }) => Some((origin, listing_id)),
             _ => None,
         })
         .expect("expected ListDirectory ask");

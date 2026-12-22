@@ -1,11 +1,10 @@
 //! The band: the strip above the main view and the Aside, which holds the open Session's header, with what the Session
 //! links and its branch's git actions ([`crate::pr::band`]), the Command Palette button and the Aside's toggle at its
-//! end. The header is the open Session's Icon and Title, then its Workspace, preceded by its Remote where
-//! its Origin is one, and its Checkout State; on the Landing it says "New session", then "on studio" where the Outlook
-//! is turned toward the Remote "studio"; for the Provisional Session, the Title its Prompt gives and the place it
-//! claims, "new worktree" while the Worktree it begins in is made. What it says, and by what rules,
-//! is the model's reading of the header ([`SessionHeader`]), which the TUI's Session header reads too; how it is laid
-//! out is the band's.
+//! end. The header is the open Session's Icon and Title, then its Workspace, preceded by its Remote where its Origin is
+//! one, and its Checkout State; on the Landing it says "New session", then "on studio" where the Landing stands on the
+//! Remote "studio"; for the Provisional Session, the Title its Prompt gives and the place it claims, "new worktree"
+//! while the Worktree it begins in is made. What it says, and by what rules, is the model's reading of the header
+//! ([`SessionHeader`]), which the TUI's Session header reads too; how it is laid out is the band's.
 //!
 //! Above the Sidebar the band is Rune's split view's: it holds the Sidebar's toggle, after the traffic lights on a Mac.
 //! Where the window's own controls stand over the band is the platform's (`src/platform.rs`): the traffic lights before
@@ -35,7 +34,7 @@ use crate::window::{HeldSessionCache, Window};
 /// What the band says on the Landing, where no Session is open.
 pub(crate) const NEW_SESSION: &str = "New session";
 
-/// What leads the Remote the Landing is turned toward, after "New session".
+/// What leads the Remote the Landing stands on, after "New session".
 pub(crate) const ON: &str = "on";
 
 /// What the Aside's toggle is called while the Aside is hidden, and while it shows.
@@ -314,10 +313,12 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
         // The Provisional Session is named by the Title its Prompt gives and the place it claims, a new Worktree until
         // the one it begins in exists, and nothing it cannot read yet: the Checkout State comes as the Server answers.
         if let Some(claimed) = crate::landing::claimed(window) {
-            let mut header = window.model.header_of(window.model.outlook(), &claimed);
+            let mut header = window
+                .model
+                .header_of(window.model.landing_origin(), &claimed);
             header.checkout = None;
             let owned = OwnedSessionHeader::from_header(
-                window.model.outlook().clone(),
+                window.model.landing_origin().clone(),
                 window.model.unreachable_remote().is_some(),
                 &header,
             );
@@ -348,11 +349,11 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
         }
         let line = line.child(title(NEW_SESSION.to_owned(), fit, kit));
         // Toward a Remote, the Landing says which — and `unreachable` after it when it stopped answering.
-        return match window.model.outlook().remote_name() {
+        return match window.model.landing_origin().remote_name() {
             Some(remote) => {
                 let mut line = line.child(
                     text(format!("{ON} {remote}"))
-                        .key("band-outlook")
+                        .key("band-origin")
                         .font(kit.ty.small)
                         .color(kit.c.text_muted)
                         .truncate()
@@ -361,8 +362,11 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
                 if window.model.unreachable_remote().is_some() {
                     line = line.child(unreachable_badge(kit));
                 } else {
-                    line =
-                        line.children(crate::restricted::tag(window, window.model.outlook(), kit));
+                    line = line.children(crate::restricted::tag(
+                        window,
+                        window.model.landing_origin(),
+                        kit,
+                    ));
                 }
                 line
             }

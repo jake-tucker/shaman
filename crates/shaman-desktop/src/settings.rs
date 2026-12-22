@@ -1456,7 +1456,7 @@ pub(crate) fn default_value_words(descriptor: &SettingDescriptor) -> String {
         .unwrap_or_else(|| "None".to_owned())
 }
 
-/// Path facts for this machine's Server (which always owns Settings, regardless of active Outlook).
+/// Path facts for this machine's Server (which always owns Settings, regardless of Landing's Origin).
 pub(crate) fn local_workspace_paths(window: &Window) -> WorkspacePaths {
     window
         .model

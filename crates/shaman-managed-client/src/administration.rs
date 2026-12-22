@@ -1,8 +1,8 @@
 //! A Client's administration of its own Server: its Settings and Onboarding,
 //! where a Client with no directory of its own opens, the Pairings it serves
-//! and redeems, the Relays it keeps, and its updater. None of it is
-//! anything a Peer may ask, so it is never turned toward an Outlook: it is
-//! sent to the local Server the descriptor names, with that Server's token.
+//! and redeems, the Relays it keeps, and its updater. None of it is anything a
+//! Peer may ask, so it is never sent for an Origin: it is sent to the
+//! local Server the descriptor names, with that Server's token.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Serialize, de::DeserializeOwned};
@@ -83,9 +83,9 @@ impl Administration {
     }
 
     /// The Workspace most recently worked in on this Server, or `request`'s
-    /// fallback where none can be opened: where a Client with no directory
-    /// of its own to begin in opens. Only a Client's own Server is asked,
-    /// since such a Client opens with its Outlook there.
+    /// fallback where none can be opened: where a Client with no directory of
+    /// its own to begin in opens. Only a Client's own Server is asked, since
+    /// such a Client opens with its Landing there.
     pub async fn recent_workspace(
         &self,
         request: crate::protocol::RecentWorkspaceRequest,

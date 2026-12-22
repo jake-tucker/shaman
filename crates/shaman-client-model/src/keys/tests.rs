@@ -47,7 +47,7 @@ fn the_queued_prompts_take_the_keys_and_hand_the_one_selected_to_the_act_asked()
     assert_eq!(
         applied.transition,
         ClientTransition::CancelPrompt {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             prompt_id: second.id
         }
     );
@@ -116,7 +116,7 @@ fn an_interrupt_asks_for_a_second_press_and_then_stops_the_working_turn_keeping_
         }
     );
 
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     assert_eq!(
         act(&mut model, ReaderAct::ConfirmInterrupt(now)).transition,
         ClientTransition::InterruptSession {
@@ -221,7 +221,7 @@ fn a_monitoring_sessions_interrupt_stops_its_watches_and_says_so_until_that_fail
     let mut session = snapshot();
     session.session.monitoring_since = Some(SessionTimestamp(7));
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     let now = crate::fixtures::start();
 
     act(&mut model, ReaderAct::RequestInterrupt(now));
@@ -264,7 +264,7 @@ fn editing_a_queued_prompt_waits_for_cancel_then_restores_bindings_and_pushes_pr
     }];
     session.prompts = vec![prompt.clone()];
     let mut model = open_on(&session);
-    let key = crate::draft::DraftKey::Session(model.in_outlook(session.session.id));
+    let key = crate::draft::DraftKey::Session(model.on_landing_origin(session.session.id));
     write(&mut model, "In-progress thought");
 
     act(&mut model, ReaderAct::OpenQueuedPrompts);
@@ -272,7 +272,7 @@ fn editing_a_queued_prompt_waits_for_cancel_then_restores_bindings_and_pushes_pr
     assert_eq!(
         applied.transition,
         ClientTransition::CancelPrompt {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             prompt_id: prompt.id,
         }
     );
@@ -335,7 +335,7 @@ fn editing_a_queued_prompt_that_gets_delivered_first_leaves_draft_and_history_un
     let prompt = queued_prompt("About to start", 1);
     session.prompts = vec![prompt.clone()];
     let mut model = open_on(&session);
-    let key = crate::draft::DraftKey::Session(model.in_outlook(session.session.id));
+    let key = crate::draft::DraftKey::Session(model.on_landing_origin(session.session.id));
     write(&mut model, "Keep my draft");
 
     act(&mut model, ReaderAct::EditQueuedPrompt(prompt.id));
@@ -378,7 +378,7 @@ fn cancel_selected_prompt_clears_composer_line_and_skips_unadmitted_prompts() {
     assert_eq!(
         applied.transition,
         ClientTransition::CancelPrompt {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             prompt_id: admitted.id,
         }
     );
@@ -410,7 +410,7 @@ fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_
     assert_eq!(
         promoted.transition,
         ClientTransition::PromotePrompt {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             prompt_id: second.id,
         }
     );
@@ -418,7 +418,7 @@ fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_
     assert_eq!(
         cancelled.transition,
         ClientTransition::CancelPrompt {
-            session: model.in_outlook(session.session.id),
+            session: model.on_landing_origin(session.session.id),
             prompt_id: first.id,
         }
     );
@@ -426,7 +426,7 @@ fn direct_promote_and_cancel_act_on_the_named_prompt_including_on_a_pre_b3_idle_
     // Toward a pre-B3 Remote whose idle Session still reports a queued Prompt: shown as reported
     // and its cancel asks that Remote to cancel it.
     let remote = Origin::Remote("legacy".to_owned());
-    act(&mut model, ReaderAct::TurnOutlook(remote.clone()));
+    act(&mut model, ReaderAct::MoveLanding(remote.clone()));
     let mut remote_session = snapshot();
     let stranded = queued_prompt("left on idle remote", 1);
     remote_session.prompts = vec![stranded.clone()];
@@ -461,7 +461,7 @@ fn approval_submission_reconciled_consumes_edited_prompt() {
     let prompt = queued_prompt("Edited during approval reconcile", 1);
     session.prompts = vec![prompt.clone()];
     let mut model = open_on(&session);
-    let session_ref = model.in_outlook(session.session.id);
+    let session_ref = model.on_landing_origin(session.session.id);
     let key = crate::draft::DraftKey::Session(session_ref.clone());
     write(&mut model, "Prior draft");
 

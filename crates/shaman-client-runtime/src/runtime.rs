@@ -154,7 +154,7 @@ pub struct Runtime<C: Client> {
     replied: bool,
     /// The paired Remotes last pushed by the Client's own Server, so in-flight
     /// answers stamped with a pre-rename Remote name still match the renamed
-    /// Outlook and Session.
+    /// Landing and Session.
     known_remotes: KnownRemotes,
 }
 
@@ -165,7 +165,7 @@ pub struct Runtime<C: Client> {
 enum Judgment {
     /// An answer from this Server to what the Landing asked of it, awaited
     /// while the Landing stands on it.
-    Outlook(Origin),
+    Landing(Origin),
     /// An answer from this Server for what is in view, awaited while that is
     /// one of its own.
     InView(Origin),
@@ -228,7 +228,7 @@ enum Settling {
     /// A Session created: its stream is subscribed to where the reply has
     /// it open.
     Created {
-        outlook: Origin,
+        origin: Origin,
         session_id: SessionId,
     },
 }
@@ -364,8 +364,8 @@ impl<C: Client> Runtime<C> {
         loop {
             let source = tokio::select! {
                 event = self.managed.next() => Source::Lifecycle(event),
-                outlook = wait_for_reconnect_grace(&mut self.reconnecting) => Source::Reconnecting(outlook),
-                outlook = wait_for_reconnect_grace(&mut self.grace) => Source::Grace(outlook),
+                origin = wait_for_reconnect_grace(&mut self.reconnecting) => Source::Reconnecting(origin),
+                origin = wait_for_reconnect_grace(&mut self.grace) => Source::Grace(origin),
                 () = wait_for_deadline(&mut self.opening_loading) => Source::OpeningLoading,
                 () = wait_for_deadline(&mut self.tree_loading) => Source::TreeLoading,
                 () = wait_for_deadline(&mut self.notification_hold) => Source::NotificationHold,
@@ -451,18 +451,18 @@ impl<C: Client> Runtime<C> {
     /// so what an event leaves is settled by its own reply.
     ///
     /// The rule that keeps this sound with the model elsewhere: an answer is
-    /// judged still awaited at one moment only, as it is handed out — an
-    /// answer from a Server the Outlook has turned from, one for a Session
-    /// left, an attach the reader moved on from, what a stream let go of or
-    /// replaced sent — against the replies carried out by then, and goes out
-    /// stamped with how many of those moved what answers are judged by. The
-    /// model takes it only where its [`crate::Replier`] has made no such
-    /// reply since, and otherwise refuses it ([`crate::Reply::refusing`]); a
-    /// refused answer waits, and is judged afresh, and stamped afresh, as it
-    /// goes out again, or dropped whole where it is no longer awaited. So
-    /// whatever the model takes was judged against everything its reader had
-    /// done, and a drop is the one the TUI, driving the runtime inline, would
-    /// have made had the answer arrived at the moment the runtime judged it.
+    /// judged still awaited at one moment only, as it is handed out — an answer
+    /// from a Server the Landing has left, one for a Session left, an attach
+    /// the reader moved on from, what a stream let go of or replaced sent —
+    /// against the replies carried out by then, and goes out stamped with how
+    /// many of those moved what answers are judged by. The model takes it only
+    /// where its [`crate::Replier`] has made no such reply since, and otherwise
+    /// refuses it ([`crate::Reply::refusing`]); a refused answer waits, and is
+    /// judged afresh, and stamped afresh, as it goes out again, or dropped
+    /// whole where it is no longer awaited. So whatever the model takes was
+    /// judged against everything its reader had done, and a drop is the one the
+    /// TUI, driving the runtime inline, would have made had the answer arrived
+    /// at the moment the runtime judged it.
     ///
     /// A refusal asks for nothing back: whatever the model wants kept rides on
     /// the reply that answers the event, or on any other, and a reply that
@@ -487,7 +487,7 @@ impl<C: Client> Runtime<C> {
     ///   [`crate::Reply::refusing`] where it says no.
     /// - **The asks each of its model's outcomes owes** ([`crate::owed`]): a
     ///   Session ended, `EndSubscription`; one left, `LeaveSession`; one
-    ///   opened, `ViewAndAttach`; the Outlook turned, `TurnOutlook`; a
+    ///   opened, `ViewAndAttach`; the Landing moved, `MoveLanding`; a
     ///   lifecycle event answered with no Session open, `Detach`; a stream's
     ///   end answered, `Subscribe` for the Session still open; and what the
     ///   entrance asks of a Server.
@@ -611,7 +611,7 @@ impl<C: Client> Runtime<C> {
     /// the Client stood as it last replied.
     fn still_awaited(&self, judgment: &Judgment) -> bool {
         match judgment {
-            Judgment::Outlook(outlook) => &self.whereabouts.outlook == outlook,
+            Judgment::Landing(origin) => &self.whereabouts.landing_origin == origin,
             Judgment::InView(origin) => self.whereabouts.origin_in_view() == origin,
             Judgment::Session(session) => self.whereabouts.session.as_ref() == Some(session),
             Judgment::Attach(operation) => self.tasks.awaits_attach(*operation),
@@ -648,10 +648,7 @@ impl<C: Client> Runtime<C> {
             // watching that one. Taking its stream away for a Session they
             // are not in would be the late answer pulling them back by
             // another route.
-            Settling::Created {
-                outlook,
-                session_id,
-            } => {
+            Settling::Created { origin, session_id } => {
                 let open = self
                     .whereabouts
                     .session
@@ -659,8 +656,8 @@ impl<C: Client> Runtime<C> {
                     .map(|session| session.session_id);
                 if open == Some(session_id) {
                     self.tasks.resubscribe(
-                        self.commands_for(outlook.clone()),
-                        SessionReference::new(outlook, session_id),
+                        self.commands_for(origin.clone()),
+                        SessionReference::new(origin, session_id),
                         &self.arrivals,
                     );
                 }
@@ -698,17 +695,17 @@ impl<C: Client> Runtime<C> {
         // Local uses `reconnect_grace` (1 s); Remotes use `unreachable_after` (3 s).
         self.grace
             .retain(|(armed, _)| wants.awaiting_grace.contains(armed));
-        for outlook in &wants.awaiting_grace {
-            if self.grace.iter().any(|(armed, _)| armed == outlook) {
+        for origin in &wants.awaiting_grace {
+            if self.grace.iter().any(|(armed, _)| armed == origin) {
                 continue;
             }
-            let delay = if *outlook == Origin::Local {
+            let delay = if *origin == Origin::Local {
                 self.timings.reconnect_grace
             } else {
                 self.timings.unreachable_after
             };
             self.grace
-                .push((outlook.clone(), Box::pin(tokio::time::sleep(delay))));
+                .push((origin.clone(), Box::pin(tokio::time::sleep(delay))));
         }
         self.grace.sort_by_key(|(_, sleep)| sleep.deadline());
         sync_deadline(&mut self.opening_loading, wants.opening_loading);
@@ -721,8 +718,8 @@ impl<C: Client> Runtime<C> {
         }
     }
 
-    fn commands_for(&self, outlook: Origin) -> SessionCommands {
-        self.managed.session_commands_for(outlook)
+    fn commands_for(&self, origin: Origin) -> SessionCommands {
+        self.managed.session_commands_for(origin)
     }
 
     fn take(&mut self, source: Source<C>) -> Result<Option<Event<C>>> {
@@ -732,13 +729,13 @@ impl<C: Client> Runtime<C> {
                 let event = event.ok_or_else(|| anyhow!("managed client stopped unexpectedly"))?;
                 Some(self.lifecycle(event))
             }
-            Source::Reconnecting(outlook) => {
-                self.reconnecting.retain(|(armed, _)| armed != &outlook);
-                Some(Event::Runtime(RuntimeEvent::ReconnectingElapsed(outlook)))
+            Source::Reconnecting(origin) => {
+                self.reconnecting.retain(|(armed, _)| armed != &origin);
+                Some(Event::Runtime(RuntimeEvent::ReconnectingElapsed(origin)))
             }
-            Source::Grace(outlook) => {
-                self.grace.retain(|(armed, _)| armed != &outlook);
-                Some(Event::Runtime(RuntimeEvent::GraceElapsed(outlook)))
+            Source::Grace(origin) => {
+                self.grace.retain(|(armed, _)| armed != &origin);
+                Some(Event::Runtime(RuntimeEvent::GraceElapsed(origin)))
             }
             Source::OpeningLoading => {
                 self.opening_loading = None;
@@ -810,12 +807,12 @@ impl<C: Client> Runtime<C> {
                 .know_access(KnownAccess::of(remotes));
             for name in &changed.removed {
                 let removed = Origin::Remote(name.clone());
-                self.grace.retain(|(outlook, _)| *outlook != removed);
+                self.grace.retain(|(origin, _)| *origin != removed);
             }
             let renames = RemoteRenames::from_renamed(&changed.renamed);
             if !renames.is_empty() {
-                for (outlook, _) in &mut self.grace {
-                    renames.apply_origin(outlook);
+                for (origin, _) in &mut self.grace {
+                    renames.apply_origin(origin);
                 }
             }
         }
@@ -906,20 +903,20 @@ impl<C: Client> Runtime<C> {
             Arrival::Submission(result) => self.submission(result)?,
             Arrival::Picker(result) => self.picker(result)?,
             Arrival::Skills(SkillCatalogResult::Listed {
-                outlook,
+                origin,
                 request,
                 catalog,
             }) => {
-                let origin = self.known_remotes.resolve_origin(&outlook);
+                let origin = self.known_remotes.resolve_origin(&origin);
                 self.judge(Judgment::InView(origin))?;
                 RuntimeEvent::SkillsListed { request, catalog }
             }
             Arrival::Skills(SkillCatalogResult::Failed {
-                outlook,
+                origin,
                 request,
                 error,
             }) => {
-                let origin = self.known_remotes.resolve_origin(&outlook);
+                let origin = self.known_remotes.resolve_origin(&origin);
                 self.judge(Judgment::InView(origin))?;
                 RuntimeEvent::SkillListingFailed { request, error }
             }
@@ -927,7 +924,7 @@ impl<C: Client> Runtime<C> {
                 self.tasks
                     .finish_workspace_resolution(result.surface, result.request_id);
                 RuntimeEvent::WorkspaceResolved {
-                    outlook: self.known_remotes.resolve_origin(&result.outlook),
+                    origin: self.known_remotes.resolve_origin(&result.origin),
                     surface: result.surface,
                     request_id: result.request_id,
                     result: result.result,
@@ -996,13 +993,13 @@ impl<C: Client> Runtime<C> {
     fn submission(&mut self, result: SubmissionResult) -> Option<RuntimeEvent> {
         Some(match result {
             SubmissionResult::CheckoutPrepared {
-                outlook: answered,
+                origin: answered,
                 attempt,
                 prompt_id,
                 result,
             } => {
                 let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Outlook(answered))?;
+                self.judge(Judgment::Landing(answered))?;
                 RuntimeEvent::CheckoutPrepared {
                     attempt,
                     prompt_id,
@@ -1010,13 +1007,13 @@ impl<C: Client> Runtime<C> {
                 }
             }
             SubmissionResult::CheckoutPreparationFailed {
-                outlook: answered,
+                origin: answered,
                 attempt,
                 prompt_id,
                 failure,
             } => {
                 let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Outlook(answered))?;
+                self.judge(Judgment::Landing(answered))?;
                 RuntimeEvent::CheckoutPreparationFailed {
                     attempt,
                     prompt_id,
@@ -1024,14 +1021,14 @@ impl<C: Client> Runtime<C> {
                 }
             }
             SubmissionResult::SessionCreated {
-                outlook: answered,
+                origin: answered,
                 snapshot,
             } => {
                 self.tasks.finish_creation();
                 let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Outlook(answered.clone()))?;
+                self.judge(Judgment::Landing(answered.clone()))?;
                 self.taking.settling = Some(Settling::Created {
-                    outlook: answered,
+                    origin: answered,
                     session_id: snapshot.session.id,
                 });
                 RuntimeEvent::SessionCreated(snapshot)
@@ -1041,7 +1038,7 @@ impl<C: Client> Runtime<C> {
                 RuntimeEvent::PromptAdmitted { session, prompt_id }
             }
             SubmissionResult::PromptDeliveryFailed {
-                outlook: answered,
+                origin: answered,
                 session,
                 creation_attempt,
                 prompt_id,
@@ -1058,7 +1055,7 @@ impl<C: Client> Runtime<C> {
                     },
                     None => {
                         let answered = self.known_remotes.resolve_origin(&answered);
-                        self.judge(Judgment::Outlook(answered))?;
+                        self.judge(Judgment::Landing(answered))?;
                         let attempt = creation_attempt
                             .expect("session creation failure carries creation attempt");
                         if !self.tasks.take_creation_failure(attempt) {
@@ -1118,19 +1115,19 @@ impl<C: Client> Runtime<C> {
                 }
             }
             SubmissionResult::LandingAgentSelectionConfirmed {
-                outlook: answered,
+                origin: answered,
                 selection,
             } => {
                 let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Outlook(answered))?;
+                self.judge(Judgment::Landing(answered))?;
                 RuntimeEvent::LandingAgentSelectionConfirmed(selection)
             }
             SubmissionResult::LandingAgentSelectionConfirmationFailed {
-                outlook: answered,
+                origin: answered,
                 error,
             } => {
                 let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Outlook(answered))?;
+                self.judge(Judgment::Landing(answered))?;
                 RuntimeEvent::LandingAgentSelectionConfirmationFailed(error)
             }
             SubmissionResult::AgentSelectionUpdated {
@@ -1189,12 +1186,12 @@ impl<C: Client> Runtime<C> {
                 error,
             },
             SubmissionResult::CheckoutRemoval {
-                outlook,
+                origin,
                 request_id,
                 result,
             } => {
-                let outlook = self.known_remotes.resolve_origin(&outlook);
-                self.judge(Judgment::Outlook(outlook))?;
+                let origin = self.known_remotes.resolve_origin(&origin);
+                self.judge(Judgment::Landing(origin))?;
                 RuntimeEvent::CheckoutRemoval { request_id, result }
             }
         })
@@ -1310,10 +1307,10 @@ impl<C: Client> Runtime<C> {
                 prompt_id,
                 request,
             } => {
-                let outlook = self.whereabouts.outlook.clone();
+                let origin = self.whereabouts.landing_origin.clone();
                 spawn_checkout_preparation(
-                    self.commands_for(outlook.clone()),
-                    outlook,
+                    self.commands_for(origin.clone()),
+                    origin,
                     attempt,
                     prompt_id,
                     request,
@@ -1321,10 +1318,10 @@ impl<C: Client> Runtime<C> {
                 );
             }
             ClientTransition::CreateSession { attempt, request } => {
-                let outlook = self.whereabouts.outlook.clone();
+                let origin = self.whereabouts.landing_origin.clone();
                 let handle = spawn_session_creation(
-                    self.commands_for(outlook.clone()),
-                    outlook,
+                    self.commands_for(origin.clone()),
+                    origin,
                     attempt,
                     request,
                     self.arrivals.clone(),
@@ -1383,10 +1380,10 @@ impl<C: Client> Runtime<C> {
                 spawn_session_view(self.commands_for(session.origin.clone()), session);
             }
             ClientTransition::ConfirmLandingAgentSelection(selection) => {
-                let outlook = self.whereabouts.outlook.clone();
+                let origin = self.whereabouts.landing_origin.clone();
                 spawn_landing_agent_selection_confirmation(
-                    self.commands_for(outlook.clone()),
-                    outlook,
+                    self.commands_for(origin.clone()),
+                    origin,
                     selection,
                     self.arrivals.clone(),
                 );
@@ -1484,7 +1481,7 @@ impl<C: Client> Runtime<C> {
             }
             RuntimeRequest::ListSessions(request) => self.list_sessions(request),
             RuntimeRequest::ListWorkspaces(request) => {
-                let commands = self.commands_for(request.outlook().clone());
+                let commands = self.commands_for(request.origin().clone());
                 self.tasks
                     .list_workspaces(commands, request, &self.arrivals);
             }
@@ -1502,11 +1499,11 @@ impl<C: Client> Runtime<C> {
                 }
             }
             RuntimeRequest::RetryCatalogOrigin(request) => {
-                let commands = self.commands_for(request.outlook().clone());
+                let commands = self.commands_for(request.origin().clone());
                 self.tasks
                     .retry_catalog_origin(&self.managed, commands, request, &self.arrivals);
             }
-            RuntimeRequest::TurnOutlook { catalog_origins } => {
+            RuntimeRequest::MoveLanding { catalog_origins } => {
                 self.tasks.leave_session();
                 self.tasks.reset_skill_listing();
                 self.tasks.reconcile_catalog_origins(
@@ -1516,20 +1513,20 @@ impl<C: Client> Runtime<C> {
                 );
                 self.tasks.reset_workspace_resolutions();
             }
-            RuntimeRequest::RefreshSkills { outlook, request } => self.tasks.refresh_skills(
-                self.commands_for(outlook.clone()),
-                outlook,
+            RuntimeRequest::RefreshSkills { origin, request } => self.tasks.refresh_skills(
+                self.commands_for(origin.clone()),
+                origin,
                 request,
                 &self.arrivals,
             ),
             RuntimeRequest::ResolveWorkspace {
-                outlook,
+                origin,
                 surface,
                 request_id,
                 request,
             } => self.tasks.resolve_workspace(
-                self.commands_for(outlook.clone()),
-                outlook,
+                self.commands_for(origin.clone()),
+                origin,
                 surface,
                 request_id,
                 request,
@@ -1544,15 +1541,14 @@ impl<C: Client> Runtime<C> {
                 request,
                 &self.arrivals,
             ),
-            RuntimeRequest::ResolveSidekickWorkspace {
-                outlook,
-                request_id,
-            } => self.tasks.resolve_sidekick_workspace(
-                self.commands_for(outlook.clone()),
-                outlook,
-                request_id,
-                &self.arrivals,
-            ),
+            RuntimeRequest::ResolveSidekickWorkspace { origin, request_id } => {
+                self.tasks.resolve_sidekick_workspace(
+                    self.commands_for(origin.clone()),
+                    origin,
+                    request_id,
+                    &self.arrivals,
+                )
+            }
             RuntimeRequest::CancelWorkspaceResolution(surface) => {
                 self.tasks.cancel_workspace_resolution(surface);
             }
@@ -1845,11 +1841,11 @@ impl<C: Client> Runtime<C> {
             }
             RuntimeRequest::OpenLink(target) => self.client.open_link(&target),
             RuntimeRequest::ListDirectory {
-                outlook,
+                origin,
                 listing_id,
                 request,
             } => spawn_directory_listing(
-                self.commands_for(outlook),
+                self.commands_for(origin),
                 listing_id,
                 request,
                 self.arrivals.clone(),
@@ -1871,29 +1867,29 @@ impl<C: Client> Runtime<C> {
                 self.arrivals.clone(),
             ),
             RuntimeRequest::PreviewCheckoutRemoval {
-                outlook,
+                origin,
                 request_id,
                 target,
             } => spawn_preview_checkout_removal(
-                self.commands_for(outlook.clone()),
-                outlook,
+                self.commands_for(origin.clone()),
+                origin,
                 request_id,
                 *target,
                 self.arrivals.clone(),
             ),
             RuntimeRequest::RemoveCheckout {
-                outlook,
+                origin,
                 request_id,
                 request,
             } => spawn_remove_checkout(
-                self.commands_for(outlook.clone()),
-                outlook,
+                self.commands_for(origin.clone()),
+                origin,
                 request_id,
                 *request,
                 self.arrivals.clone(),
             ),
             RuntimeRequest::ListModels(request) => {
-                let commands = self.commands_for(request.outlook().clone());
+                let commands = self.commands_for(request.origin().clone());
                 self.tasks.list_models(commands, request, &self.arrivals);
             }
             RuntimeRequest::UpdateApprovalPosture { session, request } => {
@@ -1981,7 +1977,7 @@ impl<C: Client> Runtime<C> {
     }
 
     fn list_sessions(&mut self, request: shaman_client_model::listing::SessionListRequest) {
-        let commands = self.commands_for(request.outlook().clone());
+        let commands = self.commands_for(request.origin().clone());
         self.tasks.list_sessions(commands, request, &self.arrivals);
     }
 }

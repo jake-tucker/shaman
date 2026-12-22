@@ -786,14 +786,14 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) ->
 /// Pressing the row (or its action) retries immediately (reading `"Trying…"` while in flight). Where a Relay needs a
 /// login, the row gains a second line, `"login needed"`, and its press, its action, and its context menu offer
 /// `"Log in to reconnect"`.
-pub(super) fn unreachable(window: &Window, outlook: &Origin, kit: &Kit) -> El {
-    let remote = outlook
+pub(super) fn unreachable(window: &Window, origin: &Origin, kit: &Kit) -> El {
+    let remote = origin
         .remote_name()
         .expect("an Unreachable entry is always a Remote");
     let key = unreachable_key(remote);
-    let action = window.interruption_action(outlook);
-    let retrying = window.model.is_origin_retrying(outlook);
-    let menu_origin = outlook.clone();
+    let action = window.interruption_action(origin);
+    let retrying = window.model.is_origin_retrying(origin);
+    let menu_origin = origin.clone();
 
     let name_line = row()
         .w_full()
@@ -827,8 +827,8 @@ pub(super) fn unreachable(window: &Window, outlook: &Origin, kit: &Kit) -> El {
             } => "Review relay access",
             _ => LOGIN_NEEDED,
         };
-        let login_btn_relay = outlook.clone();
-        let login_row_relay = outlook.clone();
+        let login_btn_relay = origin.clone();
+        let login_row_relay = origin.clone();
         let login_btn = kit
             .interactive(
                 row()
@@ -894,7 +894,7 @@ pub(super) fn unreachable(window: &Window, outlook: &Origin, kit: &Kit) -> El {
     let wsl_reason = window
         .model
         .connection()
-        .unreachable_reason(outlook)
+        .unreachable_reason(origin)
         .filter(|reason| {
             matches!(
                 reason,
@@ -906,8 +906,8 @@ pub(super) fn unreachable(window: &Window, outlook: &Origin, kit: &Kit) -> El {
         })
         .map(shaman_client_model::connection::unreachable_reason_brief);
 
-    let retry_origin = outlook.clone();
-    let row_retry_origin = outlook.clone();
+    let retry_origin = origin.clone();
+    let row_retry_origin = origin.clone();
     let retry_text = if retrying { TRYING } else { TRY_AGAIN };
     let retry_el = row()
         .key(unreachable_retry_key(remote))
@@ -1002,9 +1002,9 @@ pub(super) fn unreachable(window: &Window, outlook: &Origin, kit: &Kit) -> El {
 /// The slim subdued row that stands in place of the Sessions of a Remote that does not let this side read them: its
 /// name and which way they are kept, `[access paused]` or `[sessions not allowed]`, and nothing to press, since only its
 /// owner can allow them again. Resting on it says so.
-pub(super) fn withheld(window: &Window, outlook: &Origin, kit: &Kit) -> El {
-    let remote = outlook.remote_name().unwrap_or_default();
-    let access = window.model.access_on(outlook);
+pub(super) fn withheld(window: &Window, origin: &Origin, kit: &Kit) -> El {
+    let remote = origin.remote_name().unwrap_or_default();
+    let access = window.model.access_on(origin);
     let marker = access.barred().map(Barred::marker).unwrap_or_default();
     let key = withheld_key(remote);
     let why = access.why_unreadable().unwrap_or_default();

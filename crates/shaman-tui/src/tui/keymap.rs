@@ -1157,7 +1157,7 @@ pub(super) fn command_for_connect_overlay_event(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectPairBackAddRelay),
         ),
         (ConnectInputMode::Picker, KeyCode::Enter, KeyModifiers::NONE) => {
-            Some(CommandId::InvokeSemantic(SemanticCommandId::OutlookSelect))
+            Some(CommandId::InvokeSemantic(SemanticCommandId::LandingMove))
         }
         // The name field takes the arrows too, because on the Configure Remote
         // screen it is where the keys start: a reader who reaches for Down to

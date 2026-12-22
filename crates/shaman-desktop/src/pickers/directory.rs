@@ -36,7 +36,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let browser = window.model.directory_browser();
     let for_onboarding = browser.opened_from_onboarding();
     let for_list_editor = browser.opened_from_list_editor();
-    let outlook = if for_onboarding || for_list_editor {
+    let machine = if for_onboarding || for_list_editor {
         None
     } else {
         browser.server().remote_name()
@@ -405,7 +405,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             prefix: "directory-browser",
             platform: window.platform,
             title,
-            outlook,
+            machine,
             banner,
             max_width: DIALOG_WIDTH,
             max_height: DIALOG_MAX_HEIGHT,
@@ -515,13 +515,13 @@ impl Window {
         let Some(ask) = ask else {
             return;
         };
-        let outlook = self.model.directory_browser().server().clone();
-        if self.model.connection().is_unreachable(&outlook) {
-            self.model.present_recovery_now(&outlook);
+        let origin = self.model.directory_browser().server().clone();
+        if self.model.connection().is_unreachable(&origin) {
+            self.model.present_recovery_now(&origin);
             return;
         }
         self.reply(vec![Ask::Runtime(RuntimeRequest::ListDirectory {
-            outlook,
+            origin,
             listing_id: ask.listing_id,
             request: ask.request,
         })]);
@@ -634,9 +634,9 @@ impl Window {
             .is_some_and(DestinationPurpose::is_move)
             && self.model.directory_browser().focused_is_bare()
         {
-            let outlook = self.model.directory_browser().server().clone();
+            let origin = self.model.directory_browser().server().clone();
             let request = self.model.directory_browser().focused_resolution();
-            self.resolve_move_workspace(outlook, request);
+            self.resolve_move_workspace(origin, request);
             return;
         }
         let Some((provenance, chosen)) = self.model.directory_browser_mut().choose_focused() else {

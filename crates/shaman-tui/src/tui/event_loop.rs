@@ -913,7 +913,7 @@ impl RunLoop {
             }
             Transition::RefreshSkills(request) => {
                 asks.push(runtime(RuntimeRequest::RefreshSkills {
-                    outlook: self.application.origin_in_view().clone(),
+                    origin: self.application.origin_in_view().clone(),
                     request,
                 }));
             }
@@ -926,34 +926,34 @@ impl RunLoop {
                     request,
                 }));
             }
-            Transition::TurnOutlook {
-                outlook,
+            Transition::MoveLanding {
+                origin,
                 catalog_origins,
             } => {
-                asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
+                asks.push(runtime(RuntimeRequest::MoveLanding { catalog_origins }));
                 // None is begun on a Server that does not let its directories
                 // be read.
                 if let Some(request_id) = self
                     .application
-                    .pending_workspace_resolution(WorkspaceResolutionSurface::Outlook)
+                    .pending_workspace_resolution(WorkspaceResolutionSurface::Landing)
                 {
                     asks.push(runtime(RuntimeRequest::ResolveWorkspace {
-                        outlook,
-                        surface: WorkspaceResolutionSurface::Outlook,
+                        origin,
+                        surface: WorkspaceResolutionSurface::Landing,
                         request_id,
                         request: self.application.current_workspace_request(),
                     }));
                 }
             }
-            Transition::TurnOutlookAndResolveWorkspace {
-                outlook,
+            Transition::MoveLandingAndResolveWorkspace {
+                origin,
                 catalog_origins,
                 request_id,
                 request,
             } => {
-                asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
+                asks.push(runtime(RuntimeRequest::MoveLanding { catalog_origins }));
                 asks.push(runtime(RuntimeRequest::ResolveWorkspace {
-                    outlook,
+                    origin,
                     surface: WorkspaceResolutionSurface::WorkspacePicker,
                     request_id,
                     request,
@@ -971,45 +971,44 @@ impl RunLoop {
                 asks.push(runtime(RuntimeRequest::Subscribe(session)));
             }
             Transition::ResolveWorkspace {
-                outlook,
+                origin,
                 surface,
                 request_id,
                 request,
             } => asks.push(runtime(RuntimeRequest::ResolveWorkspace {
-                outlook,
+                origin,
                 surface,
                 request_id,
                 request,
             })),
             Transition::DetachSessionAndResolveWorkspace {
-                outlook,
+                origin,
                 request_id,
                 request,
             } => {
                 asks.push(runtime(RuntimeRequest::LeaveSession));
                 asks.push(runtime(RuntimeRequest::ResolveWorkspace {
-                    outlook,
+                    origin,
                     surface: WorkspaceResolutionSurface::WorkspacePicker,
                     request_id,
                     request,
                 }));
             }
-            Transition::ResolveSidekickWorkspace {
-                outlook,
-                request_id,
-            } => asks.push(runtime(RuntimeRequest::ResolveSidekickWorkspace {
-                outlook,
-                request_id,
-            })),
+            Transition::ResolveSidekickWorkspace { origin, request_id } => {
+                asks.push(runtime(RuntimeRequest::ResolveSidekickWorkspace {
+                    origin,
+                    request_id,
+                }))
+            }
             Transition::CancelWorkspaceResolution(surface) => {
                 asks.push(runtime(RuntimeRequest::CancelWorkspaceResolution(surface)));
             }
             Transition::ListDirectory {
-                outlook,
+                origin,
                 listing_id,
                 request,
             } => asks.push(runtime(RuntimeRequest::ListDirectory {
-                outlook,
+                origin,
                 listing_id,
                 request,
             })),
@@ -1026,7 +1025,7 @@ impl RunLoop {
             })),
             Transition::PreviewCheckoutRemoval { request_id, target } => {
                 asks.push(runtime(RuntimeRequest::PreviewCheckoutRemoval {
-                    outlook: self.application.outlook().clone(),
+                    origin: self.application.landing_origin().clone(),
                     request_id,
                     target,
                 }));
@@ -1035,7 +1034,7 @@ impl RunLoop {
                 request_id,
                 request,
             } => asks.push(runtime(RuntimeRequest::RemoveCheckout {
-                outlook: self.application.outlook().clone(),
+                origin: self.application.landing_origin().clone(),
                 request_id,
                 request,
             })),
@@ -1556,7 +1555,7 @@ impl RunLoop {
                     .handle_event(ApplicationEvent::SkillListingFailed { request, error })?;
             }
             RuntimeEvent::WorkspaceResolved {
-                outlook,
+                origin,
                 surface,
                 request_id,
                 result,
@@ -1564,7 +1563,7 @@ impl RunLoop {
                 self.needs_redraw = true;
                 self.apply(
                     ApplicationEvent::WorkspaceResolved {
-                        outlook,
+                        origin,
                         surface,
                         request_id,
                         result,
@@ -2004,15 +2003,15 @@ impl RunLoop {
                 let result = result.map(|report| *report);
                 self.apply(ApplicationEvent::InsightsRead { request_id, result }, asks)?;
             }
-            RuntimeEvent::ReconnectingElapsed(outlook) => {
+            RuntimeEvent::ReconnectingElapsed(origin) => {
                 self.needs_redraw = true;
                 self.application
-                    .handle_event(ApplicationEvent::ReconnectingElapsed(outlook))?;
+                    .handle_event(ApplicationEvent::ReconnectingElapsed(origin))?;
             }
-            RuntimeEvent::GraceElapsed(outlook) => {
+            RuntimeEvent::GraceElapsed(origin) => {
                 self.needs_redraw = true;
                 self.application
-                    .handle_event(ApplicationEvent::ReconnectGraceElapsed(outlook))?;
+                    .handle_event(ApplicationEvent::ReconnectGraceElapsed(origin))?;
             }
             RuntimeEvent::OpeningLoadingDelayElapsed => {
                 self.needs_redraw = true;
@@ -2084,10 +2083,10 @@ impl RunLoop {
             | ApplicationTransition::ResolveWorkspace { .. }
             | ApplicationTransition::ListSessions(_)
             | ApplicationTransition::ReconcileCatalogOrigins { .. }
-            // The Remotes listed anew may have taken away, or renamed, the
-            // one the Outlook was turned toward.
-            | ApplicationTransition::TurnOutlook { .. }
-            | ApplicationTransition::TurnOutlookAndResolveWorkspace { .. }
+            // The Remotes listed anew may have taken away, or renamed, the one
+            // the Landing stood on.
+            | ApplicationTransition::MoveLanding { .. }
+            | ApplicationTransition::MoveLandingAndResolveWorkspace { .. }
             | ApplicationTransition::FollowRenamedSession { .. }) => {
                 self.asks_for(transition, asks);
             }
@@ -2122,13 +2121,7 @@ impl RunLoop {
             return Ok(());
         }
         self.needs_redraw |= event.is_drawn_on_arrival();
-        self.apply(
-            ApplicationEvent::OriginCatalog {
-                outlook: origin,
-                event,
-            },
-            asks,
-        )
+        self.apply(ApplicationEvent::OriginCatalog { origin, event }, asks)
     }
 
     fn receive_own(&mut self, answer: TuiAnswer, asks: &mut Vec<TuiAsk>) -> Result<()> {
@@ -2222,24 +2215,24 @@ impl RunLoop {
                 | ModelPickerResult::Refreshed { request, .. }
                 | ModelPickerResult::Failed { request, .. } => request,
             };
-            self.application.resolve_origin(request.outlook())
+            self.application.resolve_origin(request.origin())
         };
         if &origin != self.application.origin_in_view() {
             return Ok(());
         }
         match result {
             ModelPickerResult::Listed { request, catalog } => {
-                let request = request.with_outlook(origin);
+                let request = request.with_origin(origin);
                 self.application
                     .handle_event(ApplicationEvent::ModelsListed { request, catalog })?;
             }
             ModelPickerResult::Refreshed { request, catalog } => {
-                let request = request.with_outlook(origin);
+                let request = request.with_origin(origin);
                 self.application
                     .handle_event(ApplicationEvent::ModelsRefreshed { request, catalog })?;
             }
             ModelPickerResult::Failed { request, error } => {
-                let request = request.with_outlook(origin);
+                let request = request.with_origin(origin);
                 self.application
                     .handle_event(ApplicationEvent::ModelListingFailed { request, error })?;
             }
@@ -2330,7 +2323,7 @@ impl RunLoop {
 /// Where the Application stands, as the runtime reads its Servers' answers.
 fn whereabouts_of(application: &Application) -> Whereabouts {
     Whereabouts {
-        outlook: application.outlook().clone(),
+        landing_origin: application.landing_origin().clone(),
         session: application.session_reference(),
         held_posture: application.held_posture(),
     }

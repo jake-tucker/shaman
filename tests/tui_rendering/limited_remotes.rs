@@ -567,7 +567,7 @@ fn turning_to_a_remote_whose_directories_are_not_read_asks_for_none() {
     assert!(
         asked.iter().any(|asked| matches!(
             asked,
-            ApplicationTransition::ResolveWorkspace { outlook, .. } if *outlook == studio()
+            ApplicationTransition::ResolveWorkspace { origin, .. } if *origin == studio()
         )),
         "{asked:?}"
     );
@@ -584,8 +584,8 @@ fn a_landing_refused_as_it_was_being_resolved_is_resolved_once_that_is_allowed_a
     for request_id in 0..8 {
         application
             .handle_event(ApplicationEvent::WorkspaceResolved {
-                outlook: studio(),
-                surface: WorkspaceResolutionSurface::Outlook,
+                origin: studio(),
+                surface: WorkspaceResolutionSurface::Landing,
                 request_id,
                 result: Err(NO_BROWSING.to_owned()),
             })
@@ -600,7 +600,7 @@ fn a_landing_refused_as_it_was_being_resolved_is_resolved_once_that_is_allowed_a
     assert!(
         asked.iter().any(|asked| matches!(
             asked,
-            ApplicationTransition::ResolveWorkspace { outlook, .. } if *outlook == studio()
+            ApplicationTransition::ResolveWorkspace { origin, .. } if *origin == studio()
         )),
         "{asked:?}"
     );
@@ -719,7 +719,7 @@ fn studio_lists(application: &mut Application, posture: ApprovalPosture) {
     };
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::ModelCatalog(ModelCatalog {
                 providers: vec![
                     provider(

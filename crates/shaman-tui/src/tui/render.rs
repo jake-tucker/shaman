@@ -4649,7 +4649,7 @@ fn render_directory_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect,
     );
 }
 
-/// What the Client knows of the Outlook's Workspaces, which the Directory
+/// What the Client knows of the Landing's Workspaces, which the Directory
 /// Browser lays over what the Server read of each directory.
 struct KnownWorkspaces<'a> {
     /// As the Client's listings know them, the current one among them.
@@ -6145,8 +6145,8 @@ fn render_split_settings_panel(
     }
     frame.render_widget(Paragraph::new(drawn.lines), list_area);
     let pane_content = split.pane_content();
-    // Settings are the reader's own Server's, so its Config Documents are
-    // named as that Server spells its paths, however the Outlook is turned.
+    // Settings are the reader's own Server's, so its Config Documents are named
+    // as that Server spells its paths, wherever the Landing stands.
     let paths = state
         .paths_for(&crate::protocol::Origin::Local)
         .unwrap_or_default();
@@ -7825,7 +7825,7 @@ fn sidebar_entry_lines(
             // Read off the same access that withholds them.
             let mark = state
                 .model
-                .access_on(remote.outlook)
+                .access_on(remote.origin)
                 .barred()
                 .map_or("", Barred::marker);
             let room = width.saturating_sub(mark.width() + 1);
@@ -9429,7 +9429,7 @@ fn render_session_surface(
                     };
                     let names = TranscriptModelNames {
                         catalog: state.model_picker.catalog_names(),
-                        outlook: &reference.origin,
+                        origin: &reference.origin,
                         revision: state.model_picker.catalog_revision(&reference.origin),
                     };
                     Some(model_display_name(Some(names), provider, model))
@@ -10075,12 +10075,12 @@ fn render_session_header(
     theme: &Theme,
 ) {
     // The open Session's, or the one a Provisional Session claims, which the
-    // Outlook's Server would make.
+    // Landing's Server would make.
     let origin = state
         .model
         .open()
         .reference()
-        .map_or(state.model.outlook(), |reference| &reference.origin);
+        .map_or(state.model.landing_origin(), |reference| &reference.origin);
     let header = state.model.header_of(origin, snapshot);
     let show_icons = state.settings().appearance.show_icons;
     let width = usize::from(area.width);
@@ -10253,11 +10253,11 @@ fn subagent_footer(state: &TuiState, snapshot: &SessionSnapshot) -> String {
     footer
 }
 
-/// Where a Session header says the Session is, reading by reading: its
-/// Remote, when the Outlook is turned toward one, and its Workspace, where
-/// the header has room for it. The Remote's name is a way into `/connect`,
-/// and each Icon, where Icons are drawn, into the Icon Picker over what it
-/// stands for. The Workspace's name and the separator are not choices.
+/// Where a Session header says the Session is, reading by reading: its Remote,
+/// when the Landing stands on one, and its Workspace, where the header has room
+/// for it. The Remote's name is a way into `/connect`, and each Icon, where
+/// Icons are drawn, into the Icon Picker over what it stands for. The
+/// Workspace's name and the separator are not choices.
 fn header_orientation_readings(
     state: &TuiState,
     header: &SessionHeader<'_>,
@@ -10269,15 +10269,14 @@ fn header_orientation_readings(
         if show_icons {
             readings.push(ExecutionReading::pressable(
                 format!("{} ", remote_glyph(state, remote)),
-                // The Remote the open Session lives on, which a Subagent
-                // opened inside a tree spanning Servers does apart from the
-                // Outlook.
+                // The Remote the open Session lives on, which a Subagent opened
+                // inside a tree spanning Servers does apart from the Landing.
                 SemanticCommandId::RemoteIconChoose.on_origin(
                     state
                         .model
                         .open()
                         .reference()
-                        .map_or(state.model.outlook(), |reference| &reference.origin)
+                        .map_or(state.model.landing_origin(), |reference| &reference.origin)
                         .clone(),
                 ),
             ));
@@ -10286,10 +10285,10 @@ fn header_orientation_readings(
             remote,
             SemanticCommandId::ConnectOpen,
         ));
-        // The open Session's Remote, once its loss is the reader's to see,
-        // is marked unreachable beside its name, as its Sidebar row is: a
-        // remote Subagent open beside the Outlook says so here, the Outlook's
-        // own Server staying live.
+        // The open Session's Remote, once its loss is the reader's to see, is
+        // marked unreachable beside its name, as its Sidebar row is: a remote
+        // Subagent open beside the Landing says so here, the Landing's own
+        // Server staying live.
         if state
             .model
             .unreachable_remote()

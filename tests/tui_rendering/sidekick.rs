@@ -1,7 +1,7 @@
 //! `/sidekick`: the semantic command that opens the Landing in the Sidekick
-//! Workspace of the Server the Outlook is turned toward, which that Server
-//! makes the first time it is asked for it. A Session begun there is a
-//! Sidekick's; the command asks for nothing more than the Landing.
+//! Workspace of the Landing's Server, which that Server makes the first time it
+//! is asked for it. A Session begun there is a Sidekick's; the command asks for
+//! nothing more than the Landing.
 //!
 //! A Message a Sidekick sent another Session on the user's behalf is drawn
 //! apart from the user's own, as a Delegation is, naming the Sidekick, and
@@ -146,13 +146,13 @@ fn the_sidekick_command_is_semantic_and_typed_as_a_slash_with_no_arguments() {
         )))
         .expect("choose /sidekick");
     let ApplicationTransition::ResolveSidekickWorkspace {
-        outlook,
+        origin,
         request_id: _,
     } = transition
     else {
-        panic!("/sidekick asks the outlook's server for its sidekick workspace: {transition:?}");
+        panic!("/sidekick asks the landing's server for its sidekick workspace: {transition:?}");
     };
-    assert_eq!(outlook, Origin::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(
         landing_location(&application),
         label(&["Projects", "shaman"]),
@@ -167,16 +167,14 @@ fn the_landing_opens_in_the_sidekick_workspace_once_the_server_answers_from_an_o
     enter_active_session(&mut application, &home.workspace);
     type_terminal_text(&mut application, "half a thought");
 
-    let ApplicationTransition::ResolveSidekickWorkspace {
-        outlook,
-        request_id,
-    } = invoke_sidekick(&mut application)
+    let ApplicationTransition::ResolveSidekickWorkspace { origin, request_id } =
+        invoke_sidekick(&mut application)
     else {
         panic!("/sidekick asks for the sidekick workspace");
     };
     let transition = application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface: WorkspaceResolutionSurface::Sidekick,
             request_id,
             result: Ok(ResolvedWorkspace::directory(home.sidekick.clone())),
@@ -209,8 +207,8 @@ fn turned_toward_a_remote_the_sidekick_command_asks_that_remote() {
     assert!(
         matches!(
             &transition,
-            ApplicationTransition::ResolveSidekickWorkspace { outlook, .. }
-                if outlook == &Origin::Remote("studio".to_owned())
+            ApplicationTransition::ResolveSidekickWorkspace { origin, .. }
+                if origin == &Origin::Remote("studio".to_owned())
         ),
         "a remote's own sidekick is reached the way everything else on it is: {transition:?}"
     );
@@ -220,16 +218,14 @@ fn turned_toward_a_remote_the_sidekick_command_asks_that_remote() {
 fn a_refused_sidekick_workspace_leaves_the_reader_where_they_were_saying_why() {
     let home = home();
     let mut application = application_in(&home);
-    let ApplicationTransition::ResolveSidekickWorkspace {
-        outlook,
-        request_id,
-    } = invoke_sidekick(&mut application)
+    let ApplicationTransition::ResolveSidekickWorkspace { origin, request_id } =
+        invoke_sidekick(&mut application)
     else {
         panic!("/sidekick asks for the sidekick workspace");
     };
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface: WorkspaceResolutionSurface::Sidekick,
             request_id,
             result: Err("the disk is full".to_owned()),
@@ -252,7 +248,7 @@ fn an_answer_to_a_superseded_sidekick_command_is_ignored() {
     let home = home();
     let mut application = application_in(&home);
     let ApplicationTransition::ResolveSidekickWorkspace {
-        outlook,
+        origin,
         request_id: first,
     } = invoke_sidekick(&mut application)
     else {
@@ -265,7 +261,7 @@ fn an_answer_to_a_superseded_sidekick_command_is_ignored() {
     assert_eq!(
         application
             .handle_event(ApplicationEvent::WorkspaceResolved {
-                outlook,
+                origin,
                 surface: WorkspaceResolutionSurface::Sidekick,
                 request_id: first,
                 result: Ok(ResolvedWorkspace::directory(home.sidekick.clone())),
@@ -284,12 +280,12 @@ fn an_answer_to_a_superseded_sidekick_command_is_ignored() {
 fn answer_late(
     application: &mut Application,
     home: &Home,
-    outlook: Origin,
+    origin: Origin,
     request_id: u64,
 ) -> ApplicationTransition {
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface: WorkspaceResolutionSurface::Sidekick,
             request_id,
             result: Ok(ResolvedWorkspace::directory(home.sidekick.clone())),
@@ -302,10 +298,8 @@ fn a_late_answer_after_the_reader_went_to_a_fresh_landing_leaves_their_new_draft
     let home = home();
     let mut application = application_in(&home);
     enter_active_session(&mut application, &home.workspace);
-    let ApplicationTransition::ResolveSidekickWorkspace {
-        outlook,
-        request_id,
-    } = invoke_sidekick(&mut application)
+    let ApplicationTransition::ResolveSidekickWorkspace { origin, request_id } =
+        invoke_sidekick(&mut application)
     else {
         panic!("/sidekick asks for the sidekick workspace");
     };
@@ -317,7 +311,7 @@ fn a_late_answer_after_the_reader_went_to_a_fresh_landing_leaves_their_new_draft
     type_terminal_text(&mut application, "a different thought");
 
     assert_eq!(
-        answer_late(&mut application, &home, outlook, request_id),
+        answer_late(&mut application, &home, origin, request_id),
         ApplicationTransition::Continue,
         "the reader went elsewhere, so the answer has nothing left to answer"
     );
@@ -333,10 +327,8 @@ fn a_late_answer_after_the_reader_went_to_a_fresh_landing_leaves_their_new_draft
 fn a_late_answer_after_the_reader_began_a_session_leaves_it_open_with_its_draft() {
     let home = home();
     let mut application = application_in(&home);
-    let ApplicationTransition::ResolveSidekickWorkspace {
-        outlook,
-        request_id,
-    } = invoke_sidekick(&mut application)
+    let ApplicationTransition::ResolveSidekickWorkspace { origin, request_id } =
+        invoke_sidekick(&mut application)
     else {
         panic!("/sidekick asks for the sidekick workspace");
     };
@@ -344,7 +336,7 @@ fn a_late_answer_after_the_reader_began_a_session_leaves_it_open_with_its_draft(
     type_terminal_text(&mut application, "half a reply");
 
     assert_eq!(
-        answer_late(&mut application, &home, outlook, request_id),
+        answer_late(&mut application, &home, origin, request_id),
         ApplicationTransition::Continue,
         "the session the reader began is not detached"
     );

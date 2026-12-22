@@ -57,7 +57,7 @@ fn apart(landing: &Origin) -> (Runtime<Window>, Replies<Desktop>, SessionReferen
     );
     if *landing != Origin::Local {
         let landing = landing.clone();
-        rt.update(move |window, _| window.turn_outlook(landing));
+        rt.update(move |window, _| window.move_landing(landing));
     }
     rt.update(|window, _| fixtures::landing_in_repository(window));
     write(&mut rt, "Half a thought");
@@ -115,7 +115,7 @@ fn a_new_session_begins_where_the_landing_was_left() {
         settle(&mut rt);
 
         assert_eq!(rt.state.composer.text, "Half a thought");
-        assert_eq!(*rt.state.model.outlook(), landing);
+        assert_eq!(*rt.state.model.landing_origin(), landing);
         assert_eq!(
             rt.state.model.landing().workspace().path,
             fixtures::workspace()
@@ -124,7 +124,7 @@ fn a_new_session_begins_where_the_landing_was_left() {
             !asked(&mut replies).iter().any(|ask| matches!(
                 ask,
                 Ask::Runtime(
-                    RuntimeRequest::TurnOutlook { .. } | RuntimeRequest::ResolveWorkspace { .. }
+                    RuntimeRequest::MoveLanding { .. } | RuntimeRequest::ResolveWorkspace { .. }
                 )
             )),
             "nothing of the landing is asked for again"
@@ -244,7 +244,7 @@ fn a_session_open_elsewhere_is_undisturbed_as_the_landings_remote_ends() {
 
     assert_eq!(rt.state.model.open().reference(), Some(&open));
     assert_eq!(rt.state.composer.text, "A reply");
-    assert_eq!(*rt.state.model.outlook(), Origin::Local);
+    assert_eq!(*rt.state.model.landing_origin(), Origin::Local);
     assert!(text_of(&rt, "notice-strip-text").contains("studio"));
 
     rt.update(|window, _| window.new_session());
@@ -292,7 +292,7 @@ fn where_the_window_opens_is_not_lost_to_a_session_opened_first() {
     assert!(!asked(&mut replies).iter().any(|ask| matches!(
         ask,
         Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
-            WorkspaceResolutionSurface::Outlook
+            WorkspaceResolutionSurface::Landing
         ))
     )));
 
@@ -300,8 +300,8 @@ fn where_the_window_opens_is_not_lost_to_a_session_opened_first() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
+            origin: Origin::Local,
+            surface: WorkspaceResolutionSurface::Landing,
             request_id: opening,
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
         },
@@ -326,10 +326,10 @@ fn where_the_window_opens_is_asked_again_as_the_landing_comes_back_unanswered() 
             RemoteStatus::Available,
         )])),
     );
-    rt.update(|window, _| window.turn_outlook(studio()));
+    rt.update(|window, _| window.move_landing(studio()));
     let _ = asked(&mut replies);
 
-    rt.update(|window, _| window.turn_outlook(Origin::Local));
+    rt.update(|window, _| window.move_landing(Origin::Local));
 
     assert!(
         asked(&mut replies).iter().any(|ask| matches!(

@@ -1,5 +1,5 @@
 //! The Model picker: the Agent Selection list in an overlay of its own, the
-//! catalog listings it asks for, and the latest catalog heard for each Outlook.
+//! catalog listings it asks for, and the latest catalog heard for each Origin.
 
 use std::collections::HashMap;
 
@@ -33,14 +33,14 @@ pub(super) enum ModelPickerPurpose {
     Setting(fn(AgentSelection) -> SettingMutation),
 }
 
-/// The presentation metadata known when an Outlook's current Agent Selection
+/// The presentation metadata known when an Origin's current Agent Selection
 /// became the one in force. It is the fallback a summary uses while no catalog
-/// the picker holds names the Model — after an Outlook turn clears the caches,
-/// most of all. Whenever a catalog does name it, the catalog wins, so a Model
-/// is always called what its Provider calls it now.
+/// the picker holds names the Model — after a move of the Landing clears the
+/// caches, most of all. Whenever a catalog does name it, the catalog wins, so a
+/// Model is always called what its Provider calls it now.
 #[derive(Clone, Debug)]
 struct SelectionPresentation {
-    outlook: Origin,
+    origin: Origin,
     selection: AgentSelection,
     provider_display_name: String,
     model: Option<ModelDescriptor>,
@@ -48,7 +48,7 @@ struct SelectionPresentation {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ModelPicker {
-    outlook: Origin,
+    origin: Origin,
     open: bool,
     request_sequence: u64,
     active_request: Option<ModelListRequest>,
@@ -59,73 +59,72 @@ pub(super) struct ModelPicker {
     /// choose a Setting's value must not be dragged onto the Model the reader
     /// happens to be conversing at when the catalog lands.
     opened_on: Option<AgentSelection>,
-    /// The latest catalog heard for each Outlook, whether a listing this
-    /// picker asked for or one the server pushed. Kept per Outlook so turning
-    /// back to one names its Models again without waiting to hear the catalog
-    /// anew.
+    /// The latest catalog heard for each Origin, whether a listing this picker
+    /// asked for or one the server pushed. Kept per Origin so turning back to
+    /// one names its Models again without waiting to hear the catalog anew.
     cached_providers: HashMap<Origin, Vec<ProviderModels>>,
     /// Moves whenever a catalog in the cache changes, including listings and
     /// readings as well as pushes.
     catalog_revisions: HashMap<Origin, u64>,
-    /// How many catalogs each Outlook's Server has pushed, which tells a
-    /// reading asked of it earlier whether a newer word has landed since.
+    /// How many catalogs each Origin's Server has pushed, which tells a reading
+    /// asked of it earlier whether a newer word has landed since.
     pushes: HashMap<Origin, u64>,
     /// The Models on show, which outlive the overlay so a Provider the picker
     /// last listed goes on being named by it.
     list: AgentSelectionList,
-    /// One current presentation per Outlook, retained while another Outlook is
+    /// One current presentation per Origin, retained while another Origin is
     /// visible so returning to it restores the label it previously showed.
     selection_presentations: Vec<SelectionPresentation>,
 }
 
-/// How the latest catalog heard for each Outlook names its Providers and
-/// Models, read wherever a Session's Agent Selection is named beyond the
-/// picker. A name no catalog in hand gives is nothing, for the caller to
-/// stand something in for.
+/// How the latest catalog heard for each Origin names its Providers and Models,
+/// read wherever a Session's Agent Selection is named beyond the picker. A name
+/// no catalog in hand gives is nothing, for the caller to stand something in
+/// for.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::tui) struct CatalogNames<'a>(&'a HashMap<Origin, Vec<ProviderModels>>);
 
 impl<'a> CatalogNames<'a> {
-    /// What `outlook`'s catalog lists for `provider`.
-    fn listed(&self, outlook: &Origin, provider: &ProviderId) -> Option<&'a ProviderModels> {
+    /// What `origin`'s catalog lists for `provider`.
+    fn listed(&self, origin: &Origin, provider: &ProviderId) -> Option<&'a ProviderModels> {
         self.0
-            .get(outlook)?
+            .get(origin)?
             .iter()
             .find(|candidate| &candidate.provider == provider)
     }
 
-    /// Which kind of Provider `outlook`'s catalog says `provider` is.
+    /// Which kind of Provider `origin`'s catalog says `provider` is.
     pub(in crate::tui) fn kind(
         &self,
-        outlook: &Origin,
+        origin: &Origin,
         provider: &ProviderId,
     ) -> Option<ProviderKind> {
-        self.listed(outlook, provider)?.kind
+        self.listed(origin, provider)?.kind
     }
 
-    /// What `outlook`'s catalog calls `provider`.
+    /// What `origin`'s catalog calls `provider`.
     pub(in crate::tui) fn provider(
         &self,
-        outlook: &Origin,
+        origin: &Origin,
         provider: &ProviderId,
     ) -> Option<&'a str> {
-        self.listed(outlook, provider)
+        self.listed(origin, provider)
             .map(|candidate| candidate.display_name.as_str())
     }
 
-    /// What `outlook`'s catalog calls `model`: as `provider` offers it where
-    /// the Provider is known, and otherwise as the first Provider offering a
-    /// Model by that identifier does. A Model no row is listed as is named by
-    /// the row resolving to it, as Usage Metrics names an Actual Model.
+    /// What `origin`'s catalog calls `model`: as `provider` offers it where the
+    /// Provider is known, and otherwise as the first Provider offering a Model
+    /// by that identifier does. A Model no row is listed as is named by the row
+    /// resolving to it, as Usage Metrics names an Actual Model.
     pub(in crate::tui) fn model(
         &self,
-        outlook: &Origin,
+        origin: &Origin,
         provider: Option<&ProviderId>,
         model: &ModelId,
     ) -> Option<&'a str> {
         let rows = self
             .0
-            .get(outlook)?
+            .get(origin)?
             .iter()
             .filter(move |candidate| {
                 provider.is_none_or(|provider| &candidate.provider == provider)
@@ -136,9 +135,9 @@ impl<'a> CatalogNames<'a> {
     }
 }
 
-/// How the latest catalog heard from one Outlook's Server stands for each of
-/// its Providers, read by a surface reporting Availability beyond the picker.
-/// A Provider no catalog in hand names has no status yet.
+/// How the latest catalog heard from one Origin's Server stands for each of its
+/// Providers, read by a surface reporting Availability beyond the picker. A
+/// Provider no catalog in hand names has no status yet.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::tui) struct CatalogStatuses<'a>(&'a [ProviderModels]);
 
@@ -209,30 +208,30 @@ impl ModelPicker {
 
     pub(super) fn begin_refresh(&mut self) -> ModelListRequest {
         self.request_sequence = self.request_sequence.wrapping_add(1);
-        let request = ModelListRequest::new(self.request_sequence, self.outlook.clone());
+        let request = ModelListRequest::new(self.request_sequence, self.origin.clone());
         self.active_request = Some(request.clone());
         request
     }
 
     /// Lists what `origin`'s Server offers, that of whatever is in view.
     pub(super) fn look_at(&mut self, origin: &Origin) {
-        if self.outlook == *origin {
+        if self.origin == *origin {
             return;
         }
-        self.outlook = origin.clone();
+        self.origin = origin.clone();
         self.close();
         self.active_request = None;
         self.list.clear();
     }
 
-    /// Re-keys the picker's Outlook, active request, and cached catalogs in
-    /// one atomic pass when Remotes are renamed, keeping its cached Models and
+    /// Re-keys the picker's Origin, active request, and cached catalogs in one
+    /// atomic pass when Remotes are renamed, keeping its cached Models and
     /// presentation intact.
     pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
         if renames.is_empty() {
             return;
         }
-        renames.apply_origin(&mut self.outlook);
+        renames.apply_origin(&mut self.origin);
         if let Some(active) = &mut self.active_request {
             active.rename_origins(renames);
         }
@@ -240,27 +239,25 @@ impl ModelPicker {
         renames.rekey_origin_map(&mut self.catalog_revisions);
         renames.rekey_origin_map(&mut self.pushes);
         for presentation in &mut self.selection_presentations {
-            renames.apply_origin(&mut presentation.outlook);
+            renames.apply_origin(&mut presentation.origin);
         }
     }
 
     /// Drops cached catalogs and push markers held for a removed Remote.
-    pub(super) fn forget_origin(&mut self, outlook: &Origin) {
-        self.cached_providers.remove(outlook);
-        self.catalog_revisions.remove(outlook);
-        self.pushes.remove(outlook);
+    pub(super) fn forget_origin(&mut self, origin: &Origin) {
+        self.cached_providers.remove(origin);
+        self.catalog_revisions.remove(origin);
+        self.pushes.remove(origin);
     }
 
-    /// The latest catalog heard for the current Outlook, or nothing yet.
+    /// The latest catalog heard for the Landing's Origin, or nothing yet.
     fn cache(&self) -> &[ProviderModels] {
-        self.catalog_of(&self.outlook)
+        self.catalog_of(&self.origin)
     }
 
-    /// The latest catalog heard for `outlook`, or nothing yet.
-    pub(super) fn catalog_of(&self, outlook: &Origin) -> &[ProviderModels] {
-        self.cached_providers
-            .get(outlook)
-            .map_or(&[], Vec::as_slice)
+    /// The latest catalog heard for `origin`, or nothing yet.
+    pub(super) fn catalog_of(&self, origin: &Origin) -> &[ProviderModels] {
+        self.cached_providers.get(origin).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn is_active_request(&self, request: &ModelListRequest) -> bool {
@@ -340,48 +337,48 @@ impl ModelPicker {
             .map_or(provider.as_str(), |candidate| &candidate.display_name)
     }
 
-    /// How the latest catalog heard for each Outlook names its Providers and
+    /// How the latest catalog heard for each Origin names its Providers and
     /// Models, for a surface naming them outside the picker.
     pub(super) fn catalog_names(&self) -> CatalogNames<'_> {
         CatalogNames(&self.cached_providers)
     }
 
-    pub(super) fn catalog_revision(&self, outlook: &Origin) -> u64 {
+    pub(super) fn catalog_revision(&self, origin: &Origin) -> u64 {
         self.catalog_revisions
-            .get(outlook)
+            .get(origin)
             .copied()
             .unwrap_or_default()
     }
 
-    fn replace_catalog(&mut self, outlook: Origin, providers: Vec<ProviderModels>) {
-        let revision = self.catalog_revisions.entry(outlook.clone()).or_default();
+    fn replace_catalog(&mut self, origin: Origin, providers: Vec<ProviderModels>) {
+        let revision = self.catalog_revisions.entry(origin.clone()).or_default();
         *revision = revision.wrapping_add(1);
-        self.cached_providers.insert(outlook, providers);
+        self.cached_providers.insert(origin, providers);
     }
 
-    /// How the latest catalog heard for `outlook` stands for each Provider,
-    /// for a surface reporting Availability outside the picker.
-    pub(super) fn catalog_statuses(&self, outlook: &Origin) -> CatalogStatuses<'_> {
-        CatalogStatuses(self.catalog_of(outlook))
+    /// How the latest catalog heard for `origin` stands for each Provider, for
+    /// a surface reporting Availability outside the picker.
+    pub(super) fn catalog_statuses(&self, origin: &Origin) -> CatalogStatuses<'_> {
+        CatalogStatuses(self.catalog_of(origin))
     }
 
     /// A Provider's Models as the picker has them, from the listing on screen while it is open.
     /// Closed, that listing goes stale, and the catalog last pushed is the newer word.
     /// Nothing while no catalog has named it.
     fn listed_provider(&self, provider: &ProviderId) -> Option<&ProviderModels> {
-        self.listed_on(&self.outlook, provider)
+        self.listed_on(&self.origin, provider)
     }
 
-    /// A Provider's Models as `origin`'s Server last gave them. For the
-    /// Outlook the picker looks at, that is [`Self::listed_provider`]'s
-    /// answer; any other Origin has only the catalog last heard from it.
+    /// A Provider's Models as `origin`'s Server last gave them. For the Landing
+    /// the picker looks at, that is [`Self::listed_provider`]'s answer; any
+    /// other Origin has only the catalog last heard from it.
     fn listed_on(&self, origin: &Origin, provider: &ProviderId) -> Option<&ProviderModels> {
         let cached = || {
             self.catalog_of(origin)
                 .iter()
                 .find(|candidate| &candidate.provider == provider)
         };
-        if origin != &self.outlook {
+        if origin != &self.origin {
             return cached();
         }
         if self.open {
@@ -411,8 +408,8 @@ impl ModelPicker {
             return;
         }
         let providers = normalize_catalog(catalog.providers);
-        self.replace_catalog(request.outlook().clone(), providers.clone());
-        if request.outlook() != &self.outlook {
+        self.replace_catalog(request.origin().clone(), providers.clone());
+        if request.origin() != &self.origin {
             return;
         }
         let in_force = self.selection_in_force(current);
@@ -420,26 +417,26 @@ impl ModelPicker {
             .load(providers, in_force.as_ref().map(InForce::Model));
     }
 
-    /// Takes in a catalog a server pushed unasked, for the Outlook it serves.
+    /// Takes in a catalog a server pushed unasked, for the Origin it serves.
     /// It feeds the cache every summary and Provider name is read from, and
     /// nothing else: the rows of a picker already open keep answering to the
     /// listing it asked for.
-    pub(super) fn adopt_catalog(&mut self, outlook: Origin, catalog: ModelCatalog) {
-        *self.pushes.entry(outlook.clone()).or_default() += 1;
-        self.replace_catalog(outlook, normalize_catalog(catalog.providers));
+    pub(super) fn adopt_catalog(&mut self, origin: Origin, catalog: ModelCatalog) {
+        *self.pushes.entry(origin.clone()).or_default() += 1;
+        self.replace_catalog(origin, normalize_catalog(catalog.providers));
     }
 
-    /// How many catalogs `outlook`'s Server has pushed so far.
-    pub(super) fn pushes(&self, outlook: &Origin) -> u64 {
-        self.pushes.get(outlook).copied().unwrap_or_default()
+    /// How many catalogs `origin`'s Server has pushed so far.
+    pub(super) fn pushes(&self, origin: &Origin) -> u64 {
+        self.pushes.get(origin).copied().unwrap_or_default()
     }
 
-    /// Takes in what a reading of `outlook`'s Server found, asked of it when
-    /// it had pushed `pushes` catalogs, into the cache as a push would go —
-    /// unless it has pushed one since, which is its newer word.
-    pub(super) fn adopt_reading(&mut self, outlook: Origin, catalog: ModelCatalog, pushes: u64) {
-        if self.pushes(&outlook) == pushes {
-            self.replace_catalog(outlook, normalize_catalog(catalog.providers));
+    /// Takes in what a reading of `origin`'s Server found, asked of it when it
+    /// had pushed `pushes` catalogs, into the cache as a push would go — unless
+    /// it has pushed one since, which is its newer word.
+    pub(super) fn adopt_reading(&mut self, origin: Origin, catalog: ModelCatalog, pushes: u64) {
+        if self.pushes(&origin) == pushes {
+            self.replace_catalog(origin, normalize_catalog(catalog.providers));
         }
     }
 
@@ -453,7 +450,7 @@ impl ModelPicker {
         if self.active_request.as_ref() != Some(request) {
             return;
         }
-        if request.outlook() == &self.outlook {
+        if request.origin() == &self.origin {
             self.list.fail(&error);
         }
         self.active_request = None;
@@ -462,7 +459,7 @@ impl ModelPicker {
     pub(super) fn begin_retry(&mut self) -> Option<ModelListRequest> {
         self.list.is_retry_selected().then(|| {
             self.request_sequence = self.request_sequence.wrapping_add(1);
-            let request = ModelListRequest::new(self.request_sequence, self.outlook.clone());
+            let request = ModelListRequest::new(self.request_sequence, self.origin.clone());
             self.active_request = Some(request.clone());
             request
         })
@@ -501,7 +498,7 @@ impl ModelPicker {
         detailed: bool,
     ) -> Vec<SelectionReading> {
         let presentation = self.selection_presentations.iter().find(|presentation| {
-            presentation.outlook == *origin && presentation.selection == *selection
+            presentation.origin == *origin && presentation.selection == *selection
         });
         // The latest catalog names the Model; the presentation frozen when the
         // selection came into force stands in only while no catalog does.
@@ -588,13 +585,13 @@ impl ModelPicker {
     ) {
         let Some(selection) = selection else {
             self.selection_presentations
-                .retain(|presentation| presentation.outlook != *origin);
+                .retain(|presentation| presentation.origin != *origin);
             return;
         };
         let existing = self
             .selection_presentations
             .iter()
-            .position(|presentation| presentation.outlook == *origin);
+            .position(|presentation| presentation.origin == *origin);
         if existing.is_some_and(|index| self.selection_presentations[index].selection == *selection)
         {
             return;
@@ -612,7 +609,7 @@ impl ModelPicker {
                 .cloned()
         });
         let presentation = SelectionPresentation {
-            outlook: origin.clone(),
+            origin: origin.clone(),
             selection: selection.clone(),
             provider_display_name,
             model,
@@ -655,8 +652,8 @@ mod tests {
             },
         );
         let names = picker.catalog_names();
-        let glyph = |outlook: &Origin| {
-            super::super::provider_icons::provider_icon(&gemini, names.kind(outlook, &gemini))
+        let glyph = |origin: &Origin| {
+            super::super::provider_icons::provider_icon(&gemini, names.kind(origin, &gemini))
         };
         assert_eq!(glyph(&studio), Some(shaman_icons::ACP_PROVIDER));
         assert_eq!(glyph(&Origin::Local), None);

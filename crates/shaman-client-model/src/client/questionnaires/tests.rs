@@ -570,7 +570,7 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
         })
         .unwrap();
     model
-        .apply(ClientEvent::Reader(ReaderAct::TurnOutlook(remote.clone())))
+        .apply(ClientEvent::Reader(ReaderAct::MoveLanding(remote.clone())))
         .unwrap();
     let session = SessionReference::new(remote.clone(), snapshot.session.id);
     model

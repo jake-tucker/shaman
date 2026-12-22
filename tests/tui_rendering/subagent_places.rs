@@ -818,7 +818,7 @@ fn main_rows(application: &Application) -> Vec<String> {
 }
 
 #[test]
-fn opening_a_remote_subagent_from_its_tree_keeps_the_outlook_and_esc_returns_across_servers() {
+fn opening_a_remote_subagent_from_its_tree_keeps_the_landing_and_esc_returns_across_servers() {
     let workspace = workspace_dir();
     let here = workspace.path();
     let (top, ledger) = (SessionId::new(), SessionId::new());
@@ -847,7 +847,7 @@ fn opening_a_remote_subagent_from_its_tree_keeps_the_outlook_and_esc_returns_acr
     assert_eq!(
         click_aside_row(&mut application, "Bind the ledger"),
         ApplicationTransition::AttachSession(remote.clone()),
-        "the remote subagent is attached on its own server, the outlook left where it was"
+        "the remote subagent is attached on its own server, the landing left where it was"
     );
     application
         .handle_event(ApplicationEvent::OriginSessionAttached {
@@ -963,7 +963,7 @@ fn a_subagents_title_in_the_header_is_no_way_into_renaming_it() {
 }
 
 #[test]
-fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answering() {
+fn a_remote_subagent_open_beside_the_landing_says_when_its_remote_stops_answering() {
     let workspace = workspace_dir();
     let here = workspace.path();
     let (top, ledger) = (SessionId::new(), SessionId::new());
@@ -1005,7 +1005,7 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio.clone(),
+            origin: studio.clone(),
             event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
                 attempt: 1,
                 retry_in: std::time::Duration::from_secs(5),
@@ -1023,7 +1023,7 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
     let text = rows.join("\n");
     assert!(
         text.contains("studio is unreachable · retrying in"),
-        "the banner names the remote the open subagent lives on, though the outlook \
+        "the banner names the remote the open subagent lives on, though the origin \
          faces another server: {text}"
     );
     assert!(
@@ -1037,7 +1037,7 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
         panic!("the banner's affordance retries the remote");
     };
     assert_eq!(
-        retry.outlook(),
+        retry.origin(),
         &studio,
         "the banner's retry asks the open subagent's remote"
     );
@@ -1173,7 +1173,7 @@ fn a_delegation_row_is_drawn_again_once_its_remote_says_how_it_spells_its_paths(
         .with_sidekick_workspace(&remote_workspace("assistant"));
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote(OUR_NAME.to_owned()),
+            origin: Origin::Remote(OUR_NAME.to_owned()),
             event: ManagedEvent::WorkspaceListing(listing),
         })
         .expect("hear studio's workspace listing");
@@ -1244,12 +1244,12 @@ fn the_headers_remote_icon_chooses_the_icon_of_the_remote_the_open_subagent_live
     let name = application.take_remote_edit().expect("a remote edit").name;
     assert_eq!(
         name, OUR_NAME,
-        "the icon chosen is the open subagent's remote's, not the outlook's server's"
+        "the icon chosen is the open subagent's remote's, not the landing's server's"
     );
 }
 
 #[test]
-fn a_remote_subagent_open_beside_the_outlook_is_named_by_its_own_servers_catalog() {
+fn a_remote_subagent_open_beside_the_landing_is_named_by_its_own_servers_catalog() {
     let workspace = workspace_dir();
     let here = workspace.path();
     let (top, ledger) = (SessionId::new(), SessionId::new());
@@ -1257,7 +1257,7 @@ fn a_remote_subagent_open_beside_the_outlook_is_named_by_its_own_servers_catalog
     // A Provider only studio hosts, which this machine's catalog never names.
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote(OUR_NAME.to_owned()),
+            origin: Origin::Remote(OUR_NAME.to_owned()),
             event: ManagedEvent::ModelCatalog(ModelCatalog {
                 providers: vec![ProviderModelCatalog {
                     provider: ProviderId::new("kiro"),
@@ -1292,7 +1292,7 @@ fn a_remote_subagent_open_beside_the_outlook_is_named_by_its_own_servers_catalog
     assert!(
         text.contains("Kiro · Kiro Sonnet"),
         "the open subagent's selection is named as its own server's catalog names it, \
-         though the outlook faces this machine: {text}"
+         though the landing stands on this machine: {text}"
     );
     assert!(!text.contains("kiro-sonnet"), "{text}");
 }
@@ -1320,7 +1320,7 @@ fn a_change_an_open_remote_subagents_server_sends_unknown_says_that_server_is_ne
     let text = main_rows(&application).join("\n");
     assert!(
         text.contains("studio runs a newer Shaman"),
-        "the open subagent's server is the newer one, though the outlook faces this machine: {text}"
+        "the open subagent's server is the newer one, though the landing stands on this machine: {text}"
     );
 }
 
@@ -1352,7 +1352,7 @@ fn a_subagents_icon_in_the_header_is_no_way_into_choosing_it() {
 }
 
 #[test]
-fn an_attach_from_another_server_than_the_route_or_the_outlook_is_taken_nowhere() {
+fn an_attach_from_another_server_than_the_route_or_the_landing_is_taken_nowhere() {
     let workspace = workspace_dir();
     let here = workspace.path();
     let open = SessionId::new();
@@ -1374,7 +1374,7 @@ fn an_attach_from_another_server_than_the_route_or_the_outlook_is_taken_nowhere(
     let rows = main_rows(&application).join("\n");
     assert!(
         rows.contains("Open work") && !rows.contains("Bind the ledger"),
-        "a session neither the route nor the outlook names does not replace the open one: \
+        "a session neither the route nor the origin names does not replace the open one: \
          {rows}"
     );
 }

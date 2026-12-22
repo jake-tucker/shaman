@@ -713,7 +713,7 @@ mod tests {
         });
 
         // Case 1: Remote's own tree, picker, and aside_focus are purged when `studio` is removed.
-        let _ = model.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(studio.clone())));
+        let _ = model.apply(ClientEvent::Reader(ReaderAct::MoveLanding(studio.clone())));
         let top_id = SessionId::new();
         let child_id = SessionId::new();
         let top_ref = SessionReference::new(studio.clone(), top_id);
@@ -885,7 +885,7 @@ mod tests {
             &mut model,
             vec![remote("studio", "studio-fp"), remote("a", "a-fp")],
         );
-        let _ = model.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(a.clone())));
+        let _ = model.apply(ClientEvent::Reader(ReaderAct::MoveLanding(a.clone())));
         open_tree(
             &mut model,
             SessionReference::new(a.clone(), p),
@@ -958,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_answers_for_the_remote_the_open_subagent_lives_on_beside_the_outlook() {
+    fn the_banner_answers_for_the_remote_the_open_subagent_lives_on_beside_the_landing() {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();
         open_attached(
             &mut model,
@@ -981,11 +981,11 @@ mod tests {
         };
         recovering(&mut model);
 
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert_eq!(
             model.unreachable_remote().map(|remote| remote.name),
             Some("studio"),
-            "the open subagent's remote stopped answering, though the outlook faces this machine"
+            "the open subagent's remote stopped answering, though the landing stands on this machine"
         );
 
         let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
@@ -994,7 +994,7 @@ mod tests {
         )));
         assert!(
             model.unreachable_remote().is_none(),
-            "back on the parent, the outlook's own server answers"
+            "back on the parent, the landing's own server answers"
         );
     }
 
@@ -1027,14 +1027,14 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_remote_subagent_from_its_parents_tree_keeps_the_outlook_on_the_trees_origin() {
+    fn opening_a_remote_subagent_from_its_parents_tree_keeps_the_landing_on_the_trees_origin() {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();
         let parent = SessionReference::new(Origin::Local, p);
         let remote = SessionReference::new(studio(), r);
 
         open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
 
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert_eq!(model.open().reference(), Some(&remote));
         assert_eq!(
             model.session_header().and_then(|header| header.remote),
@@ -1056,7 +1056,7 @@ mod tests {
             vec![parent]
         );
 
-        // Reachability is the open Session's Origin's, not the Outlook's.
+        // Reachability is the open Session's Origin's, not the Landing's.
         let _ = model.apply(ClientEvent::Catalog {
             origin: studio(),
             event: Box::new(ManagedEvent::Recovering(crate::events::RecoveryStatus {
@@ -1067,7 +1067,7 @@ mod tests {
             moment: Instant::now(),
         });
         assert!(model.open_session_is_unreachable());
-        assert!(!model.outlook_is_unreachable());
+        assert!(!model.landing_is_unreachable());
         let bar = model.subagent_bar().expect("a Subagent's bar stands");
         assert!(!bar.can_stop && bar.stop_disabled);
     }
@@ -1089,11 +1089,11 @@ mod tests {
             moment: Instant::now(),
         });
 
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert_eq!(
             model.notices().showing().map(|notice| notice.kind.clone()),
             Some(crate::notice::NoticeKind::NewerRemote("studio".to_owned())),
-            "the open subagent's server is the newer one, though the outlook faces this machine"
+            "the open subagent's server is the newer one, though the landing stands on this machine"
         );
     }
 
@@ -1121,7 +1121,7 @@ mod tests {
             model.open_subagent_parent(),
             Some(SessionReference::new(Origin::Local, p))
         );
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
     }
 
     #[test]
@@ -1264,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_subagent_deleted_on_its_server_ends_while_the_outlook_stays() {
+    fn a_remote_subagent_deleted_on_its_server_ends_while_the_landing_stays() {
         let (mut model, p, r, _) = local_tree_with_remote_subagents();
         let remote = SessionReference::new(studio(), r);
         open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
@@ -1280,7 +1280,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(applied.ended, Some(remote));
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
     }
 
     /// Whether the model raised a Notice that a Remote's Pairing ended.
@@ -1329,7 +1329,7 @@ mod tests {
             })
         );
         assert_eq!(model.open().route(), Some(&parent));
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert!(applied.landing_sent_home.is_none());
         assert!(told_remote_ended(&model));
         assert_eq!(model.subagent_tree_request(), Some(parent));
@@ -1364,7 +1364,7 @@ mod tests {
                 "{status:?}"
             );
             assert_eq!(model.open().route(), Some(&parent));
-            assert_eq!(model.outlook(), &Origin::Local);
+            assert_eq!(model.landing_origin(), &Origin::Local);
             assert!(told_remote_ended(&model), "{status:?}");
         }
     }
@@ -1390,7 +1390,7 @@ mod tests {
             })
         );
         assert_eq!(model.open().route(), Some(&parent));
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert!(told_remote_ended(&model));
     }
 
@@ -1432,7 +1432,7 @@ mod tests {
         assert!(applied.left);
         assert_eq!(applied.stepped_back, None);
         assert_eq!(model.open().route(), None);
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert!(told_remote_ended(&model));
     }
 
@@ -1654,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn commands_on_an_open_remote_subagent_wait_on_its_origin_not_the_outlooks() {
+    fn commands_on_an_open_remote_subagent_wait_on_its_origin_not_the_landings() {
         use crate::client::{AvailabilityContext, CommandAvailability};
         use crate::commands::SemanticCommandId;
 
@@ -1683,7 +1683,7 @@ mod tests {
                 "{id:?} waits on studio"
             );
         }
-        // What begins on the Outlook's Server, which answers, does not wait.
+        // What begins on the Landing's Server, which answers, does not wait.
         assert_eq!(
             model.command_availability(SemanticCommandId::SessionNew, &ctx),
             CommandAvailability::Available
@@ -1733,7 +1733,7 @@ mod tests {
             on_provider(remote_subagent_snapshot(r, p), "gemini"),
         );
 
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert_eq!(
             model.open_session_provider_name().as_deref(),
             Some("Gemini on studio")

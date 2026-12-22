@@ -82,7 +82,7 @@ impl ClientModel {
     pub fn composer_button(&self) -> ComposerButton {
         let target_origin = match self.open.route() {
             Some(route) => &route.origin,
-            None => &self.outlook,
+            None => &self.landing_origin,
         };
         if self.acts_on_origin_are_refused(target_origin) {
             return ComposerButton {
@@ -291,7 +291,7 @@ impl ClientModel {
         if self
             .provisional()
             .is_some_and(|claim| !claim.refused() && claim.waiting_for_remote().is_none())
-            && !self.connection.is_unreachable(&self.outlook)
+            && !self.connection.is_unreachable(&self.landing_origin)
         {
             return Some(InterruptTarget::Prompt);
         }

@@ -1,5 +1,5 @@
 //! The transport to the machine's own Server on loopback, turned toward the
-//! Server one Outlook names: the local Server itself, or a Remote reached
+//! Server one Origin names: the local Server itself, or a Remote reached
 //! through the local Server's proxy beneath `/v1/remotes/{name}`.
 
 use bytes::Bytes;
@@ -11,13 +11,13 @@ use crate::protocol::{
     AwaitAllowedQuery, Origin, PeerCapability, RuntimeDescriptor, SessionError, SessionErrorCode,
 };
 
-/// Reaches one Outlook's work through the local Server the descriptor names
-/// at the moment each request is sent, with that Server's token.
+/// Reaches one Origin's work through the local Server the descriptor names at
+/// the moment each request is sent, with that Server's token.
 #[derive(Clone)]
 pub(crate) struct LoopbackTransport {
     http: reqwest::Client,
     descriptor: watch::Receiver<RuntimeDescriptor>,
-    outlook: Origin,
+    origin: Origin,
     /// The local Server instance this transport is bound to, where it is:
     /// once another replaces it, every request fails terminally.
     pinned: Option<uuid::Uuid>,
@@ -27,12 +27,12 @@ impl LoopbackTransport {
     pub(crate) fn new(
         http: reqwest::Client,
         descriptor: watch::Receiver<RuntimeDescriptor>,
-        outlook: Origin,
+        origin: Origin,
     ) -> Self {
         Self {
             http,
             descriptor,
-            outlook,
+            origin,
             pinned: None,
         }
     }
@@ -50,7 +50,7 @@ impl LoopbackTransport {
         }
     }
 
-    /// The local Server's URL for `uri`, beneath the Outlook's prefix.
+    /// The local Server's URL for `uri`, beneath the Landing's prefix.
     fn url(&self, base_url: &str, uri: &http::Uri) -> Result<reqwest::Url, SessionError> {
         let mut url = reqwest::Url::parse(base_url).map_err(|error| {
             unreachable(format!("the local server's address is unusable: {error}"))
@@ -60,7 +60,7 @@ impl LoopbackTransport {
                 unreachable("the local server's address cannot hold a path".to_owned())
             })?;
             segments.clear();
-            if let Origin::Remote(name) = &self.outlook {
+            if let Origin::Remote(name) = &self.origin {
                 // The name is one segment, whatever it holds.
                 segments.extend(["v1", "remotes", name]);
             }
@@ -117,7 +117,7 @@ impl Transport for LoopbackTransport {
     /// new one.
     async fn allowed_again(&self, wanted: Option<PeerCapability>) {
         let descriptor = self.descriptor.borrow().clone();
-        let Origin::Remote(name) = &self.outlook else {
+        let Origin::Remote(name) = &self.origin else {
             return self.try_now().heard().await;
         };
         let Ok(mut url) = reqwest::Url::parse(&descriptor.base_url) else {
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_reaches_the_outlooks_server_with_the_local_servers_token() {
+    async fn a_request_reaches_the_landings_server_with_the_local_servers_token() {
         let (base_url, server) = echo_server().await;
         let (_source, watched) = watch::channel(descriptor(base_url));
         let local = LoopbackTransport::new(

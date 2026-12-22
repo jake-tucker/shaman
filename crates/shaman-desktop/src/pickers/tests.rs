@@ -553,7 +553,7 @@ fn choosing_a_workspace_shows_it_beside_spinner_keeps_send_waiting_and_recovers_
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::WorkspacePicker,
             request_id: resolve_id,
             result: Err("permission denied".to_owned()),
@@ -622,8 +622,8 @@ fn a_workspace_chosen_before_the_window_knows_where_it_opens_is_where_it_stands(
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
+            origin: Origin::Local,
+            surface: WorkspaceResolutionSurface::Landing,
             request_id: opening_id,
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
         },
@@ -639,7 +639,7 @@ fn a_workspace_chosen_before_the_window_knows_where_it_opens_is_where_it_stands(
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::WorkspacePicker,
             request_id: choice_id,
             result: Ok(ResolvedWorkspace::directory(alpha.clone())),
@@ -687,7 +687,7 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -752,7 +752,7 @@ fn worktree_selector_shows_current_heading_new_worktree_and_arms_intent() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -789,7 +789,7 @@ fn worktree_removal_shows_preview_facts_and_supports_remove_force_remove_and_can
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -1008,7 +1008,7 @@ fn new_worktree_refuses_inside_selector_when_server_names_no_agent() {
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id: resolve_id,
             result: Ok(resolved),
@@ -1507,12 +1507,12 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
         let _ = w.run_command(SemanticCommandId::WorkspaceList, tx);
     });
     rt.frame(0.0);
-    assert_eq!(text_of(&rt, "workspace-picker-outlook"), "on studio");
+    assert_eq!(text_of(&rt, "workspace-picker-origin"), "on studio");
     let ws_req = asked(&mut replies)
         .into_iter()
         .find_map(|ask| match ask {
             Ask::Runtime(RuntimeRequest::ListWorkspaces(req))
-                if *req.outlook() == Origin::Remote("studio".to_owned()) =>
+                if *req.origin() == Origin::Remote("studio".to_owned()) =>
             {
                 Some(req)
             }
@@ -1551,10 +1551,10 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
         let _ = w.run_command(SemanticCommandId::WorkspaceBrowse, tx);
     });
     rt.frame(0.0);
-    assert_eq!(text_of(&rt, "directory-browser-outlook"), "on studio");
+    assert_eq!(text_of(&rt, "directory-browser-origin"), "on studio");
     assert!(asked(&mut replies).iter().any(|ask| matches!(
         ask,
-        Ask::Runtime(RuntimeRequest::ListDirectory { outlook, .. }) if *outlook == Origin::Remote("studio".to_owned())
+        Ask::Runtime(RuntimeRequest::ListDirectory { origin, .. }) if *origin == Origin::Remote("studio".to_owned())
     )));
 
     // Worktree Selector toward Remote.
@@ -1562,14 +1562,14 @@ fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
         let _ = w.run_command(SemanticCommandId::WorktreeList, tx);
     });
     rt.frame(0.0);
-    assert_eq!(text_of(&rt, "worktree-picker-outlook"), "on studio");
+    assert_eq!(text_of(&rt, "worktree-picker-origin"), "on studio");
     assert!(asked(&mut replies).iter().any(|ask| matches!(
         ask,
         Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook,
+            origin,
             surface: WorkspaceResolutionSurface::WorktreeList,
             ..
-        }) if *outlook == Origin::Remote("studio".to_owned())
+        }) if *origin == Origin::Remote("studio".to_owned())
     )));
 }
 

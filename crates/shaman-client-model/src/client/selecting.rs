@@ -28,12 +28,15 @@ impl ClientModel {
 
     /// The Provider a new Worktree on the Landing is prepared for: the
     /// Landing's explicit Agent Selection where one is chosen, or else the
-    /// Outlook Server's `new_session_agent` from its latest `Health`. `None`
+    /// Landing's Server's `new_session_agent` from its latest `Health`. `None`
     /// where no Agent is available on that Server.
     pub fn worktree_provider(&self) -> Option<ProviderId> {
         self.landing_agent_selection()
             .map(|selection| selection.provider.clone())
-            .or_else(|| self.selections.server_worktree_provider(&self.outlook))
+            .or_else(|| {
+                self.selections
+                    .server_worktree_provider(&self.landing_origin)
+            })
     }
 
     /// The open Session's Provider, as its Server runs it, beside the Origin
@@ -77,7 +80,7 @@ impl ClientModel {
                 .map(|(origin, provider)| (origin.clone(), provider.clone()));
         }
         self.worktree_provider()
-            .map(|provider| (self.outlook.clone(), provider))
+            .map(|provider| (self.landing_origin.clone(), provider))
     }
 
     /// What the Provider the composer in view writes to can do, as
@@ -108,8 +111,8 @@ impl ClientModel {
         }
         self.model_picker.remember_selection(Some(&selection));
         let Some(session) = self.open.reference().cloned() else {
-            let outlook = self.outlook.clone();
-            self.clear_mismatched_landing_posture(&outlook, Some(&selection));
+            let origin = self.landing_origin.clone();
+            self.clear_mismatched_landing_posture(&origin, Some(&selection));
             // Turning to a Provider that takes no images leaves the draft's
             // images where they are, under the standing warning
             // `composer_notice` reads; turning back takes it away.
@@ -126,7 +129,7 @@ impl ClientModel {
     ) -> Option<SelectionAsk> {
         let answer = self
             .selections
-            .take_landing_confirmation(selection, &self.outlook);
+            .take_landing_confirmation(selection, &self.landing_origin);
         self.settled_clearing(answer)
     }
 
@@ -136,9 +139,9 @@ impl ClientModel {
         error: String,
     ) -> Option<SelectionAsk> {
         let answer = self.selections.take_landing_refusal();
-        let outlook = self.outlook.clone();
+        let origin = self.landing_origin.clone();
         let reverted = self.selections.landing().cloned();
-        self.clear_mismatched_landing_posture(&outlook, reverted.as_ref());
+        self.clear_mismatched_landing_posture(&origin, reverted.as_ref());
         self.settled_saying(answer, error)
     }
 
@@ -193,10 +196,10 @@ impl ClientModel {
         }
     }
 
-    /// Forgets the Landing's selection remembered for `outlook`, whose
-    /// Pairing has ended.
-    pub(crate) fn forget_landing_selection(&mut self, outlook: &Origin) {
-        self.selections.forget_landing_for(outlook);
+    /// Forgets the Landing's selection remembered for `origin`, whose Pairing
+    /// has ended.
+    pub(crate) fn forget_landing_selection(&mut self, origin: &Origin) {
+        self.selections.forget_landing_for(origin);
     }
 
     /// The Client's own Server said, as it connected, what a Session begun on
@@ -207,9 +210,9 @@ impl ClientModel {
         &mut self,
         selection: Option<AgentSelection>,
     ) -> bool {
-        let taken = self.outlook == Origin::Local
+        let taken = self.landing_origin == Origin::Local
             && (self.open.projection().is_none() || self.landing_agent_selection().is_none());
-        if taken || self.outlook != Origin::Local {
+        if taken || self.landing_origin != Origin::Local {
             self.clear_mismatched_landing_posture(&Origin::Local, selection.as_ref());
         }
         self.selections.take_server_landing(selection, taken);

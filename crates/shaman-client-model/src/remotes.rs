@@ -5,10 +5,10 @@
 //! it; one whose key leaves the listing was removed.
 //!
 //! Taking a listing in the model re-keys every state held under a renamed
-//! Remote in place — the Outlook, open Session, drafts, submissions, views,
+//! Remote in place — the Landing, open Session, drafts, submissions, views,
 //! selections, Checkout States and Sidebar listing — and answers in
-//! [`RemotesChanged`] whether the Outlook itself moved or lost its Remote,
-//! with [`removed_from_this_machine`]'s words ready to show on this machine's
+//! [`RemotesChanged`] whether the Landing itself moved or lost its Remote, with
+//! [`removed_from_this_machine`]'s words ready to show on this machine's
 //! Landing, so no Client has to re-derive those rules.
 
 use std::collections::{HashMap, HashSet};
@@ -457,8 +457,8 @@ impl KnownRemotes {
 }
 
 /// What a Client says on this machine's Landing where the Remote `name`, the
-/// Outlook turned toward it, was removed from this machine — whichever Client
-/// or command removed it.
+/// Landing standing on it, was removed from this machine — whichever Client or
+/// command removed it.
 pub fn removed_from_this_machine(name: &str) -> String {
     format!("{name} was removed from this machine")
 }

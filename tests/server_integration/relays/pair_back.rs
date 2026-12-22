@@ -282,7 +282,7 @@ async fn an_acceptance_with_the_offerer_connected_forms_the_second_pairing_at_on
     // it does, so nothing else moves it.
     let mut held_open = laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut held_open).await,
@@ -1197,7 +1197,7 @@ async fn a_withdrawal_with_the_other_connected_reaches_it_at_once() {
     let offer = laptop.made_offer().await;
     let mut held_open = laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut held_open).await,
@@ -1270,7 +1270,7 @@ async fn a_relay_the_accepting_machine_holds_no_login_at_is_said_and_it_forms_on
     workstation.accept_offer().await;
     let mut held_open = laptop
         .client
-        .outlook(Origin::Remote(REMOTE.to_owned()))
+        .for_origin(Origin::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
     assert!(matches!(
         next_catalog_event(&mut held_open).await,

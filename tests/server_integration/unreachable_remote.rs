@@ -71,7 +71,7 @@ impl DrivenClient {
             .expect("connect ManagedClient to connecting Server");
         let model = ClientModel::new(Workspace::directory(workspace.to_path_buf()));
         let whereabouts = Whereabouts {
-            outlook: model.outlook().clone(),
+            landing_origin: model.landing_origin().clone(),
             session: None,
             held_posture: None,
         };
@@ -92,7 +92,7 @@ impl DrivenClient {
 
     fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
-            outlook: self.model.outlook().clone(),
+            landing_origin: self.model.landing_origin().clone(),
             session: self.model.open().reference().cloned(),
             held_posture: self.model.held_posture().cloned(),
         }
@@ -122,7 +122,7 @@ impl DrivenClient {
         let origin = Origin::Remote(remote.to_owned());
         let catalog_origins = HashSet::from([origin.clone()]);
         self.act(
-            ReaderAct::TurnOutlook(origin),
+            ReaderAct::MoveLanding(origin),
             vec![owed::turning(catalog_origins)],
         );
     }
@@ -218,7 +218,7 @@ async fn create_remote_session(
     prompt: &str,
 ) -> SessionId {
     serving_client
-        .outlook(Origin::Local)
+        .for_origin(Origin::Local)
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
             linked_pull_requests: Vec::new(),

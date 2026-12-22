@@ -1,9 +1,8 @@
 //! Dedicated desktop network map view (`#1277`): shows this machine's pairings in Rune Kit's
 //! `NodeGraph` and an equivalent searchable list, in place or in separate windows.
 //!
-//! Reads only existing local state from `ClientModel` (known Remotes, enrolled Peers, active
-//! Outlook, and any already-recorded passive observations) without initiating discovery, prompts,
-//! probes, or dials.
+//! Reads only existing local state from `ClientModel` (known Remotes, enrolled Peers, Landing's Origin, and any
+//! already-recorded passive observations) without initiating discovery, prompts, probes, or dials.
 
 pub(crate) mod model;
 #[cfg(test)]
@@ -1026,8 +1025,8 @@ impl Window {
         })
     }
 
-    /// Opens the network map in place, preserving the active Outlook, open Session, and return
-    /// focus. Reads existing local state without starting discovery, prompts, probes, or dials.
+    /// Opens the network map in place, preserving the Landing's Origin, open Session, and return focus. Reads existing
+    /// local state without starting discovery, prompts, probes, or dials.
     pub(crate) fn open_network_map(&mut self, tx: &mut Tx) {
         self.open_network_map_with(MapSelection::ThisMachine, false, tx);
     }
@@ -1171,8 +1170,8 @@ impl Window {
         self.sync_local_connectivity_subscription();
     }
 
-    /// Closes the in-place network map and restores the previous view and keyboard focus while
-    /// preserving the active Outlook and Session.
+    /// Closes the in-place network map and restores the previous view and keyboard focus while preserving the Landing's
+    /// Origin and Session.
     pub(crate) fn close_network_map(&mut self, tx: &mut Tx) {
         if self.network_map.in_place.take().is_none() {
             return;

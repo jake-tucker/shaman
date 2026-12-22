@@ -592,47 +592,47 @@ impl ComposerCompletion {
     }
 }
 
-/// The loaded Skill Catalog for the current Outlook and request, if any.
+/// The loaded Skill Catalog for the Landing's Origin and request, if any.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SkillCatalogState {
     loaded: Option<(Origin, SkillCatalogRequest, SkillCatalog)>,
 }
 
 impl SkillCatalogState {
-    /// Returns the loaded catalog if it matches `outlook` and `request`.
+    /// Returns the loaded catalog if it matches `origin` and `request`.
     pub(crate) fn get(
         &self,
-        outlook: &Origin,
+        origin: &Origin,
         request: &SkillCatalogRequest,
     ) -> Option<&SkillCatalog> {
         self.loaded
             .as_ref()
-            .filter(|(loaded_outlook, loaded_request, _)| {
-                loaded_outlook == outlook && loaded_request == request
+            .filter(|(loaded_origin, loaded_request, _)| {
+                loaded_origin == origin && loaded_request == request
             })
             .map(|(_, _, catalog)| catalog)
     }
 
-    /// Whether a catalog is already loaded for `(outlook, request)`.
-    pub(crate) fn has(&self, outlook: &Origin, request: &SkillCatalogRequest) -> bool {
-        self.get(outlook, request).is_some()
+    /// Whether a catalog is already loaded for `(origin, request)`.
+    pub(crate) fn has(&self, origin: &Origin, request: &SkillCatalogRequest) -> bool {
+        self.get(origin, request).is_some()
     }
 
-    /// Stores `catalog` for `(outlook, request)`.
+    /// Stores `catalog` for `(origin, request)`.
     pub(crate) fn store(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         request: SkillCatalogRequest,
         catalog: SkillCatalog,
     ) {
-        self.loaded = Some((outlook, request, catalog));
+        self.loaded = Some((origin, request, catalog));
     }
 
     /// Records a listing failure as an `Unavailable` catalog so `Wants::skills`
     /// stops re-requesting automatically while explicit retry still sees it.
     pub(crate) fn store_failed(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         request: SkillCatalogRequest,
         error: String,
     ) {
@@ -646,10 +646,10 @@ impl SkillCatalogState {
             },
             status: SkillCatalogStatus::Unavailable { message: error },
         };
-        self.store(outlook, request, catalog);
+        self.store(origin, request, catalog);
     }
 
-    /// Clears the stored catalog (e.g. on run end or Outlook turn).
+    /// Clears the stored catalog (e.g. on run end or move of the Landing).
     pub(crate) fn clear(&mut self) {
         self.loaded = None;
     }
@@ -1578,7 +1578,7 @@ impl Window {
     /// Server in view.
     pub(crate) fn refresh_skills_ask(&self, request: SkillCatalogRequest) -> crate::run::Ask {
         crate::run::Ask::Runtime(shaman_client_runtime::RuntimeRequest::RefreshSkills {
-            outlook: self.model.open_origin().clone(),
+            origin: self.model.open_origin().clone(),
             request,
         })
     }

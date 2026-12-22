@@ -110,7 +110,7 @@ pub(super) struct DialogFrame<'a> {
     pub(super) prefix: &'static str,
     pub(super) platform: Platform,
     pub(super) title: &'a str,
-    pub(super) outlook: Option<&'a str>,
+    pub(super) machine: Option<&'a str>,
     pub(super) banner: Option<El>,
     pub(super) max_width: f32,
     pub(super) max_height: f32,
@@ -142,10 +142,10 @@ pub(super) fn dialog(frame: DialogFrame<'_>, kit: &Kit, layer: &mut Vec<El>) {
                 .truncate()
                 .min_w(0.0),
         );
-    if let Some(remote) = frame.outlook {
+    if let Some(remote) = frame.machine {
         head_left = head_left.child(
             text(format!("{} {remote}", crate::band::ON))
-                .key(format!("{}-outlook", frame.prefix))
+                .key(format!("{}-origin", frame.prefix))
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .truncate()
@@ -288,7 +288,7 @@ impl Window {
     /// Refuses an act of the Landing's while its Server is an Unreachable Remote, saying why on the composer line and
     /// revealing the standing unreachable line immediately if still inside its 1-second grace.
     pub(super) fn refuse_landing_if_unreachable(&mut self) -> bool {
-        self.model.refuse_outlook_if_unreachable().is_some()
+        self.model.refuse_landing_if_unreachable().is_some()
     }
 
     /// Refuses an act on what is in view, the open Session or the Landing, while its Server is an Unreachable Remote.
@@ -300,7 +300,7 @@ impl Window {
     /// The Server the picker dialog drawn reads.
     fn picker_origin(&self) -> &Origin {
         if self.model.model_picker().is_open() {
-            self.model.model_picker().active_outlook()
+            self.model.model_picker().active_origin()
         } else if self.model.directory_browser().is_open() {
             self.model.directory_browser().server()
         } else if self.model.worktree_picker().open {
@@ -314,11 +314,11 @@ impl Window {
     /// Ends any remaining 1-second grace so the dialog's own unreachable notice shows at once, leaving the dialog open
     /// and its rows intact.
     pub(super) fn refuse_dialog_act_if_unreachable(&mut self) -> bool {
-        let outlook = self.picker_origin().clone();
-        if !self.model.connection().is_unreachable(&outlook) {
+        let origin = self.picker_origin().clone();
+        if !self.model.connection().is_unreachable(&origin) {
             return false;
         }
-        self.model.present_recovery_now(&outlook);
+        self.model.present_recovery_now(&origin);
         true
     }
 
@@ -372,7 +372,7 @@ impl Window {
                 self.model.worktree_picker_mut().error = None;
                 self.model.worktree_picker_mut().loading = true;
                 asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                    outlook: origin.clone(),
+                    origin: origin.clone(),
                     surface: WorkspaceResolutionSurface::WorktreeList,
                     request_id,
                     request,
@@ -398,7 +398,7 @@ impl Window {
                 .directory_browser_mut()
                 .open(origin.clone(), root, provenance);
             asks.push(Ask::Runtime(RuntimeRequest::ListDirectory {
-                outlook: origin.clone(),
+                origin: origin.clone(),
                 listing_id: ask.listing_id,
                 request: ask.request,
             }));
@@ -418,7 +418,7 @@ impl Window {
     }
 
     /// Fallback root on the local Server when no Landing browse root is known: the local Server's home directory, or
-    /// the current Landing directory when already turned toward `Origin::Local` (never leaking a Remote path onto
+    /// the current Landing directory when it already stands on `Origin::Local` (never leaking a Remote path onto
     /// `Origin::Local`).
     fn local_directory_browser_home(&self) -> PathBuf {
         self.model
@@ -426,7 +426,7 @@ impl Window {
             .paths_for(&Origin::Local)
             .and_then(|paths| paths.home.as_ref().map(PathBuf::from))
             .unwrap_or_else(|| {
-                if *self.model.outlook() == Origin::Local {
+                if *self.model.landing_origin() == Origin::Local {
                     self.directory_browser_start()
                 } else {
                     PathBuf::new()
@@ -473,7 +473,7 @@ impl Window {
         self.composer.focused = true;
     }
 
-    /// Opens the Workspace Picker for the Outlook's Server ("Switch workspace", ⌘O / Ctrl+O).
+    /// Opens the Workspace Picker for the Landing's Server ("Switch workspace", ⌘O / Ctrl+O).
     pub(crate) fn open_workspace_picker(&mut self) {
         if self.refuse_landing_if_unreachable() {
             return;
@@ -508,7 +508,7 @@ impl Window {
     }
 
     /// Opens the Directory Browser rooted at the Landing's (or, during a Move, the open Session's) directory on the
-    /// Outlook's Server, at the local Landing's browse root when opened from a Settings `TextList` (`FromListEditor`),
+    /// Landing's Server, at the local Landing's browse root when opened from a Settings `TextList` (`FromListEditor`),
     /// or at the local home directory when opened from Onboarding.
     pub(crate) fn open_directory_browser(&mut self, provenance: DirectoryBrowserProvenance) {
         let for_onboarding = provenance == DirectoryBrowserProvenance::FromOnboarding;
@@ -516,7 +516,7 @@ impl Window {
         let origin = match provenance.purpose() {
             _ if for_onboarding || for_list_editor => Origin::Local,
             Some(DestinationPurpose::Move { session }) => session.origin.clone(),
-            _ => self.model.outlook().clone(),
+            _ => self.model.landing_origin().clone(),
         };
         if !for_onboarding
             && !for_list_editor
@@ -563,7 +563,7 @@ impl Window {
             let root = self
                 .model
                 .landing()
-                .browse_root(self.model.outlook(), &Origin::Local);
+                .browse_root(self.model.landing_origin(), &Origin::Local);
             if root.as_os_str().is_empty() {
                 self.local_directory_browser_home()
             } else {
@@ -583,7 +583,7 @@ impl Window {
         self.pickers.browser_path = TextEdit::new(self.model.directory_browser().field());
         self.pickers.browser_path.focused = true;
         asks.push(Ask::Runtime(RuntimeRequest::ListDirectory {
-            outlook: origin,
+            origin,
             listing_id: ask.listing_id,
             request: ask.request,
         }));
@@ -639,14 +639,14 @@ impl Window {
             .resolution
             .begin(WorkspaceResolutionSurface::WorktreeList);
         self.reply(vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: self.model.outlook().clone(),
+            origin: self.model.landing_origin().clone(),
             surface: WorkspaceResolutionSurface::WorktreeList,
             request_id,
             request,
         })]);
     }
 
-    /// Opens the Sidekick Landing on the Outlook's Server.
+    /// Opens the Sidekick Landing on the Landing's Server.
     pub(crate) fn open_sidekick(&mut self) {
         if self.refuse_landing_if_unreachable() {
             return;
@@ -656,7 +656,7 @@ impl Window {
         let mut asks = self.leave_for_landing();
         let request_id = self.resolution.begin(WorkspaceResolutionSurface::Sidekick);
         asks.push(Ask::Runtime(RuntimeRequest::ResolveSidekickWorkspace {
-            outlook: self.model.outlook().clone(),
+            origin: self.model.landing_origin().clone(),
             request_id,
         }));
         self.reply(asks);
@@ -682,8 +682,8 @@ impl Window {
     ) {
         self.close_pickers_and_focus_composer();
         let mut asks = self.leave_for_landing();
-        let outlook = self.model.outlook().clone();
-        if self.model.why_browsing_not_allowed(&outlook).is_some() {
+        let origin = self.model.landing_origin().clone();
+        if self.model.why_browsing_not_allowed(&origin).is_some() {
             // Its Server is not to be asked what stands there: the Workspace is stood in as it lists it.
             self.reply(asks);
             let place = self.model.workspace_as_listed(workspace);
@@ -694,7 +694,7 @@ impl Window {
         }
         let request_id = self.resolution.begin_workspace_choice(workspace);
         asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: self.model.outlook().clone(),
+            origin: self.model.landing_origin().clone(),
             surface: WorkspaceResolutionSurface::WorkspacePicker,
             request_id,
             request,
@@ -762,7 +762,7 @@ impl Window {
                     .resolution
                     .begin(WorkspaceResolutionSurface::WorktreeSelection);
                 self.reply(vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                    outlook: self.model.outlook().clone(),
+                    origin: self.model.landing_origin().clone(),
                     surface: WorkspaceResolutionSurface::WorktreeSelection,
                     request_id,
                     request,
@@ -773,11 +773,11 @@ impl Window {
 
     /// Sends a Worktree removal preview or removal ask from the Worktree Selector to the runtime.
     pub(super) fn dispatch_worktree_removal(&mut self, ask: WorktreeRemovalAsk) {
-        let outlook = self.model.worktree_picker_origin().clone();
+        let origin = self.model.worktree_picker_origin().clone();
         let request = match ask {
             WorktreeRemovalAsk::Preview { request_id, target } => {
                 RuntimeRequest::PreviewCheckoutRemoval {
-                    outlook,
+                    origin,
                     request_id,
                     target,
                 }
@@ -786,7 +786,7 @@ impl Window {
                 request_id,
                 request,
             } => RuntimeRequest::RemoveCheckout {
-                outlook,
+                origin,
                 request_id,
                 request,
             },
@@ -890,7 +890,7 @@ impl Window {
         let surface = WorkspaceResolutionSurface::MovePicker;
         let request_id = self.resolution.begin(surface);
         Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: origin,
+            origin,
             surface,
             request_id,
             request,
@@ -1004,13 +1004,13 @@ impl Window {
     /// Resolves a Workspace (or bare Repository in the Directory Browser) chosen as a Move destination.
     pub(super) fn resolve_move_workspace(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         request: ResolveWorkspaceRequest,
     ) {
         let surface = WorkspaceResolutionSurface::MoveWorkspace;
         let request_id = self.resolution.begin(surface);
         self.reply(vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook,
+            origin,
             surface,
             request_id,
             request,

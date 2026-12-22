@@ -165,7 +165,7 @@ mod tests {
     fn the_landing_and_a_session_on_its_way_have_no_header() {
         assert!(model().session_header().is_none());
         let mut model = model();
-        let on_its_way = model.in_outlook(snapshot().session.id);
+        let on_its_way = model.on_landing_origin(snapshot().session.id);
         act(
             &mut model,
             crate::entrance::ReaderAct::OpenSession(on_its_way, crate::fixtures::moment()),
@@ -203,7 +203,7 @@ mod tests {
             );
         }
         assert_eq!(model.listed_title(), None, "nothing is on its way");
-        let reference = model.in_outlook(session.session.id);
+        let reference = model.on_landing_origin(session.session.id);
         act(
             &mut model,
             crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),
@@ -279,10 +279,10 @@ mod tests {
         let mut model = model();
         act(
             &mut model,
-            crate::entrance::ReaderAct::TurnOutlook(studio.clone()),
+            crate::entrance::ReaderAct::MoveLanding(studio.clone()),
         );
         let session = snapshot();
-        let reference = model.in_outlook(session.session.id);
+        let reference = model.on_landing_origin(session.session.id);
         act(
             &mut model,
             crate::entrance::ReaderAct::OpenSession(reference, crate::fixtures::moment()),

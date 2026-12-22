@@ -1326,7 +1326,7 @@ async fn assert_copilot_captured_diffs_parse_through_server() {
 
     let diffs = server
         .user
-        .outlook(Origin::Local)
+        .for_origin(Origin::Local)
         .file_change_diffs(session_id, activity_id)
         .await
         .expect("fetch file_change_diffs");

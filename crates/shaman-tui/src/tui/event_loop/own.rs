@@ -255,7 +255,7 @@ impl Client for TuiClient {
                     ModelPickerResult::Refreshed { request, .. }
                     | ModelPickerResult::Failed { request, .. } => (request, true),
                 };
-                if settled || request.outlook() != whereabouts.origin_in_view() {
+                if settled || request.origin() != whereabouts.origin_in_view() {
                     self.listing_models
                         .take_if(|(listing, _)| listing == request);
                 }
@@ -400,7 +400,7 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::ListModels(request) => {
-                let commands = managed.session_commands_for(request.outlook().clone());
+                let commands = managed.session_commands_for(request.origin().clone());
                 let results = Answers::to(context, TuiAnswer::Models);
                 if let Some((_, superseded)) = self.listing_models.take() {
                     superseded.abort();
@@ -895,7 +895,7 @@ fn spawn_model_listing(
         let result = match commands.refresh_models().await {
             Ok(catalog) => ModelPickerResult::Refreshed { request, catalog },
             Err(error) => ModelPickerResult::Failed {
-                error: refusals.catalog_said(request.outlook(), listing_error.as_ref(), &error),
+                error: refusals.catalog_said(request.origin(), listing_error.as_ref(), &error),
                 request,
             },
         };
@@ -1028,12 +1028,11 @@ impl OwnSessionOperation {
     }
 }
 
-/// Sends a user's chosen Workspace Icon to its own Origin. The catalog
-/// carries the resulting `WorkspaceIconChanged` change to every client, this
-/// one included, through the ordinary catalog stream, so nothing further is
-/// done with a success beyond that; a failure is reported the same way a
-/// Session operation's is, gated on the same Outlook a Session operation's
-/// failure gates on.
+/// Sends a user's chosen Workspace Icon to its own Origin. The catalog carries
+/// the resulting `WorkspaceIconChanged` change to every client, this one
+/// included, through the ordinary catalog stream, so nothing further is done
+/// with a success beyond that; a failure is reported the same way a Session
+/// operation's is.
 fn spawn_workspace_icon_set(
     commands: SessionCommands,
     origin: Origin,

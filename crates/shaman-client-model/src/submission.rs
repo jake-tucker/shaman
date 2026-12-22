@@ -759,19 +759,19 @@ impl Submissions {
         }
     }
 
-    /// The Session the Prompt on its way asked for of `outlook`, cut off as
-    /// the run that asked it ended, to ask again as a fresh attempt now that
-    /// its Server answers.
+    /// The Session the Prompt on its way asked for of `origin`, cut off as the
+    /// run that asked it ended, to ask again as a fresh attempt now that its
+    /// Server answers.
     pub(crate) fn ask_cut_off_creation_again(
         &mut self,
-        outlook: &Origin,
+        origin: &Origin,
     ) -> Option<(CreationAttempt, CreateSessionRequest)> {
         let asked = self
             .pending
             .as_mut()?
             .creation
             .as_mut()
-            .filter(|asked| asked.cut_off && asked.origin == *outlook)?;
+            .filter(|asked| asked.cut_off && asked.origin == *origin)?;
         asked.attempt = CreationAttempt::fresh();
         asked.cut_off = false;
         Some((asked.attempt, asked.request.clone()))
@@ -814,20 +814,20 @@ impl Submissions {
     }
 
     /// Asks again, as a fresh attempt, the preparation the Prompt on its way
-    /// waits on that was cut off, where it was asked of `outlook`, the one
-    /// the Client is turned toward and so the one a preparation goes to. The
-    /// request is the one asked before, so the Server takes up the
-    /// preparation it names where it was left. Answers the attempt, the
-    /// Prompt and the request to ask.
+    /// waits on that was cut off, where it was asked of `origin`, the one the
+    /// Landing stands on and so the one a preparation goes to. The
+    /// request is the one asked before, so the Server takes up the preparation
+    /// it names where it was left. Answers the attempt, the Prompt and the
+    /// request to ask.
     pub(crate) fn ask_interrupted_preparation_again(
         &mut self,
-        outlook: &Origin,
+        origin: &Origin,
     ) -> Option<(PreparationAttempt, PromptId, PrepareCheckoutRequest)> {
         let pending = self.pending.as_mut()?;
         let asked = pending
             .preparation
             .as_mut()
-            .filter(|asked| asked.interrupted && asked.origin == *outlook)?;
+            .filter(|asked| asked.interrupted && asked.origin == *origin)?;
         asked.attempt = PreparationAttempt::fresh();
         asked.interrupted = false;
         Some((asked.attempt, pending.prompt.id, asked.request.clone()))

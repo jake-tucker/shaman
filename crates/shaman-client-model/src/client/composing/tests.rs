@@ -60,7 +60,7 @@ fn something_to_interrupt_with_no_turn_at_work_is_stopped_but_a_draft_written_to
 fn the_button_cannot_be_pressed_where_a_submission_would_send_nothing() {
     // On its way.
     let mut loading = model();
-    let target = loading.in_outlook(snapshot().session.id);
+    let target = loading.on_landing_origin(snapshot().session.id);
     act(&mut loading, ReaderAct::OpenSession(target, moment()));
     write(&mut loading, "early");
     assert_eq!(

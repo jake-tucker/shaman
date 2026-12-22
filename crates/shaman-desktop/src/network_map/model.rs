@@ -1,8 +1,7 @@
 //! Pure projection and per-window navigation state for the desktop network map (`#1277`).
 //!
-//! Reads only existing local state (`ClientModel`'s known Remotes, enrolled Peers, active Outlook,
-//! and any already-recorded passive connectivity observations) without initiating discovery,
-//! prompts, probes, or dials.
+//! Reads only existing local state (`ClientModel`'s known Remotes, enrolled Peers, Landing's Origin, and any
+//! already-recorded passive connectivity observations) without initiating discovery, prompts, probes, or dials.
 //!
 //! Invariants held here (from `#1243`, `#1253`, and `#1277`):
 //! - Group machines strictly by full identity fingerprint (`Remote::fingerprint` / `Peer::fingerprint`).
@@ -1109,7 +1108,7 @@ impl NetworkMapSnapshot {
                 peers_heard,
             },
         };
-        let selected_remote = match model.outlook() {
+        let selected_remote = match model.landing_origin() {
             Origin::Local => None,
             Origin::Remote(name) => Some(name.clone()),
         };

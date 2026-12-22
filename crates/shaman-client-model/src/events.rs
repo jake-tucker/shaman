@@ -191,7 +191,7 @@ pub enum ManagedEvent {
     /// A Remote catalog stream resumed after a transient link failure.
     RemoteRecovered,
     /// A Remote rejected further use of its Pairing. Unlike a transient drop,
-    /// this ends the current Outlook and must not be retried automatically.
+    /// this ends the Landing's Origin and must not be retried automatically.
     RemoteFailed {
         status: shaman_protocol::RemoteStatus,
         message: String,

@@ -463,7 +463,7 @@ fn tall() -> shaman::protocol::AttachmentDescriptor {
 }
 
 #[test]
-fn turning_the_outlook_leaves_the_landings_history_and_set_aside_draft_unbound_too() {
+fn moving_the_landing_leaves_the_landings_history_and_set_aside_draft_unbound_too() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     landing_with_an_image_in_its_draft_and_its_history(&mut application);
@@ -529,7 +529,7 @@ fn turning_the_outlook_leaves_the_landings_history_and_set_aside_draft_unbound_t
 }
 
 #[test]
-fn turning_the_outlook_leaves_a_landing_drafts_attachments_behind_as_plain_text() {
+fn moving_the_landing_leaves_a_landing_drafts_attachments_behind_as_plain_text() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     type_terminal_text(&mut application, "See ");
@@ -557,7 +557,7 @@ fn turning_the_outlook_leaves_a_landing_drafts_attachments_behind_as_plain_text(
 }
 
 #[test]
-fn a_refused_prompt_the_outlook_turn_hands_back_to_the_landing_leaves_its_attachments_behind() {
+fn a_refused_prompt_the_landing_turn_hands_back_to_the_landing_leaves_its_attachments_behind() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     type_terminal_text(&mut application, "See ");
@@ -595,7 +595,7 @@ fn a_refused_prompt_the_outlook_turn_hands_back_to_the_landing_leaves_its_attach
 }
 
 #[test]
-fn a_paste_still_uploading_when_the_outlook_turns_is_not_labelled_into_the_landing() {
+fn a_paste_still_uploading_when_the_landing_moves_is_not_labelled_into_the_landing() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     type_terminal_text(&mut application, "See ");
@@ -626,8 +626,8 @@ fn a_paste_still_uploading_when_the_outlook_turns_is_not_labelled_into_the_landi
     assert!(request.prompt.attachments.is_empty());
 }
 
-/// Turns the Outlook toward the Remote `studio` through the Connect overlay,
-/// which leaves the Landing's draft where it is.
+/// Moves the Landing to the Remote `studio` through the Connect overlay, which
+/// leaves the Landing's draft where it is.
 fn turn_toward_studio(application: &mut Application) {
     if !application.client_model().access_reading().ready {
         crate::support::drawn::access_snapshot(application);
@@ -667,11 +667,10 @@ fn turn_toward_studio(application: &mut Application) {
         })
         .expect("probe the remote");
     key(application, KeyCode::Down);
-    let ApplicationTransition::TurnOutlook { outlook, .. } = key(application, KeyCode::Enter)
-    else {
-        panic!("choosing the remote turns the outlook");
+    let ApplicationTransition::MoveLanding { origin, .. } = key(application, KeyCode::Enter) else {
+        panic!("choosing the remote moves the landing");
     };
-    assert_eq!(outlook, Origin::Remote("studio".to_owned()));
+    assert_eq!(origin, Origin::Remote("studio".to_owned()));
 }
 
 #[test]

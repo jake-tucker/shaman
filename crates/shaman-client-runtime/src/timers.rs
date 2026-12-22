@@ -21,12 +21,12 @@ pub(crate) fn sync_reconnect_grace(
     awaiting: &BTreeSet<Origin>,
     grace: Duration,
 ) {
-    armed.retain(|(outlook, _)| awaiting.contains(outlook));
-    for outlook in awaiting {
-        if armed.iter().any(|(armed, _)| armed == outlook) {
+    armed.retain(|(origin, _)| awaiting.contains(origin));
+    for origin in awaiting {
+        if armed.iter().any(|(armed, _)| armed == origin) {
             continue;
         }
-        armed.push((outlook.clone(), Box::pin(tokio::time::sleep(grace))));
+        armed.push((origin.clone(), Box::pin(tokio::time::sleep(grace))));
     }
 }
 
@@ -35,9 +35,9 @@ pub(crate) fn sync_reconnect_grace(
 /// of the queue waits on all of them.
 pub(crate) async fn wait_for_reconnect_grace(grace: &mut [(Origin, Pin<Box<Sleep>>)]) -> Origin {
     match grace.first_mut() {
-        Some((outlook, grace)) => {
+        Some((origin, grace)) => {
             grace.as_mut().await;
-            outlook.clone()
+            origin.clone()
         }
         None => pending().await,
     }

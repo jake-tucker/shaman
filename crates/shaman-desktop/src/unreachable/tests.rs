@@ -184,7 +184,7 @@ fn one_second_grace_hides_unreachable_until_elapsed_or_refused_act_and_try_again
     assert!(
         asks.iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(req)) if req.outlook() == &remote
+            Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(req)) if req.origin() == &remote
         )),
         "Try again asks the runtime to retry {remote:?}: {asks:?}"
     );
@@ -208,7 +208,7 @@ fn one_second_grace_hides_unreachable_until_elapsed_or_refused_act_and_try_again
     assert!(
         asks.iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(req)) if req.outlook() == &remote
+            Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(req)) if req.origin() == &remote
         )),
         "Cmd/Ctrl+R retries the Unreachable Remote: {asks:?}"
     );
@@ -870,7 +870,7 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
     assert!(
         recovery_asks.iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::ListDirectory { outlook, .. }) if outlook == &remote
+            Ask::Runtime(RuntimeRequest::ListDirectory { origin, .. }) if origin == &remote
         )),
         "recovery re-fetches Directory Browser listing: {recovery_asks:?}"
     );
@@ -887,7 +887,7 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
 }
 
 #[test]
-fn turning_outlook_to_already_unreachable_remote_defers_resolution_until_recovery() {
+fn moving_the_landing_to_already_unreachable_remote_defers_resolution_until_recovery() {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
     let remote = Origin::Remote("studio".to_owned());
@@ -915,11 +915,11 @@ fn turning_outlook_to_already_unreachable_remote_defers_resolution_until_recover
     settle(&mut rt);
     let _ = asked(&mut replies);
 
-    // Turning Outlook toward already-unreachable studio does not send a doomed ResolveWorkspace
-    // and leaves no raw transport error in the composer line.
+    // Moving the Landing to already-unreachable studio does not send a doomed ResolveWorkspace and leaves no raw
+    // transport error in the composer line.
     rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     settle(&mut rt);
     let turn_asks = asked(&mut replies);
@@ -934,7 +934,7 @@ fn turning_outlook_to_already_unreachable_remote_defers_resolution_until_recover
         "no raw transport error stands beneath the unreachable line"
     );
 
-    // When studio answers, the deferred Outlook resolution is automatically sent.
+    // When studio answers, the deferred Landing resolution is automatically sent.
     crate::testing::hand(
         &mut rt,
         shaman_client_runtime::RuntimeEvent::Catalog {
@@ -947,9 +947,9 @@ fn turning_outlook_to_already_unreachable_remote_defers_resolution_until_recover
     assert!(
         recovery_asks.iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::ResolveWorkspace { outlook, .. }) if outlook == &remote
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace { origin, .. }) if origin == &remote
         )),
-        "recovery automatically resolves the deferred Remote Landing workspace: {recovery_asks:?}"
+        "recovery automatically resolves the deferred workspace of the landing: {recovery_asks:?}"
     );
 }
 
@@ -1259,7 +1259,7 @@ fn settlement_retries_only_the_blocked_origin_once_and_keeps_the_selected_draft(
     }
     settle(&mut rt);
     let asks = asked(&mut replies);
-    assert_eq!(asks.iter().filter(|a| matches!(a,Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(r)) if r.outlook()==&origin)).count(),1);
+    assert_eq!(asks.iter().filter(|a| matches!(a,Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(r)) if r.origin()==&origin)).count(),1);
     assert_eq!(text_of(&rt, UNREACHABLE_ACTION_KEY), TRY_AGAIN);
     mark_recovered(&mut rt, &origin);
     assert!(find(&rt, UNREACHABLE_LINE_KEY).is_none());

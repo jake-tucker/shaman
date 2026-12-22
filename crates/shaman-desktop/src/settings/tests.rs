@@ -1034,7 +1034,7 @@ fn switching_to_a_distribution_retires_the_settings_editor_and_opener() {
     });
     settled(&mut rt);
     assert!(rt.state.model.wsl().is_open());
-    rt.update(|window, tx| window.wsl_switch_outlook("studio".to_owned(), tx));
+    rt.update(|window, tx| window.wsl_begin_there("studio".to_owned(), tx));
     settled(&mut rt);
     assert!(!rt.state.settings.is_open());
     assert!(!rt.state.model.wsl().is_open());
@@ -3740,7 +3740,7 @@ fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and
 }
 
 #[test]
-fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuses_duplicates_and_restores_focus()
+fn text_list_directory_browser_targets_local_under_remote_landing_commits_refuses_duplicates_and_restores_focus()
  {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     let local_root = std::path::PathBuf::from(if cfg!(windows) {
@@ -3751,7 +3751,7 @@ fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuse
     let chosen_dir = local_root.join("repo-a");
     let remote_dir = std::path::PathBuf::from("/srv/studio/remote-work");
 
-    // Seed local Landing workspace, then turn the Client's active Outlook to a Remote!
+    // Seed local Landing workspace, then turn the Landing's Origin to a Remote!
     let resolved_dir = |path: std::path::PathBuf| shaman_protocol::ResolvedWorkspace {
         workspace: shaman_protocol::Workspace::directory(path.clone()),
         execution_directory: Some(shaman_protocol::ExecutionDirectory { path }),
@@ -3766,7 +3766,7 @@ fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuse
     });
     rt.frame(0.0);
     assert_eq!(
-        *rt.state.model.outlook(),
+        *rt.state.model.landing_origin(),
         Origin::Remote("studio".to_owned())
     );
 
@@ -3796,22 +3796,22 @@ fn text_list_directory_browser_targets_local_under_remote_outlook_commits_refuse
         shaman_protocol::settings::WORKSPACE_ROOTS_LIST.label()
     );
     assert!(
-        find(&rt, "directory-browser-outlook").is_none(),
-        "FromListEditor browses local Server and must not display Remote outlook label"
+        find(&rt, "directory-browser-origin").is_none(),
+        "FromListEditor browses local Server and must not display Remote landing label"
     );
 
-    let (list_outlook, listing_id, list_path) = asked(&mut replies)
+    let (list_origin, listing_id, list_path) = asked(&mut replies)
         .into_iter()
         .find_map(|ask| match ask {
             Ask::Runtime(RuntimeRequest::ListDirectory {
-                outlook,
+                origin,
                 listing_id,
                 request,
-            }) => Some((outlook, listing_id, request.path)),
+            }) => Some((origin, listing_id, request.path)),
             _ => None,
         })
         .expect("expected ListDirectory ask");
-    assert_eq!(list_outlook, Origin::Local);
+    assert_eq!(list_origin, Origin::Local);
     assert_eq!(
         list_path, local_root,
         "FromListEditor must start where the local Landing would start a Session"
@@ -5323,7 +5323,7 @@ fn agent_selection_arrows_space_and_change_button_tab_gating() {
 }
 
 #[test]
-fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote() {
+fn agent_selection_setting_picker_targets_local_while_active_landing_is_remote() {
     use shaman_protocol::{
         DerivationErrand, ModelAvailability, ModelCatalog, ModelDescriptor, ModelDetails, ModelId,
         ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog,
@@ -5361,7 +5361,7 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
             .adopt_catalog(remote.clone(), remote_catalog);
     });
     rt.frame(0.0);
-    assert_eq!(*rt.state.model.outlook(), remote);
+    assert_eq!(*rt.state.model.landing_origin(), remote);
 
     rt.update(|w, tx| w.open_settings(tx));
     rt.frame(0.0);
@@ -5371,13 +5371,13 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
     press(&mut rt, &row_segment_key(key, 2));
     assert!(rt.state.model.model_picker().is_open());
     assert_eq!(
-        *rt.state.model.outlook(),
+        *rt.state.model.landing_origin(),
         remote,
-        "opening Setting-mode ModelPicker must not overwrite the Client's active Remote Outlook"
+        "opening Setting-mode ModelPicker must not overwrite the Client's landing on a remote"
     );
     assert!(
-        find(&rt, "model-picker-outlook").is_none(),
-        "Setting-mode ModelPicker browses Local and must not show Remote outlook label"
+        find(&rt, "model-picker-origin").is_none(),
+        "Setting-mode ModelPicker browses Local and must not show Remote landing label"
     );
     assert!(
         find(&rt, "model-picker-model-claude-claude-sonnet-4-6").is_some(),
@@ -5388,21 +5388,21 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
         "Remote-only models must not be listed in Setting mode"
     );
 
-    let list_outlook = asked(&mut replies)
+    let list_origin = asked(&mut replies)
         .into_iter()
         .find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ListModels(req)) => Some(req.outlook().clone()),
+            Ask::Runtime(RuntimeRequest::ListModels(req)) => Some(req.origin().clone()),
             _ => None,
         })
         .expect("expected ListModels ask");
-    assert_eq!(list_outlook, Origin::Local);
+    assert_eq!(list_origin, Origin::Local);
 
-    // Choose Local `Haiku 4.5` and click `Use` -> commits pin, restores focus, Remote Outlook untouched.
+    // Choose Local `Haiku 4.5` and click `Use` -> commits pin, restores focus, the Landing on a Remote untouched.
     press(&mut rt, "model-picker-model-claude-claude-haiku-4-5");
     press(&mut rt, "model-picker-use");
     assert!(!rt.state.model.model_picker().is_open());
     assert!(rt.state.settings.is_open());
-    assert_eq!(*rt.state.model.outlook(), remote);
+    assert_eq!(*rt.state.model.landing_origin(), remote);
     let edits = setting_mutations(&mut replies);
     assert_eq!(edits.len(), 1);
     assert_eq!(
@@ -5417,7 +5417,7 @@ fn agent_selection_setting_picker_targets_local_while_active_outlook_is_remote()
     );
     assert!(
         text_of(&rt, &row_agent_strip_key(key)).contains("Haiku 4.5"),
-        "pinned-model strip must resolve against Origin::Local while active Outlook is Remote"
+        "pinned-model strip must resolve against Origin::Local while Landing's Origin is Remote"
     );
     assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
 }

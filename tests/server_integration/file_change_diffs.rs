@@ -1,9 +1,9 @@
 //! A File Change's diffs are asked of the Server holding its Session, and a
-//! Client turned toward a Remote is answered by the Remote, over the
+//! Client asking a Remote is answered by the Remote, over the
 //! Pairing, exactly as that Server answers its own (ADR-0085).
 use super::*;
 use shaman::{
-    managed_client::OutlookClient,
+    managed_client::OriginClient,
     protocol::{
         Activity, ActivityId, AgentIdentity, AgentSelection, CreateSessionRequest, FileChangeDiffs,
         InitialPrompt, ModelId, PromptId, ProviderId, SessionId, file_change_diffs_path,
@@ -16,10 +16,10 @@ async fn a_file_changes_diffs_are_answered_locally_and_through_a_remote_alike() 
     let (runtime, mut provider) = provider_support::ControlledProvider::new();
     let pair = paired_servers_with_runtime("file-change-diffs", false, Some(runtime)).await;
     let workspace = tempfile::tempdir().unwrap();
-    let local = pair.serving_client.outlook(Origin::Local);
+    let local = pair.serving_client.for_origin(Origin::Local);
     let remote = pair
         .connecting_client
-        .outlook(Origin::Remote("workstation".to_owned()));
+        .for_origin(Origin::Remote("workstation".to_owned()));
     let session_id = local
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
@@ -130,10 +130,10 @@ async fn a_remote_stopping_mid_answer_fails_the_diff_ask_cleanly() {
     let mut pair =
         paired_servers_with_runtime("file-change-diffs-mid-answer", false, Some(runtime)).await;
     let workspace = tempfile::tempdir().unwrap();
-    let local = pair.serving_client.outlook(Origin::Local);
+    let local = pair.serving_client.for_origin(Origin::Local);
     let remote = pair
         .connecting_client
-        .outlook(Origin::Remote("workstation".to_owned()));
+        .for_origin(Origin::Remote("workstation".to_owned()));
     let session_id = local
         .create_session(CreateSessionRequest {
             linked_issues: Vec::new(),
@@ -255,7 +255,7 @@ async fn a_remote_stopping_mid_answer_fails_the_diff_ask_cleanly() {
 }
 
 /// The File Change of `session_id`, once its Activity says it keeps diffs.
-async fn file_change_with_diffs(client: &OutlookClient, session_id: SessionId) -> ActivityId {
+async fn file_change_with_diffs(client: &OriginClient, session_id: SessionId) -> ActivityId {
     timeout(PROGRESS_DEADLINE, async {
         loop {
             let snapshot = client.read_session(session_id).await.expect("read Session");

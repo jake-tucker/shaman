@@ -9,8 +9,8 @@
 //!   cut off with its Server [`RuntimeRequest::Attach`], the Session it
 //!   stepped back to as [`opening`] it does, and what it asks of a Server
 //!   [`Ask::Model`].
-//! - Opening a Session asks [`opening`]; turning the Outlook asks
-//!   [`turning`], with the Remotes whose catalogs the Client follows.
+//! - Opening a Session asks [`opening`]; moving the Landing asks [`turning`],
+//!   with the Remotes whose catalogs the Client follows.
 //! - A lifecycle event answered with no Session open asks
 //!   [`after_lifecycle`]; a stream's end answered asks [`after_stream_ended`]
 //!   for the Session still open.
@@ -87,9 +87,9 @@ pub fn opening_subagent<C: Client>(session: SessionReference) -> Ask<C> {
     Ask::Runtime(RuntimeRequest::Attach(session))
 }
 
-/// What turning the Outlook owes, the catalogs of `catalog_origins` kept.
+/// What moving the Landing owes, the catalogs of `catalog_origins` kept.
 pub fn turning<C: Client>(catalog_origins: HashSet<Origin>) -> Ask<C> {
-    Ask::Runtime(RuntimeRequest::TurnOutlook { catalog_origins })
+    Ask::Runtime(RuntimeRequest::MoveLanding { catalog_origins })
 }
 
 /// What answering a lifecycle event owes where the Client is as

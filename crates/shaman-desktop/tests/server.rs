@@ -915,7 +915,7 @@ impl DrivenModel {
 
     fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
-            outlook: self.model.outlook().clone(),
+            landing_origin: self.model.landing_origin().clone(),
             session: self.model.open().reference().cloned(),
             held_posture: self.model.held_posture().cloned(),
         }

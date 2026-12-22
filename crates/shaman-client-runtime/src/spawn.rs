@@ -132,19 +132,19 @@ pub(crate) struct ThumbnailArrival<C: Client> {
 
 pub(crate) enum SubmissionResult {
     CheckoutPrepared {
-        outlook: Origin,
+        origin: Origin,
         attempt: PreparationAttempt,
         prompt_id: PromptId,
         result: Box<PrepareCheckoutResult>,
     },
     CheckoutPreparationFailed {
-        outlook: Origin,
+        origin: Origin,
         attempt: PreparationAttempt,
         prompt_id: PromptId,
         failure: PreparationFailure,
     },
     SessionCreated {
-        outlook: Origin,
+        origin: Origin,
         snapshot: Box<SessionSnapshot>,
     },
     PromptAdmitted {
@@ -152,7 +152,7 @@ pub(crate) enum SubmissionResult {
         prompt_id: PromptId,
     },
     PromptDeliveryFailed {
-        outlook: Origin,
+        origin: Origin,
         session: Option<SessionReference>,
         creation_attempt: Option<CreationAttempt>,
         prompt_id: PromptId,
@@ -190,11 +190,11 @@ pub(crate) enum SubmissionResult {
         error: String,
     },
     LandingAgentSelectionConfirmed {
-        outlook: Origin,
+        origin: Origin,
         selection: AgentSelection,
     },
     LandingAgentSelectionConfirmationFailed {
-        outlook: Origin,
+        origin: Origin,
         error: String,
     },
     AgentSelectionUpdated {
@@ -225,7 +225,7 @@ pub(crate) enum SubmissionResult {
         error: String,
     },
     CheckoutRemoval {
-        outlook: Origin,
+        origin: Origin,
         request_id: CheckoutRemovalId,
         result: Result<Box<RemoveCheckoutResult>, String>,
     },
@@ -276,12 +276,12 @@ pub(crate) enum ListingOrAttach {
 
 pub(crate) enum SkillCatalogResult {
     Listed {
-        outlook: Origin,
+        origin: Origin,
         request: SkillCatalogRequest,
         catalog: SkillCatalog,
     },
     Failed {
-        outlook: Origin,
+        origin: Origin,
         request: SkillCatalogRequest,
         error: String,
     },
@@ -294,7 +294,7 @@ pub(crate) enum SkillCatalogOperation {
 }
 
 pub(crate) struct WorkspaceResolutionResult {
-    pub(crate) outlook: Origin,
+    pub(crate) origin: Origin,
     pub(crate) surface: WorkspaceResolutionSurface,
     pub(crate) request_id: u64,
     pub(crate) result: Result<ResolvedWorkspace, String>,
@@ -330,7 +330,7 @@ pub(crate) fn spawn_origin_catalog_forwarder(
 /// (ADR-0104).
 pub(crate) fn spawn_origin_catalog_retry_forwarder(
     administration: Administration,
-    outlook_client: shaman_managed_client::OutlookClient,
+    origin_client: shaman_managed_client::OriginClient,
     origin: Origin,
     id: u64,
     wake_done: tokio::sync::oneshot::Sender<()>,
@@ -341,7 +341,7 @@ pub(crate) fn spawn_origin_catalog_retry_forwarder(
             let _ = administration.probe_remote_with_wake(name, true).await;
         }
         let _ = wake_done.send(());
-        let mut subscription = outlook_client.subscribe_catalog();
+        let mut subscription = origin_client.subscribe_catalog();
         while let Some(event) = subscription.next().await {
             if arrivals
                 .send(Arrival::Catalog {
@@ -359,7 +359,7 @@ pub(crate) fn spawn_origin_catalog_retry_forwarder(
 }
 
 pub(crate) fn spawn_workspace_resolution(
-    outlook: Origin,
+    origin: Origin,
     surface: WorkspaceResolutionSurface,
     request_id: u64,
     resolution: impl Future<Output = Result<ResolvedWorkspace>> + Send + 'static,
@@ -368,9 +368,9 @@ pub(crate) fn spawn_workspace_resolution(
     tokio::spawn(async move {
         let result = resolution
             .await
-            .map_err(|error| arrivals.said(&outlook, &error));
+            .map_err(|error| arrivals.said(&origin, &error));
         let _ = arrivals.send(Arrival::Workspace(WorkspaceResolutionResult {
-            outlook,
+            origin,
             surface,
             request_id,
             result,
@@ -628,7 +628,7 @@ pub(crate) fn upload_failure_reason(error: &anyhow::Error) -> String {
 
 pub(crate) fn spawn_checkout_preparation(
     commands: SessionCommands,
-    outlook: Origin,
+    origin: Origin,
     attempt: PreparationAttempt,
     prompt_id: PromptId,
     request: shaman_protocol::PrepareCheckoutRequest,
@@ -637,7 +637,7 @@ pub(crate) fn spawn_checkout_preparation(
     tokio::spawn(async move {
         let result = match commands.prepare_checkout(request).await {
             Ok(result) => SubmissionResult::CheckoutPrepared {
-                outlook,
+                origin,
                 attempt,
                 prompt_id,
                 result: Box::new(result),
@@ -650,9 +650,9 @@ pub(crate) fn spawn_checkout_preparation(
                         .chain()
                         .any(|cause| cause.downcast_ref::<NotReached>().is_some()),
                     forbidden: peer_refusal(&error).is_some(),
-                    error: arrivals.said(&outlook, &error),
+                    error: arrivals.said(&origin, &error),
                 },
-                outlook,
+                origin,
                 attempt,
                 prompt_id,
             },
@@ -663,14 +663,14 @@ pub(crate) fn spawn_checkout_preparation(
 
 pub(crate) fn spawn_session_creation(
     commands: SessionCommands,
-    outlook: Origin,
+    origin: Origin,
     attempt: CreationAttempt,
     request: CreateSessionRequest,
     arrivals: Arrivals,
 ) -> JoinHandle<()> {
     let prompt_id = request.prompt.id;
     spawn_prompt_delivery(
-        outlook.clone(),
+        origin.clone(),
         None,
         Some(attempt),
         prompt_id,
@@ -678,7 +678,7 @@ pub(crate) fn spawn_session_creation(
         async move {
             let created = commands.create_session(request).await?;
             Ok(SubmissionResult::SessionCreated {
-                outlook,
+                origin,
                 snapshot: Box::new(created),
             })
         },
@@ -692,9 +692,9 @@ pub(crate) fn spawn_prompt_admission(
     arrivals: Arrivals,
 ) {
     let prompt_id = request.prompt.id;
-    let outlook = session.origin.clone();
+    let origin = session.origin.clone();
     drop(spawn_prompt_delivery(
-        outlook,
+        origin,
         Some(session.clone()),
         None,
         prompt_id,
@@ -712,7 +712,7 @@ pub(crate) fn spawn_prompt_admission(
 /// Delivers a Prompt, reporting any transport failure against `prompt_id` so
 /// the composer can restore the text the user submitted.
 fn spawn_prompt_delivery(
-    outlook: Origin,
+    origin: Origin,
     session: Option<SessionReference>,
     creation_attempt: Option<CreationAttempt>,
     prompt_id: PromptId,
@@ -725,9 +725,9 @@ fn spawn_prompt_delivery(
             SubmissionResult::PromptDeliveryFailed {
                 error: match &session {
                     Some(session) => arrivals.said_of(session, &error),
-                    None => arrivals.said(&outlook, &error),
+                    None => arrivals.said(&origin, &error),
                 },
-                outlook,
+                origin,
                 session,
                 creation_attempt,
                 prompt_id,
@@ -740,7 +740,7 @@ fn spawn_prompt_delivery(
 
 pub(crate) fn spawn_skill_catalog_operation(
     commands: SessionCommands,
-    outlook: Origin,
+    origin: Origin,
     request: SkillCatalogRequest,
     arrivals: Arrivals,
     operation: SkillCatalogOperation,
@@ -752,13 +752,13 @@ pub(crate) fn spawn_skill_catalog_operation(
         };
         let result = match response {
             Ok(catalog) => SkillCatalogResult::Listed {
-                outlook,
+                origin,
                 request,
                 catalog,
             },
             Err(error) => SkillCatalogResult::Failed {
-                error: arrivals.said(&outlook, &error),
-                outlook,
+                error: arrivals.said(&origin, &error),
+                origin,
                 request,
             },
         };
@@ -768,18 +768,16 @@ pub(crate) fn spawn_skill_catalog_operation(
 
 pub(crate) fn spawn_landing_agent_selection_confirmation(
     commands: SessionCommands,
-    outlook: Origin,
+    origin: Origin,
     selection: AgentSelection,
     arrivals: Arrivals,
 ) {
     tokio::spawn(async move {
         let result = match commands.confirm_landing_agent_selection(selection).await {
-            Ok(selection) => {
-                SubmissionResult::LandingAgentSelectionConfirmed { outlook, selection }
-            }
+            Ok(selection) => SubmissionResult::LandingAgentSelectionConfirmed { origin, selection },
             Err(error) => SubmissionResult::LandingAgentSelectionConfirmationFailed {
-                error: arrivals.said(&outlook, &error),
-                outlook,
+                error: arrivals.said(&origin, &error),
+                origin,
             },
         };
         let _ = arrivals.send(Arrival::Submission(result));
@@ -1421,7 +1419,7 @@ pub(crate) fn spawn_workspace_description_set(
 
 pub(crate) fn spawn_preview_checkout_removal(
     commands: SessionCommands,
-    outlook: Origin,
+    origin: Origin,
     request_id: CheckoutRemovalId,
     target: CheckoutRemovalTarget,
     arrivals: Arrivals,
@@ -1437,9 +1435,9 @@ pub(crate) fn spawn_preview_checkout_removal(
                     error: None,
                 })
             })
-            .map_err(|error| arrivals.said(&outlook, &error));
+            .map_err(|error| arrivals.said(&origin, &error));
         let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
-            outlook,
+            origin,
             request_id,
             result,
         }));
@@ -1448,7 +1446,7 @@ pub(crate) fn spawn_preview_checkout_removal(
 
 pub(crate) fn spawn_remove_checkout(
     commands: SessionCommands,
-    outlook: Origin,
+    origin: Origin,
     request_id: CheckoutRemovalId,
     request: RemoveCheckoutRequest,
     arrivals: Arrivals,
@@ -1458,9 +1456,9 @@ pub(crate) fn spawn_remove_checkout(
             .remove_checkout(request)
             .await
             .map(Box::new)
-            .map_err(|error| arrivals.said(&outlook, &error));
+            .map_err(|error| arrivals.said(&origin, &error));
         let _ = arrivals.send(Arrival::Submission(SubmissionResult::CheckoutRemoval {
-            outlook,
+            origin,
             request_id,
             result,
         }));
@@ -1494,7 +1492,7 @@ pub(crate) fn spawn_model_listing(
             Ok(catalog) => ListingOrAttach::ModelsRefreshed { request, catalog },
             Err(error) => ListingOrAttach::ModelListingFailed {
                 error: arrivals.refusals.catalog_said(
-                    request.outlook(),
+                    request.origin(),
                     listing_error.as_ref(),
                     &error,
                 ),
@@ -1850,11 +1848,11 @@ pub(crate) fn spawn_wsl_ask(
     });
 }
 
-/// Carries out one ask of a Forge: this machine's local Server's
-/// administration of its Forge Hosts (`/v1/forge/hosts/...`), or the
-/// redacted `GET /v1/forge/status` of the Server `commands` reach — the one
-/// the ask's Outlook names. A token an ask carries is wiped once sent, and
-/// no answer carries it back.
+/// Carries out one ask of a Forge: this machine's local Server's administration
+/// of its Forge Hosts (`/v1/forge/hosts/...`), or the redacted `GET
+/// /v1/forge/status` of the Server `commands` reach — the one the ask's Landing
+/// names. A token an ask carries is wiped once sent, and no answer carries it
+/// back.
 pub(crate) fn spawn_forge_ask(
     administration: Administration,
     commands: SessionCommands,

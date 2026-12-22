@@ -1,7 +1,7 @@
-//! Workspace Picker state: the Workspaces its Outlook's Server lists from its
-//! Workspace Registry, ordered for choosing and narrowed by what the reader
-//! types, together with editing a Workspace's Description. Both Clients draw
-//! from this state (ADR-0084).
+//! Workspace Picker state: the Workspaces its Server lists from its Workspace
+//! Registry, ordered for choosing and narrowed by what the reader types,
+//! together with editing a Workspace's Description. Both Clients draw from this
+//! state (ADR-0084).
 
 use std::{
     collections::HashMap,
@@ -18,20 +18,20 @@ use crate::{
     destination::DestinationPurpose, matching::fuzzy_matches, workspaces::WorkspaceListRequest,
 };
 
-/// The Workspaces each Server lists from its Workspace Registry, as this
-/// client last heard them: every one it has known, whether or not a Session
-/// works there now, in the order it lists them — those its Sessions work in,
-/// most recently worked in first, then the rest. The picker draws the
-/// Outlook's Server's. Each opening asks that Server again, and only the
-/// answer to the latest request lands; each Server pushes its listing too,
-/// as it connects and as what it lists moves (ADR 0052). Whichever reaches
-/// the client first, only a listing no older than the one held lands, by
-/// the revision its Server gave it.
+/// The Workspaces each Server lists from its Workspace Registry, as this client
+/// last heard them: every one it has known, whether or not a Session works
+/// there now, in the order it lists them — those its Sessions work in, most
+/// recently worked in first, then the rest. The picker draws the Landing's
+/// Server's. Each opening asks that Server again, and only the answer to the
+/// latest request lands; each Server pushes its listing too, as it connects and
+/// as what it lists moves (ADR 0052). Whichever reaches the client first, only
+/// a listing no older than the one held lands, by the revision its Server gave
+/// it.
 #[derive(Clone, Debug)]
 struct RegistryListing {
     /// The Server the Landing stands on, whose Workspaces the picker lists
     /// but for a Move.
-    outlook: Origin,
+    origin: Origin,
     /// The Workspace this client works in, which the picker offers whether
     /// or not its Server lists it, being where the reader's next Session
     /// will be.
@@ -56,7 +56,7 @@ struct RegistryListing {
 impl RegistryListing {
     fn new(current_workspace: Workspace) -> Self {
         Self {
-            outlook: Origin::Local,
+            origin: Origin::Local,
             current_workspace,
             moving: None,
             request_sequence: 0,
@@ -71,7 +71,7 @@ impl RegistryListing {
     fn origin(&self) -> &Origin {
         self.moving
             .as_ref()
-            .map_or(&self.outlook, |(origin, _)| origin)
+            .map_or(&self.origin, |(origin, _)| origin)
     }
 
     /// The Workspace marked as the one the reader is in.
@@ -106,26 +106,26 @@ impl RegistryListing {
         }
         let newer = self
             .heard
-            .get(request.outlook())
+            .get(request.origin())
             .is_none_or(|held| listing.revision.is_no_older_than(&held.revision));
         if newer {
-            self.heard.insert(request.outlook().clone(), listing);
+            self.heard.insert(request.origin().clone(), listing);
         }
         self.loading = false;
         self.pending_request = None;
         true
     }
 
-    fn hear(&mut self, outlook: Origin, listing: WorkspaceListing) -> bool {
-        let newer = self.heard.get(&outlook).is_none_or(|held| {
+    fn hear(&mut self, origin: Origin, listing: WorkspaceListing) -> bool {
+        let newer = self.heard.get(&origin).is_none_or(|held| {
             held.revision.run != listing.revision.run
                 || listing.revision.is_no_older_than(&held.revision)
         });
         if !newer {
             return false;
         }
-        let drawn = outlook == *self.origin();
-        self.heard.insert(outlook, listing);
+        let drawn = origin == *self.origin();
+        self.heard.insert(origin, listing);
         if drawn {
             self.loading = false;
         }
@@ -156,12 +156,12 @@ impl RegistryListing {
 
     fn copies_mut<'a>(
         &'a mut self,
-        outlook: &Origin,
+        origin: &Origin,
         workspace_id: &'a WorkspaceId,
     ) -> impl Iterator<Item = &'a mut Workspace> {
-        let current = (outlook == &self.outlook).then_some(&mut self.current_workspace);
+        let current = (origin == &self.origin).then_some(&mut self.current_workspace);
         self.heard
-            .get_mut(outlook)
+            .get_mut(origin)
             .into_iter()
             .flat_map(|listing| listing.workspaces.iter_mut())
             .chain(current)
@@ -502,7 +502,7 @@ impl WorkspacePicker {
         let origin = self.listing.origin();
         self.paths
             .clone()
-            .filter(|_| *origin == self.listing.outlook)
+            .filter(|_| *origin == self.listing.origin)
             .or_else(|| {
                 self.listing
                     .heard
@@ -512,21 +512,21 @@ impl WorkspacePicker {
             .unwrap_or_default()
     }
 
-    pub fn adopt_outlook(&mut self, outlook: Origin) {
+    pub fn adopt_origin(&mut self, origin: Origin) {
         self.paths = None;
-        self.listing.outlook = outlook;
+        self.listing.origin = origin;
         if self.listing.moving.is_none() {
             self.close();
         }
     }
 
-    /// Re-keys the picker's Outlook, purpose, cached Workspace listings, and
+    /// Re-keys the picker's Origin, purpose, cached Workspace listings, and
     /// Description editor in one atomic pass when Remotes are renamed.
     pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
         if renames.is_empty() {
             return;
         }
-        renames.apply_origin(&mut self.listing.outlook);
+        renames.apply_origin(&mut self.listing.origin);
         if let Some((origin, _)) = &mut self.listing.moving {
             renames.apply_origin(origin);
         }
@@ -540,8 +540,8 @@ impl WorkspacePicker {
     }
 
     /// Drops cached Workspace listings held for a removed Remote.
-    pub fn forget_origin(&mut self, outlook: &Origin) {
-        self.listing.heard.remove(outlook);
+    pub fn forget_origin(&mut self, origin: &Origin) {
+        self.listing.heard.remove(origin);
     }
 
     pub fn load(&mut self, request: &WorkspaceListRequest, listing: WorkspaceListing) {
@@ -549,16 +549,16 @@ impl WorkspacePicker {
         if !self.listing.load(request, listing) {
             return;
         }
-        if *request.outlook() == self.listing.outlook && paths != WorkspacePaths::default() {
+        if *request.origin() == self.listing.origin && paths != WorkspacePaths::default() {
             self.paths = Some(paths);
         }
         self.keep_selection_offered();
     }
 
-    pub fn hear(&mut self, outlook: Origin, listing: WorkspaceListing) {
-        let of_landing = outlook == self.listing.outlook;
+    pub fn hear(&mut self, origin: Origin, listing: WorkspaceListing) {
+        let of_landing = origin == self.listing.origin;
         let paths = listing.workspace_paths.clone();
-        let drawn = self.listing.hear(outlook, listing);
+        let drawn = self.listing.hear(origin, listing);
         if of_landing && paths != WorkspacePaths::default() {
             self.paths = Some(paths);
         }
@@ -573,22 +573,22 @@ impl WorkspacePicker {
 
     pub fn set_workspace_icon_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         workspace_id: &WorkspaceId,
         icon: Option<String>,
     ) {
-        for workspace in self.listing.copies_mut(&outlook, workspace_id) {
+        for workspace in self.listing.copies_mut(&origin, workspace_id) {
             workspace.icon = icon.clone();
         }
     }
 
     pub fn set_workspace_description_origin(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         workspace_id: &WorkspaceId,
         description: Option<WorkspaceDescription>,
     ) {
-        for workspace in self.listing.copies_mut(&outlook, workspace_id) {
+        for workspace in self.listing.copies_mut(&origin, workspace_id) {
             workspace.description = description.clone();
         }
     }
@@ -1117,7 +1117,7 @@ mod tests {
         let current = Workspace::directory(PathBuf::from(r"C:\Users\jake\.shaman\sidekick"));
         let project = Workspace::directory(PathBuf::from(r"C:\Users\jake\work\shaman"));
         let mut picker = WorkspacePicker::new(current.clone());
-        picker.adopt_outlook(Origin::Remote("winbox".to_owned()));
+        picker.adopt_origin(Origin::Remote("winbox".to_owned()));
         let req = picker.open(DestinationPurpose::Landing, None);
         picker.load(
             &req,
@@ -1156,7 +1156,7 @@ mod tests {
         let old = Origin::Remote("studio".to_owned());
         let renamed = Origin::Remote("lab".to_owned());
         let removed = Origin::Remote("oldbox".to_owned());
-        picker.adopt_outlook(old.clone());
+        picker.adopt_origin(old.clone());
         let req = picker.open(DestinationPurpose::Landing, None);
         let ws = Workspace::directory(root("work"));
         picker.load(
@@ -1200,7 +1200,7 @@ mod tests {
         );
 
         picker.forget_origin(&removed);
-        picker.adopt_outlook(removed.clone());
+        picker.adopt_origin(removed.clone());
         assert!(picker.listed_workspaces(&removed).is_empty());
     }
 }

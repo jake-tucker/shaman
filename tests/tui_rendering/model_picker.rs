@@ -136,7 +136,7 @@ fn remote_session_names_follow_its_pushed_catalog_without_opening_models() {
     for name in ["Remembered model", "Renamed model"] {
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Origin::Remote("studio".into()),
+                origin: Origin::Remote("studio".into()),
                 event: ManagedEvent::ModelCatalog(ModelCatalog {
                     providers: vec![ProviderModelCatalog {
                         provider: ProviderId::new("fixture-provider"),

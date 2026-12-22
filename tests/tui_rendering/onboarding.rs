@@ -188,9 +188,9 @@ fn open_connect(application: &mut Application) {
         .unwrap();
 }
 
-/// Turns the Outlook through `/connect` to the row `key` moves to from the
-/// Outlook on screen.
-fn turn_outlook(application: &mut Application, key: KeyCode) -> ApplicationTransition {
+/// Moves the Landing through `/connect` to the row `key` moves to from the
+/// one it stands on.
+fn move_landing(application: &mut Application, key: KeyCode) -> ApplicationTransition {
     open_connect(application);
     press(application, key);
     press(application, KeyCode::Enter)
@@ -206,8 +206,8 @@ fn onboarding_offered_beneath_connect_is_withdrawn_once_a_remote_is_chosen() {
     press(&mut application, KeyCode::Down);
     assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Remote("studio".to_owned()),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Remote("studio".to_owned()),
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
@@ -217,7 +217,7 @@ fn onboarding_offered_beneath_connect_is_withdrawn_once_a_remote_is_chosen() {
         screen(&application)
     );
 
-    turn_outlook(&mut application, KeyCode::Up);
+    move_landing(&mut application, KeyCode::Up);
     assert!(
         screen(&application).contains("Step 1 of 4"),
         "back on its own server, the client offers it again: {}",
@@ -230,9 +230,9 @@ fn a_client_viewing_a_remote_offers_no_onboarding_there() {
     let workspace = workspace_dir();
     let mut application = attached_to_a_fresh_server(workspace.path());
     assert_eq!(
-        turn_outlook(&mut application, KeyCode::Down),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Remote("studio".to_owned()),
+        move_landing(&mut application, KeyCode::Down),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Remote("studio".to_owned()),
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
@@ -251,9 +251,9 @@ fn a_client_viewing_a_remote_offers_no_onboarding_there() {
     );
 
     assert_eq!(
-        turn_outlook(&mut application, KeyCode::Up),
-        ApplicationTransition::TurnOutlook {
-            outlook: Origin::Local,
+        move_landing(&mut application, KeyCode::Up),
+        ApplicationTransition::MoveLanding {
+            origin: Origin::Local,
             catalog_origins: HashSet::new(),
         }
     );
@@ -1173,17 +1173,16 @@ fn a_recheck_the_server_did_not_answer_says_so_and_leaves_the_rows() {
     );
 }
 
-/// Onboarding's rows are the Client's own Server's whichever Outlook is
-/// turned, so `r` re-reads that Server's Providers over a Remote too — and
-/// as a request of the flow's own, beside rather than in place of the
-/// listing the Model picker is waiting on from the Remote, which still
-/// settles.
+/// Onboarding's rows are the Client's own Server's wherever the Landing stands,
+/// so `r` re-reads that Server's Providers over a Remote too — and as a request
+/// of the flow's own, beside rather than in place of the listing the Model
+/// picker is waiting on from the Remote, which still settles.
 #[test]
 fn the_recheck_reads_the_clients_own_server_over_a_remote_and_its_listing_still_settles() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     deliver_settings(&mut application, settings_with_native_providers_enabled());
-    turn_outlook(&mut application, KeyCode::Down);
+    move_landing(&mut application, KeyCode::Down);
     let ApplicationTransition::ListModels(listing) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::ModelList,
@@ -1192,7 +1191,7 @@ fn the_recheck_reads_the_clients_own_server_over_a_remote_and_its_listing_still_
     else {
         panic!("the picker asks the remote for its models");
     };
-    assert_eq!(listing.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(listing.origin(), &Origin::Remote("studio".to_owned()));
     press(&mut application, KeyCode::Esc);
 
     type_terminal_text(&mut application, "/onboarding");
@@ -2438,11 +2437,11 @@ fn retrying_on_the_derivation_step_viewing_studio(workspace: &Path) -> Applicati
         settings_deriving_with(DerivationErrand::FollowSession),
     );
     deliver_catalog(&mut application, local_catalog_with_claude_failing());
-    turn_outlook(&mut application, KeyCode::Down);
+    move_landing(&mut application, KeyCode::Down);
     let studio = Origin::Remote("studio".to_owned());
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio.clone(),
+            origin: studio.clone(),
             event: ManagedEvent::ModelCatalog(ModelCatalog {
                 providers: vec![ProviderModelCatalog {
                     provider: ProviderId::new("codex"),
@@ -2906,7 +2905,7 @@ fn a_retry_from_the_derivation_step_leaves_a_remote_listing_in_flight_to_settle(
         settings_deriving_with(DerivationErrand::FollowSession),
     );
     deliver_catalog(&mut application, local_catalog_with_claude_failing());
-    turn_outlook(&mut application, KeyCode::Down);
+    move_landing(&mut application, KeyCode::Down);
     let ApplicationTransition::ListModels(listing) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::ModelList,
@@ -2915,7 +2914,7 @@ fn a_retry_from_the_derivation_step_leaves_a_remote_listing_in_flight_to_settle(
     else {
         panic!("the picker asks the remote for its models");
     };
-    assert_eq!(listing.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(listing.origin(), &Origin::Remote("studio".to_owned()));
     press(&mut application, KeyCode::Esc);
 
     type_terminal_text(&mut application, "/onboarding");
@@ -4196,7 +4195,7 @@ fn on_the_roots_step(workspace: &Path, settings: EffectiveSettings) -> Applicati
 /// of the directory it is rooted at.
 fn expect_listing(transition: ApplicationTransition) -> (DirectoryListingId, PathBuf) {
     let ApplicationTransition::ListDirectory {
-        outlook,
+        origin,
         listing_id,
         request,
     } = transition
@@ -4204,7 +4203,7 @@ fn expect_listing(transition: ApplicationTransition) -> (DirectoryListingId, Pat
         panic!("the browser asks the server for a directory's children, not {transition:?}");
     };
     assert_eq!(
-        outlook,
+        origin,
         Origin::Local,
         "the server whose roots are named is the one browsed"
     );

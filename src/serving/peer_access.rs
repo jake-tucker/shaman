@@ -332,7 +332,7 @@ fn is_administration(method: &Method, path: &str) -> bool {
         // updated over a Pairing (ADR-0099).
         || beneath("/v1/update")
         // Only a Client's own Server says where a Client with no directory of
-        // its own opens; the Outlook is never turned toward a Remote then.
+        // its own opens; the Landing is never moved to a Remote then.
         || path == "/v1/workspaces/recent"
         // WSL2 discovery, bootstrap, and lifecycle are this Windows Server's
         // own administration: a Peer never drives them over a Pairing.

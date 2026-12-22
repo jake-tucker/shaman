@@ -1,8 +1,7 @@
-//! Headless tests for a tree whose Subagents work in other Workspaces and on
-//! other Servers (#971, spec #958 E2–E6): how the Aside, a delegation's
-//! Transcript row, the band, the Subagent bar, the Subagent Picker and an OS
-//! Notification present and open them, the Outlook staying on the tree's
-//! heading Origin throughout. The tree is `fixtures::remote_tree`'s.
+//! Headless tests for a tree whose Subagents work in other Workspaces and on other Servers (#971, spec #958 E2–E6): how
+//! the Aside, a delegation's Transcript row, the band, the Subagent bar, the Subagent Picker and an OS Notification
+//! present and open them, the Landing staying on the tree's heading Origin throughout. The tree is
+//! `fixtures::remote_tree`'s.
 
 use rune::Runtime;
 use shaman_client_model::events::{ManagedEvent, SubagentTreeEvent};
@@ -99,14 +98,14 @@ fn attaches(replies: &mut Replies<crate::run::Desktop>) -> Vec<SessionReference>
 }
 
 #[test]
-fn opening_a_remote_subagent_from_the_aside_keeps_the_outlook_on_the_trees_origin() {
+fn opening_a_remote_subagent_from_the_aside_keeps_the_landing_on_the_trees_origin() {
     let tree = tree();
     let (mut rt, mut replies) = opened_on_p(&tree);
 
     press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
     settle(&mut rt);
 
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&tree.r_ref()));
     assert_eq!(attaches(&mut replies), vec![tree.r_ref()]);
 
@@ -115,7 +114,7 @@ fn opening_a_remote_subagent_from_the_aside_keeps_the_outlook_on_the_trees_origi
         tree.r_ref(),
         r_snapshot(&tree, SessionTimestamp(crate::testing::NOW)),
     );
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.open().reference(), Some(&tree.r_ref()));
     assert_eq!(
         rt.state.model.sidebar_highlight(),
@@ -123,9 +122,9 @@ fn opening_a_remote_subagent_from_the_aside_keeps_the_outlook_on_the_trees_origi
         "the Sidebar stays on P"
     );
 
-    // Back walks to P, on this machine, where the Outlook already faces.
+    // Back walks to P, on this machine, where the Landing stands on.
     press(&mut rt, crate::subagent::SUBAGENT_BAR_BACK_KEY);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&tree.p_ref()));
 }
 
@@ -399,7 +398,7 @@ mod transcript {
             },
         });
         hand_attached(&mut rt, tree.r_ref(), working);
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
 
         let detail = text_of(
             &rt,
@@ -407,7 +406,7 @@ mod transcript {
         );
         assert!(
             detail.starts_with("Kiro Sonnet · "),
-            "R's Model is named as studio's catalog names it, though the Outlook faces this machine: {detail:?}"
+            "R's Model is named as studio's catalog names it, though the Landing stands on this machine: {detail:?}"
         );
     }
 
@@ -477,7 +476,7 @@ mod transcript {
 
         press(&mut rt, &tree.delegation_key(tree.r));
         assert_eq!(rt.state.model.open().route(), Some(&tree.r_ref()));
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         assert_eq!(attaches(&mut replies), vec![tree.r_ref()]);
     }
 }
@@ -553,7 +552,7 @@ mod band_and_bar {
     }
 
     #[test]
-    fn the_band_reads_a_remote_subagents_branch_from_its_own_server_beside_the_outlook() {
+    fn the_band_reads_a_remote_subagents_branch_from_its_own_server_beside_the_landing() {
         let tree = tree();
         let (mut rt, mut replies) = opened_on_p(&tree);
         press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
@@ -563,10 +562,10 @@ mod band_and_bar {
             r_snapshot(&tree, SessionTimestamp(crate::testing::NOW)),
         );
         let _ = asked(&mut replies);
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         assert!(
             rt.state.catalog_origins().contains(&studio()),
-            "the window keeps studio's catalog, which says how R's Worktree stands, while the Outlook faces this machine"
+            "the window keeps studio's catalog, which says how R's Worktree stands, while the Landing stands on this machine"
         );
         assert!(find(&rt, "band-checkout").is_none(), "nothing read yet");
 
@@ -660,8 +659,8 @@ mod band_and_bar {
                 .is_some_and(|(_, node)| node.is_disabled()),
             "Stop stands disabled"
         );
-        // P, on this machine, stays live: the Outlook and the Sidebar's row are this machine's.
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        // P, on this machine, stays live: the Landing and the Sidebar's row are this machine's.
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     }
 
     #[test]
@@ -683,16 +682,16 @@ mod band_and_bar {
             asks.iter().any(|ask| matches!(
                 ask,
                 Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(request))
-                    if request.outlook() == &studio()
+                    if request.origin() == &studio()
             )),
             "Try again retries studio: {asks:?}"
         );
         assert_eq!(
             text_of(&rt, UNREACHABLE_ACTION_KEY),
             TRYING,
-            "the banner follows the retry of R's Remote, though the Outlook faces this machine"
+            "the banner follows the retry of R's Remote, though the Landing stands on this machine"
         );
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     }
 
     #[test]

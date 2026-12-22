@@ -322,7 +322,7 @@ impl ClientModel {
     /// Every listed Semantic Command has an explicit case here; commands whose
     /// reach is [`SemanticReach::Origin`] are also unavailable whenever the
     /// Remote their work travels to is Unreachable — the open Session's for
-    /// what acts on it, the Outlook's otherwise — with the sentence the TUI
+    /// what acts on it, the Landing's otherwise — with the sentence the TUI
     /// already says.
     pub fn command_availability(
         &self,
@@ -393,9 +393,9 @@ impl ClientModel {
             ));
         }
 
-        // Any command whose work travels to a Server waits while that Remote
-        // is Unreachable: the open Session's, for what acts on it, and the
-        // Outlook's for the rest.
+        // Any command whose work travels to a Server waits while that Remote is
+        // Unreachable: the open Session's, for what acts on it, and the
+        // Landing's for the rest.
         if let Some(refusal) = self
             .origin_bound_for(id)
             .and_then(|origin| self.connection.unreachable_refusal(origin))
@@ -753,7 +753,7 @@ impl ClientModel {
             SemanticCommandId::DirectoryBrowserChoose if self.directory_browser.is_open() => {
                 self.directory_browser.server()
             }
-            _ => &self.outlook,
+            _ => &self.landing_origin,
         })
     }
 
@@ -789,10 +789,10 @@ fn unless(refusal: Option<String>) -> CommandAvailability {
     )
 }
 
-/// Why reasoning effort cannot be cycled for `model` under `current`, or
-/// `None` when an alternate available choice exists.
-/// Whether `id` acts on the open Session, so its work travels to the Server
-/// that Session lives on rather than the Outlook's.
+/// Why reasoning effort cannot be cycled for `model` under `current`, or `None`
+/// when an alternate available choice exists. Whether `id` acts on the open
+/// Session, so its work travels to the Server that Session lives on rather than
+/// the Landing's.
 const fn acts_on_open_session(id: SemanticCommandId) -> bool {
     matches!(
         id,

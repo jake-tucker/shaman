@@ -246,7 +246,7 @@ impl Window {
     }
 
     /// Takes that what the Remotes allow has been told anew: lets go of what is open over one that no longer allows it,
-    /// and asks where the Landing stands on the one the Outlook faces, where that waited to be allowed.
+    /// and asks where the Landing stands on the one the Landing stands on, where that waited to be allowed.
     pub(crate) fn access_told(&mut self, asks: &mut Vec<crate::run::Ask>) {
         let remotes = self.model.remotes().listed().to_vec();
         for remote in remotes {
@@ -258,7 +258,7 @@ impl Window {
                 self.let_go_of_choices_on(&origin);
             }
         }
-        let outlook = self.model.outlook().clone();
+        let landing_origin = self.model.landing_origin().clone();
         if self.model.directory_browser().is_open()
             && self
                 .model
@@ -268,10 +268,12 @@ impl Window {
             self.close_pickers_and_focus_composer();
         }
         asks.extend(self.owed_metrics_reads());
-        if self.resolves_places_on(&outlook)
-            && self.resolution.take_deferred_remote_outlook(&outlook)
+        if self.resolves_places_on(&landing_origin)
+            && self
+                .resolution
+                .take_deferred_remote_landing(&landing_origin)
         {
-            asks.push(self.resolve_outlook_landing(outlook));
+            asks.push(self.resolve_landing_on(landing_origin));
         }
     }
 

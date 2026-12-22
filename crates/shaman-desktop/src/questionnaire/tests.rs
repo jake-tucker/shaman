@@ -872,7 +872,7 @@ fn unreachable_remote_holds_questionnaire_keeping_draft_and_retakes_when_recover
     );
     rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     let _ = asked(&mut replies);
 

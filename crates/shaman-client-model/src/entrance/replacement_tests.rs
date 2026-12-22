@@ -95,7 +95,7 @@ fn holding_none() -> ManagedEvent {
 }
 
 fn draft_of(model: &ClientModel, session: &SessionSnapshot) -> DraftKey {
-    DraftKey::Session(model.in_outlook(session.session.id))
+    DraftKey::Session(model.on_landing_origin(session.session.id))
 }
 
 /// What the Transcript's own rows say of errors.
@@ -133,7 +133,7 @@ fn a_replaced_server_keeps_the_reader_in_the_open_session_with_its_draft() {
         }),
     );
     crate::fixtures::open_at(&mut model, Origin::Local, &session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "half written");
     act(
         &mut model,
@@ -293,7 +293,7 @@ fn a_reading_from_the_new_server_before_it_is_heard_to_answer_counts_once() {
 fn a_session_the_new_server_does_not_hold_sends_its_reader_to_the_landing_with_the_draft() {
     let session = working();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     queue(&mut model, &session, "Queued");
     write(&mut model, "half written");
 
@@ -329,7 +329,7 @@ fn a_session_deleted_while_the_same_instance_was_lost_was_deleted() {
     let session = snapshot();
     let instance = SessionId::new();
     let mut model = reading(&session, instance);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "Never sent");
 
     lose_own_server(&mut model);
@@ -357,9 +357,9 @@ fn a_remotes_session_deleted_while_that_remote_was_lost_was_deleted() {
     let mut model = model();
     own_server_answers(&mut model, SessionId::new());
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     let session = snapshot();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
@@ -453,7 +453,7 @@ fn the_same_instance_answering_a_new_run_stopped_nothing() {
 fn a_reopening_the_new_server_does_not_hold_sends_its_reader_to_the_landing() {
     let session = snapshot();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "half written");
 
     model.note_own_server_lost();
@@ -482,7 +482,7 @@ fn a_reopening_the_new_server_does_not_hold_sends_its_reader_to_the_landing() {
 fn a_session_on_its_way_that_the_new_server_does_not_hold_ends_saying_nothing_of_loading() {
     let session = snapshot();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
 
     model.note_own_server_lost();
     model.note_new_instance_asked();
@@ -517,7 +517,7 @@ fn a_reopening_the_same_server_does_not_hold_says_it_could_not_load() {
     let session = snapshot();
     let instance = SessionId::new();
     let mut model = reading(&session, instance);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
 
     model.note_own_server_lost();
     own_lifecycle(&mut model, ManagedEvent::Connecting);
@@ -544,7 +544,7 @@ fn an_attach_cut_off_with_its_server_is_asked_again_as_a_server_answers() {
     let mut model = model();
     own_server_answers(&mut model, SessionId::new());
     let session = snapshot();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(reference.clone(), crate::fixtures::moment()),
@@ -577,7 +577,7 @@ fn an_attach_cut_off_with_its_server_is_asked_again_as_a_server_answers() {
 fn an_attach_cut_off_with_its_server_is_not_asked_again_once_its_route_is_left() {
     let mut model = model();
     own_server_answers(&mut model, SessionId::new());
-    let reference = model.in_outlook(SessionId::new());
+    let reference = model.on_landing_origin(SessionId::new());
     act(
         &mut model,
         ReaderAct::OpenSession(reference, crate::fixtures::moment()),
@@ -633,7 +633,7 @@ fn a_second_loss_before_the_reading_keeps_what_the_replacement_owes() {
 fn a_second_loss_before_the_reading_still_judges_a_session_not_held() {
     let session = snapshot();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "half written");
 
     lose_own_server(&mut model);
@@ -675,7 +675,7 @@ fn open_not_found(model: &mut ClientModel, reference: &SessionReference) -> Appl
 fn a_session_opened_after_a_replacement_that_is_not_found_stands_saying_it_could_not_load() {
     let mut model = reading(&snapshot(), SessionId::new());
     replace_own_server(&mut model);
-    let other = model.in_outlook(SessionId::new());
+    let other = model.on_landing_origin(SessionId::new());
 
     let applied = open_not_found(&mut model, &other);
 
@@ -694,7 +694,7 @@ fn a_session_opened_after_a_replacement_that_is_not_found_stands_saying_it_could
 fn a_session_read_afresh_after_a_replacement_is_judged_held_for_good() {
     let session = snapshot();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     replace_own_server(&mut model);
     let mut read = session.clone();
     read.revision = SessionRevision(session.revision.0 + 1);
@@ -715,7 +715,7 @@ fn a_session_read_afresh_after_a_replacement_is_judged_held_for_good() {
 fn a_session_followed_as_its_server_went_and_not_found_after_is_not_held() {
     let session = working();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     queue(&mut model, &session, "Queued");
     crate::fixtures::open_landing(&mut model);
 
@@ -737,7 +737,7 @@ fn a_session_followed_as_its_server_went_and_not_found_after_is_not_held() {
 fn a_session_its_own_stream_finds_missing_after_the_new_server_answers_is_not_held() {
     let session = snapshot();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "half written");
 
     replace_own_server(&mut model);
@@ -959,7 +959,7 @@ fn turned_to_studio(instance: SessionId) -> ClientModel {
     let mut model = model();
     own_server_answers(&mut model, instance);
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     model
 }
 
@@ -982,7 +982,11 @@ fn a_remotes_preparation_cut_off_by_this_machines_replacement_is_asked_again() {
     assert_ne!(attempt, first);
     assert_eq!(asked_for, prompt_id);
     assert_eq!(asked, request);
-    assert_eq!(model.outlook(), &studio(), "of the Remote it was asked of");
+    assert_eq!(
+        model.landing_origin(),
+        &studio(),
+        "of the Remote it was asked of"
+    );
 }
 
 #[test]
@@ -1040,7 +1044,7 @@ fn an_unasked_replacement_asks_reattach_and_raises_the_restart_notice_while_an_a
 {
     let session = snapshot();
     let mut model = reading(&session, SessionId::new());
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
 
     let applied = replace_own_server(&mut model);
     assert_eq!(applied.reattach, Some(reference.clone()));
@@ -1092,9 +1096,9 @@ fn local_onboarded_tracks_health_and_is_monotonic_within_a_connection() {
     assert_eq!(model.local_onboarded(), Some(false));
 }
 
-/// How this machine's own Server's identity key stands is held as its
-/// lifecycle stream last said, whichever Outlook is on screen, and is none
-/// before it has said.
+/// How this machine's own Server's identity key stands is held as its lifecycle
+/// stream last said, wherever the Landing stands, and is none before it has
+/// said.
 #[test]
 fn the_own_servers_identity_standing_is_held_as_last_told() {
     let mut model = model();
@@ -1149,7 +1153,7 @@ fn the_own_servers_identity_standing_is_held_as_last_told() {
 fn a_remote_session_update_skipping_an_unknown_change_raises_the_newer_remote_notice() {
     let mut model = turned_to_studio(SessionId::new());
     let session = snapshot();
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     act(
         &mut model,
         ReaderAct::OpenSession(reference, crate::fixtures::moment()),

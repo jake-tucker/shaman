@@ -77,7 +77,7 @@ fn pairing_removed_from_this_machine_under_open_session_leaves_for_landing_moves
     land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
     settle(&mut rt);
 
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert!(
         rt.state.model.open().route().is_none(),
         "open Session closed when Pairing ended"
@@ -183,7 +183,7 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pai
         }
         settle(&mut rt);
 
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         assert!(rt.state.model.open().route().is_none());
         assert!(find(&rt, "landing").is_some());
 
@@ -326,7 +326,7 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         );
         settle(&mut rt);
 
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         assert!(rt.state.model.open().route().is_none());
         assert!(find(&rt, "landing").is_some());
         assert_eq!(text_of(&rt, "notice-strip-text"), expected);
@@ -356,14 +356,14 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         rt.update(|w, tx| w.look_into(tx));
         settle(&mut rt);
         assert!(
-            find(&rt, "outlook-remote-studio").is_some(),
+            find(&rt, "machine-remote-studio").is_some(),
             "incompatible Remote stays selectable under Look into so an update heals it"
         );
     }
 }
 
 #[test]
-fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_and_says_nothing() {
+fn pairing_ended_while_landing_is_elsewhere_drops_rows_withdraws_notifications_and_says_nothing() {
     for (case, event_fn) in [
         (
             "removed from this machine",
@@ -466,13 +466,13 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
             }
         }
         for req in all_requests {
-            let items = if *req.outlook() == Origin::Local {
+            let items = if *req.origin() == Origin::Local {
                 vec![fixtures::listed_at(
                     &local_session,
                     "Local active work",
                     now,
                 )]
-            } else if *req.outlook() == studio {
+            } else if *req.origin() == studio {
                 vec![fixtures::listed_at(&studio_session, "Studio job", now)]
             } else {
                 Vec::new()
@@ -486,7 +486,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
             );
         }
         rt.update(|w, _| {
-            // Keep Outlook turned to Local (elsewhere from studio) with a Local Session open.
+            // Keep Landing standing on Local (elsewhere from studio) with a Local Session open.
             fixtures::open(w, local_snap);
         });
         settle(&mut rt);
@@ -519,7 +519,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
         );
         let _ = asked(&mut replies);
 
-        // End studio while Outlook is turned to Local.
+        // End studio while the Landing stands on Local.
         event_fn(&mut rt);
         settle(&mut rt);
 
@@ -533,13 +533,13 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
         );
         assert!(
             find(&rt, "notice-strip-text").is_none(),
-            "{case}: nothing is said in the notice strip when Outlook was elsewhere"
+            "{case}: nothing is said in the notice strip when the Landing was elsewhere"
         );
         assert!(
             rt.state.model.composer_line().is_none(),
             "{case}: nothing is said on the composer line either"
         );
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         assert_eq!(
             rt.state.model.open().reference(),
             Some(&SessionReference::new(Origin::Local, local_session.id)),
@@ -603,7 +603,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
     );
     settle(&mut rt);
 
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert!(rt.state.model.open().route().is_none());
     assert!(rt.state.model.diff_sheet().is_none());
     assert!(!rt.state.sidebar.choosing_scope);
@@ -639,7 +639,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
 
     land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert!(!rt.state.model.command_palette().is_open());
     assert!(!rt.state.overlay_open());
     assert!(rt.state.composer.focused);
@@ -650,7 +650,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
 }
 
 #[test]
-fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_unreachable_removal()
+fn remotes_status_transition_before_remote_failed_and_other_remote_landing_and_unreachable_removal()
 {
     // 1. `ManagedEvent::Remotes` transitioning studio to Revoked ahead of `Catalog(RemoteFailed)`
     //    leaves for Landing once, moves draft once, and does not stack a second Notice.
@@ -695,7 +695,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
         ])),
     );
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.composer.text, "Studio draft before status push");
     assert_eq!(
         text_of(&rt, "notice-strip-text"),
@@ -724,8 +724,8 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
     recall_up(&mut rt);
     assert_eq!(rt.state.composer.text, "Initial local landing");
 
-    // 2. While Outlook is turned to another Remote (`laptop`), removing `studio` says nothing
-    //    and leaves `laptop`'s open Session untouched.
+    // 2. While the Landing stands on another Remote (`laptop`), removing `studio` says nothing and leaves `laptop`'s
+    //    open Session untouched.
     let laptop_session = fixtures::session();
     let laptop_snap = fixtures::snapshot(&laptop_session, "Laptop work");
     let laptop_ref = SessionReference::new(laptop.clone(), laptop_session.id);
@@ -746,7 +746,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
         )])),
     );
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &laptop);
+    assert_eq!(rt.state.model.landing_origin(), &laptop);
     assert_eq!(rt.state.model.open().reference(), Some(&laptop_ref));
     assert!(find(&rt, "notice-strip-text").is_none());
 
@@ -769,7 +769,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_outlook_and_u
 
     land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert!(find(&rt, "band-unreachable").is_none());
     assert!(find(&rt, crate::unreachable::UNREACHABLE_LINE_KEY).is_none());
     assert_eq!(

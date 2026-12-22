@@ -103,7 +103,7 @@ fn a_refused_landing_choice_falls_back_to_the_last_confirmed_and_says_why() {
 fn choices_for_an_open_session_go_one_at_a_time_and_the_newest_waiting_wins() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
 
     let (asked, first) = update(choose(&mut model, "fast"));
     assert_eq!(asked, reference);
@@ -177,29 +177,29 @@ fn the_sessions_own_word_answers_once_a_snapshot_lands() {
 }
 
 #[test]
-fn each_outlook_keeps_its_own_landing_selection() {
+fn each_origin_keeps_its_own_landing_selection() {
     let mut model = model();
     choose(&mut model, "local");
     confirmed(&mut model, "local");
 
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
+        ReaderAct::MoveLanding(Origin::Remote("studio".to_owned())),
     );
     assert_eq!(model.landing_agent_selection(), None);
 
-    act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
     assert_eq!(model.landing_agent_selection(), Some(&selection("local")));
 }
 
 #[test]
-fn turning_the_outlook_lets_go_of_what_was_asked_of_the_session_left() {
+fn moving_the_landing_lets_go_of_what_was_asked_of_the_session_left() {
     let mut model = open_on(&snapshot());
     choose(&mut model, "fast");
 
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
+        ReaderAct::MoveLanding(Origin::Remote("studio".to_owned())),
     );
 
     assert!(!model.selection_update_pending());

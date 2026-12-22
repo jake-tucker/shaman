@@ -458,7 +458,7 @@ fn the_same_session_on_another_origin_is_read_afresh() {
     // reader holds that Group open there too.
     application
         .state
-        .apply_reader(shaman_client_model::entrance::ReaderAct::TurnOutlook(
+        .apply_reader(shaman_client_model::entrance::ReaderAct::MoveLanding(
             Origin::Remote("elsewhere".to_owned()),
         ));
     let elsewhere = command(turn_id, "cargo test", ActivityStatus::Active);

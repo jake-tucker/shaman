@@ -255,7 +255,7 @@ fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_on_the_landing() {
     let _replies = running(&mut rt);
     let studio = Origin::Remote("studio".to_owned());
     hear_gemini(&mut rt, studio.clone(), ProviderCapabilities::default());
-    rt.update(move |w, _| w.turn_outlook(studio));
+    rt.update(move |w, _| w.move_landing(studio));
     rt.update(|w, _| {
         let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
             shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(AgentSelection {
@@ -307,7 +307,7 @@ fn a_paired_remotes_acp_provider_heads_its_models_with_the_plug_in_the_model_pic
             }),
         },
     );
-    rt.update(move |w, _| w.turn_outlook(studio));
+    rt.update(move |w, _| w.move_landing(studio));
     settle(&mut rt);
     rt.update(|w, _| w.open_model_picker());
     settle(&mut rt);

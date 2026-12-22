@@ -3978,7 +3978,7 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
         "{list}"
     );
     app.handle_event(ApplicationEvent::OriginCatalog {
-        outlook: desk,
+        origin: desk,
         event: ManagedEvent::ModelCatalog(catalog),
     })
     .unwrap();

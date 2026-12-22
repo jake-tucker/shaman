@@ -474,9 +474,9 @@ impl Application {
                 self.state.model.wsl_mut().cancel_setup(&distro);
                 ApplicationTransition::Continue
             }
-            WslDistroAction::SwitchOutlook => {
+            WslDistroAction::BeginThere => {
                 if let Some(remote_name) = reading.remote_name {
-                    self.switch_outlook_to_wsl_remote(remote_name)
+                    self.begin_on_wsl_remote(remote_name)
                 } else {
                     ApplicationTransition::Continue
                 }
@@ -521,9 +521,9 @@ impl Application {
             return ApplicationTransition::Continue;
         };
         match action {
-            WslHandoffAction::SwitchOutlook => {
+            WslHandoffAction::BeginThere => {
                 self.state.model.wsl_mut().dismiss_handoff();
-                self.switch_outlook_to_wsl_remote(handoff.remote_name)
+                self.begin_on_wsl_remote(handoff.remote_name)
             }
             WslHandoffAction::CopyCommand => {
                 self.state.model.wsl_mut().note_copied("WSL command");
@@ -559,7 +559,7 @@ impl Application {
         ApplicationTransition::Continue
     }
 
-    fn switch_outlook_to_wsl_remote(&mut self, remote_name: String) -> ApplicationTransition {
+    fn begin_on_wsl_remote(&mut self, remote_name: String) -> ApplicationTransition {
         self.state.close_wsl();
         self.state.settings_panel.close();
         self.begin_on(Origin::Remote(remote_name))

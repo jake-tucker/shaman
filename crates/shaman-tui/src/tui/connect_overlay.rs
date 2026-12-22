@@ -441,7 +441,7 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn load_remotes(&mut self, remotes: Vec<Remote>, outlook: &Origin) {
+    pub(super) fn load_remotes(&mut self, remotes: Vec<Remote>, origin: &Origin) {
         self.known_names = remotes.iter().map(|remote| remote.name.clone()).collect();
         // Opening `/connect` is strictly passive (ADR-0124, #1176): display
         // locally remembered standing without initiating network probes.
@@ -465,7 +465,7 @@ impl ConnectOverlay {
         self.state = ConnectOverlayState::RemotePicker {
             selected: target
                 .as_ref()
-                .unwrap_or(outlook)
+                .unwrap_or(origin)
                 .remote_name()
                 .and_then(|name| {
                     self.known_remotes
@@ -1655,7 +1655,7 @@ impl ConnectOverlay {
         }
     }
 
-    pub(super) fn selected_outlook(&self) -> Option<Origin> {
+    pub(super) fn selected_origin(&self) -> Option<Origin> {
         let ConnectOverlayState::RemotePicker { selected, .. } = self.state else {
             return None;
         };

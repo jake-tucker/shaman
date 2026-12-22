@@ -52,7 +52,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if let Some(remote) = view.session.origin.remote_name() {
         head_left = head_left.child(
             text(format!("{} {remote}", crate::band::ON))
-                .key("rename-dialog-outlook")
+                .key("rename-dialog-origin")
                 .font(kit.ty.small)
                 .color(c.text_muted)
                 .truncate()

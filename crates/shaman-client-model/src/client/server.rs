@@ -55,7 +55,7 @@ impl ClientModel {
                 working.remove(&reference.session_id);
             }
         }
-        if &self.outlook == origin
+        if &self.landing_origin == origin
             && let Some(provisional) = self.provisional()
             && matches!(provisional.state(), ClaimState::Claimed { .. })
         {
@@ -114,9 +114,9 @@ impl ClientModel {
         if let ManagedEvent::InviteStanding(standing) = event {
             self.issuance.observe(standing);
         }
-        // The Remotes are the Client's own Server's to say, whichever
-        // Outlook is turned to, and what they changed is the Client's to
-        // carry out.
+        // The Remotes are the Client's own Server's to say, whichever the
+        // Landing stands on, and what they changed is the Client's to carry
+        // out.
         if let ManagedEvent::Remotes(remotes) = event {
             self.observe_review(remotes);
             return self.hear_remotes(remotes.clone(), now);
@@ -158,8 +158,8 @@ impl ClientModel {
     ) -> Applied {
         let mut notifications = Vec::new();
         match event {
-            // A change passed over is the Origin's own news, whichever Outlook
-            // the reader is turned toward.
+            // A change passed over is the Origin's own news, wherever the
+            // Landing stands.
             ManagedEvent::ChangeSkipped => {
                 if let Origin::Remote(name) = origin {
                     self.notices.receive_newer_remote(name);
@@ -211,9 +211,9 @@ impl ClientModel {
             setting,
             now,
         ));
-        // Reachability is the Origin's own, whether or not the Outlook is
-        // turned toward it: a Remote that stops answering blocks what goes to
-        // that Remote and nothing else.
+        // Reachability is the Origin's own, whether or not the Landing stands
+        // on it: a Remote that stops answering blocks what goes to that Remote
+        // and nothing else.
         let was_unreachable = self.connection.is_unreachable(origin);
         self.take_origin_reachability(origin, event);
         // What a remote Subagent owes stands withdrawn while its Remote does
@@ -255,7 +255,7 @@ impl ClientModel {
         } else {
             None
         };
-        let remote_retry_transition = if recovered && self.outlook == *origin {
+        let remote_retry_transition = if recovered && self.landing_origin == *origin {
             self.submissions
                 .take_remote_beginning_retry(origin)
                 .map(|ask| {
@@ -298,7 +298,8 @@ impl ClientModel {
                 // A beginning caught on its way when its Remote stops answering
                 // keeps the Provisional Session with its row explaining why, to
                 // ask again once when the Remote answers.
-                if self.outlook == *origin && self.submissions.catch_remote_beginning(origin, None)
+                if self.landing_origin == *origin
+                    && self.submissions.catch_remote_beginning(origin, None)
                 {
                     self.renew_transcript();
                 }
@@ -312,7 +313,7 @@ impl ClientModel {
                 ..Applied::default()
             };
         }
-        if origin != &self.outlook {
+        if origin != &self.landing_origin {
             let mut applied = Applied {
                 transition: remote_retry_transition.unwrap_or(ClientTransition::Continue),
                 reattach,
@@ -368,7 +369,7 @@ impl ClientModel {
     pub fn remotes_followed_now(&self) -> HashSet<Origin> {
         let mut followed = self.sidebar.catalog_origins();
         followed.extend(
-            [&self.outlook, self.open_origin()]
+            [&self.landing_origin, self.open_origin()]
                 .into_iter()
                 .filter(|origin| origin.remote_name().is_some())
                 .cloned(),
@@ -548,7 +549,7 @@ impl ClientModel {
         }
         news.transition = self
             .submissions
-            .ask_interrupted_preparation_again(&self.outlook)
+            .ask_interrupted_preparation_again(&self.landing_origin)
             .map_or(
                 ClientTransition::Continue,
                 |(attempt, prompt_id, request)| ClientTransition::PrepareCheckout {
@@ -558,8 +559,9 @@ impl ClientModel {
                 },
             );
         if news.transition == ClientTransition::Continue
-            && let Some((attempt, request)) =
-                self.submissions.ask_cut_off_creation_again(&self.outlook)
+            && let Some((attempt, request)) = self
+                .submissions
+                .ask_cut_off_creation_again(&self.landing_origin)
         {
             news.transition = ClientTransition::CreateSession { attempt, request };
         }
@@ -694,10 +696,10 @@ impl ClientModel {
     /// past, and the Landing's selection remembered there and the Prompts
     /// held waiting in its Sessions are forgotten, since none will be read
     /// again.
-    pub(crate) fn end_pairing(&mut self, outlook: &Origin) {
-        self.end_recovery(outlook);
-        self.forget_landing_selection(outlook);
-        self.submissions.forget_origin(outlook);
+    pub(crate) fn end_pairing(&mut self, origin: &Origin) {
+        self.end_recovery(origin);
+        self.forget_landing_selection(origin);
+        self.submissions.forget_origin(origin);
     }
 
     /// Takes a terminal Remote failure (`Revoked`, `Behind`, or `Ahead`) from

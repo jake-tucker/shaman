@@ -69,16 +69,15 @@ struct BannerReading {
     retrying: bool,
 }
 
-/// Banner reading for the Origin the open Session lives on, else the Outlook (the model's `open_origin`): a remote
-/// Subagent opened inside a tree spanning Servers is on another Server than the Outlook faces, and its banner, and the
-/// retry it shows under way, are that Server's.
+/// Banner reading for the Origin the open Session lives on, else the Landing (the model's `open_origin`): a remote
+/// Subagent opened inside a tree spanning Servers is on another Server than the Landing stands on, and its banner, and
+/// the retry it shows under way, are that Server's.
 fn banner_reading(window: &Window) -> Option<BannerReading> {
     banner_reading_for_origin(window, window.model.open_origin())
 }
 
-/// Banner reading for an arbitrary `origin` (used by dialogs targeting a
-/// Session or Workspace on a Remote other than the current Outlook, e.g. from
-/// the Sidebar).
+/// Banner reading for an arbitrary `origin` (used by dialogs targeting a Session or Workspace on a Remote other than
+/// the Landing's Origin, e.g. from the Sidebar).
 fn banner_reading_for_origin(
     window: &Window,
     origin: &shaman_protocol::Origin,
@@ -145,9 +144,10 @@ fn banner_reading_for_origin(
 }
 
 /// The standing unreachable line over the composer or the Subagent bar (when the Remote the open Session lives on, else
-/// the Outlook's, is Unreachable past its 1-second grace, or revealed immediately by a refused act inside the grace): `studio is unreachable · Try again` (or with the brief
-/// reason in between, or `"Log in to reconnect"` when a Relay needs a login), plus the TUI's full sentence wrapped
-/// beneath for the three actionable reasons. No attempt count and no countdown.
+/// the Landing's, is Unreachable past its 1-second grace, or revealed immediately by a refused act inside the grace):
+/// `studio is unreachable · Try again` (or with the brief reason in between, or `"Log in to reconnect"` when a Relay
+/// needs a login), plus the TUI's full sentence wrapped beneath for the three actionable reasons. No attempt count and
+/// no countdown.
 pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
     let reading = banner_reading(window)?;
     let action = action_button(
@@ -339,7 +339,7 @@ impl Window {
 
     /// Retries the Unreachable Remote in view immediately (`"Try again"` or `⌘R` / `Ctrl+R`), or says why
     /// the command is unavailable on the composer line.
-    pub(crate) fn retry_unreachable_outlook(&mut self, tx: &mut Tx) {
+    pub(crate) fn retry_unreachable_in_view(&mut self, tx: &mut Tx) {
         if let CommandAvailability::Unavailable(reason) = self.model.command_availability(
             SemanticCommandId::RemoteRetry,
             &AvailabilityContext::for_desktop(),
@@ -382,8 +382,8 @@ impl Window {
         self.model.refuse_open_session_if_unreachable().is_some()
     }
 
-    /// Refuses a Semantic Command offered to the desktop app whose reach is [`SemanticReach::Origin`] when the current
-    /// Outlook is Unreachable.
+    /// Refuses a Semantic Command offered to the desktop app whose reach is [`SemanticReach::Origin`] when the
+    /// Landing's Origin is Unreachable.
     pub(crate) fn refuse_command_if_unreachable(&mut self, id: SemanticCommandId) -> bool {
         self.model
             .refuse_command_if_unreachable(id, shaman_protocol::ClientKind::Desktop)

@@ -69,23 +69,24 @@ impl ClientModel {
             .or_else(|| self.access_in_view().why_not_operated())
     }
 
-    /// Whether the Landing stands nowhere yet: the Outlook's Remote does not
+    /// Whether the Landing stands nowhere yet: the Landing's Remote does not
     /// let this side ask what stands at a directory there, and no Workspace it
     /// lists has been chosen. [`CHOOSE_WORKSPACE`] is what it says then.
     ///
     /// [`CHOOSE_WORKSPACE`]: crate::landing::CHOOSE_WORKSPACE
     pub fn landing_stands_nowhere(&self) -> bool {
-        self.why_browsing_not_allowed(&self.outlook).is_some()
-            && !self.landing.remembers(&self.outlook)
+        self.why_browsing_not_allowed(&self.landing_origin)
+            .is_some()
+            && !self.landing.remembers(&self.landing_origin)
     }
 
-    /// Where the Landing stands in `workspace` as the Outlook's Server lists
+    /// Where the Landing stands in `workspace` as the Landing's Server lists
     /// it, where that does not let this side ask what stands there: the
     /// directory last worked in there, or else the Workspace's own.
     pub fn workspace_as_listed(&self, workspace: Workspace) -> ResolvedWorkspace {
         let remembered = self
             .landing
-            .remembered(&self.outlook, &workspace.id)
+            .remembered(&self.landing_origin, &workspace.id)
             .and_then(|remembered| remembered.directory.clone());
         let bare = workspace.repository.as_ref().is_some_and(|repository| {
             matches!(repository.location, RepositoryLocation::Bare { .. })
@@ -111,7 +112,7 @@ impl ClientModel {
     }
 
     /// What the Server the main view is on lets this side do: the open
-    /// Session's, or the Outlook's where none is open.
+    /// Session's, or the Landing's where none is open.
     pub fn access_in_view(&self) -> &RemoteAccess {
         self.access_on(self.open_origin())
     }
@@ -224,11 +225,14 @@ impl ClientModel {
             self.landing_posture_provider()
                 .filter(|provider| {
                     self.model_picker
-                        .provider_has_approval_posture(&self.outlook, provider)
+                        .provider_has_approval_posture(&self.landing_origin, provider)
                 })
                 .and_then(|provider| self.landing_setting_posture(&provider))
         })?;
-        Some(self.access_on(&self.outlook).landing_posture(&posture))
+        Some(
+            self.access_on(&self.landing_origin)
+                .landing_posture(&posture),
+        )
     }
 
     /// Why `id` is not allowed on the Server its work travels to, where it is
@@ -517,7 +521,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectFocusNext
         | Id::ConnectPrevious
         | Id::ConnectNext
-        | Id::OutlookSelect
+        | Id::LandingMove
         | Id::ConnectRestoreOrder
         | Id::ConnectMoveAddressUp
         | Id::ConnectMoveAddressDown

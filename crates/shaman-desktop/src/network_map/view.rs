@@ -1021,7 +1021,7 @@ fn graph_surface(
             } else {
                 selected_fp.as_deref() == Some(id)
             };
-            let (tone, is_outlook_remote, alias_count, discovery_badge) = if is_this {
+            let (tone, is_landing_remote, alias_count, discovery_badge) = if is_this {
                 (PortTone::Info, false, 0, None)
             } else {
                 machines_summary
@@ -1077,7 +1077,7 @@ fn graph_surface(
                         .color(k.c.info.fg)
                         .nowrap(),
                 );
-            } else if is_outlook_remote {
+            } else if is_landing_remote {
                 card = card.child(
                     text("Selected remote")
                         .font(TextStyle {
@@ -1090,7 +1090,7 @@ fn graph_surface(
                 );
             } else if is_this && let Some(remote) = &selected_remote_name {
                 card = card.child(
-                    text(format!("Outlook: {remote}"))
+                    text(format!("New sessions begin on {remote}"))
                         .font(TextStyle {
                             size: 10.0,
                             line_height: 13.0,
@@ -2605,7 +2605,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 .child(inspector_row("Evidence", snapshot.evidence.label(), kit))
                 .child(inspector_row("Local discovery", &discovery_summary, kit))
                 .child(inspector_row(
-                    "Selected outlook",
+                    "New sessions begin here",
                     snapshot
                         .this_machine
                         .selected_remote
@@ -2650,7 +2650,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 }
 
                 if machine.is_selected_remote {
-                    panel = panel.child(inspector_row("Outlook", "Selected remote", kit));
+                    panel = panel.child(inspector_row("New sessions", "Begin here", kit));
                 }
 
                 if !machine.aliases.is_empty() {
@@ -2773,7 +2773,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     .child(inspector_row("Access", out.access.label(), kit));
 
                 if out.is_selected_remote {
-                    panel = panel.child(inspector_row("Outlook", "Selected remote", kit));
+                    panel = panel.child(inspector_row("New sessions", "Begin here", kit));
                 }
 
                 if let Some(machine) = snapshot.machine(&out.fingerprint)

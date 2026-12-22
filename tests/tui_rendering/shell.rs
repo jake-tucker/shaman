@@ -92,7 +92,7 @@ fn headless_application_handles_terminal_and_managed_events_through_the_producti
     assert!(matches!(
         &managed_transition,
         ApplicationTransition::ResolveWorkspace {
-            outlook: shaman::protocol::Origin::Local,
+            origin: shaman::protocol::Origin::Local,
             ..
         }
     ));

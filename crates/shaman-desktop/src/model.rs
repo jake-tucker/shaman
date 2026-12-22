@@ -69,11 +69,11 @@ impl Window {
         }
     }
 
-    /// Where the window is, as every reply says to the run: the Server it is turned toward and the Session it has
+    /// Where the window is, as every reply says to the run: the Server its Landing stands on and the Session it has
     /// open.
     pub(crate) fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
-            outlook: self.model.outlook().clone(),
+            landing_origin: self.model.landing_origin().clone(),
             session: self.model.open().reference().cloned(),
             held_posture: self.model.held_posture().cloned(),
         }
@@ -364,7 +364,7 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::WorkspaceResolved {
-                outlook,
+                origin,
                 surface,
                 request_id,
                 result,
@@ -374,9 +374,9 @@ impl Window {
                 let asked_of = match surface {
                     WorkspaceResolutionSurface::MovePicker
                     | WorkspaceResolutionSurface::MoveWorkspace => self.model.open_origin(),
-                    _ => self.model.outlook(),
+                    _ => self.model.landing_origin(),
                 };
-                let mut asks = if outlook == *asked_of {
+                let mut asks = if origin == *asked_of {
                     self.take_resolution(surface, request_id, result)
                 } else {
                     Vec::new()
@@ -389,7 +389,7 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::WorkspaceListingFailed { request, error } => {
-                if !self.model.connection().is_unreachable(request.outlook())
+                if !self.model.connection().is_unreachable(request.origin())
                     || self.model.workspace_picker().is_loading()
                 {
                     self.model
@@ -411,12 +411,12 @@ impl Window {
                 if self.pickers.browser_path.text != field {
                     crate::pickers::sync_edit(&mut self.pickers.browser_path, &field);
                 }
-                let outlook = self.model.directory_browser().server().clone();
+                let origin = self.model.directory_browser().server().clone();
                 return ask
                     .into_iter()
                     .map(|ask| {
                         Ask::Runtime(RuntimeRequest::ListDirectory {
-                            outlook: outlook.clone(),
+                            origin: origin.clone(),
                             listing_id: ask.listing_id,
                             request: ask.request,
                         })
@@ -804,11 +804,11 @@ impl Window {
             self.visuals.clear_transient_failures_for_origin(&origin);
             self.skill_catalog.clear_origin(&origin);
             self.carry_on_pickers_after_recovery(&origin, &mut asks);
-            if *self.model.outlook() == origin
+            if *self.model.landing_origin() == origin
                 && self.resolves_places_on(&origin)
-                && self.resolution.take_deferred_remote_outlook(&origin)
+                && self.resolution.take_deferred_remote_landing(&origin)
             {
-                asks.push(self.resolve_outlook_landing(origin));
+                asks.push(self.resolve_landing_on(origin));
             }
         }
         asks.extend(self.listing_asks());
@@ -819,7 +819,7 @@ impl Window {
                     ask,
                     Ask::Runtime(
                         RuntimeRequest::ReconcileCatalogOrigins { .. }
-                            | RuntimeRequest::TurnOutlook { .. }
+                            | RuntimeRequest::MoveLanding { .. }
                     )
                 )
             })
@@ -1120,7 +1120,7 @@ impl Window {
         }
         if sent_home {
             asks.extend(self.follow_moved_landing());
-            asks.push(self.resolve_outlook_landing(Origin::Local));
+            asks.push(self.resolve_landing_on(Origin::Local));
         }
         if view_ended {
             self.stand_at_the_landing(tx);
@@ -1265,7 +1265,7 @@ impl Window {
         let picker = self.model.model_picker();
         let choosing_model = picker.is_open()
             && picker.purpose() != shaman_client_model::model_picker::ModelPickerPurpose::Setting
-            && picker.active_outlook() == origin;
+            && picker.active_origin() == origin;
         let choosing_worktree =
             self.model.worktree_picker().open && self.model.worktree_picker_origin() == origin;
         if choosing_model || choosing_worktree {
@@ -1291,7 +1291,7 @@ impl Window {
             self.pickers.workspace_menu = None;
         }
         let workspace = self.model.landing().workspace().clone();
-        let origin = self.model.outlook().clone();
+        let origin = self.model.landing_origin().clone();
         self.model.sidebar_mut().adopt_workspace(origin, workspace);
         self.resolution
             .landing_moved()
@@ -1395,12 +1395,12 @@ impl Window {
         self.reply(owed::owed(applied));
     }
 
-    /// Moves the Landing to `outlook` and shows it there, as choosing one of the machines `/connect` offers does: leaves
-    /// the open Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working
-    /// directory), and reconciles Remote catalog streams. What the Sidebar is narrowed to is left alone.
-    pub(crate) fn turn_outlook(&mut self, outlook: Origin) {
+    /// Moves the Landing to `origin` and shows it there, as choosing one of the machines `/connect` offers does: leaves
+    /// the open Session, stands the Landing where it last stood on `origin` (or resolves `origin`'s working directory),
+    /// and reconciles Remote catalog streams. What the Sidebar is narrowed to is left alone.
+    pub(crate) fn move_landing(&mut self, origin: Origin) {
         self.leave_look_into();
-        if *self.model.outlook() == outlook {
+        if *self.model.landing_origin() == origin {
             if self.model.open().route().is_some() {
                 self.leave_session();
             }
@@ -1416,15 +1416,15 @@ impl Window {
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
         let mut asks = self.close_all_pickers();
-        let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook.clone())));
+        let turned = self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin.clone())));
         asks.extend(self.follow_moved_landing());
         self.composer_completion.reset();
         asks.push(owed::turning(self.catalog_origins()));
         asks.extend(owed::owed(turned));
-        if self.resolves_places_on(&outlook) {
-            asks.push(self.resolve_outlook_landing(outlook));
+        if self.resolves_places_on(&origin) {
+            asks.push(self.resolve_landing_on(origin));
         } else {
-            self.resolution.defer_remote_outlook(outlook);
+            self.resolution.defer_remote_landing(origin);
         }
         self.sync_diffs();
         self.reply(asks);
@@ -1821,14 +1821,13 @@ impl Window {
 
     /// Handles a press on a standing OS Notification (E15).
     ///
-    /// A press that races an external withdrawal (no longer standing in the process poster) opens nothing. When a
-    /// press on macOS triggers `App::on_focus(true)` ahead of the click callback for the already-open Session, the
-    /// focus-withdrawal cache still allows the press to close any standing sheet or picker. Otherwise brings the
-    /// window forward, restores it if minimised, and when attached without the reconnect overlay or a busy restart
-    /// dialog standing, closes any sheet or picker as Esc would and opens the Session that owes the reader: a
-    /// Subagent's own Session for its Intervention, inside the top-level Session's tree wherever the Subagent lives,
-    /// and the top-level Session otherwise. The Outlook turns toward the top-level Session's Origin where it faces
-    /// another, never toward a remote Subagent's.
+    /// A press that races an external withdrawal (no longer standing in the process poster) opens nothing. When a press
+    /// on macOS triggers `App::on_focus(true)` ahead of the click callback for the already-open Session, the
+    /// focus-withdrawal cache still allows the press to close any standing sheet or picker. Otherwise brings the window
+    /// forward, restores it if minimised, and when attached without the reconnect overlay or a busy restart dialog
+    /// standing, closes any sheet or picker as Esc would and opens the Session that owes the reader: a Subagent's own
+    /// Session for its Intervention, inside the top-level Session's tree wherever the Subagent lives, and the top-level
+    /// Session otherwise. The Landing stays where it stands.
     pub(crate) fn notification_pressed(&mut self, press: NotificationPress) {
         let call = if let Some(call) = self.services.notifications.standing_by_id(&press.id) {
             self.withdrawn_on_focus = None;

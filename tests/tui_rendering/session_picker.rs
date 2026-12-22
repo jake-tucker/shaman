@@ -569,7 +569,7 @@ fn the_session_picker_steps_through_the_current_workspace_all_of_them_and_each_m
             assert_eq!(
                 requests
                     .iter()
-                    .map(|request| (request.outlook().clone(), request.scope().clone()))
+                    .map(|request| (request.origin().clone(), request.scope().clone()))
                     .collect::<Vec<_>>(),
                 asked,
                 "{label} asks no more than it is narrowed to"
@@ -604,7 +604,7 @@ fn a_picker_narrowed_to_a_remote_unpaired_falls_back_to_all_workspaces() {
     assert_eq!(
         asked
             .iter()
-            .map(|request| request.outlook().clone())
+            .map(|request| request.origin().clone())
             .collect::<Vec<_>>(),
         [Origin::Local]
     );
@@ -629,7 +629,7 @@ fn a_picker_narrowed_to_a_remote_that_fails_asks_every_workspace_afresh() {
         let asked = picker_requests(
             application
                 .handle_event(ApplicationEvent::OriginCatalog {
-                    outlook: Origin::Remote("studio".to_owned()),
+                    origin: Origin::Remote("studio".to_owned()),
                     event: ManagedEvent::RemoteFailed {
                         status,
                         message: "studio is gone".to_owned(),
@@ -642,7 +642,7 @@ fn a_picker_narrowed_to_a_remote_that_fails_asks_every_workspace_afresh() {
         assert_eq!(
             asked
                 .iter()
-                .map(|request| request.outlook().clone())
+                .map(|request| request.origin().clone())
                 .collect::<Vec<_>>(),
             [Origin::Local],
             "{status:?}"
@@ -751,7 +751,7 @@ fn a_picker_over_all_workspaces_asks_each_origin_and_draws_one_tagged_recency_or
     }));
 
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => vec![session_summary(
                 SessionId::new(),
                 workspace.path(),
@@ -773,7 +773,7 @@ fn a_picker_over_all_workspaces_asks_each_origin_and_draws_one_tagged_recency_or
                 SessionStatus::Idle,
                 10,
             )],
-            outlook => panic!("unexpected origin: {outlook:?}"),
+            origin => panic!("unexpected origin: {origin:?}"),
         };
         application
             .handle_event(ApplicationEvent::SessionsListed { request, sessions })
@@ -857,7 +857,7 @@ fn a_picker_over_all_workspaces_asks_each_origin_and_draws_one_tagged_recency_or
 
     let transition = application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::RemoteFailed {
                 status: RemoteStatus::Revoked,
                 message: "Pairing revoked".to_owned(),
@@ -912,7 +912,7 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
         vec![remote("studio", RemoteStatus::Available)],
     );
     for request in requests {
-        let sessions = match request.outlook() {
+        let sessions = match request.origin() {
             Origin::Local => Vec::new(),
             Origin::Remote(name) if name == "studio" => vec![session_summary(
                 target,
@@ -921,7 +921,7 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
                 SessionStatus::Idle,
                 20,
             )],
-            outlook => panic!("unexpected origin: {outlook:?}"),
+            origin => panic!("unexpected origin: {origin:?}"),
         };
         application
             .handle_event(ApplicationEvent::SessionsListed { request, sessions })
@@ -957,7 +957,7 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
     assert_eq!(
         reopened
             .iter()
-            .map(|request| (request.outlook().clone(), request.scope().clone()))
+            .map(|request| (request.origin().clone(), request.scope().clone()))
             .collect::<Vec<_>>(),
         [
             (Origin::Local, SessionListScope::AllWorkspaces),
@@ -990,7 +990,7 @@ fn an_open_picker_catches_up_only_the_origin_whose_catalog_moved() {
     let change_on_studio = |application: &mut Application| {
         application
             .handle_event(ApplicationEvent::OriginCatalog {
-                outlook: Origin::Remote("studio".to_owned()),
+                origin: Origin::Remote("studio".to_owned()),
                 event: ManagedEvent::SessionCreated(SessionCreated {
                     session_id: SessionId::new(),
                 }),
@@ -1001,7 +1001,7 @@ fn an_open_picker_catches_up_only_the_origin_whose_catalog_moved() {
     let [request] = caught_up.as_slice() else {
         panic!("the picker should catch up the changed origin alone: {caught_up:?}");
     };
-    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
     application
         .handle_event(ApplicationEvent::SessionsListed {
             request: request.clone(),
@@ -1039,7 +1039,7 @@ fn a_terminal_remote_failure_does_not_touch_an_independently_scoped_picker() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::RemoteFailed {
                 status: RemoteStatus::Revoked,
                 message: "Pairing revoked".to_owned(),

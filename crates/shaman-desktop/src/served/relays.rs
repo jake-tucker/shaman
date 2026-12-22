@@ -278,7 +278,7 @@ impl DiscoveryRelay {
 }
 
 #[test]
-fn remote_outlook_and_terminal_search_only_the_local_servers_logins() {
+fn remote_landing_and_terminal_search_only_the_local_servers_logins() {
     use shaman_client_model::discovery::{Answer, GroupState};
     use shaman_protocol::Origin;
     let rt = runtime();
@@ -314,7 +314,7 @@ fn remote_outlook_and_terminal_search_only_the_local_servers_logins() {
         rt.state.model.remotes().named("studio").map(|_| ())
     });
     window.rt.update(|w, tx| {
-        w.turn_outlook(Origin::Remote("studio".into()));
+        w.move_landing(Origin::Remote("studio".into()));
         assert!(w.run_command(SemanticCommandId::PairOpen, tx));
     });
     let mut stream = rt

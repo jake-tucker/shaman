@@ -491,7 +491,7 @@ fn open_remote_model(
         .unwrap();
     let origin = Origin::Remote(remote.to_owned());
     model
-        .apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())))
+        .apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin.clone())))
         .unwrap();
     let session = SessionReference::new(origin, snapshot.session.id);
     model
@@ -636,10 +636,10 @@ fn remote_removal_purges_approval_panel_guard_and_dismissals() {
     assert!(!model.dismissed_interventions.contains_key(&session));
 }
 
-/// A remote Subagent opened from its parent's tree, the Outlook left on this
+/// A remote Subagent opened from its parent's tree, the Landing left on this
 /// machine's own Server, sends its decisions to the Server it lives on.
 #[test]
-fn a_decision_in_a_session_open_beside_the_outlook_goes_to_its_own_origin() {
+fn a_decision_in_a_session_open_beside_the_landing_goes_to_its_own_origin() {
     let now = Instant::now();
     let turn_id = TurnId::new();
     let (approval_id, activity) = command_approval(turn_id, "cargo test");
@@ -670,7 +670,7 @@ fn a_decision_in_a_session_open_beside_the_outlook_goes_to_its_own_origin() {
             moment: now,
         })
         .unwrap();
-    assert_eq!(model.outlook(), &Origin::Local);
+    assert_eq!(model.landing_origin(), &Origin::Local);
 
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenIntervention))

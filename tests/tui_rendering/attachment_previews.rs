@@ -1070,7 +1070,7 @@ fn a_drafts_thumbnails_stand_through_the_session_its_prompt_begins() {
 }
 
 #[test]
-fn turning_the_outlook_drops_the_landings_thumbnails() {
+fn moving_the_landing_drops_the_landings_thumbnails() {
     let workspace = workspace_dir();
     let mut application = connected_application_with_terminal_facts(workspace.path(), kitty());
     crate::support::drawn::access_snapshot(&mut application);
@@ -1083,7 +1083,7 @@ fn turning_the_outlook_drops_the_landings_thumbnails() {
     let turned = rendered_application_frame(&application, WIDTH, HEIGHT);
     assert!(
         draws_no_image(&turned),
-        "the landing of another outlook holds none of this one's thumbnails: {:#?}",
+        "the landing of another origin holds none of this one's thumbnails: {:#?}",
         readable_rows(&turned)
     );
     // The image was pasted to the Server turned away from, so the draft's
@@ -1218,8 +1218,8 @@ fn press(
         .expect("deliver a key press")
 }
 
-/// Turns the Outlook toward the Remote named `studio`, through the Connect
-/// picker as a reader does.
+/// Moves the Landing to the Remote named `studio`, through the Connect picker
+/// as a reader does.
 fn turn_to_studio(application: &mut Application) {
     invoke(application, SemanticCommandId::ConnectOpen);
     application

@@ -937,11 +937,10 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::WorkspaceBrowse,
         over_issues: OverIssues::Leaves,
         title: "Browse for a workspace",
-        // Everything the browser lists is read from the Outlook's Server, so
-        // an Origin that has stopped answering refuses it like any other
-        // start.
+        // Everything the browser lists is read from the Landing's Server, so an
+        // Origin that has stopped answering refuses it like any other start.
         reach: SemanticReach::Origin,
-        description: "Choose a directory of the outlook's server to work in from a tree of its directories",
+        description: "Choose a directory to begin in from a tree of its machine's directories",
         only: None,
         listed: Some(ListedCommand::in_group(CommandGroup::Workspace).opens_picker()),
         slash: Some(SlashCommand {
@@ -1056,7 +1055,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         terminal: None,
         window: None,
     },
-    // Choosing asks the Outlook's Server to resolve the directory, as the
+    // Choosing asks the Landing's Server to resolve the directory, as the
     // Workspace Picker's choice does, so an Origin that has stopped answering
     // refuses it as it refuses that choice.
     SemanticCommandDescriptor {
@@ -1198,8 +1197,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::SessionSidekick,
         over_issues: OverIssues::Leaves,
         title: "Sidekick",
-        // It asks the Outlook's Server for its Sidekick Workspace, so an
-        // Origin that has stopped answering refuses it like any other start.
+        // It asks the Landing's Server for its Sidekick Workspace, so an Origin
+        // that has stopped answering refuses it like any other start.
         reach: SemanticReach::Origin,
         description: "Begin a session with a sidekick, an agent that works across Shaman itself",
         only: None,
@@ -2719,7 +2718,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         over_issues: OverIssues::Leaves,
         title: "Choose a remote",
         reach: SemanticReach::Client,
-        description: "Turn the outlook toward a paired remote or Local",
+        description: "Begin new sessions on a paired remote or this machine",
         only: None,
         listed: Some(
             ListedCommand::in_group(CommandGroup::App)
@@ -2843,9 +2842,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
-        id: SemanticCommandId::OutlookSelect,
+        id: SemanticCommandId::LandingMove,
         over_issues: OverIssues::Leaves,
-        title: "Turn outlook",
+        title: "Begin on machine",
         reach: SemanticReach::Client,
         description: "Present the selected local or remote server",
         only: None,
@@ -3922,8 +3921,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::RelayOpen,
         over_issues: OverIssues::Leaves,
         title: "Relays",
-        // The Relays are the Client's own Server's whichever way the Outlook
-        // is turned, so a Remote that has stopped answering refuses nothing.
+        // The Relays are the Client's own Server's wherever the Landing stands,
+        // so a Remote that has stopped answering refuses nothing.
         reach: SemanticReach::Client,
         description: "List this server's relays, add one, log in there, or remove one",
         only: None,
@@ -4096,8 +4095,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::OnboardingOpen,
         over_issues: OverIssues::Leaves,
         title: "Onboarding",
-        // The flow onboards the Client's own Server whichever way the Outlook
-        // is turned, and opening it asks nothing of any Server.
+        // The flow onboards the Client's own Server wherever the Landing
+        // stands, and opening it asks nothing of any Server.
         reach: SemanticReach::Client,
         description: "Take onboarding again: providers, derivation, and workspace roots",
         only: None,
@@ -4968,7 +4967,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         over_issues: OverIssues::Leaves,
         title: "Choose sidebar scope",
         reach: SemanticReach::Client,
-        description: "Open the sidebar and focus its scope and outlook selector",
+        description: "Open the sidebar and focus its scope selector",
         only: Some(ClientKind::Desktop),
         listed: Some(ListedCommand::in_group(CommandGroup::View)),
         slash: None,
@@ -5151,9 +5150,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         only: None,
         listed: Some(ListedCommand::in_group(CommandGroup::App)),
         slash: None,
-        // Naming no Remote, the key means the one the Outlook is turned
-        // toward — the very Remote the banner above the composer offers to
-        // try again, through this same command.
+        // Naming no Remote, the key means the one the Landing stands on — the
+        // very Remote the banner above the composer offers to try again,
+        // through this same command.
         terminal: Some(TerminalBinding::after_leader(Chord::plain('r'), "Ctrl+X R")),
         window: Some(WindowChord::everywhere(Chord::primary('r'))),
     },
@@ -5177,8 +5176,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::SettingsIntegrationsOpen,
         over_issues: OverIssues::Stands,
         title: "Integrations settings",
-        // A Forge Host is this machine's Server's to manage, whichever way
-        // the Outlook is turned: a Remote's are managed on the Remote.
+        // A Forge Host is this machine's Server's to manage, wherever the
+        // Landing stands: a Remote's are managed on the Remote.
         reach: SemanticReach::Client,
         description: "Manage GitHub hosts and sign-ins on this machine",
         only: None,
@@ -5196,7 +5195,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         over_issues: OverIssues::Stands,
         title: "Software update",
         // The updater is this machine's Server's, which every request goes
-        // through whichever way the Outlook is turned.
+        // through wherever the Landing stands.
         reach: SemanticReach::Client,
         description: "Review and install Shaman updates",
         only: None,
@@ -5214,7 +5213,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         over_issues: OverIssues::Stands,
         title: "WSL distros",
         // WSL2 setup and management talk to this Windows machine's own Server,
-        // whichever way the Outlook is turned.
+        // wherever the Landing stands.
         reach: SemanticReach::Client,
         description: "Manage WSL2 distros",
         only: None,

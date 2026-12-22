@@ -114,7 +114,7 @@ impl ClientModel {
         if self.open.route().is_some() || self.provisional().is_some() {
             return None;
         }
-        Some((&self.outlook, &self.landing.workspace().id))
+        Some((&self.landing_origin, &self.landing.workspace().id))
     }
 
     /// Read suggestions for the current token, asking once when it changes.
@@ -220,10 +220,10 @@ impl ClientModel {
         }
         let checkout = self
             .landing
-            .resolved_checkout(&self.outlook)?
+            .resolved_checkout(&self.landing_origin)?
             .association
             .as_ref()?;
-        Some(Self::workplace_of(&self.outlook, checkout, None))
+        Some(Self::workplace_of(&self.landing_origin, checkout, None))
     }
 
     /// What the open Session links: none on the Landing, and for a Subagent's

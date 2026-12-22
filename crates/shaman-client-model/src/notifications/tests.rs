@@ -73,7 +73,7 @@ fn connected_model(initial: Vec<SessionSummary>, now: Instant) -> ClientModel {
     assert!(applied.notifications.is_empty());
     let requests = model.take_notification_listing_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].outlook(), &Origin::Local);
+    assert_eq!(requests[0].origin(), &Origin::Local);
     assert_eq!(requests[0].surface(), SessionListSurface::Notifications);
     let applied = apply(
         &mut model,
@@ -135,7 +135,7 @@ fn deliver_all_listings(
     for request in model.take_notification_listing_requests() {
         let sessions = by_origin
             .iter()
-            .find(|(origin, _)| origin == request.outlook())
+            .find(|(origin, _)| origin == request.origin())
             .map(|(_, list)| list.iter().cloned().map(item).collect())
             .unwrap_or_default();
         out.extend(
@@ -1434,7 +1434,8 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
         now,
     );
 
-    // Narrow the Sidebar to ws-a, hide it (never ask Sidebar), and turn Outlook to a Remote.
+    // Narrow the Sidebar to ws-a, hide it (never ask Sidebar), and move the
+    // Landing to a Remote.
     model.sidebar_mut().choose_scope(ListingScope::Workspace {
         origin: Origin::Local,
         workspace: workspace("ws-a"),
@@ -1456,10 +1457,11 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
         "without asking, the model does not hold paired Remote catalogs"
     );
 
-    // Turn Outlook to studio: Local's whole listing (including ws-b!) is STILL held and calls!
+    // Move the Landing to studio: Local's whole listing (including ws-b!) is
+    // STILL held and calls!
     act(
         &mut model,
-        ReaderAct::TurnOutlook(Origin::Remote("studio".to_owned())),
+        ReaderAct::MoveLanding(Origin::Remote("studio".to_owned())),
     );
     let local_call = lifecycle(
         &mut model,
@@ -1487,10 +1489,11 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
             },
         })
     );
-    // And Local queued a catch-up listing request despite Outlook being on studio and Sidebar narrowed!
+    // And Local queued a catch-up listing request despite Landing being on
+    // studio and Sidebar narrowed!
     let local_reqs = model.take_notification_listing_requests();
     assert_eq!(local_reqs.len(), 1);
-    assert_eq!(local_reqs[0].outlook(), &Origin::Local);
+    assert_eq!(local_reqs[0].origin(), &Origin::Local);
     assert_eq!(model.notifications().sessions_for(&Origin::Local).len(), 2);
 
     // Now ask the model to hold every paired Remote's catalog (desktop app).
@@ -1504,10 +1507,8 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
         "every paired non-Revoked Remote is held"
     );
     let remote_reqs = model.take_notification_listing_requests();
-    let requested_origins: HashSet<Origin> = remote_reqs
-        .iter()
-        .map(|req| req.outlook().clone())
-        .collect();
+    let requested_origins: HashSet<Origin> =
+        remote_reqs.iter().map(|req| req.origin().clone()).collect();
     assert_eq!(
         requested_origins,
         HashSet::from([
@@ -1516,10 +1517,11 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
         ])
     );
 
-    // Deliver initial listing for laptop, then trigger an event on laptop while Outlook is studio.
+    // Deliver initial listing for laptop, then trigger an event on laptop while
+    // Landing is studio.
     let laptop_id = SessionId::new();
     for req in remote_reqs {
-        let sessions = if req.outlook() == &Origin::Remote("laptop".to_owned()) {
+        let sessions = if req.origin() == &Origin::Remote("laptop".to_owned()) {
             vec![item(summary(laptop_id, "Laptop job", "l"))]
         } else {
             Vec::new()
@@ -2486,7 +2488,7 @@ fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new
     );
     let reqs = model.take_notification_listing_requests();
     assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].outlook(), &Origin::Remote("desk".to_owned()));
+    assert_eq!(reqs[0].origin(), &Origin::Remote("desk".to_owned()));
 
     // 2. Now `desk` is dispatched (in flight, NOT in `awaiting_dispatch`) when renamed
     //    `desk -> study` before the reply lands!
@@ -2498,7 +2500,7 @@ fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new
     let reqs_after_inflight_rename = model.take_notification_listing_requests();
     assert_eq!(reqs_after_inflight_rename.len(), 1);
     assert_eq!(
-        reqs_after_inflight_rename[0].outlook(),
+        reqs_after_inflight_rename[0].origin(),
         &Origin::Remote("study".to_owned())
     );
 
@@ -2620,12 +2622,12 @@ fn a_remote_subagents_intervention_targets_it_where_this_client_reaches_it() {
     };
     assert_eq!(changes, vec![NotificationChange::raise(call.clone())]);
     assert_eq!(call.body(), "A subagent needs approval");
-    assert_eq!(call.outlook(), &Origin::Local);
+    assert_eq!(call.origin(), &Origin::Local);
 
     // Choosing it opens the remote Subagent inside its parent's tree, the
-    // Outlook staying on the parent's Origin.
+    // Landing staying on the parent's Origin.
     let applied = act(&mut model, call.open_act(now));
-    assert_eq!(model.outlook(), &Origin::Local);
+    assert_eq!(model.landing_origin(), &Origin::Local);
     assert_eq!(model.open().route(), Some(&remote_ref("atelier", subagent)));
     assert_eq!(model.subagent_tree_request(), Some(local_ref(parent)));
     assert_eq!(

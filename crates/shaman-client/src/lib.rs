@@ -1,17 +1,16 @@
 //! How a Client reads one Server's work and asks things of it, whatever
 //! carries its requests there.
 //!
-//! A [`Transport`] carries a request to one Server's work and its answer
-//! back: `shaman-managed-client`'s loopback transport reaches the machine's
-//! own Server turned toward an Outlook, and the [`PairingTransport`] a Remote
-//! over its Pairing alone, with no Server of the reader's own. Over one, the readers follow a Session
-//! ([`SessionSubscription`]), the Session catalog
+//! A [`Transport`] carries a request to one Server's work and its answer back:
+//! `shaman-managed-client`'s loopback transport reaches the machine's own Server on behalf of an Origin, and the [`PairingTransport`] a Remote over
+//! its Pairing alone, with no Server of the reader's own. Over one, the readers
+//! follow a Session ([`SessionSubscription`]), the Session catalog
 //! ([`SessionCatalogSubscription`]), a Subagent tree
 //! ([`SubagentTreeSubscription`]) and a stacked git action
-//! ([`GitActionSubscription`]), each reconnecting on the
-//! [`RecoveryBackoff`] it is given and trying again at once when its
-//! transport says to ([`TryNow`]); and [`SessionCommands`] asks exactly what
-//! a Peer may ask of a Serving Server.
+//! ([`GitActionSubscription`]), each reconnecting on the [`RecoveryBackoff`] it
+//! is given and trying again at once when its transport says to ([`TryNow`]);
+//! and [`SessionCommands`] asks exactly what a Peer may ask of a Serving
+//! Server.
 //!
 //! Nothing here learns which Server it reaches or how: finding and keeping
 //! the local Server, its own event stream and its administration are

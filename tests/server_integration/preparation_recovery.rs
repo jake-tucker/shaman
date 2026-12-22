@@ -66,7 +66,7 @@ async fn remote_preparation_retries_reuse_owning_servers_checkout_and_admission(
     ]);
     let remote = pair
         .connecting_client
-        .outlook(Origin::Remote("workstation".into()));
+        .for_origin(Origin::Remote("workstation".into()));
     let mut request = PrepareCheckoutRequest {
         intended_session: None,
         id: Default::default(),

@@ -419,9 +419,9 @@ impl ManagedClientConfig {
     }
 }
 
-/// A reconnecting Session catalog stream for the Server an Outlook names,
-/// its events heard among the rest a Client hears. Its lifetime is the
-/// interest: dropping it stops the reading and releases its connection.
+/// A reconnecting Session catalog stream for the Server an Origin names, its
+/// events heard among the rest a Client hears. Its lifetime is the interest:
+/// dropping it stops the reading and releases its connection.
 pub struct SessionCatalogSubscription(shaman_client::SessionCatalogSubscription);
 
 impl SessionCatalogSubscription {
@@ -454,11 +454,11 @@ enum Upkeep {
     },
 }
 
-/// Commands addressed to the one Server a Client's Outlook names. Remote
+/// Commands addressed to the one Server an Origin names. Remote
 /// requests are encoded beneath the local Server's explicit proxy route; the
 /// caller never needs to construct or understand that route.
 #[derive(Clone)]
-pub struct OutlookClient {
+pub struct OriginClient {
     commands: SessionCommands,
 }
 
@@ -622,9 +622,9 @@ impl ManagedClient {
         self.config_dir.as_deref()
     }
 
-    pub fn outlook(&self, outlook: Origin) -> OutlookClient {
-        OutlookClient {
-            commands: self.session_commands_for(outlook),
+    pub fn for_origin(&self, origin: Origin) -> OriginClient {
+        OriginClient {
+            commands: self.session_commands_for(origin),
         }
     }
 
@@ -734,8 +734,8 @@ impl ManagedClient {
         self.administration().mutate_setting(mutation).await
     }
 
-    /// Marks the Client's own Server onboarded, whichever way the Outlook is
-    /// turned. Every attached Client — this one included — hears
+    /// Marks the Client's own Server onboarded, wherever the Landing stands.
+    /// Every attached Client — this one included — hears
     /// [`ManagedEvent::Onboarded`] the first time it is.
     pub async fn mark_onboarded(&self) -> Result<()> {
         self.administration().mark_onboarded().await
@@ -922,8 +922,8 @@ impl ManagedClient {
         self.administration().rename_remote(name, new_name).await
     }
 
-    /// The Relays the Client's own Server holds entries for, whichever way
-    /// the Outlook is turned, as they stand at the listing's revision.
+    /// The Relays the Client's own Server holds entries for, wherever the
+    /// Landing stands, as they stand at the listing's revision.
     pub async fn list_relays(&self) -> Result<RelayListing> {
         self.administration().list_relays().await
     }
@@ -1025,12 +1025,12 @@ impl ManagedClient {
             .await
     }
 
-    /// Every Provider the Client's own Server hosts, whichever way the
-    /// Outlook is turned: those found on its machine and never turned on
-    /// included, as it finds them now. This and each method setting the
-    /// Providers up beside it refuse with a [`ProviderRefusal`], whose kind
-    /// tells a malformed request from one naming nothing, one in conflict,
-    /// and one the ACP Registry failed.
+    /// Every Provider the Client's own Server hosts, wherever the Landing
+    /// stands: those found on its machine and never turned on included, as it
+    /// finds them now. This and each method setting the Providers up beside it
+    /// refuse with a [`ProviderRefusal`], whose kind tells a malformed request
+    /// from one naming nothing, one in conflict, and one the ACP Registry
+    /// failed.
     pub async fn provider_inventory(&self) -> Result<crate::protocol::ProviderInventory> {
         self.administration().provider_inventory().await
     }
@@ -1320,8 +1320,8 @@ impl ManagedClient {
     /// Sets a Workspace's Icon to a user's own choice from the Icon Catalog by
     /// name, refused where the Catalog does not carry it or where this Client's
     /// own local server does not know the Workspace. A Remote Workspace's own
-    /// choice reaches it through [`Self::outlook`] instead, the way every
-    /// other Remote-addressed command does.
+    /// choice reaches it through [`Self::origin`] instead, the way every other
+    /// Remote-addressed command does.
     pub async fn set_workspace_icon(&self, workspace_id: &WorkspaceId, icon: &str) -> Result<()> {
         self.session_commands()
             .set_workspace_icon(workspace_id, icon)
@@ -1331,10 +1331,10 @@ impl ManagedClient {
     /// Sets a Workspace's Description to the user's own text, or clears it
     /// where the text is blank, refused where this Client's own local server
     /// cannot tell the Workspace is its own or the text runs longer than a
-    /// Description may. `path`, where the Workspace is presented, is what
-    /// lets the server take as its own a Workspace no Session has been begun
-    /// in yet. A Remote Workspace's own reaches it through [`Self::outlook`]
-    /// instead, the way its chosen Icon does.
+    /// Description may. `path`, where the Workspace is presented, is what lets
+    /// the server take as its own a Workspace no Session has been begun in yet.
+    /// A Remote Workspace's own reaches it through [`Self::origin`] instead,
+    /// the way its chosen Icon does.
     pub async fn set_workspace_description(
         &self,
         workspace_id: &WorkspaceId,
@@ -1403,15 +1403,15 @@ impl ManagedClient {
         self.session_commands_for(Origin::Local)
     }
 
-    /// The commands a Peer may ask, sent to the Server `outlook` names over
-    /// a loopback transport through this Client's own Server: the same
-    /// commands and readers a thin Client runs over a Pairing transport.
-    pub fn session_commands_for(&self, outlook: Origin) -> SessionCommands {
+    /// The commands a Peer may ask, sent to the Server `origin` names over a
+    /// loopback transport through this Client's own Server: the same commands
+    /// and readers a thin Client runs over a Pairing transport.
+    pub fn session_commands_for(&self, origin: Origin) -> SessionCommands {
         SessionCommands::new(
             std::sync::Arc::new(loopback::LoopbackTransport::new(
                 self.http.clone(),
                 self.descriptor.clone(),
-                outlook,
+                origin,
             )),
             SessionCommandTimings {
                 initial_recovery_backoff: self.initial_recovery_backoff,
@@ -1434,13 +1434,13 @@ impl ManagedClient {
     }
 }
 
-impl OutlookClient {
+impl OriginClient {
     pub fn subscribe_catalog(&self) -> SessionCatalogSubscription {
         SessionCatalogSubscription(self.commands.subscribe_catalog())
     }
 
-    /// Subscribes to the tree `session_id` belongs to, headed by its
-    /// top-level Session, on the Server this Outlook names.
+    /// Subscribes to the tree `session_id` belongs to, headed by its top-level
+    /// Session, on the Server this Origin names.
     pub fn subscribe_subagent_tree(&self, session_id: SessionId) -> SubagentTreeSubscription {
         self.commands.subscribe_subagent_tree(session_id)
     }
@@ -1475,7 +1475,7 @@ impl OutlookClient {
         self.commands.resolve_workspace(request).await
     }
 
-    /// One directory of the Server this Outlook names, read there for the
+    /// One directory of the Server this Origin names, read there for the
     /// Directory Browser: its root, the root's parent, and its child
     /// directories.
     pub async fn list_directory(
@@ -1485,7 +1485,7 @@ impl OutlookClient {
         self.commands.list_directory(request).await
     }
 
-    /// The Usage Metrics of every Session living on the Server this Outlook
+    /// The Usage Metrics of every Session living on the Server this Origin
     /// names, in the buckets `query` cuts. A refused query carries its typed
     /// [`crate::protocol::SessionError`].
     pub async fn usage_metrics(
@@ -1495,8 +1495,8 @@ impl OutlookClient {
         self.commands.usage_metrics(query).await
     }
 
-    /// The Insights of every Session living on the Server this Outlook
-    /// names, over `query`'s interval. A refused query carries its typed
+    /// The Insights of every Session living on the Server this Origin names,
+    /// over `query`'s interval. A refused query carries its typed
     /// [`crate::protocol::SessionError`].
     pub async fn insights(
         &self,
@@ -1505,7 +1505,7 @@ impl OutlookClient {
         self.commands.insights(query).await
     }
 
-    /// The Sidekick Workspace of the Server this Client's own Outlook names,
+    /// The Sidekick Workspace of the Server this Origin names,
     /// made there first if it is not there yet.
     pub async fn sidekick_workspace(&self) -> Result<crate::protocol::ResolvedWorkspace> {
         self.commands.sidekick_workspace().await
@@ -1616,8 +1616,8 @@ impl OutlookClient {
         self.commands.context_breakdown(session_id).await
     }
 
-    /// The diffs the Session's File Change `activity_id` keeps, on the
-    /// Server this Outlook names: none from a Server from before it kept any
+    /// The diffs the Session's File Change `activity_id` keeps, on the Server
+    /// this Origin names: none from a Server from before it kept any
     /// (ADR-0085).
     pub async fn file_change_diffs(
         &self,
@@ -1752,14 +1752,14 @@ impl OutlookClient {
     }
 
     /// Sets a Workspace's Icon to a user's own choice from the Icon Catalog by
-    /// name, refused where the Catalog does not carry it or where this
-    /// Outlook's own server does not know the Workspace.
+    /// name, refused where the Catalog does not carry it or where this Origin's
+    /// own server does not know the Workspace.
     pub async fn set_workspace_icon(&self, workspace_id: &WorkspaceId, icon: &str) -> Result<()> {
         self.commands.set_workspace_icon(workspace_id, icon).await
     }
 
     /// Sets a Workspace's Description to the user's own text, or clears it
-    /// where the text is blank, on this Outlook's own server.
+    /// where the text is blank, on this Origin's own server.
     pub async fn set_workspace_description(
         &self,
         workspace_id: &WorkspaceId,
@@ -1783,7 +1783,7 @@ impl OutlookClient {
         self.commands.list_sessions(workspace).await
     }
 
-    /// Every Workspace the Server this Outlook names knows, as its Workspace
+    /// Every Workspace the Server this Origin names knows, as its Workspace
     /// Registry lists them, spelled in that Server's own paths.
     pub async fn list_workspaces(&self) -> Result<WorkspaceListing> {
         self.commands.list_workspaces().await

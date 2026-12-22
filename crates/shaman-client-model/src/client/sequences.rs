@@ -76,7 +76,7 @@ impl ClientModel {
     /// Moves the Landing to `origin`, as the reader chose, and shows it
     /// there: the Session open is left, as leaving one for the Landing leaves
     /// it.
-    pub(crate) fn turn_outlook(&mut self, origin: Origin) -> Applied {
+    pub(crate) fn move_landing(&mut self, origin: Origin) -> Applied {
         let (_, released) = self.leave_session();
         self.block_session_events();
         let left_behind = self.stand_landing_on(origin);
@@ -99,7 +99,7 @@ impl ClientModel {
     /// and the Attachments its draft binds, stored there, are left behind as
     /// plain labels.
     pub(crate) fn stand_landing_on(&mut self, origin: Origin) -> LeftBehind {
-        self.selections.remember_landing_for(&self.outlook);
+        self.selections.remember_landing_for(&self.landing_origin);
         self.submissions.forget_beginning();
         self.landing.unsaid = None;
         self.landing.take_new_worktree();
@@ -121,7 +121,7 @@ impl ClientModel {
             (Workspace::directory(PathBuf::from(".")), directory),
         );
         self.turn_to(origin);
-        self.selections.resume_landing_for(&self.outlook);
+        self.selections.resume_landing_for(&self.landing_origin);
         left_behind
     }
 
@@ -138,7 +138,7 @@ impl ClientModel {
     /// on another.
     pub(crate) fn recover_draft_to_landing(&mut self, reference: &SessionReference) -> LeftBehind {
         let key = DraftKey::Session(reference.clone());
-        let left_behind = if reference.origin != self.outlook && self.drafts.holds(&key) {
+        let left_behind = if reference.origin != self.landing_origin && self.drafts.holds(&key) {
             self.drafts.draft_mut(key).leave_attachments_behind()
         } else {
             LeftBehind::default()

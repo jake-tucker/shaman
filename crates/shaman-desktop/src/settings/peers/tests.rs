@@ -1850,9 +1850,9 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
         .handle_event(ApplicationEvent::RemotesListed(vec![remote.clone()]))
         .unwrap();
     terminal.handle_event(command(Id::ConnectNext)).unwrap();
-    terminal.handle_event(command(Id::OutlookSelect)).unwrap();
+    terminal.handle_event(command(Id::LandingMove)).unwrap();
     let origin = Origin::Remote("studio".into());
-    assert_eq!(terminal.client_model().outlook(), &origin);
+    assert_eq!(terminal.client_model().landing_origin(), &origin);
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
     rt.update(|w, _| fixtures::turned(w, origin.clone()));
     for label in ["landing", "background", "open"] {
@@ -1907,7 +1907,7 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
         (rt.state.model.as_ref(), "desktop"),
         (terminal.client_model(), "terminal"),
     ] {
-        assert_eq!(model.outlook(), &origin);
+        assert_eq!(model.landing_origin(), &origin);
         assert_eq!(
             model.drafts().get(&model.draft_in_view()).unwrap().text(),
             format!("{writer} open")
@@ -1944,7 +1944,7 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
         (rt.state.model.as_ref(), "desktop"),
         (terminal.client_model(), "terminal"),
     ] {
-        assert_eq!(model.outlook(), &Origin::Local);
+        assert_eq!(model.landing_origin(), &Origin::Local);
         assert_eq!(model.peers().len(), 1);
         let mut draft = model.drafts().get(&DraftKey::Landing).unwrap().clone();
         assert_eq!(draft.text(), format!("{writer} open"));
@@ -2249,7 +2249,7 @@ fn offer_review_validates_names_and_binds_sharing_to_a_local_answer() {
     settled(&mut rt);
     assert!(asked(&mut replies).iter().any(|a| matches!(a, Ask::Own(OwnRequest::AnswerOffer(_,shaman_protocol::AnswerOfferRequest::Accept { name, network_sharing: Some(false) })) if name == "studio")));
     assert_eq!(
-        rt.state.model.outlook(),
+        rt.state.model.landing_origin(),
         &shaman_protocol::Origin::Remote("taken".into())
     );
     let tree = rt.accessibility_json();
@@ -2337,7 +2337,7 @@ fn dismissing_the_notice_keeps_an_offer_in_look_into_and_manage() {
     settled(&mut rt);
     press(&mut rt, "sidebar-scope");
     settled(&mut rt);
-    let key = format!("outlook-offer-{id}");
+    let key = format!("machine-offer-{id}");
     let item = element(&rt, &key);
     assert_eq!(item.role, "menuitem");
     assert_eq!(

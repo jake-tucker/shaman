@@ -75,9 +75,9 @@ fn selection_updated(session: &SessionReference) -> Arrival {
     })
 }
 
-fn preparation_failed(outlook: Origin) -> Arrival {
+fn preparation_failed(origin: Origin) -> Arrival {
     Arrival::Submission(SubmissionResult::CheckoutPreparationFailed {
-        outlook,
+        origin,
         attempt: PreparationAttempt::from_count(1),
         prompt_id: PromptId::new(),
         failure: shaman_client_model::submission::PreparationFailure::other(
@@ -96,7 +96,7 @@ async fn an_answer_for_a_session_left_is_dropped() {
         SessionReference::new(Origin::Local, SessionId::new()),
     );
     let mut runtime = whereabouts_as(Whereabouts {
-        outlook: Origin::Local,
+        landing_origin: Origin::Local,
         session: Some(open.clone()),
         held_posture: None,
     });
@@ -108,13 +108,12 @@ async fn an_answer_for_a_session_left_is_dropped() {
     ));
 }
 
-/// A Server the Outlook has turned away from answers nothing the Client
-/// still awaits: its answer is dropped, and the Server turned toward is
-/// heard.
+/// A Server the Landing has moved away from answers nothing the Client still
+/// awaits: its answer is dropped, and the Server it stands on now is heard.
 #[tokio::test]
 async fn an_answer_from_a_server_turned_away_from_is_dropped() {
     let mut runtime = whereabouts_as(Whereabouts {
-        outlook: studio(),
+        landing_origin: studio(),
         session: None,
         held_posture: None,
     });
@@ -132,7 +131,7 @@ async fn an_answer_from_a_server_turned_away_from_is_dropped() {
 async fn skills_are_heard_from_the_server_of_what_is_in_view() {
     let listing_failed = |origin: Origin| {
         Arrival::Skills(crate::spawn::SkillCatalogResult::Failed {
-            outlook: origin,
+            origin,
             request: shaman_protocol::SkillCatalogRequest {
                 execution_directory: shaman_protocol::ExecutionDirectory {
                     path: std::env::temp_dir(),
@@ -144,7 +143,7 @@ async fn skills_are_heard_from_the_server_of_what_is_in_view() {
     };
     for (landing, open) in [(Origin::Local, studio()), (studio(), Origin::Local)] {
         let mut runtime = whereabouts_as(Whereabouts {
-            outlook: landing.clone(),
+            landing_origin: landing.clone(),
             session: Some(SessionReference::new(open.clone(), SessionId::new())),
             held_posture: None,
         });
@@ -175,7 +174,7 @@ async fn an_attach_is_settled_by_its_own_reply_and_by_no_act() {
         .expect("the attach awaited is handed over");
     let ticket = runtime.hand_out(event).ticket;
     let open = Whereabouts {
-        outlook: Origin::Local,
+        landing_origin: Origin::Local,
         session: Some(session),
         held_posture: None,
     };
@@ -318,7 +317,7 @@ async fn a_refused_attach_is_judged_again_as_it_goes_out_again() {
     let operation = attach_awaited(&mut runtime, &session);
     let (mut replier, mut replies) = crate::replies::<Nothing>();
     let open = Whereabouts {
-        outlook: Origin::Local,
+        landing_origin: Origin::Local,
         session: Some(session.clone()),
         held_posture: None,
     };
@@ -369,7 +368,7 @@ async fn a_session_stream_hitting_remote_removed_ends_cleanly_without_failing_th
         managed,
         Nothing,
         Whereabouts {
-            outlook: Origin::Local,
+            landing_origin: Origin::Local,
             session: Some(session.clone()),
             held_posture: None,
         },
@@ -413,7 +412,7 @@ async fn revoked_or_incompatible_session_stream_ends_subscription_and_hands_out_
         managed,
         Nothing,
         Whereabouts {
-            outlook: Origin::Local,
+            landing_origin: Origin::Local,
             session: Some(session),
             held_posture: None,
         },
@@ -481,7 +480,7 @@ async fn a_lost_attachment_discards_both_queued_and_late_access_answers() {
 #[tokio::test]
 async fn pairing_rejects_a_late_result_from_a_previous_server_run() {
     let mut runtime = whereabouts_as(Whereabouts {
-        outlook: Origin::Local,
+        landing_origin: Origin::Local,
         session: None,
         held_posture: None,
     });

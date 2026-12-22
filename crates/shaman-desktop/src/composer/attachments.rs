@@ -228,8 +228,8 @@ impl ComposerAttachments {
         }
     }
 
-    /// Abandons every in-flight upload belonging to `draft` (for example
-    /// `DraftKey::Landing` when the Outlook turns to another Server).
+    /// Abandons every in-flight upload belonging to `draft` (for example `DraftKey::Landing` when the Landing moves to
+    /// another Server).
     pub(crate) fn abandon_draft(&mut self, draft: &DraftKey) -> Vec<(PasteId, PendingUpload)> {
         let doomed: Vec<PasteId> = self
             .uploads
@@ -457,7 +457,7 @@ impl Window {
             .open()
             .route()
             .map(|route| route.origin.clone())
-            .unwrap_or_else(|| self.model.outlook().clone())
+            .unwrap_or_else(|| self.model.landing_origin().clone())
     }
 
     /// Whether the main view currently mounts a composer that can accept file
@@ -910,9 +910,8 @@ impl Window {
         }
     }
 
-    /// Abandons every in-flight upload belonging to `draft` (for example
-    /// `DraftKey::Landing` when the Outlook turns to another Server), leaving
-    /// in-flight uploads on open Sessions untouched.
+    /// Abandons every in-flight upload belonging to `draft` (for example `DraftKey::Landing` when the Landing moves to
+    /// another Server), leaving in-flight uploads on open Sessions untouched.
     pub(crate) fn abandon_uploads_for_draft(&mut self, draft: &DraftKey) {
         let abandoned = self.composer_attachments.abandon_draft(draft);
         self.strip_abandoned_uploads(abandoned);
@@ -1037,7 +1036,7 @@ impl Window {
         let Some(generation) = self.model.drafts().generation(&key) else {
             return;
         };
-        let origin = key.origin(self.model.outlook()).clone();
+        let origin = key.origin(self.model.landing_origin()).clone();
         let ids: Vec<AttachmentId> = recalled
             .iter()
             .map(|bound| bound.attachment_id().clone())

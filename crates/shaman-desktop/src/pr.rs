@@ -508,8 +508,8 @@ impl Window {
                     workspace,
                     request,
                 } = *land;
-                if origin != *self.model.outlook() {
-                    self.turn_outlook(origin);
+                if origin != *self.model.landing_origin() {
+                    self.move_landing(origin);
                 }
                 self.land_in_chosen_workspace(workspace, request);
                 self.focus_main_foot(tx);

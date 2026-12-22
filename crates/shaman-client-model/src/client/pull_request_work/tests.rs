@@ -536,7 +536,7 @@ fn a_pull_request_checked_out_is_attached_and_says_where_to_land() {
     assert_eq!(land.request.path, root().join("pr-142"));
     assert_eq!(land.workspace, session().session.workspace);
     // Turning there and opening the Landing leave it attached.
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     crate::fixtures::open_landing(&mut model);
     assert_eq!(
         model.landing().pull_request().map(|it| it.number),

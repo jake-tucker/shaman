@@ -40,9 +40,9 @@ pub(crate) enum AttachOutcome {
 ///
 /// There is only ever one: navigating supersedes rather than queues, because
 /// the reader's newest choice is the only one that can still be right. The
-/// attach already in flight is let go of the moment a newer one starts,
-/// and a pending attach is let go of outright when the client leaves for
-/// the Landing, another Workspace, or another Outlook, or when it shuts down.
+/// attach already in flight is let go of the moment a newer one starts, and a
+/// pending attach is let go of outright when the client leaves for the Landing,
+/// another Workspace, or another Origin, or when it shuts down.
 #[derive(Default)]
 pub(crate) struct SessionAttach {
     /// How many attaches this client has started, which is where the next

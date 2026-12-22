@@ -1252,7 +1252,7 @@ fn undo_after_failed_upload_never_resurrects_zombie_uploading_pill() {
 }
 
 #[test]
-fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploads() {
+fn landing_moves_and_revoked_remote_reconcile_landing_and_preserve_session_uploads() {
     let platform = Platform::Mac;
     let local_snap = idle_session("Local session");
     let studio = Origin::Remote("studio".to_owned());
@@ -1289,8 +1289,8 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
     settle(&mut rt);
     asked(&mut replies);
 
-    // 1. Start an upload on a Local Session, then turn Outlook to `studio`.
-    // Turning Outlook abandons only `DraftKey::Landing` uploads and preserves Session uploads!
+    // 1. Start an upload on a Local Session, then move the Landing to `studio`. Moving the Landing abandons only
+    //    `DraftKey::Landing` uploads and preserves Session uploads!
     press(&mut rt, &crate::sessions::key_of(&reference(&local_snap)));
     hand(
         &mut rt,
@@ -1311,7 +1311,7 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
     let (session_paste, _, _) = upload_asks(&mut replies).pop().unwrap();
     assert_eq!(rt.state.composer.text, "[Image 1 · uploading…] ");
 
-    rt.update(|w, _| w.turn_outlook(studio.clone()));
+    rt.update(|w, _| w.move_landing(studio.clone()));
     settle(&mut rt);
     asked(&mut replies);
 
@@ -1329,7 +1329,7 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
     assert_eq!(
         rt.state.model.drafts().text(&local_draft_key),
         "[Image 1] ",
-        "Session upload survived Outlook turn"
+        "the session upload survives the landing moving"
     );
     assert_eq!(
         rt.state.model.drafts().bound_attachments(&local_draft_key),
@@ -1364,7 +1364,7 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
         ])),
     );
     settle(&mut rt);
-    assert_eq!(*rt.state.model.outlook(), Origin::Local);
+    assert_eq!(*rt.state.model.landing_origin(), Origin::Local);
     assert!(
         find(&rt, TRAY_KEY).is_none(),
         "revoked Remote's Landing Attachment tray tile must clear on Local's Landing"
@@ -1423,7 +1423,7 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
         },
     );
     settle(&mut rt);
-    assert_eq!(*rt.state.model.outlook(), Origin::Local);
+    assert_eq!(*rt.state.model.landing_origin(), Origin::Local);
 
     let late_desc = descriptor_for(&png_landing, "image/png", 10, 10);
     hand(

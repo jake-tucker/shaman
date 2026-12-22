@@ -627,7 +627,7 @@ fn a_remote_workspace_s_description_is_saved_to_that_remote() {
         )))
         .expect("open the workspace picker")
     else {
-        panic!("opening the workspace picker asks its outlook for its workspaces");
+        panic!("opening the workspace picker asks its landing for its workspaces");
     };
     let studio_work = workspace(&["studio", "mural"]);
     application
@@ -707,9 +707,9 @@ fn a_local_description_never_reaches_a_remote_workspace_of_the_same_identity() {
             )))
             .expect("open the workspace picker")
         else {
-            panic!("opening the workspace picker asks its outlook for its workspaces");
+            panic!("opening the workspace picker asks its landing for its workspaces");
         };
-        assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+        assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
         application
             .handle_event(ApplicationEvent::WorkspacesListed {
                 request,
@@ -719,7 +719,7 @@ fn a_local_description_never_reaches_a_remote_workspace_of_the_same_identity() {
             })
             .expect("hydrate the workspace picker");
     };
-    // Choosing the studio's row makes it the Workspace the Outlook is in, so
+    // Choosing the studio's row makes it the Workspace the Landing is in, so
     // the shared identity is both a listed row and the current Workspace.
     open_on_studio(&mut application);
     let buffer = rendered_application_buffer(&application, WIDE, TALL);
@@ -728,16 +728,14 @@ fn a_local_description_never_reaches_a_remote_workspace_of_the_same_identity() {
         press_key(&mut application, KeyCode::Down);
     }
     let ApplicationTransition::DetachSessionAndResolveWorkspace {
-        outlook,
-        request_id,
-        ..
+        origin, request_id, ..
     } = press_key(&mut application, KeyCode::Enter)
     else {
         panic!("choosing a workspace asks its server to resolve it");
     };
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface: shaman::tui::WorkspaceResolutionSurface::WorkspacePicker,
             request_id,
             result: Ok(shaman::protocol::ResolvedWorkspace::directory(
@@ -772,7 +770,7 @@ fn a_local_description_never_reaches_a_remote_workspace_of_the_same_identity() {
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::WorkspaceDescriptionChanged(WorkspaceDescriptionChanged {
                 workspace_id: WorkspaceId::directory(&shared),
                 description: Some(WorkspaceDescription {

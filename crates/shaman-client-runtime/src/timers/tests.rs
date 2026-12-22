@@ -26,7 +26,7 @@ async fn a_grace_is_armed_per_loss_and_given_up_when_the_origin_answers() {
         grace,
     );
     assert_eq!(
-        armed.iter().map(|(outlook, _)| outlook).collect::<Vec<_>>(),
+        armed.iter().map(|(origin, _)| origin).collect::<Vec<_>>(),
         vec![&studio, &laptop]
     );
 

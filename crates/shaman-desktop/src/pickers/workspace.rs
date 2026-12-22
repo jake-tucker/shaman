@@ -39,7 +39,7 @@ pub(crate) const CHOOSE_ICON: &str = "Choose icon";
 /// Draws the Workspace Picker (or its Description editor while open) into `layer`.
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.workspace_picker();
-    let outlook = picker.origin().remote_name();
+    let machine = picker.origin().remote_name();
     let unreachable = window.model.connection().is_unreachable(picker.origin());
     let no_browsing = window.model.why_browsing_not_allowed(picker.origin());
     let banner =
@@ -151,7 +151,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 prefix: "workspace-picker",
                 platform: window.platform,
                 title: &title,
-                outlook,
+                machine,
                 banner,
                 max_width: DIALOG_WIDTH,
                 max_height: DIALOG_MAX_HEIGHT,
@@ -484,7 +484,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             prefix: "workspace-picker",
             platform: window.platform,
             title,
-            outlook,
+            machine,
             banner,
             max_width: DIALOG_WIDTH,
             max_height: DIALOG_MAX_HEIGHT,
@@ -704,7 +704,7 @@ impl Window {
                     let request = self
                         .model
                         .landing()
-                        .workspace_request(self.model.outlook(), &workspace);
+                        .workspace_request(self.model.landing_origin(), &workspace);
                     self.land_in_chosen_workspace(workspace, request);
                 }
                 DestinationPurpose::Move { session } => {

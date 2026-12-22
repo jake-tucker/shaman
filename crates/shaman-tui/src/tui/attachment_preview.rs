@@ -320,7 +320,7 @@ pub use shaman_client_model::attachments::ThumbnailRequest;
 
 /// Whose Attachments the cache holds thumbnails of: one Session, known by its
 /// identity and Origin together, since a Session id on another Origin is
-/// another Session, or the Landing of one Outlook.
+/// another Session, or the Landing of one Origin.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PreviewScope {
     Landing(Origin),

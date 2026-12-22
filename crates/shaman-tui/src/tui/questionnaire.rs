@@ -181,21 +181,21 @@ impl QuestionnairePanels {
 
     /// Drops questionnaire drafts and catalog tracking held for a removed
     /// Remote.
-    pub(super) fn forget_origin(&mut self, outlook: &crate::protocol::Origin) {
+    pub(super) fn forget_origin(&mut self, origin: &crate::protocol::Origin) {
         self.drafts
-            .retain(|(session, _), _| session.origin != *outlook);
+            .retain(|(session, _), _| session.origin != *origin);
         self.availability
-            .retain(|session, _| session.origin != *outlook);
-        self.descendants.retain(|owner, _| owner.origin != *outlook);
+            .retain(|session, _| session.origin != *origin);
+        self.descendants.retain(|owner, _| owner.origin != *origin);
         for children in self.descendants.values_mut() {
-            children.retain(|child| child.origin != *outlook);
+            children.retain(|child| child.origin != *origin);
         }
         self.unlisted_sessions
-            .retain(|session| session.origin != *outlook);
+            .retain(|session| session.origin != *origin);
         if self
             .visible
             .as_ref()
-            .is_some_and(|(session, _)| session.origin == *outlook)
+            .is_some_and(|(session, _)| session.origin == *origin)
         {
             self.visible = None;
         }

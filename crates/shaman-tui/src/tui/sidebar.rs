@@ -204,7 +204,7 @@ pub(super) struct SidebarRow<'a> {
 /// what it waits on.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SidebarUnreachable<'a> {
-    pub(super) outlook: &'a Origin,
+    pub(super) origin: &'a Origin,
     pub(super) name: &'a str,
     pub(super) focused: bool,
     pub(super) login_needed: bool,
@@ -214,7 +214,7 @@ pub(super) struct SidebarUnreachable<'a> {
 /// row in their place: it answers, so there is nothing to try again.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SidebarWithheld<'a> {
-    pub(super) outlook: &'a Origin,
+    pub(super) origin: &'a Origin,
     pub(super) name: &'a str,
     pub(super) focused: bool,
 }
@@ -427,8 +427,8 @@ impl SidebarEntry<'_> {
             Self::Row(row) => Some(SidebarTarget::Session(row.reference.clone())),
             Self::ShowMore(_) => Some(SidebarTarget::ShowMore),
             Self::Scope(scope) => Some(SidebarTarget::Scope(scope.scope.clone())),
-            Self::Unreachable(remote) => Some(SidebarTarget::Unreachable(remote.outlook.clone())),
-            Self::Withheld(remote) => Some(SidebarTarget::Withheld(remote.outlook.clone())),
+            Self::Unreachable(remote) => Some(SidebarTarget::Unreachable(remote.origin.clone())),
+            Self::Withheld(remote) => Some(SidebarTarget::Withheld(remote.origin.clone())),
             Self::Heading { .. } => Some(SidebarTarget::Heading),
             Self::Spacer => None,
         }
@@ -708,7 +708,7 @@ impl SidebarMenu {
 
     fn unreachable_origin(&self) -> Option<&Origin> {
         match &self.subject {
-            SidebarMenuSubject::Unreachable(outlook) => Some(outlook),
+            SidebarMenuSubject::Unreachable(origin) => Some(origin),
             SidebarMenuSubject::Session { .. } | SidebarMenuSubject::Workspace { .. } => None,
         }
     }
@@ -1092,10 +1092,10 @@ impl Sidebar {
                     unreadable,
                 }
             }
-            Some(SidebarTarget::Unreachable(outlook)) => {
-                self.focus_on(SidebarTarget::Unreachable(outlook.clone()));
+            Some(SidebarTarget::Unreachable(origin)) => {
+                self.focus_on(SidebarTarget::Unreachable(origin.clone()));
                 self.release_borrowed_focus();
-                SidebarMenuSubject::Unreachable(outlook)
+                SidebarMenuSubject::Unreachable(origin)
             }
             // A Workspace entry's only item is choosing its Icon, so a menu
             // with Icons hidden would have nothing at all to offer — the same
@@ -1236,7 +1236,7 @@ impl Sidebar {
         self.menu = None;
         SidebarPress::Invoke(match subject {
             SidebarMenuSubject::Session { reference, .. } => item.command().on_session(reference),
-            SidebarMenuSubject::Unreachable(outlook) => item.command().on_origin(outlook),
+            SidebarMenuSubject::Unreachable(origin) => item.command().on_origin(origin),
             SidebarMenuSubject::Workspace {
                 origin,
                 workspace_id,
@@ -1254,8 +1254,8 @@ impl Sidebar {
     fn focus_on(&mut self, target: SidebarTarget) {
         self.focus = Some(match target {
             SidebarTarget::Session(reference) => SidebarFocus::Session(reference),
-            SidebarTarget::Unreachable(outlook) => SidebarFocus::Unreachable(outlook),
-            SidebarTarget::Withheld(outlook) => SidebarFocus::Withheld(outlook),
+            SidebarTarget::Unreachable(origin) => SidebarFocus::Unreachable(origin),
+            SidebarTarget::Withheld(origin) => SidebarFocus::Withheld(origin),
             SidebarTarget::Heading => SidebarFocus::Heading,
             SidebarTarget::ShowMore => SidebarFocus::ShowMore,
             SidebarTarget::Selector => SidebarFocus::Selector,
@@ -1331,16 +1331,16 @@ impl Sidebar {
         }
     }
 
-    /// Takes what an event of `outlook`'s Session catalog says of the rows
-    /// the Sidebar lists there. Every change it reports leaves the Sidebar
-    /// asking the server for that Origin's listing again, for everything the
-    /// change does not say; what it does say is taken in place, so the frame
-    /// is right before the answer lands, and the reader is kept on a row that
-    /// is still drawn.
+    /// Takes what an event of `origin`'s Session catalog says of the rows the
+    /// Sidebar lists there. Every change it reports leaves the Sidebar asking
+    /// the server for that Origin's listing again, for everything the change
+    /// does not say; what it does say is taken in place, so the frame is right
+    /// before the answer lands, and the reader is kept on a row that is still
+    /// drawn.
     pub(super) fn take_catalog_event(
         &mut self,
         listed: &mut SidebarListing,
-        outlook: &Origin,
+        origin: &Origin,
         event: &ManagedEvent,
     ) {
         if !event.moves_the_session_catalog() {
@@ -1349,7 +1349,7 @@ impl Sidebar {
         // Where the reader stands is read first, as a retitle or a drop may
         // move them; it is nothing to read while the Sidebar has no row focus.
         let before = self.focus_order_before_change(listed);
-        match listed.take_catalog_event(outlook, event) {
+        match listed.take_catalog_event(origin, event) {
             // A Title is what a query is read against, so another client's
             // retitle can carry the row the keys are on out of the results
             // under them.
@@ -1410,59 +1410,59 @@ impl Sidebar {
 
     /// Which recovering Remotes' offer to try again leads to a login at a
     /// Relay, so their rows say so.
-    pub(super) fn set_logins_needed(&mut self, outlooks: HashSet<Origin>) {
-        self.logins_needed = outlooks;
+    pub(super) fn set_logins_needed(&mut self, origins: HashSet<Origin>) {
+        self.logins_needed = origins;
     }
 
     /// A Remote answering again is no longer drawn as unreachable, but what
     /// it last said stands as no more than that until it is read afresh,
     /// which is asked for here.
-    pub(super) fn mark_origin_answering(&mut self, listed: &mut SidebarListing, outlook: &Origin) {
+    pub(super) fn mark_origin_answering(&mut self, listed: &mut SidebarListing, origin: &Origin) {
         let before = self.focus_order_before_change(listed);
-        listed.mark_origin_answering(outlook);
-        self.mark_unreachable_cleared(listed, outlook, &before);
+        listed.mark_origin_answering(origin);
+        self.mark_unreachable_cleared(listed, origin, &before);
     }
 
     /// A fresh catalog snapshot makes a Remote's cached rows current again.
     pub(super) fn mark_origin_catalog_current(
         &mut self,
         listed: &mut SidebarListing,
-        outlook: &Origin,
+        origin: &Origin,
     ) {
         // The rows are current before where the reader stands is read, and the
         // Remote answers again after, as the column has always taken them.
-        listed.mark_origin_catalog_current(outlook);
+        listed.mark_origin_catalog_current(origin);
         let before = self.focus_order_before_change(listed);
-        listed.mark_origin_answering(outlook);
-        self.mark_unreachable_cleared(listed, outlook, &before);
+        listed.mark_origin_answering(origin);
+        self.mark_unreachable_cleared(listed, origin, &before);
     }
 
     /// Clears recovery state for a Remote the local Server no longer holds,
     /// without asking for a refresh that cannot succeed.
-    pub(super) fn end_origin_recovery(&mut self, listed: &mut SidebarListing, outlook: &Origin) {
+    pub(super) fn end_origin_recovery(&mut self, listed: &mut SidebarListing, origin: &Origin) {
         let before = self.focus_order_before_change(listed);
-        listed.end_origin_recovery(outlook);
-        self.mark_unreachable_cleared(listed, outlook, &before);
+        listed.end_origin_recovery(origin);
+        self.mark_unreachable_cleared(listed, origin, &before);
     }
 
     /// Draws a Remote that answers again as answering.
     fn mark_unreachable_cleared(
         &mut self,
         listed: &SidebarListing,
-        outlook: &Origin,
+        origin: &Origin,
         before: &[SidebarFocus],
     ) {
-        if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(outlook) {
+        if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(origin) {
             self.menu = None;
         }
         self.keep_focus_drawn(listed, before);
     }
 
     /// Ends one Remote's participation and removes every cached row it owned.
-    pub(super) fn end_origin(&mut self, listed: &mut SidebarListing, outlook: &Origin) {
+    pub(super) fn end_origin(&mut self, listed: &mut SidebarListing, origin: &Origin) {
         let before = self.focus_order_before_change(listed);
-        listed.end_origin(outlook);
-        if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(outlook) {
+        listed.end_origin(origin);
+        if self.menu.as_ref().and_then(SidebarMenu::unreachable_origin) == Some(origin) {
             self.menu = None;
         }
         self.forget_absent(listed, &before);
@@ -1471,19 +1471,19 @@ impl Sidebar {
     /// Drops Sidebar UI references (focus, menu, login hints, in-flight
     /// attach/delete) for a removed Remote without modifying `SidebarListing`
     /// (which the model already purged before re-keying renamed Remotes).
-    pub(super) fn forget_tui_origin(&mut self, outlook: &Origin) {
-        self.logins_needed.remove(outlook);
+    pub(super) fn forget_tui_origin(&mut self, gone: &Origin) {
+        self.logins_needed.remove(gone);
         match &self.focus {
-            Some(SidebarFocus::Session(reference)) if reference.origin == *outlook => {
+            Some(SidebarFocus::Session(reference)) if reference.origin == *gone => {
                 self.focus = None;
             }
             Some(SidebarFocus::Unreachable(origin) | SidebarFocus::Withheld(origin))
-                if origin == outlook =>
+                if origin == gone =>
             {
                 self.focus = None;
             }
             // The reader is choosing among the selector's entries still.
-            Some(SidebarFocus::Scope(scope)) if scope.origin() == Some(outlook) => {
+            Some(SidebarFocus::Scope(scope)) if scope.origin() == Some(gone) => {
                 self.focus = Some(SidebarFocus::Scope(ListingScope::AllWorkspaces));
             }
             _ => {}
@@ -1491,21 +1491,21 @@ impl Sidebar {
         if self
             .attaching
             .as_ref()
-            .is_some_and(|reference| reference.origin == *outlook)
+            .is_some_and(|reference| reference.origin == *gone)
         {
             self.attaching = None;
         }
         if self
             .deleting
             .as_ref()
-            .is_some_and(|reference| reference.origin == *outlook)
+            .is_some_and(|reference| reference.origin == *gone)
         {
             self.deleting = None;
         }
         if self.menu.as_ref().is_some_and(|menu| match &menu.subject {
-            SidebarMenuSubject::Session { reference, .. } => reference.origin == *outlook,
+            SidebarMenuSubject::Session { reference, .. } => reference.origin == *gone,
             SidebarMenuSubject::Unreachable(origin)
-            | SidebarMenuSubject::Workspace { origin, .. } => origin == outlook,
+            | SidebarMenuSubject::Workspace { origin, .. } => origin == gone,
         }) {
             self.menu = None;
         }
@@ -1634,8 +1634,8 @@ impl Sidebar {
         };
         let wanted = match focus {
             SidebarFocus::Session(reference) => reference,
-            SidebarFocus::Unreachable(outlook) => {
-                return SidebarActivation::RetryOrigin(outlook);
+            SidebarFocus::Unreachable(origin) => {
+                return SidebarActivation::RetryOrigin(origin);
             }
             // The row says why there is nothing to open.
             SidebarFocus::Withheld(_) => return SidebarActivation::Answered,
@@ -1917,20 +1917,20 @@ impl Sidebar {
                     expanded: self.shelf.expanded(),
                     focused: self.focus == Some(SidebarFocus::Heading),
                 },
-                BodyEntry::Unreachable(outlook) => SidebarEntry::Unreachable(SidebarUnreachable {
-                    outlook,
-                    name: outlook
+                BodyEntry::Unreachable(origin) => SidebarEntry::Unreachable(SidebarUnreachable {
+                    origin,
+                    name: origin
                         .remote_name()
                         .expect("an unreachable origin is always a remote"),
-                    focused: self.focus == Some(SidebarFocus::Unreachable(outlook.clone())),
-                    login_needed: self.logins_needed.contains(outlook),
+                    focused: self.focus == Some(SidebarFocus::Unreachable(origin.clone())),
+                    login_needed: self.logins_needed.contains(origin),
                 }),
-                BodyEntry::Withheld(outlook) => SidebarEntry::Withheld(SidebarWithheld {
-                    outlook,
-                    name: outlook
+                BodyEntry::Withheld(origin) => SidebarEntry::Withheld(SidebarWithheld {
+                    origin,
+                    name: origin
                         .remote_name()
                         .expect("only a remote withholds its sessions"),
-                    focused: self.focus == Some(SidebarFocus::Withheld(outlook.clone())),
+                    focused: self.focus == Some(SidebarFocus::Withheld(origin.clone())),
                 }),
                 BodyEntry::Scope(scope) => SidebarEntry::Scope(SidebarScopeEntry {
                     label: scope.label(name),
@@ -2027,11 +2027,11 @@ impl Sidebar {
         // Each Remote in scope that has stopped answering stands at the foot of
         // the active list, and so does one that answers and does not let its
         // Sessions be read.
-        let in_place_of_sessions = |outlook| {
-            if listed.is_recovering(outlook) {
-                Some(BodyEntry::Unreachable(outlook))
+        let in_place_of_sessions = |origin| {
+            if listed.is_recovering(origin) {
+                Some(BodyEntry::Unreachable(origin))
             } else {
-                (!listed.access_on(outlook).reads()).then_some(BodyEntry::Withheld(outlook))
+                (!listed.access_on(origin).reads()).then_some(BodyEntry::Withheld(origin))
             }
         };
         body.extend(listed.origins_in_scope().filter_map(in_place_of_sessions));
@@ -2148,8 +2148,8 @@ impl Sidebar {
                     .map(|_| SidebarFocus::Session(row.reference().clone())),
                 BodyEntry::ShowMore(_) => Some(SidebarFocus::ShowMore),
                 BodyEntry::Scope(scope) => Some(SidebarFocus::Scope(scope)),
-                BodyEntry::Unreachable(outlook) => Some(SidebarFocus::Unreachable(outlook.clone())),
-                BodyEntry::Withheld(outlook) => Some(SidebarFocus::Withheld(outlook.clone())),
+                BodyEntry::Unreachable(origin) => Some(SidebarFocus::Unreachable(origin.clone())),
+                BodyEntry::Withheld(origin) => Some(SidebarFocus::Withheld(origin.clone())),
                 BodyEntry::Heading(_) => Some(SidebarFocus::Heading),
                 BodyEntry::Spacer => None,
             });

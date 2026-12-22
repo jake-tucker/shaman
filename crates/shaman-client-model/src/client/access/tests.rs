@@ -68,7 +68,7 @@ fn operating_to(ceiling: PostureCeiling) -> PeerGrant {
 fn toward_studio(grant: PeerGrant) -> ClientModel {
     let mut model = crate::fixtures::model();
     grants(&mut model, grant);
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     model
 }
 
@@ -681,7 +681,7 @@ fn answer(
 ) -> usize {
     let mut of_studio = 0;
     for request in &asked {
-        let held = if request.outlook() == &studio() {
+        let held = if request.origin() == &studio() {
             of_studio += 1;
             sessions.to_vec()
         } else {
@@ -749,7 +749,7 @@ fn a_catalog_refused_withholds_its_sessions_until_it_is_read_again() {
         &mut model,
         ManagedEvent::Remotes(vec![paired("studio", "studio-fp")]),
     );
-    act(&mut model, ReaderAct::TurnOutlook(studio()));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
     assert_eq!(model.access_in_view().tag(), None);
 
     catalog(
@@ -922,7 +922,7 @@ fn a_session_a_remote_refuses_to_begin_offers_no_retry_and_gives_its_prompt_back
 fn this_machines_own_sessions_are_limited_by_nothing() {
     let mut model = crate::fixtures::open_on(&waiting_on_an_approval());
     grants(&mut model, PeerGrant::new([], PostureCeiling::Ask));
-    assert_eq!(model.outlook(), &Origin::Local);
+    assert_eq!(model.landing_origin(), &Origin::Local);
     assert!(!model.interventions_are_read_only());
     assert_eq!(model.pending_intervention_count(), 1);
     assert_eq!(unavailable(&model, SemanticCommandId::SessionNew), None);
@@ -989,7 +989,7 @@ fn what_a_remote_allows_goes_with_it_as_it_is_renamed() {
     };
     own_lifecycle(&mut model, ManagedEvent::Remotes(vec![renamed]));
     let atelier = Origin::Remote("atelier".to_owned());
-    assert_eq!(model.outlook(), &atelier);
+    assert_eq!(model.landing_origin(), &atelier);
     assert_eq!(
         model.access_in_view().why_unreadable().as_deref(),
         Some("Access to atelier is paused. Its owner can resume it there.")
@@ -997,7 +997,7 @@ fn what_a_remote_allows_goes_with_it_as_it_is_renamed() {
     assert!(model.access_on(&studio()).reads(), "nothing goes by it now");
     model.sidebar_mut().ask_for_sessions();
     let asked = model.sidebar_mut().take_listing_requests();
-    assert!(asked.iter().all(|ask| ask.outlook() == &Origin::Local));
+    assert!(asked.iter().all(|ask| ask.origin() == &Origin::Local));
 }
 
 #[test]

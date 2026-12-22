@@ -126,7 +126,7 @@ pub(super) trait InvokeOn {
 
     /// This command invoked against one Origin, which is what an unreachable
     /// Remote row names when the reader retries it.
-    fn on_origin(self, outlook: Origin) -> SemanticInvocation;
+    fn on_origin(self, origin: Origin) -> SemanticInvocation;
 
     /// This command invoked against one of the Client's own Server's Relays,
     /// which is what a Notice of it, or a Remote out of reach for want of a
@@ -187,10 +187,10 @@ impl InvokeOn for SemanticCommandId {
         }
     }
 
-    fn on_origin(self, outlook: Origin) -> SemanticInvocation {
+    fn on_origin(self, origin: Origin) -> SemanticInvocation {
         SemanticInvocation {
             id: self,
-            subject: SemanticSubject::Origin(outlook),
+            subject: SemanticSubject::Origin(origin),
         }
     }
 

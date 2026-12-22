@@ -606,7 +606,9 @@ fn subagents_section(
     // Landing: empty.
     if window.model.open().route().is_none() {
         if let Some(claimed) = crate::landing::claimed(window) {
-            let header = window.model.header_of(window.model.outlook(), &claimed);
+            let header = window
+                .model
+                .header_of(window.model.landing_origin(), &claimed);
             return (
                 section_shell(
                     SectionKind::Subagents,

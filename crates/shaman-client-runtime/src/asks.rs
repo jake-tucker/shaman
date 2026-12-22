@@ -155,12 +155,12 @@ impl<C: Client> Replier<C> {
         self.sender.send(reply).is_ok()
     }
 
-    /// Whether the model may take `handed` as it now stands: it may, unless
-    /// the runtime judged the answer still awaited before carrying out a
-    /// reply the model has made since that asks something or says the Client
-    /// is elsewhere — the reader having turned the Outlook, left the Session
-    /// or opened another meanwhile. Where it may not, the model answers it
-    /// with [`Reply::refusing`], and sends nothing on that account.
+    /// Whether the model may take `handed` as it now stands: it may, unless the
+    /// runtime judged the answer still awaited before carrying out a reply the
+    /// model has made since that asks something or says the Client is elsewhere
+    /// — the reader having moved the Landing, left the Session or opened
+    /// another meanwhile. Where it may not, the model answers it with
+    /// [`Reply::refusing`], and sends nothing on that account.
     pub fn takes(&self, handed: &crate::Handed<C>) -> bool {
         handed
             .judged_after
@@ -217,7 +217,7 @@ impl<C: Client> Replies<C> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Whereabouts {
     /// The Server the Landing stands on.
-    pub outlook: Origin,
+    pub landing_origin: Origin,
     /// The Session the main view has open, if any.
     pub session: Option<SessionReference>,
     /// The Approval Posture that Session was last seen under
@@ -232,7 +232,7 @@ impl Whereabouts {
     pub fn origin_in_view(&self) -> &Origin {
         self.session
             .as_ref()
-            .map_or(&self.outlook, |session| &session.origin)
+            .map_or(&self.landing_origin, |session| &session.origin)
     }
 }
 
@@ -344,8 +344,7 @@ pub enum RuntimeRequest {
     Identity(shaman_client_model::identity_step::IdentityAsk),
     /// Carry out what the model asks of a Forge: this machine's Server's
     /// administration of its Forge Hosts, or the redacted standing of the
-    /// Server an Outlook names, answering with
-    /// [`crate::RuntimeEvent::Forge`].
+    /// Server an Origin names, answering with [`crate::RuntimeEvent::Forge`].
     Forge(shaman_client_model::integrations::ForgeAsk),
     /// Fetch an image a Forge serves through the Server `media` names,
     /// answering with [`crate::RuntimeEvent::ForgeMediaFetched`] under
@@ -404,37 +403,36 @@ pub enum RuntimeRequest {
     /// Restart the catalog stream of the recovering Origin `request` names
     /// at once, and list its Sessions again.
     RetryCatalogOrigin(SessionListRequest),
-    /// The Client turned its Outlook: leave the Session open, drop the
-    /// Skills being listed and every Workspace resolution in flight, and
-    /// keep a catalog stream open for each of `catalog_origins` and for no
-    /// other.
-    TurnOutlook {
+    /// The Client moved the Landing: leave the Session open, drop the Skills
+    /// being listed and every Workspace resolution in flight, and keep a
+    /// catalog stream open for each of `catalog_origins` and for no other.
+    MoveLanding {
         catalog_origins: HashSet<Origin>,
     },
-    /// Ask `outlook`'s Server to read its Skills again.
+    /// Ask `origin`'s Server to read its Skills again.
     RefreshSkills {
-        outlook: Origin,
+        origin: Origin,
         request: SkillCatalogRequest,
     },
-    /// Resolve a Workspace on `outlook`'s Server as `surface`'s resolution
+    /// Resolve a Workspace on `origin`'s Server as `surface`'s resolution
     /// `request_id`, superseding what that surface was resolving.
     ResolveWorkspace {
-        outlook: Origin,
+        origin: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         request: ResolveWorkspaceRequest,
     },
-    /// Ask the Client's own Server where a Client with no directory of its
-    /// own to begin in opens — the Workspace most recently worked in there,
-    /// or `request`'s fallback — as the Outlook resolution `request_id`.
+    /// Ask the Client's own Server where a Client with no directory of its own
+    /// to begin in opens — the Workspace most recently worked in there, or
+    /// `request`'s fallback — as the Landing resolution `request_id`.
     ResolveRecentWorkspace {
         request_id: u64,
         request: RecentWorkspaceRequest,
     },
-    /// Ask `outlook`'s Server for its Sidekick Workspace, as the Sidekick
+    /// Ask `origin`'s Server for its Sidekick Workspace, as the Sidekick
     /// resolution `request_id`.
     ResolveSidekickWorkspace {
-        outlook: Origin,
+        origin: Origin,
         request_id: u64,
     },
     /// Stop what `surface` was resolving.
@@ -482,9 +480,9 @@ pub enum RuntimeRequest {
     },
     /// Open `target`, through the Client.
     OpenLink(String),
-    /// Ask `outlook`'s Server for the children of the directory `request` names.
+    /// Ask `origin`'s Server for the children of the directory `request` names.
     ListDirectory {
-        outlook: Origin,
+        origin: Origin,
         listing_id: DirectoryListingId,
         request: ListDirectoryRequest,
     },
@@ -501,16 +499,16 @@ pub enum RuntimeRequest {
         path: PathBuf,
         description: String,
     },
-    /// Inspect the linked Worktree `target` on `outlook`'s Server before
+    /// Inspect the linked Worktree `target` on `origin`'s Server before
     /// removing it.
     PreviewCheckoutRemoval {
-        outlook: Origin,
+        origin: Origin,
         request_id: CheckoutRemovalId,
         target: Box<CheckoutRemovalTarget>,
     },
-    /// Remove the previewed linked Worktree on `outlook`'s Server.
+    /// Remove the previewed linked Worktree on `origin`'s Server.
     RemoveCheckout {
-        outlook: Origin,
+        origin: Origin,
         request_id: CheckoutRemovalId,
         request: Box<RemoveCheckoutRequest>,
     },

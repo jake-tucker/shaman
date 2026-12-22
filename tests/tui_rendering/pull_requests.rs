@@ -1550,7 +1550,7 @@ fn land(desk: &mut Desk) {
 }
 
 fn resolve(desk: &mut Desk, transition: &ApplicationTransition, directory: &std::path::Path) {
-    let (outlook, surface, request_id, _) =
+    let (origin, surface, request_id, _) =
         workspace_resolution(transition).expect("a resolution is asked for");
     let mut workspace = Workspace::directory(desk.holder.path().to_owned());
     workspace.repository = Some(Box::new(repository(desk)));
@@ -1566,7 +1566,7 @@ fn resolve(desk: &mut Desk, transition: &ApplicationTransition, directory: &std:
     };
     desk.app
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result: Ok(resolved),

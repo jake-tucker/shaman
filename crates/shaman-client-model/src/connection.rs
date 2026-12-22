@@ -224,9 +224,9 @@ impl Connection {
     }
 
     /// Takes what an Origin-stamped catalog event says of that Origin's
-    /// reachability, whether or not the Outlook is turned toward it: a Remote
-    /// that stops answering blocks what goes to that Remote and nothing else,
-    /// and one that answers again, or whose whole catalog is read afresh, is
+    /// reachability, whether or not the Landing stands on it: a Remote that
+    /// stops answering blocks what goes to that Remote and nothing else, and
+    /// one that answers again, or whose whole catalog is read afresh, is
     /// recovered.
     pub(crate) fn take_origin_reachability(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {

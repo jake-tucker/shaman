@@ -257,7 +257,7 @@ fn a_window_follows_what_a_remote_lets_it_do_as_its_owner_changes_it() {
     });
     served
         .rt
-        .update(move |window, _| window.turn_outlook(remote));
+        .update(move |window, _| window.move_landing(remote));
     let row = crate::sessions::key_of(&reference);
     served.until("its Session is listed", |rt| find(rt, &row));
     press(&mut served.rt, &row);
@@ -940,7 +940,7 @@ fn review_real_invite(action: ReviewAction) {
             assert!(waiting.label.unwrap().contains("Waiting for an answer"));
             assert!(find(&window.rt, "invite-result-detail-1").is_none());
             assert_eq!(
-                window.rt.state.model.outlook(),
+                window.rt.state.model.landing_origin(),
                 &shaman_protocol::Origin::Local
             );
         }
@@ -952,9 +952,9 @@ fn review_real_invite(action: ReviewAction) {
         window.until("remote listed", |rt| {
             rt.state.model.remotes().named(&name).map(|_| ())
         });
-        press(&mut window.rt, "invite-outlook.select-0");
+        press(&mut window.rt, "invite-landing.move-0");
         assert_eq!(
-            window.rt.state.model.outlook(),
+            window.rt.state.model.landing_origin(),
             &shaman_protocol::Origin::Remote(name)
         );
         assert_eq!(tokio.block_on(studio.user.list_peers()).unwrap().len(), 1);
@@ -1734,7 +1734,7 @@ fn desktop_qr_pairs_the_scanning_phone_until_its_access_is_removed() {
         };
         let remote = phone
             .user
-            .outlook(shaman_protocol::Origin::Remote(saved.name));
+            .for_origin(shaman_protocol::Origin::Remote(saved.name));
         assert_eq!(
             remote.read_session(session).await.unwrap().session.id,
             session

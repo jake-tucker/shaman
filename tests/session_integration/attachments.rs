@@ -450,7 +450,7 @@ async fn a_head_of_an_attachment_answers_whether_it_is_stored_without_its_bytes(
     assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
 
     // The managed client asks the same way, of its own Server or through an
-    // Outlook.
+    // Origin.
     let mut client = ManagedClient::connect(
         ManagedClientConfig::new(state_dir.path(), "attachment-head-test")
             .expect("configure managed client"),
@@ -472,10 +472,10 @@ async fn a_head_of_an_attachment_answers_whether_it_is_stored_without_its_bytes(
     );
     assert!(
         client
-            .outlook(Origin::Local)
+            .for_origin(Origin::Local)
             .attachment_exists(&attachment.id)
             .await
-            .expect("ask through the Outlook")
+            .expect("ask through the Landing")
     );
 
     server.shutdown().await.expect("shut down server");
@@ -1693,7 +1693,7 @@ async fn a_prompt_the_composer_builds_around_a_pasted_image_is_admitted_as_bound
     };
     assert_eq!(origin, Origin::Local);
     let stored = client
-        .outlook(origin.clone())
+        .for_origin(origin.clone())
         .upload_attachment(pasted)
         .await
         .expect("upload the pasted image");
@@ -1724,7 +1724,7 @@ async fn a_prompt_the_composer_builds_around_a_pasted_image_is_admitted_as_bound
     );
 
     let created = client
-        .outlook(origin)
+        .for_origin(origin)
         .create_session(request.clone())
         .await
         .expect("the Server admits the composer's Prompt");

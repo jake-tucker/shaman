@@ -959,7 +959,7 @@ fn chords_slash_commands_reasoning_and_posture_cycles_and_unreachable_remote() {
         },
     );
     hand(&mut rt, RuntimeEvent::GraceElapsed(remote.clone()));
-    rt.update(move |w, _| w.turn_outlook(remote));
+    rt.update(move |w, _| w.move_landing(remote));
     settled(&mut rt);
     assert!(
         is_disabled(&rt, "composer-agent-reading"),
@@ -1505,7 +1505,7 @@ fn remote_becoming_unreachable_while_picker_open_shows_single_banner_after_grace
     );
     rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     settled(&mut rt);
     let _ = asked(&mut replies);
@@ -1763,7 +1763,7 @@ fn slash_commands_handle_unbuilt_unreachable_grace_and_provisional_session_clean
     );
     rt_remote.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     settled(&mut rt_remote);
     let _ = asked(&mut remote_replies);
@@ -2263,7 +2263,7 @@ fn landing_posture_toward_a_remote_refreshes_from_its_catalog() {
         "fp-studio",
         shaman_protocol::RemoteStatus::Available,
     );
-    let studio_outlook = Origin::Remote("studio".to_owned());
+    let studio_origin = Origin::Remote("studio".to_owned());
     rt.update(|w, _| {
         fixtures::remotes(w, vec![studio]);
     });
@@ -2285,9 +2285,9 @@ fn landing_posture_toward_a_remote_refreshes_from_its_catalog() {
         None,
     );
     rt.update({
-        let studio_outlook = studio_outlook.clone();
+        let studio_origin = studio_origin.clone();
         move |w, _| {
-            w.turn_outlook(studio_outlook);
+            w.move_landing(studio_origin);
             let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
                 shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
                     "claude-sonnet-4-6",
@@ -2299,7 +2299,7 @@ fn landing_posture_toward_a_remote_refreshes_from_its_catalog() {
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
-            origin: studio_outlook.clone(),
+            origin: studio_origin.clone(),
             event: ManagedEvent::ModelCatalog(studio_catalog),
         },
     );
@@ -2311,7 +2311,7 @@ fn landing_posture_toward_a_remote_refreshes_from_its_catalog() {
     settled(&mut rt);
     let req = take_list_models_request(&mut replies)
         .expect("opening picker on Remote asks to read its catalog again");
-    assert_eq!(req.outlook(), &studio_outlook);
+    assert_eq!(req.origin(), &studio_origin);
     // Remote answers with updated Setting posture Auto -> picker updates live!
     hand(
         &mut rt,
@@ -2335,7 +2335,7 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
         "fp-studio",
         shaman_protocol::RemoteStatus::Available,
     );
-    let studio_outlook = Origin::Remote("studio".to_owned());
+    let studio_origin = Origin::Remote("studio".to_owned());
     let studio_catalog = fresh_catalog_with_postures(
         Some(ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::Default,
@@ -2347,11 +2347,11 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
         permission_mode: ClaudePermissionMode::AcceptEdits,
     };
     rt.update({
-        let studio_outlook = studio_outlook.clone();
+        let studio_origin = studio_origin.clone();
         let accept_edits = accept_edits.clone();
         move |w, _| {
             fixtures::remotes(w, vec![studio]);
-            w.turn_outlook(studio_outlook);
+            w.move_landing(studio_origin);
             let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
                 shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
                     "claude-sonnet-4-6",
@@ -2364,7 +2364,7 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
-            origin: studio_outlook,
+            origin: studio_origin,
             event: ManagedEvent::ModelCatalog(studio_catalog),
         },
     );

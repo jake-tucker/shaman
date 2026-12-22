@@ -3,11 +3,11 @@
 //! machine's own on loopback, which `shaman-managed-client` holds, or a Remote
 //! reached over its Pairing alone ([`crate::PairingTransport`]).
 //!
-//! A reader asks with a path relative to the Session API (`/v1/sessions/…`)
-//! and is answered with a streaming body. It keeps JSON, SSE parsing, error
+//! A reader asks with a path relative to the Session API (`/v1/sessions/…`) and
+//! is answered with a streaming body. It keeps JSON, SSE parsing, error
 //! decoding and backoff to itself; the transport owns the address, the
 //! credentials, the prefix and the connection, so no reader learns what an
-//! Outlook is.
+//! Origin is.
 
 use std::{
     future::Future,

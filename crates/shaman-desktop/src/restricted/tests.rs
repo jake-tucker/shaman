@@ -245,7 +245,7 @@ fn looking_into_a_paused_remote_says_why_there_is_nothing_and_asks_it_nothing() 
     let (Opened { mut rt, .. }, mut replies) = asking("landing");
     grants(&mut rt, paused());
     let _ = asked(&mut replies);
-    rt.update(|window, _| window.turn_outlook(Origin::Remote("studio".to_owned())));
+    rt.update(|window, _| window.move_landing(Origin::Remote("studio".to_owned())));
     settled(&mut rt);
     assert_eq!(
         text_of(&rt, BAR_TEXT_KEY),
@@ -254,13 +254,13 @@ fn looking_into_a_paused_remote_says_why_there_is_nothing_and_asks_it_nothing() 
     let resolves = |request: &RuntimeRequest| {
         matches!(
             request,
-            RuntimeRequest::ResolveWorkspace { outlook, .. } if outlook.remote_name().is_some()
+            RuntimeRequest::ResolveWorkspace { origin, .. } if origin.remote_name().is_some()
         )
     };
     let lists = |request: &RuntimeRequest| {
         matches!(
             request,
-            RuntimeRequest::ListSessions(request) if request.outlook().remote_name().is_some()
+            RuntimeRequest::ListSessions(request) if request.origin().remote_name().is_some()
         )
     };
     let asked_of_it = runtime(&mut replies);
@@ -428,12 +428,12 @@ fn a_landing_that_stands_nowhere_there_says_to_choose_a_workspace() {
             PostureCeiling::Unrestricted,
         ),
     );
-    rt.update(|window, _| window.turn_outlook(Origin::Remote("studio".to_owned())));
+    rt.update(|window, _| window.move_landing(Origin::Remote("studio".to_owned())));
     settled(&mut rt);
     assert!(!runtime(&mut replies).iter().any(|request| matches!(
         request,
         RuntimeRequest::ResolveWorkspace {
-            surface: WorkspaceResolutionSurface::Outlook,
+            surface: WorkspaceResolutionSurface::Landing,
             ..
         }
     )));

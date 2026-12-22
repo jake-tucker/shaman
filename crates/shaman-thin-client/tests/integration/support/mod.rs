@@ -381,7 +381,7 @@ impl ServingServer {
     pub async fn steer_on(&self, remote: &str, session: SessionId, text: &str) -> PromptId {
         let id = PromptId::new();
         self.client
-            .outlook(shaman::protocol::Origin::Remote(remote.to_owned()))
+            .for_origin(shaman::protocol::Origin::Remote(remote.to_owned()))
             .admit_prompt(
                 session,
                 AdmitPromptRequest {

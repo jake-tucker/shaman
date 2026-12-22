@@ -895,7 +895,7 @@ fn arming_the_removal_of_a_remote_says_it_ends_the_offer_it_stands_under() {
 }
 
 /// What a row does has a command of its own, so a plugin or a mouse invokes the
-/// same behaviour: removing a Remote and turning the Outlook do neither to an
+/// same behaviour: removing a Remote and moving the Landing do neither to an
 /// offer, whichever row is selected.
 #[test]
 fn accepting_and_declining_are_commands_of_their_own() {
@@ -919,7 +919,7 @@ fn accepting_and_declining_are_commands_of_their_own() {
         "removing a remote declines no offer, however often asked"
     );
     assert_eq!(
-        invoke(&mut application, SemanticCommandId::OutlookSelect),
+        invoke(&mut application, SemanticCommandId::LandingMove),
         ApplicationTransition::Continue
     );
     assert!(prose(&application).contains("offers to be reached"));

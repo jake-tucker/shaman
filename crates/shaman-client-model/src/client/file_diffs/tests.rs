@@ -38,7 +38,7 @@ fn model_with_snapshot(
         .unwrap();
     if origin != Origin::Local {
         model
-            .apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())))
+            .apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin.clone())))
             .unwrap();
     }
     let reference = SessionReference::new(origin, snapshot.session.id);
@@ -1471,11 +1471,11 @@ fn reading_for_file_resolves_rename_summary_keyed_under_moved_to() {
     );
 }
 
-/// A remote Subagent opened from its parent's tree, which leaves the Outlook
-/// on this machine's own Server, asks its diffs of the Server it lives on,
-/// and waits on that Server alone.
+/// A remote Subagent opened from its parent's tree, which leaves the Landing on
+/// this machine's own Server, asks its diffs of the Server it lives on, and
+/// waits on that Server alone.
 #[test]
-fn a_session_open_beside_the_outlook_asks_its_diffs_of_its_own_origin() {
+fn a_session_open_beside_the_landing_asks_its_diffs_of_its_own_origin() {
     let turn_id = TurnId::new();
     let edit = file_change(
         turn_id,
@@ -1500,7 +1500,7 @@ fn a_session_open_beside_the_outlook_asks_its_diffs_of_its_own_origin() {
             moment: Instant::now(),
         })
         .unwrap();
-    assert_eq!(model.outlook(), &Origin::Local);
+    assert_eq!(model.landing_origin(), &Origin::Local);
 
     let asked = press_open(&mut model, activity_id, true);
 

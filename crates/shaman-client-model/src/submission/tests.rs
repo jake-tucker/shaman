@@ -114,7 +114,7 @@ fn the_created_session_lets_the_claim_go_before_it_is_taken_and_inherits_the_dra
         model.view(&claim).is_none(),
         "nothing keyed by the claim outlives it"
     );
-    let session = DraftKey::Session(model.in_outlook(made.session.id));
+    let session = DraftKey::Session(model.on_landing_origin(made.session.id));
     assert_eq!(model.drafts().text(&session), "and then");
     assert!(!model.submission_pending());
 }
@@ -141,7 +141,7 @@ fn a_snapshot_says_beforehand_that_it_lets_the_claim_go_and_no_longer_once_it_ha
         model.view(&claim).is_none(),
         "the claim's view went with it"
     );
-    let opened = model.in_outlook(session.session.id);
+    let opened = model.on_landing_origin(session.session.id);
     assert_eq!(model.open().reference(), Some(&opened));
     assert!(
         model.view(&opened).is_some(),
@@ -242,7 +242,7 @@ fn opening_a_session_gives_up_the_claim_so_a_claim_and_a_route_never_stand_toget
     let mut model = model();
     write(&mut model, "Begin");
     submit(&mut model, PromptDelivery::Steer);
-    let elsewhere = model.in_outlook(SessionId::new());
+    let elsewhere = model.on_landing_origin(SessionId::new());
 
     let applied = act(
         &mut model,
@@ -259,7 +259,7 @@ fn a_creation_refused_after_the_reader_left_is_said_on_the_landing_they_return_t
     let mut model = model();
     write(&mut model, "Begin");
     let first = created(submit(&mut model, PromptDelivery::Steer));
-    let elsewhere = model.in_outlook(SessionId::new());
+    let elsewhere = model.on_landing_origin(SessionId::new());
     act(
         &mut model,
         ReaderAct::OpenSession(elsewhere, crate::fixtures::moment()),
@@ -529,7 +529,7 @@ fn a_steer_is_drawn_from_this_clients_hand_until_its_session_delivers_it() {
 
     // Admitted, it is still the Prompt on its way until the Session itself
     // reports it, and it is drawn once either way.
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     apply(
         &mut model,
         ClientEvent::PromptAdmitted {
@@ -556,7 +556,7 @@ fn a_steer_is_drawn_from_this_clients_hand_until_its_session_delivers_it() {
 fn a_steer_admitted_after_the_reader_left_is_followed_there() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "Look here");
     let steer = admitted(submit(&mut model, PromptDelivery::Steer));
     crate::fixtures::open_landing(&mut model);
@@ -585,7 +585,7 @@ fn a_steer_admitted_after_the_reader_left_is_followed_there() {
 fn a_steer_first_seen_already_withdrawn_behind_a_compaction_comes_back_in_the_same_landing() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "After the compaction");
     let steer = admitted(submit(&mut model, PromptDelivery::Steer));
     let mut withdrawn = holding(
@@ -636,7 +636,7 @@ fn a_queued_prompt_is_listed_while_it_is_on_its_way_and_once_admitted() {
 fn a_refused_admission_restores_the_draft_and_one_found_admitted_after_all_empties_it() {
     let session = snapshot();
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "Try this");
     let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
 
@@ -671,7 +671,7 @@ fn a_prompt_an_interrupt_withdraws_comes_back_to_the_draft_it_was_written_in() {
     let mut session = snapshot();
     session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "Go");
     let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
     let waiting = holding(
@@ -693,7 +693,7 @@ fn a_withdrawal_owed_is_forgotten_once_the_reader_leaves_the_session() {
     let mut session = snapshot();
     session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "Go");
     let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
     let waiting = holding(
@@ -728,7 +728,7 @@ fn a_prompt_withdrawn_while_the_reader_writes_again_waits_in_the_composers_histo
     let mut session = snapshot();
     session.session.working_since = Some(shaman_protocol::SessionTimestamp(1));
     let mut model = open_on(&session);
-    let reference = model.in_outlook(session.session.id);
+    let reference = model.on_landing_origin(session.session.id);
     write(&mut model, "Go");
     let prompt = admitted(submit(&mut model, PromptDelivery::Steer));
     let waiting = holding(

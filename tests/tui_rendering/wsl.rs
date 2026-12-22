@@ -361,17 +361,17 @@ fn wsl_identity_consent_confirmations_and_post_setup_handoff_work_end_to_end() {
     );
     assert!(handoff_screen.contains("PATH"), "{handoff_screen}");
     assert!(
-        handoff_screen.contains("[Switch outlook to ubuntu]") && handoff_screen.contains("[Done]"),
+        handoff_screen.contains("[Begin on ubuntu]") && handoff_screen.contains("[Done]"),
         "{handoff_screen}"
     );
 
-    // Pressing Enter activates primary action: Switch outlook to ubuntu!
+    // Pressing Enter activates primary action: Begin on ubuntu!
     let transition = press(&mut app, KeyCode::Enter);
     match transition {
-        ApplicationTransition::TurnOutlook { outlook, .. } => {
-            assert_eq!(outlook, Origin::Remote("ubuntu".to_owned()));
+        ApplicationTransition::MoveLanding { origin, .. } => {
+            assert_eq!(origin, Origin::Remote("ubuntu".to_owned()));
         }
-        other => panic!("expected TurnOutlook to ubuntu, got {other:?}"),
+        other => panic!("expected MoveLanding to ubuntu, got {other:?}"),
     }
 
     // Re-open `/wsl` and verify guarded Update and Remove confirmations default to Cancel.
@@ -385,7 +385,8 @@ fn wsl_identity_consent_confirmations_and_post_setup_handoff_work_end_to_end() {
         paired_screen.contains("update available"),
         "quiet update available badge shown: {paired_screen}"
     );
-    // Focus Update (index 1: Switch outlook, Update, Remove) and press Enter -> guarded modal.
+    // Focus Update (index 1: Begin there, Update, Remove) and press Enter ->
+    // guarded modal.
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Enter);
     let confirm_update = screen(&app);
@@ -686,7 +687,7 @@ fn unreachable_wsl_remote_shows_clear_copy_and_try_again_dispatches_explicit_ret
             .expect("invoke RemoteRetry");
         match transition {
             ApplicationTransition::RetryCatalogOrigin(request) => {
-                assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+                assert_eq!(request.origin(), &Origin::Remote("studio".to_owned()));
             }
             other => panic!("expected RetryCatalogOrigin for explicit wake retry, got {other:?}"),
         }
@@ -706,7 +707,7 @@ fn unreachable_wsl_remote_shows_clear_copy_and_try_again_dispatches_explicit_ret
     press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
     let transition = key(&mut app, KeyCode::Char('r'));
     assert!(
-        matches!(transition, ApplicationTransition::RetryCatalogOrigin(ref req) if req.outlook() == &Origin::Remote("studio".to_owned())),
+        matches!(transition, ApplicationTransition::RetryCatalogOrigin(ref req) if req.origin() == &Origin::Remote("studio".to_owned())),
         "Ctrl+X R must dispatch RetryCatalogOrigin, got {transition:?}"
     );
 }

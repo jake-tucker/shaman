@@ -384,24 +384,24 @@ pub use shaman_client_model::workspaces::{WorkspaceListRequest, WorkspaceResolut
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelListRequest {
     sequence: u64,
-    outlook: Origin,
+    origin: Origin,
 }
 
 impl ModelListRequest {
-    pub(super) const fn new(sequence: u64, outlook: Origin) -> Self {
-        Self { sequence, outlook }
+    pub(super) const fn new(sequence: u64, origin: Origin) -> Self {
+        Self { sequence, origin }
     }
 
-    pub fn outlook(&self) -> &Origin {
-        &self.outlook
+    pub fn origin(&self) -> &Origin {
+        &self.origin
     }
 
     pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
-        renames.apply_origin(&mut self.outlook);
+        renames.apply_origin(&mut self.origin);
     }
 
-    pub(super) fn with_outlook(mut self, outlook: Origin) -> Self {
-        self.outlook = outlook;
+    pub(super) fn with_origin(mut self, origin: Origin) -> Self {
+        self.origin = origin;
         self
     }
 }
@@ -530,10 +530,10 @@ struct LedOpening {
 #[derive(Clone, Debug)]
 pub struct TuiState {
     /// What this Client holds of the Servers it reads, which it shares with
-    /// every Client that draws from the model (ADR-0084): the Outlook, how
-    /// each Server stands, the open Session as it lands, and the Sessions
-    /// heard to be gone. What is left here is the TUI's own, until each
-    /// surface moves down to the model as the desktop app reaches it.
+    /// every Client that draws from the model (ADR-0084): the Landing, how each
+    /// Server stands, the open Session as it lands, and the Sessions heard to
+    /// be gone. What is left here is the TUI's own, until each surface moves
+    /// down to the model as the desktop app reaches it.
     pub(super) model: ClientModel,
     hyperlinks: bool,
     left_press: Option<LeftPress>,
@@ -709,10 +709,10 @@ pub struct TuiState {
     /// What the event being taken moved of what the Remotes allow, for the
     /// Application to follow once the event is taken.
     access_moved: AccessMoved,
-    /// Whether where to work on the Outlook's Server is still to be resolved,
+    /// Whether where to work on the Landing's Server is still to be resolved,
     /// that not having been asked, or having been refused, for want of its
     /// directories being allowed to be read.
-    outlook_unresolved: bool,
+    landing_unresolved: bool,
     /// Actual local UDP listener bind status for direct HTTP/3 (passive local read).
     pub(super) serving_udp_listener: crate::protocol::UdpBindStatus,
     /// Active serving forwarding warnings (e.g. external port mismatch on rebind).
@@ -876,7 +876,7 @@ impl TuiState {
             serve_overlay: ServeOverlay::default(),
             interactive_now_override: None,
             access_moved: AccessMoved::default(),
-            outlook_unresolved: false,
+            landing_unresolved: false,
             serving_udp_listener: crate::protocol::UdpBindStatus::default(),
             serving_forwarding_warnings: Vec::new(),
             remote_connectivity: HashMap::new(),
@@ -943,7 +943,7 @@ impl TuiState {
     }
 
     fn landing_workspace_moved(&mut self) {
-        let origin = self.model.outlook().clone();
+        let origin = self.model.landing_origin().clone();
         let workspace = self.model.landing().workspace().clone();
         self.session_picker
             .adopt_workspace(origin.clone(), workspace.clone());
@@ -1078,14 +1078,13 @@ impl TuiState {
         true
     }
 
-    /// Moves the Landing to `outlook`, as the reader chose, and shows it
-    /// there.
+    /// Moves the Landing to `origin`, as the reader chose, and shows it there.
     ///
     /// One that does not let its directories be read is not asked where to
     /// work, which it would only refuse: the Landing stands where the Client
     /// last worked there, or nowhere until a Workspace is chosen.
-    pub(super) fn turn_outlook(&mut self, outlook: Origin) {
-        self.turn_outlook_to_land(outlook);
+    pub(super) fn move_landing(&mut self, origin: Origin) {
+        self.move_landing_to_stand(origin);
         self.ask_where_the_landing_stands();
     }
 
@@ -1094,20 +1093,20 @@ impl TuiState {
     fn ask_where_the_landing_stands(&mut self) {
         if self
             .model
-            .why_browsing_not_allowed(self.model.outlook())
+            .why_browsing_not_allowed(self.model.landing_origin())
             .is_none()
         {
-            self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+            self.begin_workspace_resolution(WorkspaceResolutionSurface::Landing);
             return;
         }
-        self.outlook_unresolved = true;
-        self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+        self.landing_unresolved = true;
+        self.cancel_workspace_resolution(WorkspaceResolutionSurface::Landing);
     }
 
-    /// Moves the Landing to `outlook` to stand in a Workspace of its Server
+    /// Moves the Landing to `origin` to stand in a Workspace of its Server
     /// already chosen, which is what is resolved there.
-    pub(super) fn turn_outlook_to_land(&mut self, outlook: Origin) {
-        if *self.model.outlook() == outlook {
+    pub(super) fn move_landing_to_stand(&mut self, origin: Origin) {
+        if *self.model.landing_origin() == origin {
             return;
         }
         self.cancel_worktree_intent();
@@ -1117,7 +1116,7 @@ impl TuiState {
         self.forget_route_resolutions();
         self.opening_led = None;
         self.let_go_of_any_claim();
-        let turned = self.apply_reader(ReaderAct::TurnOutlook(outlook));
+        let turned = self.apply_reader(ReaderAct::MoveLanding(origin));
         self.leave_route_surfaces();
         self.report_attachments_left_behind(turned.left_behind);
         self.model_options = ModelOptions::default();
@@ -1173,15 +1172,15 @@ impl TuiState {
             self.directory_browser.clear_pressed();
         }
         self.landing_workspace_moved();
-        let outlook = self.model.outlook().clone();
+        let origin = self.model.landing_origin().clone();
         self.model
             .workspace_picker_mut()
-            .adopt_outlook(outlook.clone());
+            .adopt_origin(origin.clone());
         if let Some(paths) = self
             .model
             .checkouts_and_paths()
             .workspace_paths()
-            .get(&outlook)
+            .get(&origin)
             .cloned()
         {
             self.model
@@ -1192,7 +1191,7 @@ impl TuiState {
         // Onboarding is the Client's own Server's, so what was offered is
         // withdrawn as the Landing moves to a Remote and offered again as it
         // comes back.
-        if outlook == Origin::Local {
+        if origin == Origin::Local {
             self.offer_onboarding();
         } else {
             self.withdraw_onboarding();
@@ -1213,8 +1212,8 @@ impl TuiState {
     }
 
     fn begin_workspace_resolution(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
-        if surface == WorkspaceResolutionSurface::Outlook {
-            self.outlook_unresolved = false;
+        if surface == WorkspaceResolutionSurface::Landing {
+            self.landing_unresolved = false;
         }
         self.workspace_resolution_sequence = self.workspace_resolution_sequence.wrapping_add(1);
         // Reading where the open Session might Move is no asking to work
@@ -1229,10 +1228,10 @@ impl TuiState {
         }
         if !matches!(
             surface,
-            WorkspaceResolutionSurface::Outlook | WorkspaceResolutionSurface::WorktreeList
+            WorkspaceResolutionSurface::Landing | WorkspaceResolutionSurface::WorktreeList
         ) {
             self.pending_workspace_resolutions
-                .remove(&WorkspaceResolutionSurface::Outlook);
+                .remove(&WorkspaceResolutionSurface::Landing);
         }
         // Anywhere else the reader asks to work is asked for later than the
         // Workspace the Landing is waiting on was chosen, so its answer is
@@ -1530,7 +1529,7 @@ impl TuiState {
         // What moves the Landing, and a listing of the Remotes, ask for the
         // streams they leave wanted themselves.
         let reconciles = match &event {
-            ClientEvent::Reader(ReaderAct::TurnOutlook(_)) => true,
+            ClientEvent::Reader(ReaderAct::MoveLanding(_)) => true,
             ClientEvent::Lifecycle { event, .. } | ClientEvent::Catalog { event, .. } => {
                 matches!(
                     **event,
@@ -1709,18 +1708,17 @@ impl TuiState {
         }
     }
 
-    /// The Server a draft's Prompt goes to, and so the one its Attachments
-    /// are uploaded to: its Session's Origin, or the Outlook's for the
-    /// Landing.
+    /// The Server a draft's Prompt goes to, and so the one its Attachments are
+    /// uploaded to: its Session's Origin, or the Landing's for the Landing.
     fn draft_origin(&self, draft: &DraftKey) -> Origin {
-        draft.origin(self.model.outlook()).clone()
+        draft.origin(self.model.landing_origin()).clone()
     }
 
-    /// Says which of the Landing's Attachments turning the Outlook left
-    /// behind as plain labels: a Prompt from the Landing begins a Session on
-    /// the new Outlook, which never stored them. That goes for the draft, the
-    /// draft set aside for a history walk, and every history entry; a Notice
-    /// names those the draft shows, and the Log has the ids of all of them.
+    /// Says which of the Landing's Attachments moving the Landing left behind
+    /// as plain labels: a Prompt from the Landing begins a Session on the new
+    /// Origin, which never stored them. That goes for the draft, the draft set
+    /// aside for a history walk, and every history entry; a Notice names those
+    /// the draft shows, and the Log has the ids of all of them.
     fn report_attachments_left_behind(
         &mut self,
         LeftBehind {
@@ -1738,7 +1736,7 @@ impl TuiState {
             tracing::info!(
                 attachment_ids = ?ids,
                 "the landing's history no longer binds attachments on the server \
-                 the outlook turned away from"
+                 the landing moved away from"
             );
         }
         self.report_demoted_attachments(&demoted, AttachmentDemotion::LeftBehind);
@@ -1910,10 +1908,10 @@ impl TuiState {
         applied
     }
 
-    fn apply_origin_catalog(&mut self, outlook: &Origin, event: ManagedEvent) -> Applied {
+    fn apply_origin_catalog(&mut self, origin: &Origin, event: ManagedEvent) -> Applied {
         let moment = self.moment();
         let applied = self.apply_letting_go(ClientEvent::Catalog {
-            origin: outlook.clone(),
+            origin: origin.clone(),
             event: Box::new(event.clone()),
             moment,
         });
@@ -1930,8 +1928,8 @@ impl TuiState {
             return applied;
         }
         if let ManagedEvent::ModelCatalog(catalog) = event {
-            self.model_picker.adopt_catalog(outlook.clone(), catalog);
-            if *outlook == Origin::Local {
+            self.model_picker.adopt_catalog(origin.clone(), catalog);
+            if *origin == Origin::Local {
                 self.refresh_onboarding(Heard::Catalog);
             }
             return applied;
@@ -1939,16 +1937,16 @@ impl TuiState {
         if let ManagedEvent::WorkspaceListing(_) = event {
             return applied;
         }
-        self.adopt_workspace_paths(outlook, &event);
-        self.reconcile_questionnaire_catalog(outlook, &event);
+        self.adopt_workspace_paths(origin, &event);
+        self.reconcile_questionnaire_catalog(origin, &event);
         // The events that say nothing but reachability, which the model
         // has taken, are answered here in full for the listings, so the local
         // Server's own recovery arm can never be reached by a Remote's loss.
         if let ManagedEvent::Recovering(_) = &event {
             self.model
                 .sidebar_mut()
-                .mark_origin_recovering(outlook.clone());
-            self.session_picker.mark_origin_recovering(outlook.clone());
+                .mark_origin_recovering(origin.clone());
+            self.session_picker.mark_origin_recovering(origin.clone());
             return applied;
         }
         // A Remote refusing this side its Sessions answers, so what was read of
@@ -1958,8 +1956,8 @@ impl TuiState {
             ManagedEvent::RemoteRemoved | ManagedEvent::RemoteForbidden(_)
         ) {
             self.sidebar
-                .end_origin_recovery(self.model.sidebar_mut(), outlook);
-            self.session_picker.end_origin_recovery(outlook);
+                .end_origin_recovery(self.model.sidebar_mut(), origin);
+            self.session_picker.end_origin_recovery(origin);
             return applied;
         }
         // Answering again says nothing of what the Remote holds now, so its
@@ -1967,29 +1965,29 @@ impl TuiState {
         // catalog is that reading.
         if matches!(&event, ManagedEvent::RemoteRecovered) {
             self.sidebar
-                .mark_origin_answering(self.model.sidebar_mut(), outlook);
-            self.session_picker.mark_origin_answering(outlook);
+                .mark_origin_answering(self.model.sidebar_mut(), origin);
+            self.session_picker.mark_origin_answering(origin);
         }
         if matches!(&event, ManagedEvent::SessionCatalogReconciled(_)) {
             self.sidebar
-                .mark_origin_catalog_current(self.model.sidebar_mut(), outlook);
-            self.session_picker.mark_origin_catalog_current(outlook);
+                .mark_origin_catalog_current(self.model.sidebar_mut(), origin);
+            self.session_picker.mark_origin_catalog_current(origin);
         }
         // A bare recovery says nothing but reachability and is done with here;
         // a reconciled catalog says the rows too, and goes on below.
         if matches!(&event, ManagedEvent::RemoteRecovered) {
             return applied;
         }
-        if outlook == self.model.outlook()
-            || outlook == self.model.open_origin()
+        if origin == self.model.landing_origin()
+            || origin == self.model.open_origin()
             || applied.ended.is_some()
         {
-            self.apply_managed_event(outlook, event, &applied);
+            self.apply_managed_event(origin, event, &applied);
         } else if event.moves_the_session_catalog() {
-            if self.model.sidebar().includes_origin(outlook) {
-                self.apply_sidebar_catalog_event(outlook, &event);
+            if self.model.sidebar().includes_origin(origin) {
+                self.apply_sidebar_catalog_event(origin, &event);
             }
-            self.session_picker.take_catalog_event(outlook, &event);
+            self.session_picker.take_catalog_event(origin, &event);
         }
         applied
     }
@@ -2030,27 +2028,27 @@ impl TuiState {
     /// touching `ClientModel` (which already purged removed Remotes BEFORE
     /// applying any coalesced renames), so a coalesced `remove(X) + rename(Y -> X)`
     /// never wipes live Y's state.
-    fn purge_removed_tui_origin(&mut self, outlook: &Origin) {
-        self.sidebar.forget_tui_origin(outlook);
-        self.session_picker.end_origin(outlook);
-        self.model_picker.forget_origin(outlook);
-        self.workspace_picker.forget_origin(outlook);
-        self.approvals.forget_origin(outlook);
-        self.questionnaires.forget_origin(outlook);
+    fn purge_removed_tui_origin(&mut self, origin: &Origin) {
+        self.sidebar.forget_tui_origin(origin);
+        self.session_picker.end_origin(origin);
+        self.model_picker.forget_origin(origin);
+        self.workspace_picker.forget_origin(origin);
+        self.approvals.forget_origin(origin);
+        self.questionnaires.forget_origin(origin);
         self.session_interactions
-            .retain(|reference, _| reference.origin != *outlook);
+            .retain(|reference, _| reference.origin != *origin);
         self.rail_origins
             .borrow_mut()
-            .retain(|reference, _| reference.origin != *outlook);
+            .retain(|reference, _| reference.origin != *origin);
         self.dismissed_interventions
-            .retain(|reference, _| reference.origin != *outlook);
+            .retain(|reference, _| reference.origin != *origin);
     }
 
     /// Everything this Client's TUI half remembered for renamed Remotes, kept
     /// under their new names in one atomic pass: the Pairing stands, so every
     /// overlay, picker, and per-Session interaction stays intact under the new
     /// names without clobbering on coalesced chains or swaps.
-    fn rename_outlook_memories(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+    fn rename_remote_memories(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
         if renames.is_empty() {
             return;
         }
@@ -2078,14 +2076,14 @@ impl TuiState {
 
     /// Advances a recovering Remote past the 1-second threshold to subdued
     /// `"Reconnecting"`.
-    pub(super) fn present_reconnecting(&mut self, outlook: &Origin) {
-        self.apply_event(ClientEvent::ReconnectingElapsed(outlook.clone()));
+    pub(super) fn present_reconnecting(&mut self, origin: &Origin) {
+        self.apply_event(ClientEvent::ReconnectingElapsed(origin.clone()));
     }
 
     /// One Origin's loss has outlived its grace and becomes the reader's to
     /// see.
-    pub(super) fn present_recovery(&mut self, outlook: &Origin) {
-        self.apply_event(ClientEvent::GraceElapsed(outlook.clone()));
+    pub(super) fn present_recovery(&mut self, origin: &Origin) {
+        self.apply_event(ClientEvent::GraceElapsed(origin.clone()));
     }
 
     /// Every Remote Origin whose loss is waiting out the 1-second silent
@@ -2101,8 +2099,8 @@ impl TuiState {
 
     /// Whether this Origin is Unreachable; see
     /// [`shaman_client_model::connection::Connection::is_unreachable`].
-    pub(super) fn is_unreachable(&self, outlook: &Origin) -> bool {
-        self.model.connection().is_unreachable(outlook)
+    pub(super) fn is_unreachable(&self, origin: &Origin) -> bool {
+        self.model.connection().is_unreachable(origin)
     }
 
     /// Why an Origin cannot be reached, where its reader can do something
@@ -2111,8 +2109,8 @@ impl TuiState {
     /// Relay the Client has since heard is logged in at again is no longer
     /// why: the Remote is tried again, and reads as plainly Unreachable until
     /// it answers or says otherwise.
-    pub(super) fn unreachable_reason(&self, outlook: &Origin) -> Option<&UnreachableReason> {
-        self.model.recovery_reason(outlook)
+    pub(super) fn unreachable_reason(&self, origin: &Origin) -> Option<&UnreachableReason> {
+        self.model.recovery_reason(origin)
     }
 
     pub(super) fn recovery_action(
@@ -2137,9 +2135,9 @@ impl TuiState {
             .model
             .connection()
             .recoveries()
-            .map(|(outlook, _)| outlook)
-            .filter(|outlook| {
-                self.recovery_action(outlook) != shaman_client_model::relays::RecoveryAction::Retry
+            .map(|(origin, _)| origin)
+            .filter(|origin| {
+                self.recovery_action(origin) != shaman_client_model::relays::RecoveryAction::Retry
             })
             .cloned()
             .collect();
@@ -2516,13 +2514,13 @@ impl TuiState {
 
     /// The loss an Origin is presenting: one that has outlived its grace and
     /// so is the reader's to see.
-    pub(super) fn presented_recovery(&self, outlook: &Origin) -> Option<RecoveryStatus> {
-        self.model.connection().presented_recovery(outlook).cloned()
+    pub(super) fn presented_recovery(&self, origin: &Origin) -> Option<RecoveryStatus> {
+        self.model.connection().presented_recovery(origin).cloned()
     }
 
     /// The Remote the banner above the composer answers for while it is
     /// Unreachable, as the shared model says — where the open Session lives,
-    /// else the Outlook — and the schedule its recovery is on.
+    /// else the Landing — and the schedule its recovery is on.
     pub(super) fn unreachable_remote(&self) -> Option<(&str, RecoveryStatus)> {
         self.model
             .unreachable_remote()
@@ -2538,8 +2536,8 @@ impl TuiState {
             && self.model.update().applying_overlay().is_none()
     }
 
-    /// Applies an event of the catalog the Outlook is turned toward, or of
-    /// the Client's own Server's lifecycle, heard from `origin`.
+    /// Applies an event of the catalog the Landing stands on, or of the
+    /// Client's own Server's lifecycle, heard from `origin`.
     fn invalidate_changed_ways(&mut self) {
         if let Some(ways) = self.model.reviewed_ways()
             && self
@@ -2761,7 +2759,7 @@ impl TuiState {
             | ManagedEvent::SessionLinkedPullRequestsChanged(_) => {}
             ManagedEvent::WorkspaceIconChanged(_)
             | ManagedEvent::WorkspaceDescriptionChanged(_)
-                if origin != self.model.outlook() => {}
+                if origin != self.model.landing_origin() => {}
             ManagedEvent::WorkspaceIconChanged(changed) => {
                 // Both listings and the model's Workspace Picker already took this.
                 for workspace in self.landing_workspaces_mut() {
@@ -2786,25 +2784,25 @@ impl TuiState {
 
     /// Applies the part of a catalog event that belongs to the merged Sidebar.
     /// The Origin is explicit because Session ids are only unique within it.
-    fn apply_sidebar_catalog_event(&mut self, outlook: &Origin, event: &ManagedEvent) {
+    fn apply_sidebar_catalog_event(&mut self, origin: &Origin, event: &ManagedEvent) {
         match event {
             ManagedEvent::SessionDeleted(deleted) => {
                 if self.rename_dialog.session()
-                    == Some(&SessionReference::new(outlook.clone(), deleted.session_id))
+                    == Some(&SessionReference::new(origin.clone(), deleted.session_id))
                 {
                     self.rename_dialog.close();
                 }
             }
             ManagedEvent::SessionTitleChanged(retitled) => {
                 self.rename_dialog.title_changed(
-                    &SessionReference::new(outlook.clone(), retitled.session_id),
+                    &SessionReference::new(origin.clone(), retitled.session_id),
                     &retitled.title,
                 );
             }
             _ => {}
         }
         self.sidebar
-            .take_catalog_event(self.model.sidebar_mut(), outlook, event);
+            .take_catalog_event(self.model.sidebar_mut(), origin, event);
     }
 
     /// Takes up a Settings snapshot the model has just taken as the whole
@@ -2862,7 +2860,7 @@ impl TuiState {
         if self.local_onboarded == Some(false)
             && !self.onboarding_taken
             && self.model.settings_received()
-            && *self.model.outlook() == Origin::Local
+            && *self.model.landing_origin() == Origin::Local
             && !self.onboarding.is_open()
         {
             self.open_onboarding(Opening::Offered);
@@ -3114,7 +3112,7 @@ impl TuiState {
     fn attaches_here(&self, reference: &SessionReference) -> bool {
         self.model.open().route() == Some(reference)
             || reference.origin == *self.model.open_origin()
-            || reference.origin == *self.model.outlook()
+            || reference.origin == *self.model.landing_origin()
     }
 
     fn apply_attached_session(
@@ -3317,7 +3315,7 @@ impl TuiState {
                 self.hyperlinks,
                 Some(TranscriptModelNames {
                     catalog: self.model_picker.catalog_names(),
-                    outlook: &reference.origin,
+                    origin: &reference.origin,
                     revision: self.model_picker.catalog_revision(&reference.origin),
                 }),
                 Some(SpawnPlaces {
@@ -3735,12 +3733,12 @@ impl TuiState {
         })
     }
 
-    /// Where the Directory Browser is rooted as it opens on `outlook`'s
-    /// Server: the directory the Landing would begin a Session in there.
-    fn browse_root(&self, outlook: &Origin) -> PathBuf {
+    /// Where the Directory Browser is rooted as it opens on `origin`'s Server:
+    /// the directory the Landing would begin a Session in there.
+    fn browse_root(&self, origin: &Origin) -> PathBuf {
         self.model
             .landing()
-            .browse_root(self.model.outlook(), outlook)
+            .browse_root(self.model.landing_origin(), origin)
     }
 
     /// Whether choosing in the Directory Browser lands the reader in the
@@ -4085,36 +4083,40 @@ impl TuiState {
         // The reader's own first Prompt, which no one sent on their behalf.
         let pending = PendingPrompt::users(provisional.prompt().clone());
         let diagrams = TranscriptDiagrams::default();
-        Some(self.transcript_cache.view_with_model_names(
-            self.model.transcript_plan(),
-            self.model.transcript_generation(),
-            snapshot,
-            &[&pending],
-            TranscriptDisclosure {
-                folds: &folds,
-                groups: &groups,
-                turns: &turns,
-                visibility: TranscriptVisibility::of(&self.settings().transcript),
-                grouping: Grouping::of(&self.settings().transcript),
-            },
-            &self.attachment_previews,
-            &self.visual_previews,
-            &diagrams,
-            theme,
-            width,
-            self.hyperlinks,
-            Some(TranscriptModelNames {
-                catalog: self.model_picker.catalog_names(),
-                outlook: self.model.outlook(),
-                revision: self.model_picker.catalog_revision(self.model.outlook()),
-            }),
-            Some(SpawnPlaces {
-                heading: self.model.outlook(),
-                pairings: &self.model.pairings(),
-                paths: self.model.checkouts_and_paths(),
-            }),
-            InterventionRows::Answered,
-        ))
+        Some(
+            self.transcript_cache.view_with_model_names(
+                self.model.transcript_plan(),
+                self.model.transcript_generation(),
+                snapshot,
+                &[&pending],
+                TranscriptDisclosure {
+                    folds: &folds,
+                    groups: &groups,
+                    turns: &turns,
+                    visibility: TranscriptVisibility::of(&self.settings().transcript),
+                    grouping: Grouping::of(&self.settings().transcript),
+                },
+                &self.attachment_previews,
+                &self.visual_previews,
+                &diagrams,
+                theme,
+                width,
+                self.hyperlinks,
+                Some(TranscriptModelNames {
+                    catalog: self.model_picker.catalog_names(),
+                    origin: self.model.landing_origin(),
+                    revision: self
+                        .model_picker
+                        .catalog_revision(self.model.landing_origin()),
+                }),
+                Some(SpawnPlaces {
+                    heading: self.model.landing_origin(),
+                    pairings: &self.model.pairings(),
+                    paths: self.model.checkouts_and_paths(),
+                }),
+                InterventionRows::Answered,
+            ),
+        )
     }
 
     pub(super) fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
@@ -4233,7 +4235,7 @@ pub enum ApplicationEvent {
     ReconnectGraceElapsed(Origin),
     Managed(ManagedEvent),
     OriginCatalog {
-        outlook: Origin,
+        origin: Origin,
         event: ManagedEvent,
     },
     Session(SessionEvent),
@@ -4288,9 +4290,9 @@ pub enum ApplicationEvent {
         request: SessionListRequest,
         error: String,
     },
-    /// The Workspace listing the Workspace Picker's Outlook's Server
-    /// answered with: its Workspaces, in the order it lists them, at the
-    /// revision it gave them.
+    /// The Workspace listing the Workspace Picker's Landing's Server answered
+    /// with: its Workspaces, in the order it lists them, at the revision it
+    /// gave them.
     WorkspacesListed {
         request: WorkspaceListRequest,
         listing: crate::protocol::WorkspaceListing,
@@ -4644,12 +4646,12 @@ pub enum ApplicationEvent {
         error: String,
     },
     WorkspaceResolved {
-        outlook: Origin,
+        origin: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         result: std::result::Result<crate::protocol::ResolvedWorkspace, String>,
     },
-    /// The Outlook's Server's answer to the Directory Browser's listing
+    /// The Landing's Server's answer to the Directory Browser's listing
     /// `listing_id`: the directory's children, or why it would not read them.
     DirectoryListed {
         listing_id: DirectoryListingId,
@@ -5091,7 +5093,7 @@ pub enum ApplicationTransition {
     ViewAndAttachSession(SessionReference),
     AttachSession(SessionReference),
     ListSessions(SessionListRequest),
-    /// Ask the Outlook's Server for the Workspaces its Workspace Registry
+    /// Ask the Landing's Server for the Workspaces its Workspace Registry
     /// lists, answering with [`ApplicationEvent::WorkspacesListed`] under the
     /// same request.
     ListWorkspaces(WorkspaceListRequest),
@@ -5124,11 +5126,11 @@ pub enum ApplicationTransition {
     /// Ask the Client's own Server to mark itself onboarded, as finishing or
     /// leaving Onboarding does. Every attached Client hears that it is.
     MarkOnboarded,
-    /// Ask the Client's own Server to re-read every Provider's Availability
-    /// for Onboarding, answering with [`ApplicationEvent::ProvidersRechecked`]
-    /// under the same `recheck`. The flow's own request rather than one of
-    /// the Model picker's listings, so it supersedes none of them whichever
-    /// Outlook is on screen.
+    /// Ask the Client's own Server to re-read every Provider's Availability for
+    /// Onboarding, answering with [`ApplicationEvent::ProvidersRechecked`]
+    /// under the same `recheck`. The flow's own request rather than one of the
+    /// Model picker's listings, so it supersedes none of them wherever the
+    /// Landing stands.
     RecheckProviders {
         recheck: uuid::Uuid,
     },
@@ -5235,8 +5237,7 @@ pub enum ApplicationTransition {
     },
     /// Withdraws the offer to pair back `id`.
     WithdrawOffer(uuid::Uuid),
-    /// Ask the Client's own Server for its Relays, whichever way the Outlook
-    /// is turned.
+    /// Ask the Client's own Server for its Relays, wherever the Landing stands.
     ListRelays(RelayRequest),
     /// Add the Relay at the address the reader typed to the Client's own
     /// Server.
@@ -5355,15 +5356,16 @@ pub enum ApplicationTransition {
     /// should keep open after the turn. Keeping the desired set in the
     /// transition lets headless clients observe the same ownership decision
     /// without establishing a network connection.
-    TurnOutlook {
-        outlook: Origin,
+    MoveLanding {
+        origin: Origin,
         catalog_origins: HashSet<Origin>,
     },
     /// Turn to one Server and land in a Workspace of its already chosen:
-    /// [`Self::TurnOutlook`] with the resolution [`Self::DetachSessionAndResolveWorkspace`]
-    /// asks for in place of where the Outlook last stood there.
-    TurnOutlookAndResolveWorkspace {
-        outlook: Origin,
+    /// [`Self::MoveLanding`] with the resolution
+    /// [`Self::DetachSessionAndResolveWorkspace`] asks for in place of where
+    /// the Landing last stood there.
+    MoveLandingAndResolveWorkspace {
+        origin: Origin,
         catalog_origins: HashSet<Origin>,
         request_id: u64,
         request: ResolveWorkspaceRequest,
@@ -5377,33 +5379,32 @@ pub enum ApplicationTransition {
     },
     CancelWorkspaceResolution(WorkspaceResolutionSurface),
     ResolveWorkspace {
-        outlook: Origin,
+        origin: Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         request: ResolveWorkspaceRequest,
     },
     /// Let go of whatever Session the client was on or on its way to, as
     /// [`Self::DetachSession`] does, for the Landing a Workspace chosen in the
-    /// Workspace Picker has opened, and ask `outlook`'s Server to resolve that
-    /// Workspace, answering as the [`WorkspaceResolutionSurface::WorkspacePicker`]
-    /// resolution `request_id`.
+    /// Workspace Picker has opened, and ask `origin`'s Server to resolve that
+    /// Workspace, answering as the
+    /// [`WorkspaceResolutionSurface::WorkspacePicker`] resolution `request_id`.
     DetachSessionAndResolveWorkspace {
-        outlook: Origin,
+        origin: Origin,
         request_id: u64,
         request: ResolveWorkspaceRequest,
     },
-    /// Ask `outlook`'s Server for its Sidekick Workspace, which it makes the
+    /// Ask `origin`'s Server for its Sidekick Workspace, which it makes the
     /// first time it is asked, and answer with it as the
     /// [`WorkspaceResolutionSurface::Sidekick`] resolution `request_id`.
     ResolveSidekickWorkspace {
-        outlook: Origin,
+        origin: Origin,
         request_id: u64,
     },
-    /// Ask `outlook`'s Server for the children of the directory `request`
-    /// names, for the Directory Browser, answering as its listing
-    /// `listing_id`.
+    /// Ask `origin`'s Server for the children of the directory `request` names,
+    /// for the Directory Browser, answering as its listing `listing_id`.
     ListDirectory {
-        outlook: Origin,
+        origin: Origin,
         listing_id: DirectoryListingId,
         request: crate::protocol::ListDirectoryRequest,
     },
@@ -5487,8 +5488,8 @@ impl Application {
     }
 
     /// Points this Client at its machine's Config root and reads user Themes
-    /// before its first frame. The same root remains in force across Outlook
-    /// changes because appearance belongs to the Client, not the Server being
+    /// before its first frame. The same root remains in force as the Landing
+    /// moves, because appearance belongs to the Client, not the Server being
     /// viewed.
     pub fn with_config_root(mut self, config_root: impl AsRef<Path>) -> Self {
         self.config_root = Some(config_root.as_ref().to_path_buf());
@@ -5853,7 +5854,7 @@ impl Application {
             .cloned()
             .or_else(|| self.state.provisional_reference())
             .map_or_else(
-                || PreviewScope::Landing(self.state.model.outlook().clone()),
+                || PreviewScope::Landing(self.state.model.landing_origin().clone()),
                 PreviewScope::Session,
             );
         let mode = PreviewMode::of(
@@ -5882,7 +5883,7 @@ impl Application {
             return ApplicationTransition::Continue;
         };
         let origin = self.state.model.open().route().map_or_else(
-            || self.state.model.outlook().clone(),
+            || self.state.model.landing_origin().clone(),
             |route| route.origin.clone(),
         );
         ApplicationTransition::FetchAttachment {
@@ -6050,22 +6051,22 @@ impl Application {
             let read = self.read_metrics_tab();
             self.state.asked_again.push(read);
         }
-        let outlook = self.state.model.outlook().clone();
-        if !moved.remotes.contains(&outlook) {
+        let origin = self.state.model.landing_origin().clone();
+        if !moved.remotes.contains(&origin) {
             return;
         }
-        if let Some(why) = self.state.model.why_browsing_not_allowed(&outlook) {
+        if let Some(why) = self.state.model.why_browsing_not_allowed(&origin) {
             if self.state.browser_choice_lands() && self.state.model.directory_browser().is_open() {
                 self.state.model.directory_browser_mut().refuse(why);
             }
-        } else if self.state.outlook_unresolved {
-            let surface = WorkspaceResolutionSurface::Outlook;
+        } else if self.state.landing_unresolved {
+            let surface = WorkspaceResolutionSurface::Landing;
             let request_id = self.state.begin_workspace_resolution(surface);
             let request = self.current_workspace_request();
             self.state
                 .asked_again
                 .push(ApplicationTransition::ResolveWorkspace {
-                    outlook,
+                    origin,
                     surface,
                     request_id,
                     request,
@@ -6186,12 +6187,12 @@ impl Application {
                     .apply_event(ClientEvent::OpeningLoadingDelayElapsed(moment));
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::ReconnectingElapsed(outlook) => {
-                self.state.present_reconnecting(&outlook);
+            ApplicationEvent::ReconnectingElapsed(origin) => {
+                self.state.present_reconnecting(&origin);
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::ReconnectGraceElapsed(outlook) => {
-                Ok(self.elapse_reconnect_grace(&outlook))
+            ApplicationEvent::ReconnectGraceElapsed(origin) => {
+                Ok(self.elapse_reconnect_grace(&origin))
             }
             ApplicationEvent::ClipboardRead { paste, read } => {
                 Ok(self.receive_clipboard_read(paste, read))
@@ -6367,8 +6368,8 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::Managed(event) => self.handle_managed_event(event),
-            ApplicationEvent::OriginCatalog { outlook, event } => {
-                self.handle_origin_catalog(outlook, event)
+            ApplicationEvent::OriginCatalog { origin, event } => {
+                self.handle_origin_catalog(origin, event)
             }
             ApplicationEvent::Session(event) => {
                 if let SessionEvent::Snapshot(snapshot) = &event {
@@ -6428,7 +6429,7 @@ impl Application {
                 })),
             ApplicationEvent::SessionCreated(snapshot) => self.take_created_session(snapshot),
             ApplicationEvent::SessionAttached(snapshot) => {
-                let reference = self.state.model.in_outlook(snapshot.session.id);
+                let reference = self.state.model.on_landing_origin(snapshot.session.id);
                 self.attach_session(reference, snapshot)
             }
             ApplicationEvent::OriginSessionAttached {
@@ -6767,7 +6768,7 @@ impl Application {
                 self.state.know_remote_icons(&remotes);
                 self.state
                     .connect_overlay
-                    .load_remotes(remotes, self.state.model.outlook());
+                    .load_remotes(remotes, self.state.model.landing_origin());
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RemoteListingFailed(error) => {
@@ -7107,7 +7108,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::WorkspaceResolved {
-                outlook,
+                origin,
                 surface,
                 request_id,
                 result,
@@ -7117,9 +7118,9 @@ impl Application {
                 let asked_of = match surface {
                     WorkspaceResolutionSurface::MovePicker
                     | WorkspaceResolutionSurface::MoveWorkspace => self.state.model.open_origin(),
-                    _ => self.state.model.outlook(),
+                    _ => self.state.model.landing_origin(),
                 };
-                if outlook != *asked_of
+                if origin != *asked_of
                     || !self.state.accept_workspace_resolution(surface, request_id)
                 {
                     return Ok(ApplicationTransition::Continue);
@@ -7127,11 +7128,12 @@ impl Application {
                 match result {
                     Ok(workspace) => {
                         // A Worktree chosen outright is where the reader now
-                        // stands. Another Workspace leaves the one they were
-                        // in to remember where they stood before the claim,
-                        // since adopting it lets go of the claim. An Outlook's
-                        // answer belongs to a turn that already let go of any
-                        // claim before it, so it settles nothing here.
+                        // stands. Another Workspace leaves the one they were in
+                        // to remember where they stood before the claim, since
+                        // adopting it lets go of the claim. The
+                        // Landing's own answer belongs to a move that already
+                        // let go of any claim before it, so it settles nothing
+                        // here.
                         match surface {
                             WorkspaceResolutionSurface::WorktreeList => {
                                 self.state.adopt_context(workspace.clone());
@@ -7158,7 +7160,7 @@ impl Application {
                                 self.state.model.worktree_picker_mut().close();
                                 Ok(ApplicationTransition::Continue)
                             }
-                            WorkspaceResolutionSurface::Outlook => {
+                            WorkspaceResolutionSurface::Landing => {
                                 self.state.adopt_context(workspace);
                                 Ok(ApplicationTransition::Continue)
                             }
@@ -7190,11 +7192,11 @@ impl Application {
                             // directory be read, it is asked again once one
                             // may be, and the Landing stands nowhere till then
                             // or till a Workspace is chosen.
-                            WorkspaceResolutionSurface::Outlook => {
-                                self.state.outlook_unresolved = true;
+                            WorkspaceResolutionSurface::Landing => {
+                                self.state.landing_unresolved = true;
                                 if self.state.model.landing_stands_nowhere() {
                                     self.state.model.landing_mut().turn_to(
-                                        &outlook,
+                                        &origin,
                                         (Workspace::directory(PathBuf::from(".")), None),
                                     );
                                 }
@@ -7237,19 +7239,15 @@ impl Application {
                                     .chosen_workspace
                                     .take()
                                     .expect("a workspace picker resolution names its choice");
-                                if self
-                                    .state
-                                    .model
-                                    .why_browsing_not_allowed(&outlook)
-                                    .is_some()
-                                {
+                                if self.state.model.why_browsing_not_allowed(&origin).is_some() {
                                     let listed = self.state.model.workspace_as_listed(chosen);
                                     self.state.adopt_context(listed);
                                     return Ok(ApplicationTransition::Continue);
                                 }
-                                let name = self
-                                    .state
-                                    .workspace_name(self.state.model.outlook(), &chosen.path);
+                                let name = self.state.workspace_name(
+                                    self.state.model.landing_origin(),
+                                    &chosen.path,
+                                );
                                 self.state.model.say_at_landing(format!(
                                     "Could not open the {name} workspace: {error}"
                                 ));
@@ -7929,14 +7927,14 @@ impl Application {
     /// cannot help until there is one, so the offer leads to that login
     /// instead — what `relay.login` does naming that Relay — and the Origin
     /// is tried again on its own schedule meanwhile.
-    fn retry_origin(&mut self, outlook: Origin) -> ApplicationTransition {
-        if !self.state.is_unreachable(&outlook) {
+    fn retry_origin(&mut self, origin: Origin) -> ApplicationTransition {
+        if !self.state.is_unreachable(&origin) {
             return ApplicationTransition::Continue;
         }
         use shaman_client_model::relays::{RecoveryAction, RelayRemedy};
-        match self.state.recovery_action(&outlook) {
+        match self.state.recovery_action(&origin) {
             RecoveryAction::PairAgain => {
-                let pin = outlook
+                let pin = origin
                     .remote_name()
                     .and_then(|name| self.state.model.remotes().named(name))
                     .map(|remote| remote.fingerprint.clone());
@@ -7954,11 +7952,11 @@ impl Application {
                 self.state.close_composer_mode();
                 self.state
                     .connect_overlay
-                    .open_for(&mut self.state.model.discovery, outlook);
+                    .open_for(&mut self.state.model.discovery, origin);
                 ApplicationTransition::BeginConnecting
             }
             RecoveryAction::Retry => ApplicationTransition::RetryCatalogOrigin(
-                self.state.model.sidebar_mut().retry_origin(outlook),
+                self.state.model.sidebar_mut().retry_origin(origin),
             ),
         }
     }
@@ -8312,18 +8310,18 @@ impl Application {
     /// The Origin a command's work is bound for, if it is bound for one.
     ///
     /// A command that only moves what the Client already holds — reading a
-    /// Transcript, walking the Sidebar, Settings, Themes, turning the Outlook,
-    /// leaving — answers `None`, because nothing it does has to reach a
-    /// Server. The rest answer the Origin they would act on: the Session's own
-    /// where the command names one, and otherwise the Outlook's, since that is
-    /// the Server everything which acts or begins answers for.
+    /// Transcript, walking the Sidebar, Settings, Themes, moving the Landing,
+    /// leaving — answers `None`, because nothing it does has to reach a Server.
+    /// The rest answer the Origin they would act on: the Session's own where
+    /// the command names one, and otherwise the Landing's, since that is the
+    /// Server everything which acts or begins answers for.
     fn command_origin(&self, command: &CommandId) -> Option<Origin> {
         match command {
             // A Prompt is delivered to the Session it was written for, or
-            // begins one on the Server the Outlook is turned toward.
+            // begins one on the Landing's Server.
             CommandId::SubmitSteer | CommandId::SubmitQueue => {
                 Some(self.state.model.open().reference().map_or_else(
-                    || self.state.model.outlook().clone(),
+                    || self.state.model.landing_origin().clone(),
                     |open| open.origin.clone(),
                 ))
             }
@@ -8827,12 +8825,12 @@ impl Application {
     /// Shows the Landing on `origin`, the machine the reader chose to begin
     /// on, moving it there where it stands elsewhere.
     pub(super) fn begin_on(&mut self, origin: Origin) -> ApplicationTransition {
-        if *self.state.model.outlook() == origin {
+        if *self.state.model.landing_origin() == origin {
             return self.open_landing();
         }
-        self.state.turn_outlook(origin.clone());
-        ApplicationTransition::TurnOutlook {
-            outlook: origin,
+        self.state.move_landing(origin.clone());
+        ApplicationTransition::MoveLanding {
+            origin,
             catalog_origins: self.state.catalog_origins(),
         }
     }
@@ -8966,14 +8964,14 @@ impl Application {
         if let Some(why) = self
             .state
             .model
-            .why_browsing_not_allowed(self.state.model.outlook())
+            .why_browsing_not_allowed(self.state.model.landing_origin())
         {
             self.state.model.worktree_picker_mut().fail(why);
             return ApplicationTransition::Continue;
         }
         let request_id = self.state.begin_workspace_resolution(surface);
         ApplicationTransition::ResolveWorkspace {
-            outlook: self.state.model.outlook().clone(),
+            origin: self.state.model.landing_origin().clone(),
             surface,
             request_id,
             request,
@@ -8984,7 +8982,7 @@ impl Application {
         self.state
             .model
             .landing()
-            .current_request(self.state.model.outlook())
+            .current_request(self.state.model.landing_origin())
     }
 
     fn handle_workspace_picker_command(
@@ -9094,7 +9092,7 @@ impl Application {
                 let request = self.workspace_landing_request(&session.origin, &workspace);
                 let surface = WorkspaceResolutionSurface::MoveWorkspace;
                 ApplicationTransition::ResolveWorkspace {
-                    outlook: session.origin,
+                    origin: session.origin,
                     surface,
                     request_id: self.state.begin_workspace_resolution(surface),
                     request,
@@ -9255,10 +9253,10 @@ impl Application {
         }
     }
 
-    /// Opens the Landing in `workspace`, one of the Server's the Outlook is
-    /// turned toward.
+    /// Opens the Landing in `workspace`, one of the Server's the Landing stands
+    /// on.
     pub(super) fn land_in_workspace(&mut self, workspace: Workspace) -> ApplicationTransition {
-        let request = self.workspace_landing_request(self.state.model.outlook(), &workspace);
+        let request = self.workspace_landing_request(self.state.model.landing_origin(), &workspace);
         self.land_in_chosen_workspace(workspace, request)
     }
 
@@ -9338,25 +9336,24 @@ impl Application {
         }
     }
 
-    /// Turns the Client to the Server of `origin`, where it is turned to
-    /// another, and has `land` open the Landing there.
+    /// Moves the Landing to `origin`, where it stands on another, and has `land` open the Landing there.
     pub(super) fn land_on(
         &mut self,
         origin: Origin,
         land: impl FnOnce(&mut Self) -> ApplicationTransition,
     ) -> ApplicationTransition {
-        let turned = origin != *self.state.model.outlook();
+        let turned = origin != *self.state.model.landing_origin();
         if turned {
-            self.state.turn_outlook_to_land(origin);
+            self.state.move_landing_to_stand(origin);
         }
         match land(self) {
             ApplicationTransition::DetachSessionAndResolveWorkspace {
-                outlook,
+                origin,
                 request_id,
                 request,
-            } if turned => ApplicationTransition::TurnOutlookAndResolveWorkspace {
+            } if turned => ApplicationTransition::MoveLandingAndResolveWorkspace {
                 catalog_origins: self.state.catalog_origins(),
-                outlook,
+                origin,
                 request_id,
                 request,
             },
@@ -9365,11 +9362,11 @@ impl Application {
     }
 
     /// Opens the Landing in `workspace` at once, letting go of whatever the
-    /// client was on, and asks the Outlook's Server to resolve `request` for
-    /// it. The Workspace Picker and the Directory Browser both choose this
-    /// way, so the answer is taken as the Workspace Picker's: it fills in the
-    /// Landing beneath whatever the reader has begun writing, a refusal is
-    /// said there, and a newer route lets go of it.
+    /// client was on, and asks the Landing's Server to resolve `request` for
+    /// it. The Workspace Picker and the Directory Browser both choose this way,
+    /// so the answer is taken as the Workspace Picker's: it fills in the
+    /// Landing beneath whatever the reader has begun writing, a refusal is said
+    /// there, and a newer route lets go of it.
     pub(super) fn land_in_chosen_workspace(
         &mut self,
         workspace: Workspace,
@@ -9383,10 +9380,10 @@ impl Application {
         if self
             .state
             .model
-            .why_browsing_not_allowed(self.state.model.outlook())
+            .why_browsing_not_allowed(self.state.model.landing_origin())
             .is_some()
         {
-            self.state.outlook_unresolved = false;
+            self.state.landing_unresolved = false;
             let listed = self.state.model.workspace_as_listed(workspace);
             self.state.adopt_context(listed);
             return ApplicationTransition::DetachSession;
@@ -9396,7 +9393,7 @@ impl Application {
             .begin_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
         self.state.chosen_workspace = Some((request_id, workspace));
         ApplicationTransition::DetachSessionAndResolveWorkspace {
-            outlook: self.state.model.outlook().clone(),
+            origin: self.state.model.landing_origin().clone(),
             request_id,
             request,
         }
@@ -9425,18 +9422,20 @@ impl Application {
         } else {
             DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing)
         };
-        let (outlook, stands_in) = match provenance.purpose() {
+        let (origin, stands_in) = match provenance.purpose() {
             Some(DestinationPurpose::Move { session }) => {
                 (session.origin.clone(), self.state.open_session_directory())
             }
-            Some(DestinationPurpose::Landing) | None => (self.state.model.outlook().clone(), None),
+            Some(DestinationPurpose::Landing) | None => {
+                (self.state.model.landing_origin().clone(), None)
+            }
         };
-        let execution_directory = stands_in.unwrap_or_else(|| self.state.browse_root(&outlook));
+        let execution_directory = stands_in.unwrap_or_else(|| self.state.browse_root(&origin));
         let ask =
             self.state
                 .model
                 .directory_browser_mut()
-                .open(outlook, execution_directory, provenance);
+                .open(origin, execution_directory, provenance);
         self.state.directory_browser.clear_pressed();
         self.state.directory_browser.window.open();
         self.state.close_composer_mode();
@@ -9517,10 +9516,10 @@ impl Application {
                     && self.state.model.directory_browser().focused_is_bare()
                 {
                     let surface = WorkspaceResolutionSurface::MoveWorkspace;
-                    let outlook = self.state.model.directory_browser().server().clone();
+                    let origin = self.state.model.directory_browser().server().clone();
                     let request = self.state.model.directory_browser().focused_resolution();
                     return ApplicationTransition::ResolveWorkspace {
-                        outlook,
+                        origin,
                         surface,
                         request,
                         request_id: self.state.begin_workspace_resolution(surface),
@@ -9591,7 +9590,7 @@ impl Application {
 
     fn list_directory(&self, ask: DirectoryListingAsk) -> ApplicationTransition {
         ApplicationTransition::ListDirectory {
-            outlook: self.state.model.directory_browser().server().clone(),
+            origin: self.state.model.directory_browser().server().clone(),
             listing_id: ask.listing_id,
             request: ask.request,
         }
@@ -9806,7 +9805,7 @@ impl Application {
                         SidebarActivation::Answered => ApplicationTransition::Continue,
                         // The `[unreachable]` row's offer is the banner's, on the
                         // same terms: a login where one is needed, else a retry.
-                        SidebarActivation::RetryOrigin(outlook) => self.retry_origin(outlook),
+                        SidebarActivation::RetryOrigin(origin) => self.retry_origin(origin),
                         // Enter and a press both arrive here, so both open the
                         // Session the same way: the route moves now and the
                         // attach follows it.
@@ -10459,13 +10458,13 @@ impl Application {
     /// Opens the Move picker on `session`, and reads it.
     fn open_move_picker(&mut self, session: SessionReference) -> ApplicationTransition {
         self.state.model.clear_composer_line();
-        let outlook = session.origin.clone();
+        let origin = session.origin.clone();
         self.state
             .model
             .worktree_picker_mut()
             .open(DestinationPurpose::Move { session });
         self.state.worktree_picker.window.open();
-        self.read_move_picker(outlook)
+        self.read_move_picker(origin)
     }
 
     /// Reads the open Session's own Repository for the Move picker, from where
@@ -10498,7 +10497,7 @@ impl Application {
         };
         let surface = WorkspaceResolutionSurface::MovePicker;
         ApplicationTransition::ResolveWorkspace {
-            outlook: origin,
+            origin,
             surface,
             request_id: self.state.begin_workspace_resolution(surface),
             request,
@@ -10860,7 +10859,7 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         self.state.clipboard_pastes.begin_upload(paste);
-        let origin = draft.origin(self.state.model.outlook()).clone();
+        let origin = draft.origin(self.state.model.landing_origin()).clone();
         ApplicationTransition::UploadAttachment { paste, origin, png }
     }
 
@@ -10942,9 +10941,9 @@ impl Application {
     /// One Origin's loss has outlived its grace, so it becomes the reader's to
     /// see: a banner above the composer for a Remote, and the whole-frame
     /// modal for this machine's own Server.
-    fn elapse_reconnect_grace(&mut self, outlook: &Origin) -> ApplicationTransition {
-        self.state.present_recovery(outlook);
-        if outlook == &Origin::Local && self.state.reconnect_overlay_visible() {
+    fn elapse_reconnect_grace(&mut self, origin: &Origin) -> ApplicationTransition {
+        self.state.present_recovery(origin);
+        if origin == &Origin::Local && self.state.reconnect_overlay_visible() {
             // The modal owns input, including the release that would end a drag.
             self.state.left_press = None;
         }
@@ -10972,7 +10971,7 @@ impl Application {
             event => {
                 let resolve_launch = matches!(&event, ManagedEvent::Connected(_))
                     && !self.state.initial_context_resolved
-                    && *self.state.model.outlook() == Origin::Local;
+                    && *self.state.model.landing_origin() == Origin::Local;
                 let had_session = self.state.model.open().projection().is_some();
                 let applied = self.state.apply(event);
                 // Answering as another build, the Server was updated under
@@ -10998,10 +10997,10 @@ impl Application {
                     self.state.initial_context_resolved = true;
                     let request_id = self
                         .state
-                        .begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
+                        .begin_workspace_resolution(WorkspaceResolutionSurface::Landing);
                     return Ok(ApplicationTransition::ResolveWorkspace {
-                        outlook: Origin::Local,
-                        surface: WorkspaceResolutionSurface::Outlook,
+                        origin: Origin::Local,
+                        surface: WorkspaceResolutionSurface::Landing,
                         request_id,
                         request: self.state.model.landing().launch_request(),
                     });
@@ -11059,7 +11058,7 @@ impl Application {
         }
         let mut asks = Vec::from_iter(self.after_remote_ended(&mut applied));
         let renames = shaman_client_model::remotes::RemoteRenames::from_renamed(&changed.renamed);
-        self.state.rename_outlook_memories(&renames);
+        self.state.rename_remote_memories(&renames);
         if let Some(renamed) = changed.open_renamed {
             asks.push(if renamed.hydrated {
                 ApplicationTransition::FollowRenamedSession {
@@ -11107,15 +11106,15 @@ impl Application {
         }
         self.state.landing_sent_home();
         if self.state.model.open().route().is_none() || applied.stepped_back.is_some() {
-            return Some(ApplicationTransition::TurnOutlook {
-                outlook: Origin::Local,
+            return Some(ApplicationTransition::MoveLanding {
+                origin: Origin::Local,
                 catalog_origins: self.state.catalog_origins(),
             });
         }
-        let surface = WorkspaceResolutionSurface::Outlook;
+        let surface = WorkspaceResolutionSurface::Landing;
         self.pending_workspace_resolution(surface)
             .map(|request_id| ApplicationTransition::ResolveWorkspace {
-                outlook: Origin::Local,
+                origin: Origin::Local,
                 surface,
                 request_id,
                 request: self.current_workspace_request(),
@@ -11124,27 +11123,27 @@ impl Application {
 
     fn handle_origin_catalog(
         &mut self,
-        outlook: Origin,
+        origin: Origin,
         event: ManagedEvent,
     ) -> Result<ApplicationTransition> {
         if let ManagedEvent::RemoteFailed { status, .. } = event {
-            let Some(name) = outlook.remote_name().map(str::to_owned) else {
+            let Some(name) = origin.remote_name().map(str::to_owned) else {
                 return Ok(ApplicationTransition::Continue);
             };
-            self.leave_metrics_machine(&outlook);
-            let mut applied = self.state.apply_origin_catalog(&outlook, event);
+            self.leave_metrics_machine(&origin);
+            let mut applied = self.state.apply_origin_catalog(&origin, event);
             let stood_there = applied.ended.is_some() || applied.landing_sent_home.is_some();
             if stood_there {
                 self.state.connect_overlay.remote_failed(&name, status);
             }
             if status == crate::protocol::RemoteStatus::Revoked {
-                self.state.purge_removed_tui_origin(&outlook);
+                self.state.purge_removed_tui_origin(&origin);
             } else {
-                self.state.model_picker.forget_origin(&outlook);
+                self.state.model_picker.forget_origin(&origin);
                 self.state
                     .sidebar
-                    .end_origin(self.state.model.sidebar_mut(), &outlook);
-                self.state.session_picker.end_origin(&outlook);
+                    .end_origin(self.state.model.sidebar_mut(), &origin);
+                self.state.session_picker.end_origin(&origin);
             }
             let first = self.after_remote_ended(&mut applied);
             self.state.sync_composer_completion();
@@ -11159,7 +11158,7 @@ impl Application {
             return Ok(first);
         }
         let had_session = self.state.model.open().projection().is_some();
-        self.state.apply_origin_catalog(&outlook, event);
+        self.state.apply_origin_catalog(&origin, event);
         if had_session && self.state.model.open().projection().is_none() {
             Ok(ApplicationTransition::SessionEnded)
         } else {
@@ -11175,18 +11174,18 @@ impl Application {
     /// A model search also follows catalogs and reachability. The
     /// Workspace listing of every Origin followed is kept, so the Workspace
     /// Picker turned toward it opens on it at once.
-    pub(super) fn accepts_catalog_event(&self, outlook: &Origin, event: &ManagedEvent) -> bool {
-        let listed_by_sidebar = self.state.model.sidebar().includes_origin(outlook);
-        let listed_by_picker = self.state.session_picker.includes_origin(outlook);
+    pub(super) fn accepts_catalog_event(&self, origin: &Origin, event: &ManagedEvent) -> bool {
+        let listed_by_sidebar = self.state.model.sidebar().includes_origin(origin);
+        let listed_by_picker = self.state.session_picker.includes_origin(origin);
         let named_by_aside = self
             .state
             .model
             .subagent_tree()
             .catalog_origins()
-            .contains(outlook);
+            .contains(origin);
         let mentioning = self.state.composer_completion.completing_model();
-        outlook == self.state.model.outlook()
-            || outlook == self.state.model.open_origin()
+        origin == self.state.model.landing_origin()
+            || origin == self.state.model.open_origin()
             || (mentioning && event.changes_model_mentions())
             // That an Origin is newer is said wherever the Landing stands.
             || matches!(event, ManagedEvent::ChangeSkipped)
@@ -11249,7 +11248,7 @@ impl Application {
             self.state
                 .model
                 .model_picker_mut()
-                .adopt_catalog(request.outlook().clone(), catalog.clone());
+                .adopt_catalog(request.origin().clone(), catalog.clone());
             if self.state.composer_completion.completing_model() {
                 self.state.sync_composer_completion();
             }
@@ -11258,7 +11257,7 @@ impl Application {
         self.state
             .model_picker
             .load(request, catalog, current.as_ref());
-        if accepted && request.outlook() == &Origin::Local {
+        if accepted && request.origin() == &Origin::Local {
             self.state.refresh_onboarding(Heard::Catalog);
         }
         if listing == CatalogListing::Complete {
@@ -11279,9 +11278,9 @@ impl Application {
         self.state
             .settings_panel
             .report_read_failure(request, &error);
-        // A failed listing of the Client's own Server is Onboarding's to
-        // retry too, whichever Outlook is on screen.
-        if accepted && request.outlook() == &Origin::Local {
+        // A failed listing of the Client's own Server is Onboarding's to retry
+        // too, wherever the Landing stands.
+        if accepted && request.origin() == &Origin::Local {
             self.state.onboarding.fail_listing(&error);
         }
         self.state.model_picker.fail(request, error);
@@ -12269,8 +12268,8 @@ impl Application {
                     .select_next(&mut self.state.model.discovery);
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::OutlookSelect => {
-                let Some(outlook) = self.state.connect_overlay.selected_outlook() else {
+            SemanticCommandId::LandingMove => {
+                let Some(origin) = self.state.connect_overlay.selected_origin() else {
                     return Ok(ApplicationTransition::Continue);
                 };
                 self.state
@@ -12278,10 +12277,10 @@ impl Application {
                     .close(&mut self.state.model.discovery);
                 let shown = self.state.model.open().route().is_none()
                     && self.state.model.provisional().is_none();
-                if shown && *self.state.model.outlook() == outlook {
+                if shown && *self.state.model.landing_origin() == origin {
                     return Ok(ApplicationTransition::Continue);
                 }
-                Ok(self.begin_on(outlook))
+                Ok(self.begin_on(origin))
             }
             SemanticCommandId::ConnectRestoreOrder => {
                 self.state.model.restore_invite_order();
@@ -14176,7 +14175,7 @@ impl Application {
                 Ok(self.take_session_listing_transition())
             }
             SemanticCommandId::RemoteRetry => Ok(match invocation.subject {
-                SemanticSubject::Origin(outlook) => self.retry_origin(outlook),
+                SemanticSubject::Origin(origin) => self.retry_origin(origin),
                 // Naming no Origin means the one in view, which is what a key
                 // press and the banner's own affordance both mean by it.
                 SemanticSubject::View => {
@@ -14234,17 +14233,17 @@ impl Application {
         }
     }
 
-    /// Asks the Outlook's Server for its Sidekick Workspace, so the Landing
+    /// Asks the Landing's Server for its Sidekick Workspace, so the Landing
     /// opens there once it answers: a Session begun there is a Sidekick's,
-    /// however it is begun, and each `/sidekick` begins a fresh one. The
-    /// reader stays where they are until the answer arrives, and stays there
-    /// told why if the Server refuses.
+    /// however it is begun, and each `/sidekick` begins a fresh one. The reader
+    /// stays where they are until the answer arrives, and stays there told why
+    /// if the Server refuses.
     fn resolve_sidekick_workspace(&mut self) -> ApplicationTransition {
         let request_id = self
             .state
             .begin_workspace_resolution(WorkspaceResolutionSurface::Sidekick);
         ApplicationTransition::ResolveSidekickWorkspace {
-            outlook: self.state.model.outlook().clone(),
+            origin: self.state.model.landing_origin().clone(),
             request_id,
         }
     }
@@ -14534,7 +14533,7 @@ impl Application {
             }
             SemanticCommandId::SettingsListCancel => panel.cancel_list_edit(),
             // The panel's Settings are the Client's own Server's, whose
-            // directories the browser lists however the Outlook is turned,
+            // directories the browser lists wherever the Landing stands,
             // starting where `/browse` would there. It stands over the editor
             // until a choice or Esc hands the keys back to it.
             SemanticCommandId::SettingsListBrowse => {
@@ -14650,7 +14649,7 @@ impl Application {
         }
         let edit = match (command, subject) {
             // The Roots are the Client's own Server's, whose directories the
-            // browser lists however the Outlook is turned, starting where
+            // browser lists wherever the Landing stands, starting where
             // `/browse` would there.
             (SemanticCommandId::OnboardingRootsBrowse, _) => {
                 if !self.state.onboarding.browses_roots() {
@@ -15528,9 +15527,9 @@ impl Application {
         let waiting = self.state.model.take_login_retries();
         waiting
             .into_iter()
-            .map(|outlook| {
+            .map(|origin| {
                 ApplicationTransition::RetryCatalogOrigin(
-                    self.state.model.sidebar_mut().retry_origin(outlook),
+                    self.state.model.sidebar_mut().retry_origin(origin),
                 )
             })
             .collect()
@@ -16084,8 +16083,8 @@ impl Application {
         self.state.rename_dialog.derivation()
     }
 
-    pub(super) fn outlook(&self) -> &Origin {
-        self.state.model.outlook()
+    pub(super) fn landing_origin(&self) -> &Origin {
+        self.state.model.landing_origin()
     }
 
     /// The Server of what is in view: the open Session's, and otherwise the

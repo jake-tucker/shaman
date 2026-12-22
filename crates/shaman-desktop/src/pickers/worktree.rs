@@ -38,7 +38,7 @@ pub(crate) const CANCEL: &str = "Cancel";
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.worktree_picker();
     let origin = window.model.worktree_picker_origin();
-    let outlook = origin.remote_name();
+    let machine = origin.remote_name();
     let unreachable = window.model.connection().is_unreachable(origin);
     let banner = crate::unreachable::dialog_banner(window, origin, "worktree-picker", kit);
     let c = &kit.c;
@@ -211,7 +211,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 prefix: "worktree-picker",
                 platform: window.platform,
                 title: TITLE,
-                outlook,
+                machine,
                 banner,
                 max_width: DIALOG_WIDTH,
                 max_height: DIALOG_MAX_HEIGHT,
@@ -554,7 +554,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             prefix: "worktree-picker",
             platform: window.platform,
             title,
-            outlook,
+            machine,
             banner,
             max_width: DIALOG_WIDTH,
             max_height: DIALOG_MAX_HEIGHT,

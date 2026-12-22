@@ -186,9 +186,9 @@ fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stan
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        window.turn_outlook(studio);
+        window.move_landing(studio);
     });
-    rt.update(|window, _| window.turn_outlook(Origin::Local));
+    rt.update(|window, _| window.move_landing(Origin::Local));
     settled(&mut rt);
     asked(&mut replies);
     assert!(
@@ -208,8 +208,8 @@ fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stan
     );
     let stands_in = asks.iter().find_map(|ask| match ask {
         Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: Origin::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
+            origin: Origin::Local,
+            surface: WorkspaceResolutionSurface::Landing,
             request,
             ..
         }) => Some(request.path.clone()),
@@ -468,13 +468,13 @@ fn toward_a_remote_the_band_says_on_studio_and_the_workspace_reading_is_preceded
     rt.update(|window, _| fixtures::turned(window, Origin::Remote("studio".to_owned())));
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
-    assert_eq!(text_of(&rt, "band-outlook"), "on studio");
+    assert_eq!(text_of(&rt, "band-origin"), "on studio");
     assert_eq!(said(&rt, "reading-remote-text"), "studio");
     assert!(rect(&rt, "reading-remote").right() <= rect(&rt, "reading-workspace").x);
 
     // This machine's Landing names no Remote.
     let (rt, _) = on_the_landing();
-    assert!(find(&rt, "band-outlook").is_none());
+    assert!(find(&rt, "band-origin").is_none());
     assert!(find(&rt, "reading-remote").is_none());
 }
 
@@ -1117,8 +1117,8 @@ fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered(
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
+            origin: Origin::Local,
+            surface: WorkspaceResolutionSurface::Landing,
             request_id: first,
             result: Ok(ResolvedWorkspace::directory(stale_root.clone())),
         },
@@ -1134,8 +1134,8 @@ fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered(
     hand(
         &mut rt,
         RuntimeEvent::WorkspaceResolved {
-            outlook: Origin::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
+            origin: Origin::Local,
+            surface: WorkspaceResolutionSurface::Landing,
             request_id: second,
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
         },

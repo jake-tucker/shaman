@@ -1365,7 +1365,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     });
     press(&mut served.rt, "scope-remote-studio");
     assert_eq!(text_of(&served.rt, "sidebar-scope-label"), "studio");
-    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(served.rt.state.model.landing_origin(), &Origin::Local);
 
     // The Remote's Session is listed and opening it reads it live through this machine's Server.
     let remote_row =
@@ -1473,7 +1473,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     );
 
     // Open the Remote's Session directly while the landing is on this machine.
-    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(served.rt.state.model.landing_origin(), &Origin::Local);
     press(&mut served.rt, &remote_row);
     served.until("opening the Remote's Session reads it live", |rt| {
         let open = rt.state.model.open().reference()?;
@@ -1483,7 +1483,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
             None
         }
     });
-    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(served.rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(
         served.rt.state.model.sidebar().scope(),
         &shaman_client_model::listing::ListingScope::AllWorkspaces
@@ -2003,9 +2003,9 @@ fn a_paired_remotes_notification_opens_its_session_and_leaves_the_landing_here()
             .set_notification_hold_delay(Duration::from_millis(5));
     });
 
-    // Outlook stays Local; the paired Remote's catalog is held automatically for Notifications.
+    // Landing stays Local; the paired Remote's catalog is held automatically for Notifications.
     served.until("paired Remote notification baseline is loaded", |rt| {
-        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         rt.state
             .model
             .notifications()
@@ -2039,7 +2039,7 @@ fn a_paired_remotes_notification_opens_its_session_and_leaves_the_landing_here()
     });
     served.rt.frame(1.0 / 60.0);
     assert_eq!(*served.recorded.brought_forward.borrow(), 1);
-    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(served.rt.state.model.landing_origin(), &Origin::Local);
     served.until("Remote Session opens", |rt| {
         (rt.state.model.open().reference() == Some(&remote_ref)).then_some(())
     });
@@ -2186,7 +2186,7 @@ fn unreachable_remote_open_session_states_words_intervention_and_transcript_catc
     });
     served.rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     let row = crate::sessions::key_of(&reference);
     served.until("Remote Session row appears in Sidebar", |rt| find(rt, &row));
@@ -2425,7 +2425,7 @@ fn unreachable_remote_refused_act_inside_grace_and_landing_on_two_servers() {
     });
     served.rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     served.until("Landing reading for studio resolves", |rt| {
         rt.state
@@ -2527,7 +2527,7 @@ fn unreachable_remote_unheld_session_waits_and_opens_automatically_on_two_server
     });
     served.rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     let row = crate::sessions::key_of(&reference);
     served.until("unheld Remote Session row appears in Sidebar", |rt| {
@@ -2602,7 +2602,7 @@ fn unreachable_remote_provisional_beginning_caught_on_its_way_asks_again_once_on
     });
     served.rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     served.until("Landing reading for studio resolves", |rt| {
         rt.state
@@ -2727,7 +2727,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
 
     served.rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     let row = crate::sessions::key_of(&reference);
     served.until("Remote Session row appears in Sidebar", |rt| find(rt, &row));
@@ -2748,7 +2748,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
     served.until(
         "local removal leaves for Local Landing with notice strip",
         |rt| {
-            (*rt.state.model.outlook() == shaman::protocol::Origin::Local
+            (*rt.state.model.landing_origin() == shaman::protocol::Origin::Local
                 && rt.state.model.open().route().is_none()
                 && find(rt, "notice-strip-text").is_some())
             .then_some(())
@@ -2809,7 +2809,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
 
     served.rt.update({
         let remote = remote.clone();
-        move |w, _| w.turn_outlook(remote)
+        move |w, _| w.move_landing(remote)
     });
     served.until("Remote Session row appears again in Sidebar", |rt| {
         find(rt, &row)
@@ -2839,7 +2839,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
     served.until(
         "remote revocation leaves for Local Landing with notice strip",
         |rt| {
-            (*rt.state.model.outlook() == shaman::protocol::Origin::Local
+            (*rt.state.model.landing_origin() == shaman::protocol::Origin::Local
                 && rt.state.model.open().route().is_none()
                 && find(rt, "notice-strip-text").is_some())
             .then_some(())
@@ -2884,7 +2884,7 @@ fn pairing_revoked_under_open_session_from_each_end_leaves_for_landing_on_two_se
 }
 
 #[test]
-fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_servers() {
+fn pairing_revoked_while_landing_is_elsewhere_removes_rows_silently_on_two_servers() {
     let tokio = runtime();
     let local = tokio.block_on(TestServer::start("desktop-revoke-local-2"));
     tokio
@@ -2920,7 +2920,7 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
         (rt.state.model.open().reference() == Some(&local_ref)).then_some(())
     });
 
-    // Revoke from studio while Outlook is Local: studio's row leaves and nothing is said.
+    // Revoke from studio while the Landing is Local: studio's row leaves and nothing is said.
     let peers = tokio
         .block_on(studio.user.list_peers())
         .expect("list Peers on studio");
@@ -2932,10 +2932,10 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     });
     assert!(
         find(&served.rt, "notice-strip-text").is_none(),
-        "nothing is said when Outlook was turned elsewhere"
+        "nothing is said when the Landing stood elsewhere"
     );
     assert_eq!(
-        served.rt.state.model.outlook(),
+        served.rt.state.model.landing_origin(),
         &shaman::protocol::Origin::Local
     );
     assert_eq!(served.rt.state.model.open().reference(), Some(&local_ref));
@@ -2957,7 +2957,7 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     });
     assert!(
         find(&served.rt, "notice-strip-text").is_none(),
-        "nothing is said on local removal when Outlook was turned elsewhere"
+        "nothing is said on local removal when the Landing stood elsewhere"
     );
     assert_eq!(served.rt.state.model.open().reference(), Some(&local_ref));
 

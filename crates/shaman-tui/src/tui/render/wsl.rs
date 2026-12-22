@@ -592,7 +592,7 @@ fn render_handoff(
             col = col.saturating_add(2);
         }
         let label = match action {
-            WslHandoffAction::SwitchOutlook => format!("[{}]", view.switch_outlook_label),
+            WslHandoffAction::BeginThere => format!("[{}]", view.begin_there_label),
             WslHandoffAction::CopyCommand => "[Copy command]".to_owned(),
             WslHandoffAction::Done => "[Done]".to_owned(),
         };

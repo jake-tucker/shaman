@@ -346,8 +346,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         }
         list = list.child(match entry {
             Entry::Active(row) => rows::active(&drawing, row, kit),
-            Entry::Unreachable(outlook) => rows::unreachable(window, outlook, kit),
-            Entry::Withheld(outlook) => rows::withheld(window, outlook, kit),
+            Entry::Unreachable(origin) => rows::unreachable(window, origin, kit),
+            Entry::Withheld(origin) => rows::withheld(window, origin, kit),
             Entry::Heading(total) => rows::heading(&drawing, *total, kit),
             Entry::Settled(row) => rows::settled(&drawing, row, kit),
             Entry::ShowMore(count) => rows::show_more(&drawing, *count, kit),
@@ -555,10 +555,10 @@ impl Window {
 
     /// Retries an Unreachable Remote's catalog stream and listing immediately, as "Try again" on its `[unreachable]`
     /// row or the composer line (or `⌘R` / `Ctrl+R`) asks.
-    pub(crate) fn retry_unreachable_origin(&mut self, outlook: Origin) {
+    pub(crate) fn retry_unreachable_origin(&mut self, origin: Origin) {
         self.sidebar.unreachable_menu = None;
-        self.model.begin_retry_origin(&outlook);
-        let request = self.model.sidebar_mut().retry_origin(outlook);
+        self.model.begin_retry_origin(&origin);
+        let request = self.model.sidebar_mut().retry_origin(origin);
         self.reply(vec![Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(
             request,
         ))]);

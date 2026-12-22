@@ -1,8 +1,8 @@
-//! The Directory Browser: opening it by `/browse` or its chord at the
-//! Landing's Execution Directory, walking and opening its tree, the listings
-//! the Outlook's Server answers it with, the path field that re-roots and
-//! narrows the tree as it is typed, choosing a directory to land in, the
-//! pointer and wheel driving the tree, and closing it.
+//! The Directory Browser: opening it by `/browse` or its chord at the Landing's
+//! Execution Directory, walking and opening its tree, the listings the
+//! Landing's Server answers it with, the path field that re-roots and narrows
+//! the tree as it is typed, choosing a directory to land in, the pointer and
+//! wheel driving the tree, and closing it.
 //!
 //! Every directory here is one the Client's own disk does not hold, so a row
 //! the tree draws can only have come from the Server's answer. Each is rooted
@@ -57,12 +57,12 @@ fn the_browse_command_opens_the_browser_rooted_at_the_execution_directory() {
     let mut application = landing_in_subdirectory(&workspace, &here);
     type_terminal_text(&mut application, "/browse");
 
-    let (outlook, _, request) = expect_listing(key(&mut application, KeyCode::Enter));
+    let (origin, _, request) = expect_listing(key(&mut application, KeyCode::Enter));
 
     assert_eq!(
-        outlook,
+        origin,
         Origin::Local,
-        "the outlook's server is asked for its directories"
+        "the landing's server is asked for its directories"
     );
     assert_eq!(
         request,
@@ -96,9 +96,9 @@ fn the_leader_chord_opens_the_browser() {
 }
 
 /// The Landing working in a subdirectory of a Worktree names it beneath the
-/// composer, and that name is a way in: pressing it opens the browser rooted
-/// at the subdirectory, its root row focused and its children asked of the
-/// Outlook's Server.
+/// composer, and that name is a way in: pressing it opens the browser rooted at
+/// the subdirectory, its root row focused and its children asked of the
+/// Landing's Server.
 #[test]
 fn pressing_the_landing_s_subdirectory_opens_the_browser_rooted_there() {
     let main = directory(&["nowhere", "repo", "main"]);
@@ -106,12 +106,12 @@ fn pressing_the_landing_s_subdirectory_opens_the_browser_rooted_there() {
     let source = linked.join("src");
     let mut application = landing_in_worktree_subdirectory(&main, &linked, &source);
 
-    let (outlook, _, request) = expect_listing(press_on(&mut application, "src"));
+    let (origin, _, request) = expect_listing(press_on(&mut application, "src"));
 
     assert_eq!(
-        outlook,
+        origin,
         Origin::Local,
-        "the outlook's server is asked for its directories"
+        "the landing's server is asked for its directories"
     );
     assert_eq!(
         request,
@@ -226,9 +226,9 @@ fn a_directory_s_children_are_asked_for_only_when_it_is_opened() {
         ApplicationTransition::Continue,
         "walking onto a row asks nothing of the server"
     );
-    let (outlook, listing_id, request) = expect_listing(key(&mut application, KeyCode::Char(' ')));
+    let (origin, listing_id, request) = expect_listing(key(&mut application, KeyCode::Char(' ')));
 
-    assert_eq!(outlook, Origin::Local);
+    assert_eq!(origin, Origin::Local);
     assert_eq!(
         request,
         ListDirectoryRequest {
@@ -1151,10 +1151,10 @@ fn an_unreachable_remote_refuses_to_open_the_browser() {
 }
 
 #[test]
-fn the_browser_lists_the_directories_of_the_server_the_outlook_is_turned_toward() {
+fn the_browser_lists_the_directories_of_the_server_the_landing_stands_on() {
     let mut application = application_looking_at_studio();
 
-    let (outlook, _, _) = expect_listing(
+    let (origin, _, _) = expect_listing(
         application
             .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
                 SemanticCommandId::WorkspaceBrowse,
@@ -1163,7 +1163,7 @@ fn the_browser_lists_the_directories_of_the_server_the_outlook_is_turned_toward(
     );
 
     assert_eq!(
-        outlook,
+        origin,
         Origin::Remote("studio".to_owned()),
         "a remote's directories are read on the remote, never on this client"
     );
@@ -1262,11 +1262,11 @@ fn enter_chooses_the_focused_directory_and_lands_there_once_the_server_answers()
 
     let choice = key(&mut application, KeyCode::Enter);
 
-    let (outlook, surface, request) = expect_choice(&choice);
+    let (origin, surface, request) = expect_choice(&choice);
     assert_eq!(
-        outlook,
+        origin,
         Origin::Local,
-        "the outlook's server is asked where the directory chosen stands"
+        "the landing's server is asked where the directory chosen stands"
     );
     assert_eq!(
         surface,
@@ -1499,9 +1499,9 @@ fn a_newer_choice_supersedes_a_directory_still_resolving() {
     assert_eq!(next_session_directory(&mut application), beta);
 }
 
-/// The Remote the Outlook is turned toward may stop answering while the
-/// browser stands open. Choosing is then refused as the Workspace Picker's
-/// choice is: nothing is asked of the Remote and the reader is told why.
+/// The Remote the Landing stands on may stop answering while the browser stands
+/// open. Choosing is then refused as the Workspace Picker's choice is: nothing
+/// is asked of the Remote and the reader is told why.
 #[test]
 fn choosing_is_refused_while_the_remote_has_stopped_answering() {
     let mut application = application_looking_at_studio();
@@ -1767,12 +1767,12 @@ fn a_bare_repository_is_marked_as_such() {
     );
 }
 
-/// A directory that is already one of the Outlook's Workspaces, as the
-/// Sidebar's listing knows them, wears that Workspace's Icon, which gives
-/// way to `[workspace]` while Icons are hidden; one with no Icon is drawn as
-/// any other directory is.
+/// A directory that is already one of the Landing's Workspaces, as the
+/// Sidebar's listing knows them, wears that Workspace's Icon, which gives way
+/// to `[workspace]` while Icons are hidden; one with no Icon is drawn as any
+/// other directory is.
 #[test]
-fn a_directory_that_is_one_of_the_outlook_s_workspaces_wears_its_icon() {
+fn a_directory_that_is_one_of_the_landing_s_workspaces_wears_its_icon() {
     let here = directory(&["nowhere", "here"]);
     let sessions = vec![
         session_in(&here.join("iconed"), Some("dev-rust")),
@@ -1802,12 +1802,12 @@ fn a_directory_that_is_one_of_the_outlook_s_workspaces_wears_its_icon() {
     );
 }
 
-/// A Workspace the Workspace Picker's listing knows is one of the Outlook's
-/// Workspaces as much as one the Sidebar's knows: with the Sidebar hidden
-/// from the start, so it never lists, a browser the picker opens draws each
-/// Workspace the picker just drew wearing its Icon, and marks only the
-/// current one current. What either listing knows is the Outlook's own, so
-/// turning toward another Server leaves it behind.
+/// A Workspace the Workspace Picker's listing knows is one of the Landing's
+/// Workspaces as much as one the Sidebar's knows: with the Sidebar hidden from
+/// the start, so it never lists, a browser the picker opens draws each
+/// Workspace the picker just drew wearing its Icon, and marks only the current
+/// one current. What either listing knows is the Landing's own, so turning
+/// toward another Server leaves it behind.
 #[test]
 fn a_workspace_the_workspace_picker_listed_wears_its_icon_while_the_sidebar_is_hidden() {
     let here = directory(&["nowhere", "here"]);
@@ -1862,9 +1862,9 @@ fn a_workspace_the_workspace_picker_listed_wears_its_icon_while_the_sidebar_is_h
     );
 
     crate::tui_rendering::connecting::turn_to_studio(&mut application);
-    let (outlook, listing_id, _) =
+    let (origin, listing_id, _) =
         expect_listing(invoke(&mut application, SemanticCommandId::WorkspaceBrowse));
-    assert_eq!(outlook, Origin::Remote("studio".to_owned()));
+    assert_eq!(origin, Origin::Remote("studio".to_owned()));
     answer_with(
         &mut application,
         listing_id,
@@ -2772,9 +2772,9 @@ fn an_answer_for_a_leading_part_since_typed_over_moves_nothing() {
     assert_eq!(tree(&application), ["› ▾ gamma", "    ▸ fresh"]);
 }
 
-/// The path field is spelled as the Outlook's Server spells its paths, which
-/// for a Remote need not be as this Client spells its own: these are wire
-/// paths of both platforms, exercised whichever one the tests run on.
+/// The path field is spelled as the Landing's Server spells its paths, which
+/// for a Remote need not be as this Client spells its own: these are wire paths
+/// of both platforms, exercised whichever one the tests run on.
 #[test]
 fn the_path_field_takes_the_separator_of_the_server_whatever_this_client_runs_on() {
     for (home, separator) in [("/srv/home", '/'), (r"C:\Users\home", '\\')] {
@@ -4090,14 +4090,14 @@ fn a_press_past_the_interval_on_the_cell_a_drive_was_opened_from_opens_the_row_d
     assert_eq!(focused(&application), "Music");
 }
 
-/// A Client turned toward a Remote on Windows, its Landing working at that
+/// A Client whose Landing stands on a Remote on Windows, at that
 /// Remote's `drive` and the browser open there, the drive listed with plain
 /// children by name and the drive list named as its parent.
 fn browsing_a_windows_drive(drive: &str, children: &[&str]) -> Application {
     browsing_on_windows(drive, Some(DRIVE_LIST), children)
 }
 
-/// A Client turned toward a Remote on Windows, its Landing working at that
+/// A Client whose Landing stands on a Remote on Windows, at that
 /// Remote's `directory` and the browser open there, the directory listed with
 /// `parent` and plain children by name. The Remote has said its paths are
 /// Windows', so the Client names them as Windows does on every platform.
@@ -4109,7 +4109,7 @@ fn browsing_on_windows(directory: &str, parent: Option<&str>, children: &[&str])
     let mut application = application_looking_at_studio();
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
+            origin: Origin::Remote("studio".to_owned()),
             event: ManagedEvent::SessionCatalogReconciled(SessionCatalogSnapshot {
                 workspace_paths: WorkspacePaths {
                     home: None,
@@ -4234,11 +4234,11 @@ fn landing_resolved_to(launched: &Path, resolved: ResolvedWorkspace) -> Applicat
             ready_health(fixture_instance_id(), 42_424),
         )))
         .expect("connect the application");
-    let (outlook, surface, request_id, _) =
+    let (origin, surface, request_id, _) =
         workspace_resolution(&launch).expect("connecting resolves where the client launched");
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result: Ok(resolved),
@@ -4250,8 +4250,8 @@ fn landing_resolved_to(launched: &Path, resolved: ResolvedWorkspace) -> Applicat
 /// The Spinner's first frame, which is what a reading on its way shows.
 const SPINNER: char = '⠋';
 
-/// The Workspace resolution choosing asked for: the Outlook asked, the
-/// surface its answer is taken by, and the request.
+/// The Workspace resolution choosing asked for: the Origin asked, the surface
+/// its answer is taken by, and the request.
 fn expect_choice(
     transition: &ApplicationTransition,
 ) -> (Origin, WorkspaceResolutionSurface, ResolveWorkspaceRequest) {
@@ -4261,9 +4261,9 @@ fn expect_choice(
              the server to resolve the directory chosen, not {transition:?}"
         );
     };
-    let (outlook, surface, _, request) =
+    let (origin, surface, _, request) =
         workspace_resolution(transition).expect("choosing asks for a workspace resolution");
-    (outlook, surface, request)
+    (origin, surface, request)
 }
 
 /// The Server's answer to the resolution `choice` asked for.
@@ -4272,11 +4272,11 @@ fn resolve(
     choice: &ApplicationTransition,
     result: Result<ResolvedWorkspace, String>,
 ) -> ApplicationTransition {
-    let (outlook, surface, request_id, _) =
+    let (origin, surface, request_id, _) =
         workspace_resolution(choice).expect("choosing asks for a workspace resolution");
     application
         .handle_event(ApplicationEvent::WorkspaceResolved {
-            outlook,
+            origin,
             surface,
             request_id,
             result,
@@ -4547,14 +4547,14 @@ fn expect_listing(
     transition: ApplicationTransition,
 ) -> (Origin, DirectoryListingId, ListDirectoryRequest) {
     let ApplicationTransition::ListDirectory {
-        outlook,
+        origin,
         listing_id,
         request,
     } = transition
     else {
         panic!("the browser asks the server for a directory's children, not {transition:?}");
     };
-    (outlook, listing_id, request)
+    (origin, listing_id, request)
 }
 
 /// The Server's listing of `root` with plain child directories named

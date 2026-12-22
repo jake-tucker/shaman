@@ -138,7 +138,7 @@ fn studio_restarts(application: &mut Application, restored: SessionSnapshot) {
     studio_stops_answering(application, 1, Duration::from_millis(1));
     application
         .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: studio(),
+            origin: studio(),
             event: ManagedEvent::RemoteRecovered,
         })
         .expect("studio answers again");
