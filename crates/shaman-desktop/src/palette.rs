@@ -703,7 +703,7 @@ impl Window {
         self.set_model_focus(FocusedSurface::Sidebar);
         self.composer.focused = false;
         self.sidebar.search.focused = false;
-        self.sidebar.choosing_scope = true;
+        self.open_scopes();
         self.synced_surface = Some(self.model.key_surface());
         tx.focus_when_shown("sidebar-scope", false);
     }

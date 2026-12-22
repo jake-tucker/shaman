@@ -214,6 +214,12 @@ impl Window {
         tx.focus_when_shown(machine_key(self.model.landing_origin()), true);
     }
 
+    /// Opens the Sidebar's scopes, in place of the machines to begin on: one of the two menus stands open at a time.
+    pub(crate) fn open_scopes(&mut self) {
+        self.machine_choice = None;
+        self.sidebar.choosing_scope = true;
+    }
+
     /// Closes whichever menu of scopes or machines stands open, saying which surface held the keys as the machines
     /// were opened.
     pub(crate) fn leave_machine_choice(&mut self) -> Option<KeySurface> {

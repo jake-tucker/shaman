@@ -1248,7 +1248,7 @@ impl Window {
         let picker_asks = self.close_all_pickers();
         self.wsl.return_to = Some(if let Some(key) = opener {
             WslReturn::Settings(key)
-        } else if sidebar && previous.is_none() {
+        } else if sidebar {
             WslReturn::Sidebar
         } else {
             WslReturn::Surface(previous.unwrap_or_else(|| self.model.key_surface()))

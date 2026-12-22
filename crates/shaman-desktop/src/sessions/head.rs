@@ -256,7 +256,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             if window.sidebar.choosing_scope || window.choosing_machine_in_the_sidebar() {
                 window.dismiss_machine_choice(tx);
             } else {
-                window.sidebar.choosing_scope = true;
+                window.open_scopes();
             }
         });
     let mut menu = Menu::new("scope-menu")

@@ -137,6 +137,19 @@ fn the_command_opens_the_same_list_at_the_reading() {
 }
 
 #[test]
+fn the_sidebars_scopes_open_in_place_of_the_list_at_the_reading() {
+    let mut rt = landed(&[("studio", RemoteStatus::Available)]);
+    connect(&mut rt);
+    assert!(rt.state.choosing_machine_at_the_landing());
+    rt.update(|window, tx| {
+        assert!(window.run_command(SemanticCommandId::SidebarScopeChoose, tx));
+    });
+    settle(&mut rt);
+    assert!(rt.state.sidebar.choosing_scope);
+    assert!(rt.state.machine_choice.is_none());
+}
+
+#[test]
 fn the_keyboard_opens_the_list_from_the_reading_and_is_returned_to_it() {
     let mut rt = landed(&[("studio", RemoteStatus::Available)]);
     rt.update(|window, tx| {
