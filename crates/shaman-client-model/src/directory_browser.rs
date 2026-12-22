@@ -996,9 +996,15 @@ mod tests {
     #[test]
     fn a_choice_answers_where_the_browser_was_opened_from_and_so_its_purpose() {
         for provenance in [
-            DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing),
-            DirectoryBrowserProvenance::FromWorkspacePicker(DestinationPurpose::Landing),
-            DirectoryBrowserProvenance::FromMovePicker(DestinationPurpose::Landing),
+            DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing(
+                crate::landing::LandedBy::Choice,
+            )),
+            DirectoryBrowserProvenance::FromWorkspacePicker(DestinationPurpose::Landing(
+                crate::landing::LandedBy::Choice,
+            )),
+            DirectoryBrowserProvenance::FromMovePicker(DestinationPurpose::Landing(
+                crate::landing::LandedBy::Choice,
+            )),
             DirectoryBrowserProvenance::FromListEditor,
         ] {
             let mut browser = DirectoryBrowser::default();
@@ -1016,7 +1022,9 @@ mod tests {
         let ask = browser.open(
             Origin::Local,
             root(),
-            DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing),
+            DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing(
+                crate::landing::LandedBy::Choice,
+            )),
         );
         assert!(!browser.can_go_up());
         browser.load(

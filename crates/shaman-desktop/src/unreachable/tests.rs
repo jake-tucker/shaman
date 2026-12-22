@@ -616,7 +616,9 @@ fn open_workspace_dialog_stays_open_shows_reason_keeps_rows_disabled_and_carries
             fixtures::landing_moved(w, remote.clone());
             fixtures::landing_in_repository(w);
             let request = w.model.open_workspace_picker(
-                shaman_client_model::destination::DestinationPurpose::Landing,
+                shaman_client_model::destination::DestinationPurpose::Landing(
+                    shaman_client_model::landing::LandedBy::Choice,
+                ),
             );
             let workspace = Workspace::directory(fixtures::workspace().join("api"));
             w.model.workspace_picker_mut().load(
@@ -699,9 +701,11 @@ fn open_worktree_dialog_stays_open_shows_reason_inside_grace_on_refused_act_and_
                 availability: shaman_protocol::SourceControlAvailability::Available,
             });
             w.model.adopt_landing(resolved.clone());
-            w.model
-                .worktree_picker_mut()
-                .open(shaman_client_model::destination::DestinationPurpose::Landing);
+            w.model.worktree_picker_mut().open(
+                shaman_client_model::destination::DestinationPurpose::Landing(
+                    shaman_client_model::landing::LandedBy::Choice,
+                ),
+            );
             w.model.worktree_picker_mut().load(resolved);
         }
     });
@@ -768,7 +772,9 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
             fixtures::landing_moved(w, remote.clone());
             fixtures::landing_in_repository(w);
             // Open Workspace Picker first, then step into Directory Browser with FromWorkspacePicker provenance.
-            let ws_req = w.model.open_workspace_picker(DestinationPurpose::Landing);
+            let ws_req = w.model.open_workspace_picker(DestinationPurpose::Landing(
+                shaman_client_model::landing::LandedBy::Choice,
+            ));
             w.model.workspace_picker_mut().load(
                 &ws_req,
                 WorkspaceListing {
@@ -784,7 +790,9 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
             let ask = w.model.directory_browser_mut().open(
                 remote.clone(),
                 root.clone(),
-                DirectoryBrowserProvenance::FromWorkspacePicker(DestinationPurpose::Landing),
+                DirectoryBrowserProvenance::FromWorkspacePicker(DestinationPurpose::Landing(
+                    shaman_client_model::landing::LandedBy::Choice,
+                )),
             );
             w.model.directory_browser_mut().load(
                 ask.listing_id,
@@ -851,7 +859,9 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
             let ask = w.model.directory_browser_mut().open(
                 remote.clone(),
                 root,
-                DirectoryBrowserProvenance::FromWorkspacePicker(DestinationPurpose::Landing),
+                DirectoryBrowserProvenance::FromWorkspacePicker(DestinationPurpose::Landing(
+                    shaman_client_model::landing::LandedBy::Choice,
+                )),
             );
             let _ = w
                 .model

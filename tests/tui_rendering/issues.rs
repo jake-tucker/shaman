@@ -1999,6 +1999,57 @@ fn an_issue_no_workspace_holds_asks_which_to_begin_in() {
     assert_shows(&desk.frame(WIDE), &["#12 The menu wobbles [×]"]);
 }
 
+/// What is picked for an issue is where that issue begins. What the reader
+/// picks after it is where they choose to begin, and is remembered.
+#[test]
+fn a_workspace_picked_for_an_issue_is_not_remembered_and_one_picked_later_is() {
+    let root = crate::tui_rendering::support::workspace_dir();
+    let mut desk = Desk::arrive();
+    desk.holds(&[]);
+    desk.lists(vec![summary("acme/widgets", "12", "The menu wobbles", 5)]);
+    desk.press(KeyCode::Char('S'));
+    let ApplicationTransition::ListWorkspaces(for_the_issue) =
+        desk.app.take_asked_again().remove(0)
+    else {
+        panic!("the reader picks a workspace for it")
+    };
+    let pick = |desk: &mut Desk, request, moves: usize| {
+        desk.app
+            .handle_event(ApplicationEvent::WorkspacesListed {
+                request,
+                listing: crate::tui_rendering::support::workspace_listing(vec![
+                    Workspace::directory(root.path().to_owned()),
+                ]),
+            })
+            .expect("the workspaces are listed");
+        for _ in 0..moves {
+            desk.press(KeyCode::Down);
+        }
+        let chosen = desk.press(KeyCode::Enter);
+        crate::tui_rendering::support::answer_workspace_resolution(&mut desk.app, chosen);
+        desk.app
+            .take_asked_again()
+            .into_iter()
+            .filter(|ask| matches!(ask, ApplicationTransition::RememberLandingChoice(_)))
+            .count()
+    };
+    assert_eq!(pick(&mut desk, for_the_issue, 1), 0);
+    assert_eq!(
+        desk.app.client_model().landing().workspace().path,
+        shaman::paths::canonical(root.path()).unwrap()
+    );
+    let ApplicationTransition::ListWorkspaces(later) = desk
+        .app
+        .handle_event(ApplicationEvent::Command(
+            shaman::tui::CommandId::InvokeSemantic(SemanticCommandId::WorkspaceList),
+        ))
+        .unwrap()
+    else {
+        panic!("the picker lists the workspaces")
+    };
+    assert_eq!(pick(&mut desk, later, 0), 1);
+}
+
 #[test]
 fn the_wheel_moves_what_it_stands_over() {
     let mut desk = Desk::on_an_issue();

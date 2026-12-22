@@ -669,7 +669,9 @@ impl Window {
 
     fn conclude_directory(&mut self, purpose: DestinationPurpose, chosen: ChosenDirectory) {
         match purpose {
-            DestinationPurpose::Landing => self.land_in_chosen_directory(chosen),
+            DestinationPurpose::Landing(landed_by) => {
+                self.land_in_chosen_directory(chosen, landed_by)
+            }
             DestinationPurpose::Move { session } => self.issue_move_to(session, chosen.path),
         }
     }

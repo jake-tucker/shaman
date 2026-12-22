@@ -316,7 +316,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                                     .workspace_picker()
                                     .purpose()
                                     .cloned()
-                                    .unwrap_or(DestinationPurpose::Landing);
+                                    .unwrap_or(DestinationPurpose::Landing(LandedBy::Choice));
                                 window.open_directory_browser(
                                     DirectoryBrowserProvenance::FromWorkspacePicker(purpose),
                                 );
@@ -605,7 +605,7 @@ fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 .workspace_picker()
                 .purpose()
                 .cloned()
-                .unwrap_or(DestinationPurpose::Landing);
+                .unwrap_or(DestinationPurpose::Landing(LandedBy::Choice));
             window.open_directory_browser(DirectoryBrowserProvenance::FromWorkspacePicker(purpose));
         }
         return true;
@@ -678,7 +678,7 @@ impl Window {
             .workspace_picker()
             .purpose()
             .cloned()
-            .unwrap_or(DestinationPurpose::Landing);
+            .unwrap_or(DestinationPurpose::Landing(LandedBy::Choice));
         let Some(choice) = self.model.workspace_picker_mut().offer_selected() else {
             return;
         };
@@ -703,12 +703,12 @@ impl Window {
                 ));
             }
             WorkspacePickerChoice::Workspace(workspace) => match purpose {
-                DestinationPurpose::Landing => {
+                DestinationPurpose::Landing(landed_by) => {
                     let request = self
                         .model
                         .landing()
                         .workspace_request(self.model.landing_origin(), &workspace);
-                    self.land_in_chosen_workspace(workspace, request, LandedBy::Choice);
+                    self.land_in_chosen_workspace(workspace, request, landed_by);
                 }
                 DestinationPurpose::Move { session } => {
                     let request = self

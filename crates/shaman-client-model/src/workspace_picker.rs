@@ -348,7 +348,7 @@ impl WorkspacePicker {
     ) -> WorkspaceListRequest {
         self.listing.moving = match &purpose {
             DestinationPurpose::Move { session } => Some((session.origin.clone(), moving_from)),
-            DestinationPurpose::Landing => None,
+            DestinationPurpose::Landing(_) => None,
         };
         self.open = true;
         self.purpose = Some(purpose);
@@ -1013,7 +1013,10 @@ mod tests {
             sidekick_workspace: None,
         };
         picker.adopt_workspace_paths(paths.clone());
-        let req = picker.open(DestinationPurpose::Landing, None);
+        let req = picker.open(
+            DestinationPurpose::Landing(crate::landing::LandedBy::Choice),
+            None,
+        );
         assert!(picker.is_loading());
         picker.load(
             &req,
@@ -1079,7 +1082,10 @@ mod tests {
     fn description_editor_validates_saves_and_recovers_on_failure() {
         let current = Workspace::directory(root("alpha"));
         let mut picker = WorkspacePicker::new(current.clone());
-        let req = picker.open(DestinationPurpose::Landing, None);
+        let req = picker.open(
+            DestinationPurpose::Landing(crate::landing::LandedBy::Choice),
+            None,
+        );
         picker.load(
             &req,
             WorkspaceListing {
@@ -1126,7 +1132,10 @@ mod tests {
         let project = Workspace::directory(PathBuf::from(r"C:\Users\jake\work\shaman"));
         let mut picker = WorkspacePicker::new(current.clone());
         picker.adopt_origin(Origin::Remote("winbox".to_owned()));
-        let req = picker.open(DestinationPurpose::Landing, None);
+        let req = picker.open(
+            DestinationPurpose::Landing(crate::landing::LandedBy::Choice),
+            None,
+        );
         picker.load(
             &req,
             WorkspaceListing {
@@ -1165,7 +1174,10 @@ mod tests {
         let renamed = Origin::Remote("lab".to_owned());
         let removed = Origin::Remote("oldbox".to_owned());
         picker.adopt_origin(old.clone());
-        let req = picker.open(DestinationPurpose::Landing, None);
+        let req = picker.open(
+            DestinationPurpose::Landing(crate::landing::LandedBy::Choice),
+            None,
+        );
         let ws = Workspace::directory(root("work"));
         picker.load(
             &req,

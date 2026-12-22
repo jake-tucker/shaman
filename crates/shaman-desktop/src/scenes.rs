@@ -4624,9 +4624,11 @@ fn pose_workspace_picker(window: &mut Window) {
         },
         workspaces: vec![current, bare, missing],
     };
-    let request = window
-        .model
-        .open_workspace_picker(shaman_client_model::destination::DestinationPurpose::Landing);
+    let request = window.model.open_workspace_picker(
+        shaman_client_model::destination::DestinationPurpose::Landing(
+            shaman_client_model::landing::LandedBy::Choice,
+        ),
+    );
     window.model.workspace_picker_mut().load(&request, listing);
     window.model.workspace_picker_mut().select_next();
 }
@@ -4656,10 +4658,11 @@ fn pose_worktree_picker(window: &mut Window, with_removal_preview: bool) {
         .as_deref()
         .cloned()
         .expect("fixture repository");
-    window
-        .model
-        .worktree_picker_mut()
-        .open(shaman_client_model::destination::DestinationPurpose::Landing);
+    window.model.worktree_picker_mut().open(
+        shaman_client_model::destination::DestinationPurpose::Landing(
+            shaman_client_model::landing::LandedBy::Choice,
+        ),
+    );
     window.model.worktree_picker_mut().load(resolved);
     if with_removal_preview {
         window.model.worktree_picker_mut().select_index(2);
@@ -4721,7 +4724,9 @@ fn pose_directory_browser(window: &mut Window) {
         origin,
         root.clone(),
         shaman_client_model::directory_browser::DirectoryBrowserProvenance::Standalone(
-            shaman_client_model::destination::DestinationPurpose::Landing,
+            shaman_client_model::destination::DestinationPurpose::Landing(
+                shaman_client_model::landing::LandedBy::Choice,
+            ),
         ),
     );
     window.pickers.browser_path = rune::TextEdit::new(window.model.directory_browser().field());

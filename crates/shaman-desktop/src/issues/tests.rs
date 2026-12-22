@@ -1357,6 +1357,62 @@ fn an_issue_of_no_workspace_asks_for_one_and_stays_attached() {
     assert!(!desk.shows(inbox::INBOX_KEY));
     assert!(desk.rt.state.has_picker_open());
     assert!(desk.shows(crate::landing::ISSUE_KEY));
+
+    // Where it is begun is not remembered, which the desk panics at.
+    let request = desk
+        .others
+        .iter()
+        .find_map(|ask| match ask {
+            RuntimeRequest::ListWorkspaces(request) => Some(request.clone()),
+            _ => None,
+        })
+        .expect("the picker lists the workspaces");
+    let picked = fixtures::workspace().join("picked");
+    hand(
+        &mut desk.rt,
+        RuntimeEvent::WorkspacesListed {
+            request,
+            listing: shaman_protocol::WorkspaceListing {
+                revision: shaman_protocol::WorkspaceListingRevision {
+                    run: Default::default(),
+                    changes: 1,
+                },
+                workspace_paths: Default::default(),
+                workspaces: vec![shaman_protocol::Workspace::directory(picked.clone())],
+            },
+        },
+    );
+    desk.rt.frame(0.0);
+    desk.key(Key::Down);
+    desk.key(Key::Enter);
+    let (request_id, directory) = desk
+        .others
+        .iter()
+        .find_map(|ask| match ask {
+            RuntimeRequest::ResolveWorkspace {
+                surface:
+                    shaman_client_model::workspaces::WorkspaceResolutionSurface::WorkspacePicker,
+                request_id,
+                request,
+                ..
+            } => Some((*request_id, request.path.clone())),
+            _ => None,
+        })
+        .expect("what is picked is resolved");
+    assert_eq!(directory, picked);
+    hand(
+        &mut desk.rt,
+        RuntimeEvent::WorkspaceResolved {
+            origin: Origin::Local,
+            surface: shaman_client_model::workspaces::WorkspaceResolutionSurface::WorkspacePicker,
+            request_id,
+            result: Ok(shaman_protocol::ResolvedWorkspace::directory(
+                picked.clone(),
+            )),
+        },
+    );
+    desk.settle();
+    assert_eq!(desk.rt.state.model.landing().workspace().path, picked);
 }
 
 // ---- What it looks and sounds like ----

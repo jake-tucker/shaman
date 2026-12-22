@@ -8772,7 +8772,7 @@ impl Application {
                 self.state
                     .model
                     .worktree_picker_mut()
-                    .open(DestinationPurpose::Landing);
+                    .open(DestinationPurpose::Landing(LandedBy::Choice));
                 self.state.model.worktree_picker_mut().offer_pull_requests();
                 self.state.worktree_picker.window.open();
                 self.state.close_composer_mode();
@@ -8947,7 +8947,7 @@ impl Application {
         destination: Destination,
     ) -> ApplicationTransition {
         match purpose {
-            DestinationPurpose::Landing => self.land_at(destination),
+            DestinationPurpose::Landing(landed_by) => self.land_at(destination, landed_by),
             DestinationPurpose::Move { session } => self.move_to(session, destination),
         }
     }
@@ -9117,13 +9117,13 @@ impl Application {
     /// full once its Server has resolved it, which can take that Server
     /// seconds the reader need not spend watching a picker; a Worktree is
     /// resolved first, its selector standing until the answer lands.
-    fn land_at(&mut self, destination: Destination) -> ApplicationTransition {
+    fn land_at(&mut self, destination: Destination, landed_by: LandedBy) -> ApplicationTransition {
         match destination {
             Destination::Worktree(choice) => self.land_in_worktree(choice),
             Destination::Workspace(workspace) => {
                 self.state.workspace_picker.close_menu();
                 self.state.model.workspace_picker_mut().close();
-                self.land_in_workspace(workspace, LandedBy::Choice)
+                self.land_in_workspace(workspace, landed_by)
             }
             // Until the Server answers, all the client knows of where the
             // reader chose is the directory itself, so that is what the
@@ -9133,7 +9133,7 @@ impl Application {
                 self.land_in_chosen_workspace(
                     directory,
                     chosen.into_workspace_resolution(),
-                    LandedBy::Choice,
+                    landed_by,
                 )
             }
         }
@@ -9166,14 +9166,17 @@ impl Application {
     }
 
     /// Opens the Workspace Picker for the next Session to begin in what is
-    /// picked, answering the listing it needs.
-    pub(super) fn open_workspaces_to_land_in(&mut self) -> ApplicationTransition {
+    /// picked, as `landed_by` says, answering the listing it needs.
+    pub(super) fn open_workspaces_to_land_in(
+        &mut self,
+        landed_by: LandedBy,
+    ) -> ApplicationTransition {
         self.state.workspace_picker.close_menu();
         self.state.workspace_picker.window.open();
         let request = self
             .state
             .model
-            .open_workspace_picker(DestinationPurpose::Landing);
+            .open_workspace_picker(DestinationPurpose::Landing(landed_by));
         self.state.close_composer_mode();
         ApplicationTransition::ListWorkspaces(request)
     }
@@ -9323,13 +9326,13 @@ impl Application {
                 .cancel(WorkspaceResolutionSurface::MoveWorkspace);
             DirectoryBrowserProvenance::FromWorkspacePicker(purpose)
         } else {
-            DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing)
+            DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing(LandedBy::Choice))
         };
         let (origin, stands_in) = match provenance.purpose() {
             Some(DestinationPurpose::Move { session }) => {
                 (session.origin.clone(), self.state.open_session_directory())
             }
-            Some(DestinationPurpose::Landing) | None => {
+            Some(DestinationPurpose::Landing(_)) | None => {
                 (self.state.model.landing_origin().clone(), None)
             }
         };
@@ -13408,7 +13411,9 @@ impl Application {
             | SemanticCommandId::WorktreeNext
             | SemanticCommandId::WorktreeSelect
             | SemanticCommandId::WorktreeClose => Ok(self.handle_worktree_command(command)),
-            SemanticCommandId::WorkspaceList => Ok(self.open_workspaces_to_land_in()),
+            SemanticCommandId::WorkspaceList => {
+                Ok(self.open_workspaces_to_land_in(LandedBy::Choice))
+            }
             SemanticCommandId::WorkspaceBrowse => Ok(self.open_directory_browser()),
             command @ (SemanticCommandId::DirectoryBrowserPrevious
             | SemanticCommandId::DirectoryBrowserNext

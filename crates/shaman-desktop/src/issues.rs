@@ -648,7 +648,7 @@ impl Window {
                 self.leave_session();
                 self.model.begin_from_issue(start);
                 self.show_draft();
-                self.open_workspace_picker();
+                self.open_workspace_picker_for(LandedBy::Beginning);
             }
         }
     }

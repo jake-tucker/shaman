@@ -573,13 +573,17 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
     assert_eq!(m.key_surface(), KeySurface::Intervention);
 
     // Modals outrank everything and block window chords.
-    m.workspace_picker_mut()
-        .open(crate::destination::DestinationPurpose::Landing, None);
+    m.workspace_picker_mut().open(
+        crate::destination::DestinationPurpose::Landing(crate::landing::LandedBy::Choice),
+        None,
+    );
     assert_eq!(m.key_surface(), KeySurface::WorkspacePicker);
     assert!(!m.key_surface().takes_window_chords());
 
     m.worktree_picker_mut()
-        .open(crate::destination::DestinationPurpose::Landing);
+        .open(crate::destination::DestinationPurpose::Landing(
+            crate::landing::LandedBy::Choice,
+        ));
     assert_eq!(m.key_surface(), KeySurface::WorktreePicker);
     assert!(!m.key_surface().takes_window_chords());
 
@@ -587,7 +591,7 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
         shaman_protocol::Origin::Local,
         std::path::PathBuf::from("."),
         crate::directory_browser::DirectoryBrowserProvenance::Standalone(
-            crate::destination::DestinationPurpose::Landing,
+            crate::destination::DestinationPurpose::Landing(crate::landing::LandedBy::Choice),
         ),
     );
     assert_eq!(m.key_surface(), KeySurface::DirectoryBrowser);

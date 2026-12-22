@@ -340,7 +340,7 @@ impl Window {
                 .workspace_picker()
                 .purpose()
                 .cloned()
-                .unwrap_or(DestinationPurpose::Landing);
+                .unwrap_or(DestinationPurpose::Landing(LandedBy::Choice));
             let request = self.model.open_workspace_picker(purpose);
             asks.push(Ask::Runtime(RuntimeRequest::ListWorkspaces(request)));
         }
@@ -393,7 +393,7 @@ impl Window {
                 .provenance()
                 .cloned()
                 .unwrap_or(DirectoryBrowserProvenance::Standalone(
-                    DestinationPurpose::Landing,
+                    DestinationPurpose::Landing(LandedBy::Choice),
                 ));
             let ask = self
                 .model
@@ -477,6 +477,11 @@ impl Window {
 
     /// Opens the Workspace Picker for the Landing's Server ("Switch workspace", ⌘O / Ctrl+O).
     pub(crate) fn open_workspace_picker(&mut self) {
+        self.open_workspace_picker_for(LandedBy::Choice);
+    }
+
+    /// Opens it for what is picked there to be where the Landing goes as `landed_by` says.
+    pub(crate) fn open_workspace_picker_for(&mut self, landed_by: LandedBy) {
         if self.refuse_landing_if_unreachable() {
             return;
         }
@@ -501,7 +506,7 @@ impl Window {
         }
         let request = self
             .model
-            .open_workspace_picker(DestinationPurpose::Landing);
+            .open_workspace_picker(DestinationPurpose::Landing(landed_by));
         self.composer.focused = false;
         self.pickers.workspace_search = TextEdit::new("");
         self.pickers.workspace_search.focused = true;
@@ -625,7 +630,7 @@ impl Window {
         self.close_directory_browser();
         self.model
             .worktree_picker_mut()
-            .open(DestinationPurpose::Landing);
+            .open(DestinationPurpose::Landing(LandedBy::Choice));
         self.model.worktree_picker_mut().offer_pull_requests();
         let landing = self.model.landing();
         let request = ResolveWorkspaceRequest {
@@ -713,10 +718,14 @@ impl Window {
     }
 
     /// Lands in a directory chosen in the Directory Browser.
-    pub(super) fn land_in_chosen_directory(&mut self, chosen: ChosenDirectory) {
+    pub(super) fn land_in_chosen_directory(
+        &mut self,
+        chosen: ChosenDirectory,
+        landed_by: LandedBy,
+    ) {
         let workspace = Workspace::directory(chosen.path.clone());
         let request = chosen.into_workspace_resolution();
-        self.land_in_chosen_workspace(workspace, request, LandedBy::Choice);
+        self.land_in_chosen_workspace(workspace, request, landed_by);
     }
 
     /// Lands in a Worktree chosen in the Worktree Selector (either arming a new-Worktree intent or resolving an

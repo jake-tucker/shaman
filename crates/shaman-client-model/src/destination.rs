@@ -7,7 +7,9 @@
 
 use shaman_protocol::{SessionReference, Workspace};
 
-use crate::{directory_browser::ChosenDirectory, worktree_picker::WorktreeChoice};
+use crate::{
+    directory_browser::ChosenDirectory, landing::LandedBy, worktree_picker::WorktreeChoice,
+};
 
 /// What a destination picker was opened for, which says what choosing in it
 /// does. A picker hands its own to any picker a row of it opens, so the chain
@@ -16,8 +18,8 @@ use crate::{directory_browser::ChosenDirectory, worktree_picker::WorktreeChoice}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DestinationPurpose {
     /// Opens the Landing where the reader chose, so the next Session begins
-    /// there.
-    Landing,
+    /// there: chosen for itself, or to begin from an issue in.
+    Landing(LandedBy),
     /// Moves `session` where the reader chose. It names the Session it was
     /// opened on, whose Server every picker in the chain reads and the Move
     /// goes to, and nothing of the Client's own location moves until the

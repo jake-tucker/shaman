@@ -776,7 +776,7 @@ pub enum LandedBy {
     /// The reader chose it as where to begin, which is remembered.
     Choice,
     /// It is where the issue or pull request the reader begins from belongs,
-    /// which is not.
+    /// or what they picked for one that belongs nowhere, which is not.
     Beginning,
 }
 

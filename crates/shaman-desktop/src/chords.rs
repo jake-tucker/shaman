@@ -667,7 +667,7 @@ impl Window {
             }
             SemanticCommandId::WorkspaceBrowse => {
                 self.open_directory_browser(DirectoryBrowserProvenance::Standalone(
-                    DestinationPurpose::Landing,
+                    DestinationPurpose::Landing(shaman_client_model::landing::LandedBy::Choice),
                 ));
                 true
             }

@@ -627,7 +627,7 @@ impl Window {
         };
         match self.model.worktree_picker().selected_row() {
             Some(WorktreePickerRow::Worktree(choice)) => match purpose {
-                DestinationPurpose::Landing => self.land_in_worktree(choice),
+                DestinationPurpose::Landing(_) => self.land_in_worktree(choice),
                 DestinationPurpose::Move { session } => self.move_to_worktree(session, choice),
             },
             Some(WorktreePickerRow::AnotherWorkspace) => self.open_move_workspace_picker(purpose),

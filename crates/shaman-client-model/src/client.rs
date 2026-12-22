@@ -1763,7 +1763,7 @@ impl ClientModel {
         purpose: DestinationPurpose,
     ) -> crate::workspaces::WorkspaceListRequest {
         let moving_from = match &purpose {
-            DestinationPurpose::Landing => None,
+            DestinationPurpose::Landing(_) => None,
             DestinationPurpose::Move { session } => self
                 .open
                 .snapshot()

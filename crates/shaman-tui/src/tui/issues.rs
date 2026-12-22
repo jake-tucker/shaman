@@ -1054,7 +1054,7 @@ impl Application {
         let Some(workspace) = &start.workspace else {
             let beginning = self.begin_on(start.origin.clone());
             self.state.model.begin_from_issue(start);
-            let listing = self.open_workspaces_to_land_in();
+            let listing = self.open_workspaces_to_land_in(LandedBy::Beginning);
             self.state.asked_again.push(listing);
             return beginning;
         };

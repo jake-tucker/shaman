@@ -766,7 +766,9 @@ mod tests {
             origin_url: None,
         }));
         let mut picker = WorktreePicker::default();
-        picker.open(DestinationPurpose::Landing);
+        picker.open(DestinationPurpose::Landing(
+            crate::landing::LandedBy::Choice,
+        ));
         picker.load(ResolvedWorkspace {
             execution_status: ExecutionDirectoryStatus::Available,
             workspace,
