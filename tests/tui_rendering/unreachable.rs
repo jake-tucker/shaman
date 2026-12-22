@@ -1634,10 +1634,17 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
             ),
         })
         .expect("take reconciled catalog on recovery");
-    assert_eq!(
-        application.take_asked_again(),
-        [ApplicationTransition::AttachSession(target.clone())],
-        "recovering studio reattaches the waiting Session automatically"
+    let asked = application.take_asked_again();
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [
+                ApplicationTransition::AttachSession(reattached),
+                // Beneath it, the Landing had yet to hear where it stands there.
+                ApplicationTransition::ResolveWorkspace { origin, .. },
+            ] if *reattached == target && *origin == studio()
+        ),
+        "recovering studio reattaches the waiting Session automatically: {asked:?}"
     );
 
     // If the reader leaves (moves the Landing back to Local) before studio

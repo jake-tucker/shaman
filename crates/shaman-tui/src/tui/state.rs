@@ -713,8 +713,8 @@ pub struct TuiState {
     /// Application to follow once the event is taken.
     access_moved: AccessMoved,
     /// Whether where to work on the Landing's Server is still to be resolved,
-    /// that not having been asked, or having been refused, for want of its
-    /// directories being allowed to be read.
+    /// that not having been asked, or having failed, for want of its
+    /// directories being allowed to be read or of it being within reach.
     landing_unresolved: bool,
     /// Actual local UDP listener bind status for direct HTTP/3 (passive local read).
     pub(super) serving_udp_listener: crate::protocol::UdpBindStatus,
@@ -1091,14 +1091,11 @@ impl TuiState {
         self.ask_where_the_landing_stands();
     }
 
-    /// Has the Landing's Server say where it stands, where it lets this side
-    /// ask.
+    /// Has the Landing's Server say where it stands, where it can be asked;
+    /// where it can't, it is asked as it comes to be
+    /// ([`Application::resolve_landing_again`]).
     fn ask_where_the_landing_stands(&mut self) {
-        if self
-            .model
-            .why_browsing_not_allowed(self.model.landing_origin())
-            .is_none()
-        {
+        if self.model.resolves_places_on(self.model.landing_origin()) {
             self.begin_workspace_resolution(WorkspaceResolutionSurface::Landing);
             return;
         }
@@ -5756,6 +5753,7 @@ impl Application {
         self.state.remember_agent_selection_presentation();
         let mentioning = self.state.composer_completion.completing_model();
         let metrics_out_of_reach = self.metrics_machine_out_of_reach();
+        let landing_out_of_reach = self.landing_out_of_reach();
         let transition = self.handle_event_inner(event)?;
         if mentioning != self.state.composer_completion.completing_model()
             && !self.state.model.remotes().listed().is_empty()
@@ -5788,6 +5786,7 @@ impl Application {
         self.state.remember_agent_selection_presentation();
         self.follow_access();
         self.reread_metrics_answering(metrics_out_of_reach);
+        self.resolve_landing_answering(landing_out_of_reach);
         self.present_intervention();
         self.hold_attachment_previews();
         self.state.mark_logins_needed();
@@ -6021,17 +6020,56 @@ impl Application {
                 self.state.model.directory_browser_mut().refuse(why);
             }
         } else if self.state.landing_unresolved {
-            let surface = WorkspaceResolutionSurface::Landing;
-            let request_id = self.state.begin_workspace_resolution(surface);
-            let request = self.current_workspace_request();
-            self.state
-                .asked_again
-                .push(ApplicationTransition::ResolveWorkspace {
-                    origin,
-                    surface,
-                    request_id,
-                    request,
-                });
+            self.resolve_landing_again();
+        }
+    }
+
+    /// Has the Landing's Server say again where it stands, where it can be
+    /// asked.
+    fn resolve_landing_again(&mut self) {
+        let origin = self.state.model.landing_origin().clone();
+        if !self.state.model.resolves_places_on(&origin) {
+            return;
+        }
+        let surface = WorkspaceResolutionSurface::Landing;
+        let request_id = self.state.begin_workspace_resolution(surface);
+        let request = self.current_workspace_request();
+        self.state
+            .asked_again
+            .push(ApplicationTransition::ResolveWorkspace {
+                origin,
+                surface,
+                request_id,
+                request,
+            });
+    }
+
+    /// The Remote the Landing stands on, where it is out of reach.
+    fn landing_out_of_reach(&self) -> Option<Origin> {
+        let origin = self.state.model.landing_origin();
+        self.state
+            .model
+            .connection()
+            .is_unreachable(origin)
+            .then(|| origin.clone())
+    }
+
+    /// Resolves where the Landing stands on a Remote that was `out_of_reach`
+    /// before the event just taken and answers since it, where that was
+    /// refused or lost with the connection. The reader's own choice of where
+    /// to begin, still to be answered, says it instead.
+    fn resolve_landing_answering(&mut self, out_of_reach: Option<Origin>) {
+        let pending = &self.state.pending_workspace_resolutions;
+        let waits = self.state.landing_unresolved
+            || pending.contains_key(&WorkspaceResolutionSurface::Landing);
+        let choosing = pending
+            .keys()
+            .any(|surface| surface.chooses_where_to_begin());
+        if waits
+            && !choosing
+            && out_of_reach.is_some_and(|origin| origin == *self.state.model.landing_origin())
+        {
+            self.resolve_landing_again();
         }
     }
 
@@ -7092,6 +7130,7 @@ impl Application {
                 if result.is_ok() && surface.chooses_where_to_begin() {
                     self.state
                         .cancel_workspace_resolution(WorkspaceResolutionSurface::Landing);
+                    self.state.landing_unresolved = false;
                 }
                 match result {
                     Ok(workspace) => {
@@ -7157,9 +7196,10 @@ impl Application {
                     Err(error) => {
                         match surface {
                             // Asked before its Server said it lets no
-                            // directory be read, it is asked again once one
-                            // may be, and the Landing stands nowhere till then
-                            // or till a Workspace is chosen.
+                            // directory be read, or lost with the connection,
+                            // it is asked again once it can be, and a Landing
+                            // that may not ask stands nowhere till then or
+                            // till a Workspace is chosen.
                             WorkspaceResolutionSurface::Landing => {
                                 self.state.landing_unresolved = true;
                                 if self.state.model.landing_stands_nowhere() {
@@ -7168,7 +7208,10 @@ impl Application {
                                         (Workspace::directory(PathBuf::from(".")), None),
                                     );
                                 }
-                                self.state.model.say_at_landing(error);
+                                // One out of reach says so in its own line.
+                                if !self.state.model.connection().is_unreachable(&origin) {
+                                    self.state.model.say_at_landing(error);
+                                }
                             }
                             // The ways out of the picker stand, so a Session
                             // whose directory has gone can still leave it.

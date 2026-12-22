@@ -268,18 +268,12 @@ impl Window {
             self.close_pickers_and_focus_composer();
         }
         asks.extend(self.owed_metrics_reads());
-        if self.resolves_places_on(&landing_origin)
+        if self.model.resolves_places_on(&landing_origin)
             && self
                 .resolution
                 .take_deferred_remote_landing(&landing_origin)
         {
             asks.push(self.resolve_landing_on(landing_origin));
         }
-    }
-
-    /// Whether `origin`'s Server may be asked what stands at a directory.
-    pub(crate) fn resolves_places_on(&self, origin: &Origin) -> bool {
-        self.model.why_browsing_not_allowed(origin).is_none()
-            && !self.model.connection().is_unreachable(origin)
     }
 }

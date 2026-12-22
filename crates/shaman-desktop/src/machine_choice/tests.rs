@@ -420,3 +420,72 @@ fn the_list_closes_with_the_reading_it_stands_at() {
     assert!(find(&rt, MACHINE_KEY).is_none());
     assert!(rt.state.composer.focused);
 }
+
+/// The loss can be heard of only after what it cost was.
+#[test]
+fn a_machine_lost_as_it_is_chosen_is_asked_where_it_would_begin_as_it_answers_again() {
+    let (mut rt, mut replies) = told(&[("studio", RemoteStatus::Available)]);
+    let asks_where = |replies: &mut Replies<Desktop>| {
+        asked(replies).into_iter().find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                origin,
+                surface: WorkspaceResolutionSurface::Landing,
+                request_id,
+                ..
+            }) if origin == studio() => Some(request_id),
+            _ => None,
+        })
+    };
+    let answers = |rt: &mut Runtime<Window>, request_id, result| {
+        hand(
+            rt,
+            RuntimeEvent::WorkspaceResolved {
+                origin: studio(),
+                surface: WorkspaceResolutionSurface::Landing,
+                request_id,
+                result,
+            },
+        );
+        settle(rt);
+    };
+    asks_where(&mut replies);
+    connect(&mut rt);
+    press(&mut rt, &machine_key(&studio()));
+    settle(&mut rt);
+    let first = asks_where(&mut replies).expect("it is asked where it would begin");
+    answers(&mut rt, first, Err("the connection was lost".to_owned()));
+
+    let catalog = |rt: &mut Runtime<Window>, event| {
+        hand(
+            rt,
+            RuntimeEvent::Catalog {
+                origin: studio(),
+                event,
+            },
+        );
+        settle(rt);
+    };
+    catalog(
+        &mut rt,
+        ManagedEvent::Recovering(RecoveryStatus {
+            attempt: 1,
+            retry_in: std::time::Duration::from_millis(50),
+            unreachable: None,
+        }),
+    );
+    assert_eq!(asks_where(&mut replies), None, "nothing answers there");
+    catalog(&mut rt, ManagedEvent::RemoteRecovered);
+    let second = asks_where(&mut replies).expect("it is asked again");
+    let root = fixtures::workspace();
+    answers(
+        &mut rt,
+        second,
+        Ok(fixtures::in_a_repository(&root, &root, "main")),
+    );
+    assert!(rt.state.model.landing().remembers(&studio()));
+    assert_eq!(
+        rt.state.model.composer_line(),
+        None,
+        "nor is it said to have failed"
+    );
+}

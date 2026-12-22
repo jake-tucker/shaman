@@ -408,6 +408,42 @@ fn a_choice_of_machine_keeps_the_words_and_drops_what_was_the_other_machines() {
 }
 
 #[test]
+fn a_prompt_waits_where_a_remote_has_yet_to_say_where_it_would_begin() {
+    let mut model = model();
+    hear(&mut model, &[("studio", RemoteStatus::Available)]);
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    write(&mut model, "mend the gate");
+    let send = |model: &mut ClientModel| {
+        let landing = model.landing_place(None);
+        act(
+            model,
+            ReaderAct::Submit {
+                delivery: PromptDelivery::Steer,
+                landing,
+            },
+        )
+        .transition
+    };
+
+    assert_eq!(send(&mut model), ClientTransition::Continue);
+    assert_eq!(
+        model.composer_line(),
+        Some("studio hasn't said where this would begin; choose a workspace to begin in")
+    );
+    assert_eq!(
+        model.drafts().text(&crate::draft::DraftKey::Landing),
+        "mend the gate"
+    );
+    assert!(model.provisional().is_none());
+
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    assert!(matches!(
+        send(&mut model),
+        ClientTransition::CreateSession { .. }
+    ));
+}
+
+#[test]
 fn nowhere_to_begin_and_an_unavailable_directory_say_so() {
     let mut model = model();
     let mut nowhere = ResolvedWorkspace::directory(root().to_path_buf());

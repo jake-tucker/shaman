@@ -55,6 +55,13 @@ impl ClientModel {
             .why_not_allowed(PeerCapability::FilesystemRead)
     }
 
+    /// Whether `origin`'s Server can be asked what stands at a directory: it
+    /// is within reach, and lets this side ask. Where the Landing stands
+    /// there waits to be asked until it can.
+    pub fn resolves_places_on(&self, origin: &Origin) -> bool {
+        self.why_browsing_not_allowed(origin).is_none() && !self.connection.is_unreachable(origin)
+    }
+
     /// Why `origin`'s usage metrics may not be read, where they may not.
     pub fn why_metrics_not_allowed(&self, origin: &Origin) -> Option<String> {
         self.access_on(origin)

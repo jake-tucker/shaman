@@ -42,7 +42,7 @@ use shaman_client_model::{
     listing::SessionListSurface,
     notifications::{NotificationCall, NotificationChange},
     remotes::{RemoteRenames, RemotesChanged},
-    workspaces::LettingGo,
+    workspaces::{LettingGo, WorkspaceResolutionSurface},
 };
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
@@ -794,11 +794,18 @@ impl Window {
             self.visuals.clear_transient_failures_for_origin(&origin);
             self.skill_catalog.clear_origin(&origin);
             self.carry_on_pickers_after_recovery(&origin, &mut asks);
-            if *self.model.landing_origin() == origin
-                && self.resolves_places_on(&origin)
-                && self.resolution.take_deferred_remote_landing(&origin)
-            {
-                asks.push(self.resolve_landing_on(origin));
+            if *self.model.landing_origin() == origin && self.model.resolves_places_on(&origin) {
+                // One lost with the connection may have been refused before the loss was known.
+                let deferred = self.resolution.take_deferred_remote_landing(&origin);
+                if (deferred
+                    || self
+                        .resolution
+                        .is_pending(WorkspaceResolutionSurface::Landing)
+                    || !self.model.landing().remembers(&origin))
+                    && !self.resolution.awaits_a_choice()
+                {
+                    asks.push(self.resolve_landing_on(origin));
+                }
             }
         }
         asks.extend(self.listing_asks());
@@ -1386,7 +1393,7 @@ impl Window {
         self.composer_completion.reset();
         asks.push(owed::moving_landing(self.catalog_origins()));
         asks.extend(owed::owed(moved));
-        if self.resolves_places_on(&origin) {
+        if self.model.resolves_places_on(&origin) {
             asks.push(self.resolve_landing_on(origin));
         } else {
             self.resolution.defer_remote_landing(origin);

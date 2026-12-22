@@ -158,6 +158,13 @@ impl Resolution {
         self.pending.contains_key(&surface)
     }
 
+    /// Whether the reader's own choice of where to begin is still to be answered.
+    pub(crate) fn awaits_a_choice(&self) -> bool {
+        self.pending
+            .keys()
+            .any(|surface| surface.chooses_where_to_begin())
+    }
+
     /// Numbers a Workspace-choice resolution, remembering `workspace` so the Landing names it beside a Spinner until
     /// its Server answers.
     pub(crate) fn begin_workspace_choice(&mut self, workspace: Workspace) -> u64 {
@@ -950,7 +957,7 @@ impl Window {
                 }
                 Err(error) => {
                     let origin = self.model.landing_origin().clone();
-                    if !self.resolves_places_on(&origin) {
+                    if !self.model.resolves_places_on(&origin) {
                         self.resolution.defer_remote_landing(origin);
                     } else {
                         self.model.say_at_landing(error);

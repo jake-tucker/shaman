@@ -845,7 +845,16 @@ impl ClientModel {
     /// which gives back the Prompt waiting on its preparation and lets go of
     /// its claim, the Landing first going back where that claim moved it
     /// from. Answers the claim let go of.
+    ///
+    /// What the reader was told while a Remote had yet to say where the
+    /// Landing stands on it holds no longer.
     pub fn adopt_landing(&mut self, context: ResolvedWorkspace) -> Option<ProvisionalSession> {
+        if !self.landing.remembers(self.landing_origin()) {
+            self.landing.unsaid = None;
+            if self.open().route().is_none() {
+                self.clear_composer_line();
+            }
+        }
         let released = if self.landing.leaves_intent(&context) {
             // Moving within the Workspace is choosing where in it to work;
             // moving to another leaves what was wanted to be had there.

@@ -664,10 +664,33 @@ pub fn answer_workspace_resolution(
         .expect("deliver the server's workspace resolution")
 }
 
+/// Has the Landing's Server say it stands in `directory`, where it was asked
+/// and has yet to say: no Prompt begins a Session there until then.
+pub fn landing_is_resolved(application: &mut Application, directory: &std::path::Path) {
+    let origin = application.client_model().landing_origin().clone();
+    // The ask awaited has one of the first few ids; an answer to any other is
+    // passed over.
+    for request_id in 0..8 {
+        application
+            .handle_event(ApplicationEvent::WorkspaceResolved {
+                origin: origin.clone(),
+                surface: shaman::tui::WorkspaceResolutionSurface::Landing,
+                request_id,
+                result: Ok(shaman::protocol::ResolvedWorkspace::directory(
+                    directory.to_path_buf(),
+                )),
+            })
+            .expect("resolve where the landing stands");
+    }
+}
+
 pub fn enter_session(
     application: &mut Application,
     workspace: &std::path::Path,
 ) -> (SessionId, SessionSnapshot) {
+    if application.client_model().landing_origin() != &Origin::Local {
+        landing_is_resolved(application, workspace);
+    }
     application
         .handle_event(ApplicationEvent::Command(CommandId::InsertText(
             "Initial prompt".to_owned(),

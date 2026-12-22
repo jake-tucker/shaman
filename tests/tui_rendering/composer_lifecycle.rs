@@ -17,7 +17,8 @@ use crate::tui_rendering::{
     image_paste::{answer_read, bound, descriptor, paste_image, png, read_clipboard, submit},
     support::{
         PANDA, connected_application, enter_active_session, failed_session_snapshot, invoke, key,
-        rendered_application_buffer, rendered_application_rows, type_terminal_text, workspace_dir,
+        landing_is_resolved, rendered_application_buffer, rendered_application_rows,
+        type_terminal_text, workspace_dir,
     },
 };
 
@@ -519,6 +520,7 @@ fn moving_the_landing_leaves_the_landings_history_and_set_aside_draft_unbound_to
     let rows = draft_rows(&application).join("\n");
     assert!(rows.contains("Newer [Image 1]"), "{rows}");
     assert!(!label_is_accented(&application, "[Image 1]"));
+    landing_is_resolved(&mut application, workspace.path());
     let ApplicationTransition::CreateSession(request) =
         submit(&mut application, CommandId::SubmitSteer)
     else {
@@ -547,6 +549,7 @@ fn moving_the_landing_leaves_a_landing_drafts_attachments_behind_as_plain_text()
     assert!(!joined.contains(LINE), "{joined}");
     assert!(!label_is_accented(&application, "[Image 1]"));
 
+    landing_is_resolved(&mut application, workspace.path());
     let ApplicationTransition::CreateSession(request) =
         submit(&mut application, CommandId::SubmitSteer)
     else {
@@ -585,6 +588,7 @@ fn a_refused_prompt_moving_the_landing_hands_back_to_it_leaves_its_attachments_b
     );
     assert!(rows.contains("See [Image 1]"), "{rows}");
     assert!(!label_is_accented(&application, "[Image 1]"));
+    landing_is_resolved(&mut application, workspace.path());
     let ApplicationTransition::CreateSession(request) =
         submit(&mut application, CommandId::SubmitSteer)
     else {
@@ -618,6 +622,7 @@ fn a_paste_still_uploading_when_the_landing_moves_is_not_labelled_into_the_landi
         .expect("answer the upload");
     let rows = rendered_application_rows(&application).join("\n");
     assert!(!rows.contains("[Image"), "{rows}");
+    landing_is_resolved(&mut application, workspace.path());
     let ApplicationTransition::CreateSession(request) =
         submit(&mut application, CommandId::SubmitSteer)
     else {

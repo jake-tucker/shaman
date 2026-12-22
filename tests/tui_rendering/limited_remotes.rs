@@ -7,9 +7,9 @@ use std::path::Path;
 use crate::tui_rendering::support::{
     SIZES, add_activity, application_looking_at_studio, approval_activity, assert_says,
     assert_says_nothing_of, buffer_rows, deliver_remotes, deliver_settings, invoke, key,
-    left_click_at, model_descriptor, named_workspace_path, navigable_session_snapshot,
-    remote_granting, rendered_application_buffer, rendered_application_rows_at, said,
-    text_position, type_terminal_text, workspace_listing,
+    landing_is_resolved, left_click_at, model_descriptor, named_workspace_path,
+    navigable_session_snapshot, remote_granting, rendered_application_buffer,
+    rendered_application_rows_at, said, text_position, type_terminal_text, workspace_listing,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use shaman::{
@@ -1238,6 +1238,7 @@ fn a_transcript_stands_under_a_banner_where_sessions_are_read_no_longer() {
 /// Begins a Session on `studio` with `text`, and has it refused for `code`.
 fn refused(text: &str, code: SessionErrorCode, error: &str) -> Application {
     let mut application = looking_at(None);
+    landing_is_resolved(&mut application, &std::env::temp_dir());
     type_terminal_text(&mut application, text);
     let ApplicationTransition::CreateSession(request) = key(&mut application, KeyCode::Enter)
     else {

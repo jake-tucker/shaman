@@ -32,6 +32,7 @@ mod issues;
 mod issues_served;
 mod landing_apart;
 mod landing_notice;
+mod landing_on_remotes_served;
 mod limited_remotes;
 mod mermaid;
 mod metrics;

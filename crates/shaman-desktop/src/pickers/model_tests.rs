@@ -2358,6 +2358,9 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
                     "medium",
                 )),
             ));
+            w.adopt_resolved_landing(shaman_protocol::ResolvedWorkspace::directory(
+                fixtures::workspace(),
+            ));
             w.model.set_landing_approval_posture(Some(accept_edits));
         }
     });
