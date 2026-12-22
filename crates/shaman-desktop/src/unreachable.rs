@@ -77,7 +77,7 @@ fn banner_reading(window: &Window) -> Option<BannerReading> {
 }
 
 /// Banner reading for an arbitrary `origin` (used by dialogs targeting a Session or Workspace on a Remote other than
-/// the Landing's Origin, e.g. from the Sidebar).
+/// the one in view, e.g. from the Sidebar).
 fn banner_reading_for_origin(
     window: &Window,
     origin: &shaman_protocol::Origin,
@@ -382,8 +382,8 @@ impl Window {
         self.model.refuse_open_session_if_unreachable().is_some()
     }
 
-    /// Refuses a Semantic Command offered to the desktop app whose reach is [`SemanticReach::Origin`] when the
-    /// Landing's Origin is Unreachable.
+    /// Refuses a Semantic Command offered to the desktop app whose reach is [`SemanticReach::Origin`] when the Server
+    /// its work travels to is Unreachable.
     pub(crate) fn refuse_command_if_unreachable(&mut self, id: SemanticCommandId) -> bool {
         self.model
             .refuse_command_if_unreachable(id, shaman_protocol::ClientKind::Desktop)

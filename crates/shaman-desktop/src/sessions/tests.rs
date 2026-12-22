@@ -1555,7 +1555,7 @@ fn machine_choice_marks_each_remote_that_does_not_answer_whichever_server_the_la
     );
     let _ = asked(&mut replies);
 
-    // While studio is followed (Landing's Origin), a live Recovering event marks it unreachable in "Begin on".
+    // While studio is followed, a live Recovering event marks it unreachable in "Begin on".
     crate::testing::hand(
         &mut rt,
         RuntimeEvent::Catalog {

@@ -114,9 +114,8 @@ impl ClientModel {
         if let ManagedEvent::InviteStanding(standing) = event {
             self.issuance.observe(standing);
         }
-        // The Remotes are the Client's own Server's to say, whichever the
-        // Landing stands on, and what they changed is the Client's to carry
-        // out.
+        // The Remotes are the Client's own Server's to say, wherever the
+        // Landing stands, and what they changed is the Client's to carry out.
         if let ManagedEvent::Remotes(remotes) = event {
             self.observe_review(remotes);
             return self.hear_remotes(remotes.clone(), now);

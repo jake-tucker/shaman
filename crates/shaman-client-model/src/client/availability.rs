@@ -789,10 +789,8 @@ fn unless(refusal: Option<String>) -> CommandAvailability {
     )
 }
 
-/// Why reasoning effort cannot be cycled for `model` under `current`, or `None`
-/// when an alternate available choice exists. Whether `id` acts on the open
-/// Session, so its work travels to the Server that Session lives on rather than
-/// the Landing's.
+/// Whether `id` acts on the open Session, so its work travels to the Server
+/// that Session lives on rather than the Landing's.
 const fn acts_on_open_session(id: SemanticCommandId) -> bool {
     matches!(
         id,

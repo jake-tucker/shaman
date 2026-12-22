@@ -427,8 +427,8 @@ impl OpenSession {
     }
 
     /// Takes `event` from the open Session's stream, which lives where its
-    /// route says, or on the Server the Landing `landing` names where a Session
-    /// arrives with no route of its own, and says what it came to.
+    /// route says, or on `origin`, the Landing's, where a Session arrives with
+    /// no route of its own, and says what it came to.
     pub(crate) fn take_event(
         &mut self,
         origin: &Origin,

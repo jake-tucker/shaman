@@ -1955,7 +1955,7 @@ async fn origin_client_runs_session_commands_and_streams_against_its_remote() {
             },
         )
         .await
-        .expect("pin Approval Posture through a Landing on a Remote");
+        .expect("pin Approval Posture on a Remote");
     assert_eq!(updated.value, pinned);
     assert!(updated.pinned);
     native.emit(ProviderEvent::TurnCompleted);
@@ -2176,7 +2176,7 @@ async fn successive_remote_requests_reuse_transport_while_an_origin_holds_intere
     assert_eq!(
         pair.wire.opened_connections(),
         connections_after_first_listing,
-        "successive requests reuse the Landing's Pairing transport"
+        "successive requests reuse the Pairing's transport"
     );
 
     drop(catalog);
@@ -6962,7 +6962,7 @@ async fn remote_catalog_delivers_model_names_and_updates_without_listing_models(
 }
 
 #[tokio::test]
-async fn the_subagent_tree_streams_through_a_remote_landing() {
+async fn the_subagent_tree_streams_from_a_remote() {
     let (runtime, mut provider) = provider_support::ControlledProvider::with_provider(
         ProviderId::new("codex"),
         vec![ModelDescriptor {

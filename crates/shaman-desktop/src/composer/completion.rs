@@ -592,7 +592,7 @@ impl ComposerCompletion {
     }
 }
 
-/// The loaded Skill Catalog for the Landing's Origin and request, if any.
+/// The Skill Catalog loaded for the Origin in view and the request made of it, if any.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SkillCatalogState {
     loaded: Option<(Origin, SkillCatalogRequest, SkillCatalog)>,
@@ -649,7 +649,7 @@ impl SkillCatalogState {
         self.store(origin, request, catalog);
     }
 
-    /// Clears the stored catalog (e.g. on run end or move of the Landing).
+    /// Clears the stored catalog, as a run ends.
     pub(crate) fn clear(&mut self) {
         self.loaded = None;
     }

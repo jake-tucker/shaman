@@ -786,8 +786,8 @@ impl ClientModel {
 
     /// Takes one event and says what it came to.
     pub fn apply(&mut self, event: ClientEvent) -> Result<Applied, UpdateRefused> {
-        // A Client turns its Sidebar after the model has taken the event that
-        // turned it, so what it follows is read both before and after.
+        // A Client narrows its Sidebar apart from the events the model takes,
+        // so what it follows is read both before and after.
         self.note_remotes_no_longer_followed();
         let is_created = matches!(event, ClientEvent::SessionCreated { .. });
         let mut applied = self.apply_event(event)?;

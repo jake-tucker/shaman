@@ -137,7 +137,7 @@ struct Schedule {
     answered_subscribing: HashSet<SessionReference>,
     creations: Vec<shaman_protocol::InitialPrompt>,
     created: HashMap<PromptId, SessionId>,
-    /// How many times the Landing had turned when each creation was asked.
+    /// How many times the Landing had moved when each creation was asked.
     creation_asked_at: HashMap<PromptId, usize>,
     /// How many times the reader has moved the Landing.
     landing_moves: usize,
@@ -754,7 +754,7 @@ impl Schedule {
             // `take_created_session` takes its late answer as a creation no
             // claim waits on and opens it, whatever the reader has done since.
             // A Session the reader began is excused that alone, and only where
-            // the Landing has turned since it was asked for.
+            // the Landing has moved since it was asked for.
             let asked = match &self.asked {
                 Asked::Session(asked) => asked == open,
                 Asked::Created(prompt) => self.created.get(prompt) == Some(&open.session_id),

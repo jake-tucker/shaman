@@ -340,7 +340,7 @@ async fn an_attach_answered_after_the_reader_left_lands_nowhere() {
 /// model took it is no answer to them: the Session its Server made is never
 /// taken, and nothing opens.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_created_after_the_landing_turned_away_lands_nowhere() {
+async fn a_session_created_after_the_landing_moved_away_lands_nowhere() {
     let server = TestServer::start("runtime-origin-turned").await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let workspace = workspace(&holder);

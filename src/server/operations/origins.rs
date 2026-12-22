@@ -2,7 +2,7 @@
 //! a paired Remote's, read through one interface.
 //!
 //! A Sidekick never speaks to a Remote itself (ADR 0044). What it reads of
-//! one, its own Server fetches through the Pairing as a Client turned toward
+//! one, its own Server fetches through the Pairing as a Client reading
 //! that Remote fetches what it reads — the Remote's own Session API, asked
 //! through [`Redeemer::ask_remote`], the route behind the local
 //! Server's `/v1/remotes/{name}` — and answers here in the very types this

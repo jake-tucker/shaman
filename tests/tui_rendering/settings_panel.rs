@@ -1507,7 +1507,7 @@ fn the_list_editor_browses_through_a_semantic_command() {
 }
 
 /// The panel's Settings are the Client's own Server's, so browsing for a Root
-/// lists that Server's directories wherever the Landing stands — even toward a
+/// lists that Server's directories wherever the Landing stands, even on a
 /// Remote that has stopped answering, which neither the browsing nor the choice
 /// waits on.
 #[test]

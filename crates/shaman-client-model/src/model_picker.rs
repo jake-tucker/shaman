@@ -403,7 +403,7 @@ pub struct ModelPickerApplied {
 /// in an open Session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PostureCycle {
-    /// Pin this posture as the Landing's one-Session Landing override.
+    /// Pin this posture as the Landing's one-Session override.
     Landing(ApprovalPosture),
     /// Ask `session`'s Server to apply `request` as its Approval Posture.
     Session {
@@ -649,9 +649,10 @@ impl ModelPicker {
         }
     }
 
-    /// Opens the Model Picker over the Landing's cached catalog, staging
-    /// `current_selection` and `session_posture` without applying anything
-    /// until `"Use"`, and returns a listing request to refresh the catalog.
+    /// Opens the Model Picker over the cached catalog of the Origin it looks
+    /// at, staging `current_selection` and `session_posture` without applying
+    /// anything until `"Use"`, and returns a listing request to refresh the
+    /// catalog.
     pub fn open(
         &mut self,
         current_selection: Option<&AgentSelection>,
@@ -671,8 +672,8 @@ impl ModelPicker {
         )
     }
 
-    /// Opens the Model Picker on the Landing over the Landing's cached catalog,
-    /// staging `current_selection` and this Origin's one-Session
+    /// Opens the Model Picker on the Landing, over its Origin's cached catalog,
+    /// staging `current_selection` and that Origin's one-Session
     /// `landing_posture` override (if any) without applying anything until
     /// `"Use"`, and returns a listing request to refresh the catalog.
     pub fn open_landing(
@@ -691,8 +692,8 @@ impl ModelPicker {
 
     /// Opens the Model Picker in Setting mode for an `AgentSelection` Setting
     /// (such as `derivation.errand`), pre-focused on `current` if any. Always
-    /// browses and refreshes `Origin::Local` without changing the Landing's
-    /// Origin, strips user-only Model Options, retains only explicit
+    /// browses and refreshes `Origin::Local` without changing the Origin it
+    /// looks at otherwise, strips user-only Model Options, retains only explicit
     /// non-default option overrides, and hides Approval Posture.
     pub fn open_setting(&mut self, current: Option<&AgentSelection>) -> ModelListRequest {
         self.open_internal(current, None, None, None, ModelPickerPurpose::Setting)
@@ -776,9 +777,9 @@ impl ModelPicker {
         self.staged_postures.clear();
     }
 
-    /// Begins a catalog refresh request for the Landing's Origin
-    /// (`Origin::Local` while open in Setting mode, otherwise the Landing's
-    /// Origin).
+    /// Begins a catalog refresh request for the Origin the picker browses
+    /// (`Origin::Local` while open in Setting mode, otherwise that of the
+    /// Server in view).
     pub fn begin_refresh(&mut self) -> ModelListRequest {
         self.request_sequence = self.request_sequence.wrapping_add(1);
         let request = ModelListRequest::new(self.request_sequence, self.active_origin().clone());
@@ -786,8 +787,8 @@ impl ModelPicker {
         request
     }
 
-    /// Retries catalog loading for the Landing's Origin (e.g., from a Retry row
-    /// or unavailable Provider row).
+    /// Retries catalog loading for the Origin the picker browses (e.g., from a
+    /// Retry row or unavailable Provider row).
     pub fn begin_retry(&mut self) -> ModelListRequest {
         self.begin_refresh()
     }
@@ -1569,8 +1570,8 @@ impl ModelPicker {
         shaman_icons::provider_glyph_for(provider, self.kind_on(origin, provider))
     }
 
-    /// The Nerd Font glyph naming `provider` on the Landing's Origin the picker
-    /// looks at, as [`Self::glyph_on`] resolves it.
+    /// The Nerd Font glyph naming `provider` on the Origin the picker browses,
+    /// as [`Self::glyph_on`] resolves it.
     pub fn provider_glyph(&self, provider: &ProviderId) -> Option<char> {
         self.glyph_on(self.active_origin(), provider)
     }
@@ -1671,8 +1672,7 @@ impl ModelPicker {
         defaults.next().is_none().then_some(model)
     }
 
-    /// What `provider` is called on the Landing's Origin the picker looks at,
-    /// as [`Self::display_name_on`] names it.
+    /// What `provider` is called on the Origin the picker browses, as [`Self::display_name_on`] names it.
     pub fn provider_display_name<'a>(&'a self, provider: &'a ProviderId) -> &'a str {
         self.display_name_on(self.active_origin(), provider)
     }

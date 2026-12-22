@@ -907,7 +907,7 @@ fn the_banners_try_again_invokes_the_command_the_sidebar_row_invokes() {
     studio_stops_answering(&mut application, 2, Duration::from_secs(3));
     grace_elapses(&mut application, studio());
 
-    // A key naming no Remote means the one the Landing stands on.
+    // A key naming no Remote means the one in view.
     let ApplicationTransition::RetryCatalogOrigin(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::RemoteRetry,
@@ -1289,7 +1289,7 @@ fn a_remote_whose_pairing_ends_stops_being_merely_unreachable() {
 
     // Pairing afresh and moving the Landing there must find a Remote like any other,
     // not one this Client is still holding a lost connection for.
-    turn_toward_studio(&mut application);
+    move_landing_to_studio(&mut application);
     assert_ne!(
         application
             .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -1353,7 +1353,7 @@ fn an_open_panel_leaves_the_frame_when_its_origin_stops_answering() {
 
 /// Moves the Landing to `studio` through the Connect picker, the way a reader
 /// does.
-fn turn_toward_studio(application: &mut Application) {
+fn move_landing_to_studio(application: &mut Application) {
     if !application.client_model().access_reading().ready {
         crate::support::drawn::access_snapshot(application);
     }

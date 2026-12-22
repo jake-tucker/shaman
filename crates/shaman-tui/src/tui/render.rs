@@ -10254,7 +10254,7 @@ fn subagent_footer(state: &TuiState, snapshot: &SessionSnapshot) -> String {
 }
 
 /// Where a Session header says the Session is, reading by reading: its Remote,
-/// when the Landing stands on one, and its Workspace, where the header has room
+/// when it lives on one, and its Workspace, where the header has room
 /// for it. The Remote's name is a way into `/connect`, and each Icon, where
 /// Icons are drawn, into the Icon Picker over what it stands for. The
 /// Workspace's name and the separator are not choices.

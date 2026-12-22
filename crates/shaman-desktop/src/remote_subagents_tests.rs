@@ -122,7 +122,7 @@ fn opening_a_remote_subagent_from_the_aside_keeps_the_landing_on_the_trees_origi
         "the Sidebar stays on P"
     );
 
-    // Back walks to P, on this machine, where the Landing stands on.
+    // Back walks to P, on this machine, where the Landing stands.
     press(&mut rt, crate::subagent::SUBAGENT_BAR_BACK_KEY);
     assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&tree.p_ref()));

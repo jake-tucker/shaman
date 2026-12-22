@@ -2231,7 +2231,7 @@ fn setting_mode_rows_mark_setting_pin_and_selection_readings_resolve_against_loc
             }],
         },
     );
-    // Turn Landing's Origin to a Remote whose catalog is empty.
+    // Look at a Remote whose catalog is empty.
     picker.look_at(Origin::Remote("studio".to_owned()));
 
     // Setting selection readings always read Origin::Local, ignore RoutingTier default,

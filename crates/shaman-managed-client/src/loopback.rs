@@ -50,7 +50,7 @@ impl LoopbackTransport {
         }
     }
 
-    /// The local Server's URL for `uri`, beneath the Landing's prefix.
+    /// The local Server's URL for `uri`, beneath the prefix of a Remote's Origin.
     fn url(&self, base_url: &str, uri: &http::Uri) -> Result<reqwest::Url, SessionError> {
         let mut url = reqwest::Url::parse(base_url).map_err(|error| {
             unreachable(format!("the local server's address is unusable: {error}"))
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_reaches_the_landings_server_with_the_local_servers_token() {
+    async fn a_request_reaches_its_origins_server_with_the_local_servers_token() {
         let (base_url, server) = echo_server().await;
         let (_source, watched) = watch::channel(descriptor(base_url));
         let local = LoopbackTransport::new(

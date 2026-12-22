@@ -73,8 +73,8 @@ pub enum NoticeKind {
     NewerRemote(String),
     /// Attachment labels in a draft were demoted to plain text.
     AttachmentsDemoted,
-    /// The Remote the Landing stood on ended its Pairing or could not be spoken
-    /// with, moving the Landing back to this machine's Landing.
+    /// A Remote the Landing stood on, or the open Session lived on, ended its
+    /// Pairing or could not be spoken with.
     RemoteEnded(String),
     /// Serving, asked for as this machine's own Server started, could not
     /// start for want of its identity key.
@@ -351,8 +351,9 @@ impl ModelNotices {
         });
     }
 
-    /// Records that the Remote the Landing stood on left for this machine's
-    /// Landing because its Pairing ended or one side must update.
+    /// Records that `remote`, which the Landing stood on or the open Session
+    /// lived on, can be neither any more: its Pairing ended or one side must
+    /// update.
     pub(crate) fn receive_remote_ended(
         &mut self,
         remote: &str,

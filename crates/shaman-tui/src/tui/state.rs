@@ -2484,8 +2484,8 @@ impl TuiState {
             && self.model.update().applying_overlay().is_none()
     }
 
-    /// Applies an event of the catalog the Landing stands on, or of the
-    /// Client's own Server's lifecycle, heard from `origin`.
+    /// Lets go of the ways to reach a machine under review in `/connect` where
+    /// the model holds others now, so nothing verified stands for them.
     fn invalidate_changed_ways(&mut self) {
         if let Some(ways) = self.model.reviewed_ways()
             && self
@@ -2498,6 +2498,7 @@ impl TuiState {
                 .expire_review("The order changed. Verify the machine again.".into());
         }
     }
+
     /// What an event of `origin`'s Server, this machine's own or a Remote's,
     /// comes to beyond what the model took of it.
     fn apply_managed_event(&mut self, origin: &Origin, event: ManagedEvent, applied: &Applied) {
@@ -4238,8 +4239,7 @@ pub enum ApplicationEvent {
         request: SessionListRequest,
         error: String,
     },
-    /// The Workspace listing the Workspace Picker's Landing's Server answered
-    /// with: its Workspaces, in the order it lists them, at the revision it
+    /// The Workspace listing a Server answered the Workspace Picker with: its Workspaces, in the order it lists them, at the revision it
     /// gave them.
     WorkspacesListed {
         request: WorkspaceListRequest,
@@ -9311,7 +9311,7 @@ impl Application {
     /// it. The Workspace Picker and the Directory Browser both choose this way,
     /// so the answer is taken as the Workspace Picker's: it fills in the
     /// Landing beneath whatever the reader has begun writing, a refusal is said
-    /// there, and a newer route lets go of it.
+    /// there, and a newer choice of where to begin lets go of it.
     pub(super) fn land_in_chosen_workspace(
         &mut self,
         workspace: Workspace,

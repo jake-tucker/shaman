@@ -199,7 +199,7 @@ fn the_landing_opens_in_the_sidekick_workspace_once_the_server_answers_from_an_o
 }
 
 #[test]
-fn turned_toward_a_remote_the_sidekick_command_asks_that_remote() {
+fn on_a_remote_the_sidekick_command_asks_that_remote() {
     let mut application = Application::default();
     turn_to_studio(&mut application);
 

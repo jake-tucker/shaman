@@ -827,7 +827,7 @@ fn folds_groups_paste_and_retry_remote_availability_cases() {
         CommandAvailability::Unavailable("A subagent's session has no composer".to_owned())
     );
 
-    // Retry remote: dimmed unless the Landing's Remote is Unreachable.
+    // Retry remote: dimmed unless the Remote in view is Unreachable.
     let mut remote_model = model();
     assert_eq!(
         remote_model.command_availability(SemanticCommandId::RemoteRetry, &desktop),

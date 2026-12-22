@@ -852,8 +852,8 @@ fn move_landing_to(model: &mut ClientModel, origin: shaman_protocol::Origin) {
     crate::fixtures::act(model, crate::entrance::ReaderAct::MoveLanding(origin));
 }
 
-/// The reader opens `session` where the Landing is turned, and it attaches as
-/// `read`.
+/// The reader opens `session` on the Server the Landing stands on, and it
+/// attaches as `read`.
 fn open_as(model: &mut ClientModel, session: &SessionSnapshot, read: &SessionSnapshot) {
     let reference = model.on_landing_origin(session.session.id);
     crate::fixtures::act(
@@ -896,8 +896,8 @@ fn a_remote_that_stops_unheard_while_the_landing_stands_away_gives_back_when_nex
     assert_eq!(model.drafts().text(&key), "Queued there");
 }
 
-/// The listing follows every Remote's catalog throughout, so turning away
-/// from one stops nothing being heard, and its own stream says whether it
+/// The listing follows every Remote's catalog throughout, so moving the
+/// Landing off one stops nothing being heard, and its own stream says whether it
 /// went away.
 #[test]
 fn a_listed_remote_the_landing_left_is_judged_by_its_own_stream() {

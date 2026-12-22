@@ -544,9 +544,8 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
     assert_eq!(refresh.origin(), &Origin::Remote("studio".to_owned()));
 }
 
-/// A Workspace chosen on a Remote resolves there, and a fresh Landing is a
-/// newer route than the one it was resolving for: its answer arriving late
-/// moves nothing.
+/// A Workspace chosen on a Remote resolves there, and a fresh Landing
+/// asked for meanwhile lets go of it: its answer arriving late moves nothing.
 #[test]
 fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
     let mut application = super::support::access_application();
@@ -2159,8 +2158,8 @@ fn hear_remotes(application: &mut Application, remotes: Vec<Remote>) -> Applicat
 }
 
 /// Another Client, or a command, removing the Remote the Landing stands on
-/// closes the Session open there and moves the Landing to this machine's
-/// Landing, with the draft, saying which Remote was removed.
+/// closes the Session open there and moves the Landing to this machine, with the
+/// draft, saying which Remote was removed.
 #[test]
 fn a_remote_removed_by_another_hand_under_the_landing_returns_to_the_landing_saying_so() {
     let mut application = application_looking_at_studio();

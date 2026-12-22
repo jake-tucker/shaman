@@ -5150,9 +5150,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         only: None,
         listed: Some(ListedCommand::in_group(CommandGroup::App)),
         slash: None,
-        // Naming no Remote, the key means the one the Landing stands on — the
-        // very Remote the banner above the composer offers to try again,
-        // through this same command.
+        // Naming no Remote, the key means the one in view, the open Session's
+        // or else the Landing's: the very Remote the banner above the composer
+        // offers to try again, through this same command.
         terminal: Some(TerminalBinding::after_leader(Chord::plain('r'), "Ctrl+X R")),
         window: Some(WindowChord::everywhere(Chord::primary('r'))),
     },

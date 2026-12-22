@@ -246,7 +246,7 @@ impl Window {
     }
 
     /// Takes that what the Remotes allow has been told anew: lets go of what is open over one that no longer allows it,
-    /// and asks where the Landing stands on the one the Landing stands on, where that waited to be allowed.
+    /// and asks where the Landing stands on its own Remote, where that waited to be allowed.
     pub(crate) fn access_told(&mut self, asks: &mut Vec<crate::run::Ask>) {
         let remotes = self.model.remotes().listed().to_vec();
         for remote in remotes {

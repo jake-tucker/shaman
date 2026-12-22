@@ -611,7 +611,7 @@ impl WslFlow {
             .map(|d| d.name.as_str())
     }
 
-    /// Shared entry point in the machines to begin on and Remote access.
+    /// Shared entry point, among the machines to begin on and in Remote access.
     pub fn entry_label(&self) -> &'static str {
         if self.paired_wsl_remote_count() == 0 {
             "Set up WSL…"

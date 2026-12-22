@@ -1806,8 +1806,8 @@ fn a_directory_that_is_one_of_the_landing_s_workspaces_wears_its_icon() {
 /// Workspaces as much as one the Sidebar's knows: with the Sidebar hidden from
 /// the start, so it never lists, a browser the picker opens draws each
 /// Workspace the picker just drew wearing its Icon, and marks only the current
-/// one current. What either listing knows is the Landing's own, so turning
-/// toward another Server leaves it behind.
+/// one current. What either listing knows is the Landing's own Server's,
+/// so moving the Landing to another leaves it behind.
 #[test]
 fn a_workspace_the_workspace_picker_listed_wears_its_icon_while_the_sidebar_is_hidden() {
     let here = directory(&["nowhere", "here"]);

@@ -2,9 +2,10 @@
 //! carries its requests there.
 //!
 //! A [`Transport`] carries a request to one Server's work and its answer back:
-//! `shaman-managed-client`'s loopback transport reaches the machine's own Server on behalf of an Origin, and the [`PairingTransport`] a Remote over
-//! its Pairing alone, with no Server of the reader's own. Over one, the readers
-//! follow a Session ([`SessionSubscription`]), the Session catalog
+//! `shaman-managed-client`'s loopback transport reaches an Origin through the
+//! machine's own Server, and the [`PairingTransport`] a Remote over its Pairing
+//! alone, with no Server of the reader's own. Over one, the readers follow a
+//! Session ([`SessionSubscription`]), the Session catalog
 //! ([`SessionCatalogSubscription`]), a Subagent tree
 //! ([`SubagentTreeSubscription`]) and a stacked git action
 //! ([`GitActionSubscription`]), each reconnecting on the [`RecoveryBackoff`] it

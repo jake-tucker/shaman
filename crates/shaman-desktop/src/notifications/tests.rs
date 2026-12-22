@@ -1537,7 +1537,7 @@ fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_and_leaves_t
             RemoteStatus::Available,
         )])),
     );
-    // The reader looks into studio, away from the parent's Origin.
+    // The Landing moves to studio, away from the parent's Origin.
     rt.update({
         let studio = studio.clone();
         move |window, _| window.move_landing(studio)

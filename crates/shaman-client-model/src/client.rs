@@ -89,7 +89,8 @@ pub use availability::{AvailabilityContext, CANNOT_MOVE, CommandAvailability, Pa
 pub use pull_request_work::{GitPill, LinksPill, RowBadge, RowPullRequest};
 pub use working::SubagentInterventionCounts;
 
-/// The Remote the Landing stands on while the reader is shown its loss.
+/// The Remote in view, the open Session's or else the Landing's, while the
+/// reader is shown its loss.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnreachableRemote<'a> {
     /// The Remote's name.
@@ -1976,12 +1977,11 @@ impl ClientModel {
         self.connection.present_recovery(origin);
     }
 
-    /// The Remote the open Session lives on — or, where none is open, the one
-    /// the Landing stands on — once its loss is the reader's to see — outlived
-    /// its grace — with the schedule its recovery is on. A remote Subagent
-    /// opened inside a tree spanning Servers lives apart from the Landing,
-    /// which stays live beside it, so the banner answers for where the open
-    /// Session lives. That is narrower than the glossary's Unreachable, which
+    /// The Remote the open Session lives on, or, where none is open, the one
+    /// the Landing stands on, once its loss has outlived its grace and is the
+    /// reader's to see, with the schedule its recovery is on. A Session may be
+    /// open on another Server than the Landing stands on, which stays live
+    /// beside it, so the banner answers for where the open Session lives. That is narrower than the glossary's Unreachable, which
     /// [`Connection::is_unreachable`] answers from the first failed attempt:
     /// this is what a banner draws, so a momentary drop draws nothing. Nothing
     /// is answered for a Remote the client has left, nor for the Client's own
@@ -2078,8 +2078,8 @@ impl ClientModel {
 
     /// Refuses a submitted composer draft naming a slash command offered to
     /// `client` whose reach is [`crate::commands::SemanticReach::Origin`] when
-    /// the Landing's Origin is an Unreachable Remote, reusing the catalog's
-    /// canonical slash-command matcher (ADR-0084).
+    /// the Server its work travels to is an Unreachable Remote, reusing the
+    /// catalog's canonical slash-command matcher (ADR-0084).
     pub fn refuse_slash_if_unreachable(
         &mut self,
         draft: &str,
@@ -2178,7 +2178,7 @@ impl ClientModel {
         self.open.fail_opening(error);
     }
 
-    /// Takes an event from the open Session's stream, on the Server the Landing
+    /// Takes an event from the open Session's stream, on the Server its route
     /// names, and says what it came to.
     pub(crate) fn take_session_event(
         &mut self,

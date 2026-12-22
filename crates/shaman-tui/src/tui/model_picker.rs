@@ -250,7 +250,8 @@ impl ModelPicker {
         self.pushes.remove(origin);
     }
 
-    /// The latest catalog heard for the Landing's Origin, or nothing yet.
+    /// The latest catalog heard for the Origin the picker looks at, or nothing
+    /// yet.
     fn cache(&self) -> &[ProviderModels] {
         self.catalog_of(&self.origin)
     }
@@ -369,7 +370,7 @@ impl ModelPicker {
         self.listed_on(&self.origin, provider)
     }
 
-    /// A Provider's Models as `origin`'s Server last gave them. For the Landing
+    /// A Provider's Models as `origin`'s Server last gave them. For the Origin
     /// the picker looks at, that is [`Self::listed_provider`]'s answer; any
     /// other Origin has only the catalog last heard from it.
     fn listed_on(&self, origin: &Origin, provider: &ProviderId) -> Option<&ProviderModels> {

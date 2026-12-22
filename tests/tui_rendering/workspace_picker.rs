@@ -1357,8 +1357,8 @@ fn a_newer_choice_supersedes_a_workspace_still_resolving() {
     );
 }
 
-/// Going to a fresh Landing is a newer route than the one still resolving,
-/// as it is for a `/sidekick` still waiting: the reader is not going to the
+/// A fresh Landing asked for on the Landing lets go of one still resolving,
+/// as it does for a `/sidekick` still waiting: the reader is not going to the
 /// Workspace they chose after all, and its answer arriving late leaves them,
 /// and the draft they have since begun, where they are.
 #[test]

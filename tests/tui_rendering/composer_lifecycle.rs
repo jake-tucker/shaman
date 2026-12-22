@@ -483,7 +483,7 @@ fn moving_the_landing_leaves_the_landings_history_and_set_aside_draft_unbound_to
 
     // The Notice names what the draft shows; the draft set aside and the
     // history lose their bindings as quietly.
-    turn_toward_studio(&mut application);
+    move_landing_to_studio(&mut application);
     let rows = rendered_application_rows(&application).join("\n");
     assert!(
         rows.contains("! Image 1 is on another server; its label stays as text"),
@@ -535,7 +535,7 @@ fn moving_the_landing_leaves_a_landing_drafts_attachments_behind_as_plain_text()
     type_terminal_text(&mut application, "See ");
     assert_eq!(paste_image(&mut application, "wide", wide()), Origin::Local);
 
-    turn_toward_studio(&mut application);
+    move_landing_to_studio(&mut application);
     let rows = rendered_application_rows(&application);
     let notice = rows
         .iter()
@@ -557,7 +557,7 @@ fn moving_the_landing_leaves_a_landing_drafts_attachments_behind_as_plain_text()
 }
 
 #[test]
-fn a_refused_prompt_the_landing_turn_hands_back_to_the_landing_leaves_its_attachments_behind() {
+fn a_refused_prompt_moving_the_landing_hands_back_to_it_leaves_its_attachments_behind() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     type_terminal_text(&mut application, "See ");
@@ -575,9 +575,9 @@ fn a_refused_prompt_the_landing_turn_hands_back_to_the_landing_leaves_its_attach
         })
         .expect("refuse the session");
 
-    // Turning away abandons the failed Provisional Session, whose Prompt
+    // Moving the Landing abandons the failed Provisional Session, whose Prompt
     // comes back to the Landing with its label as text.
-    turn_toward_studio(&mut application);
+    move_landing_to_studio(&mut application);
     let rows = rendered_application_rows(&application).join("\n");
     assert!(
         rows.contains("Image 1 is on another server; its label stays as text"),
@@ -609,7 +609,7 @@ fn a_paste_still_uploading_when_the_landing_moves_is_not_labelled_into_the_landi
     };
     assert_eq!(origin, Origin::Local);
 
-    turn_toward_studio(&mut application);
+    move_landing_to_studio(&mut application);
     application
         .handle_event(ApplicationEvent::AttachmentUploaded {
             paste,
@@ -628,7 +628,7 @@ fn a_paste_still_uploading_when_the_landing_moves_is_not_labelled_into_the_landi
 
 /// Moves the Landing to the Remote `studio` through the Connect overlay, which
 /// leaves the Landing's draft where it is.
-fn turn_toward_studio(application: &mut Application) {
+fn move_landing_to_studio(application: &mut Application) {
     if !application.client_model().access_reading().ready {
         crate::support::drawn::access_snapshot(application);
     }

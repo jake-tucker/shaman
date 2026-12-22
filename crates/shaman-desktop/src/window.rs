@@ -108,7 +108,7 @@ pub(crate) struct Window {
     pub(crate) composer_pills: crate::composer::ComposerPills,
     /// Pending Attachment uploads, recalled Attachment storage checks, and main-view drop veil state.
     pub(crate) composer_attachments: crate::composer::ComposerAttachments,
-    /// Loaded Skill Catalog for the Landing's Origin and `(provider, execution_directory)` request.
+    /// Loaded Skill Catalog for the Origin in view and `(provider, execution_directory)` request.
     pub(crate) skill_catalog: crate::composer::SkillCatalogState,
     /// Top Y coordinate of `composer-box` in window points from its latest layout pass, used to clamp the completion
     /// list's height in short windows.

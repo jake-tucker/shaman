@@ -1320,7 +1320,7 @@ impl ManagedClient {
     /// Sets a Workspace's Icon to a user's own choice from the Icon Catalog by
     /// name, refused where the Catalog does not carry it or where this Client's
     /// own local server does not know the Workspace. A Remote Workspace's own
-    /// choice reaches it through [`Self::origin`] instead, the way every other
+    /// choice reaches it through [`Self::for_origin`] instead, the way every other
     /// Remote-addressed command does.
     pub async fn set_workspace_icon(&self, workspace_id: &WorkspaceId, icon: &str) -> Result<()> {
         self.session_commands()
@@ -1333,7 +1333,7 @@ impl ManagedClient {
     /// cannot tell the Workspace is its own or the text runs longer than a
     /// Description may. `path`, where the Workspace is presented, is what lets
     /// the server take as its own a Workspace no Session has been begun in yet.
-    /// A Remote Workspace's own reaches it through [`Self::origin`] instead,
+    /// A Remote Workspace's own reaches it through [`Self::for_origin`] instead,
     /// the way its chosen Icon does.
     pub async fn set_workspace_description(
         &self,

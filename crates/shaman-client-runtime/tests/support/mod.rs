@@ -843,7 +843,7 @@ impl Held {
         ))))
     }
 
-    /// Turns the Client toward `origin`, following no Remote's catalog.
+    /// Moves the Landing to `origin`, following no Remote's catalog.
     pub fn move_landing(&mut self, origin: shaman::protocol::Origin) -> Vec<TestAsk> {
         let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin))));
         asks.push(owed::moving_landing(Default::default()));

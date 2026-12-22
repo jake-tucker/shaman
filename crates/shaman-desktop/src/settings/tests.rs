@@ -3751,7 +3751,7 @@ fn text_list_directory_browser_targets_local_under_remote_landing_commits_refuse
     let chosen_dir = local_root.join("repo-a");
     let remote_dir = std::path::PathBuf::from("/srv/studio/remote-work");
 
-    // Seed local Landing workspace, then turn the Landing's Origin to a Remote!
+    // Seed local Landing workspace, then move the Landing to a Remote!
     let resolved_dir = |path: std::path::PathBuf| shaman_protocol::ResolvedWorkspace {
         workspace: shaman_protocol::Workspace::directory(path.clone()),
         execution_directory: Some(shaman_protocol::ExecutionDirectory { path }),

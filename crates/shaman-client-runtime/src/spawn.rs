@@ -1843,7 +1843,7 @@ pub(crate) fn spawn_wsl_ask(
 
 /// Carries out one ask of a Forge: this machine's local Server's administration
 /// of its Forge Hosts (`/v1/forge/hosts/...`), or the redacted `GET
-/// /v1/forge/status` of the Server `commands` reach — the one the ask's Landing
+/// /v1/forge/status` of the Server `commands` reach — the one the ask's Origin
 /// names. A token an ask carries is wiped once sent, and no answer carries it
 /// back.
 pub(crate) fn spawn_forge_ask(

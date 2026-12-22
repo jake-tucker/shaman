@@ -6973,7 +6973,7 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
     assert!(!rows.iter().any(|row| row.contains("[unreachable]")));
     assert!(
         !rows.iter().any(|row| row.contains("Studio revoked")),
-        "a background failure does not put an error in the landing's origin: {rows:?}"
+        "a background failure does not put an error on the landing: {rows:?}"
     );
 }
 
@@ -7231,7 +7231,7 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
 }
 
 #[test]
-fn a_remote_turn_outcome_lights_that_landings_row_in_place() {
+fn a_remote_turn_outcome_lights_that_origins_row_in_place() {
     let workspace = workspace_dir();
     let shared_id = SessionId::new();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
