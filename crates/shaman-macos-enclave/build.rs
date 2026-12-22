@@ -42,11 +42,11 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let library = out.join("libshaman_macos_enclave.a");
 
-    let sdk_version = output(Command::new("xcrun").args(["--show-sdk-version"]));
+    let sdk_version = output(xcrun().arg("--show-sdk-version"));
     let has_macos_26_sdk =
         parse_sdk_major(&sdk_version).is_some_and(|major| major >= MINIMUM_ML_DSA_SDK_MAJOR);
 
-    let mut swiftc = Command::new("xcrun");
+    let mut swiftc = xcrun();
     swiftc
         .args(["swiftc", "-emit-library", "-static", "-parse-as-library"])
         .args(["-target", &target, "-swift-version", "6", "-O"])
@@ -65,8 +65,7 @@ fn main() {
     // The library's objects ask the linker for the Swift runtime and its back-deployment shims by name; these are
     // where it finds them. `-L` paths are looked up under the SDK root, so `/usr/lib/swift` finds the SDK's stubs
     // of the runtime the OS carries, whose install names are absolute paths under `/usr/lib/swift`.
-    let info =
-        output(Command::new("xcrun").args(["swiftc", "-target", &target, "-print-target-info"]));
+    let info = output(xcrun().args(["swiftc", "-target", &target, "-print-target-info"]));
     for path in runtime_library_paths(&info) {
         println!("cargo:rustc-link-search=native={path}");
     }
@@ -75,6 +74,17 @@ fn main() {
     for framework in ["CryptoKit", "Security", "Foundation"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
+}
+
+/// `xcrun` for the macOS SDK that `SDKROOT` names, or the selected developer directory's where it names none. Left to
+/// its own default, `xcrun` may choose the Command Line Tools' SDK while Xcode is selected, whose version Xcode's
+/// `xcodebuild` then cannot read.
+fn xcrun() -> Command {
+    let mut command = Command::new("xcrun");
+    if env::var_os("SDKROOT").is_none_or(|root| root.is_empty()) {
+        command.args(["--sdk", "macosx"]);
+    }
+    command
 }
 
 /// Parses the leading major version number from `xcrun --show-sdk-version` (e.g. `"27.2\n"` -> `Some(27)`).
