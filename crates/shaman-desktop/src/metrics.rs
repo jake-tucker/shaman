@@ -522,10 +522,9 @@ impl MetricsView {
         self.machine.origin()
     }
 
-    /// Reads the machine at `place` among those offered from now on, answering whether that changed it, so that it
-    /// must be read anew.
-    fn choose_machine(&mut self, place: usize, remotes: &KnownRemotes) -> bool {
-        let moved = self.machine.choose(place, remotes);
+    /// Reads `machine` from now on where it is offered, answering whether that changed it, so that it must be read anew.
+    fn choose_machine(&mut self, machine: Origin, remotes: &KnownRemotes) -> bool {
+        let moved = self.machine.choose(machine, remotes);
         if moved {
             self.leave_machine_figures();
         }
@@ -755,10 +754,10 @@ impl Window {
         }
     }
 
-    /// Reads the machine at `place` among those the view offers, where that changed the one it reads.
-    pub(crate) fn choose_metrics_machine(&mut self, place: usize) {
+    /// Reads `machine` where the view offers it and that changed the one it reads.
+    pub(crate) fn choose_metrics_machine(&mut self, machine: Origin) {
         self.metrics.choosing_machine = false;
-        if !self.metrics.choose_machine(place, self.model.remotes()) {
+        if !self.metrics.choose_machine(machine, self.model.remotes()) {
             return;
         }
         let asks = self.ask_metrics_reads(true);

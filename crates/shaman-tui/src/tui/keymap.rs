@@ -421,7 +421,10 @@ pub(super) fn command_for_metrics_view_event(
             match target {
                 MetricsTarget::Close if click => SemanticCommandId::MetricsClose,
                 MetricsTarget::Machine(machine) if click => {
-                    SemanticCommandId::MetricsMachineSelect { machine }
+                    return Some(CommandId::InvokeSemanticOnOrigin(
+                        SemanticCommandId::MetricsMachineSelect,
+                        machine,
+                    ));
                 }
                 MetricsTarget::Tab(tab) if click => SemanticCommandId::MetricsTabSelect(tab),
                 MetricsTarget::Range(range) if click => {

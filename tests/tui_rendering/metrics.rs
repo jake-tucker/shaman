@@ -4080,6 +4080,34 @@ fn a_machine_is_chosen_by_a_click_or_by_o_and_kept_until_another_is() {
     assert_eq!(origin, Origin::Local, "the last turns back to the first");
 }
 
+/// `attic` stands after `studio` as drawn, and in its place by the time it is
+/// clicked.
+#[test]
+fn a_machine_clicked_is_the_one_drawn_there_whatever_was_unpaired_since() {
+    let named = |name: &str| super::support::remote_granting(name, None);
+    let mut application = reader_in(NEW_YORK, afternoon());
+    super::support::deliver_remotes(
+        &mut application,
+        vec![named("studio"), named("attic"), named("den")],
+    );
+    ask(&mut application);
+    let buffer = rendered_application_buffer(&application, WIDTH, HEIGHT);
+    let (studio_at, attic_at) = (
+        text_position(&buffer, "studio"),
+        text_position(&buffer, "attic"),
+    );
+
+    super::support::deliver_remotes(&mut application, vec![named("attic"), named("den")]);
+
+    assert_eq!(
+        press_at(&mut application, studio_at),
+        ApplicationTransition::Continue,
+        "it is offered no longer"
+    );
+    let (origin, _, _) = expect_read(press_at(&mut application, attic_at));
+    assert_eq!(origin, Origin::Remote("attic".to_owned()));
+}
+
 #[test]
 fn machines_too_many_for_the_title_bar_leave_the_chosen_one_which_a_click_steps_on() {
     let named = |name: &str| super::support::remote_granting(name, None);

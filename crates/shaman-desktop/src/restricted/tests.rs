@@ -464,7 +464,7 @@ fn metrics_open_as_they_are_disallowed_say_so_and_are_read_once_they_are_allowed
     grants(&mut rt, PeerGrantPreset::Operate.grant());
     rt.update(|window, _| {
         window.open_metrics();
-        window.choose_metrics_machine(1);
+        window.choose_metrics_machine(Origin::Remote("studio".to_owned()));
     });
     settled(&mut rt);
     let reads = |replies: &mut Replies| {

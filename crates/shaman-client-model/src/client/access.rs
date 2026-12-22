@@ -779,7 +779,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::WorktreeSelect
         | Id::WorktreeClose
         | Id::PointerClick { .. }
-        | Id::MetricsMachineSelect { .. }
+        | Id::MetricsMachineSelect
         | Id::MetricsRangeSelect(_)
         | Id::MetricsMeasureSelect(_)
         | Id::MetricsBreakdownSelect(_)

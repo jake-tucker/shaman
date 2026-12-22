@@ -664,10 +664,7 @@ fn usage_metrics_say_they_are_not_allowed_on_the_machine_chosen_or_read_already(
         }
     ));
     assert_eq!(
-        invoke(
-            &mut application,
-            SemanticCommandId::MetricsMachineSelect { machine: 1 }
-        ),
+        invoke(&mut application, SemanticCommandId::MetricsMachineNext),
         ApplicationTransition::Continue,
         "nothing is asked of the remote"
     );

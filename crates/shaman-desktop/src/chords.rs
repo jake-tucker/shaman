@@ -574,13 +574,6 @@ impl Window {
                     false
                 }
             }
-            SemanticCommandId::MetricsMachineSelect { machine } => {
-                let open = self.metrics.is_open();
-                if open {
-                    self.choose_metrics_machine(machine);
-                }
-                open
-            }
             SemanticCommandId::MetricsMachineNext => {
                 let open = self.metrics.is_open();
                 if open {

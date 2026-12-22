@@ -545,7 +545,7 @@ fn a_chosen_machine_whose_pairing_ends_gives_way_to_this_one() {
     let (mut rt, mut replies) = attached_running();
     paired_with(&mut rt, &["studio", "attic"]);
     press(&mut rt, METRICS_BUTTON_KEY);
-    rt.update(|w, _| w.choose_metrics_machine(1));
+    rt.update(|w, _| w.choose_metrics_machine(studio()));
     let _ = asked(&mut replies);
 
     paired_with(&mut rt, &["attic"]);
@@ -553,7 +553,7 @@ fn a_chosen_machine_whose_pairing_ends_gives_way_to_this_one() {
     assert_eq!(machines_read(&mut replies), [Origin::Local, Origin::Local]);
 
     // One that revokes it itself, on its own stream.
-    rt.update(|w, _| w.choose_metrics_machine(1));
+    rt.update(|w, _| w.choose_metrics_machine(Origin::Remote("attic".to_owned())));
     let _ = asked(&mut replies);
     hand(
         &mut rt,
@@ -591,12 +591,28 @@ fn a_chosen_machine_out_of_reach_says_so_and_is_asked_nothing() {
     press(&mut rt, METRICS_BUTTON_KEY);
     let _ = asked(&mut replies);
 
-    rt.update(|w, _| w.choose_metrics_machine(1));
+    rt.update(|w, _| w.choose_metrics_machine(studio()));
     rt.frame(0.0);
 
     assert_eq!(machines_read(&mut replies), []);
     let shown = format!("{:?}", within(&rt, "metrics-error"));
     assert!(shown.contains("studio is unreachable"), "{shown}");
+}
+
+/// The menu stands open as `studio`, above `attic` in it, is unpaired.
+#[test]
+fn a_machine_pressed_is_the_one_named_whatever_was_unpaired_since() {
+    let (mut rt, mut replies) = attached_running();
+    let attic = Origin::Remote("attic".to_owned());
+    paired_with(&mut rt, &["studio", "attic"]);
+    press(&mut rt, METRICS_BUTTON_KEY);
+    let _ = asked(&mut replies);
+    paired_with(&mut rt, &["attic"]);
+    rt.update(|w, _| w.choose_metrics_machine(studio()));
+    assert_eq!(machines_read(&mut replies), [], "it is offered no longer");
+    press(&mut rt, MACHINE_KEY);
+    press(&mut rt, &machine_key(&attic));
+    assert_eq!(machines_read(&mut replies), [attic.clone(), attic]);
 }
 
 #[test]
@@ -607,7 +623,7 @@ fn a_renamed_machine_keeps_the_figures_read_from_it() {
     let zone = jiff::tz::TimeZone::UTC;
     let (buckets, usage, insights, workspaces) = sample_metrics_reports(&zone);
     rt.update(move |w, _| {
-        w.choose_metrics_machine(1);
+        w.choose_metrics_machine(studio());
         w.metrics.pose_reports(
             super::PosedMetricsReports {
                 origin: studio(),

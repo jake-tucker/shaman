@@ -620,7 +620,7 @@ fn render_machines(
             offered
                 .iter()
                 .map(|machine| (machine_label(machine), machine == view.machine())),
-            |place, at| view.record_machine_target(place, at),
+            |place, at| view.record_machine_target(offered[place].clone(), at),
             theme,
         );
     } else {

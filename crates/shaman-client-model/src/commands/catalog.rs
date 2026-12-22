@@ -1829,7 +1829,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
-        id: SemanticCommandId::MetricsMachineSelect { machine: 0 },
+        id: SemanticCommandId::MetricsMachineSelect,
         over_issues: OverIssues::Leaves,
         title: "Choose metrics machine",
         reach: SemanticReach::Client,

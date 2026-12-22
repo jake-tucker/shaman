@@ -23,24 +23,23 @@ impl MetricsMachine {
         &self.0
     }
 
-    /// The place among [`KnownRemotes::machines`] of the machine after this one, the
-    /// last turning back to the first.
-    pub fn next(&self, remotes: &KnownRemotes) -> usize {
+    /// The machine after this one among those [`KnownRemotes::machines`]
+    /// offers, the last turning back to the first, or this one where it offers
+    /// none.
+    pub fn next(&self, remotes: &KnownRemotes) -> Origin {
         let offered = remotes.machines();
-        offered
+        let next = offered
             .iter()
             .position(|origin| *origin == self.0)
-            .map_or(0, |place| (place + 1) % offered.len())
+            .map_or(0, |place| (place + 1) % offered.len());
+        offered.into_iter().nth(next).unwrap_or(self.0.clone())
     }
 
-    /// Chooses the machine at `place` among [`KnownRemotes::machines`], answering
-    /// whether that moved it. A place past the last names none.
-    pub fn choose(&mut self, place: usize, remotes: &KnownRemotes) -> bool {
-        remotes
-            .machines()
-            .into_iter()
-            .nth(place)
-            .is_some_and(|origin| self.move_to(origin))
+    /// Chooses `machine`, answering whether that moved it. One no longer among
+    /// those [`KnownRemotes::machines`] offers, as where its Pairing ended
+    /// since it was drawn, is no choice.
+    pub fn choose(&mut self, machine: Origin, remotes: &KnownRemotes) -> bool {
+        remotes.machines().contains(&machine) && self.move_to(machine)
     }
 
     /// Falls back to this machine where it stood on `origin`, whose Pairing
@@ -216,21 +215,39 @@ mod tests {
         assert_eq!(*machine.origin(), Origin::Local);
 
         for expected in [remote("studio"), remote("attic"), Origin::Local] {
-            assert!(machine.choose(machine.next(&remotes), &remotes));
+            assert_eq!(machine.next(&remotes), expected);
+            assert!(machine.choose(expected.clone(), &remotes));
             assert_eq!(*machine.origin(), expected);
         }
 
-        assert!(!machine.choose(0, &remotes), "it stands there already");
-        assert!(!machine.choose(3, &remotes), "no machine stands there");
-        assert!(!machine.choose(0, &KnownRemotes::default()));
+        assert!(
+            !machine.choose(Origin::Local, &remotes),
+            "it stands there already"
+        );
+        assert!(
+            !machine.choose(remote("gone"), &remotes),
+            "it is not offered"
+        );
+        assert_eq!(machine.next(&KnownRemotes::default()), Origin::Local);
         assert_eq!(*machine.origin(), Origin::Local);
+    }
+
+    /// Drawn beside two Remotes and pressed once one is gone, a machine is
+    /// still the one it named.
+    #[test]
+    fn a_machine_chosen_is_the_one_named_whatever_changed_since() {
+        let mut machine = MetricsMachine::default();
+        let left = paired(&[("attic", RemoteStatus::Available)]);
+        assert!(!machine.choose(remote("studio"), &left));
+        assert!(machine.choose(remote("attic"), &left));
+        assert_eq!(*machine.origin(), remote("attic"));
     }
 
     #[test]
     fn a_machine_whose_pairing_ends_falls_back_to_this_one_and_a_renamed_one_is_followed() {
         let remotes = paired(&[("studio", RemoteStatus::Available)]);
         let mut machine = MetricsMachine::default();
-        machine.choose(1, &remotes);
+        machine.choose(remote("studio"), &remotes);
 
         machine.rename_origins(&RemoteRenames::from_renamed(&[RemoteRenamed {
             from: "studio".to_owned(),

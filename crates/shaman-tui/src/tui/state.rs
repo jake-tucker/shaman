@@ -4984,6 +4984,9 @@ pub enum CommandId {
     /// `Application::invoke_semantic` like every other semantic command
     /// rather than mutating picker state directly from the keymap.
     InvokeSemanticText(SemanticCommandId, String),
+    /// Invokes a semantic command on the Origin a press was on, as it was
+    /// drawn.
+    InvokeSemanticOnOrigin(SemanticCommandId, Origin),
     /// An input command scoped to the Windows-only `/wsl` overlay.
     Wsl(super::wsl::WslInputCommand),
     /// An input command scoped to the settings panel's Integrations tab.
@@ -7611,6 +7614,9 @@ impl Application {
             CommandId::InvokeSemantic(command) => self.invoke_semantic(command),
             CommandId::InvokeSemanticText(command, text) => {
                 self.invoke_semantic(command.on_text(text))
+            }
+            CommandId::InvokeSemanticOnOrigin(command, origin) => {
+                self.invoke_semantic(command.on_origin(origin))
             }
             CommandId::Wsl(command) => Ok(self.handle_wsl_command(command)),
             CommandId::Integrations(command) => Ok(self.handle_integrations_command(command)),
@@ -10635,11 +10641,11 @@ impl Application {
         }
     }
 
-    /// Reads the machine at `place` among those the open Usage Metrics view
-    /// offers, where that changed the one it reads.
-    fn choose_metrics_machine(&mut self, place: usize) -> ApplicationTransition {
+    /// Reads `machine` in the open Usage Metrics view, where it offers it and
+    /// that changed the one it reads.
+    fn choose_metrics_machine(&mut self, machine: Origin) -> ApplicationTransition {
         let view = &mut self.state.metrics_view;
-        if view.is_open() && view.choose_machine(place, self.state.model.remotes()) {
+        if view.is_open() && view.choose_machine(machine, self.state.model.remotes()) {
             self.read_metrics_tab_lacking()
         } else {
             ApplicationTransition::Continue
@@ -13883,9 +13889,10 @@ impl Application {
                 self.state.metrics_view.close();
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::MetricsMachineSelect { machine } => {
-                Ok(self.choose_metrics_machine(machine))
-            }
+            SemanticCommandId::MetricsMachineSelect => Ok(match invocation.subject {
+                SemanticSubject::Origin(machine) => self.choose_metrics_machine(machine),
+                _ => ApplicationTransition::Continue,
+            }),
             SemanticCommandId::MetricsMachineNext => {
                 let next = self
                     .state

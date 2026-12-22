@@ -160,16 +160,14 @@ fn machines(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
         .open(state.choosing_machine)
         .min_width(180.0)
         .on_close_tx(|window: &mut Window, _| window.metrics.choosing_machine = false);
-    for (place, machine) in offered.iter().enumerate() {
+    for machine in &offered {
+        let chosen = machine.clone();
         menu = menu.item(
             machine_item(window, machine, kit)
                 .key(machine_key(machine))
                 .checked(machine == state.machine())
-                .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
-                    window.run_command(
-                        SemanticCommandId::MetricsMachineSelect { machine: place },
-                        tx,
-                    );
+                .on_select(move |window: &mut Window| {
+                    window.choose_metrics_machine(chosen.clone());
                 }),
         );
     }

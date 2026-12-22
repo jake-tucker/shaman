@@ -219,9 +219,7 @@ pub enum SemanticCommandId {
     MetricsMachineNext,
     /// Shows the usage of one machine in the Usage Metrics view, by its
     /// place among those its selector offers, counted from the first.
-    MetricsMachineSelect {
-        machine: usize,
-    },
+    MetricsMachineSelect,
     /// Shows one range in the Usage Metrics view, reading it anew.
     MetricsRangeSelect(MetricsRange),
     /// Shows the range after the Usage Metrics view's in its range bar.
@@ -1097,7 +1095,7 @@ impl SemanticCommandId {
             Self::MetricsRefresh => "metrics.refresh",
             Self::MetricsClose => "metrics.close",
             Self::MetricsMachineNext => "metrics.machine.next",
-            Self::MetricsMachineSelect { .. } => "metrics.machine.select",
+            Self::MetricsMachineSelect => "metrics.machine.select",
             Self::MetricsRangeSelect(range) => match range {
                 MetricsRange::Today => "metrics.range.today",
                 MetricsRange::SevenDays => "metrics.range.seven-days",
@@ -1870,9 +1868,6 @@ pub fn descriptor(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {
                     ) | (
                         SemanticCommandId::PointerClick { .. },
                         SemanticCommandId::PointerClick { .. }
-                    ) | (
-                        SemanticCommandId::MetricsMachineSelect { .. },
-                        SemanticCommandId::MetricsMachineSelect { .. }
                     ) | (
                         SemanticCommandId::MetricsBucketSelect { .. },
                         SemanticCommandId::MetricsBucketSelect { .. }

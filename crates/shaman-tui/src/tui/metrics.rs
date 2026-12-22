@@ -1,7 +1,7 @@
 //! The Usage Metrics view: what the Sessions living on one machine's
 //! Server consumed over a span of time, read on request and drawn over the
-//! whole frame. The reader chooses the machine in the view itself. Nothing in it updates live; a refresh
-//! reads again.
+//! whole frame. The reader chooses the machine in the view itself. Nothing in
+//! it updates live; a refresh reads again.
 //!
 //! It has two tabs sharing one range: Overview, which charts what was
 //! consumed, and Insights, whose panels say how the work went. Each reads
@@ -204,9 +204,8 @@ pub(super) struct MetricsView {
     earliest: EarliestWork,
     /// Where the last frame drew what a pointer can act on.
     targets: Cell<Targets>,
-    /// Where it drew each machine the selector offers a click on, by the
-    /// machine's place among those offered.
-    machine_targets: RefCell<Vec<(usize, Rect)>>,
+    /// Where it drew each machine the selector offers a click on.
+    machine_targets: RefCell<Vec<(Origin, Rect)>>,
     /// The Insights tab's reports and focus.
     insights: InsightsView,
 }
@@ -328,11 +327,11 @@ impl BarStrip {
 }
 
 /// A part of the view a pointer can act on.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum MetricsTarget {
     Close,
-    /// A machine, by its place among those offered.
-    Machine(usize),
+    /// A machine among those offered.
+    Machine(Origin),
     Tab(MetricsTab),
     Range(MetricsRange),
     Measure(MetricsMeasure),
@@ -404,15 +403,15 @@ impl MetricsView {
         self.machine.origin()
     }
 
-    /// The place among the machines offered of the one after the view's.
-    pub(super) fn next_machine(&self, remotes: &KnownRemotes) -> usize {
+    /// The machine offered after the view's.
+    pub(super) fn next_machine(&self, remotes: &KnownRemotes) -> Origin {
         self.machine.next(remotes)
     }
 
-    /// Reads the machine at `place` among those offered from now on,
-    /// answering whether that changed it, so that it must be read anew.
-    pub(super) fn choose_machine(&mut self, place: usize, remotes: &KnownRemotes) -> bool {
-        let moved = self.machine.choose(place, remotes);
+    /// Reads `machine` from now on where it is offered, answering whether
+    /// that changed it, so that it must be read anew.
+    pub(super) fn choose_machine(&mut self, machine: Origin, remotes: &KnownRemotes) -> bool {
+        let moved = self.machine.choose(machine, remotes);
         if moved {
             self.leave_machine_figures();
         }
@@ -969,8 +968,8 @@ impl MetricsView {
         self.update_targets(|targets| targets.close = Some(area));
     }
 
-    pub(super) fn record_machine_target(&self, place: usize, area: Rect) {
-        self.machine_targets.borrow_mut().push((place, area));
+    pub(super) fn record_machine_target(&self, machine: Origin, area: Rect) {
+        self.machine_targets.borrow_mut().push((machine, area));
     }
 
     pub(super) fn record_tab_target(&self, tab: MetricsTab, area: Rect) {
@@ -1022,13 +1021,13 @@ impl MetricsView {
         if on(targets.close) {
             return Some(MetricsTarget::Close);
         }
-        if let Some((place, _)) = self
+        if let Some((machine, _)) = self
             .machine_targets
             .borrow()
             .iter()
             .find(|(_, area)| area.contains(position))
         {
-            return Some(MetricsTarget::Machine(*place));
+            return Some(MetricsTarget::Machine(machine.clone()));
         }
         if let Some(tab) = MetricsTab::ALL
             .into_iter()
