@@ -339,3 +339,39 @@ fn where_the_window_opens_is_asked_again_as_the_landing_comes_back_unanswered() 
         "a landing never told where it opens asks still"
     );
 }
+
+/// A Workspace chosen and still being read is where the Landing will stand
+/// whatever is opened meanwhile, until the reader begins anew on the Landing
+/// itself.
+#[test]
+fn a_workspace_still_being_read_survives_a_session_opened_and_not_beginning_anew_there() {
+    let (mut rt, mut replies, _) = apart(&Origin::Local);
+    rt.update(|window, _| {
+        window
+            .resolution
+            .begin_workspace_choice(fixtures::session().workspace);
+    });
+    let lets_go = |replies: &mut Replies<Desktop>| {
+        asked(replies).iter().any(|ask| {
+            matches!(
+                ask,
+                Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
+                    WorkspaceResolutionSurface::WorkspacePicker
+                ))
+            )
+        })
+    };
+
+    rt.update(|window, _| {
+        window.open_session(SessionReference::new(studio(), fixtures::session().id));
+    });
+    rt.update(|window, _| window.new_session());
+    settle(&mut rt);
+    assert!(!lets_go(&mut replies), "coming back finds the choice");
+    assert!(rt.state.resolution.resolving_workspace().is_some());
+
+    rt.update(|window, _| window.new_session());
+    settle(&mut rt);
+    assert!(lets_go(&mut replies), "beginning anew there lets go of it");
+    assert!(rt.state.resolution.resolving_workspace().is_none());
+}
