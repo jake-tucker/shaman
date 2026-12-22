@@ -2489,7 +2489,11 @@ impl Shared {
                 if denied && followed.answered.local_only {
                     return true;
                 }
-                if followed.answered.relay_hint.is_some()
+                drop(state);
+                // As the phone stands at the Relays now. What the Remote's
+                // row last showed is refreshed beside a login's retry, which
+                // would be spent on a login already done.
+                if shared.ways_reading(&check_name).1.is_some()
                     && let Ok(stored) = shared.redeemer.stored_remote(&check_name)
                 {
                     let has_non_relay = stored.remote.ways.iter().any(|w| {
