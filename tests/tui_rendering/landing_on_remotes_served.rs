@@ -41,7 +41,7 @@ fn timings() -> ServerTimings {
 async fn on_the_landing(paired: &PairedServers) -> Reader {
     let client = paired.peer.client().await;
     client
-        .confirm_landing_agent_selection(opus())
+        .remember_landing_choice(&LandingChoice::AgentSelection(opus()))
         .await
         .expect("choose the agent");
     // Where the remote comes to be begun on.

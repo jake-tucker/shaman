@@ -718,15 +718,6 @@ impl ManagedClient {
             .await
     }
 
-    pub async fn confirm_landing_agent_selection(
-        &self,
-        selection: AgentSelection,
-    ) -> Result<AgentSelection> {
-        self.session_commands()
-            .confirm_landing_agent_selection(selection)
-            .await
-    }
-
     /// Changes one Setting in the server's Config Document. The answer is the
     /// effective-settings snapshot the edit leaves in force, which every
     /// attached client — this one included — also receives on its event stream.
@@ -1559,15 +1550,6 @@ impl OriginClient {
     ) -> Result<SessionApprovalPosture> {
         self.commands
             .update_approval_posture(session_id, request)
-            .await
-    }
-
-    pub async fn confirm_landing_agent_selection(
-        &self,
-        selection: AgentSelection,
-    ) -> Result<AgentSelection> {
-        self.commands
-            .confirm_landing_agent_selection(selection)
             .await
     }
 

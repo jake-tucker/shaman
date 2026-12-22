@@ -685,11 +685,14 @@ impl ServingServer {
             .id
     }
 
-    /// Has the Sessions begun here naming no Agent run as `session` does, as a Client telling this Server so would.
+    /// Has the Sessions begun here naming no Agent run as `session` does, as this Server's own user choosing its Agent
+    /// on the Landing would.
     pub async fn begin_as_session_does(&self, session: SessionId) {
         let held = self.read(session).await;
         self.client
-            .confirm_landing_agent_selection(held.session.agent_selection.expect("an Agent"))
+            .remember_landing_choice(&shaman_protocol::LandingChoice::AgentSelection(
+                held.session.agent_selection.expect("an Agent"),
+            ))
             .await
             .expect("take the Agent");
     }

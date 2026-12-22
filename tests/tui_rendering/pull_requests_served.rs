@@ -15,7 +15,7 @@ use reqwest::Method;
 use shaman::{
     forge::{ForgeAccess, ForgeTimings},
     managed_client::{ManagedClient, ManagedClientConfig},
-    protocol::SessionTimestamp,
+    protocol::{LandingChoice, SessionTimestamp},
     server::ServerTimings,
     tui::{Application, HeadlessRun, TerminalFacts},
 };
@@ -88,7 +88,7 @@ async fn what_is_changed_is_committed_pushed_and_opened_and_its_pull_request_wat
     connect()
         .await
         .expect("attach a Client")
-        .confirm_landing_agent_selection(opus())
+        .remember_landing_choice(&LandingChoice::AgentSelection(opus()))
         .await
         .expect("choose the agent");
     let client = connect().await.expect("attach the Client");

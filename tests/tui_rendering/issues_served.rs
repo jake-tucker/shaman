@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use shaman::{
     forge::{ForgeAccess, ForgeTimings},
     managed_client::{ManagedClient, ManagedClientConfig},
-    protocol::{AgentId, AgentIdentity, AgentSelection, ModelId, ProviderId},
+    protocol::{AgentId, AgentIdentity, AgentSelection, LandingChoice, ModelId, ProviderId},
     server::ServerTimings,
     tui::{Application, HeadlessRun, TerminalFacts},
 };
@@ -256,7 +256,7 @@ async fn an_issue_is_listed_read_commented_on_and_a_session_begun_from_it() {
     connect()
         .await
         .expect("attach a Client")
-        .confirm_landing_agent_selection(opus())
+        .remember_landing_choice(&LandingChoice::AgentSelection(opus()))
         .await
         .expect("choose the agent");
     let client = connect().await.expect("attach the Client");
