@@ -215,6 +215,15 @@ mod tests {
         })
     }
 
+    /// An unpacked install as `acp-providers.json` records it, whose directory the Server keeps
+    /// for as long as it is installed. A package has none, so one found is swept as it starts.
+    fn unpacked(name: &str) -> Value {
+        json!({
+            "name": name, "version": "1.0.0",
+            "installed": { "channel": "binary", "executable": "acp", "checksum_verified": true },
+        })
+    }
+
     struct Home {
         state: tempfile::TempDir,
         config: tempfile::TempDir,
@@ -286,7 +295,7 @@ mod tests {
     #[tokio::test]
     async fn uninstalling_refuses_while_working_and_otherwise_forgets_the_install_and_its_pin() {
         let (home, config) = Home::new(
-            json!({ "tool": package("tool"), "busy": package("busy"), "manual": package("manual") }),
+            json!({ "tool": unpacked("tool"), "busy": unpacked("busy"), "manual": package("manual") }),
             json!({ "provider": {
                 "tool": { "enabled": true, "displayName": "My tool", "permissions": "dontAsk" },
                 "busy": { "enabled": true },
