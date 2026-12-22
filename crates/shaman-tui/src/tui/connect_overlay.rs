@@ -139,8 +139,9 @@ struct InteractiveEntry {
 /// What a Remote's row says while it is being asked how it stands.
 const CHECKING: &str = "Checking…";
 
-/// The one line a finished removal leaves on the picker, standing until the
-/// next key the reader presses.
+/// The one line that what was just done leaves on the picker, a removal or an
+/// offer answered, a pairing or a refused choice of machine, standing until
+/// the next key the reader presses.
 #[derive(Clone, Debug)]
 struct PickerNote {
     text: String,
@@ -1250,7 +1251,7 @@ impl ConnectOverlay {
         )
     }
 
-    /// The finished removal's one line, and whether it failed.
+    /// The one line standing on the picker, and whether it tells of a failure.
     pub(super) fn picker_note(&self) -> Option<(&str, bool)> {
         match &self.state {
             ConnectOverlayState::RemotePicker {
@@ -1687,10 +1688,7 @@ impl ConnectOverlay {
     }
 
     pub(super) fn selected_origin(&self) -> Option<Origin> {
-        let ConnectOverlayState::RemotePicker { selected, .. } = self.state else {
-            return None;
-        };
-        match self.offers.rows(&self.known_remotes).at(selected)? {
+        match self.selected_row()? {
             PickerRow::Local => Some(Origin::Local),
             PickerRow::Remote(remote) => Some(Origin::Remote(remote.name.clone())),
             PickerRow::Offer(_) => None,
