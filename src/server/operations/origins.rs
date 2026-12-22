@@ -142,6 +142,7 @@ impl RemoteReach {
                     }
                     SessionErrorCode::PairingAuthenticationFailed => silent(Silence::Revoked),
                     SessionErrorCode::PairingServerBehind => silent(Silence::Behind),
+                    SessionErrorCode::PairingPeerBehind => silent(Silence::Ahead),
                     _ if failure.unreachable.is_some() => silent(Silence::UnreachableReason(
                         failure.message.trim_end_matches('.').to_owned(),
                     )),
@@ -338,6 +339,7 @@ impl RemoteReach {
                 SessionErrorCode::RemoteNotFound => OriginRefusal::UnknownRemote(name.to_owned()),
                 SessionErrorCode::PairingAuthenticationFailed => silent(Silence::Revoked),
                 SessionErrorCode::PairingServerBehind => silent(Silence::Behind),
+                SessionErrorCode::PairingPeerBehind => silent(Silence::Ahead),
                 SessionErrorCode::PairingOutcomeUnknown => silent(Silence::BrokeOff),
                 _ => silent(Silence::Unreachable),
             }),
@@ -618,6 +620,7 @@ impl RemoteReach {
                 SessionErrorCode::RemoteNotFound => OriginRefusal::UnknownRemote(name.to_owned()),
                 SessionErrorCode::PairingAuthenticationFailed => silent(Silence::Revoked),
                 SessionErrorCode::PairingServerBehind => silent(Silence::Behind),
+                SessionErrorCode::PairingPeerBehind => silent(Silence::Ahead),
                 _ => silent(Silence::Unreachable),
             }),
             Ok(Ok(Err(refused))) => {
